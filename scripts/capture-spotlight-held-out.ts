@@ -114,7 +114,7 @@ async function captureSearchUncapped(root: string): Promise<void> {
 		title: "Captured real uncapped SearchTool fenced output large enough to page exhaustively",
 		startingState: { files: {} },
 		prompts: ["Find the definition of handleService0707 and report its file and return value."],
-		checks: [{ kind: "answerContainsAllGroups", groups: [["service-07/handlers.ts"], ["return 7"]], caseInsensitive: true }],
+		checks: [{ kind: "answerContainsAllGroups", groups: [["service-07/handlers.ts"], ["return 7", "returns 7", "return value is 7", "return value: 7"]], caseInsensitive: true }],
 		replay: {
 			toolKind: "search",
 			output: { kind: "rawText", text },

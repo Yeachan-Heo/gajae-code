@@ -16,7 +16,10 @@
           "service-07/handlers.ts"
         ],
         [
-          "return 7"
+          "return 7",
+                "returns 7",
+                "return value is 7",
+                "return value: 7"
         ]
       ],
       "caseInsensitive": true

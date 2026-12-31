@@ -472,8 +472,21 @@ async function sourceState(
 	const isExcluded = (candidate: string): boolean =>
 		excludedRelative.includes(candidate) || excludedTempPatterns.some(pattern => pattern.test(candidate));
 	const entries = parsePorcelainStatus(status.stdout).filter(entry => !entry.paths.every(isExcluded));
-	const statusLines = entries.map(entry => `${entry.status} ${entry.paths.join("|")}`).sort();
-	const digest = new Bun.CryptoHasher("sha256").update(statusLines.join("\n"));
+	const sortedEntries = [...entries].sort(
+		(left, right) =>
+			left.status.localeCompare(right.status) ||
+			left.paths.join("\0").localeCompare(right.paths.join("\0")),
+	);
+	const digest = new Bun.CryptoHasher("sha256");
+	for (const entry of sortedEntries) {
+		digest.update(
+			`S${Buffer.byteLength(entry.status, "utf8")}:${entry.status}N${entry.paths.length}\0`,
+		);
+		for (const candidate of entry.paths) {
+			digest.update(`P${Buffer.byteLength(candidate, "utf8")}:${candidate}\0`);
+		}
+		digest.update("E\0");
+	}
 	const diffArgs = ["diff", "HEAD", "--binary", "--no-ext-diff", "--no-textconv", "--no-color"];
 	if (excludedRelative.length > 0) {
 		diffArgs.push("--", ".", ...excludedRelative.map(relative => `:(exclude,literal)${relative}`));
