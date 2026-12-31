@@ -67,6 +67,66 @@ async function runPowershell(
 	return { exitCode, stdout, stderr };
 }
 
+function stoppedTelegramState(overrides: Record<string, unknown> = {}) {
+	return {
+		pid: 4242,
+		incarnation: "linux:123456",
+		ownerId: "owner-a",
+		acquisitionId: "owner-a",
+		ownershipPhase: "ready",
+		tokenFingerprint: "fingerprint",
+		chatId: "42",
+		startedAt: 1_000,
+		heartbeatAt: 1_500,
+		stoppedAt: 2_000,
+		stopCause: "stop",
+		version: 1,
+		generation: 248,
+		servingEpoch: 88,
+		...overrides,
+	};
+}
+
+function stoppedChatState(kind: "discord" | "slack", overrides: Record<string, unknown> = {}) {
+	return {
+		version: 1,
+		kind,
+		pid: 4242,
+		ownerId: "owner-a",
+		identity: "old-identity",
+		incarnation: "linux:123456",
+		startedAt: 1_000,
+		heartbeatAt: 1_500,
+		transportHealthy: false,
+		generation: kind === "discord" ? 97 : 104,
+		stoppedAt: 2_000,
+		...overrides,
+	};
+}
+
+function legacyStopFunctionsScript(): string {
+	return [
+		`$ast = [System.Management.Automation.Language.Parser]::ParseFile('${installPs1Path}', [ref]$null, [ref]$null)`,
+		"$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-DaemonOwnerStateAbsent' }, $true); Invoke-Expression $fn.Extent.Text",
+		"$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-LegacyDaemonStopResultsRetired' }, $true); Invoke-Expression $fn.Extent.Text",
+		"$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-LegacyDaemonStopOnlyUnconfigured' }, $true); Invoke-Expression $fn.Extent.Text",
+		"$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-LegacyDaemonStopSuccess' }, $true); Invoke-Expression $fn.Extent.Text",
+		"function Get-RecoveryAgentDir { return $env:GJC_TEST_AGENT_DIR }",
+	].join("\n");
+}
+
+function legacyStopCheckScript(mode = "legacy"): string {
+	return [
+		legacyStopFunctionsScript(),
+		"$json = Get-Content -Raw $env:GJC_TEST_STOP_JSON",
+		`if ('${mode}' -eq 'success') {`,
+		"  if (Test-LegacyDaemonStopSuccess -StopOutput $json) { 'ACCEPT' } else { 'REJECT' }",
+		"} else {",
+		"  if (Test-LegacyDaemonStopOnlyUnconfigured -StopOutput $json) { 'ACCEPT' } else { 'REJECT' }",
+		"}",
+	].join("\n");
+}
+
 const publishAndReport = [
 	"$report = & {",
 	"  try { Publish-Binary -SourcePath $download -TargetPath $out -BackupPath $backup -RejectedPath $rejected -ExpectedVersion '1.2.3'; 'PUBLISHED' }",
@@ -315,67 +375,424 @@ describe.skipIf(!powershell)("install.ps1 binary publish", () => {
 
 	test("legacy pre-publish stop accepts only structured unconfigured-provider failures", async () => {
 		const dir = await makeDir();
+		const agentDir = path.join(dir, "agent");
 		const script = [
 			`$ast = [System.Management.Automation.Language.Parser]::ParseFile('${installPs1Path}', [ref]$null, [ref]$null)`,
-			"$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-LegacyDaemonStopOnlyUnconfigured' }, $true)",
-			"Invoke-Expression $fn.Extent.Text",
+			"$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-DaemonOwnerStateAbsent' }, $true); Invoke-Expression $fn.Extent.Text",
+			"$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-LegacyDaemonStopResultsRetired' }, $true); Invoke-Expression $fn.Extent.Text",
+			"$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-LegacyDaemonStopOnlyUnconfigured' }, $true); Invoke-Expression $fn.Extent.Text",
+			"$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-LegacyDaemonStopSuccess' }, $true); Invoke-Expression $fn.Extent.Text",
+			"function Get-RecoveryAgentDir { return $env:GJC_TEST_AGENT_DIR }",
 			"$json = Get-Content -Raw $env:GJC_TEST_STOP_JSON",
-			"if (Test-LegacyDaemonStopOnlyUnconfigured -StopOutput $json) { 'ACCEPT' } else { 'REJECT' }",
+			"if ($env:GJC_TEST_STOP_MODE -eq 'success') {",
+			"  if (Test-LegacyDaemonStopSuccess -StopOutput $json) { 'ACCEPT' } else { 'REJECT' }",
+			"} else {",
+			"  if (Test-LegacyDaemonStopOnlyUnconfigured -StopOutput $json) { 'ACCEPT' } else { 'REJECT' }",
+			"}",
 		].join("\n");
+		const runtime = {
+			mode: "compiled",
+			execPath: "C:\\Program Files\\gjc\\gjc.exe",
+			reloadPicksUpSourceEdits: false,
+		};
+		const status = (kind: string, configured: boolean, health: string) => ({
+			kind,
+			configured,
+			health,
+			runtime,
+		});
+		const result = (kind: string, ok: boolean, before: object, after: object) => ({
+			kind,
+			action: "stop",
+			ok,
+			before,
+			after,
+		});
+		const envelope = (partialResults: object[], errorCode = "daemon_mixed") => ({
+			schema: "gjc.command-error",
+			version: 1,
+			ok: false,
+			command: ["daemon", "stop"],
+			error: {
+				code: errorCode,
+				category: "operation",
+				message: "Some daemon targets failed. Do not repeat mutations that already succeeded.",
+				retryability: "unknown",
+				outcomeCertainty: "unknown",
+				references: [],
+				nextSteps: [],
+				partialResults,
+			},
+			omittedOptional: [],
+			complete: true,
+			evidence: { status: "inline" },
+			continuation: null,
+		});
+		const unconfiguredResults = [
+			result("telegram", false, status("telegram", false, "not_configured"), status("telegram", false, "not_configured")),
+			result("discord", false, status("discord", false, "not_configured"), status("discord", false, "not_configured")),
+			result("slack", false, status("slack", false, "not_configured"), status("slack", false, "not_configured")),
+		];
 		const unconfiguredJson = path.join(dir, "unconfigured.json");
-		await Bun.write(
-			unconfiguredJson,
-			JSON.stringify({
-				schema: "gjc.command-error",
-				error: {
-					kind: "daemon_mixed",
-					partialResults: [
-						{ kind: "telegram", action: "stop", ok: true },
-						{
-							kind: "discord",
-							action: "stop",
-							ok: false,
-							before: { kind: "discord", configured: false, health: "not_configured" },
-						},
-						{
-							kind: "slack",
-							action: "stop",
-							ok: false,
-							before: { kind: "slack", configured: false, health: "not_configured" },
-						},
-					],
-				},
-			}),
-		);
-		const unconfigured = await runPowershell(script, { GJC_TEST_STOP_JSON: unconfiguredJson });
+		await Bun.write(unconfiguredJson, JSON.stringify(envelope(unconfiguredResults)));
+		const unconfigured = await runPowershell(script, { GJC_TEST_STOP_JSON: unconfiguredJson, GJC_TEST_AGENT_DIR: agentDir });
 		expect(unconfigured.stdout).toContain("ACCEPT");
 
 		const configuredJson = path.join(dir, "configured.json");
 		await Bun.write(
 			configuredJson,
+			JSON.stringify(
+				envelope([
+					result("telegram", false, status("telegram", false, "not_configured"), status("telegram", false, "not_configured")),
+					result("discord", false, status("discord", true, "running"), status("discord", true, "running")),
+					result("slack", false, status("slack", false, "not_configured"), status("slack", false, "not_configured")),
+				]),
+			),
+		);
+		const configured = await runPowershell(script, { GJC_TEST_STOP_JSON: configuredJson, GJC_TEST_AGENT_DIR: agentDir });
+		expect(configured.stdout).toContain("REJECT");
+
+		const missingJson = path.join(dir, "missing.json");
+		await Bun.write(missingJson, JSON.stringify(envelope(unconfiguredResults.slice(0, 2))));
+		const missing = await runPowershell(script, { GJC_TEST_STOP_JSON: missingJson, GJC_TEST_AGENT_DIR: agentDir });
+		expect(missing.stdout).toContain("REJECT");
+
+		const unknownCodeJson = path.join(dir, "unknown-code.json");
+		await Bun.write(unknownCodeJson, JSON.stringify(envelope(unconfiguredResults, "operation_failed")));
+		const unknownCode = await runPowershell(script, { GJC_TEST_STOP_JSON: unknownCodeJson, GJC_TEST_AGENT_DIR: agentDir });
+		expect(unknownCode.stdout).toContain("REJECT");
+
+		const ownersDir = path.join(agentDir, "notifications", "telegram-daemon-owners");
+		await fs.mkdir(ownersDir, { recursive: true });
+		await Bun.write(path.join(ownersDir, "old-owner.json"), "{}");
+		const ownerMarker = await runPowershell(script, {
+			GJC_TEST_STOP_JSON: unconfiguredJson,
+			GJC_TEST_AGENT_DIR: agentDir,
+		});
+		expect(ownerMarker.stdout).toContain("REJECT");
+		await fs.rm(ownersDir, { recursive: true });
+
+		const statePath = path.join(agentDir, "sdk", "daemons", "discord", "state.json");
+		await fs.mkdir(path.dirname(statePath), { recursive: true });
+		await Bun.write(
+			statePath,
 			JSON.stringify({
-				schema: "gjc.command-error",
-				error: {
-					kind: "daemon_mixed",
-					partialResults: [
-						{ kind: "telegram", action: "stop", ok: true },
-						{
-							kind: "discord",
-							action: "stop",
-							ok: false,
-							before: { kind: "discord", configured: true, health: "running" },
-						},
-						{
-							kind: "slack",
-							action: "stop",
-							ok: false,
-							before: { kind: "slack", configured: false, health: "not_configured" },
-						},
-					],
-				},
+				version: 1,
+				kind: "discord",
+				pid: process.pid,
+				ownerId: "old-owner",
+				identity: "old-identity",
+				incarnation: "unavailable",
+				startedAt: 1,
+				heartbeatAt: 1,
+				transportHealthy: false,
 			}),
 		);
-		const configured = await runPowershell(script, { GJC_TEST_STOP_JSON: configuredJson });
-		expect(configured.stdout).toContain("REJECT");
+		const ambiguous = await runPowershell(script, {
+			GJC_TEST_STOP_JSON: unconfiguredJson,
+			GJC_TEST_AGENT_DIR: agentDir,
+		});
+		expect(ambiguous.stdout).toContain("REJECT");
+
+		await Bun.write(statePath, "{not-json");
+		const malformed = await runPowershell(script, {
+			GJC_TEST_STOP_JSON: unconfiguredJson,
+			GJC_TEST_AGENT_DIR: agentDir,
+		});
+		expect(malformed.stdout).toContain("REJECT");
+
+		const successResults = [
+			result("telegram", true, status("telegram", true, "stopped"), status("telegram", true, "stopped")),
+			result("discord", true, status("discord", false, "not_configured"), status("discord", false, "not_configured")),
+			result("slack", true, status("slack", false, "not_configured"), status("slack", false, "not_configured")),
+		];
+		const successJson = path.join(dir, "success.json");
+		await Bun.write(successJson, JSON.stringify(successResults));
+		const successWithState = await runPowershell(script, {
+			GJC_TEST_STOP_JSON: successJson,
+			GJC_TEST_AGENT_DIR: agentDir,
+			GJC_TEST_STOP_MODE: "success",
+		});
+		expect(successWithState.stdout).toContain("REJECT");
+
+		const cleanAgentDir = path.join(dir, "clean-agent");
+		const cleanSuccess = await runPowershell(script, {
+			GJC_TEST_STOP_JSON: successJson,
+			GJC_TEST_AGENT_DIR: cleanAgentDir,
+			GJC_TEST_STOP_MODE: "success",
+		});
+		expect(cleanSuccess.stdout).toContain("ACCEPT");
+	}, 60_000);
+
+	test("legacy pre-publish stop accepts stopped tombstones and tolerates an empty owner registry", async () => {
+		const dir = await makeDir();
+		const agentDir = path.join(dir, "agent");
+		const notificationsDir = path.join(agentDir, "notifications");
+		const telegramState = path.join(notificationsDir, "telegram-daemon.state.json");
+		const ownersDir = path.join(notificationsDir, "telegram-daemon-owners");
+		const stopPath = path.join(dir, "unconfigured.json");
+		const phase = (kind: string) => ({ kind, configured: false, health: "not_configured" });
+		const result = (kind: string) => ({ kind, action: "stop", ok: false, before: phase(kind), after: phase(kind) });
+		await Bun.write(
+			stopPath,
+			JSON.stringify({
+				schema: "gjc.command-error",
+				version: 1,
+				ok: false,
+				command: ["daemon", "stop"],
+				error: {
+					code: "daemon_mixed",
+					category: "operation",
+					message: "Some daemon targets failed.",
+					partialResults: [result("telegram"), result("discord"), result("slack")],
+				},
+				omittedOptional: [],
+				complete: true,
+				evidence: { status: "inline" },
+				continuation: null,
+			}),
+		);
+		const run = () =>
+			runPowershell(legacyStopCheckScript(), {
+				GJC_TEST_STOP_JSON: stopPath,
+				GJC_TEST_AGENT_DIR: agentDir,
+			});
+
+		await fs.mkdir(notificationsDir, { recursive: true });
+		await Bun.write(telegramState, `${JSON.stringify(stoppedTelegramState(), null, 2)}\n`);
+		expect((await run()).stdout).toContain("ACCEPT");
+
+		await fs.mkdir(ownersDir, { recursive: true });
+		expect((await run()).stdout).toContain("ACCEPT");
+
+		await Bun.write(path.join(notificationsDir, "telegram-daemon.lock"), "{}\n");
+		expect((await run()).stdout).toContain("REJECT");
+		await fs.rm(path.join(notificationsDir, "telegram-daemon.lock"));
+
+		await Bun.write(path.join(notificationsDir, "telegram-daemon.ownership"), "{}\n");
+		expect((await run()).stdout).toContain("REJECT");
+		await fs.rm(path.join(notificationsDir, "telegram-daemon.ownership"));
+
+		await Bun.write(path.join(ownersDir, "old-owner.json"), "{}\n");
+		expect((await run()).stdout).toContain("REJECT");
+		await fs.rm(ownersDir, { recursive: true });
+
+		await fs.rm(telegramState);
+		await fs.mkdir(ownersDir, { recursive: true });
+		expect((await run()).stdout).toContain("ACCEPT");
+		await fs.rm(ownersDir, { recursive: true });
+
+		for (const kind of ["discord", "slack"] as const) {
+			const kindDir = path.join(agentDir, "sdk", "daemons", kind);
+			await fs.mkdir(kindDir, { recursive: true });
+			await Bun.write(path.join(kindDir, "state.json"), `${JSON.stringify(stoppedChatState(kind))}\n`);
+			expect((await run()).stdout).toContain("ACCEPT");
+			await Bun.write(path.join(kindDir, "owner.lock"), "{}\n");
+			expect((await run()).stdout).toContain("REJECT");
+			await fs.rm(kindDir, { recursive: true });
+		}
+	}, 60_000);
+
+	test("legacy pre-publish stop refuses malformed or ambiguous stopped tombstones", async () => {
+		const dir = await makeDir();
+		const agentDir = path.join(dir, "agent");
+		const notificationsDir = path.join(agentDir, "notifications");
+		const telegramState = path.join(notificationsDir, "telegram-daemon.state.json");
+		const ownersDir = path.join(notificationsDir, "telegram-daemon-owners");
+		const stopPath = path.join(dir, "unconfigured.json");
+		const phase = (kind: string) => ({ kind, configured: false, health: "not_configured" });
+		const result = (kind: string) => ({ kind, action: "stop", ok: false, before: phase(kind), after: phase(kind) });
+		await Bun.write(
+			stopPath,
+			JSON.stringify({
+				schema: "gjc.command-error",
+				version: 1,
+				ok: false,
+				command: ["daemon", "stop"],
+				error: {
+					code: "daemon_mixed",
+					category: "operation",
+					message: "Some daemon targets failed.",
+					partialResults: [result("telegram"), result("discord"), result("slack")],
+				},
+				omittedOptional: [],
+				complete: true,
+				evidence: { status: "inline" },
+				continuation: null,
+			}),
+		);
+		const run = () =>
+			runPowershell(legacyStopCheckScript(), {
+				GJC_TEST_STOP_JSON: stopPath,
+				GJC_TEST_AGENT_DIR: agentDir,
+			});
+		await fs.mkdir(notificationsDir, { recursive: true });
+
+		const validJson = JSON.stringify(stoppedTelegramState(), null, 2);
+		const live = { ...stoppedTelegramState() };
+		delete (live as Record<string, unknown>).stoppedAt;
+		const variants: Array<[string, string]> = [
+			["null stoppedAt", JSON.stringify(stoppedTelegramState({ stoppedAt: null }))],
+			["string stoppedAt", JSON.stringify(stoppedTelegramState({ stoppedAt: "2000" }))],
+			["boolean stoppedAt", JSON.stringify(stoppedTelegramState({ stoppedAt: true }))],
+			["object stoppedAt", JSON.stringify(stoppedTelegramState({ stoppedAt: { value: 2000 } }))],
+			["array stoppedAt", JSON.stringify(stoppedTelegramState({ stoppedAt: [2000] }))],
+			["negative stoppedAt", JSON.stringify(stoppedTelegramState({ stoppedAt: -1 }))],
+			["fractional stoppedAt", JSON.stringify(stoppedTelegramState({ stoppedAt: 1.5 }))],
+			[
+				"nested stoppedAt only",
+				JSON.stringify({ version: 1, pid: 4242, ownerId: "owner-a", nested: { stoppedAt: 2000 } }),
+			],
+			["missing ownerId", JSON.stringify(stoppedTelegramState({ ownerId: undefined }))],
+			["live state", JSON.stringify(live)],
+			["truncated JSON", validJson.slice(0, -8)],
+			["trailing data", `${validJson} trailing`],
+			["top-level array", JSON.stringify([stoppedTelegramState()])],
+			[
+				"duplicate stoppedAt",
+				'{"version":1,"pid":4242,"ownerId":"owner-a","tokenFingerprint":"f","chatId":"42","startedAt":1,"heartbeatAt":1,"stoppedAt":2000,"stoppedAt":3000}',
+			],
+		];
+		for (const [label, content] of variants) {
+			await Bun.write(telegramState, content);
+			expect((await run()).stdout, label).toContain("REJECT");
+		}
+
+		await Bun.write(telegramState, `${JSON.stringify(stoppedTelegramState())}\n`);
+		await fs.mkdir(ownersDir, { recursive: true });
+		const ownersTarget = path.join(dir, "empty-owners-target");
+		await fs.mkdir(ownersTarget, { recursive: true });
+		await fs.rm(ownersDir, { recursive: true });
+		let ownersSymlinkOk = true;
+		try {
+			await fs.symlink(ownersTarget, ownersDir, "dir");
+		} catch {
+			ownersSymlinkOk = false;
+		}
+		if (ownersSymlinkOk) {
+			expect((await run()).stdout).toContain("REJECT");
+			await fs.rm(ownersDir, { recursive: true, force: true });
+		}
+
+		const targetPath = path.join(dir, "stopped-target.json");
+		await Bun.write(targetPath, `${JSON.stringify(stoppedTelegramState())}\n`);
+		await fs.rm(telegramState);
+		let stateSymlinkOk = true;
+		try {
+			await fs.symlink(targetPath, telegramState);
+		} catch {
+			stateSymlinkOk = false;
+		}
+		if (stateSymlinkOk) {
+			expect((await run()).stdout).toContain("REJECT");
+			await fs.rm(telegramState, { force: true });
+		}
+
+		await fs.mkdir(telegramState, { recursive: true });
+		expect((await run()).stdout).toContain("REJECT");
+		await fs.rm(telegramState, { recursive: true, force: true });
+
+		if (process.platform !== "win32" && process.getuid?.() !== 0) {
+			await Bun.write(telegramState, `${JSON.stringify(stoppedTelegramState())}\n`);
+			await fs.chmod(telegramState, 0o000);
+			try {
+				expect((await run()).stdout).toContain("REJECT");
+			} finally {
+				await fs.chmod(telegramState, 0o600);
+			}
+		}
+	}, 60_000);
+
+	test("legacy retirement requires no installed runtime and refuses an existing one", async () => {
+		const dir = await makeDir();
+		const existing = path.join(dir, "gjc.exe");
+		const missing = path.join(dir, "missing.exe");
+		await Bun.write(existing, "old-binary");
+		const helperPrelude = [
+			`$ast = [System.Management.Automation.Language.Parser]::ParseFile('${installPs1Path}', [ref]$null, [ref]$null)`,
+			"$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-LegacyRetirementHasNoOlderRuntime' }, $true); Invoke-Expression $fn.Extent.Text",
+		];
+		const accepted = await runPowershell(
+			[
+				...helperPrelude,
+				"function Resolve-InstalledGjc { param([switch]$AllowBun) return $null }",
+				`"ACCEPT=" + (Test-LegacyRetirementHasNoOlderRuntime -InstalledPath '${missing}')`,
+			].join("\n"),
+		);
+		expect(accepted.stdout).toContain("ACCEPT=True");
+
+		const refusedDestination = await runPowershell(
+			[
+				...helperPrelude,
+				"function Resolve-InstalledGjc { param([switch]$AllowBun) return $null }",
+				`"REFUSED=" + (Test-LegacyRetirementHasNoOlderRuntime -InstalledPath '${existing}')`,
+			].join("\n"),
+		);
+		expect(refusedDestination.stdout).toContain("REFUSED=False");
+
+		const refusedResolved = await runPowershell(
+			[
+				...helperPrelude,
+				"function Resolve-InstalledGjc { param([switch]$AllowBun) return 'C:\\fake\\gjc.exe' }",
+				`"REFUSED=" + (Test-LegacyRetirementHasNoOlderRuntime -InstalledPath '${missing}')`,
+			].join("\n"),
+		);
+		expect(refusedResolved.stdout).toContain("REFUSED=False");
+
+		const fallbackRefusal = await runPowershell(
+			[
+				...helperPrelude,
+				`$ast = [System.Management.Automation.Language.Parser]::ParseFile('${installPs1Path}', [ref]$null, [ref]$null)`,
+				"$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-PrePublishRetirement' }, $true); Invoke-Expression $fn.Extent.Text",
+				"function Test-OptOutAwareRuntime { param($ExePath) return $false }",
+				"function Resolve-InstalledGjc { param([switch]$AllowBun) return $null }",
+				`try { Invoke-PrePublishRetirement -ExePath 'C:\\candidate.exe' -InstalledPath '${existing}'; 'UNEXPECTED' } catch { 'ERROR: ' + $_.Exception.Message }`,
+			].join("\n"),
+		);
+		expect(fallbackRefusal.stdout).toContain("Install the latest gjc release, which supports --retire-only.");
+	}, 60_000);
+
+	test("legacy config-name sanitizer normalizes contained names and rejects escaping ones", async () => {
+		const script = [
+			`$ast = [System.Management.Automation.Language.Parser]::ParseFile('${installPs1Path}', [ref]$null, [ref]$null)`,
+			"$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-SanitizedConfigName' }, $true); Invoke-Expression $fn.Extent.Text",
+			"$backslash = Get-SanitizedConfigName -Value 'foo\\..\\bar'",
+			"'BACKSLASH:' + $backslash",
+			"$normalized = Get-SanitizedConfigName -Value 'foo/../bar'",
+			"'NORMALIZED:' + $normalized",
+			"$escape = Get-SanitizedConfigName -Value '../foo'",
+			"if ($null -eq $escape -or $escape -eq '') { 'ESCAPE-REJECT' } else { 'ESCAPE-ACCEPT:' + $escape }",
+			"$legacy = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-EscapingLegacyConfigName' }, $true); Invoke-Expression $legacy.Extent.Text",
+			"foreach ($name in '/../cfg', '../foo', '/etc/gjc', '.gjc') { 'LEGACY:' + $name + '=' + (Get-EscapingLegacyConfigName -Value $name) + ';' }",
+			"$rooted = Get-SanitizedConfigName -Value '/../cfg'",
+			"if ($null -eq $rooted -or $rooted -eq '') { 'ROOTED-REJECT' } else { 'ROOTED-ACCEPT:' + $rooted }",
+		].join("\n");
+		const result = await runPowershell(script);
+		expect(result.stdout).toContain("BACKSLASH:bar");
+		expect(result.stdout).toContain("NORMALIZED:bar");
+		expect(result.stdout).toContain("ESCAPE-REJECT");
+		expect(result.stdout).toContain("ROOTED-REJECT");
+		expect(result.stdout).toContain("LEGACY:/../cfg=/../cfg;");
+		for (const name of ["../foo", "/etc/gjc", ".gjc"]) expect(result.stdout).toContain(`LEGACY:${name}=;`);
+	}, 60_000);
+
+	test("legacy config root is checked before the installed runtime retires daemons", async () => {
+		const script = [
+			`$ast = [System.Management.Automation.Language.Parser]::ParseFile('${installPs1Path}', [ref]$null, [ref]$null)`,
+			"$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-PreReplaceRecovery' }, $true); Invoke-Expression $fn.Extent.Text",
+			"function Resolve-InstalledGjc { param([switch]$AllowBun) return 'Invoke-FakeGjc' }",
+			"function Test-OptOutAwareRuntime { param($ExePath) return $true }",
+			"function Invoke-FakeGjc { Write-Output ('RETIRED:' + ($args -join ' ')); $global:LASTEXITCODE = 0 }",
+			"function Get-RecoveryIntentPath { throw 'ESCAPING-ROOT' }",
+			"try { Invoke-PreReplaceRecovery } catch { 'REFUSED:' + $_.Exception.Message }",
+			"'---'",
+			"function Get-RecoveryIntentPath { return 'INTENT-PATH' }",
+			"Invoke-PreReplaceRecovery",
+		].join("\n");
+		const [refused, accepted] = (await runPowershell(script)).stdout.split("---");
+		expect(refused).toContain("REFUSED:ESCAPING-ROOT");
+		expect(refused).not.toContain("RETIRED:");
+		expect(accepted).toContain("RETIRED:update update-recovery --retire-only");
+		expect(accepted).not.toContain("INTENT-PATH");
 	}, 60_000);
 });

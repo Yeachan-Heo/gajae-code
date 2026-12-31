@@ -253,6 +253,25 @@ describe("install.ps1 Windows PowerShell 5.1 compatibility", () => {
 		expect(prePublish).toContain("Test-OptOutAwareRuntime -ExePath $InstalledPath");
 		expect(prePublish).toContain("Test-OptOutAwareRuntime -ExePath $installed");
 		expect(prePublish).toContain("update update-recovery --retire-only");
+		const safeStart = installer.indexOf("function Test-LegacyStopSafeWithoutRecovery");
+		const safeEnd = installer.indexOf("function Invoke-PrePublishRetirement", safeStart);
+		expect(installer.slice(safeStart, safeEnd)).toContain("Test-DaemonOwnerStateAbsent");
+		expect(installer).toContain("function Test-DaemonOwnerStateAbsent");
+	});
+
+	test("legacy retirement fails closed when an older runtime may start", async () => {
+		const installer = await Bun.file(installPs1Path).text();
+		expect(installer).toContain("function Test-RetireOnlySupported");
+		expect(installer).toContain("function Test-LegacyRetirementHasNoOlderRuntime");
+		expect(installer).toContain("Install the latest gjc release, which supports --retire-only.");
+		const installStart = installer.indexOf("function Install-Binary {");
+		const installEnd = installer.indexOf("if ($Source -and $Binary)", installStart);
+		const install = installer.slice(installStart, installEnd);
+		expect(install).toContain("Test-RetireOnlySupported -ExePath $DownloadTmp");
+		const preStart = installer.indexOf("function Invoke-PrePublishRetirement {");
+		const preEnd = installer.indexOf("function Invoke-PrePublishRetirementWithRecovery", preStart);
+		const prePublish = installer.slice(preStart, preEnd);
+		expect(prePublish).toContain("Test-LegacyRetirementHasNoOlderRuntime -InstalledPath $InstalledPath");
 	});
 
 	test.skipIf(!pwsh)("parses without syntax errors under PowerShell", async () => {
