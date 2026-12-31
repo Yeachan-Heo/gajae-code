@@ -157,9 +157,19 @@ function trustedEnvironmentValue(
 }
 
 /**
+ * A desktop root selection survives only when the launching environment itself exported the
+ * value, even if a project dotenv declares the same value.
+ */
+export function filterDesktopLaunchRoots(environment: Record<string, string | undefined>): void {
+	for (const key of ["GJC_DESKTOP_DATA_DIR", "GJC_DESKTOP_AGENT_DIR"]) {
+		if (environment[key] !== undefined && exportedEnvValue(key) !== environment[key]) delete environment[key];
+	}
+}
+
+/**
  * A development launcher passes Bun's dotenv-loaded environment to its children. Drop the
- * configuration selections that a project dotenv supplied, so they cannot arrive as if
- * they were exported by the operator.
+ * configuration selections and desktop roots that a project dotenv supplied, so they cannot
+ * arrive as if they were exported by the operator.
  */
 export function withoutProjectDotenvOverrides(
 	environment: Record<string, string | undefined>,
@@ -169,6 +179,7 @@ export function withoutProjectDotenvOverrides(
 	for (const key of guardedDesktopVariables) {
 		if (trustedEnvironmentValue(key, environment, project, true) === undefined) delete result[key];
 	}
+	filterDesktopLaunchRoots(result);
 	if (operatorSessionOwnership(environment, project) === undefined) delete result.GJC_SESSION_OWNERSHIP;
 	return result;
 }

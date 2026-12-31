@@ -238,18 +238,22 @@ test("shared policy preserves operator and explicit desktop roots over project d
 	}
 });
 
-test("shared policy drops stale dotenv-loaded profile and configuration roots after startup", async () => {
+test("shared policy drops stale dotenv-loaded roots after startup and preserves exported desktop overrides", async () => {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-desktop-policy-stale-dotenv-"));
 	const project = path.join(root, "project");
 	const home = path.join(root, "home");
 	const runner = path.join(root, "runner");
 	const dataDir = path.join(root, "data");
 	const source = path.resolve(import.meta.dir, "../../desktop-host/src/environment-policy.ts");
+	const dotenvDataDir = "/dotenv/data";
+	const dotenvDesktopAgent = "/dotenv/desktop-agent";
 	const originalDotenv = [
 		"GJC_CODING_AGENT_DIR=/dotenv/agent",
 		"PI_CODING_AGENT_DIR=/dotenv/legacy-agent",
 		"GJC_CONFIG_DIR=.dotenv-config",
 		"PI_CONFIG_DIR=.dotenv-legacy-config",
+		`GJC_DESKTOP_DATA_DIR=${dotenvDataDir}`,
+		`GJC_DESKTOP_AGENT_DIR=${dotenvDesktopAgent}`,
 		"",
 	].join("\n");
 	const changedDotenv = [
@@ -257,20 +261,27 @@ test("shared policy drops stale dotenv-loaded profile and configuration roots af
 		"PI_CODING_AGENT_DIR=/changed/legacy-agent",
 		"GJC_CONFIG_DIR=.changed-config",
 		"PI_CONFIG_DIR=.changed-legacy-config",
+		"GJC_DESKTOP_DATA_DIR=/changed/data",
+		"GJC_DESKTOP_AGENT_DIR=/changed/desktop-agent",
 		"",
 	].join("\n");
 	const exportedAgent = path.join(root, "exported-agent");
+	const exportedDesktopDataDir = path.join(root, "exported-desktop-data");
+	const exportedDesktopAgent = path.join(root, "exported-desktop-agent");
+	const fallbackAgent = path.join(home, ".gjc", "agent");
+	const fallbackDesktopDataDir = resolveDesktopDataDir({}, "darwin", home);
 	try {
 		await Promise.all([fs.mkdir(project), fs.mkdir(home), fs.mkdir(runner)]);
 		const probe = path.join(runner, "probe.ts");
 		await Bun.write(
 			probe,
 			`import * as fs from "node:fs/promises";\n` +
-				`import { prepareDesktopEnvironment, withoutProjectDotenvOverrides } from ${JSON.stringify(source)};\n` +
+				`import { prepareDesktopEnvironment, resolveDesktopDataDir, withoutProjectDotenvOverrides } from ${JSON.stringify(source)};\n` +
 				`const dotenv = ".env";\n` +
 				`const dataDir = ${JSON.stringify(dataDir)};\n` +
+				`const home = ${JSON.stringify(home)};\n` +
 				`const mutation = process.argv[2];\n` +
-				'const keys = ["GJC_CODING_AGENT_DIR", "PI_CODING_AGENT_DIR", "GJC_CONFIG_DIR", "PI_CONFIG_DIR"];\n' +
+				'const keys = ["GJC_CODING_AGENT_DIR", "PI_CODING_AGENT_DIR", "GJC_CONFIG_DIR", "PI_CONFIG_DIR", "GJC_DESKTOP_DATA_DIR", "GJC_DESKTOP_AGENT_DIR"];\n' +
 				`const pick = (env: Record<string, string | undefined>) => Object.fromEntries(keys.map(key => [key, env[key] ?? null]));\n` +
 				`const loaded = pick(Bun.env);\n` +
 				`if (mutation === "removed") await fs.unlink(dotenv);\n` +
@@ -281,10 +292,15 @@ test("shared policy drops stale dotenv-loaded profile and configuration roots af
 				`    await fs.mkdir(dotenv);\n` +
 				`  } else await fs.chmod(dotenv, 0o000);\n` +
 				`}\n` +
-				`else throw new Error("unknown mutation " + mutation);\n` +
-				`const filtered = pick(withoutProjectDotenvOverrides(Bun.env));\n` +
+				`else if (mutation !== "unchanged") throw new Error("unknown mutation " + mutation);\n` +
+				`const filteredEnvironment = withoutProjectDotenvOverrides(Bun.env);\n` +
+				`const filtered = pick(filteredEnvironment);\n` +
+				`const resolvedDataDir = resolveDesktopDataDir(filteredEnvironment, "darwin", home);\n` +
+				`const filteredAgentDir = prepareDesktopEnvironment({ ...filteredEnvironment }, dataDir);\n` +
+				`delete process.env.GJC_DESKTOP_DATA_DIR;\n` +
+				`delete process.env.GJC_DESKTOP_AGENT_DIR;\n` +
 				`const agentDir = prepareDesktopEnvironment(process.env, dataDir);\n` +
-				`console.log(JSON.stringify({ loaded, filtered, agentDir, prepared: pick(process.env) }));\n`,
+				`console.log(JSON.stringify({ loaded, filtered, resolvedDataDir, filteredAgentDir, agentDir, prepared: pick(process.env) }));\n`,
 		);
 		const run = async (mutation: string, exported: Record<string, string> = {}) => {
 			const cwd = await fs.mkdtemp(path.join(project, `${mutation}-`));
@@ -306,6 +322,8 @@ test("shared policy drops stale dotenv-loaded profile and configuration roots af
 			return JSON.parse(stdout.trim()) as {
 				loaded: Record<string, string | null>;
 				filtered: Record<string, string | null>;
+				resolvedDataDir: string;
+				filteredAgentDir: string;
 				agentDir: string;
 				prepared: Record<string, string | null>;
 			};
@@ -317,20 +335,27 @@ test("shared policy drops stale dotenv-loaded profile and configuration roots af
 				PI_CODING_AGENT_DIR: "/dotenv/legacy-agent",
 				GJC_CONFIG_DIR: ".dotenv-config",
 				PI_CONFIG_DIR: ".dotenv-legacy-config",
+				GJC_DESKTOP_DATA_DIR: dotenvDataDir,
+				GJC_DESKTOP_AGENT_DIR: dotenvDesktopAgent,
 			});
 			expect(stale.filtered, mutation).toEqual({
 				GJC_CODING_AGENT_DIR: null,
 				PI_CODING_AGENT_DIR: null,
 				GJC_CONFIG_DIR: null,
 				PI_CONFIG_DIR: null,
+				GJC_DESKTOP_DATA_DIR: null,
+				GJC_DESKTOP_AGENT_DIR: null,
 			});
-			const fallbackAgent = path.join(home, ".gjc", "agent");
+			expect(stale.resolvedDataDir, mutation).toBe(fallbackDesktopDataDir);
+			expect(stale.filteredAgentDir, mutation).toBe(fallbackAgent);
 			expect(stale.agentDir, mutation).toBe(fallbackAgent);
 			expect(stale.prepared, mutation).toEqual({
 				GJC_CODING_AGENT_DIR: fallbackAgent,
 				PI_CODING_AGENT_DIR: fallbackAgent,
 				GJC_CONFIG_DIR: null,
 				PI_CONFIG_DIR: null,
+				GJC_DESKTOP_DATA_DIR: path.resolve(dataDir),
+				GJC_DESKTOP_AGENT_DIR: null,
 			});
 			const exported = await run(mutation, {
 				GJC_CODING_AGENT_DIR: exportedAgent,
@@ -341,25 +366,98 @@ test("shared policy drops stale dotenv-loaded profile and configuration roots af
 				PI_CODING_AGENT_DIR: "/dotenv/legacy-agent",
 				GJC_CONFIG_DIR: ".exported-config",
 				PI_CONFIG_DIR: ".dotenv-legacy-config",
+				GJC_DESKTOP_DATA_DIR: dotenvDataDir,
+				GJC_DESKTOP_AGENT_DIR: dotenvDesktopAgent,
 			});
 			expect(exported.filtered, mutation).toEqual({
 				GJC_CODING_AGENT_DIR: exportedAgent,
 				PI_CODING_AGENT_DIR: null,
 				GJC_CONFIG_DIR: ".exported-config",
 				PI_CONFIG_DIR: null,
+				GJC_DESKTOP_DATA_DIR: null,
+				GJC_DESKTOP_AGENT_DIR: null,
 			});
+			expect(exported.resolvedDataDir, mutation).toBe(fallbackDesktopDataDir);
+			expect(exported.filteredAgentDir, mutation).toBe(exportedAgent);
 			expect(exported.agentDir, mutation).toBe(exportedAgent);
 			expect(exported.prepared, mutation).toEqual({
 				GJC_CODING_AGENT_DIR: exportedAgent,
 				PI_CODING_AGENT_DIR: exportedAgent,
 				GJC_CONFIG_DIR: ".exported-config",
 				PI_CONFIG_DIR: null,
+				GJC_DESKTOP_DATA_DIR: path.resolve(dataDir),
+				GJC_DESKTOP_AGENT_DIR: null,
 			});
 		}
+		const desktopExported = await run("unchanged", {
+			GJC_DESKTOP_DATA_DIR: exportedDesktopDataDir,
+			GJC_DESKTOP_AGENT_DIR: exportedDesktopAgent,
+		});
+		expect(desktopExported.loaded).toEqual({
+			GJC_CODING_AGENT_DIR: "/dotenv/agent",
+			PI_CODING_AGENT_DIR: "/dotenv/legacy-agent",
+			GJC_CONFIG_DIR: ".dotenv-config",
+			PI_CONFIG_DIR: ".dotenv-legacy-config",
+			GJC_DESKTOP_DATA_DIR: exportedDesktopDataDir,
+			GJC_DESKTOP_AGENT_DIR: exportedDesktopAgent,
+		});
+		expect(desktopExported.filtered).toEqual({
+			GJC_CODING_AGENT_DIR: null,
+			PI_CODING_AGENT_DIR: null,
+			GJC_CONFIG_DIR: null,
+			PI_CONFIG_DIR: null,
+			GJC_DESKTOP_DATA_DIR: exportedDesktopDataDir,
+			GJC_DESKTOP_AGENT_DIR: exportedDesktopAgent,
+		});
+		expect(desktopExported.resolvedDataDir).toBe(path.resolve(exportedDesktopDataDir));
+		expect(desktopExported.filteredAgentDir).toBe(path.resolve(exportedDesktopAgent));
+		expect(desktopExported.agentDir).toBe(fallbackAgent);
+		expect(desktopExported.prepared).toEqual({
+			GJC_CODING_AGENT_DIR: fallbackAgent,
+			PI_CODING_AGENT_DIR: fallbackAgent,
+			GJC_CONFIG_DIR: null,
+			PI_CONFIG_DIR: null,
+			GJC_DESKTOP_DATA_DIR: path.resolve(dataDir),
+			GJC_DESKTOP_AGENT_DIR: null,
+		});
+		const matchingExports = await run("unchanged", {
+			GJC_DESKTOP_DATA_DIR: dotenvDataDir,
+			GJC_DESKTOP_AGENT_DIR: dotenvDesktopAgent,
+		});
+		expect(matchingExports.filtered).toEqual({
+			GJC_CODING_AGENT_DIR: null,
+			PI_CODING_AGENT_DIR: null,
+			GJC_CONFIG_DIR: null,
+			PI_CONFIG_DIR: null,
+			GJC_DESKTOP_DATA_DIR: dotenvDataDir,
+			GJC_DESKTOP_AGENT_DIR: dotenvDesktopAgent,
+		});
+		const dataOnly = await run("unchanged", { GJC_DESKTOP_DATA_DIR: exportedDesktopDataDir });
+		expect(dataOnly.filtered).toEqual({
+			GJC_CODING_AGENT_DIR: null,
+			PI_CODING_AGENT_DIR: null,
+			GJC_CONFIG_DIR: null,
+			PI_CONFIG_DIR: null,
+			GJC_DESKTOP_DATA_DIR: exportedDesktopDataDir,
+			GJC_DESKTOP_AGENT_DIR: null,
+		});
+		expect(dataOnly.resolvedDataDir).toBe(path.resolve(exportedDesktopDataDir));
+		expect(dataOnly.filteredAgentDir).toBe(fallbackAgent);
+		const agentOnly = await run("unchanged", { GJC_DESKTOP_AGENT_DIR: exportedDesktopAgent });
+		expect(agentOnly.filtered).toEqual({
+			GJC_CODING_AGENT_DIR: null,
+			PI_CODING_AGENT_DIR: null,
+			GJC_CONFIG_DIR: null,
+			PI_CONFIG_DIR: null,
+			GJC_DESKTOP_DATA_DIR: null,
+			GJC_DESKTOP_AGENT_DIR: exportedDesktopAgent,
+		});
+		expect(agentOnly.resolvedDataDir).toBe(fallbackDesktopDataDir);
+		expect(agentOnly.filteredAgentDir).toBe(path.resolve(exportedDesktopAgent));
 	} finally {
 		await fs.rm(root, { recursive: true, force: true });
 	}
-});
+}, 60_000);
 
 test("isolated policy rejects inherited installation roots and stays isolated on reuse", () => {
 	const dataDir = path.join(os.tmpdir(), "desktop-policy-isolated");
