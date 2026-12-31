@@ -5,10 +5,19 @@
 - Ranking context now includes the most recent real user request, weighted above the first request, and ignores synthetic/system-generated user messages.
 - Shared BM25 tokenization (`packages/coding-agent/src/utils/bm25.ts`) for paths, camelCase/snake_case identifiers, error codes, numbers, and CJK text, reused by tool discovery.
 - Local comparison script `scripts/spotlight-bench.ts` and local session artifact-reopen counter `scripts/spotlight-artifact-reopen.ts`.
+- Explicit opt-in `spotlight.decision.*` fallback runs only when local BM25 has no signal on large outputs, with bounded blocks, token/request/time caps, existing credentials/redaction, local-only decision metadata, and fail-closed behavior.
+- Held-out real-tool replay samples and the one-command live off/on runner (smoke/full/resume/token cap) with fake-server harness tests; fixed scenarios and thresholds remain unchanged.
+- Detailed local Spotlight skip/decision metadata attached to shaped-tool results, plus print-mode session startup `spotlight-state` proof for live runs.
 
 ### Changed
 
 - Spotlight no longer requires a scorer URL when enabled. With no lexical BM25 signal (no term matches or all scores equal), shaping returns today's output unchanged.
 - Updated Spotlight settings descriptions, `docs/spotlight.md`, and Bash/search/find/ast_grep tool docs.
+
+### Fixed
+
+- Successful HTTP 2xx/3xx status lines no longer force Bash output to be kept; process exit/status lines and 4xx/5xx statuses remain protected.
+- Deferred and already-loaded `bash`, `search`, `find`, and `ast_grep` tool schemas now expose `searchTerms` consistently while Spotlight is enabled without changing disabled schemas, and local BM25 refuses results above its 10,000-candidate bound to keep today's output.
+- Grouped search headings now follow their selected content lines instead of crowding out the best-ranked match, and enumerative/list-all requests skip Spotlight shaping entirely.
 
 by [@snowykr](https://github.com/snowykr),

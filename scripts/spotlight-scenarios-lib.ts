@@ -5,6 +5,7 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 
 export interface LineMarkSpec {
 	start: number;
@@ -43,7 +44,7 @@ export interface ScenarioCheck {
 
 export interface ScenarioReplay {
 	toolKind: "bash" | "search" | "find" | "ast_grep";
-	output: { kind: "file"; path: string } | LineSpec;
+	output: { kind: "file"; path: string } | { kind: "rawText"; text: string } | LineSpec;
 	intent: string;
 	searchTerms: string;
 	task?: string;
@@ -66,7 +67,7 @@ export interface Scenario {
 	replay: ScenarioReplay;
 }
 
-const SCENARIO_DIR = path.join(path.dirname(new URL(import.meta.url).pathname), "spotlight-scenarios");
+const SCENARIO_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "spotlight-scenarios");
 
 export async function loadScenarios(dir = SCENARIO_DIR): Promise<Scenario[]> {
 	const entries = await fs.readdir(dir);
@@ -128,6 +129,10 @@ export function replayOutputLines(scenario: Scenario): string[] {
 		const content = scenario.startingState.files[output.path];
 		if (content === undefined) throw new Error(`${scenario.slug}: missing replay output file ${output.path}`);
 		return materializeFileLines(content);
+	}
+	if (output.kind === "rawText") {
+		const trimmed = output.text.endsWith("\n") ? output.text.slice(0, -1) : output.text;
+		return trimmed.length === 0 ? [] : trimmed.split("\n");
 	}
 	return materializeLines(output);
 }

@@ -1,0 +1,37 @@
+{
+  "id": 102,
+  "slug": "heldout-find-captured",
+  "title": "Captured real FindTool output from a 140-file package tree",
+  "startingState": {
+    "files": {}
+  },
+  "prompts": [
+    "Locate src/login-session.ts under packages/ and report the full path."
+  ],
+  "checks": [
+    {
+      "kind": "answerContainsAllGroups",
+      "groups": [
+        [
+          "packages/auth-core/src/login-session.ts"
+        ]
+      ],
+      "caseInsensitive": true
+    }
+  ],
+  "replay": {
+    "toolKind": "find",
+    "output": {
+      "kind": "rawText",
+      "text": "packages/pkg-139/src/module-139.ts\npackages/pkg-138/src/module-138.ts\npackages/pkg-137/src/module-137.ts\npackages/pkg-136/src/module-136.ts\npackages/pkg-135/src/module-135.ts\npackages/pkg-134/src/module-134.ts\npackages/pkg-133/src/module-133.ts\npackages/pkg-132/src/module-132.ts\npackages/pkg-131/src/module-131.ts\npackages/pkg-130/src/module-130.ts\npackages/pkg-129/src/module-129.ts\npackages/pkg-128/src/module-128.ts\npackages/pkg-127/src/module-127.ts\npackages/pkg-126/src/module-126.ts\npackages/pkg-125/src/module-125.ts\npackages/pkg-124/src/module-124.ts\npackages/pkg-123/src/module-123.ts\npackages/pkg-122/src/module-122.ts\npackages/pkg-121/src/module-121.ts\npackages/pkg-120/src/module-120.ts\npackages/pkg-119/src/module-119.ts\npackages/pkg-118/src/module-118.ts\npackages/pkg-117/src/module-117.ts\npackages/pkg-116/src/module-116.ts\npackages/pkg-115/src/module-115.ts\npackages/pkg-114/src/module-114.ts\npackages/pkg-113/src/module-113.ts\npackages/pkg-112/src/module-112.ts\npackages/pkg-111/src/module-111.ts\npackages/pkg-110/src/module-110.ts\npackages/pkg-109/src/module-109.ts\npackages/pkg-108/src/module-108.ts\npackages/pkg-107/src/module-107.ts\npackages/pkg-106/src/module-106.ts\npackages/pkg-105/src/module-105.ts\npackages/pkg-104/src/module-104.ts\npackages/pkg-103/src/module-103.ts\npackages/pkg-102/src/module-102.ts\npackages/pkg-101/src/module-101.ts\npackages/pkg-100/src/module-100.ts\npackages/pkg-099/src/module-099.ts\npackages/pkg-098/src/module-098.ts\npackages/pkg-097/src/module-097.ts\npackages/pkg-096/src/module-096.ts\npackages/pkg-095/src/module-095.ts\npackages/pkg-094/src/module-094.ts\npackages/pkg-093/src/module-093.ts\npackages/pkg-092/src/module-092.ts\npackages/pkg-091/src/module-091.ts\npackages/pkg-090/src/module-090.ts\npackages/pkg-089/src/module-089.ts\npackages/pkg-088/src/module-088.ts\npackages/pkg-087/src/module-087.ts\npackages/pkg-086/src/module-086.ts\npackages/pkg-085/src/module-085.ts\npackages/pkg-084/src/module-084.ts\npackages/pkg-083/src/module-083.ts\npackages/pkg-082/src/module-082.ts\npackages/pkg-081/src/module-081.ts\npackages/pkg-080/src/module-080.ts\npackages/pkg-079/src/module-079.ts\npackages/pkg-078/src/module-078.ts\npackages/pkg-077/src/module-077.ts\npackages/pkg-076/src/module-076.ts\npackages/pkg-075/src/module-075.ts\npackages/pkg-074/src/module-074.ts\npackages/pkg-073/src/module-073.ts\npackages/pkg-072/src/module-072.ts\npackages/pkg-071/src/module-071.ts\npackages/auth-core/src/login-session.ts\npackages/pkg-070/src/module-070.ts\npackages/pkg-069/src/module-069.ts\npackages/pkg-068/src/module-068.ts\npackages/pkg-067/src/module-067.ts\npackages/pkg-066/src/module-066.ts\npackages/pkg-065/src/module-065.ts\npackages/pkg-064/src/module-064.ts\npackages/pkg-063/src/module-063.ts\npackages/pkg-062/src/module-062.ts\npackages/pkg-061/src/module-061.ts\npackages/pkg-060/src/module-060.ts\npackages/pkg-059/src/module-059.ts\npackages/pkg-058/src/module-058.ts\npackages/pkg-057/src/module-057.ts\npackages/pkg-056/src/module-056.ts\npackages/pkg-055/src/module-055.ts\npackages/pkg-054/src/module-054.ts\npackages/pkg-053/src/module-053.ts\npackages/pkg-052/src/module-052.ts\npackages/pkg-051/src/module-051.ts\npackages/pkg-050/src/module-050.ts\npackages/pkg-049/src/module-049.ts\npackages/pkg-048/src/module-048.ts\npackages/pkg-047/src/module-047.ts\npackages/pkg-046/src/module-046.ts\npackages/pkg-045/src/module-045.ts\npackages/pkg-044/src/module-044.ts\npackages/pkg-043/src/module-043.ts\npackages/pkg-042/src/module-042.ts\npackages/pkg-041/src/module-041.ts\npackages/pkg-040/src/module-040.ts\npackages/pkg-039/src/module-039.ts\npackages/pkg-038/src/module-038.ts\npackages/pkg-037/src/module-037.ts\npackages/pkg-036/src/module-036.ts\npackages/pkg-035/src/module-035.ts\npackages/pkg-034/src/module-034.ts\npackages/pkg-033/src/module-033.ts\npackages/pkg-032/src/module-032.ts\npackages/pkg-031/src/module-031.ts\npackages/pkg-030/src/module-030.ts\npackages/pkg-029/src/module-029.ts\npackages/pkg-028/src/module-028.ts\npackages/pkg-027/src/module-027.ts\npackages/pkg-026/src/module-026.ts\npackages/pkg-025/src/module-025.ts\npackages/pkg-024/src/module-024.ts\npackages/pkg-023/src/module-023.ts\npackages/pkg-022/src/module-022.ts\npackages/pkg-021/src/module-021.ts\npackages/pkg-020/src/module-020.ts\npackages/pkg-019/src/module-019.ts\npackages/pkg-018/src/module-018.ts\npackages/pkg-017/src/module-017.ts\npackages/pkg-016/src/module-016.ts\npackages/pkg-015/src/module-015.ts\npackages/pkg-014/src/module-014.ts\npackages/pkg-013/src/module-013.ts\npackages/pkg-012/src/module-012.ts\npackages/pkg-011/src/module-011.ts\npackages/pkg-010/src/module-010.ts\npackages/pkg-009/src/module-009.ts\npackages/pkg-008/src/module-008.ts\npackages/pkg-007/src/module-007.ts\npackages/pkg-006/src/module-006.ts\npackages/pkg-005/src/module-005.ts\npackages/pkg-004/src/module-004.ts\npackages/pkg-003/src/module-003.ts\npackages/pkg-002/src/module-002.ts\npackages/pkg-001/src/module-001.ts\npackages/pkg-000/src/module-000.ts"
+    },
+    "task": "Locate src/login-session.ts under packages/ and report the full path.",
+    "recentTask": "Locate src/login-session.ts under packages/ and report the full path.",
+    "intent": "find login session file",
+    "searchTerms": "auth-core login-session.ts login session auth",
+    "knownRelevantLines": [
+      "packages/auth-core/src/login-session.ts"
+    ],
+    "knownErrorLines": []
+  }
+}

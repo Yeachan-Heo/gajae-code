@@ -7,8 +7,8 @@ large Bash output and search-type results (the built-in `search`, `find`, and
 
 ## Settings
 
-All four settings are visible under `/settings` → **Tools**. Spotlight is off by
-default and has no default remote endpoint.
+The core and opt-in fallback settings are visible under `/settings` →
+**Tools**. Spotlight is off by default and has no default remote endpoint.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -16,6 +16,11 @@ default and has no default remote endpoint.
 | `spotlight.url` | unset | Optional HTTP endpoint for the scorer. Unset uses the built-in local BM25 scorer. |
 | `spotlight.timeoutMs` | `2000` | Time budget for one HTTP scoring request. |
 | `spotlight.minBytes` | `2600` | Minimum trigger floor (bytes). |
+| `spotlight.decision.enabled` | `false` | Explicit opt-in decision-model fallback when local BM25 has no signal on a large result. |
+| `spotlight.decision.backend` | `openai` | Decision backend (`openai` or `typesafe`) for the fallback; reuses `DecisionClient` auth/base URL resolution. |
+| `spotlight.decision.model` | unset | Optional decision model override; unset uses the backend's existing default resolution. |
+| `spotlight.decision.baseUrl` | unset | Optional decision endpoint base URL override; unset uses existing provider resolution. |
+| `spotlight.decision.timeoutMs` | `10000` | Time cap for the fallback decision request (maximum `30000`). |
 
 `spotlight.enabled` and `spotlight.url` are global/operator-only. Project
 settings and runtime overrides cannot enable Spotlight or redirect scorer
@@ -64,18 +69,46 @@ request.
 
 BM25 has no lexical signal when the query has no tokens, no query term appears
 in any scored line, or every line receives the same score. In those cases the
-scorer returns `null`, shaping is skipped, and today's output is shown
-unchanged. `Bm25SpotlightScorer.score` is the extension point where a future
-cheap-model fallback can be added when BM25 has no signal; this version does not
-call any decision model.
+scorer returns `null`, and without the opt-in fallback below, shaping is skipped
+and today's output is shown unchanged. The local scorer bounds candidate lines
+at `10,000` (`SPOTLIGHT_BM25_MAX_CANDIDATES`); above that bound it returns
+`null`, records the local `candidate-bound` skip reason, and falls back to
+today's output rather than allocating unbounded per-line state.
+
+### Opt-in decision-model fallback
+
+When `spotlight.decision.enabled` is true (default `false`) and Spotlight has
+no configured URL, `Bm25DecisionFallbackScorer` runs local BM25 first. The
+decision model is called only when BM25 returns no usable signal; it is never
+called when Spotlight is disabled, when BM25 returns scores, or for an
+enumerative/list-all request. It reuses the existing `DecisionClient`
+credential store and provider/base-URL resolution, the existing outbound
+redaction callback, and the same redacted source snapshot as the HTTP scorer.
+
+Fallback input is grouped into bounded contiguous blocks (at most 64 blocks,
+8 lines and 1,000 characters per block, 24,000 total characters and
+6,000 input tokens) and sent in
+one request under the configured timeout and response-size cap. The model
+selects blocks rather than individual lines. The 10,000-candidate BM25 bound is
+also fail-closed when decision fallback is enabled: above the bound, today's
+output is kept and no decision request is sent. All-irrelevant, all-relevant,
+missing-key, timeout, abort, refusal, malformed, block-cap, and transport
+failures fail closed: no output change and no user-visible message. A partial
+selection gives selected blocks score 1 and the rest 0. Per-call local metadata
+records whether fallback was enabled/attempted, backend, block/request counts,
+outcome, error code, input/output/total/cached tokens, and elapsed time.
 
 The optional `searchTerms` tool argument (a string) is present in the tool
 schemas of `bash`, `search`, `find`, and `ast_grep` only while
 `spotlight.enabled` is true. It lists words expected in relevant output lines,
 in the language of that output (for example `login, auth, JWT, expired, 401`).
-It is used only to build the ranking query and never changes what the tool
-executes. Sessions with Spotlight off keep byte-identical tool schemas (and
-their prompt-cache prefix).
+Fill it in when a result is large and you already know words likely to appear
+in the lines you need; it is used only to build the ranking query and never
+changes what the tool executes. Sessions with Spotlight off keep byte-identical
+tool schemas (and their prompt-cache prefix). Deferred discoverable tools
+advertise the same effective schema through `parametersForSession`, and loaded
+tools read their schema from the live setting, so materialization does not
+change the schema and a session's prompt cache is not invalidated.
 
 The effective trigger is `max(spotlight.minBytes, 2600)` bytes for
 search-type results and `max(spotlight.minBytes, 3900)` bytes for Bash output.
@@ -181,7 +214,15 @@ automatically forced.
 
 Selection has no absolute score cut-off: scores are comparable only within one
 call, so lines are considered in descending rank order, including zero and small
-negative/positive scores. Each per-tool window budget counts the real rendered
+negative/positive scores. For grouped search output, selected content lines
+bring their owning directory/file headings through `searchDependencies`; only
+pagination/skip notices are forced ahead of ranked content, so headings cannot
+crowd out the best-ranked match under a tight budget or longer artifact id.
+HTTP 2xx/3xx status lines in Bash are shaped like ordinary lines, while process
+exit phrases and exit/status codes (negative, <200, 4xx/5xx) remain protected.
+Enumerative requests such as counting or listing every match are skipped as a
+whole without scoring (over-skipping safely keeps today's output), so all-match
+answers are not shaped. Each per-tool window budget counts the real rendered
 text including gap markers. When the budget allows, Bash keeps one line of
 context on each side of a selected line; context is skipped for a line when the
 neighbour group does not fit. Adjacent omitted lines share markers, so marker
@@ -227,9 +268,19 @@ Two local, offline scripts report the comparison used for this change:
 Both scripts are deterministic and write nothing outside stdout. The 12
 fixed verification scenarios live in `scripts/spotlight-scenarios/` with their
 starting state, exact prompts, scripted checks, and replay samples. Run
-`bun scripts/spotlight-replay.ts` to replay every scenario through today's
-output, BM25 without explicit search terms, and BM25 with search terms, with
-known relevant/error-line checks and a 5,000-line shaping timing.
+`bun scripts/spotlight-replay.ts` to replay the fixed set and the separate
+held-out set captured from real tools (`scripts/capture-spotlight-held-out.ts`
+writes `scripts/spotlight-held-out/`) through today's output with Spotlight
+disabled, BM25 without explicit search terms, and BM25 with search terms, with
+known relevant/error-line checks, deterministic command checks, and a
+5,000-line shaping timing. The held-out samples include real grouped search
+headers, a 140-file find tree, real ast_grep 50-match cap output, and real Bash
+executor output; fixed scenarios remain untouched.
+
+`scripts/spotlight-live-runner.ts` is the one-command live off/on runner for
+the fixed scenarios (fresh temp projects/sessions, sequential alternating 3
+runs/arm, provider/login invalid retries, token cap, resume, and paste-ready
+Markdown with gate statuses). See `scripts/spotlight-scenarios/README.md`.
 
 ## Synthetic fake-ranker measurements
 
@@ -245,10 +296,10 @@ alone.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | search | 200 | 0 | 2,441 | 2,441 | 491 |
 | search | 200 | 0.02 | 2,441 | 2,441 | 491 |
-| search | 1000 | 0 | 12,184 | 3,035 | 477 |
-| search | 1000 | 0.02 | 12,184 | 3,035 | 477 |
-| search | 5000 | 0 | 60,944 | 3,024 | 480 |
-| search | 5000 | 0.02 | 60,944 | 3,024 | 480 |
+| search | 1000 | 0 | 12,184 | 3,035 | 485 |
+| search | 1000 | 0.02 | 12,184 | 3,035 | 485 |
+| search | 5000 | 0 | 60,944 | 3,024 | 485 |
+| search | 5000 | 0.02 | 60,944 | 3,024 | 485 |
 | bash | 200 | 0 | 2,072 | 279 | 271 |
 | bash | 200 | 0.02 | 2,072 | 279 | 271 |
 | bash | 1000 | 0 | 10,362 | 280 | 271 |
@@ -266,10 +317,18 @@ improves which lines are present.
 
 When Spotlight is disabled, unconfigured, cancelled, timed out, returns no
 usable scores (including a BM25 no-signal result: no term matches or all scores
-equal), cannot save the artifact, would exceed today's visible size or tokens,
-or (for a fully visible result) would not save at least 100 tokens, the result
-is exactly the existing output path. The disabled path performs no scorer call
-and no output change.
+equal, above the 10,000-candidate bound, or an opt-in decision fallback failure),
+is an enumerative/list-all request, cannot save the artifact, would exceed
+today's visible size or tokens, or (for a fully visible result) would not save
+at least 100 tokens, the result is exactly the existing output path. The
+disabled path performs no scorer call and no output change. Local-only
+`details.meta.spotlight` records the shaped/skipped outcome, distinct skip
+reason (`disabled`, `too-small`, `no-match`, `all-protected`, `no-saving`,
+`artifact-failure`, `aborted`, `not-eligible`, `scorer-error`,
+`candidate-bound`, `enumerative-request`, `decision-cap`, `decision-no-match`,
+`decision-all-relevant`, `decision-failed`), effective scorer/URL-configured
+proof fields, and decision-fallback diagnostics when available; it is never
+model-visible.
 
 ## Attribution
 

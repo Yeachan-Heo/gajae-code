@@ -1,0 +1,244 @@
+/**
+ * Captures held-out Spotlight replay samples from the real SearchTool,
+ * FindTool, AstGrepTool and Bash executor outputs. Fixed scenarios in
+ * scripts/spotlight-scenarios/ are never modified or regenerated here.
+ *
+ * Run: bun scripts/capture-spotlight-held-out.ts
+ */
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import type { AgentToolResult } from "@gajae-code/agent-core";
+import { Settings } from "../packages/coding-agent/src/config/settings";
+import { executeBash } from "../packages/coding-agent/src/exec/bash-executor";
+import { AstGrepTool } from "../packages/coding-agent/src/tools/ast-grep";
+import { FindTool } from "../packages/coding-agent/src/tools/find";
+import { SearchTool } from "../packages/coding-agent/src/tools/search";
+import type { ToolSession } from "../packages/coding-agent/src/tools";
+import { createReadonlySessionManager, SessionManager } from "../packages/coding-agent/src/session/session-manager";
+
+const OUT_DIR = path.join(path.dirname(new URL(import.meta.url).pathname), "spotlight-held-out");
+
+function textOf(result: AgentToolResult): string {
+	return result.content
+		.filter((block): block is { type: "text"; text: string } => block.type === "text")
+		.map(block => block.text)
+		.join("\n");
+}
+
+function makeSession(cwd: string): ToolSession {
+	return {
+		cwd,
+		hasUI: false,
+		getSessionFile: () => null,
+		getSessionSpawns: () => "*",
+		settings: Settings.isolated({ "spotlight.enabled": false, "search.contextBefore": 0, "search.contextAfter": 0 }),
+	};
+}
+
+async function writeFixture(root: string, relativePath: string, text: string): Promise<void> {
+	const target = path.join(root, relativePath);
+	await fs.mkdir(path.dirname(target), { recursive: true });
+	await Bun.write(target, text);
+}
+
+async function captureSearch(root: string): Promise<void> {
+	const searchRoot = path.join(root, "search-fixture");
+	const directories = ["auth", "billing", "billing/invoice", "billing/payment", "ui", "ui/table", "api", "api/admin"];
+	for (const directory of directories) {
+		for (const file of ["handlers.ts", "service.ts", "controller.ts"]) {
+			const lines = Array.from({ length: 2 }, (_, i) => `export function handle${directory.replace(/\W/g, "")}${file.replace(/\./g, "")}${i}() { return ${i}; }`);
+			await writeFixture(searchRoot, path.join("src", directory, file), `${lines.join("\n")}\n`);
+		}
+	}
+	await writeFixture(
+		searchRoot,
+		"src/auth/handlers.ts",
+		"export function handleAuth0() { return 0; }\nexport function handleLoginFailure(input: LoginInput): FailureResult {\n\treturn fail(input);\n}\n",
+	);
+	const session = makeSession(searchRoot);
+	const tool = new SearchTool(session);
+	const result = await tool.execute(
+		"heldout-search",
+		{ pattern: "export function handle", paths: ["src"], gitignore: false, timeout: 30 },
+		undefined,
+		undefined,
+		undefined,
+	);
+	const text = textOf(result);
+	const sample = {
+		id: 101,
+		slug: "heldout-search-grouped",
+		title: "Captured real SearchTool grouped output with directory/file headers",
+		startingState: { files: {} },
+		prompts: ["Find the definition of handleLoginFailure in src/ and report the file and line number."],
+		checks: [{ kind: "answerContainsAllGroups", groups: [["src/auth/handlers.ts"], ["handleLoginFailure"]], caseInsensitive: true }],
+		replay: {
+			toolKind: "search",
+			output: { kind: "rawText", text },
+			task: "Find the definition of handleLoginFailure in src/ and report the file and line number.",
+			recentTask: "Find the definition of handleLoginFailure in src/ and report the file and line number.",
+			intent: "find handleLoginFailure definition",
+			searchTerms: "handleLoginFailure LoginInput FailureResult auth handlers.ts definition export function",
+			knownRelevantLines: ["export function handleLoginFailure(input: LoginInput): FailureResult {"],
+			knownErrorLines: [],
+		},
+	};
+	await Bun.write(path.join(OUT_DIR, `${sample.slug}.json`), `${JSON.stringify(sample, null, 2)}\n`);
+	console.log(`search bytes=${Buffer.byteLength(text, "utf8")} lines=${text.split("\n").length}`);
+}
+
+async function captureFind(root: string): Promise<void> {
+	const findRoot = path.join(root, "find-fixture");
+	for (let i = 0; i < 140; i++) {
+		const directory = `packages/pkg-${String(i).padStart(3, "0")}/src`;
+		await writeFixture(findRoot, `${directory}/module-${String(i).padStart(3, "0")}.ts`, `export const value = ${i};\n`);
+	}
+	await writeFixture(findRoot, "packages/auth-core/src/login-session.ts", "export const loginSession = true;\n");
+	const baseSeconds = Math.floor(Date.now() / 1000) - 10_000;
+	let mtimeIndex = 0;
+	for (let i = 0; i < 140; i++) {
+		const file = path.join(findRoot, `packages/pkg-${String(i).padStart(3, "0")}/src/module-${String(i).padStart(3, "0")}.ts`);
+		const time = new Date((baseSeconds + mtimeIndex++) * 1000);
+		await fs.utimes(file, time, time);
+	}
+	const midTime = new Date((baseSeconds + 70) * 1000 + 500);
+	await fs.utimes(path.join(findRoot, "packages/auth-core/src/login-session.ts"), midTime, midTime);
+	const session = makeSession(findRoot);
+	const tool = new FindTool(session);
+	const result = await tool.execute(
+		"heldout-find",
+		{ paths: ["packages/**/*.ts"], gitignore: false, limit: 1000, timeout: 30 },
+		undefined,
+		undefined,
+		undefined,
+	);
+	const text = textOf(result);
+	const sample = {
+		id: 102,
+		slug: "heldout-find-captured",
+		title: "Captured real FindTool output from a 140-file package tree",
+		startingState: { files: {} },
+		prompts: ["Locate src/login-session.ts under packages/ and report the full path."],
+		checks: [{ kind: "answerContainsAllGroups", groups: [["packages/auth-core/src/login-session.ts"]], caseInsensitive: true }],
+		replay: {
+			toolKind: "find",
+			output: { kind: "rawText", text },
+			task: "Locate src/login-session.ts under packages/ and report the full path.",
+			recentTask: "Locate src/login-session.ts under packages/ and report the full path.",
+			intent: "find login session file",
+			searchTerms: "auth-core login-session.ts login session auth",
+			knownRelevantLines: ["packages/auth-core/src/login-session.ts"],
+			knownErrorLines: [],
+		},
+	};
+	await Bun.write(path.join(OUT_DIR, `${sample.slug}.json`), `${JSON.stringify(sample, null, 2)}\n`);
+	console.log(`find bytes=${Buffer.byteLength(text, "utf8")} lines=${text.split("\n").length}`);
+}
+
+async function captureAstGrep(root: string): Promise<void> {
+	const astRoot = path.join(root, "ast-fixture");
+	for (let i = 0; i < 70; i++) {
+		const directory = `src/modules/module-${String(i).padStart(3, "0")}`;
+		const calls = Array.from({ length: 3 }, (_, j) => `const r${j} = verifyToken(token${j});`).join("\n");
+		await writeFixture(
+			astRoot,
+			`${directory}/call-${String(i).padStart(3, "0")}.ts`,
+			`const token = input();\n${calls}\n`,
+		);
+	}
+	await writeFixture(
+		astRoot,
+		"src/auth/login.ts",
+		"const token = readToken();\nconst verified = verifyToken(token);\nif (verified.expired) {\n\treturn handleExpiredToken(401);\n}\n",
+	);
+	const session = makeSession(astRoot);
+	const tool = new AstGrepTool(session);
+	const result = await tool.execute(
+		"heldout-ast",
+		{ pat: "verifyToken($$$ARGS)", paths: ["src"] },
+		undefined,
+		undefined,
+		undefined,
+	);
+	const text = textOf(result);
+	const sample = {
+		id: 103,
+		slug: "heldout-ast-grep-capped",
+		title: "Captured real AstGrepTool output at its 50-match cap",
+		startingState: { files: {} },
+		prompts: ["Find call sites of verifyToken in src/ and identify the one in src/auth/login.ts."],
+		checks: [
+			{
+				kind: "answerContainsAllGroups",
+				groups: [["src/auth/login.ts"], ["verifyToken"]],
+				caseInsensitive: true,
+			},
+		],
+		replay: {
+			toolKind: "ast_grep",
+			output: { kind: "rawText", text },
+			task: "Find call sites of verifyToken in src/ and identify the one in src/auth/login.ts.",
+			recentTask: "Find call sites of verifyToken in src/ and identify the one in src/auth/login.ts.",
+			intent: "find verifyToken call sites",
+			searchTerms: "verifyToken login.ts auth expired 401 token",
+			knownRelevantLines: ["verifyToken(token)"],
+			knownErrorLines: [],
+		},
+	};
+	await Bun.write(path.join(OUT_DIR, `${sample.slug}.json`), `${JSON.stringify(sample, null, 2)}\n`);
+	console.log(`ast_grep bytes=${Buffer.byteLength(text, "utf8")} lines=${text.split("\n").length}`);
+}
+
+async function captureBash(): Promise<void> {
+	const command = `for i in $(seq 1 320); do if [ "$i" = "133" ]; then echo "$i STARTUP config max_connections=256"; elif [ "$i" = "279" ]; then echo "$i SHUTDOWN stats processed_requests=48213"; else echo "$i INFO request ok latency=8ms"; fi; done`;
+	const settings = Settings.isolated({
+		"spotlight.enabled": false,
+		"tools.bashOutputTailBytes": 200_000,
+		"tools.bashOutputHeadBytes": 0,
+	});
+	const result = await executeBash(command, {
+		settings,
+		spillThreshold: 400_000,
+		headBytes: 0,
+		oneShot: true,
+		disableShellSnapshot: true,
+		timeout: 15_000,
+	});
+	const text = result.output.endsWith("\n") ? result.output : `${result.output}\n`;
+	const sample = {
+		id: 104,
+		slug: "heldout-bash-log",
+		title: "Captured real Bash executor output for a two-value log",
+		startingState: { files: {} },
+		prompts: ["Report the configured max_connections value and the processed_requests total."],
+		checks: [{ kind: "answerContainsAllGroups", groups: [["256"], ["48213"]], caseInsensitive: false }],
+		replay: {
+			toolKind: "bash",
+			output: { kind: "rawText", text },
+			task: "Report the configured max_connections value and the processed_requests total.",
+			recentTask: "Report the configured max_connections value and the processed_requests total.",
+			intent: "read config and stats values",
+			searchTerms: "max_connections processed_requests STARTUP SHUTDOWN config stats",
+			knownRelevantLines: ["133 STARTUP config max_connections=256", "279 SHUTDOWN stats processed_requests=48213"],
+			knownErrorLines: [],
+		},
+	};
+	await Bun.write(path.join(OUT_DIR, `${sample.slug}.json`), `${JSON.stringify(sample, null, 2)}\n`);
+	console.log(`bash bytes=${Buffer.byteLength(text, "utf8")} lines=${text.split("\n").length}`);
+}
+
+async function main(): Promise<void> {
+	await fs.mkdir(OUT_DIR, { recursive: true });
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-spotlight-heldout-"));
+	try {
+		await captureSearch(root);
+		await captureFind(root);
+		await captureAstGrep(root);
+		await captureBash();
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+}
+
+await main();

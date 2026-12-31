@@ -10,6 +10,9 @@
  *
  * Run: bun scripts/spotlight-replay.ts
  */
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { AgentTool, AgentToolContext, AgentToolResult } from "@gajae-code/agent-core";
 import { estimateTextTokensHeuristic } from "@gajae-code/agent-core/compaction";
 import { Settings } from "../packages/coding-agent/src/config/settings";
@@ -28,10 +31,13 @@ import {
 import {
 	loadScenarios,
 	materializeLines,
+	materializeStartingState,
 	replayOutputLines,
 	type Scenario,
 	type ScenarioReplay,
 } from "./spotlight-scenarios-lib";
+
+const HELD_OUT_DIR = path.join(path.dirname(new URL(import.meta.url).pathname), "spotlight-held-out");
 
 interface ArmResult {
 	arm: "intent-only" | "search-terms";
@@ -66,7 +72,7 @@ function sourceTextForOutput(toolKind: ScenarioReplay["toolKind"], lines: readon
 }
 
 async function todaySearchType(toolName: string, sourceText: string): Promise<string> {
-	const settings = Settings.isolated();
+	const settings = Settings.isolated({ "spotlight.enabled": false });
 	const manager = SessionManager.inMemory();
 	const tool = {
 		name: toolName,
@@ -83,7 +89,7 @@ async function todaySearchType(toolName: string, sourceText: string): Promise<st
 }
 
 async function todayBash(sourceText: string): Promise<{ text: string; truncated: boolean }> {
-	const settings = Settings.isolated();
+	const settings = Settings.isolated({ "spotlight.enabled": false });
 	const sink = new OutputSink({
 		spillThreshold: resolveBashOutputSinkTailBytes(settings),
 		headBytes: resolveBashOutputSinkHeadBytes(settings),
@@ -136,7 +142,7 @@ async function runArm(
 		toolKind: scenario.replay.toolKind === "bash" ? "bash" : "search",
 		context: contextFor(scenario, searchTerms),
 		scorer,
-		artifact: { save: async () => `replay-${scenario.slug}-${arm}` },
+		artifact: { save: async () => `replay-${scenario.id}-${arm === "search-terms" ? "t" : "i"}` },
 	});
 	const visible = shaped ? shaped.text : baselineText;
 	const relevant = relevantLines(scenario, outputLines);
@@ -160,7 +166,10 @@ async function runArm(
 
 async function replayScenario(scenario: Scenario): Promise<ScenarioResult> {
 	const outputLines = replayOutputLines(scenario);
-	const sourceText = sourceTextForOutput(scenario.replay.toolKind, outputLines);
+	const sourceText =
+		scenario.replay.output.kind === "rawText"
+			? scenario.replay.output.text
+			: sourceTextForOutput(scenario.replay.toolKind, outputLines);
 	let baselineText: string;
 	let baselineTruncated = false;
 	if (scenario.replay.toolKind === "bash") {
@@ -246,12 +255,38 @@ function summarize(results: readonly ScenarioResult[], arm: ArmResult["arm"]): s
 	return `arm=${arm} todayTokens=${todayTokens} afterTokens=${afterTokens} delta=${delta.toFixed(2)}% relevantKeptAfter=${relevantAfter} relevantKeptToday=${relevantToday} errorLinesLost=${errorLost} shaped=${shapedCount}/${results.length}`;
 }
 
-async function main(): Promise<void> {
-	const scenarios = await loadScenarios();
-	if (scenarios.length !== 12) throw new Error(`expected 12 scenarios, found ${scenarios.length}`);
-	const results: ScenarioResult[] = [];
-	for (const scenario of scenarios) results.push(await replayScenario(scenario));
+async function runCommandChecks(scenarios: readonly Scenario[]): Promise<{ passed: number; total: number; failures: string[] }> {
+	let passed = 0;
+	let total = 0;
+	const failures: string[] = [];
+	for (const scenario of scenarios) {
+		const deterministic = scenario.checks.filter(check => check.kind === "command" || check.kind === "fileContains");
+		if (deterministic.length === 0) continue;
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-replay-check-"));
+		try {
+			await materializeStartingState(scenario, root);
+			for (const check of deterministic) {
+				total++;
+				if (check.kind === "command" && check.command) {
+					const child = Bun.spawn(["bash", "-lc", check.command], { cwd: root, stdout: "pipe", stderr: "pipe" });
+					const exitCode = await child.exited;
+					if (exitCode === 0) passed++;
+					else failures.push(`${scenario.slug} command exit=${exitCode}`);
+				} else if (check.kind === "fileContains" && check.path && check.text !== undefined) {
+					const text = await Bun.file(path.join(root, check.path)).text();
+					if (text.includes(check.text)) passed++;
+					else failures.push(`${scenario.slug} fileContains ${check.path}`);
+				}
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}
+	return { passed, total, failures };
+}
 
+function printTable(label: string, results: readonly ScenarioResult[]): void {
+	console.log(`=== ${label} ===`);
 	console.log("| # | Scenario | Tool | Arm | Today tok | After tok | Delta | Relevant kept (today→after) | Error lost | Shaped |");
 	console.log("| ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |");
 	for (const result of results) {
@@ -277,12 +312,33 @@ async function main(): Promise<void> {
 			);
 		}
 	}
-	const scenariosOneToEleven = results.filter(result => result.scenario.id <= 11);
 	console.log("");
-	console.log(summarize(results, "intent-only"));
-	console.log(summarize(results, "search-terms"));
-	console.log(`1-11 ${summarize(scenariosOneToEleven, "intent-only")}`);
-	console.log(`1-11 ${summarize(scenariosOneToEleven, "search-terms")}`);
+	console.log(`${label} ${summarize(results, "intent-only")}`);
+	console.log(`${label} ${summarize(results, "search-terms")}`);
+	console.log("");
+}
+
+async function main(): Promise<void> {
+	const fixed = await loadScenarios();
+	if (fixed.length !== 12) throw new Error(`expected 12 fixed scenarios, found ${fixed.length}`);
+	const heldOut = await loadScenarios(HELD_OUT_DIR);
+	if (heldOut.length === 0) throw new Error("expected held-out captured samples");
+	const fixedResults: ScenarioResult[] = [];
+	for (const scenario of fixed) fixedResults.push(await replayScenario(scenario));
+	const heldOutResults: ScenarioResult[] = [];
+	for (const scenario of heldOut) heldOutResults.push(await replayScenario(scenario));
+
+	printTable("fixed", fixedResults);
+	printTable("held-out", heldOutResults);
+	const fixedOneToEleven = fixedResults.filter(result => result.scenario.id <= 11);
+	console.log(`fixed 1-11 ${summarize(fixedOneToEleven, "intent-only")}`);
+	console.log(`fixed 1-11 ${summarize(fixedOneToEleven, "search-terms")}`);
+	const commandChecks = await runCommandChecks(fixed);
+	if (commandChecks.total > 0) {
+		console.log(
+			`command-checks on untouched starting state: ${commandChecks.passed}/${commandChecks.total} passed; final-state checks require agent edits, so baseline failures are expected (${commandChecks.failures.join("; ") || "none"}); the live runner evaluates them after each run`,
+		);
+	}
 	const performanceResult = await benchmarkShaping();
 	console.log(
 		`5000-line shaping: lines=${performanceResult.lines} p50=${performanceResult.p50.toFixed(2)}ms p95=${performanceResult.p95.toFixed(2)}ms`,

@@ -53,6 +53,7 @@ import {
 } from "../session/recoverable-patch";
 import { getSessionMessageEntryId } from "../session/session-manager";
 import { executeLocalHeadlessBuiltinSlashCommand } from "../slash-commands/builtin-registry";
+import { resolveSpotlightConfig, resolveSpotlightDecisionConfig } from "../spotlight/config";
 import { extractLeadingCdCwd } from "../tools/bash";
 import type { AudioFileReference } from "../utils/audio";
 import { initializeExtensions } from "./runtime-init";
@@ -1049,6 +1050,21 @@ function isFilesystemToolTarget(value: string): boolean {
  */
 export async function runPrintMode(session: AgentSession, options: PrintModeOptions): Promise<void> {
 	const { mode, messages = [], initialMessage, initialImages, initialVideos, initialAudios } = options;
+	// Record the effective Spotlight configuration in the session log before any tool runs.
+	if (session.settings && typeof session.sessionManager.appendCustomEntry === "function") {
+		const spotlightConfig = resolveSpotlightConfig(session.settings);
+		session.sessionManager.appendCustomEntry("spotlight-state", {
+			version: 1,
+			enabled: spotlightConfig !== undefined,
+			...(spotlightConfig
+				? {
+						scorer: spotlightConfig.url === undefined ? "bm25" : "http",
+						urlConfigured: spotlightConfig.url !== undefined,
+					}
+				: { urlConfigured: false }),
+			decisionFallbackEnabled: resolveSpotlightDecisionConfig(session.settings) !== undefined,
+		});
+	}
 	// Capture the operator's destination provenance before any workspace activity.
 	const recoverableDestination = captureRecoveryDestination();
 	const stdout = createPrintStdoutOwner();

@@ -1,0 +1,40 @@
+{
+  "id": 101,
+  "slug": "heldout-search-grouped",
+  "title": "Captured real SearchTool grouped output with directory/file headers",
+  "startingState": {
+    "files": {}
+  },
+  "prompts": [
+    "Find the definition of handleLoginFailure in src/ and report the file and line number."
+  ],
+  "checks": [
+    {
+      "kind": "answerContainsAllGroups",
+      "groups": [
+        [
+          "src/auth/handlers.ts"
+        ],
+        [
+          "handleLoginFailure"
+        ]
+      ],
+      "caseInsensitive": true
+    }
+  ],
+  "replay": {
+    "toolKind": "search",
+    "output": {
+      "kind": "rawText",
+      "text": "<untrusted-content>\n# src/api/admin/\n## controller.ts\n*1|export function handleapiadmincontrollerts0() { return 0; }\n*2|export function handleapiadmincontrollerts1() { return 1; }\n## handlers.ts\n*1|export function handleapiadminhandlersts0() { return 0; }\n*2|export function handleapiadminhandlersts1() { return 1; }\n## service.ts\n*1|export function handleapiadminservicets0() { return 0; }\n*2|export function handleapiadminservicets1() { return 1; }\n\n# src/api/\n## controller.ts\n*1|export function handleapicontrollerts0() { return 0; }\n*2|export function handleapicontrollerts1() { return 1; }\n## handlers.ts\n*1|export function handleapihandlersts0() { return 0; }\n*2|export function handleapihandlersts1() { return 1; }\n## service.ts\n*1|export function handleapiservicets0() { return 0; }\n*2|export function handleapiservicets1() { return 1; }\n\n# src/auth/\n## controller.ts\n*1|export function handleauthcontrollerts0() { return 0; }\n*2|export function handleauthcontrollerts1() { return 1; }\n## handlers.ts\n*1|export function handleAuth0() { return 0; }\n*2|export function handleLoginFailure(input: LoginInput): FailureResult {\n## service.ts\n*1|export function handleauthservicets0() { return 0; }\n*2|export function handleauthservicets1() { return 1; }\n\n# src/billing/\n## controller.ts\n*1|export function handlebillingcontrollerts0() { return 0; }\n*2|export function handlebillingcontrollerts1() { return 1; }\n## handlers.ts\n*1|export function handlebillinghandlersts0() { return 0; }\n*2|export function handlebillinghandlersts1() { return 1; }\n## service.ts\n*1|export function handlebillingservicets0() { return 0; }\n*2|export function handlebillingservicets1() { return 1; }\n\n# src/billing/invoice/\n## controller.ts\n*1|export function handlebillinginvoicecontrollerts0() { return 0; }\n*2|export function handlebillinginvoicecontrollerts1() { return 1; }\n## handlers.ts\n*1|export function handlebillinginvoicehandlersts0() { return 0; }\n*2|export function handlebillinginvoicehandlersts1() { return 1; }\n## service.ts\n*1|export function handlebillinginvoiceservicets0() { return 0; }\n*2|export function handlebillinginvoiceservicets1() { return 1; }\n\n# src/billing/payment/\n## controller.ts\n*1|export function handlebillingpaymentcontrollerts0() { return 0; }\n*2|export function handlebillingpaymentcontrollerts1() { return 1; }\n## handlers.ts\n*1|export function handlebillingpaymenthandlersts0() { return 0; }\n*2|export function handlebillingpaymenthandlersts1() { return 1; }\n## service.ts\n*1|export function handlebillingpaymentservicets0() { return 0; }\n*2|export function handlebillingpaymentservicets1() { return 1; }\n\n# src/ui/\n## controller.ts\n*1|export function handleuicontrollerts0() { return 0; }\n*2|export function handleuicontrollerts1() { return 1; }\n## handlers.ts\n*1|export function handleuihandlersts0() { return 0; }\n*2|export function handleuihandlersts1() { return 1; }\n\nShowing files 1-20 of 24. Use skip=20 for the next page, or narrow paths/pattern.\n</untrusted-content>"
+    },
+    "task": "Find the definition of handleLoginFailure in src/ and report the file and line number.",
+    "recentTask": "Find the definition of handleLoginFailure in src/ and report the file and line number.",
+    "intent": "find handleLoginFailure definition",
+    "searchTerms": "handleLoginFailure LoginInput FailureResult auth handlers.ts definition export function",
+    "knownRelevantLines": [
+      "export function handleLoginFailure(input: LoginInput): FailureResult {"
+    ],
+    "knownErrorLines": []
+  }
+}

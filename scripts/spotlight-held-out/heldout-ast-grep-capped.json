@@ -1,0 +1,40 @@
+{
+  "id": 103,
+  "slug": "heldout-ast-grep-capped",
+  "title": "Captured real AstGrepTool output at its 50-match cap",
+  "startingState": {
+    "files": {}
+  },
+  "prompts": [
+    "Find call sites of verifyToken in src/ and identify the one in src/auth/login.ts."
+  ],
+  "checks": [
+    {
+      "kind": "answerContainsAllGroups",
+      "groups": [
+        [
+          "src/auth/login.ts"
+        ],
+        [
+          "verifyToken"
+        ]
+      ],
+      "caseInsensitive": true
+    }
+  ],
+  "replay": {
+    "toolKind": "ast_grep",
+    "output": {
+      "kind": "rawText",
+      "text": "<untrusted-content>\n# src/auth/\n## login.ts\n*2|verifyToken(token)\n  meta: ARGS=[token]\n\n# src/modules/module-000/\n## call-000.ts\n*2|verifyToken(token0)\n  meta: ARGS=[token0]\n*3|verifyToken(token1)\n  meta: ARGS=[token1]\n*4|verifyToken(token2)\n  meta: ARGS=[token2]\n\n# src/modules/module-001/\n## call-001.ts\n*2|verifyToken(token0)\n  meta: ARGS=[token0]\n*3|verifyToken(token1)\n  meta: ARGS=[token1]\n*4|verifyToken(token2)\n  meta: ARGS=[token2]\n\n# src/modules/module-002/\n## call-002.ts\n*2|verifyToken(token0)\n  meta: ARGS=[token0]\n*3|verifyToken(token1)\n  meta: ARGS=[token1]\n*4|verifyToken(token2)\n  meta: ARGS=[token2]\n\n# src/modules/module-003/\n## call-003.ts\n*2|verifyToken(token0)\n  meta: ARGS=[token0]\n*3|verifyToken(token1)\n  meta: ARGS=[token1]\n*4|verifyToken(token2)\n  meta: ARGS=[token2]\n\n# src/modules/module-004/\n## call-004.ts\n*2|verifyToken(token0)\n  meta: ARGS=[token0]\n*3|verifyToken(token1)\n  meta: ARGS=[token1]\n*4|verifyToken(token2)\n  meta: ARGS=[token2]\n\n# src/modules/module-005/\n## call-005.ts\n*2|verifyToken(token0)\n  meta: ARGS=[token0]\n*3|verifyToken(token1)\n  meta: ARGS=[token1]\n*4|verifyToken(token2)\n  meta: ARGS=[token2]\n\n# src/modules/module-006/\n## call-006.ts\n*2|verifyToken(token0)\n  meta: ARGS=[token0]\n*3|verifyToken(token1)\n  meta: ARGS=[token1]\n*4|verifyToken(token2)\n  meta: ARGS=[token2]\n\n# src/modules/module-007/\n## call-007.ts\n*2|verifyToken(token0)\n  meta: ARGS=[token0]\n*3|verifyToken(token1)\n  meta: ARGS=[token1]\n*4|verifyToken(token2)\n  meta: ARGS=[token2]\n\n# src/modules/module-008/\n## call-008.ts\n*2|verifyToken(token0)\n  meta: ARGS=[token0]\n*3|verifyToken(token1)\n  meta: ARGS=[token1]\n*4|verifyToken(token2)\n  meta: ARGS=[token2]\n\n# src/modules/module-009/\n## call-009.ts\n*2|verifyToken(token0)\n  meta: ARGS=[token0]\n*3|verifyToken(token1)\n  meta: ARGS=[token1]\n*4|verifyToken(token2)\n  meta: ARGS=[token2]\n\n# src/modules/module-010/\n## call-010.ts\n*2|verifyToken(token0)\n  meta: ARGS=[token0]\n*3|verifyToken(token1)\n  meta: ARGS=[token1]\n*4|verifyToken(token2)\n  meta: ARGS=[token2]\n\n# src/modules/module-011/\n## call-011.ts\n*2|verifyToken(token0)\n  meta: ARGS=[token0]\n*3|verifyToken(token1)\n  meta: ARGS=[token1]\n*4|verifyToken(token2)\n  meta: ARGS=[token2]\n\n# src/modules/module-012/\n## call-012.ts\n*2|verifyToken(token0)\n  meta: ARGS=[token0]\n*3|verifyToken(token1)\n  meta: ARGS=[token1]\n*4|verifyToken(token2)\n  meta: ARGS=[token2]\n\n# src/modules/module-013/\n## call-013.ts\n*2|verifyToken(token0)\n  meta: ARGS=[token0]\n*3|verifyToken(token1)\n  meta: ARGS=[token1]\n*4|verifyToken(token2)\n  meta: ARGS=[token2]\n\n# src/modules/module-014/\n## call-014.ts\n*2|verifyToken(token0)\n  meta: ARGS=[token0]\n*3|verifyToken(token1)\n  meta: ARGS=[token1]\n*4|verifyToken(token2)\n  meta: ARGS=[token2]\n\n# src/modules/module-015/\n## call-015.ts\n*2|verifyToken(token0)\n  meta: ARGS=[token0]\n*3|verifyToken(token1)\n  meta: ARGS=[token1]\n*4|verifyToken(token2)\n  meta: ARGS=[token2]\n\n# src/modules/module-016/\n## call-016.ts\n*2|verifyToken(token0)\n  meta: ARGS=[token0]\n\nResult limit reached; narrow paths or increase limit.\n</untrusted-content>"
+    },
+    "task": "Find call sites of verifyToken in src/ and identify the one in src/auth/login.ts.",
+    "recentTask": "Find call sites of verifyToken in src/ and identify the one in src/auth/login.ts.",
+    "intent": "find verifyToken call sites",
+    "searchTerms": "verifyToken login.ts auth expired 401 token",
+    "knownRelevantLines": [
+      "verifyToken(token)"
+    ],
+    "knownErrorLines": []
+  }
+}
