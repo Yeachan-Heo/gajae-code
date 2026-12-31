@@ -2,6 +2,7 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { NativeExactFileIdentity, NativeExactUnlinkResult } from "@gajae-code/natives";
 import { type InheritedLaunchBinding, isInheritedLaunchBinding } from "../inherited-context";
@@ -6417,6 +6418,18 @@ async function signalVerifiedSession(
 		if (!proof) return observeProcessIncarnation(record.pid).status === "absent";
 		if (processIncarnation(record.pid) !== proof.incarnation)
 			return observeProcessIncarnation(record.pid).status === "absent";
+		const signalNumber = os.constants.signals[signal];
+		if (signalNumber === undefined) return false;
+		if (process.platform === "linux" || process.platform === "win32") {
+			// Bind delivery to the verified OS incarnation where the platform supports
+			// it (pidfd on Linux, process handle on Windows) so a later pid reuse cannot
+			// redirect the signal to another process.
+			const reference = nativeLifecycle().Process.fromPid(record.pid);
+			if (!reference) return observeProcessIncarnation(record.pid).status === "absent";
+			if (reference.incarnation !== proof.incarnation) return false;
+			if (reference.signalRoot(signalNumber)) return true;
+			return observeProcessIncarnation(record.pid).status === "absent";
+		}
 		process.kill(record.pid, signal);
 		return true;
 	} catch {

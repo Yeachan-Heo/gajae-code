@@ -1,7 +1,9 @@
 import { expect, type Mock, spyOn, test } from "bun:test";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
+import * as native from "@gajae-code/natives";
 import { Broker } from "../src/sdk/broker/broker";
 import { endpointIncarnation } from "../src/sdk/broker/endpoint-authority";
 import { getBrokerIdentityKey } from "../src/sdk/broker/identity";
@@ -822,6 +824,11 @@ async function runIncarnationChangeDuringMarkerRead(signal: "SIGTERM" | "SIGKILL
 			}
 			return realProcessKill(candidate, delivered);
 		});
+		const signalRootSpy = spyOn(native.Process.prototype, "signalRoot").mockImplementation((delivered: number) => {
+			if (delivered === os.constants.signals.SIGTERM) signals.push("SIGTERM");
+			else if (delivered === os.constants.signals.SIGKILL) signals.push("SIGKILL");
+			return true;
+		});
 		try {
 			const response = await broker.handleRequest("session.close", { sessionId }, `incarnation-race-${signal}`);
 			if (signal === "SIGTERM") {
@@ -832,6 +839,7 @@ async function runIncarnationChangeDuringMarkerRead(signal: "SIGTERM" | "SIGKILL
 				expect(response).toMatchObject({ ok: false, error: { code: "terminal_uncertain" } });
 			}
 		} finally {
+			signalRootSpy.mockRestore();
 			kill.mockRestore();
 			requestSpy.mockRestore();
 			openSpy.mockRestore();
