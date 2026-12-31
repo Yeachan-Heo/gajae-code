@@ -1,6 +1,12 @@
 import * as os from "node:os";
 import * as path from "node:path";
-import { canonicalEnvKey, projectEnvSnapshot, startupProjectEnvModes } from "@gajae-code/utils/env-file";
+import {
+	canonicalEnvKey,
+	type ProjectEnvSnapshot,
+	projectEnvSnapshot,
+	startupProjectEnvModes,
+} from "@gajae-code/utils/env-file";
+import { exportedEnvValue } from "@gajae-code/utils/exported-env";
 
 const runtimeVariables = new Set([
 	"PATH",
@@ -80,13 +86,20 @@ const sharedRoots = [
 	"XDG_CACHE_HOME",
 ] as const;
 
+const agentProfileVariables = ["GJC_CODING_AGENT_DIR", "PI_CODING_AGENT_DIR"] as const;
+const configRootVariables = ["GJC_CONFIG_DIR", "PI_CONFIG_DIR"] as const;
+const guardedDesktopVariables = [...agentProfileVariables, ...configRootVariables] as const;
+const configRootVariableSet = new Set<string>(configRootVariables);
+const agentProfileVariableSet = new Set<string>(agentProfileVariables);
+const SKIP_PROJECT_SETTINGS_ENV = "GJC_SKIP_PROJECT_SETTINGS";
+
 /**
  * The configuration directory name under HOME, as the terminal resolves it: `GJC_CONFIG_DIR`, then
  * `PI_CONFIG_DIR`, then `.gjc`; a name that climbs out of HOME (`..`) is ignored. `./` keeps a
  * leading separator from absorbing `..`, so rooted escapes such as `/../../tmp` are rejected.
  */
 function configDirName(roots: ReadonlyArray<readonly [string, string | undefined]>): string {
-	for (const key of ["GJC_CONFIG_DIR", "PI_CONFIG_DIR"]) {
+	for (const key of configRootVariables) {
 		const value = roots.find(([name]) => name === key)?.[1]?.trim();
 		if (value && !path.normalize(`./${value}`).split(/[\\/]/).includes("..")) return value;
 	}
@@ -107,15 +120,66 @@ const desktopOnlyVariables = [
 /** Recorded before environment preparation scrubs the mode variables project dotenv selection uses. */
 const projectEnvModesAtStartup = startupProjectEnvModes();
 
+function projectEnvironmentSnapshot(environment: Record<string, string | undefined>): ProjectEnvSnapshot {
+	return projectEnvSnapshot(process.cwd(), { startupEnv: { ...environment, ...projectEnvModesAtStartup } });
+}
+
+/**
+ * The terminal's launcher-provenance exception for an isolated session: an inherited
+ * agent profile survives a conflicting project dotenv declaration only when the launch
+ * environment itself exported both the isolation marker and that profile.
+ */
+function inheritedIsolatedProfile(name: string, value: string): boolean {
+	if (!agentProfileVariableSet.has(name)) return false;
+	if (exportedEnvValue(SKIP_PROJECT_SETTINGS_ENV) !== "1") return false;
+	return exportedEnvValue(name) === value;
+}
+
+/** Resolve a desktop configuration variable only when the project dotenv did not supply it. */
+function trustedEnvironmentValue(
+	name: string,
+	environment: Record<string, string | undefined>,
+	project: ProjectEnvSnapshot,
+): string | undefined {
+	const raw = environment[name];
+	if (raw === undefined) return undefined;
+	const key = canonicalEnvKey(name);
+	const declared = project.values[key];
+	if (declared !== undefined && (project.dynamic.has(key) || declared === raw)) {
+		if (inheritedIsolatedProfile(name, raw)) return raw;
+		return undefined;
+	}
+	return raw;
+}
+
+/**
+ * A development launcher passes Bun's dotenv-loaded environment to its children. Drop the
+ * configuration selections that a project dotenv supplied, so they cannot arrive as if
+ * they were exported by the operator.
+ */
+export function withoutProjectDotenvOverrides(
+	environment: Record<string, string | undefined>,
+): Record<string, string | undefined> {
+	const project = projectEnvironmentSnapshot(environment);
+	const result = { ...environment };
+	for (const key of guardedDesktopVariables) {
+		if (trustedEnvironmentValue(key, environment, project) === undefined) delete result[key];
+	}
+	if (operatorSessionOwnership(environment, project) === undefined) delete result.GJC_SESSION_OWNERSHIP;
+	return result;
+}
+
 /** The operator-supplied ownership override, or none when a project dotenv supplied it. */
-function operatorSessionOwnership(environment: Record<string, string | undefined>): string | undefined {
+function operatorSessionOwnership(
+	environment: Record<string, string | undefined>,
+	project: ProjectEnvSnapshot,
+): string | undefined {
 	const raw = environment.GJC_SESSION_OWNERSHIP;
 	if (raw === undefined || raw.trim() === "") return undefined;
-	const snapshot = projectEnvSnapshot(process.cwd(), { startupEnv: { ...environment, ...projectEnvModesAtStartup } });
-	if (snapshot.incomplete) return undefined;
+	if (project.incomplete) return undefined;
 	const canonical = canonicalEnvKey("GJC_SESSION_OWNERSHIP");
-	const declared = snapshot.values[canonical];
-	if (declared !== undefined && (snapshot.dynamic.has(canonical) || declared === raw)) return undefined;
+	const declared = project.values[canonical];
+	if (declared !== undefined && (project.dynamic.has(canonical) || declared === raw)) return undefined;
 	return raw;
 }
 
@@ -128,7 +192,8 @@ function operatorSessionOwnership(environment: Record<string, string | undefined
  *   `GJC_DESKTOP_AGENT_DIR`, `GJC_DESKTOP_TRACE`), which configure the Host, not a broker;
  * - the agent directory (`GJC_CODING_AGENT_DIR`, `PI_CODING_AGENT_DIR`), set to the one the Host
  *   resolved, so the broker and its hosts use the Host's (`GJC_DESKTOP_AGENT_DIR` may have chosen
- *   it).
+ *   it);
+ * - configuration roots (`GJC_CONFIG_DIR`, `PI_CONFIG_DIR`) supplied by a project dotenv.
  * - project plugin suppression and project MCP opt-in belong to Desktop sessions and their
  *   inherited contexts, not unrelated clients of this broker. Preserve caller restrictions.
  * Everything else the Host sets for itself (its log directory `GJC_LOG_DIR`, `USERPROFILE`) is not
@@ -149,6 +214,10 @@ export function brokerLaunchEnvironment(
 	}
 	const environment = { ...inherited };
 	for (const key of desktopOnlyVariables) delete environment[key];
+	for (const key of configRootVariables) {
+		if (prepared[key] === undefined) delete environment[key];
+		else environment[key] = prepared[key];
+	}
 	environment.GJC_CODING_AGENT_DIR = agentDir;
 	environment.PI_CODING_AGENT_DIR = agentDir;
 	// Use the same launch-time decision even if a project file changes before broker startup.
@@ -161,10 +230,19 @@ export function brokerLaunchEnvironment(
 export function prepareDesktopEnvironment(environment: Record<string, string | undefined>, dataDir: string): string {
 	const isolated = environment.GJC_DESKTOP_ISOLATED === "1";
 	const home = environment.HOME || os.homedir();
+	const project = projectEnvironmentSnapshot(environment);
 	const explicitAgent = environment.GJC_DESKTOP_AGENT_DIR?.trim();
-	const inheritedAgent = environment.GJC_CODING_AGENT_DIR?.trim() || environment.PI_CODING_AGENT_DIR?.trim();
+	const inheritedAgent =
+		trustedEnvironmentValue("GJC_CODING_AGENT_DIR", environment, project)?.trim() ||
+		trustedEnvironmentValue("PI_CODING_AGENT_DIR", environment, project)?.trim();
 	const trace = environment.GJC_DESKTOP_TRACE === "1";
-	const roots = sharedRoots.map(key => [key, environment[key]] as const);
+	const roots = sharedRoots.map(
+		key =>
+			[
+				key,
+				configRootVariableSet.has(key) ? trustedEnvironmentValue(key, environment, project) : environment[key],
+			] as const,
+	);
 	const root = path.resolve(dataDir);
 	// Match utils/env's restrictive settings before loading the SDK. Dropping deny (or
 	// a malformed nonempty mode) would restore the ACP providers' permissive default.
@@ -177,7 +255,7 @@ export function prepareDesktopEnvironment(environment: Record<string, string | u
 	const disableSdk = environment.GJC_SDK_DISABLE === "1";
 	const attachOnly = environment.GJC_SDK_BROKER_AUTOSTART === "0";
 	// The SDK also checks this override's provenance itself; the Host keeps only the operator's.
-	const sessionOwnership = operatorSessionOwnership(environment);
+	const sessionOwnership = operatorSessionOwnership(environment, project);
 	isolateEnvironment(environment);
 	if (disableSdk) environment.GJC_SDK_DISABLE = "1";
 	if (attachOnly) environment.GJC_SDK_BROKER_AUTOSTART = "0";

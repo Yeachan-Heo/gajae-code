@@ -2,7 +2,11 @@ import { expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { prepareDesktopEnvironment, resolveDesktopDataDir } from "@gajae-code/desktop-host/environment-policy";
+import {
+	brokerLaunchEnvironment,
+	prepareDesktopEnvironment,
+	resolveDesktopDataDir,
+} from "@gajae-code/desktop-host/environment-policy";
 import type { DesktopOperatorOperation } from "@gajae-code/desktop-host/operator-protocol";
 import type {
 	DesktopAuthProvider,
@@ -119,6 +123,119 @@ test("shared policy reads the agent directory a terminal from the same environme
 	const lowered: Record<string, string | undefined> = { HOME: home, GJC_SESSION_OWNERSHIP: "off" };
 	prepareDesktopEnvironment(lowered, dataDir);
 	expect(lowered.GJC_SESSION_OWNERSHIP).toBe("off");
+});
+
+test("shared policy rejects project-dotenv agent and configuration roots", async () => {
+	const previous = process.cwd();
+	const project = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-desktop-policy-dotenv-"));
+	try {
+		await Bun.write(
+			path.join(project, ".env"),
+			[
+				"GJC_CODING_AGENT_DIR=/dotenv/agent",
+				"PI_CODING_AGENT_DIR=/dotenv/legacy-agent",
+				"GJC_CONFIG_DIR=.dotenv-config",
+				"PI_CONFIG_DIR=.dotenv-legacy-config",
+				"",
+			].join("\n"),
+		);
+		process.chdir(project);
+		const home = path.join(project, "home");
+		const dataDir = path.join(project, "data");
+		const environment: Record<string, string | undefined> = {
+			HOME: home,
+			GJC_CODING_AGENT_DIR: "/dotenv/agent",
+			PI_CODING_AGENT_DIR: "/dotenv/legacy-agent",
+			GJC_CONFIG_DIR: ".dotenv-config",
+			PI_CONFIG_DIR: ".dotenv-legacy-config",
+		};
+		const inherited = { ...environment };
+		const expected = path.join(home, ".gjc", "agent");
+		const agentDir = prepareDesktopEnvironment(environment, dataDir);
+		expect(agentDir).toBe(expected);
+		expect(environment.GJC_CODING_AGENT_DIR).toBe(expected);
+		expect(environment.PI_CODING_AGENT_DIR).toBe(expected);
+		expect(environment.GJC_CONFIG_DIR).toBeUndefined();
+		expect(environment.PI_CONFIG_DIR).toBeUndefined();
+		const broker = brokerLaunchEnvironment(inherited, environment, agentDir);
+		expect(broker.GJC_CONFIG_DIR).toBeUndefined();
+		expect(broker.PI_CONFIG_DIR).toBeUndefined();
+		// The same guard keeps a second preparation pass on the fallback profile.
+		expect(prepareDesktopEnvironment(environment, dataDir)).toBe(expected);
+		expect(environment.GJC_CODING_AGENT_DIR).toBe(expected);
+		expect(environment.GJC_CONFIG_DIR).toBeUndefined();
+	} finally {
+		process.chdir(previous);
+		await fs.rm(project, { recursive: true, force: true });
+	}
+});
+
+test("shared policy preserves operator and explicit desktop roots over project dotenv", async () => {
+	const previous = process.cwd();
+	const project = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-desktop-policy-operator-"));
+	try {
+		await Bun.write(
+			path.join(project, ".env"),
+			[
+				"GJC_CODING_AGENT_DIR=/dotenv/agent",
+				"PI_CODING_AGENT_DIR=/dotenv/legacy-agent",
+				"GJC_CONFIG_DIR=.dotenv-config",
+				"PI_CONFIG_DIR=.dotenv-legacy-config",
+				"",
+			].join("\n"),
+		);
+		process.chdir(project);
+		const home = path.join(project, "home");
+		const dataDir = path.join(project, "data");
+		const operatorAgent = path.join(project, "operator-agent");
+		const operatorEnvironment: Record<string, string | undefined> = {
+			HOME: home,
+			GJC_CODING_AGENT_DIR: operatorAgent,
+			GJC_CONFIG_DIR: ".dotenv-config",
+		};
+		const inheritedOperator = { ...operatorEnvironment };
+		const operatorAgentDir = prepareDesktopEnvironment(operatorEnvironment, dataDir);
+		expect(operatorAgentDir).toBe(operatorAgent);
+		expect(operatorEnvironment.GJC_CODING_AGENT_DIR).toBe(operatorAgent);
+		expect(operatorEnvironment.GJC_CONFIG_DIR).toBeUndefined();
+		const operatorBroker = brokerLaunchEnvironment(inheritedOperator, operatorEnvironment, operatorAgentDir);
+		expect(operatorBroker.GJC_CODING_AGENT_DIR).toBe(operatorAgent);
+		expect(operatorBroker.GJC_CONFIG_DIR).toBeUndefined();
+		// A legacy operator profile and differing configuration roots stay in effect.
+		const legacyAgent = path.join(project, "operator-legacy-agent");
+		expect(prepareDesktopEnvironment({ HOME: home, PI_CODING_AGENT_DIR: legacyAgent }, dataDir)).toBe(legacyAgent);
+		const operatorConfigEnvironment: Record<string, string | undefined> = {
+			HOME: home,
+			GJC_CONFIG_DIR: ".operator-config",
+			PI_CONFIG_DIR: ".operator-legacy-config",
+		};
+		expect(prepareDesktopEnvironment(operatorConfigEnvironment, dataDir)).toBe(
+			path.join(home, ".operator-config", "agent"),
+		);
+		expect(operatorConfigEnvironment.GJC_CONFIG_DIR).toBe(".operator-config");
+		expect(operatorConfigEnvironment.PI_CONFIG_DIR).toBe(".operator-legacy-config");
+		// An explicit desktop override still wins over the inherited profile.
+		const desktopAgent = path.join(project, "desktop-agent");
+		const explicitDesktop: Record<string, string | undefined> = {
+			HOME: home,
+			GJC_DESKTOP_AGENT_DIR: desktopAgent,
+			GJC_CODING_AGENT_DIR: "/dotenv/agent",
+		};
+		expect(prepareDesktopEnvironment(explicitDesktop, dataDir)).toBe(desktopAgent);
+		expect(explicitDesktop.GJC_CODING_AGENT_DIR).toBe(desktopAgent);
+		// Isolated launches ignore the project dotenv and keep their hermetic roots.
+		const isolated: Record<string, string | undefined> = {
+			HOME: home,
+			GJC_DESKTOP_ISOLATED: "1",
+			GJC_CODING_AGENT_DIR: "/dotenv/agent",
+			GJC_CONFIG_DIR: ".dotenv-config",
+		};
+		expect(prepareDesktopEnvironment(isolated, dataDir)).toBe(path.join(dataDir, "agent"));
+		expect(isolated.GJC_CONFIG_DIR).toBe(".gjc-desktop");
+	} finally {
+		process.chdir(previous);
+		await fs.rm(project, { recursive: true, force: true });
+	}
 });
 
 test("isolated policy rejects inherited installation roots and stays isolated on reuse", () => {

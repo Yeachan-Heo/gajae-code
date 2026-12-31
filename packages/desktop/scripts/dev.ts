@@ -1,8 +1,10 @@
 import * as url from "node:url";
+import { withoutProjectDotenvOverrides } from "@gajae-code/desktop-host/environment-policy";
 
+const environment = withoutProjectDotenvOverrides(Bun.env);
 const child = Bun.spawn([process.execPath, "x", "--no-install", "tauri", "dev", ...process.argv.slice(2)], {
 	cwd: url.fileURLToPath(new URL("..", import.meta.url)),
-	env: { ...Bun.env, GJC_DESKTOP_BUN: process.execPath },
+	env: { ...environment, GJC_DESKTOP_BUN: process.execPath },
 	stdin: "inherit",
 	stdout: "inherit",
 	stderr: "inherit",
