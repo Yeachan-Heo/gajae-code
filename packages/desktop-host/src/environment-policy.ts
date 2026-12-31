@@ -32,6 +32,45 @@ export function isolateEnvironment(environment: Record<string, string | undefine
 	}
 }
 
+const DESKTOP_DATA_DIR_NAME = "Gajae Code Desktop";
+
+/**
+ * Resolve the desktop data root for development launches that do not name one.
+ * An explicit `GJC_DESKTOP_DATA_DIR` always wins. Otherwise use the platform's
+ * user application-data directory: macOS Application Support (the packaged app
+ * path), an absolute `XDG_DATA_HOME` or `~/.local/share` on Linux, and an
+ * absolute `LOCALAPPDATA` or `~/AppData/Local` on Windows.
+ */
+export function resolveDesktopDataDir(
+	environment: Record<string, string | undefined>,
+	platform: NodeJS.Platform = process.platform,
+	home: string = os.homedir(),
+): string {
+	const explicit = environment.GJC_DESKTOP_DATA_DIR;
+	if (explicit?.trim()) return path.resolve(explicit);
+	const platformPath = platform === "win32" ? path.win32 : path.posix;
+	switch (platform) {
+		case "darwin":
+			return platformPath.join(home, "Library", "Application Support", DESKTOP_DATA_DIR_NAME);
+		case "win32": {
+			const localAppData = environment.LOCALAPPDATA?.trim();
+			const root =
+				localAppData && platformPath.isAbsolute(localAppData)
+					? localAppData
+					: platformPath.join(home, "AppData", "Local");
+			return platformPath.join(root, DESKTOP_DATA_DIR_NAME);
+		}
+		default: {
+			const xdgDataHome = environment.XDG_DATA_HOME?.trim();
+			const root =
+				xdgDataHome && platformPath.isAbsolute(xdgDataHome)
+					? xdgDataHome
+					: platformPath.join(home, ".local", "share");
+			return platformPath.join(root, DESKTOP_DATA_DIR_NAME);
+		}
+	}
+}
+
 const sharedRoots = [
 	"GJC_CONFIG_DIR",
 	"PI_CONFIG_DIR",

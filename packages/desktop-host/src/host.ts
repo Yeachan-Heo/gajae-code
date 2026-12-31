@@ -90,7 +90,7 @@ import { type PreparedDesktopAttachmentInput, prepareDesktopAttachmentInput } fr
 import { createDesktopBtwController, type DesktopBtwController } from "./btw-controls";
 import { DesktopComposerCompletion, readDesktopCompletionInput } from "./composer-completion";
 import { DeliveryJournal } from "./delivery-journal";
-import { prepareDesktopEnvironment } from "./environment-policy";
+import { prepareDesktopEnvironment, resolveDesktopDataDir } from "./environment-policy";
 import {
 	createDesktopGatePresenter,
 	DesktopGatePresentationError,
@@ -353,10 +353,7 @@ function readGateAnswer(value: unknown): DesktopActivityGateAnswer {
 }
 
 export function desktopDataDir(): string {
-	return path.resolve(
-		process.env.GJC_DESKTOP_DATA_DIR ||
-			path.join(os.homedir(), "Library", "Application Support", "Gajae Code Desktop"),
-	);
+	return resolveDesktopDataDir(process.env);
 }
 
 /**

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { prepareDesktopEnvironment } from "@gajae-code/desktop-host/environment-policy";
+import { prepareDesktopEnvironment, resolveDesktopDataDir } from "@gajae-code/desktop-host/environment-policy";
 import type { DesktopOperatorOperation } from "@gajae-code/desktop-host/operator-protocol";
 import type {
 	DesktopAuthProvider,
@@ -19,6 +19,38 @@ import type {
 	DesktopSnapshot,
 } from "@gajae-code/desktop-host/protocol";
 import type { DesktopSessionInfo } from "@gajae-code/desktop-host/session-info-protocol";
+
+test("development data root follows platform layout unless explicitly overridden", () => {
+	const appDir = "Gajae Code Desktop";
+	expect(resolveDesktopDataDir({ GJC_DESKTOP_DATA_DIR: "/explicit/data" }, "darwin", "/Users/dev")).toBe(
+		path.resolve("/explicit/data"),
+	);
+	expect(resolveDesktopDataDir({}, "darwin", "/Users/dev")).toBe(
+		path.posix.join("/Users/dev", "Library", "Application Support", appDir),
+	);
+	expect(resolveDesktopDataDir({}, "linux", "/home/dev")).toBe(
+		path.posix.join("/home/dev", ".local", "share", appDir),
+	);
+	expect(resolveDesktopDataDir({ XDG_DATA_HOME: "/xdg/data" }, "linux", "/home/dev")).toBe(
+		path.posix.join("/xdg/data", appDir),
+	);
+	expect(resolveDesktopDataDir({ XDG_DATA_HOME: "relative/xdg" }, "linux", "/home/dev")).toBe(
+		path.posix.join("/home/dev", ".local", "share", appDir),
+	);
+	expect(resolveDesktopDataDir({ LOCALAPPDATA: "C:\\Users\\dev\\AppData\\Local" }, "win32", "C:\\Users\\dev")).toBe(
+		path.win32.join("C:\\Users\\dev\\AppData\\Local", appDir),
+	);
+	expect(resolveDesktopDataDir({}, "win32", "C:\\Users\\dev")).toBe(
+		path.win32.join("C:\\Users\\dev", "AppData", "Local", appDir),
+	);
+	expect(
+		resolveDesktopDataDir(
+			{ GJC_DESKTOP_DATA_DIR: "/explicit/data", XDG_DATA_HOME: "/xdg/data" },
+			"linux",
+			"/home/dev",
+		),
+	).toBe(path.resolve("/explicit/data"));
+});
 
 test("shared policy preserves installation roots across entrypoint and host initialization", () => {
 	const home = path.join(os.tmpdir(), "desktop-policy-terminal");
