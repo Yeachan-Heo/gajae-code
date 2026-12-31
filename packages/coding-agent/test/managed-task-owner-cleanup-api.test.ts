@@ -268,6 +268,12 @@ async function withAuthority<T>(
 			return snapshots;
 		},
 		assertOwned: () => lock.assertOwned(),
+		assertRemovalFence: (fence, transcriptPath) => {
+			lock.assertOwned();
+			const refusal = fence.recheckRemoved(transcriptPath);
+			if (refusal) throw new Error(refusal);
+			lock.assertOwned();
+		},
 		bindTarget: transcriptPath => bindManagedGcSessionRetirementTarget(scope, transcriptPath),
 		readReceipt: async transcriptPath => {
 			lock.assertOwned();

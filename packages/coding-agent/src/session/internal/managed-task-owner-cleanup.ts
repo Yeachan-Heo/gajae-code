@@ -310,14 +310,17 @@ export async function retireManagedGcOwnerAfterArtifacts(
 			!sameTaskArtifactOwnerDeletionEvidence(siblingReceipt.taskArtifactOwnerDeletionEvidence, evidence)
 		)
 			continue;
-		const inherited = await authority.publishReceipt({
-			...managedGcReceiptTarget(receipt),
-			state: "owner_retired",
-			taskArtifactOwnerDeletionEvidence: evidence,
-			artifactsRemoved: true,
-			taskArtifactOwnerRetirementOutcome: siblingOutcome,
-			taskArtifactOwnerRetired: true,
-		});
+		const inherited = await authority.publishReceipt(
+			{
+				...managedGcReceiptTarget(receipt),
+				state: "owner_retired",
+				taskArtifactOwnerDeletionEvidence: evidence,
+				artifactsRemoved: true,
+				taskArtifactOwnerRetirementOutcome: siblingOutcome,
+				taskArtifactOwnerRetired: true,
+			},
+			removal,
+		);
 		if (inherited.state !== "owner_retired") throw new Error("task_artifact_owner_inheritance_pending");
 		return { state: "owner_retired" };
 	}
@@ -355,14 +358,17 @@ export async function retireManagedGcOwnerAfterArtifacts(
 		authority.assertOwned();
 		if (sharedAfterInheritance)
 			return { state: "pending", message: "task_artifact_owner_shared_with_sibling_transcript" };
-		const published = await authority.publishReceipt({
-			...managedGcReceiptTarget(receipt),
-			state: "owner_retired",
-			taskArtifactOwnerDeletionEvidence: evidence,
-			artifactsRemoved: true,
-			taskArtifactOwnerRetirementOutcome: inheritedOutcome,
-			taskArtifactOwnerRetired: true,
-		});
+		const published = await authority.publishReceipt(
+			{
+				...managedGcReceiptTarget(receipt),
+				state: "owner_retired",
+				taskArtifactOwnerDeletionEvidence: evidence,
+				artifactsRemoved: true,
+				taskArtifactOwnerRetirementOutcome: inheritedOutcome,
+				taskArtifactOwnerRetired: true,
+			},
+			removal,
+		);
 		if (published.state !== "owner_retired") throw new Error("task_artifact_owner_inheritance_pending");
 		return { state: "owner_retired" };
 	}
@@ -373,27 +379,33 @@ export async function retireManagedGcOwnerAfterArtifacts(
 	const outcome = retireTaskArtifactOwner(authority.storageContext, evidence, continuation);
 	authority.assertOwned();
 	if (outcome.kind === "completed") {
-		await authority.publishReceipt({
+		await authority.publishReceipt(
+			{
+				...managedGcReceiptTarget(receipt),
+				state: "owner_retired",
+				taskArtifactOwnerDeletionEvidence: evidence,
+				artifactsRemoved: true,
+				taskArtifactOwnerRetirementOutcome: outcome,
+				taskArtifactOwnerRetired: true,
+			},
+			removal,
+		);
+		return { state: "owner_retired" };
+	}
+	await authority.publishReceipt(
+		{
 			...managedGcReceiptTarget(receipt),
-			state: "owner_retired",
+			state: "owner_pending",
 			taskArtifactOwnerDeletionEvidence: evidence,
 			artifactsRemoved: true,
 			taskArtifactOwnerRetirementOutcome: outcome,
-			taskArtifactOwnerRetired: true,
-		});
-		return { state: "owner_retired" };
-	}
-	await authority.publishReceipt({
-		...managedGcReceiptTarget(receipt),
-		state: "owner_pending",
-		taskArtifactOwnerDeletionEvidence: evidence,
-		artifactsRemoved: true,
-		taskArtifactOwnerRetirementOutcome: outcome,
-		taskArtifactOwnerRetirementContinuation: outcome.continuation,
-		...(outcome.kind === "payload_retired"
-			? { taskArtifactOwnerPayloadRetired: true as const, taskArtifactOwnerNamespaceRetained: true as const }
-			: {}),
-	});
+			taskArtifactOwnerRetirementContinuation: outcome.continuation,
+			...(outcome.kind === "payload_retired"
+				? { taskArtifactOwnerPayloadRetired: true as const, taskArtifactOwnerNamespaceRetained: true as const }
+				: {}),
+		},
+		removal,
+	);
 	return outcome.kind === "payload_retired"
 		? { state: "payload_retired", message: "task_artifact_owner_namespace_cleanup_pending" }
 		: {
@@ -429,27 +441,33 @@ export async function persistManagedGcStorageOwnerDisposition(
 	)
 		throw new Error("task_artifact_owner_retirement_outcome_mismatch");
 	if (outcome.kind === "completed") {
-		await authority.publishReceipt({
+		await authority.publishReceipt(
+			{
+				...managedGcReceiptTarget(receipt),
+				state: "owner_retired",
+				taskArtifactOwnerDeletionEvidence: evidence,
+				artifactsRemoved: true,
+				taskArtifactOwnerRetirementOutcome: outcome,
+				taskArtifactOwnerRetired: true,
+			},
+			removal,
+		);
+		return { state: "owner_retired" };
+	}
+	await authority.publishReceipt(
+		{
 			...managedGcReceiptTarget(receipt),
-			state: "owner_retired",
+			state: "owner_pending",
 			taskArtifactOwnerDeletionEvidence: evidence,
 			artifactsRemoved: true,
 			taskArtifactOwnerRetirementOutcome: outcome,
-			taskArtifactOwnerRetired: true,
-		});
-		return { state: "owner_retired" };
-	}
-	await authority.publishReceipt({
-		...managedGcReceiptTarget(receipt),
-		state: "owner_pending",
-		taskArtifactOwnerDeletionEvidence: evidence,
-		artifactsRemoved: true,
-		taskArtifactOwnerRetirementOutcome: outcome,
-		taskArtifactOwnerRetirementContinuation: outcome.continuation,
-		...(outcome.kind === "payload_retired"
-			? { taskArtifactOwnerPayloadRetired: true as const, taskArtifactOwnerNamespaceRetained: true as const }
-			: {}),
-	});
+			taskArtifactOwnerRetirementContinuation: outcome.continuation,
+			...(outcome.kind === "payload_retired"
+				? { taskArtifactOwnerPayloadRetired: true as const, taskArtifactOwnerNamespaceRetained: true as const }
+				: {}),
+		},
+		removal,
+	);
 	return outcome.kind === "payload_retired"
 		? { state: "payload_retired", message: "task_artifact_owner_namespace_cleanup_pending" }
 		: {

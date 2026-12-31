@@ -618,7 +618,7 @@ async function advanceManagedGcOwnerRetirement(
 				taskArtifactOwnerRetirementOutcome: outcome,
 				taskArtifactOwnerRetired: true,
 			},
-			undefined,
+			guard,
 			journal,
 		);
 		return { kind: "owner_retired", receipt: retired, outcome: retired.taskArtifactOwnerRetirementOutcome! };
@@ -636,7 +636,7 @@ async function advanceManagedGcOwnerRetirement(
 				? { taskArtifactOwnerPayloadRetired: true as const, taskArtifactOwnerNamespaceRetained: true as const }
 				: {}),
 		},
-		undefined,
+		guard,
 		journal,
 	);
 	return { kind: "owner_pending", receipt: pending, outcome: pending.taskArtifactOwnerRetirementOutcome! };

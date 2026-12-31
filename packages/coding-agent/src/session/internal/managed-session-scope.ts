@@ -3022,14 +3022,35 @@ export function managedGcReceiptTargetMatches(
 	return sameManagedGcTarget(live, receipt) || sameManagedGcTargetWithWindowsLocatorRebind(scope, live, receipt);
 }
 
+function sameManagedGcTranscriptContent(
+	left: ManagedGcSessionRetirementTarget,
+	right: ManagedGcSessionRetirementTarget,
+): boolean {
+	return (
+		left.transcriptPath === right.transcriptPath &&
+		left.sessionId === right.sessionId &&
+		left.cwd === right.cwd &&
+		left.transcriptIdentity.dev === right.transcriptIdentity.dev &&
+		left.transcriptIdentity.nlink === right.transcriptIdentity.nlink &&
+		left.transcriptIdentity.size === right.transcriptIdentity.size &&
+		left.transcriptIdentity.sha256 === right.transcriptIdentity.sha256 &&
+		util.isDeepStrictEqual(left.taskArtifactOwnerLocator, right.taskArtifactOwnerLocator)
+	);
+}
+
 function assertManagedGcTranscriptUnchangedOrAbsent(
 	scope: ManagedScope,
 	target: ManagedGcSessionRetirementReceipt,
 	allowAbsent: boolean,
+	allowRestoredContent = false,
 ): void {
 	try {
 		const current = bindManagedGcSessionRetirementTarget(scope, target.transcriptPath);
-		if (!sameManagedGcTarget(current, target) && !sameManagedGcTargetWithWindowsLocatorRebind(scope, current, target))
+		if (
+			!sameManagedGcTarget(current, target) &&
+			!sameManagedGcTargetWithWindowsLocatorRebind(scope, current, target) &&
+			!(allowRestoredContent && sameManagedGcTranscriptContent(current, target))
+		)
 			throw new Error("task_artifact_owner_continuation_transcript_replaced");
 	} catch (error) {
 		if (allowAbsent && hasFsCode(error, "ENOENT")) return;
@@ -3353,7 +3374,7 @@ function readManagedGcSessionRetirementReceiptUnlocked(
 		throw new Error("task_artifact_owner_continuation_state_missing");
 	}
 	const target = prepared;
-	assertManagedGcTranscriptUnchangedOrAbsent(scope, target, true);
+	assertManagedGcTranscriptUnchangedOrAbsent(scope, target, true, true);
 	managedGcReserveInventoryWork(operation, names.length);
 	const nameSet = new Set(names);
 	if (!nameSet.has(preparedName)) throw new Error("task_artifact_owner_continuation_state_missing");
