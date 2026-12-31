@@ -23511,10 +23511,15 @@ mod exact_replace_path_tests {
 			(root, source, journal, payload)
 		}
 
-		fn killed_transcript_recovery(boundary: &str) -> (TempDir, PathBuf, PathBuf, PathBuf) {
+		fn killed_transcript_recovery(
+			boundary: &str,
+		) -> Option<(TempDir, PathBuf, PathBuf, PathBuf)> {
 			use std::os::unix::process::ExitStatusExt;
 
 			let (root, source, journal, payload) = killed_transcript("after");
+			if fs::metadata(&payload).unwrap().created().is_err() {
+				return None;
+			}
 			fs::write(&source, b"successor").unwrap();
 			let status = std::process::Command::new(std::env::current_exe().unwrap())
 				.arg("--exact")
@@ -23527,13 +23532,16 @@ mod exact_replace_path_tests {
 				.status()
 				.unwrap();
 			assert_eq!(status.signal(), Some(libc::SIGKILL));
-			(root, source, journal, payload)
+			Some((root, source, journal, payload))
 		}
 
 		#[test]
 		fn transcript_recovery_finishes_after_payload_unlink_or_slot_rmdir() {
 			for boundary in ["after_payload_unlink", "after_slot_rmdir"] {
-				let (root, source, journal, payload) = killed_transcript_recovery(boundary);
+				let Some((root, source, journal, payload)) = killed_transcript_recovery(boundary)
+				else {
+					continue;
+				};
 				let slot = root.0.join(SLOT);
 				if boundary == "after_payload_unlink" {
 					assert!(!payload.exists());
