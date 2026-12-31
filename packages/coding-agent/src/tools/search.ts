@@ -17,7 +17,7 @@ import {
 	type TruncationResult,
 	truncateHead,
 } from "../session/streaming-output";
-import { spotlightSearchTermsSchema } from "../spotlight/schema";
+import { SPOTLIGHT_SEARCH_TERMS_FIELD, spotlightSearchTermsSchema } from "../spotlight/schema";
 import { Ellipsis, renderStatusLine, renderTreeList, truncateToWidth } from "../tui";
 import type { ToolSession } from ".";
 import {
@@ -103,7 +103,7 @@ const searchSchema = z
 	})
 	.strict();
 
-const searchSchemaWithSpotlight = searchSchema.extend({ searchTerms: spotlightSearchTermsSchema });
+const searchSchemaWithSpotlight = searchSchema.extend({ [SPOTLIGHT_SEARCH_TERMS_FIELD]: spotlightSearchTermsSchema });
 
 type SearchToolSchema = typeof searchSchema | typeof searchSchemaWithSpotlight;
 
@@ -346,7 +346,7 @@ export class SearchTool implements AgentTool<SearchToolSchema, SearchToolDetails
 		private readonly session: ToolSession,
 		private readonly options: SearchToolOptions = {},
 	) {
-		this.parameters = session.settings.get("spotlight.enabled") === true ? searchSchemaWithSpotlight : searchSchema;
+		this.parameters = session.settings?.get("spotlight.enabled") === true ? searchSchemaWithSpotlight : searchSchema;
 	}
 
 	async execute(

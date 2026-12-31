@@ -80,7 +80,7 @@ import {
 	resolveSpotlightConfig,
 } from "../spotlight/config";
 import { buildSpotlightCallContext } from "../spotlight/context";
-import { spotlightSearchTermsSchema } from "../spotlight/schema";
+import { SPOTLIGHT_SEARCH_TERMS_FIELD, spotlightSearchTermsSchema } from "../spotlight/schema";
 import type { SpotlightCallContext } from "../spotlight/types";
 import { renderStatusLine } from "../tui";
 import { CachedOutputBlock, getOutputBlockContentWidth } from "../tui/output-block";
@@ -633,7 +633,7 @@ const bashAsyncFields = {
 		.describe("Wait without model polling for all awaited jobs; requires async:true. End the turn after launching."),
 };
 const awaitRequiresAsync = (input: { await?: boolean; async?: boolean }) => !input.await || input.async === true;
-const bashSchemaBaseSpotlight = bashSchemaBase.extend({ searchTerms: spotlightSearchTermsSchema });
+const bashSchemaBaseSpotlight = bashSchemaBase.extend({ [SPOTLIGHT_SEARCH_TERMS_FIELD]: spotlightSearchTermsSchema });
 const bashSchemaWithAsync = bashSchemaBase.extend(bashAsyncFields).refine(awaitRequiresAsync, {
 	message: "await:true requires async:true",
 	path: ["await"],

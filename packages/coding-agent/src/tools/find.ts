@@ -18,7 +18,7 @@ import { InternalUrlRouter } from "../internal-urls";
 import type { Theme } from "../modes/theme/theme";
 import findDescription from "../prompts/tools/find.md" with { type: "text" };
 import { type TruncationResult, truncateHead } from "../session/streaming-output";
-import { spotlightSearchTermsSchema } from "../spotlight/schema";
+import { SPOTLIGHT_SEARCH_TERMS_FIELD, spotlightSearchTermsSchema } from "../spotlight/schema";
 import { Ellipsis, fileHyperlink, renderFileList, renderStatusLine, renderTreeList, truncateToWidth } from "../tui";
 import type { ToolSession } from ".";
 import { confinedGlob } from "./confine-walk";
@@ -60,7 +60,7 @@ const findSchema = z
 	})
 	.strict();
 
-const findSchemaWithSpotlight = findSchema.extend({ searchTerms: spotlightSearchTermsSchema });
+const findSchemaWithSpotlight = findSchema.extend({ [SPOTLIGHT_SEARCH_TERMS_FIELD]: spotlightSearchTermsSchema });
 
 type FindToolSchema = typeof findSchema | typeof findSchemaWithSpotlight;
 
@@ -168,7 +168,7 @@ export class FindTool implements AgentTool<FindToolSchema, FindToolDetails> {
 		options?: FindToolOptions,
 	) {
 		this.#customOps = options?.operations;
-		this.parameters = session.settings.get("spotlight.enabled") === true ? findSchemaWithSpotlight : findSchema;
+		this.parameters = session.settings?.get("spotlight.enabled") === true ? findSchemaWithSpotlight : findSchema;
 		this.description = prompt.render(findDescription);
 	}
 

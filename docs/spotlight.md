@@ -54,12 +54,13 @@ The ranking query is built from the per-call context with these weights:
 - current command or tool call source: 1
 - up to three earlier Bash commands: 0.75 each
 
-Each token keeps its highest weight. When `searchTerms` is absent, the earliest
-fallbacks are intent, the latest request, the first request, and the command.
-Synthetic or system-generated user messages (`synthetic: true` or
-`attribution: "agent"`) are never treated as requests. The most recent real
-request outranks the first request, so changing tasks mid-session ranks lines
-against the current task rather than only the opening request.
+Each token keeps its highest weight. When `searchTerms` is absent, the remaining
+context still applies in weight order: the latest request, intent, the first
+request, and the command/source. Synthetic or system-generated user messages
+(`synthetic: true` or `attribution: "agent"`) are never treated as requests.
+The most recent real request outranks the first request, so changing tasks
+mid-session ranks lines against the current task rather than only the opening
+request.
 
 BM25 has no lexical signal when the query has no tokens, no query term appears
 in any scored line, or every line receives the same score. In those cases the
@@ -119,9 +120,10 @@ URL, redirect, transport/HTTP error, timeout, cancellation, malformed JSON,
 oversized reply (over 1 MiB), or wrong-length/non-numeric reply resolves to
 `null`; `score` does not throw for these failures. Requests use
 `redirect: "error"` and never follow redirects. The HTTP state keeps its
-existing four fields (`task`, `commands`, `said`, `intent`); the local BM25
-scorer additionally uses `recentTask` and `searchTerms` from the shared call
-context.
+existing four wire fields (`task`, `commands`, `said`, `intent`): `task` puts
+the latest real request first and keeps a distinct earlier request as context,
+and `searchTerms` is appended to `intent` when supplied. The local BM25 scorer
+consumes `recentTask` and `searchTerms` directly through its weighted query.
 
 ## What gets shaped
 

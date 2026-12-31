@@ -11,6 +11,7 @@ import { Settings } from "../../src/config/settings";
 import { executeBash } from "../../src/exec/bash-executor";
 import { createReadonlySessionManager, SessionManager } from "../../src/session/session-manager";
 import { Bm25SpotlightScorer, buildBm25Query } from "../../src/spotlight/bm25";
+import { HttpSpotlightScorer } from "../../src/spotlight/client";
 import { createSpotlightScorer, resolveSpotlightConfig } from "../../src/spotlight/config";
 import { buildSpotlightCallContext } from "../../src/spotlight/context";
 import { shapeSpotlightResult } from "../../src/spotlight/shape";
@@ -123,6 +124,49 @@ describe("Built-in BM25 scorer without a URL", () => {
 		expect(config.timeoutMs).toBe(2_000);
 		const scorer = await createSpotlightScorer(settings, config);
 		expect(scorer).toBeInstanceOf(Bm25SpotlightScorer);
+	});
+
+	test("forwards recent request and search terms in the existing HTTP state keys", async () => {
+		const captured: {
+			value: { state?: { task?: string; intent?: string; commands?: string[]; said?: string } } | null;
+		} = { value: null };
+		const server = Bun.serve({
+			port: 0,
+			fetch: async request => {
+				captured.value = (await request.json()) as typeof captured.value;
+				return new Response(JSON.stringify({ answers: { line: { scores: [1] } } }), {
+					headers: { "content-type": "application/json" },
+				});
+			},
+		});
+		try {
+			const scorer = new HttpSpotlightScorer({
+				url: `http://127.0.0.1:${server.port}/score`,
+				timeoutMs: 1_000,
+				redact: text => text.replaceAll("bm25-secret", "[REDACTED]"),
+			});
+			const scores = await scorer.score(
+				["line"],
+				makeContext({
+					task: "Old login task",
+					recentTask: "New migration task bm25-secret",
+					said: "checking",
+					intent: "Locate error",
+					searchTerms: "login 401 bm25-secret",
+					commands: ["cat bm25-secret.log"],
+				}),
+			);
+			expect(scores).toEqual([1]);
+			expect(captured.value?.state).toEqual({
+				task: "New migration task [REDACTED]\nEarlier request: Old login task",
+				commands: ["cat [REDACTED].log"],
+				said: "checking",
+				intent: "Locate error login 401 [REDACTED]",
+			});
+			expect(Object.keys(captured.value?.state ?? {}).sort()).toEqual(["commands", "intent", "said", "task"]);
+		} finally {
+			server.stop(true);
+		}
 	});
 
 	test("keeps the HTTP scorer when a URL is configured", async () => {

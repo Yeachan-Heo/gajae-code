@@ -65,7 +65,9 @@ export class Bm25SpotlightScorer implements SpotlightScorer {
 		const documentFrequencies = new Map<string, number>();
 		let totalDocumentLength = 0;
 
-		for (const item of items) {
+		for (let index = 0; index < items.length; index++) {
+			if (index > 0 && index % 256 === 0 && signal?.aborted) return null;
+			const item = items[index]!;
 			const tokens = tokenizeSearchText(item);
 			documentLengths.push(tokens.length);
 			totalDocumentLength += tokens.length;
@@ -90,6 +92,7 @@ export class Bm25SpotlightScorer implements SpotlightScorer {
 		const scores: number[] = [];
 		let allEqual = true;
 		for (let i = 0; i < items.length; i++) {
+			if (i > 0 && i % 256 === 0 && signal?.aborted) return null;
 			const frequencies = termFrequencies[i]!;
 			let score = 0;
 			const itemLength = documentLengths[i]!;

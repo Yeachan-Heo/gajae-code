@@ -4,6 +4,7 @@
  * text, call intent, explicit search terms, earlier commands).
  */
 import type { SessionEntry } from "../session/session-manager";
+import { SPOTLIGHT_SEARCH_TERMS_FIELD } from "./schema";
 import type { SpotlightCallContext } from "./types";
 
 const CONTEXT_FIELD_CHARS = 2_000;
@@ -92,7 +93,7 @@ export function buildSpotlightCallContext(options: BuildSpotlightCallContextOpti
 		return typeof command === "string" ? redact(command) : "";
 	})();
 	const paramsForSearchTerms = parseArguments(options.params);
-	const rawSearchTerms = paramsForSearchTerms?.searchTerms;
+	const rawSearchTerms = paramsForSearchTerms?.[SPOTLIGHT_SEARCH_TERMS_FIELD];
 	const searchTerms =
 		typeof rawSearchTerms === "string" ? clamp(redact(rawSearchTerms).trim(), SEARCH_TERMS_CHARS) : "";
 
@@ -165,7 +166,9 @@ export function buildSpotlightCallContext(options: BuildSpotlightCallContextOpti
 	else if (options.toolName === "bash" && currentCommand) source = clamp(currentCommand, SOURCE_CHARS);
 	else {
 		const params = parseArguments(options.params);
-		const description = params ? compactValue({ ...params, intent: undefined, searchTerms: undefined }, redact) : "";
+		const description = params
+			? compactValue({ ...params, intent: undefined, [SPOTLIGHT_SEARCH_TERMS_FIELD]: undefined }, redact)
+			: "";
 		source = clamp(`${options.toolName}${description ? ` ${description}` : ""}`, SOURCE_CHARS);
 	}
 

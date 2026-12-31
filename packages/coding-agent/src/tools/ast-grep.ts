@@ -8,7 +8,7 @@ import * as z from "zod/v4";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import type { Theme } from "../modes/theme/theme";
 import astGrepDescription from "../prompts/tools/ast-grep.md" with { type: "text" };
-import { spotlightSearchTermsSchema } from "../spotlight/schema";
+import { SPOTLIGHT_SEARCH_TERMS_FIELD, spotlightSearchTermsSchema } from "../spotlight/schema";
 import { Ellipsis, renderStatusLine, truncateToWidth } from "../tui";
 import type { ToolSession } from ".";
 import { confinedAstGrep } from "./confine-walk";
@@ -58,7 +58,7 @@ const astGrepSchema = z.object({
 	skip: z.number().default(0).describe("matches to skip").optional(),
 });
 
-const astGrepSchemaWithSpotlight = astGrepSchema.extend({ searchTerms: spotlightSearchTermsSchema });
+const astGrepSchemaWithSpotlight = astGrepSchema.extend({ [SPOTLIGHT_SEARCH_TERMS_FIELD]: spotlightSearchTermsSchema });
 
 type AstGrepToolSchema = typeof astGrepSchema | typeof astGrepSchemaWithSpotlight;
 
@@ -162,7 +162,8 @@ export class AstGrepTool implements AgentTool<AstGrepToolSchema, AstGrepToolDeta
 	readonly loadMode = "discoverable";
 
 	constructor(private readonly session: ToolSession) {
-		this.parameters = session.settings.get("spotlight.enabled") === true ? astGrepSchemaWithSpotlight : astGrepSchema;
+		this.parameters =
+			session.settings?.get("spotlight.enabled") === true ? astGrepSchemaWithSpotlight : astGrepSchema;
 		this.description = prompt.render(astGrepDescription);
 	}
 

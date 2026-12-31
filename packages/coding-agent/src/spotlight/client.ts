@@ -140,11 +140,23 @@ export class HttpSpotlightScorer implements SpotlightScorer {
 		if (!isHttpUrl(this.#url)) return null;
 
 		const redact = this.#redact;
+		// Keep the existing wire keys so configured HTTP scorers remain compatible,
+		// while supplying the latest real request and model-provided search terms.
+		const recentTask = context.recentTask.trim();
+		const firstTask = context.task.trim();
+		const mergedTask = recentTask
+			? firstTask && firstTask !== recentTask
+				? `${recentTask}\nEarlier request: ${firstTask}`
+				: recentTask
+			: firstTask;
+		const intent = context.intent;
+		const searchTerms = context.searchTerms.trim();
+		const mergedIntent = searchTerms ? (intent ? `${intent} ${searchTerms}` : searchTerms) : intent;
 		const state = {
-			task: redact(context.task),
+			task: redact(mergedTask),
 			commands: context.commands.map(command => redact(command)),
 			said: redact(context.said),
-			intent: redact(context.intent),
+			intent: redact(mergedIntent),
 		};
 		const payload = {
 			model: this.#model,

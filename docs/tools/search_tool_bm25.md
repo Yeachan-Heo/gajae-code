@@ -82,9 +82,10 @@
 - Renderer truncation widths:
   - label: `72` chars (`MATCH_LABEL_LEN`)
   - description: `96` chars (`MATCH_DESCRIPTION_LEN`)
-- BM25 parameters in `packages/coding-agent/src/tool-discovery/tool-index.ts`:
+- Shared BM25 parameters in `packages/coding-agent/src/utils/bm25.ts`:
   - `BM25_K1 = 1.2`
   - `BM25_B = 0.75`
+  - `BM25_DELTA = 1.0`
 - Weighted corpus fields (`FIELD_WEIGHTS`):
   - `name`: `6`
   - `label`: `4`
@@ -107,5 +108,5 @@
   - Hidden/internal built-ins are intentionally excluded from the built-in corpus: `resolve`, `yield`, `report_finding`, `report_tool_issue` are called out in the `#collectDiscoverableBuiltinTools()` comment.
 - `AgentSession.getDiscoverableTools()` currently assembles built-in discoverable tools.
 - On startup, `packages/coding-agent/src/sdk/session.ts` hides non-essential discoverable built-ins in `tools.discoveryMode = "all"`; defaults are `read`, `bash`, `edit`, `write`, `search`, and `find` unless `tools.essentialOverride` changes them.
-- Query tokenization is simple and deterministic: camelCase is split, non-alphanumerics become spaces, tokens are lowercased, and only non-empty alphanumeric tokens survive.
+- Query tokenization is shared with Spotlight through `packages/coding-agent/src/utils/bm25.ts`: paths/punctuation separate tokens, camelCase/ACRONYMcases/snake_case split, letter/digit boundaries split (`E401` → `e`, `401`), Latin combining accents are folded, and CJK runs emit unigrams/bigrams; tokens are lowercased and only non-empty alphanumeric tokens survive.
 - Scores are rounded differently by surface: `details.tools[].score` keeps 6 decimals; the TUI line renders 3.
