@@ -177,6 +177,7 @@ import { loadSkills, type Skill, type SkillWarning, setActiveSkills } from "../e
 import type { FileSlashCommand } from "../extensibility/slash-commands";
 import { resolvePath } from "../extensibility/utils";
 import { auditSdkHosts } from "../fresh-audit/seed-transition";
+import { registerHumanGoalStopAbortHost } from "../gjc-runtime/ultragoal-human-stop-service";
 import type { HindsightSessionState } from "../hindsight/state";
 import { normalizePluginHook } from "../hooks/normalize";
 import { initializeLocalRoot, LocalProtocolHandler, type LocalProtocolOptions } from "../internal-urls";
@@ -5908,6 +5909,10 @@ async function createRegisteredSession(
 							// INTERNAL terminal-abort seams, threaded directly from the
 							// owning session (NOT on the public extension context).
 							terminalAbortSeams: {
+								registerHumanGoalStopAbort: abort => {
+									if (!session) throw new Error("Human stop session is not initialized.");
+									registerHumanGoalStopAbortHost(session, abort);
+								},
 								getTerminalRunOwnerForEvent: event => {
 									if (!session) throw new Error("Terminal owner session is not initialized.");
 									return session.getTerminalRunOwnerForEvent(event);
@@ -6006,6 +6011,10 @@ async function createRegisteredSession(
 							// INTERNAL terminal-abort seams, threaded directly from the
 							// owning session (NOT on the public extension context).
 							terminalAbortSeams: {
+								registerHumanGoalStopAbort: abort => {
+									if (!session) throw new Error("Human stop session is not initialized.");
+									registerHumanGoalStopAbortHost(session, abort);
+								},
 								getReconciliationStore: () => {
 									const owner = getToolSessionManager();
 									const sessionId = owner.getSessionId();

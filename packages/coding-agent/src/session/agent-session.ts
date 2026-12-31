@@ -513,7 +513,11 @@ import {
 	quarantineFreshAuditAdmission,
 } from "../fresh-audit/seed-transition";
 import { assertDeepInterviewIntentManifest, matchesDeepInterviewIdentity } from "../gjc-runtime/deep-interview-state";
-import { buildGjcRuntimeSessionEnv, consumePendingGoalModeRequest } from "../gjc-runtime/goal-mode-request";
+import {
+	buildGjcRuntimeSessionEnv,
+	clearCancelledGoalModeRequest,
+	consumePendingGoalModeRequest,
+} from "../gjc-runtime/goal-mode-request";
 import {
 	isMemoryGuardClaimsLease,
 	isMemoryGuardClaimsLeaseForStateDir,
@@ -546,6 +550,25 @@ import {
 	UNPROVEN_TOOL_LABEL,
 } from "../gjc-runtime/session-state-sidecar";
 import {
+	committedInlineGoalCancellationExists,
+	humanCancellationHoldsGoal,
+	inlineGoalCancellationEvidenceExists,
+	readStoppedHistoryState,
+	resumedHistorySupersededByStop,
+	stoppedHistoryFenceExists,
+} from "../gjc-runtime/ultragoal-cancellation";
+import {
+	cancelUltragoalRun,
+	clearStoppedHistoryFence,
+	humanGoalStopAbortHost,
+	registerUltragoalHumanStopSession,
+} from "../gjc-runtime/ultragoal-human-stop-service";
+import {
+	hasUnfinishedUltragoalState,
+	isUltragoalRunHeld,
+	reconcilePendingInlineGoalCancellations,
+} from "../gjc-runtime/ultragoal-runtime";
+import {
 	isWorkflowRecoveryStalled,
 	projectLatestRalplanRun,
 	projectUltragoalRun,
@@ -553,8 +576,16 @@ import {
 	type WorkflowRecoveryProjection,
 	type WorkflowRecoveryZeroProgressMemory,
 } from "../gjc-runtime/workflow-recovery-projection";
+import { bindInteractiveGoalStop } from "../goals/interactive-stop";
 import { GoalRuntime } from "../goals/runtime";
-import { type Goal, type GoalModeState, normalizeGoal } from "../goals/state";
+import {
+	type Goal,
+	type GoalModeState,
+	isInheritedUltragoalGoal,
+	isOrdinaryGoalOperation,
+	normalizeGoal,
+	type OrdinaryGoalOperation,
+} from "../goals/state";
 import type { HindsightSessionState } from "../hindsight/state";
 import {
 	buildSkillStopOutput,
@@ -834,9 +865,14 @@ import { SessionStorageExactReplacementCommittedError } from "./session-storage"
 import {
 	bindToolLineage,
 	classifyOwnedEnvelope,
+	findOwnedRegistrationsForEndpoint,
+	findOwnedRegistrationsForGoal,
+	findOwnedRegistrationsForTurn,
 	isMonitorProgressEnvelope,
+	isOwnedAttemptRegistrationIncomplete,
 	isOwnedCompletionEnvelope,
 	isOwnedCompletionEnvelopeAllowed,
+	isOwnedRegistrationIncompleteForEndpoint,
 	lookupOwnedRegistration,
 	lookupTerminalScope,
 	mintTurnLineageIdHash,
@@ -844,7 +880,9 @@ import {
 	registerTerminalTurnScope,
 	retireOwnedRegistrationsForEndpoint,
 	settleOwnedCompletionRegistration,
+	settleOwnedWork,
 	settleToolLineageRegistrationWindow,
+	type TurnRegistrationKey,
 } from "./terminal-abort";
 import { ToolChoiceQueue } from "./tool-choice-queue";
 import { pruneSupersededMaintenanceReminders, pruneSupersededVolatileProjectContext } from "./volatile-context-pruning";
@@ -3860,6 +3898,7 @@ interface CanonicalMessageAdmission {
 	completion: Promise<void>;
 	completed: boolean;
 	succeeded: boolean;
+	humanStopGeneration: number;
 	failure?: unknown;
 	succeed: () => void;
 	fail: (error: unknown) => void;
@@ -4068,6 +4107,59 @@ function compactionFailureDiagnostics(error: unknown): {
 function reportQueuedResultListenerFailure(): void {
 	// A listener can throw an object whose own error properties throw on access.
 	logger.warn("Queued awaited result listener failed");
+}
+
+type GoalStopSource = "ultragoal" | "user";
+
+interface GoalStopIdentity {
+	goalId?: string;
+	provenanceGoalId?: string;
+	source?: GoalStopSource;
+	runId: string;
+}
+
+interface UnsettledHumanStopScope {
+	identity: GoalStopIdentity;
+	turnScope?: { lineageIdHash: string; attemptEpoch: number };
+}
+
+interface HumanGoalStopRecord extends GoalStopIdentity {
+	cwd: string;
+	eventId: string;
+	cancelledAt: string;
+	audited: boolean;
+	turnHandle?: string;
+	/** Turn lineage captured for this stop; a successor turn is never a cleanup retry. */
+	turnLineageIdHash?: string;
+	/** Whether a live turn existed when the interactive stop confirmation opened. */
+	turnCaptured?: boolean;
+	/** Original committed scope; a cleanup retry must never promote inline to durable. */
+	scope?: "inline" | "durable";
+}
+
+function goalStopRecordMatches(record: HumanGoalStopRecord, cwd: string, identity: GoalStopIdentity): boolean {
+	if (record.cwd !== cwd) return false;
+	// A stop whose cleanup failed may already have dropped the inline goal. A distinct
+	// current goal still carries its own id and must never reuse this record.
+	if (identity.goalId === undefined) return true;
+	return record.goalId === identity.goalId && record.source === identity.source && record.runId === identity.runId;
+}
+
+function isNoStoreTerminalAbortResult(result: unknown): boolean {
+	return typeof result === "object" && result !== null && (result as { turn?: unknown }).turn === "no_store";
+}
+
+function normalizeInheritedGoalState(state: GoalModeState | undefined, sessionId: string): GoalModeState | undefined {
+	if (!state) return state;
+	if (!isInheritedUltragoalGoal(state.goal, sessionId)) return state;
+	if (state.goal.status !== "active" && state.goal.status !== "paused") return state;
+	return {
+		...state,
+		enabled: false,
+		mode: "active",
+		reason: undefined,
+		goal: state.goal.status === "active" ? { ...state.goal, status: "paused" } : state.goal,
+	};
 }
 
 function allowedModelChainRegistry(modelRegistry: ModelRegistry, allowedModels: Model[]): ChainResolutionRegistry {
@@ -5187,8 +5279,23 @@ export class AgentSession {
 	#scheduledHiddenNextTurnGeneration: number | undefined = undefined;
 	#planModeState: PlanModeState | undefined;
 	#goalModeState: GoalModeState | undefined;
+	#goalModeStateGeneration = 0;
 	#workflowGateEmitter: WorkflowGateEmitter | undefined;
 	#goalRuntime: GoalRuntime;
+	#humanGoalStopGeneration = 0;
+	#humanStoppedGoalSessions = new Map<string, HumanGoalStopRecord>();
+	#humanGoalStopRetries = new Map<string, HumanGoalStopRecord>();
+	/** Last goal ownership observed on this session, retained across an ordinary drop
+	 *  so an idle force-drop can settle background work bound to that goal. */
+	#lastGoalOwnership:
+		| { sessionId: string; cwd: string; identity: GoalStopIdentity; provenanceGoalId?: string }
+		| undefined;
+	#independentPostStopTurnLineages = new Set<string>();
+	/** Sessions whose human force-drop left owned work unsettled; a same-session turn must not overlap it. */
+	#unsettledHumanStopOwnedWork = new Map<string, UnsettledHumanStopScope[]>();
+	#committingGoalStops = new Set<string>();
+	/** Stop marker writes (including stopped-history) still publishing for a session. */
+	#goalStopPublications = new Map<string, Promise<void>>();
 	#lastInjectedGoalContextSig: string | undefined = undefined;
 	#lastInjectedPlanContextSig: string | undefined = undefined;
 	#goalTurnCounter = 0;
@@ -6534,7 +6641,7 @@ export class AgentSession {
 	#sessionTransitionCompletion: Promise<void> = Promise.resolve();
 	#resolveSessionTransitionCompletion: (() => void) | undefined;
 	#queuedDeliveryPendingWhileTransition = false;
-	#deferredAutoContinueDuringTransition: (() => void) | undefined;
+	#deferredAutoContinueDuringTransition: (() => Promise<void>) | undefined;
 	#coordinatorPersistGeneration: CoordinatorPersistGeneration = { invalidatedByAutoCompaction: false };
 	#coordinatorRescopeBarrier: Promise<void> | undefined;
 	#releaseCoordinatorRescopeBarrier: (() => void) | undefined;
@@ -6808,7 +6915,7 @@ export class AgentSession {
 		for (const waiter of waiters) waiter();
 	}
 
-	#endSessionTransition(): void {
+	#endSessionTransition(): Promise<void> | undefined {
 		const claimTransition = this.#sessionClaimTransition;
 		this.#sessionClaimTransition = undefined;
 		try {
@@ -6832,7 +6939,12 @@ export class AgentSession {
 		resolveCompletion?.();
 		const deferredAutoContinue = this.#deferredAutoContinueDuringTransition;
 		this.#deferredAutoContinueDuringTransition = undefined;
-		if (!this.#isDisposed && !this.#sessionAdmissionClosing) deferredAutoContinue?.();
+		let deferredAutoContinueTask: Promise<void> | undefined;
+		if (!this.#isDisposed && !this.#sessionAdmissionClosing) {
+			deferredAutoContinueTask = deferredAutoContinue?.().catch(error => {
+				this.#logCompactionContinuationError("auto_continue_prompt", error);
+			});
+		}
 		if (this.#queuedDeliveryPendingWhileTransition) {
 			this.#queuedDeliveryPendingWhileTransition = false;
 			if (!this.#isDisposed && !this.#sessionAdmissionClosing && !this.#cancelAndSubmitInProgress) {
@@ -6841,6 +6953,7 @@ export class AgentSession {
 		}
 		// Restore delivery only after releasing the fence and scheduling its continuations.
 		if (!this.#isDisposed && !this.#sessionAdmissionClosing) this.yieldQueue.rearmIdle();
+		return deferredAutoContinueTask;
 	}
 
 	#runCommittedSuccessorHook<T>(body: () => Promise<T>): Promise<T> {
@@ -7969,6 +8082,8 @@ export class AgentSession {
 
 	constructor(config: AgentSessionConfig) {
 		this.#inheritedContext = config.inheritedContext;
+		bindInteractiveGoalStop(this, () => this.#captureGoalStop());
+		registerUltragoalHumanStopSession(this);
 		this.agent = config.agent;
 		this.agent.setProvisionalAssistantMessageEventInterceptor((message, assistantMessageEvent) => {
 			const contentIndex = assistantMessageEvent.contentIndex ?? 0;
@@ -8101,6 +8216,18 @@ export class AgentSession {
 			this.#unregisterAfterMoveListener?.();
 			this.#registerRuntimeStateFinalizer();
 			this.#unregisterBeforeMoveListener = this.sessionManager.registerBeforeMoveListener(async move => {
+				// The coordinator move does not relocate the cwd-scoped Ultragoal tree.
+				const goal = this.#goalModeState?.goal;
+				if (
+					(goal?.provenance?.source === "ultragoal" && goal.status !== "complete" && goal.status !== "dropped") ||
+					(await this.#goalContinuationHeld()) ||
+					(await hasUnfinishedUltragoalState(move.previousCwd, this.sessionManager.getSessionId())) ||
+					(await stoppedHistoryFenceExists(move.previousCwd, this.sessionManager.getSessionId()))
+				) {
+					throw new Error(
+						"Refusing to rescope: unfinished Ultragoal, stopped-history, or held goal state belongs to this workspace.",
+					);
+				}
 				const identity = moveIdentity(move);
 				const admittedBeforeBarrier = this.#beginCoordinatorRescopeBarrier();
 				this.#coordinatorRescopeMove = move;
@@ -8680,6 +8807,11 @@ export class AgentSession {
 							const admissionGate = this.#sessionTurnAdmissionGate(gateSignal);
 							if (admissionGate) await awaitPromptInvocationPreflight(admissionGate, gateSignal);
 						}
+						// Background notifications must not start a turn beside owned work the
+						// force-stop could not settle.
+						if (!abandoned() && !fenced() && this.#hasPendingOwnedWorkSettlement()) {
+							await this.#assertOwnedWorkSettledForNewTurn();
+						}
 					} catch (error) {
 						failure = { error };
 					}
@@ -8707,6 +8839,7 @@ export class AgentSession {
 					// An awaited batch already at the ownership gate is out of an abort's reach: the gate's
 					// outcome decides whether its turn still runs, so only disposal cancels it there.
 					const revalidationSignal = awaitedBatch ? gateSignal : (signal ?? this.#disposeAbortController.signal);
+					const humanStopGeneration = this.#humanGoalStopGeneration;
 					await this.#revalidateActiveModelBinding(revalidationSignal);
 					if (abandoned()) return;
 					if (fenced()) {
@@ -8716,6 +8849,33 @@ export class AgentSession {
 					// An abort while the model was revalidated cancels this delivery, not only a later await.
 					if (!awaitedBatch && (signal?.aborted || this.#yieldDropEpoch !== dropEpoch))
 						throw promptPreflightCancelledError();
+					// A force-stop admitted while model binding revalidated publishes its fence
+					// after the earlier settlement check. Revalidate the stop generation and
+					// enforce the publication/owned-work fence again before admitting the turn.
+					const humanStoppedDuringRevalidation = this.#humanGoalStopGeneration !== humanStopGeneration;
+					if (humanStoppedDuringRevalidation || this.#hasPendingOwnedWorkSettlement()) {
+						try {
+							await this.#assertOwnedWorkSettledForNewTurn();
+						} catch (error) {
+							this.emitNotice(
+								"warning",
+								`A background result was not delivered: ${operatorErrorMessage(error)}`,
+								"session-ownership",
+							);
+							throw error;
+						}
+						if (abandoned()) return;
+						if (fenced()) {
+							deferred = true;
+							return "defer";
+						}
+						if (!awaitedBatch && (signal?.aborted || this.#yieldDropEpoch !== dropEpoch))
+							throw promptPreflightCancelledError();
+					}
+					if (humanStoppedDuringRevalidation || this.#humanGoalStopGeneration !== humanStopGeneration) {
+						deferred = true;
+						return "defer";
+					}
 					// Revalidation can await a pending provider-setup commit; classify any
 					// notifications that went stale during that wait before starting the run.
 					const readyFresh = classify();
@@ -9027,10 +9187,21 @@ export class AgentSession {
 			}
 			const lineageIdHash = this.#turnLineageIdHash;
 			if (lineageIdHash) {
+				const goal = this.#goalModeState?.goal;
 				bindToolLineage(ctx.toolCall.id, {
 					lineageIdHash,
 					promptAttemptEpoch: this.#promptGeneration,
 					endpointGeneration: this.#terminalEndpointGeneration,
+					...(goal
+						? {
+								goalId: goal.id,
+								...(goal.provenance?.source ? { goalSource: goal.provenance.source } : {}),
+								goalRunId:
+									goal.provenance?.source === "ultragoal"
+										? goal.provenance.runId
+										: this.sessionManager.getSessionId(),
+							}
+						: {}),
 					// Endpoint identity: the owned-registration registry is
 					// process-global and job ids restart per manager, so
 					// concurrent sessions must not collide (review thread P1).
@@ -9165,6 +9336,26 @@ export class AgentSession {
 
 		this.#syncTodoPhasesFromBranch();
 		this.#goalRuntime = new GoalRuntime({
+			assertCanActivate: async (operation, provenance) => {
+				// A forked session inherits the parent run's goal but not its run ownership;
+				// inherited state is normalized back to paused, so resume must refuse rather
+				// than persist an active state that can never continue.
+				if (
+					operation === "resume" &&
+					provenance?.source === "ultragoal" &&
+					provenance.runId !== this.sessionManager.getSessionId()
+				)
+					throw new Error(
+						"This goal was inherited from the Ultragoal run that created this session; a fork cannot resume it. Resume the run from the original session, or drop this goal here and create a new one.",
+					);
+				const held =
+					operation === "create" ? await this.#goalCreateHeld(provenance) : await this.#goalContinuationHeld();
+				if (held) throw new Error("This run is held. Confirm /goal drop --force interactively to abandon it.");
+			},
+			getOwnership: () => `${this.sessionManager.getCwd()}\0${this.sessionManager.getSessionId()}`,
+			getStopGeneration: () => this.#humanGoalStopGeneration,
+
+			canContinue: async () => !(await this.#goalContinuationHeld()),
 			getState: () => this.#goalModeState,
 			setState: state => this.#applyGoalModeState(state),
 			getCurrentUsage: () => {
@@ -10991,6 +11182,61 @@ export class AgentSession {
 	}
 
 	/**
+	 * Turn admission fence for a human force-drop whose owned work did not
+	 * provably stop. Job cancellation is cooperative, so an unsettled job may
+	 * still act on the workspace; the documented boundary is a new session, and
+	 * this rejects a same-session turn until the owned work settles.
+	 */
+	async #assertOwnedWorkSettledForNewTurn(): Promise<void> {
+		const sessionId = this.sessionManager.getSessionId();
+		// A human stop dispatches abort when its shared fence commits, then keeps
+		// publishing its stopped-history and goal markers. Do not admit a new turn
+		// until that publication finishes, or fresh-message persistence could clear
+		// the stopped-history fence before the stop writes it.
+		while (true) {
+			const publication = this.#goalStopPublications.get(sessionId);
+			if (!publication) break;
+			await publication;
+		}
+		while (true) {
+			const pending = this.#unsettledHumanStopOwnedWork.get(sessionId)?.[0];
+			if (!pending) return;
+			const exactTurnJobs = pending.turnScope
+				? findOwnedRegistrationsForTurn(pending.turnScope.lineageIdHash, pending.turnScope.attemptEpoch)
+				: [];
+			if ((await this.#settleGoalStopOwnedWork(pending.identity, exactTurnJobs)) === "stopped") {
+				this.#clearUnsettledHumanStopScope(sessionId, pending);
+				continue;
+			}
+			throw Object.assign(
+				new Error(
+					"This session still has owned work that could not be stopped after the forced goal drop. Start a new session instead of continuing here.",
+				),
+				{ code: "owned_work_unsettled" },
+			);
+		}
+	}
+
+	#recordUnsettledHumanStopScope(sessionId: string, scope: UnsettledHumanStopScope): void {
+		const current = this.#unsettledHumanStopOwnedWork.get(sessionId);
+		if (current?.includes(scope)) return;
+		this.#unsettledHumanStopOwnedWork.set(sessionId, [...(current ?? []), scope]);
+	}
+
+	#clearUnsettledHumanStopScope(sessionId: string, scope: UnsettledHumanStopScope): void {
+		const current = this.#unsettledHumanStopOwnedWork.get(sessionId);
+		if (!current) return;
+		const remaining = current.filter(entry => entry !== scope);
+		if (remaining.length > 0) this.#unsettledHumanStopOwnedWork.set(sessionId, remaining);
+		else this.#unsettledHumanStopOwnedWork.delete(sessionId);
+	}
+
+	#hasPendingOwnedWorkSettlement(): boolean {
+		const sessionId = this.sessionManager.getSessionId();
+		return this.#goalStopPublications.has(sessionId) || this.#unsettledHumanStopOwnedWork.has(sessionId);
+	}
+
+	/**
 	 * Turn admission only rehydrates workflow gate tools when restart cleanup changed
 	 * state or when turn-path hydration still needs its cheap checks: a failed
 	 * hydration retry, a confirmed-empty signature revalidation that detects
@@ -11162,6 +11408,7 @@ export class AgentSession {
 			completion: completion.promise,
 			completed: false,
 			succeeded: false,
+			humanStopGeneration: this.#humanGoalStopGeneration,
 			succeed: () => {
 				if (admission.completed) return;
 				admission.completed = true;
@@ -12054,6 +12301,9 @@ export class AgentSession {
 								this.#explicitUserSkillMessages.has(event.message),
 							);
 						}
+						if (event.message.role === "custom" && event.message.attribution === "user") {
+							await this.#clearStoppedHistoryFence(canonicalAdmission);
+						}
 					} catch (error) {
 						this.#abortRunForPublicationFailure("custom message append", error);
 					}
@@ -12086,6 +12336,9 @@ export class AgentSession {
 						);
 					}
 					if (event.message.role === "user") this.#noteSessionRecapUserMessage(event.message, appendedEntryId);
+					if (event.message.role === "user" || event.message.role === "developer") {
+						await this.#clearStoppedHistoryFence(canonicalAdmission);
+					}
 				} catch (error) {
 					canonicalAdmission?.fail(error);
 					// Typed near-limit append (#4566): the transcript hit the managed
@@ -12529,6 +12782,7 @@ export class AgentSession {
 					) {
 						this.#scheduleAgentContinue({
 							generation: maintenanceGeneration,
+							shouldContinue: async () => !(await this.#goalContinuationRecoveryHeld()),
 							skipCompactionCheck: true,
 							resourceRunId: activePromptHandle,
 							maintenanceContinuation: true,
@@ -13137,11 +13391,12 @@ export class AgentSession {
 	}
 
 	#scheduleAgentContinue(options?: {
+		humanStopGeneration?: number;
 		delayMs?: number;
 		generation?: number;
 		skipCompactionCheck?: boolean;
 		suppressPredecessorAgentEnd?: boolean;
-		shouldContinue?: () => boolean;
+		shouldContinue?: () => boolean | Promise<boolean>;
 		onSkip?: (
 			reason: "generation_changed" | "aborted_signal" | "queue_drained" | "handoff_in_progress" | "terminal_turn",
 		) => void;
@@ -13183,6 +13438,7 @@ export class AgentSession {
 		parkWhileAwaitingJobs?: boolean;
 	}): Promise<void> {
 		this.#agentContinueScheduleCount++;
+		const humanStopGeneration = options?.humanStopGeneration ?? this.#humanGoalStopGeneration;
 		const continuationAdmission = this.#captureScheduledContinuationAdmission();
 		const scheduledSdkOwnership = options?.sdkOwnership;
 		const selectionFenceGeneration =
@@ -13204,6 +13460,7 @@ export class AgentSession {
 					this.#scheduleAgentContinue({
 						...options,
 						generation: deferredPromptGeneration,
+						humanStopGeneration,
 						selectionFenceGeneration,
 						deferredPredecessorAgentEnd,
 						sdkOwnership: scheduledSdkOwnership,
@@ -13254,11 +13511,7 @@ export class AgentSession {
 						await this.#withSessionAdmission(
 							"prompt",
 							async () => {
-								const canContinue = (): boolean => {
-									if (options?.parkWhileAwaitingJobs && this.isAwaitingJobs) {
-										skip("queue_drained");
-										return false;
-									}
+								const cancellationAdmissible = (): boolean => {
 									if (scheduledSignal.aborted || this.#isDisposed) {
 										skip("aborted_signal");
 										return false;
@@ -13267,6 +13520,18 @@ export class AgentSession {
 										skip("generation_changed");
 										return false;
 									}
+									return true;
+								};
+								const canContinue = async (): Promise<boolean> => {
+									if (humanStopGeneration !== this.#humanGoalStopGeneration) {
+										skip("generation_changed");
+										return false;
+									}
+									if (options?.parkWhileAwaitingJobs && this.isAwaitingJobs) {
+										skip("queue_drained");
+										return false;
+									}
+									if (!cancellationAdmissible()) return false;
 									if (this.#cancelAndSubmitInProgress && !options?.allowDuringCancelAndSubmit) {
 										skip("queue_drained");
 										return false;
@@ -13277,18 +13542,31 @@ export class AgentSession {
 										skip("handoff_in_progress");
 										return false;
 									}
-									if (options?.shouldContinue && !options.shouldContinue()) {
+									if (options?.shouldContinue && !(await options.shouldContinue())) {
 										skip("queue_drained");
+										return false;
+									}
+									if (!cancellationAdmissible()) return false;
+									if (humanStopGeneration !== this.#humanGoalStopGeneration) {
+										skip("generation_changed");
 										return false;
 									}
 									return true;
 								};
-								if (!canContinue()) {
+								if (!(await canContinue())) {
 									settleLease();
 									return;
 								}
 								await this.#awaitStartupTurnBarrier(scheduledSignal);
-								if (!canContinue()) {
+								if (!(await canContinue())) {
+									settleLease();
+									return;
+								}
+								// Queued follow-up and delivery continuations bypass #promptWithMessage, so
+								// they must honor the same publication and owned-work settlement fence before
+								// admitting a turn beside surviving goal-owned work.
+								if (this.#hasPendingOwnedWorkSettlement()) await this.#assertOwnedWorkSettledForNewTurn();
+								if (!(await canContinue())) {
 									settleLease();
 									return;
 								}
@@ -13306,7 +13584,7 @@ export class AgentSession {
 										if (!(error instanceof ModelUnavailableError)) throw error;
 										startRefusal = error;
 									}
-									if (!canContinue()) return;
+									if (!(await canContinue())) return;
 									// The refused batch left the queue, whether refused or wholly parked or dropped
 									// by the consumption hook. Whatever is still queued (or deferred behind it)
 									// gets its own continuation, which revalidates the model again.
@@ -13327,7 +13605,7 @@ export class AgentSession {
 									}
 									if (!options?.skipCompactionCheck && !startRefusal) {
 										await this.#checkEstimatedContextBeforePrompt();
-										if (!canContinue()) return;
+										if (!(await canContinue())) return;
 									}
 									if (scheduledSignal.aborted) {
 										skip("aborted_signal");
@@ -13337,10 +13615,11 @@ export class AgentSession {
 										skip("generation_changed");
 										return;
 									}
-									if (options?.shouldContinue && !options.shouldContinue()) {
+									if (options?.shouldContinue && !(await options.shouldContinue())) {
 										skip("queue_drained");
 										return;
 									}
+									if (!cancellationAdmissible()) return;
 									// Refresh media before claiming the predecessor lease. Decoding can yield,
 									// so the final admission fence and queue snapshot must still follow it.
 									if (!startRefusal && this.agent.hasQueuedMessages()) {
@@ -13353,10 +13632,16 @@ export class AgentSession {
 												scheduledSignal,
 												message.videoReferences,
 											);
-											if (!canContinue()) return;
+											if (!(await canContinue())) return;
 											if (prepared) message.videoReferences = prepared;
 											else delete message.videoReferences;
 										}
+									}
+									// Revalidate the caller-captured stop generation after the awaited
+									// predicate and before fresh-root identity promotion or continuation.
+									if (humanStopGeneration !== this.#humanGoalStopGeneration) {
+										skip("generation_changed");
+										return;
 									}
 									// Final synchronous boundary before agent.continue* entry; no await
 									// intervenes between here and method entry. A same-turn continuation
@@ -13520,7 +13805,7 @@ export class AgentSession {
 											this.#isAgentBusyError(error) &&
 											!predecessorAccepted &&
 											!terminalized &&
-											canContinue()
+											(await canContinue())
 										) {
 											if (busyReschedules < AGENT_CONTINUE_BUSY_MAX_RESCHEDULES) {
 												busyReschedules += 1;
@@ -13657,6 +13942,42 @@ export class AgentSession {
 		return canContinuePersistedHistory(this.agent.state.messages, this.#isCleanupWarning);
 	}
 
+	async #stoppedHistoryState(): Promise<"stopped" | "resumed" | "absent"> {
+		return readStoppedHistoryState(this.sessionManager.getCwd(), this.sessionManager.getSessionId());
+	}
+
+	async #persistedRecoveryHeld(): Promise<boolean> {
+		const sessionId = this.sessionManager.getSessionId();
+		if (this.#committingGoalStops.has(sessionId)) return true;
+		// A committed stop whose cleanup still failed is live evidence even if an
+		// earlier `resumed` marker has not yet been retired.
+		if (this.#humanGoalStopRetries.has(sessionId)) return true;
+		const history = await this.#stoppedHistoryState();
+		if (history === "stopped") return true;
+		if (history === "resumed") {
+			// The resumed marker supersedes only the stop generations it recorded; a
+			// newer stop that committed before rewriting stopped-history still holds.
+			return resumedHistorySupersededByStop(this.sessionManager.getCwd(), sessionId);
+		}
+		return (
+			(await this.#goalSessionHeld()) ||
+			(await this.#goalContinuationHeld()) ||
+			(await committedInlineGoalCancellationExists(this.sessionManager.getCwd(), sessionId))
+		);
+	}
+
+	async #clearStoppedHistoryFence(admission?: CanonicalMessageAdmission): Promise<void> {
+		// A message admitted before the latest human stop belongs to the stopped turn;
+		// if it completes behind a contended canonical predecessor it must not turn the
+		// newer stopped-history marker back into resumed.
+		if (admission && admission.humanStopGeneration !== this.#humanGoalStopGeneration) return;
+		try {
+			await clearStoppedHistoryFence(this.sessionManager.getCwd(), this.sessionManager.getSessionId());
+		} catch (error) {
+			logger.warn("Failed to clear stopped-history fence", { error: String(error) });
+		}
+	}
+
 	#continueAgentFromTail(options: AgentPromptOptions): Promise<void> {
 		return this.agent.continue(options, this.#isCleanupWarning);
 	}
@@ -13728,9 +14049,20 @@ export class AgentSession {
 		resourceRunId?: string,
 		sdkOwnership?: SdkContinuationOwnership,
 		remoteInput?: boolean,
+		humanStopGeneration = this.#humanGoalStopGeneration,
 	): Promise<boolean> {
+		const revoked = async () => {
+			if (humanStopGeneration !== this.#humanGoalStopGeneration) return true;
+			const held = await this.#goalContinuationRecoveryHeld();
+			if (humanStopGeneration !== this.#humanGoalStopGeneration) return true;
+			if (!held) return false;
+			if (this.agent.hasQueuedMessages()) this.#scheduleQueuedDelivery();
+			return true;
+		};
+		if (await revoked()) return false;
 		this.#stripOverflowFailedTurnForRetry();
 		const snapshot = await this.#compactionStateSnapshot();
+		if (await revoked()) return false;
 		if (
 			snapshot.goal?.status === "paused" &&
 			!snapshot.queuedMessages &&
@@ -13741,6 +14073,7 @@ export class AgentSession {
 		}
 		if (this.#isResumableAgentTail()) {
 			this.#scheduleAgentContinue({
+				shouldContinue: async () => !(await revoked()),
 				delayMs: 100,
 				generation,
 				suppressPredecessorAgentEnd: true,
@@ -13755,7 +14088,7 @@ export class AgentSession {
 
 		const compactionSettings = this.settings.getGroup("compaction");
 		if (compactionSettings.autoContinue !== false) {
-			this.#scheduleAutoContinuePrompt(
+			await this.#scheduleAutoContinuePrompt(
 				generation,
 				false,
 				resourceRunId,
@@ -13771,7 +14104,7 @@ export class AgentSession {
 		return false;
 	}
 
-	#scheduleAutoContinuePrompt(
+	async #scheduleAutoContinuePrompt(
 		generation: number,
 		requireUnfinishedWork = true,
 		resourceRunId?: string,
@@ -13780,7 +14113,14 @@ export class AgentSession {
 		sdkOwnership?: SdkContinuationOwnership,
 		/** The run it continues carries remote input (with or without an SDK token). */
 		remoteInput?: boolean,
-	): void {
+		humanStopGeneration = this.#humanGoalStopGeneration,
+	): Promise<void> {
+		const revoked = async () => {
+			if (humanStopGeneration !== this.#humanGoalStopGeneration) return true;
+			const held = await this.#goalContinuationRecoveryHeld();
+			return held || humanStopGeneration !== this.#humanGoalStopGeneration;
+		};
+		if (await revoked()) return;
 		// Counted like every other continuation scheduler, so the terminal that scheduled this one knows the
 		// turn is not over and publishes no recap before the continuation's own terminal does.
 		this.#agentContinueScheduleCount++;
@@ -13794,6 +14134,7 @@ export class AgentSession {
 					deferredPredecessorAgentEnd,
 					sdkOwnership,
 					remoteInput,
+					humanStopGeneration,
 				);
 			return;
 		}
@@ -13816,7 +14157,7 @@ export class AgentSession {
 				this.#logCompactionContinuationSkipped("auto_continue_prompt", "aborted_signal");
 				return false;
 			}
-			if (this.#isDisposed || this.#promptGeneration !== scheduledGeneration) {
+			if ((await revoked()) || this.#isDisposed || this.#promptGeneration !== scheduledGeneration) {
 				this.#logCompactionContinuationSkipped(
 					"auto_continue_prompt",
 					this.#isDisposed ? "session_disposed" : "generation_changed",
@@ -13867,9 +14208,9 @@ export class AgentSession {
 				deferredPredecessorAgentEnd ??
 				this.#claimDeferredAgentEndForContinuation(this.#reserveDeferredAgentEndForContinuation());
 			const precedingSelectionFence = this.#selectionFenceTail;
-			const deferredScheduling = precedingSelectionFence.then(() => {
+			const deferredScheduling = precedingSelectionFence.then(async () => {
 				try {
-					this.#scheduleAutoContinuePrompt(
+					await this.#scheduleAutoContinuePrompt(
 						generation,
 						requireUnfinishedWork,
 						resourceRunId,
@@ -13877,6 +14218,7 @@ export class AgentSession {
 						predecessorAgentEnd,
 						scheduledSdkOwnership,
 						scheduledRemoteInput,
+						humanStopGeneration,
 					);
 				} finally {
 					this.#endSelectionFenceDeferralTracking(selectionFenceGeneration);
@@ -13905,7 +14247,7 @@ export class AgentSession {
 								this.#logCompactionContinuationSkipped("auto_continue_prompt", "aborted_signal");
 								return;
 							}
-							if (this.#promptGeneration !== scheduledGeneration) {
+							if ((await revoked()) || this.#promptGeneration !== scheduledGeneration) {
 								this.#logCompactionContinuationSkipped("auto_continue_prompt", "generation_changed");
 								return;
 							}
@@ -13920,6 +14262,7 @@ export class AgentSession {
 								recoverySnapshot.activeSkills,
 							);
 							const promptText = recoveryPrompt ?? autoContinuePrompt;
+							if ((await revoked()) || signal.aborted || this.#promptGeneration !== scheduledGeneration) return;
 							await this.#promptWithMessage(
 								{
 									role: "developer",
@@ -20562,6 +20905,12 @@ export class AgentSession {
 			preflightSignal,
 		);
 		this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
+		// A persisted human stop survives restart; a stopped transcript tail must
+		// not resume the abandoned run on startup continuation or audit replay.
+		if (await this.#persistedRecoveryHeld()) {
+			throw new Error("This run is held. Confirm /goal drop --force interactively to abandon it.");
+		}
+		this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
 		const inFlightPrompt = this.#beginInFlight();
 		let hindsightRecall: string | undefined;
 		let continuationSdkRunToken: string | undefined;
@@ -21039,12 +21388,571 @@ export class AgentSession {
 		return this.#sdkPlanModeHandler(on);
 	}
 
-	async operateGoal(
-		op: "create" | "get" | "resume" | "pause" | "complete" | "drop",
-		objective?: string,
-	): Promise<unknown> {
+	async #inlineGoalHeld(goalId: string): Promise<boolean> {
+		const { sessionManager } = this;
+		return inlineGoalCancellationEvidenceExists(sessionManager.getCwd(), sessionManager.getSessionId(), goalId);
+	}
+
+	async #goalCreateHeld(provenance?: Goal["provenance"]): Promise<boolean> {
+		const sessionId = this.sessionManager.getSessionId();
+		if (this.#committingGoalStops.has(sessionId)) return true;
+		if (provenance?.source !== "ultragoal") return false;
+		return (
+			this.#humanStoppedGoalSessions.has(sessionId) ||
+			(await isUltragoalRunHeld(this.sessionManager.getCwd(), sessionId)) ||
+			(await isUltragoalRunHeld(this.sessionManager.getCwd(), provenance.runId))
+		);
+	}
+
+	async #goalContinuationHeld(): Promise<boolean> {
+		const goal = this.#goalModeState?.goal;
+		if (!goal) return this.#goalSessionHeld();
+		return this.#isGoalHeld(goal);
+	}
+
+	async #isGoalHeld(goal: Goal): Promise<boolean> {
+		const sessionId = this.sessionManager.getSessionId();
+		const cwd = this.sessionManager.getCwd();
+		if (this.#committingGoalStops.has(sessionId) || (await this.#inlineGoalHeld(goal.id))) return true;
+		if (goal.provenance?.source === "user") return humanCancellationHoldsGoal(cwd, sessionId, goal.id);
+		return (
+			this.#humanStoppedGoalSessions.has(sessionId) ||
+			(await isUltragoalRunHeld(cwd, sessionId)) ||
+			(goal.provenance?.source === "ultragoal" && (await isUltragoalRunHeld(cwd, goal.provenance.runId)))
+		);
+	}
+
+	async #goalSessionHeld(): Promise<boolean> {
+		const sessionId = this.sessionManager.getSessionId();
+		return (
+			this.#committingGoalStops.has(sessionId) ||
+			this.#humanStoppedGoalSessions.has(sessionId) ||
+			(await isUltragoalRunHeld(this.sessionManager.getCwd(), sessionId))
+		);
+	}
+
+	/** Admission veto only. A workspace hold is not permission to clear the goal. */
+	async isGoalRunCancelled(options?: { confirmedOnly?: boolean; goal?: Goal }): Promise<boolean> {
+		const sessionId = this.sessionManager.getSessionId();
+		if (options?.confirmedOnly) {
+			if (options.goal?.provenance?.source === "user") return false;
+			return this.#humanStoppedGoalSessions.has(sessionId);
+		}
+		if (options?.goal) return this.#isGoalHeld(options.goal);
+		return this.#goalContinuationHeld();
+	}
+
+	/**
+	 * Settle owned registrations causally bound to the stopped goal/run. The
+	 * exact-turn lookup needs a foreground handle; after the handle ends, only
+	 * registrations carrying the stopped goal/run identity are authoritative
+	 * owned work. Endpoint membership alone is never proof: unrelated jobs in
+	 * the same session must not be cancelled by an idle force-drop.
+	 */
+	async #settleGoalStopOwnedWork(
+		identity: GoalStopIdentity,
+		exactTurnJobs: TurnRegistrationKey[] = [],
+	): Promise<"stopped" | "uncertain"> {
+		const endpointId = this.#ownedRegistrationEndpoint();
+		const goalJobs = findOwnedRegistrationsForGoal(endpointId, identity);
+		const jobsByKey = new Map<string, TurnRegistrationKey>();
+		for (const key of [...goalJobs, ...exactTurnJobs]) {
+			jobsByKey.set(`${key.endpointId ?? ""}\u0000${key.jobId}\u0000${key.jobGeneration}`, key);
+		}
+		const jobs = [...jobsByKey.values()];
+		if (identity.goalId === undefined && jobs.length === 0) {
+			// Without an authoritative goal/run identity an empty identity-filtered
+			// result is not proof of settlement while endpoint-owned work remains.
+			if (
+				findOwnedRegistrationsForEndpoint(endpointId).length > 0 ||
+				isOwnedRegistrationIncompleteForEndpoint(endpointId)
+			)
+				return "uncertain";
+			return "stopped";
+		}
+		// Same manager whose endpoint minted the registrations, so settlement can
+		// resolve and cancel the exact captured jobs.
+		const manager = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
+		const settled = jobs.length === 0 || (manager && (await settleOwnedWork(manager, jobs, 500)) === "stopped");
+		if (!settled || isOwnedRegistrationIncompleteForEndpoint(endpointId)) return "uncertain";
+		return "stopped";
+	}
+
+	async #settleEndpointOwnedWork(
+		identity: GoalStopIdentity,
+		exactTurnJobs: TurnRegistrationKey[] = [],
+	): Promise<"stopped" | "uncertain"> {
+		return this.#settleGoalStopOwnedWork(identity, exactTurnJobs);
+	}
+
+	async #abortLocalGoalTurn(
+		identity: GoalStopIdentity,
+		options: {
+			turnHandle?: string;
+			expectedEpoch?: number;
+			lineageIdHash?: string;
+			settleOnly?: boolean;
+			preserveCapturedScope?: boolean;
+		} = {},
+	) {
+		// A late fallback must stay bound to the original turn: when the caller
+		// captured a handle and a successor now owns the session, do not abort it.
+		const handle = options.settleOnly
+			? undefined
+			: options.turnHandle === undefined
+				? this.activePromptHandle
+				: this.activePromptHandle === options.turnHandle
+					? options.turnHandle
+					: undefined;
+		if (!handle) {
+			if (options.turnHandle === undefined && !options.settleOnly) this.cancelPendingPreflightForTerminalAbort();
+			// The foreground run may have ended while a goal-owned Bash/task job
+			// stays backgrounded; enumerate and settle the run's owned work
+			// instead of returning uncertainty with the process still running.
+			const lineageIdHash = options.preserveCapturedScope
+				? options.lineageIdHash
+				: (options.lineageIdHash ?? this.#turnLineageIdHash);
+			const attemptEpoch = options.preserveCapturedScope
+				? options.expectedEpoch
+				: options.lineageIdHash !== undefined
+					? options.expectedEpoch
+					: this.getTerminalTurnEpoch();
+			const exactTurnJobs =
+				lineageIdHash !== undefined && attemptEpoch !== undefined
+					? findOwnedRegistrationsForTurn(lineageIdHash, attemptEpoch)
+					: [];
+			return {
+				turn: "no_active_turn",
+				ownedWork: await this.#settleEndpointOwnedWork(identity, exactTurnJobs),
+			};
+		}
+		const proof = await this.abortPromptAndWait(handle, {
+			graceMs: 1000,
+			terminal: {
+				scope: "owned",
+				expectedEpoch: options.expectedEpoch ?? this.getTerminalTurnEpoch(),
+			},
+		});
+		const turn = proof.status === "settled" ? "stopped" : "uncertain";
+		const scope = proof.terminalScope;
+		if (!scope) return { turn, ownedWork: "uncertain" };
+		const { lineageIdHash, abortedAttemptEpoch } = scope;
+		const jobs = findOwnedRegistrationsForTurn(lineageIdHash, abortedAttemptEpoch);
+		const settledOwnedWork = await this.#settleGoalStopOwnedWork(identity, jobs);
+		const complete = !isOwnedAttemptRegistrationIncomplete(lineageIdHash, abortedAttemptEpoch);
+		return {
+			turn,
+			ownedWork: turn === "stopped" && settledOwnedWork === "stopped" && complete ? "stopped" : "uncertain",
+		};
+	}
+
+	#isIndependentPostStopTurnRetry(): boolean {
+		if (!this.#turnLineageIdHash) return false;
+		return this.#independentPostStopTurnLineages.has(
+			`${this.sessionManager.getSessionId()}\0${this.#turnLineageIdHash}`,
+		);
+	}
+
+	/** Allow maintenance recovery for an independently admitted post-stop turn without reopening a held goal. */
+	async #goalContinuationRecoveryHeld(): Promise<boolean> {
+		const sessionId = this.sessionManager.getSessionId();
+		if (this.#committingGoalStops.has(sessionId) || this.#humanGoalStopRetries.has(sessionId)) return true;
+		const history = await this.#stoppedHistoryState();
+		if (history === "stopped") return true;
+		if (history === "resumed") {
+			if (await resumedHistorySupersededByStop(this.sessionManager.getCwd(), sessionId)) return true;
+			const goal = this.#goalModeState?.goal;
+			return goal !== undefined && (await this.#isGoalHeld(goal));
+		}
+		if (this.#isIndependentPostStopTurnRetry()) {
+			const goal = this.#goalModeState?.goal;
+			return goal !== undefined && (await this.#isGoalHeld(goal));
+		}
+		return (
+			(await this.#goalContinuationHeld()) ||
+			(await committedInlineGoalCancellationExists(this.sessionManager.getCwd(), sessionId))
+		);
+	}
+
+	#persistedRestorableGoal(): Goal | undefined {
 		try {
-			switch (op) {
+			const context = this.buildDisplaySessionContext();
+			if (context.mode !== "goal" && context.mode !== "goal_paused") return undefined;
+			if (!this.settings.get("goal.enabled")) return undefined;
+			return normalizeGoal(context.modeData?.goal) ?? undefined;
+		} catch {
+			return undefined;
+		}
+	}
+
+	#captureGoalStop() {
+		const sessionId = this.sessionManager.getSessionId();
+		const cwd = this.sessionManager.getCwd();
+		const goal = this.#goalModeState?.goal ?? this.#persistedRestorableGoal();
+		const goalId = goal?.id;
+		const provenance = goal?.provenance;
+		const source = provenance?.source;
+		const runId = provenance?.source === "ultragoal" ? provenance.runId : sessionId;
+		const provenanceGoalId = provenance?.source === "ultragoal" ? provenance.goalId : undefined;
+		const remembered =
+			goal === undefined && this.#lastGoalOwnership?.sessionId === sessionId && this.#lastGoalOwnership.cwd === cwd
+				? this.#lastGoalOwnership
+				: undefined;
+		const identity: GoalStopIdentity = remembered
+			? { ...remembered.identity, provenanceGoalId: remembered.provenanceGoalId }
+			: { goalId, provenanceGoalId, source, runId };
+		const turnCaptured = this.activePromptHandle !== undefined || this.agent.state.isStreaming;
+		const generation = this.#promptGeneration;
+		const stopGeneration = this.#humanGoalStopGeneration;
+		const current = () => {
+			if (this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getCwd() !== cwd) return false;
+			const liveGoal = this.#goalModeState?.goal;
+			const authoritative = liveGoal ?? this.#persistedRestorableGoal();
+			if (goalId === undefined) return liveGoal === undefined && authoritative === undefined;
+			return (
+				authoritative?.id === goalId &&
+				authoritative?.provenance?.source === provenance?.source &&
+				(authoritative?.provenance?.source !== "ultragoal" || authoritative.provenance.runId === runId)
+			);
+		};
+		return async (onValidated?: () => void) => {
+			const existing = this.#humanGoalStopRetries.get(sessionId) ?? this.#humanStoppedGoalSessions.get(sessionId);
+			if (
+				!current() ||
+				(existing && existing.cwd !== cwd) ||
+				generation !== this.#promptGeneration ||
+				stopGeneration !== this.#humanGoalStopGeneration
+			) {
+				throw new Error("Goal stop scope changed. Confirm again in the original workspace.");
+			}
+			onValidated?.();
+			// Only the owning session may write a durable Ultragoal hold. An inherited
+			// fork goal stops through its fork-local marker unless this fork owns
+			// unfinished state of its own.
+			const ownsUltragoalRun = source === "ultragoal" && runId === sessionId;
+			return this.#stopConfirmedGoal(sessionId, cwd, ownsUltragoalRun, current, identity, turnCaptured);
+		};
+	}
+
+	#matchingGoalStopRecord(
+		sessionId: string,
+		cwd: string,
+		identity: GoalStopIdentity,
+	): HumanGoalStopRecord | undefined {
+		// A cleanup retry reuses the stop that already published its hold. A stop
+		// confirmed while a different turn is active is a fresh confirmation and must
+		// dispatch its own scoped abort with a new idempotency key.
+		const activeTurn = this.activePromptHandle;
+		const resumesSameTurn = (record: HumanGoalStopRecord) =>
+			record.turnLineageIdHash === this.#turnLineageIdHash &&
+			(activeTurn === undefined || record.turnHandle === activeTurn);
+		const retry = this.#humanGoalStopRetries.get(sessionId);
+		if (retry && goalStopRecordMatches(retry, cwd, identity) && resumesSameTurn(retry)) return retry;
+		const hold = this.#humanStoppedGoalSessions.get(sessionId);
+		if (hold && goalStopRecordMatches(hold, cwd, identity) && resumesSameTurn(hold)) return hold;
+		return undefined;
+	}
+
+	async #stopConfirmedGoal(
+		sessionId: string,
+		cwd: string,
+		durable: boolean,
+		current: () => boolean,
+		identity: GoalStopIdentity,
+		turnCaptured = false,
+	): Promise<unknown> {
+		// Revoke admission synchronously, before filesystem work or abort settlement.
+		const existingStop = this.#matchingGoalStopRecord(sessionId, cwd, identity);
+		const retry = existingStop !== undefined;
+		if (this.#committingGoalStops.has(sessionId)) throw new Error("A goal stop is already in progress.");
+		this.#committingGoalStops.add(sessionId);
+		const publication = Promise.withResolvers<void>();
+		this.#goalStopPublications.set(sessionId, publication.promise);
+		const finishPublication = () => {
+			if (this.#goalStopPublications.get(sessionId) === publication.promise)
+				this.#goalStopPublications.delete(sessionId);
+			publication.resolve();
+		};
+		const confirmation: HumanGoalStopRecord = existingStop ?? {
+			cwd,
+			goalId: identity.goalId,
+			provenanceGoalId: identity.provenanceGoalId,
+			source: identity.source,
+			runId: identity.runId,
+			eventId: crypto.randomUUID(),
+			cancelledAt: new Date().toISOString(),
+			audited: false,
+			turnHandle: this.activePromptHandle,
+			turnLineageIdHash: this.#turnLineageIdHash,
+			turnCaptured,
+		};
+		this.#humanGoalStopGeneration++;
+		this.#deferredAutoContinueDuringTransition = undefined;
+		const abortOwned = humanGoalStopAbortHost(this);
+		const generation = this.#promptGeneration;
+		const stopTurnLineageIdHash = this.#turnLineageIdHash;
+		const stopTurnAttemptEpoch = this.getTerminalTurnEpoch();
+		const stopTurnScope =
+			stopTurnLineageIdHash !== undefined && stopTurnAttemptEpoch !== undefined
+				? { lineageIdHash: stopTurnLineageIdHash, attemptEpoch: stopTurnAttemptEpoch }
+				: undefined;
+		const stopScopeEntry: UnsettledHumanStopScope = { identity, turnScope: stopTurnScope };
+		const sameSession = () =>
+			this.sessionManager.getSessionId() === sessionId && this.sessionManager.getCwd() === cwd;
+		const abortStopped = (result: unknown): boolean =>
+			typeof result === "object" &&
+			result !== null &&
+			"turn" in result &&
+			(result as { turn?: unknown }).turn === "stopped";
+		const abortNoActiveTurn = (result: unknown): boolean =>
+			typeof result === "object" &&
+			result !== null &&
+			"turn" in result &&
+			(result as { turn?: unknown }).turn === "no_active_turn";
+		const ownedWorkOf = (result: unknown): unknown =>
+			typeof result === "object" && result !== null && "ownedWork" in result
+				? (result as { ownedWork?: unknown }).ownedWork
+				: undefined;
+		const withUncertainOwnedWork = (result: unknown): unknown => {
+			if (typeof result === "object" && result !== null && !Array.isArray(result)) {
+				return { ...(result as Record<string, unknown>), ownedWork: "uncertain" };
+			}
+			return { turn: "uncertain", ownedWork: "uncertain", reason: "owned_work_unsettled" };
+		};
+		const abortLocally = async (
+			primary?: unknown,
+			options?: {
+				turnHandle?: string;
+				expectedEpoch?: number;
+				lineageIdHash?: string;
+				settleOnly?: boolean;
+				preserveCapturedScope?: boolean;
+			},
+		): Promise<unknown> => {
+			const local = await this.#abortLocalGoalTurn(identity, options);
+			if (abortStopped(local)) return local;
+			if (primary !== undefined && !abortNoActiveTurn(primary)) {
+				if (ownedWorkOf(primary) === "stopped" && ownedWorkOf(local) !== "stopped")
+					return withUncertainOwnedWork(primary);
+				return primary;
+			}
+			return local;
+		};
+		const abortOriginalTurn = async () => {
+			// The plan lock may have outlived the original turn or even this session.
+			// Bind termination to the captured session and prompt generation rather
+			// than goal presence: an ordinary goal drop concurrent with fence
+			// publication must not skip the confirmed execution stop.
+			const activeTurnChanged = () => !sameSession() || generation !== this.#promptGeneration;
+			if (activeTurnChanged()) return { turn: "uncertain", ownedWork: "uncertain", reason: "active_turn_changed" };
+			// Bind every fallback and job settlement to the turn captured before the
+			// hosted await; a successor prompt may start in that window.
+			const originalTurnHandle = confirmation.turnHandle;
+			const lineageIdHash = stopTurnScope?.lineageIdHash;
+			const attemptEpoch = stopTurnScope?.attemptEpoch;
+			const finishLocally = async (primary?: unknown) => {
+				const result = await abortLocally(primary, {
+					turnHandle: originalTurnHandle,
+					expectedEpoch: attemptEpoch,
+					lineageIdHash,
+				});
+				if (activeTurnChanged())
+					return { turn: "uncertain", ownedWork: "uncertain", reason: "active_turn_changed" };
+				return result;
+			};
+			if (!abortOwned) return finishLocally();
+			let result: unknown;
+			try {
+				result = await abortOwned(`goal-stop:${confirmation.eventId}`);
+			} catch {
+				// SDK hosting can be unavailable and notifications absent. The durable
+				// fence is already committed, so the session-local terminal abort must
+				// still be attempted instead of leaving the live turn running. The goal
+				// may already be dropped while this hosted abort rejected; bind the fallback
+				// to the captured session and prompt generation instead of `current()`.
+				if (activeTurnChanged())
+					return { turn: "uncertain", ownedWork: "uncertain", reason: "active_turn_changed" };
+				return finishLocally();
+			}
+			if (activeTurnChanged()) return { turn: "uncertain", ownedWork: "uncertain", reason: "active_turn_changed" };
+			// An in-memory session can have an SDK reconciliation store with no file
+			// path; terminalAbort then returns no_store before aborting any work.
+			if (isNoStoreTerminalAbortResult(result)) return finishLocally();
+			if (!abortStopped(result)) return finishLocally(result);
+			// A hosted stopped result is trusted only when the session's own foreground
+			// state confirms the captured turn ended. A replaceable or broken host
+			// callback must not report a confirmed stop while the prompt still runs.
+			if (this.agent.state.isStreaming || this.activePromptHandle !== undefined) return finishLocally();
+			// Hosted success can settle only the active attempt. Settle every
+			// remaining goal-owned registration (including earlier attempts) and
+			// any surviving active-attempt job before accepting stopped.
+			const activeTurnJobs =
+				lineageIdHash !== undefined && attemptEpoch !== undefined
+					? findOwnedRegistrationsForTurn(lineageIdHash, attemptEpoch)
+					: [];
+			const settledOwnedWork = await this.#settleGoalStopOwnedWork(identity, activeTurnJobs);
+			if (activeTurnChanged()) return { turn: "uncertain", ownedWork: "uncertain", reason: "active_turn_changed" };
+			if (settledOwnedWork !== "stopped") return withUncertainOwnedWork(result);
+			return result;
+		};
+		// Commit the restart fence before abort can terminate this process. A failed
+		// cancellation write must not dispatch terminal abort or report a durable stop.
+		const failures: unknown[] = [];
+		let abortResult: Promise<unknown> | undefined;
+		const dispatchAbort = (task: () => Promise<unknown>) => {
+			// Install the admission fence before abort can settle so a successor cannot
+			// run beside owned work while terminal settlement is still pending.
+			this.#recordUnsettledHumanStopScope(sessionId, stopScopeEntry);
+			// Dispatch synchronously, but never await terminal settlement under the plan lock.
+			abortResult = task().catch(error => ({
+				turn: "uncertain",
+				reason: error instanceof Error ? error.message : String(error),
+			}));
+		};
+		const onCommit = () => {
+			this.#humanStoppedGoalSessions.set(sessionId, confirmation);
+			this.#humanGoalStopRetries.set(sessionId, confirmation);
+			if (stopTurnLineageIdHash !== undefined) {
+				// A confirmed stop ends the independent post-stop grace for the turn it
+				// stops; retry() must not replay that turn against the new hold.
+				this.#independentPostStopTurnLineages.delete(`${sessionId}\0${stopTurnLineageIdHash}`);
+			}
+			dispatchAbort(abortOriginalTurn);
+			if (current()) {
+				void this.#emitSessionEvent({ type: "goal_updated", goal: null }).catch(error => {
+					logger.warn("Failed to publish human goal stop", { error: String(error) });
+				});
+			}
+		};
+		const onExistingCommit = () => {
+			// A cleanup retry can resume after the await inside cancelUltragoalRun
+			// while another session has taken over this runtime. Never dispatch an
+			// abort or settlement against that destination session.
+			if (!sameSession()) return;
+			// The fence already committed on an earlier attempt. If that attempt's
+			// abort did not settle the same live turn, retry the session-local
+			// terminal abort now; a retry after a stopped turn must not re-abort.
+			const sameLiveTurn =
+				confirmation.turnHandle !== undefined && this.activePromptHandle === confirmation.turnHandle;
+			if (sameLiveTurn) {
+				dispatchAbort(() => abortLocally());
+				return;
+			}
+			// The captured foreground turn may have ended while its owned background
+			// work remained unsettled. Retry settlement of the captured-turn (and
+			// goal-owned) registrations without aborting a successor foreground turn.
+			dispatchAbort(() =>
+				abortLocally(undefined, {
+					turnHandle: confirmation.turnHandle,
+					expectedEpoch: stopTurnScope?.attemptEpoch,
+					lineageIdHash: stopTurnScope?.lineageIdHash,
+					settleOnly: true,
+					preserveCapturedScope: true,
+				}),
+			);
+		};
+		const authoritativeIdentity = () => {
+			const goal = this.#goalModeState?.goal ?? this.#persistedRestorableGoal();
+			if (!goal) return undefined;
+			return {
+				goalId: goal.id,
+				provenanceGoalId: goal.provenance?.source === "ultragoal" ? goal.provenance.goalId : undefined,
+			};
+		};
+		const revalidateIdentity = () => {
+			if (!current()) throw new Error("Goal stop scope changed. Confirm again in the original workspace.");
+		};
+		try {
+			durable = await cancelUltragoalRun(this, confirmation, durable, retry ? undefined : onCommit, {
+				identity: authoritativeIdentity,
+				revalidate: revalidateIdentity,
+				onExistingCommit,
+				onScope: scope => {
+					confirmation.scope = scope;
+				},
+				retryScope: retry ? existingStop?.scope : undefined,
+			});
+		} catch (error) {
+			// Only our successful commit can authorize teardown, never a pre-existing file.
+			if (!abortResult && !retry) {
+				this.#committingGoalStops.delete(sessionId);
+				throw error;
+			}
+			// Preserve the original committed scope: cleanup failure must not promote
+			// an inline stop into a session-wide durable run hold.
+			durable = confirmation.scope === undefined ? true : confirmation.scope === "durable";
+			failures.push(error);
+		} finally {
+			finishPublication();
+		}
+		try {
+			if (durable) await clearCancelledGoalModeRequest(cwd, sessionId);
+		} catch (error) {
+			failures.push(error);
+		}
+		try {
+			if (current()) {
+				// The drop can queue behind an accounting operation while another session
+				// takes over this runtime; bind cleanup to the confirmed session and goal.
+				await this.#goalRuntime.dropGoal({
+					expectedOwnership: `${cwd}\0${sessionId}`,
+					expectedGoalId: identity.goalId,
+				});
+			}
+		} catch (error) {
+			failures.push(error);
+		}
+		const execution = abortResult
+			? await abortResult
+			: { turn: "uncertain", ownedWork: "uncertain", reason: "already_cancelled" };
+		// An unproven stop fences the session even for a non-durable inline stop: job
+		// cancellation is cooperative, so a surviving endpoint-owned job outlives the
+		// foreground turn and would otherwise admit a later same-session prompt.
+		const ownedWork =
+			typeof execution === "object" && execution !== null && "ownedWork" in execution
+				? execution.ownedWork
+				: "uncertain";
+		if (ownedWork === "stopped") this.#clearUnsettledHumanStopScope(sessionId, stopScopeEntry);
+		else this.#recordUnsettledHumanStopScope(sessionId, stopScopeEntry);
+		this.#committingGoalStops.delete(sessionId);
+		const stopScope = confirmation.scope ?? (durable ? "durable" : "inline");
+		durable = stopScope === "durable";
+		const runFenceExists = durable || (await isUltragoalRunHeld(cwd, sessionId).catch(() => true));
+		if (failures.length > 0) {
+			this.#humanGoalStopRetries.set(sessionId, confirmation);
+		} else {
+			this.#humanGoalStopRetries.delete(sessionId);
+		}
+		if (stopScope === "inline" && failures.length === 0 && !runFenceExists) {
+			this.#humanStoppedGoalSessions.delete(sessionId);
+		}
+		if (failures.length > 0) {
+			const stopped =
+				typeof execution === "object" &&
+				execution !== null &&
+				"turn" in execution &&
+				execution.turn === "stopped" &&
+				"ownedWork" in execution &&
+				execution.ownedWork === "stopped";
+			throw Object.assign(
+				new AggregateError(
+					failures,
+					`Human cancellation was recorded, but cleanup failed. Execution termination is ${stopped ? "confirmed" : "uncertain"}. Retry the human stop to finish cleanup.`,
+				),
+				{ cancelled: true, execution },
+			);
+		}
+		return { cancelled: true, execution };
+	}
+
+	async operateGoal(op: OrdinaryGoalOperation, objective?: string): Promise<unknown> {
+		const requestedOp: unknown = op;
+		if (!isOrdinaryGoalOperation(requestedOp))
+			throw Object.assign(new Error("mode.goal.operate requires a supported op."), { code: "invalid_input" });
+		if (objective !== undefined && typeof objective !== "string")
+			throw Object.assign(new Error("mode.goal.operate objective must be a string."), { code: "invalid_input" });
+		try {
+			switch (requestedOp) {
 				case "create":
 					return await this.#goalRuntime.createGoal({ objective: objective ?? "" });
 				case "get":
@@ -21132,6 +22040,12 @@ export class AgentSession {
 	}
 
 	getGoalModeState(): GoalModeState | undefined {
+		if (
+			this.#humanStoppedGoalSessions.has(this.sessionManager.getSessionId()) &&
+			this.#goalModeState?.goal.provenance?.source !== "user"
+		) {
+			return undefined;
+		}
 		return this.#goalModeState;
 	}
 
@@ -21144,11 +22058,51 @@ export class AgentSession {
 		) {
 			this.#suppressNextGoalReminderAfterAbortGoalId = undefined;
 		}
+		if (state?.goal) {
+			const provenance = state.goal.provenance;
+			const sessionId = this.sessionManager.getSessionId();
+			this.#lastGoalOwnership = {
+				sessionId,
+				cwd: this.sessionManager.getCwd(),
+				identity: {
+					goalId: state.goal.id,
+					source: provenance?.source,
+					runId: provenance?.source === "ultragoal" ? provenance.runId : sessionId,
+				},
+				provenanceGoalId: provenance?.source === "ultragoal" ? provenance.goalId : undefined,
+			};
+		}
 		this.#goalModeState = state;
+		this.#goalModeStateGeneration++;
 	}
 
-	setGoalModeState(state: GoalModeState | undefined): void {
-		this.#applyGoalModeState(state);
+	setGoalModeState(state: GoalModeState | undefined): Promise<void> {
+		// An inherited fork goal belongs to its parent run, not this session ID.
+		const normalized = normalizeInheritedGoalState(state, this.sessionManager.getSessionId());
+		// Restored project evidence can veto activation, never authorize deletion.
+		this.#applyGoalModeState(normalized);
+		if (!normalized?.enabled) return Promise.resolve();
+		return this.#vetoHeldGoalModeState(normalized.goal);
+	}
+
+	async #vetoHeldGoalModeState(goal: Goal): Promise<void> {
+		const sessionManager = this.sessionManager;
+		const sessionId = sessionManager.getSessionId();
+		const cwd = sessionManager.getCwd();
+		const identityGeneration = sessionManager.getSessionIdentityGeneration();
+		const expectedState = this.#goalModeState;
+		if (!(await this.#isGoalHeld(goal))) return;
+		if (
+			this.sessionManager !== sessionManager ||
+			sessionManager.getSessionIdentityGeneration() !== identityGeneration ||
+			sessionManager.getSessionId() !== sessionId ||
+			sessionManager.getCwd() !== cwd ||
+			this.#goalModeState !== expectedState
+		)
+			return;
+		const current = this.#goalModeState;
+		if (!current?.enabled || current.goal.id !== goal.id) return;
+		this.#applyGoalModeState({ ...current, enabled: false });
 	}
 
 	/**
@@ -21157,7 +22111,7 @@ export class AgentSession {
 	 * are available, and only with a session-scoped plan path. A saved goal is
 	 * installed only when goal mode is enabled; otherwise the goal slot is cleared.
 	 */
-	#rebindSwitchedSessionMode(sessionContext: SessionContext): void {
+	async #rebindSwitchedSessionMode(sessionContext: SessionContext): Promise<void> {
 		const mode = sessionContext.mode;
 		const planEligible = mode === "plan" && this.settings.get("plan.enabled") && !this.isExplicitEmptyToolSelection();
 		if (planEligible) {
@@ -21170,7 +22124,9 @@ export class AgentSession {
 			(mode === "goal" || mode === "goal_paused") && this.settings.get("goal.enabled")
 				? normalizeGoal(sessionContext.modeData?.goal)
 				: undefined;
-		this.setGoalModeState(savedGoal ? { enabled: mode === "goal", mode: "active", goal: savedGoal } : undefined);
+		await this.setGoalModeState(
+			savedGoal ? { enabled: mode === "goal", mode: "active", goal: savedGoal } : undefined,
+		);
 		this.#resetInjectedContextSignatures();
 	}
 
@@ -21689,7 +22645,7 @@ export class AgentSession {
 	}
 
 	async sendGoalModeContext(options?: { deliverAs?: "steer" | "followUp" | "nextTurn" }): Promise<void> {
-		const message = this.#buildGoalModeMessage();
+		const message = await this.#buildGoalModeMessage();
 		if (!message) return;
 		await this.sendCustomMessage(
 			{
@@ -21710,7 +22666,8 @@ export class AgentSession {
 			this.sessionManager.getCwd(),
 			this.sessionManager.getSessionId(),
 		);
-		if (!pendingGoal) return false;
+		// The run may have been stopped while the bridge request was being consumed.
+		if (!pendingGoal || (await this.isGoalRunCancelled()) || (await this.#goalSessionHeld())) return false;
 		const currentState = this.getGoalModeState();
 		if (currentState?.goal && currentState.goal.status !== "complete" && currentState.goal.status !== "dropped") {
 			return false;
@@ -22016,8 +22973,8 @@ export class AgentSession {
 		};
 	}
 
-	#buildGoalModeMessage(): CustomMessage | null {
-		const content = this.#goalRuntime.buildActivePrompt();
+	async #buildGoalModeMessage(): Promise<CustomMessage | null> {
+		const content = await this.#goalRuntime.buildActivePromptIfAllowed();
 		if (!content) return null;
 		return {
 			role: "custom",
@@ -22052,13 +23009,13 @@ export class AgentSession {
 		return message;
 	}
 
-	#buildAutomaticGoalModeMessage(): CustomMessage | null {
+	async #buildAutomaticGoalModeMessage(): Promise<CustomMessage | null> {
 		const state = this.#goalModeState;
 		if (!state?.enabled || state.goal.status !== "active") {
 			this.#lastInjectedGoalContextSig = undefined;
 			return null;
 		}
-		const message = this.#buildGoalModeMessage();
+		const message = await this.#buildGoalModeMessage();
 		if (!message) {
 			this.#lastInjectedGoalContextSig = undefined;
 			return null;
@@ -23408,6 +24365,13 @@ export class AgentSession {
 		const admissionGate = this.#sessionTurnAdmissionGate(admissionSignal);
 		if (admissionGate) await admissionGate;
 		if (admissionSignal.aborted) throw promptPreflightCancelledError();
+		// A human force-drop whose owned work did not provably stop fences this
+		// session: an unsettled job may still act, so a same-session turn must not
+		// overlap it (the documented boundary is a new session).
+		await this.#assertOwnedWorkSettledForNewTurn();
+		// A terminal abort can cancel this pending prompt while the admission wait
+		// above is awaiting stop publication or owned-work settlement.
+		if (admissionSignal.aborted) throw promptPreflightCancelledError();
 		// Re-check after the publication await: a handoff can engage during that
 		// window, and #beginInFlight below would otherwise start a turn against the
 		// session being handed off.
@@ -23430,6 +24394,12 @@ export class AgentSession {
 		const predecessorAgentEndHold =
 			options?.predecessorAgentEndHold ?? this.#reserveDeferredAgentEndForContinuation();
 		const generation = this.#promptGeneration;
+		const inheritedIndependentPostStopTurn =
+			!options?.resetRetryReplaySafety && this.#isIndependentPostStopTurnRetry();
+		const sessionPreflightSignal = this.#promptPreflightAbortController.signal;
+		const preflightSignal = options?.preflightSignal
+			? AbortSignal.any([sessionPreflightSignal, options.preflightSignal])
+			: sessionPreflightSignal;
 		// Mint the immutable lineage identity for this prompt turn before the
 		// model runs; beforeToolCall attaches this lineage + attempt epoch to
 		// each tool call id so background registrations can be classified by
@@ -23439,11 +24409,13 @@ export class AgentSession {
 			generation,
 			this.#terminalLineageSecret,
 		);
-
-		const sessionPreflightSignal = this.#promptPreflightAbortController.signal;
-		const preflightSignal = options?.preflightSignal
-			? AbortSignal.any([sessionPreflightSignal, options.preflightSignal])
-			: sessionPreflightSignal;
+		const goalSessionHeld = options?.resetRetryReplaySafety ? await this.#goalSessionHeld() : false;
+		if (
+			!preflightSignal.aborted &&
+			((options?.resetRetryReplaySafety && goalSessionHeld) || inheritedIndependentPostStopTurn)
+		) {
+			this.#independentPostStopTurnLineages.add(`${this.sessionManager.getSessionId()}\0${this.#turnLineageIdHash}`);
+		}
 		const rosterClaim = this.#trustedPromptOnly ? null : this.#claimIrcRosterCandidate();
 		let hasPendingNextTurnMessages = false;
 		let pendingNextTurnMessageCount = 0;
@@ -23804,7 +24776,7 @@ export class AgentSession {
 				if (planModeMessage) {
 					messages.push(planModeMessage);
 				}
-				const goalModeMessage = this.#buildAutomaticGoalModeMessage();
+				const goalModeMessage = await this.#buildAutomaticGoalModeMessage();
 				if (goalModeMessage) {
 					messages.push(goalModeMessage);
 				}
@@ -24623,6 +25595,8 @@ export class AgentSession {
 			timestamp: Date.now(),
 		};
 		if (sources?.length) this.#queuedVideoSources.set(message, sources);
+		if (this.#hasPendingOwnedWorkSettlement()) await this.#assertOwnedWorkSettledForNewTurn();
+		if (options?.reservationSignal?.aborted) throw promptPreflightCancelledError();
 		return this.#queueFollowUpMessage(message, text || (images && images.length > 0 ? "[Image]" : ""), {
 			...options,
 			audioPrepared: true,
@@ -24806,6 +25780,7 @@ export class AgentSession {
 					this.#applyPreparedAudioToUserMessage(message, preparedAudio);
 				}
 			}
+			if (this.#hasPendingOwnedWorkSettlement()) await this.#assertOwnedWorkSettledForNewTurn();
 			if (reservationSignal?.aborted) throw promptPreflightCancelledError();
 			this.#assertExternalSessionIngress({
 				allowTrackedSuccessor: options?.allowDuringSessionTransition,
@@ -26566,6 +27541,28 @@ export class AgentSession {
 	 * up the accounting baseline, and respects explicit empty tool selection.
 	 */
 	async #restoreGoalModeStateFromBranch(): Promise<void> {
+		try {
+			await this.#restoreSavedGoalModeState();
+		} finally {
+			try {
+				await reconcilePendingInlineGoalCancellations(
+					this.sessionManager.getCwd(),
+					this.sessionManager.getSessionId(),
+				);
+			} catch (error) {
+				logger.warn("Failed to reconcile pending inline goal cancellations", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+	}
+
+	async #restoreSavedGoalModeState(): Promise<void> {
+		const sessionManager = this.sessionManager;
+		const sessionId = sessionManager.getSessionId();
+		const cwd = sessionManager.getCwd();
+		const goalOwnerBeforeCancellationCheck = this.#goalModeState?.goal?.id;
+		const goalModeStateGenerationBeforeCancellationCheck = this.#goalModeStateGeneration;
 		const sessionContext = this.buildDisplaySessionContext();
 		const mode = sessionContext.mode;
 		const savedGoal =
@@ -26573,6 +27570,22 @@ export class AgentSession {
 				? normalizeGoal(sessionContext.modeData?.goal)
 				: undefined;
 		if (!savedGoal) return;
+		const cancelled = await this.isGoalRunCancelled({ goal: savedGoal });
+		if (
+			this.sessionManager !== sessionManager ||
+			this.sessionManager.getSessionId() !== sessionId ||
+			this.sessionManager.getCwd() !== cwd ||
+			this.#goalModeStateGeneration !== goalModeStateGenerationBeforeCancellationCheck ||
+			this.#goalModeState?.goal?.id !== goalOwnerBeforeCancellationCheck
+		) {
+			return;
+		}
+		if (cancelled) {
+			if (!this.#humanStoppedGoalSessions.has(this.sessionManager.getSessionId()) && savedGoal.status === "active") {
+				await this.setGoalModeState({ enabled: false, mode: "active", goal: savedGoal });
+			}
+			return;
+		}
 
 		// When an SDK session explicitly requests zero tools (--no-tools), the goal
 		// tool is excluded to honor that contract. In this case, do not enable the goal
@@ -26586,16 +27599,16 @@ export class AgentSession {
 		// Set the initial goal state, preserving terminal states for completed/dropped goals
 		if (savedGoal.status === "complete") {
 			// A completed goal must be disabled and in exiting mode
-			this.setGoalModeState({ enabled: false, mode: "exiting", reason: "completed", goal: savedGoal });
+			await this.setGoalModeState({ enabled: false, mode: "exiting", reason: "completed", goal: savedGoal });
 		} else if (savedGoal.status === "dropped") {
 			// A dropped goal should not be restored as active
 			return;
 		} else if (savedGoal.status === "paused") {
 			// A paused goal is disabled but remains in active mode
-			this.setGoalModeState({ enabled: false, mode: "active", goal: savedGoal });
+			await this.setGoalModeState({ enabled: false, mode: "active", goal: savedGoal });
 		} else {
 			// An active goal is enabled in active mode (or mode_change persisted it as "goal")
-			this.setGoalModeState({ enabled: true, mode: "active", goal: savedGoal });
+			await this.setGoalModeState({ enabled: true, mode: "active", goal: savedGoal });
 		}
 
 		// Call onThreadResumed to set up the accounting baseline, just like the
@@ -26605,6 +27618,24 @@ export class AgentSession {
 		// onThreadResumed already commits the state; do not reapply a stale paused
 		// state if the goal was resumed via operateGoal() while this restore was pending.
 		await this.#goalRuntime.onThreadResumed();
+		// A force-drop confirmed before hydration can publish its fence while this
+		// restore is in flight; do not leave the restored goal enabled in memory.
+		const holdSessionManager = this.sessionManager;
+		const holdSessionId = holdSessionManager.getSessionId();
+		const holdCwd = holdSessionManager.getCwd();
+		const current = this.#goalModeState;
+		if (current?.enabled && current.goal.id === savedGoal.id && (await this.#isGoalHeld(current.goal))) {
+			if (
+				this.sessionManager !== holdSessionManager ||
+				this.sessionManager.getSessionId() !== holdSessionId ||
+				this.sessionManager.getCwd() !== holdCwd ||
+				this.#goalModeState !== current ||
+				this.#goalModeState?.goal.id !== current.goal.id
+			) {
+				return;
+			}
+			await this.setGoalModeState({ enabled: false, mode: "active", goal: current.goal });
+		}
 	}
 
 	async #compactionStateSnapshot(
@@ -26621,7 +27652,9 @@ export class AgentSession {
 		try {
 			const goalState = this.getGoalModeState();
 			const goal = goalState?.goal;
-			if (goal) snapshot.goal = { objective: goal.objective, status: goal.status, enabled: goalState.enabled };
+			if (goal && !(await this.#goalContinuationHeld())) {
+				snapshot.goal = { objective: goal.objective, status: goal.status, enabled: goalState.enabled };
+			}
 		} catch (error) {
 			logger.warn("Failed to read goal state for compaction snapshot", {
 				error: error instanceof Error ? error.message : String(error),
@@ -26643,11 +27676,16 @@ export class AgentSession {
 		// previous run's workflow owner in place for the recovery projector.
 		this.#lastCompactionActiveSkills = [];
 		try {
-			const state = await readVisibleSkillActiveState(this.sessionManager.getCwd(), this.sessionId, {
-				bypassCache: true,
-			});
+			const state = await readVisibleSkillActiveState(
+				this.sessionManager.getCwd(),
+				this.sessionManager.getSessionId(),
+				{
+					bypassCache: true,
+				},
+			);
+			const cancelled = (await this.isGoalRunCancelled()) || (await this.#goalSessionHeld());
 			snapshot.activeSkills = (state?.active_skills ?? [])
-				.filter(entry => entry.active !== false)
+				.filter(entry => entry.active !== false && !(cancelled && entry.skill === "ultragoal"))
 				.slice(0, 5)
 				.map(entry => ({ skill: entry.skill, phase: entry.phase ?? "unknown" }));
 			this.#lastCompactionActiveSkills = snapshot.activeSkills;
@@ -26725,8 +27763,13 @@ export class AgentSession {
 		);
 		const cwd = this.sessionManager.getCwd();
 		// Ultragoal runs own the live execution contract; prefer their plan.
-		if (entries.some(entry => entry.skill === "ultragoal")) {
-			const projection = await projectUltragoalRun({ cwd, sessionId: this.sessionId }).catch(() => undefined);
+		if (
+			entries.some(entry => entry.skill === "ultragoal") &&
+			!((await this.isGoalRunCancelled()) || (await this.#goalSessionHeld()))
+		) {
+			const projection = await projectUltragoalRun({ cwd, sessionId: this.sessionManager.getSessionId() }).catch(
+				() => undefined,
+			);
 			if (projection) return projection;
 		}
 		if (entries.some(entry => entry.skill === "ralplan")) {
@@ -28084,10 +29127,10 @@ export class AgentSession {
 			this.#sessionLocalModelSelection ||
 			this.#pendingSessionModelRestore ||
 			this.#hasPreservedSessionLocalDefaultChain();
-		const adoptSuccessor = (
+		const adoptSuccessor = async (
 			transcript: SessionManager,
 			prepared: PreparedNewSession,
-		): AdoptedAuditSuccessor | undefined => {
+		): Promise<AdoptedAuditSuccessor | undefined> => {
 			// Construct before adoption: opening the durable gate store may fail. Publish only
 			// after the identity moves, before any fallible teardown can strand the old emitter.
 			const workflowGateEmitter = this.#constructWorkflowGateEmitter(prepared.sessionId);
@@ -28139,7 +29182,7 @@ export class AgentSession {
 			} finally {
 				this.#assertAdoptedAuditOwner();
 				try {
-					this.#resetAdoptedAuditConversation();
+					await this.#resetAdoptedAuditConversation();
 				} finally {
 					this.#publishWorkflowGateEmitter(workflowGateEmitter, previousWorkflowGateSessionId);
 				}
@@ -28225,7 +29268,7 @@ export class AgentSession {
 				}
 				if (exactRetirement && !exactRetirement.canCommit())
 					throw new Error("Exact MCP control retirement changed before session adoption");
-				auditSuccessor = adoptSuccessor(transcript, prepared);
+				auditSuccessor = await adoptSuccessor(transcript, prepared);
 				await exactRetirement?.commit();
 				auditSuccessor?.assertCurrent();
 				// Endpoint identity committed to the successor: re-register the
@@ -28320,7 +29363,7 @@ export class AgentSession {
 				}
 				if (exactRetirement && !exactRetirement.canCommit())
 					throw new Error("Exact MCP control retirement changed before session adoption");
-				auditSuccessor = adoptSuccessor(transcript, prepared);
+				auditSuccessor = await adoptSuccessor(transcript, prepared);
 				await exactRetirement?.commit();
 				auditSuccessor?.assertCurrent();
 				// Endpoint identity committed to the successor: re-register the
@@ -28386,7 +29429,7 @@ export class AgentSession {
 		}
 	}
 
-	#resetAdoptedAuditConversation(): void {
+	async #resetAdoptedAuditConversation(): Promise<void> {
 		// Identity has moved. Never leave predecessor messages or executable work in the live successor,
 		// even when a later cleanup rejects and the caller cannot restore the predecessor.
 		const queued = this.#queuedMessagesForSessionTransition();
@@ -28406,7 +29449,7 @@ export class AgentSession {
 		this.#resetActiveSdkRunOwnership();
 		this.#retirePredecessorAwaitedWork();
 		this.yieldQueue.clearKind("async-result");
-		this.#rebindSwitchedSessionMode(this.sessionManager.buildSessionContext());
+		await this.#rebindSwitchedSessionMode(this.sessionManager.buildSessionContext());
 		this.#checkpointState = undefined;
 		this.#pendingRewindReport = undefined;
 		this.#releasePredecessorResolveDispatch();
@@ -29589,6 +30632,7 @@ export class AgentSession {
 				}
 			}
 			this.#syncAgentSessionId();
+			await this.#pauseInheritedUltragoalAfterFork();
 			this.#bindWorkflowGateEmitter(previousWorkflowGateSessionId);
 			this.#rekeyHindsightMemoryForCurrentSessionId();
 
@@ -29611,6 +30655,23 @@ export class AgentSession {
 			this.#reconnectToAgent();
 			this.#endSessionTransition();
 		}
+	}
+
+	async #pauseInheritedUltragoalAfterFork(): Promise<void> {
+		const state = this.#goalModeState;
+		const goal = state?.goal;
+		if (!state || !goal || !isInheritedUltragoalGoal(goal, this.sessionManager.getSessionId())) return;
+		if (goal.status === "active" && state.enabled) {
+			try {
+				await this.#goalRuntime.pauseGoal();
+				return;
+			} catch (error) {
+				logger.warn("Failed to persist inherited Ultragoal pause after fork", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+		await this.setGoalModeState(state);
 	}
 
 	// =========================================================================
@@ -35708,6 +36769,7 @@ export class AgentSession {
 			if (promoted) {
 				// Retry on the promoted (larger) model without compacting
 				this.#scheduleAgentContinue({
+					shouldContinue: async () => !(await this.#goalContinuationRecoveryHeld()),
 					delayMs: 100,
 					generation,
 					suppressPredecessorAgentEnd: true,
@@ -36383,9 +37445,21 @@ export class AgentSession {
 			return false;
 		}
 		this.#lastGoalReminderAssistantTimestamp = assistantMessage.timestamp;
+		const goalId = state.goal.id;
+		const promptGeneration = this.#promptGeneration;
+		const stopGeneration = this.#humanGoalStopGeneration;
 
-		const continuationPrompt = this.#goalRuntime.buildContinuationPrompt();
+		const continuationPrompt = await this.#goalRuntime.buildContinuationPromptIfAllowed();
 		if (!continuationPrompt) return false;
+		const current = this.getGoalModeState();
+		if (
+			stopGeneration !== this.#humanGoalStopGeneration ||
+			promptGeneration !== this.#promptGeneration ||
+			!current?.enabled ||
+			current.goal.status !== "active" ||
+			current.goal.id !== goalId
+		)
+			return false;
 		const reminder = [
 			"<system-reminder>",
 			"You stopped while a goal is still active and uncleared.",
@@ -36395,19 +37469,23 @@ export class AgentSession {
 			"</system-reminder>",
 		].join("\n");
 		if (this.#suppressNextGoalReminderAfterAbortGoalId !== undefined) {
-			const suppressReminder = this.#suppressNextGoalReminderAfterAbortGoalId === state.goal.id;
+			const suppressReminder = this.#suppressNextGoalReminderAfterAbortGoalId === goalId;
 			this.#suppressNextGoalReminderAfterAbortGoalId = undefined;
 			if (suppressReminder) return false;
 		}
 
-		logger.debug("Goal completion: sending active-goal reminder", { goalId: state.goal.id });
+		logger.debug("Goal completion: sending active-goal reminder", { goalId });
 		this.agent.appendMessage({
 			role: "developer",
 			content: [{ type: "text", text: reminder }],
 			attribution: "agent",
 			timestamp: Date.now(),
 		});
-		this.#scheduleAgentContinue({ generation: this.#promptGeneration, parkWhileAwaitingJobs: true });
+		this.#scheduleAgentContinue({
+			generation: promptGeneration,
+			humanStopGeneration: stopGeneration,
+			parkWhileAwaitingJobs: true,
+		});
 		return true;
 	}
 	#claimDeepInterviewUserIntent(): number {
@@ -38253,11 +39331,12 @@ export class AgentSession {
 			return { kind: "failed", errorMessage };
 		}
 		const generation = this.#promptGeneration;
+		const humanStopGeneration = this.#humanGoalStopGeneration;
 		if (options?.deferHandoffMaintenance !== false && !deferred && reason !== "idle" && handoffSelected) {
 			this.#schedulePostPromptTask(
 				async signal => {
 					await Promise.resolve();
-					if (signal.aborted) return;
+					if (signal.aborted || humanStopGeneration !== this.#humanGoalStopGeneration) return;
 					await this.#runAutoCompaction(reason, willRetry, true, options);
 				},
 				{ generation, resourceRunId: options?.resourceRunId },
@@ -38351,7 +39430,7 @@ export class AgentSession {
 					});
 					if (autoCompactionSignal.aborted) return { kind: "aborted", source: "signal" };
 					if (continueAfterMaintenance && reason !== "idle" && compactionSettings.autoContinue !== false) {
-						this.#scheduleAutoContinuePrompt(
+						await this.#scheduleAutoContinuePrompt(
 							generation,
 							true,
 							options?.resourceRunId,
@@ -38359,6 +39438,7 @@ export class AgentSession {
 							undefined,
 							options?.sdkOwnership,
 							options?.remoteInput,
+							humanStopGeneration,
 						);
 					}
 
@@ -38437,6 +39517,7 @@ export class AgentSession {
 								options?.resourceRunId,
 								options?.sdkOwnership,
 								options?.remoteInput,
+								humanStopGeneration,
 							)
 						: false;
 				await this.#emitSessionEvent({
@@ -38457,6 +39538,7 @@ export class AgentSession {
 						this.#scheduleAgentContinue({
 							delayMs: 100,
 							generation,
+							humanStopGeneration,
 							shouldContinue: () => this.agent.hasQueuedMessages(),
 							rescheduleOnBusy: true,
 							continueQueuedOnly: true,
@@ -38477,6 +39559,7 @@ export class AgentSession {
 					this.#scheduleAgentContinue({
 						delayMs: 100,
 						generation,
+						humanStopGeneration,
 						suppressPredecessorAgentEnd: true,
 
 						shouldContinue: () => this.agent.hasQueuedMessages(),
@@ -38487,7 +39570,7 @@ export class AgentSession {
 						resourceRunId: options?.resourceRunId,
 					});
 				} else if (continueAfterMaintenance && reason !== "idle" && compactionSettings.autoContinue !== false) {
-					this.#scheduleAutoContinuePrompt(
+					await this.#scheduleAutoContinuePrompt(
 						generation,
 						true,
 						options?.resourceRunId,
@@ -38495,6 +39578,7 @@ export class AgentSession {
 						undefined,
 						options?.sdkOwnership,
 						options?.remoteInput,
+						humanStopGeneration,
 					);
 				}
 				return { kind: "skipped" };
@@ -38927,6 +40011,7 @@ export class AgentSession {
 							options?.resourceRunId,
 							options?.sdkOwnership,
 							options?.remoteInput,
+							humanStopGeneration,
 						)
 					: false;
 
@@ -38952,6 +40037,7 @@ export class AgentSession {
 				this.#scheduleAgentContinue({
 					delayMs: 100,
 					generation,
+					humanStopGeneration,
 					suppressPredecessorAgentEnd: true,
 					shouldContinue: () => this.agent.hasQueuedMessages(),
 					rescheduleOnBusy: true,
@@ -38961,7 +40047,7 @@ export class AgentSession {
 					resourceRunId: options?.resourceRunId,
 				});
 			} else if (continueAfterMaintenance && reason !== "idle" && compactionSettings.autoContinue !== false) {
-				this.#scheduleAutoContinuePrompt(
+				await this.#scheduleAutoContinuePrompt(
 					generation,
 					true,
 					options?.resourceRunId,
@@ -38969,6 +40055,7 @@ export class AgentSession {
 					undefined,
 					options?.sdkOwnership,
 					options?.remoteInput,
+					humanStopGeneration,
 				);
 			}
 			return { kind: "compacted" };
@@ -39016,7 +40103,7 @@ export class AgentSession {
 			if (this.#autoCompactionAbortController === autoCompactionAbortController) {
 				this.#autoCompactionAbortController = undefined;
 			}
-			if (ownsAutoCompactionTransition) this.#endSessionTransition();
+			if (ownsAutoCompactionTransition) await this.#endSessionTransition();
 		}
 	}
 
@@ -41889,13 +42976,44 @@ export class AgentSession {
 	 * was persisted but before the agent emitted a terminal assistant response.
 	 * Removes failed/aborted/unresolved tool-use assistant tails before
 	 * re-attempting with a fresh retry budget.
-	 * @returns true if retry/resume was initiated, false if no retryable tail exists or agent is busy
+	 * @returns true if retry/resume was initiated, false if held, busy, or no retryable tail exists
 	 */
 	async retry(): Promise<boolean> {
 		if (this.isStreaming || this.isCompacting || this.isRetrying) return false;
 		// A handoff transition owns the session; retrying would mutate the tail and
 		// schedule a continuation against the session being handed off.
 		if (this.isGeneratingHandoff || this.#handoffTransitionActive) return false;
+		const sessionManager = this.sessionManager;
+		const sessionId = sessionManager.getSessionId();
+		const cwd = sessionManager.getCwd();
+		const sessionIdentityGeneration = sessionManager.getSessionIdentityGeneration();
+		const generation = this.#promptGeneration;
+		const humanStopGeneration = this.#humanGoalStopGeneration;
+		const sessionTransitionGeneration = this.#sessionTransitionGeneration;
+		const retryOwnershipUnchanged = () =>
+			this.sessionManager === sessionManager &&
+			sessionManager.getSessionId() === sessionId &&
+			sessionManager.getCwd() === cwd &&
+			sessionManager.getSessionIdentityGeneration() === sessionIdentityGeneration &&
+			this.#promptGeneration === generation &&
+			this.#humanGoalStopGeneration === humanStopGeneration &&
+			this.#sessionTransitionGeneration === sessionTransitionGeneration &&
+			this.#sessionTransitionKind === undefined &&
+			!this.isStreaming &&
+			!this.isCompacting &&
+			!this.isRetrying &&
+			!this.isGeneratingHandoff &&
+			!this.#handoffTransitionActive;
+		if (this.#committingGoalStops.has(sessionId) || this.#humanGoalStopRetries.has(sessionId)) return false;
+		// A reopened session has no live abort lineage. Check the durable session hold
+		// independently of the current goal's provenance so a fresh user goal cannot
+		// replay a stopped transcript tail. Independently admitted root turns after
+		// the stop have their own lineage and may retry that turn's failed tail.
+		if (this.#isIndependentPostStopTurnRetry()) {
+			const goal = this.#goalModeState?.goal;
+			if (goal && (await this.#isGoalHeld(goal))) return false;
+		} else if (await this.#persistedRecoveryHeld()) return false;
+		if (!retryOwnershipUnchanged()) return false;
 
 		const messages = this.agent.state.messages;
 		let tailIndex = messages.length - 1;
@@ -41908,7 +43026,7 @@ export class AgentSession {
 			this.#retryAttempt = 0;
 			this.#providerRetryMaxAttempts = undefined;
 			this.#managedFallbackProviderAttemptCount = 0;
-			this.#scheduleAgentContinue({ delayMs: 1 });
+			this.#scheduleAgentContinue({ delayMs: 1, humanStopGeneration });
 			return true;
 		}
 
@@ -41930,7 +43048,7 @@ export class AgentSession {
 		this.#managedFallbackProviderAttemptCount = 0;
 
 		// Re-attempt the turn
-		this.#scheduleAgentContinue({ delayMs: 1 });
+		this.#scheduleAgentContinue({ delayMs: 1, humanStopGeneration });
 
 		return true;
 	}
@@ -44613,7 +45731,7 @@ export class AgentSession {
 					this.yieldQueue.clearKind("async-result");
 					// Bind plan before post-commit cleanup. A cleanup failure leaves this
 					// successor active and must not keep the predecessor plan slot.
-					this.#rebindSwitchedSessionMode(sessionContext);
+					await this.#rebindSwitchedSessionMode(sessionContext);
 					// A checkpoint count and entry id belong to the predecessor file.
 					// Leaving them armed lets a later rewind slice the successor and
 					// branch it from a missing entry, which falls back to the root.
