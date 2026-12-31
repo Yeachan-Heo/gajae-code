@@ -66,7 +66,15 @@ function matchesRetirementPrefix(
 	}
 }
 
-const namespaceNames = new Set(["artifact-generation", "artifacts-v2", "next-id", "artifact-issuance", "+0.shards"]);
+const namespaceNames = new Set([
+	"artifact-generation",
+	"artifacts-v2",
+	"next-id",
+	"artifact-issuance",
+	"+0.shards",
+	"artifact-checkpoint",
+	"artifact-binding",
+]);
 export function isArtifactSweepResidue(name: string): boolean {
 	return (
 		name.startsWith(".gjc-artifact-sweep-") ||
