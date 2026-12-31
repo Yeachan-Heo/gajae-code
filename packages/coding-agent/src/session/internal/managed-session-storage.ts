@@ -62,9 +62,11 @@ type NativeManagedSessionStorage = Pick<
 	| "publishLinkedFileNoReplace"
 	| "openRecoveryFsRootExpected"
 	| "publishLinkedFileNoReplaceAsync"
+	| "recoverTranscriptRetirements"
 	| "renameNoReplacePath"
 	| "renameNoReplacePathAsync"
 	| "repairOwnerOnlyPathSecurityExpected"
+	| "retireTranscript"
 	| "snapshotDirectoryTree"
 	| "verifyOwnerOnlyFdSecurity"
 	| "verifyOwnerOnlyPathSecurity"
@@ -4399,11 +4401,15 @@ export class ManagedSessionDescendantStore {
 	}
 
 	/** Remove an exact captured file without reopening its pathname as authority. */
-	removeExpected(relativePath: string, expected: ManagedFileSnapshot): void {
+	removeExpected(relativePath: string, expected: ManagedFileSnapshot, kind?: "staged-transcript"): void {
 		this.#beforeMutation();
 		this.#assertBound();
 		if (!this.#authority) {
-			removePublishedFileExpected(this.#resolve(relativePath), expected.identity);
+			removePublishedFileExpected(
+				this.#resolve(relativePath),
+				expected.identity,
+				kind === "staged-transcript" ? this.#profileAgentDir : undefined,
+			);
 			this.#assertBound();
 			return;
 		}
@@ -5113,13 +5119,75 @@ export function publicationIdentity(
 		throw new Error("managed_publish_identity_mismatch");
 	return { ...final, sha256: digest };
 }
-export function removePublishedFileExpected(pathname: string, expected: ManagedFileSnapshot["identity"]): void {
+// Only a profile-issued intent can authorize cleanup after a process dies. Never
+// infer ownership from a session-local quarantine name, even inside .staging.
+function transcriptJournal(profile: string, create: boolean): string | undefined {
+	if (process.platform !== "linux" && process.platform !== "darwin") return;
+	const directory = path.join(profile, "transcript-retirements");
+	if (!create && !fs.lstatSync(directory, { throwIfNoEntry: false })) return;
+	if (create) {
+		const missing: string[] = [];
+		let probe = path.resolve(profile);
+		while (!fs.lstatSync(probe, { throwIfNoEntry: false })) {
+			missing.push(probe);
+			const parent = path.dirname(probe);
+			if (parent === probe) break;
+			probe = parent;
+		}
+		fs.mkdirSync(profile, { recursive: true, mode: 0o700 });
+		// Persist every newly created profile directory entry before trusting the
+		// journal directory created inside it.
+		for (const created of missing.reverse()) fsyncDirectory(path.dirname(created));
+	}
+	const root = managedDirectoryRoot(profile);
+	const journal = path.join(root.canonicalPath, "transcript-retirements");
+	if (create) {
+		ensureDirectoryComponent(journal);
+		fsyncDirectory(root.canonicalPath);
+	} else assertSafeDirectory(journal);
+	assertManagedDirectoryRoot(root);
+	return journal;
+}
+
+export function recoverStagedTranscriptRetirements(profile: string, parent: string): void {
+	let journal: string | undefined;
+	try {
+		journal = transcriptJournal(profile, false);
+	} catch (error) {
+		// A conflicting profile entry is not an intent and must not block a
+		// retained session. Actual withdrawal still requires a secure journal.
+		logger.warn("Cannot inspect staged transcript retirements", {
+			code: (error as NodeJS.ErrnoException).code ?? "unsafe_transcript_journal",
+		});
+		return;
+	}
+	if (!journal) return;
+	try {
+		fs.lstatSync(parent);
+	} catch (error) {
+		if (isEnoent(error)) return;
+		logger.warn("Cannot inspect staged transcript retirement parent", {
+			code: (error as NodeJS.ErrnoException).code ?? "unsafe_transcript_parent",
+		});
+		return;
+	}
+	const result = nativeSessionStorage().recoverTranscriptRetirements(parent, journal);
+	// An incomplete intent cannot authorize any deletion. Preserve it, but don't
+	// let an interrupted write disable unrelated attempts in the same parent.
+	if (!result.ok) logger.warn("Staged transcript retirement remains pending", { code: result.code });
+}
+
+export function removePublishedFileExpected(
+	pathname: string,
+	expected: ManagedFileSnapshot["identity"],
+	transcriptProfile?: string,
+): void {
 	const parent = fs.statSync(path.dirname(pathname), { bigint: true });
 	const named = fs.lstatSync(pathname, { bigint: true });
 	if (!named.isFile() || named.isSymbolicLink() || named.nlink !== 1n || !sameIdentity(identity(named), expected))
 		throw new Error("source_changed");
-	// exactUnlink checks the digest itself; do not rehash the whole file here.
-	const removed = nativeSessionStorage().exactUnlink(pathname, {
+	// Both native removal paths check the digest; do not rehash the whole file here.
+	const request: NativeExactFileIdentity = {
 		retirePublication: true,
 		dev: expected.dev,
 		ino: expected.ino,
@@ -5131,7 +5199,11 @@ export function removePublishedFileExpected(pathname: string, expected: ManagedF
 		parentDev: canonicalDeviceId(parent.dev),
 		parentIno: canonicalFileId(parent.ino),
 		quarantineName: `.gjc-remove-${process.pid}-${randomUUID()}`,
-	});
+	};
+	const journal = transcriptProfile === undefined ? undefined : transcriptJournal(transcriptProfile, true);
+	const removed = journal
+		? nativeSessionStorage().retireTranscript(pathname, request, journal)
+		: nativeSessionStorage().exactUnlink(pathname, request);
 	if (
 		!removed.ok &&
 		!(
