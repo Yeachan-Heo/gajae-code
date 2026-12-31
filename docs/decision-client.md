@@ -90,3 +90,19 @@ keys.
 
 Live endpoint calls are unverified; tests use local fake HTTP servers or in-process
 fetch stubs only, with no live or paid API calls.
+
+## Manual live check (opt-in)
+
+This script is never run in tests or CI. It sends one harmless synthetic sample with
+one predicate, one choice and one score question, resolves keys only from existing
+provider environment variables or the existing `AuthStorage` credential database,
+and reports a backend with no key as skipped. It prints typed answers, usage, latency
+and typed error codes, never keys, headers or raw response bodies.
+
+```sh
+bun packages/ai/scripts/decision-client-live-check.ts
+```
+
+Optional flags select `--backend openai|typesafe|both` or an explicit `--base-url URL`
+for local fake-server testing; keys are still resolved only through the existing
+provider environment or credential store.
