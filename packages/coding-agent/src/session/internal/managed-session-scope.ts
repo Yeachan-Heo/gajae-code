@@ -4865,13 +4865,17 @@ function managedGcProtocolFileSnapshot(
 	store: ManagedSessionDescendantStore,
 	relativePath: string,
 	receiptHistories?: Map<string, MutableManagedGcReceiptHistory>,
-	preReadSizeCheck?: (before: fs.BigIntStats) => void,
-	boundedRead?: { readonly maxBytes: number; readonly capacityError: string },
 ): {
 	readonly snapshot: ManagedFileSnapshot;
 	readonly identity: ManagedGcProtocolFileSnapshot;
 } {
 	store.assertBound();
+	const locksPrefix = `${MANAGED_INTERNAL_DIRECTORY}/${MANAGED_LOCKS_DIRECTORY}/`;
+	const lockBoundedRead = relativePath.startsWith(locksPrefix)
+		? managedGcLockProtocolBoundedRead(relativePath.slice(locksPrefix.length))
+		: undefined;
+	if (relativePath.startsWith(locksPrefix) && !lockBoundedRead)
+		throw new Error("managed_gc_protocol_lock_role_invalid");
 	const pathname = path.join(scope.directoryPath, relativePath);
 	const before = fs.lstatSync(pathname, { bigint: true });
 	if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n)
@@ -4890,7 +4894,8 @@ function managedGcProtocolFileSnapshot(
 		"file",
 	);
 	if (!security.ok) throw new Error("managed_gc_protocol_file_invalid");
-	preReadSizeCheck?.(before);
+	if (lockBoundedRead && before.size > BigInt(lockBoundedRead.maxBytes))
+		throw new Error(lockBoundedRead.capacityError);
 	let snapshot: ManagedFileSnapshot | null;
 	if (isManagedGcRetirementReceiptPath(relativePath)) {
 		let history: MutableManagedGcReceiptHistory | undefined;
@@ -4914,12 +4919,12 @@ function managedGcProtocolFileSnapshot(
 			if (error instanceof Error && error.message === "artifact_capacity_exceeded") cleanupReceiptReplayCapacity();
 			throw error;
 		}
-	} else if (boundedRead) {
+	} else if (lockBoundedRead) {
 		try {
-			snapshot = store.readExpectedBounded(relativePath, boundedRead.maxBytes);
+			snapshot = store.readExpectedBounded(relativePath, lockBoundedRead.maxBytes);
 		} catch (error) {
 			if (error instanceof Error && error.message === "artifact_capacity_exceeded")
-				throw new Error(boundedRead.capacityError);
+				throw new Error(lockBoundedRead.capacityError);
 			throw error;
 		}
 	} else {
@@ -5304,24 +5309,7 @@ function managedGcProtocolScopeInspectorWithOperation(
 									new Uint8Array(),
 									journals,
 								);
-							const lockBoundedRead =
-								role === MANAGED_LOCKS_DIRECTORY ? managedGcLockProtocolBoundedRead(name) : undefined;
-							if (role === MANAGED_LOCKS_DIRECTORY && !lockBoundedRead)
-								throw new Error("managed_gc_protocol_lock_role_invalid");
-							const lockPreReadSizeCheck = lockBoundedRead
-								? (before: fs.BigIntStats): void => {
-										if (before.size > BigInt(lockBoundedRead.maxBytes))
-											throw new Error(lockBoundedRead.capacityError);
-									}
-								: undefined;
-							captured = managedGcProtocolFileSnapshot(
-								candidateScope,
-								store,
-								relative,
-								receiptHistories,
-								lockPreReadSizeCheck,
-								lockBoundedRead,
-							);
+							captured = managedGcProtocolFileSnapshot(candidateScope, store, relative, receiptHistories);
 							if (role === MANAGED_LOCKS_DIRECTORY) {
 								if (isPinnedLockStagingName(name)) {
 									// An interrupted private pinned-lock publication is an inert

@@ -626,6 +626,51 @@ describe("verified storage consumes task artifact owners", () => {
 		}
 	});
 
+	it("enforces descriptor-bound lock protocol size admission in the comparison reread", async () => {
+		const fixture = await makeFixture();
+		const target = bindManagedGcSessionRetirementTarget(fixture.scope, fixture.transcriptPath);
+		await publishManagedGcSessionRetirementReceipt(fixture.scope, {
+			...target,
+			state: "prepared",
+			taskArtifactOwnerDeletionEvidence: fixture.evidence,
+		});
+		const inspect = managedGcProtocolScopeInspectorForScope(fixture.scope);
+		const locksPath = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "locks");
+		const lockName = `gc-retirement-${crypto.createHash("sha256").update("comparison-pass-growth").digest("hex")}`;
+		const lock = await acquireManagedLock(
+			locksPath,
+			lockName,
+			fixture.context.rootAuthority,
+			fixture.context.securityPolicy,
+		);
+		const originalSize = fs.statSync(lock.path).size;
+		const lockRelativeSuffix = `/locks/${path.basename(lock.path)}`;
+		let reads = 0;
+		let comparisonGrew = false;
+		const realReadExpectedBounded = ManagedSessionDescendantStore.prototype.readExpectedBounded;
+		const readSpy = vi
+			.spyOn(ManagedSessionDescendantStore.prototype, "readExpectedBounded")
+			.mockImplementation(function (
+				this: ManagedSessionDescendantStore,
+				...args: Parameters<typeof realReadExpectedBounded>
+			) {
+				if (args[0].endsWith(lockRelativeSuffix) && ++reads === 2) {
+					comparisonGrew = true;
+					fs.truncateSync(lock.path, 4097);
+				}
+				return realReadExpectedBounded.apply(this, args);
+			});
+		try {
+			await expect(inspect([protocolInputFor(fixture.scope)])).rejects.toThrow("managed_gc_protocol_lock_invalid");
+			expect(comparisonGrew).toBe(true);
+			expect(reads).toBe(2);
+		} finally {
+			readSpy.mockRestore();
+			fs.truncateSync(lock.path, originalSize);
+			await lock.release();
+		}
+	});
+
 	it("recovers a crash-left terminal-remnant reaper quarantine", async () => {
 		const fixture = await makeFixture();
 		const directory = path.join(fixture.root, ".remnant-reaper-recovery");
