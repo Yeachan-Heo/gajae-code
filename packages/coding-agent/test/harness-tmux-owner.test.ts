@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { readdirSync, readFileSync, realpathSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import { access, chmod, mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
@@ -211,7 +211,7 @@ async function reapScopedOwnerProcesses(): Promise<void> {
 			} catch {}
 		}
 	};
-	const groupAlive = (pid: number): boolean => {
+	const groupAlive = async (pid: number): Promise<boolean> => {
 		try {
 			process.kill(-pid, 0);
 		} catch {
@@ -223,11 +223,11 @@ async function reapScopedOwnerProcesses(): Promise<void> {
 		}
 		if (process.platform !== "linux") return true;
 		try {
-			for (const entry of readdirSync("/proc")) {
+			for (const entry of await readdir("/proc")) {
 				if (!/^\d+$/.test(entry)) continue;
 				let stat: string;
 				try {
-					stat = readFileSync(`/proc/${entry}/stat`, "utf8");
+					stat = await Bun.file(`/proc/${entry}/stat`).text();
 				} catch {
 					continue;
 				}
@@ -240,13 +240,19 @@ async function reapScopedOwnerProcesses(): Promise<void> {
 			return true;
 		}
 	};
+	const anyGroupAlive = async (): Promise<boolean> => {
+		for (const pid of pids) {
+			if (await groupAlive(pid)) return true;
+		}
+		return false;
+	};
 	const waitForExit = async (timeoutMs: number): Promise<boolean> => {
 		const deadline = Date.now() + timeoutMs;
 		while (Date.now() < deadline) {
-			if (!pids.some(groupAlive)) return true;
+			if (!(await anyGroupAlive())) return true;
 			await Bun.sleep(20);
 		}
-		return !pids.some(groupAlive);
+		return !(await anyGroupAlive());
 	};
 	for (const pid of pids) signalGroup(pid, "SIGTERM");
 	if (await waitForExit(1_000)) return;
