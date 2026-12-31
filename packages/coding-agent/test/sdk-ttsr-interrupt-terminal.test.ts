@@ -10,6 +10,8 @@ import type { Rule } from "../src/capability/rule";
 import { Settings } from "../src/config/settings";
 import { TtsrManager } from "../src/export/ttsr";
 import type { ExtensionAPI, ExtensionContext, ExtensionEvent } from "../src/extensibility/extensions";
+import { createKindAwareReconciliation } from "../src/sdk/bus/kind-aware-reconciliation";
+import { createReconciliationStore, resolveReconciliationSessionFile } from "../src/sdk/bus/reconciliation-store";
 import { createSdkSessionRuntimeExtension } from "../src/sdk/host/session-runtime";
 import type { SdkFrame } from "../src/sdk/host/types";
 import { AgentSession, type AgentSessionEvent } from "../src/session/agent-session";
@@ -183,6 +185,9 @@ async function createHarness(turns: Scripted[], rules: Rule[], slowPublication =
 	const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => unknown>();
 	const frames: Array<{ connectionId: string; frame: SdkFrame }> = [];
 	let receive: ((connectionId: string, frame: SdkFrame) => void) | undefined;
+	let sessionClosing = false;
+	let runtimeSessionId: string | undefined;
+	let runtimeStateRoot: string | undefined;
 	let ctx: ExtensionContext;
 	const sessionManager = SessionManager.inMemory(cwd);
 	const session = new AgentSession({
@@ -206,7 +211,14 @@ async function createHarness(turns: Scripted[], rules: Rule[], slowPublication =
 	session.subscribe(event => sessionEvents.push(event));
 	const api = {
 		on: (event: string, handler: (event: unknown, context: ExtensionContext) => unknown) => {
-			handlers.set(event, handler);
+			if (event === "session_shutdown") {
+				handlers.set(event, (shutdownEvent, context) => {
+					sessionClosing = true;
+					return handler(shutdownEvent, context);
+				});
+			} else {
+				handlers.set(event, handler);
+			}
 		},
 		sendUserMessage: async (content: string, options: Parameters<AgentSession["sendUserMessage"]>[1]) =>
 			session.sendUserMessage(content, options),
@@ -215,26 +227,30 @@ async function createHarness(turns: Scripted[], rules: Rule[], slowPublication =
 		agentDir: cwd,
 		ensureBrokerImpl: async () => testBrokerDiscovery,
 		settings,
-		createTransport: async ({ sessionId, stateRoot, token }) => ({
-			sessionId,
-			stateRoot,
-			token,
-			onFrame: handler => {
-				receive = handler;
-				return () => {
-					receive = undefined;
-				};
-			},
-			sendFrame: (connectionId, frame) => {
-				frames.push({ connectionId, frame });
-				return "written" as const;
-			},
-			broadcastFrame: frame => {
-				frames.push({ connectionId: "broadcast", frame });
-			},
-			start: async () => ({ url: "ws://127.0.0.1:1" }),
-			stop: async () => {},
-		}),
+		createTransport: async ({ sessionId, stateRoot, token }) => {
+			runtimeSessionId = sessionId;
+			runtimeStateRoot = stateRoot;
+			return {
+				sessionId,
+				stateRoot,
+				token,
+				onFrame: handler => {
+					receive = handler;
+					return () => {
+						receive = undefined;
+					};
+				},
+				sendFrame: (connectionId, frame) => {
+					frames.push({ connectionId, frame });
+					return "written" as const;
+				},
+				broadcastFrame: frame => {
+					frames.push({ connectionId: "broadcast", frame });
+				},
+				start: async () => ({ url: "ws://127.0.0.1:1" }),
+				stop: async () => {},
+			};
+		},
 	});
 	ctx = {
 		cwd,
@@ -252,14 +268,48 @@ async function createHarness(turns: Scripted[], rules: Rule[], slowPublication =
 		}
 	};
 	let requestSeq = 0;
-	const request = async (frame: Record<string, unknown>) => {
+	const transportUnavailable = () => sessionClosing || receive === undefined;
+	const requestWhenOpen = async (
+		frame: Record<string, unknown>,
+		allowClosed: boolean,
+	): Promise<{ ok: boolean; result?: Record<string, unknown> } | undefined> => {
 		const id = `req-${++requestSeq}`;
-		receive?.("client", { ...frame, id } as unknown as SdkFrame);
-		await waitFor(() => frames.some(({ frame: f }) => "id" in f && f.id === id), `response ${id}`);
+		if (transportUnavailable()) {
+			if (allowClosed) return undefined;
+			throw new Error(`SDK transport closed before response ${id}`);
+		}
+		receive!("client", { ...frame, id } as unknown as SdkFrame);
+		const deadline = Date.now() + 10_000;
+		while (!frames.some(({ frame: f }) => "id" in f && f.id === id)) {
+			if (transportUnavailable()) {
+				if (allowClosed) return undefined;
+				throw new Error(`SDK transport closed while waiting for response ${id}`);
+			}
+			if (Date.now() >= deadline) throw new Error(`Timed out waiting for response ${id}`);
+			await Bun.sleep(5);
+		}
 		return frames.find(({ frame: f }) => "id" in f && f.id === id)?.frame as unknown as {
 			ok: boolean;
 			result?: Record<string, unknown>;
 		};
+	};
+	const request = async (frame: Record<string, unknown>) => {
+		const response = await requestWhenOpen(frame, false);
+		if (!response) throw new Error("SDK transport closed");
+		return response;
+	};
+	const persistedPromptStatus = async (ids: { commandId: string; turnId: string }) => {
+		if (!runtimeSessionId || !runtimeStateRoot) return undefined;
+		const sessionFile =
+			sessionManager.getSessionFile() ??
+			resolveReconciliationSessionFile(undefined, runtimeStateRoot, runtimeSessionId);
+		const reconciliation = createKindAwareReconciliation({
+			store: createReconciliationStore({ sessionFile, sessionId: runtimeSessionId }),
+		});
+		await reconciliation.hydrateFromStore();
+		return reconciliation.lookupResult("prompt", { commandId: ids.commandId, turnId: ids.turnId }) as unknown as
+			| Record<string, unknown>
+			| undefined;
 	};
 	cleanups.push(async () => {
 		await handlers.get("session_shutdown")?.({}, ctx);
@@ -278,9 +328,13 @@ async function createHarness(turns: Scripted[], rules: Rule[], slowPublication =
 		const deadline = Date.now() + timeoutMs;
 		let status: Record<string, unknown> | undefined;
 		while (Date.now() < deadline) {
-			status = (
-				await request({ type: "query_request", query: "turn.prompt_status", input: { kind: "prompt", ...ids } })
-			).result;
+			const response = transportUnavailable()
+				? undefined
+				: await requestWhenOpen(
+						{ type: "query_request", query: "turn.prompt_status", input: { kind: "prompt", ...ids } },
+						true,
+					);
+			status = response ? response.result : await persistedPromptStatus(ids);
 			if (status?.status !== "in_flight") return status;
 			await Bun.sleep(10);
 		}
