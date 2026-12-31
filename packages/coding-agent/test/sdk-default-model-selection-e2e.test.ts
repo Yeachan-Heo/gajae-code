@@ -891,7 +891,7 @@ test("selecting a synthetic gajae-code profile remains session-scoped across con
 		expect(session.getActiveModelProfile()).toBe("default-only-eco");
 		expect(settings.getGlobal("modelProfile.default")).toBe(globalDefaultBeforeSelection);
 		expect(settings.getGlobal("modelRoles")).toEqual(globalRolesBeforeSelection);
-		expect(settings.get("modelRoles").default).toBe("runtime-provider/initial-model:off");
+		expect(session.getConfiguredModelChainState("default")?.entries[0]).toBe("runtime-provider/initial-model:off");
 		expect(settings.get("task.agentModelOverrides")).toEqual({});
 
 		// A fresh successor applies the durable global profile because the

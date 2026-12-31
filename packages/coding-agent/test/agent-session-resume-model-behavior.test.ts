@@ -424,7 +424,7 @@ describe("AgentSession switchSession resumeModelBehavior", () => {
 		expect(await session.switchSession(sessionFile)).toBe(true);
 		expect(session.getActiveModelProfile()).toBe("codex-medium");
 		expect(session.getUnavailableModelProfile()).toBe("codex-medium");
-		expect(settings.getOverride("task.agentModelOverrides")?.executor).toEqual(expect.any(String));
+		expect(session.getAgentModelOverrides().executor).toEqual(expect.any(String));
 	});
 
 	it("retains a matching durable profile's runtime role layer across a cross-file resume", async () => {
