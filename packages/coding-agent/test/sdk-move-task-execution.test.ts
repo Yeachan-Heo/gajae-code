@@ -3,24 +3,38 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { AgentEvent } from "@gajae-code/agent-core";
+import type { AssistantMessage } from "@gajae-code/ai";
 import { type Context, registerCustomApi, unregisterCustomApis } from "@gajae-code/ai/core";
 import { createMockModel, type MockCall, type MockResponse } from "@gajae-code/ai/providers/mock";
 import { getAgentDir, logger, setAgentDir } from "@gajae-code/utils";
 import { AsyncJobManager } from "../src/async";
 import { asyncJobEndpointId } from "../src/async/endpoint-id";
 import { formatAsyncResultForFollowUp } from "../src/async/result-formatting";
-import { ModelRegistry } from "../src/config/model-registry";
+import { kNoAuth, ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import { sessionRuntimeDir } from "../src/gjc-runtime/session-layout";
+import * as sdkModule from "../src/sdk";
 import { createAgentSession } from "../src/sdk";
 import { getSessionClientControls } from "../src/sdk/session-client-controls";
-import type { AgentSession } from "../src/session/agent-session";
+import type { AgentSession, AgentSessionEvent } from "../src/session/agent-session";
 import { ArtifactManager } from "../src/session/artifacts";
 import { AuthStorage } from "../src/session/auth-storage";
-import { ManagedSessionDescendantStore } from "../src/session/internal/managed-session-storage";
-import { SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
-import { ManagedTaskPersistence } from "../src/task/executor";
-import type { TaskParams } from "../src/task/types";
+import { ManagedSessionDescendantStore, managedDirectoryRoot } from "../src/session/internal/managed-session-storage";
+import {
+	type SessionArtifactPublication,
+	SessionManager,
+	SessionManagerTestHooks,
+} from "../src/session/session-manager";
+import {
+	createManagedTaskPersistence,
+	type ExecutorOptions,
+	ManagedTaskPersistence,
+	runSubprocess,
+} from "../src/task/executor";
+import type { AgentDefinition, TaskParams } from "../src/task/types";
+import "../src/tools/review";
+import { EventBus } from "../src/utils/event-bus";
 
 const PROVIDER = "sdk-task-move-fixture";
 const MODEL_ID = "task-move-child";
@@ -374,6 +388,169 @@ async function awaitExecutionBoundary(harness: Harness, jobId: string, boundary:
 
 function recordFor(manager: AsyncJobManager, label: TaskLabel) {
 	return manager.getSubagentRecords().find(record => record.subagentId.endsWith(label));
+}
+
+const REVIEW_FINDINGS_FAILURE = "Review findings artifact publication failed.";
+const reviewEvidenceAgent: AgentDefinition = {
+	name: "architect",
+	description: "test reviewer",
+	systemPrompt: "test",
+	tools: ["report_finding", "yield"],
+	source: "bundled",
+};
+const reviewEvidenceModelRegistry = {
+	refresh: async () => {},
+	getAvailable: () => [],
+	getApiKey: async () => kNoAuth,
+} as unknown as ModelRegistry;
+
+interface ReviewEvidenceFinding {
+	title: string;
+	body: string;
+	priority: "P1";
+	confidence: number;
+	file_path: string;
+	line_start: number;
+	line_end: number;
+}
+
+function reviewEvidenceFinding(marker: string): ReviewEvidenceFinding {
+	return {
+		title: "[P1] Dispatch evidence review finding",
+		body: marker,
+		priority: "P1",
+		confidence: 0.92,
+		file_path: "src/task/executor.ts",
+		line_start: 10,
+		line_end: 12,
+	};
+}
+
+function reviewEvidenceCompletion() {
+	return {
+		overall_correctness: "incorrect" as const,
+		explanation: "Found review defects",
+		confidence: 0.95,
+	};
+}
+
+function reviewEvidenceOutputSchema() {
+	return {
+		properties: {
+			overall_correctness: { enum: ["correct", "incorrect"] },
+			explanation: { type: "string" },
+			confidence: { type: "float64" },
+		},
+	};
+}
+
+function reviewEvidenceMessage(): AssistantMessage {
+	return {
+		role: "assistant",
+		content: [{ type: "text", text: "review completed" }],
+		api: "openai-responses",
+		provider: "openai",
+		model: "mock",
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "stop",
+		timestamp: Date.now(),
+	};
+}
+
+function createReviewEvidenceSession(
+	findings: ReviewEvidenceFinding[],
+	options: { onDispose?: () => void; disposeRelease?: Promise<void> } = {},
+): AgentSession {
+	const listeners: Array<(event: AgentSessionEvent) => void> = [];
+	const message = reviewEvidenceMessage();
+	const emit = (event: AgentEvent) => {
+		for (const listener of listeners) listener(event);
+	};
+	return {
+		state: { messages: [] },
+		agent: { state: { systemPrompt: ["test"] } },
+		model: undefined,
+		extensionRunner: undefined,
+		sessionManager: { appendSessionInit: () => {} },
+		getActiveToolNames: () => ["report_finding", "yield"],
+		setActiveToolsByName: async () => {},
+		setConfiguredModelChain: () => {},
+		getConfiguredModelChain: () => undefined,
+		seedDefaultFallbackResolution: () => {},
+		subscribe: (listener: (event: AgentSessionEvent) => void) => {
+			listeners.push(listener);
+			return () => {
+				const index = listeners.indexOf(listener);
+				if (index >= 0) listeners.splice(index, 1);
+			};
+		},
+		prompt: async () => {
+			emit({ type: "message_end", message });
+			for (const [index, details] of findings.entries()) {
+				emit({
+					type: "tool_execution_end",
+					toolCallId: `finding-${index}`,
+					toolName: "report_finding",
+					result: { content: [{ type: "text", text: "Finding recorded" }], details },
+					isError: false,
+				});
+			}
+			emit({
+				type: "tool_execution_end",
+				toolCallId: "yield-call",
+				toolName: "yield",
+				result: {
+					content: [{ type: "text", text: "Result submitted" }],
+					details: { status: "success" as const, data: reviewEvidenceCompletion() },
+				},
+				isError: false,
+			});
+			emit({ type: "agent_end", messages: [message], stopReason: "completed" });
+		},
+		waitForIdle: async () => {},
+		getLastAssistantMessage: () => message,
+		abort: async () => {},
+		dispose: async () => {
+			options.onDispose?.();
+			if (options.disposeRelease) await options.disposeRelease;
+		},
+	} as unknown as AgentSession;
+}
+
+function reviewEvidenceSessionResult(session: AgentSession) {
+	return {
+		session,
+		extensionsResult: {},
+		setToolUIContext: () => {},
+		eventBus: new EventBus(),
+	} as unknown as Awaited<ReturnType<typeof sdkModule.createAgentSession>>;
+}
+
+function reviewEvidenceBaseOptions(id: string, root: string, index = 0): ExecutorOptions {
+	return {
+		cwd: root,
+		agent: reviewEvidenceAgent,
+		task: "review fixture",
+		index,
+		id,
+		subagentId: id,
+		artifactsDir: path.join(root, "artifacts"),
+		settings: Settings.isolated(),
+		modelRegistry: reviewEvidenceModelRegistry,
+		enableLsp: false,
+		outputSchema: reviewEvidenceOutputSchema(),
+	};
+}
+
+async function drainReviewEvidenceMicrotasks(): Promise<void> {
+	for (let index = 0; index < 40; index++) await Promise.resolve();
 }
 
 describe("public SDK Task execution retains its admitted workspace across move", () => {
@@ -2688,4 +2865,147 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			await harness.dispose();
 		}
 	}, 60_000);
+
+	it("managed review findings dispatch evidence rechecks owner after finalization queue before save publication", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-sdk-review-dispatch-managed-"));
+		const artifactsDir = path.join(root, "managed-artifacts");
+		const manager = new ArtifactManager(new ManagedSessionDescendantStore(managedDirectoryRoot(root), artifactsDir));
+		let replacement: ArtifactManager | undefined;
+		const getArtifacts = () => replacement ?? manager;
+		const publication = (async (_content: string, _toolType: string) => undefined) as SessionArtifactPublication;
+		publication.withPublication = async <T>(operation: () => Promise<T>): Promise<T> => {
+			if (replacement) throw new Error("Session artifact continuation is no longer authorized.");
+			return await operation();
+		};
+		const blocker = createManagedTaskPersistence(manager, "0-Blocker", getArtifacts, () => publication);
+		const target = createManagedTaskPersistence(manager, "1-Target", getArtifacts, () => publication);
+		const saveEntered = Promise.withResolvers<void>();
+		const releaseSave = Promise.withResolvers<void>();
+		const targetDisposeEntered = Promise.withResolvers<void>();
+		const releaseTargetDispose = Promise.withResolvers<void>();
+		const realSave = ArtifactManager.prototype.save;
+		let saveCalls = 0;
+		const saveSpy = vi.spyOn(ArtifactManager.prototype, "save").mockImplementation(async function (
+			this: ArtifactManager,
+			...args: Parameters<ArtifactManager["save"]>
+		) {
+			saveCalls += 1;
+			if (saveCalls === 1) {
+				saveEntered.resolve();
+				await releaseSave.promise;
+			}
+			return realSave.apply(this, args);
+		});
+		const createSpy = vi.spyOn(sdkModule, "createAgentSession").mockResolvedValueOnce(
+			reviewEvidenceSessionResult(
+				createReviewEvidenceSession([reviewEvidenceFinding("managed-target-marker")], {
+					onDispose: () => targetDisposeEntered.resolve(),
+					disposeRelease: releaseTargetDispose.promise,
+				}),
+			),
+		);
+		try {
+			const blockerPromise = blocker.publishReviewFindings([reviewEvidenceFinding("managed-blocker-marker")]);
+			await saveEntered.promise;
+			const targetPromise = runSubprocess({
+				...reviewEvidenceBaseOptions("1-Target", root, 1),
+				artifactsDir,
+				managedPersistence: target,
+			});
+			await targetDisposeEntered.promise;
+			releaseTargetDispose.resolve();
+			await drainReviewEvidenceMicrotasks();
+			expect(saveCalls).toBe(1);
+			replacement = new ArtifactManager(path.join(root, "replacement-artifacts"));
+			releaseSave.resolve();
+			await expect(blockerPromise).rejects.toThrow("Managed Task publication owner changed");
+			const targetResult = await targetPromise;
+			expect(targetResult.exitCode).toBe(1);
+			expect(targetResult.stderr).toContain(REVIEW_FINDINGS_FAILURE);
+			expect(targetResult.reviewFindingsRef).toBeUndefined();
+			expect(saveCalls).toBe(1);
+			expect(await countFilesEndingWith(root, ".review-findings.log")).toBe(0);
+		} finally {
+			releaseTargetDispose.resolve();
+			releaseSave.resolve();
+			saveSpy.mockRestore();
+			createSpy.mockRestore();
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	it("explicit review findings dispatch evidence rechecks owner after finalization queue before save publication", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-sdk-review-dispatch-explicit-"));
+		const manager = new ArtifactManager(path.join(root, "artifacts"));
+		let ownerRevoked = false;
+		const assertOwner = () => {
+			if (ownerRevoked) throw new Error("Tool session owner changed");
+		};
+		const saveEntered = Promise.withResolvers<void>();
+		const releaseSave = Promise.withResolvers<void>();
+		const targetDisposeEntered = Promise.withResolvers<void>();
+		const releaseTargetDispose = Promise.withResolvers<void>();
+		const realSave = ArtifactManager.prototype.save;
+		let saveCalls = 0;
+		const saveSpy = vi.spyOn(ArtifactManager.prototype, "save").mockImplementation(async function (
+			this: ArtifactManager,
+			...args: Parameters<ArtifactManager["save"]>
+		) {
+			saveCalls += 1;
+			if (saveCalls === 1) {
+				saveEntered.resolve();
+				await releaseSave.promise;
+			}
+			return realSave.apply(this, args);
+		});
+		const createSpy = vi
+			.spyOn(sdkModule, "createAgentSession")
+			.mockResolvedValueOnce(
+				reviewEvidenceSessionResult(
+					createReviewEvidenceSession([reviewEvidenceFinding("explicit-blocker-marker")]),
+				),
+			)
+			.mockResolvedValueOnce(
+				reviewEvidenceSessionResult(
+					createReviewEvidenceSession([reviewEvidenceFinding("explicit-target-marker")], {
+						onDispose: () => targetDisposeEntered.resolve(),
+						disposeRelease: releaseTargetDispose.promise,
+					}),
+				),
+			);
+		try {
+			const blockerPromise = runSubprocess({
+				...reviewEvidenceBaseOptions("0-Blocker", root, 0),
+				parentArtifactManager: manager,
+				assertOwner,
+			});
+			await saveEntered.promise;
+			const targetPromise = runSubprocess({
+				...reviewEvidenceBaseOptions("1-Target", root, 1),
+				parentArtifactManager: manager,
+				assertOwner,
+			});
+			await targetDisposeEntered.promise;
+			releaseTargetDispose.resolve();
+			await drainReviewEvidenceMicrotasks();
+			expect(saveCalls).toBe(1);
+			ownerRevoked = true;
+			releaseSave.resolve();
+			const [blockerResult, targetResult] = await Promise.all([blockerPromise, targetPromise]);
+			expect(blockerResult.exitCode).toBe(1);
+			expect(blockerResult.stderr).toContain(REVIEW_FINDINGS_FAILURE);
+			expect(blockerResult.reviewFindingsRef).toBeUndefined();
+			expect(targetResult.exitCode).toBe(1);
+			expect(targetResult.stderr).toContain(REVIEW_FINDINGS_FAILURE);
+			expect(targetResult.reviewFindingsRef).toBeUndefined();
+			expect(saveCalls).toBe(1);
+			expect(await countFilesEndingWith(root, ".review-findings.log")).toBe(0);
+		} finally {
+			releaseTargetDispose.resolve();
+			releaseSave.resolve();
+			saveSpy.mockRestore();
+			createSpy.mockRestore();
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
 });

@@ -584,7 +584,12 @@ export class ManagedTaskPersistence {
 		const publish = async () => {
 			const artifacts = this.#getArtifacts();
 			artifacts.assertManagedBinding();
-			return publishReviewFindingsArtifact(artifacts, this.#taskId, findings);
+			const assertPublicationOwner = () => {
+				const current = this.#getArtifacts();
+				if (current !== artifacts) throw new Error("Managed Task publication owner changed");
+				current.assertManagedBinding();
+			};
+			return publishReviewFindingsArtifact(artifacts, this.#taskId, findings, assertPublicationOwner);
 		};
 		const publication = this.#publication?.();
 		if (!publication) return publish();
@@ -637,6 +642,7 @@ async function publishReviewFindingsArtifact(
 	manager: ArtifactManager,
 	taskId: string,
 	findings: ReportFindingDetails[],
+	assertOwner?: () => void,
 ): Promise<ReviewFindingsArtifactRef> {
 	const payload: ReviewFindingsArtifactPayload = {
 		version: 1,
@@ -649,9 +655,10 @@ async function publishReviewFindingsArtifact(
 	const sizeBytes = Buffer.byteLength(serialized, "utf8");
 	if (sizeBytes > MAX_REVIEW_FINDINGS_ARTIFACT_BYTES) throw new Error("review findings artifact exceeds limit");
 	const sha256 = createHash("sha256").update(serialized).digest("hex");
-	const artifactId = await withArtifactManagerFinalizationTurn(manager, () =>
-		manager.save(serialized, "review-findings", { maxBytes: sizeBytes }),
-	);
+	const artifactId = await withArtifactManagerFinalizationTurn(manager, () => {
+		assertOwner?.();
+		return manager.save(serialized, "review-findings", { maxBytes: sizeBytes, assertOwner });
+	});
 	return { uri: `artifact://${artifactId}`, sizeBytes, sha256, findingCount: findings.length };
 }
 
@@ -3171,7 +3178,12 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 			} else {
 				const manager = options.parentArtifactManager;
 				if (!manager) throw new Error("review findings artifact authority unavailable");
-				reviewFindingsRef = await publishReviewFindingsArtifact(manager, id, reportFindingDetails);
+				reviewFindingsRef = await publishReviewFindingsArtifact(
+					manager,
+					id,
+					reportFindingDetails,
+					options.assertOwner,
+				);
 			}
 		} catch {
 			reviewFindingsPublicationFailed = true;
