@@ -112,7 +112,7 @@ describe.skipIf(process.platform === "win32")("Whisper transcription errors and 
 		expect((error as InstanceType<typeof transcriber.TranscriptionError>).code).toBe("unsupported-audio");
 	});
 
-	it("does not expose raw stderr or file system paths in generic failures", async () => {
+	it("reports only the last stderr line for generic failures", async () => {
 		const failed = await runProbe(audioFile(), {
 			pathPrefix: fakePython(
 				"echo 'Traceback (most recent call last):' >&2\n" +
@@ -125,11 +125,8 @@ describe.skipIf(process.platform === "win32")("Whisper transcription errors and 
 			ok: false,
 			name: "TranscriptionError",
 			code: "failed",
-			message: "Transcription failed.",
+			message: "Transcription failed: RuntimeError: boom",
 		});
-		expect(failed.message).not.toContain("secret-path");
-		expect(failed.message).not.toContain("Traceback");
-		expect(failed.message).not.toContain("RuntimeError");
 	});
 
 	it("kills the child immediately when aborted", async () => {

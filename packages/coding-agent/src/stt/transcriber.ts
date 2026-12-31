@@ -173,8 +173,9 @@ export async function transcribe(audioPath: string, options?: TranscribeOptions)
 		) {
 			throw new TranscriptionError("unsupported-audio", "The extracted audio is not a supported WAV input.");
 		}
-		// Keep raw stderr out of the error string; it is logged above instead.
-		throw new TranscriptionError("failed", "Transcription failed.");
+		// Show last line of stderr (the actual error, not the full traceback)
+		const lastLine = stderr.trim().split("\n").pop() ?? "";
+		throw new TranscriptionError("failed", `Transcription failed: ${lastLine}`);
 	}
 
 	const text = stdout.trim();
