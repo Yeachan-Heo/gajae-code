@@ -17,11 +17,14 @@ import { isKeyRelease, matchesKey } from "./keys";
 import { renderMetrics } from "./metrics";
 import type { HostResizeState, Terminal } from "./terminal";
 import {
+	encodeKittyPlacement,
 	encodeKittyPlacementDelete,
+	extractKittyPlacementRecords,
 	extractKittyPlacementReferences,
 	ImageProtocol,
 	isImageProtocolForced,
 	isUnderTerminalMultiplexer,
+	type KittyPlacementGeometry,
 	type KittyPlacementReference,
 	restoreKittyImagesAfterClear,
 	SIXEL_FALLBACK_PLACEHOLDER,
@@ -1394,6 +1397,9 @@ type KittyPlacementOwner = "transcript" | "suffix" | "overlay";
 type KittyPlacementSpan = KittyPlacementReference & {
 	row: number;
 	owner: KittyPlacementOwner;
+	geometry?: KittyPlacementGeometry;
+	/** Placement was last emitted at a manual viewport position rather than scrolled in scrollback. */
+	manualPainted?: boolean;
 };
 
 type KittyPlacementRegion = {
@@ -1403,6 +1409,8 @@ type KittyPlacementRegion = {
 
 type KittyPlacementDeletePlan = {
 	deletedKeys: Set<string>;
+	/** Placement spans still represented in the terminal after a delete plus cropped repaint. */
+	retainedPlacements: Map<string, KittyPlacementSpan>;
 	output: string;
 };
 
@@ -7086,7 +7094,7 @@ export class TUI extends Container {
 		const placements: KittyPlacementSpan[] = [];
 		TUI.#renderCounters.kittyPlacementScanRows += lines.length;
 		for (let row = 0; row < lines.length; row++) {
-			for (const placement of extractKittyPlacementReferences(lines[row])) {
+			for (const placement of extractKittyPlacementRecords(lines[row])) {
 				placements.push({
 					...placement,
 					row,
@@ -7107,9 +7115,13 @@ export class TUI extends Container {
 		overwrittenRegions: KittyPlacementRegion[],
 		deleteAll = false,
 		overwrittenOwners: KittyPlacementOwner[] = [],
+		preservedKeys?: ReadonlySet<string>,
+		retainedPlacements?: ReadonlyMap<string, KittyPlacementSpan>,
 	): KittyPlacementDeletePlan {
 		const deletedKeys = new Set<string>();
-		if (TERMINAL.imageProtocol !== ImageProtocol.Kitty) return { deletedKeys, output: "" };
+		const resultRetained = new Map<string, KittyPlacementSpan>();
+		if (TERMINAL.imageProtocol !== ImageProtocol.Kitty)
+			return { deletedKeys, retainedPlacements: resultRetained, output: "" };
 		const nextByKey = new Map(next.map(placement => [this.#kittyPlacementKey(placement), placement]));
 		let output = "";
 		for (const placement of previous) {
@@ -7118,15 +7130,18 @@ export class TUI extends Container {
 			const candidate = nextByKey.get(key);
 			const changed =
 				candidate === undefined || candidate.row !== placement.row || candidate.rows !== placement.rows;
+			if (!changed && preservedKeys?.has(key)) continue;
 			const overwritten =
 				deleteAll ||
 				overwrittenOwners.includes(placement.owner) ||
 				overwrittenRegions.some(region => this.#kittyPlacementIntersectsRegion(placement, region));
 			if (!changed && !overwritten) continue;
 			deletedKeys.add(key);
+			const retained = retainedPlacements?.get(key);
+			if (retained !== undefined) resultRetained.set(key, retained);
 			output += encodeKittyPlacementDelete(placement);
 		}
-		return { deletedKeys, output };
+		return { deletedKeys, retainedPlacements: resultRetained, output };
 	}
 
 	#kittyCommittedPlacementsAfterPaint(
@@ -7134,15 +7149,24 @@ export class TUI extends Container {
 		next: KittyPlacementSpan[],
 		deletePlan: KittyPlacementDeletePlan,
 		emittedRegions: KittyPlacementRegion[],
+		paintManual = false,
 	): KittyPlacementSpan[] {
 		const committed = new Map<string, KittyPlacementSpan>();
 		for (const placement of previous) {
 			const key = this.#kittyPlacementKey(placement);
-			if (!deletePlan.deletedKeys.has(key)) committed.set(key, placement);
+			if (!deletePlan.deletedKeys.has(key)) {
+				committed.set(key, placement);
+				continue;
+			}
+			const retained = deletePlan.retainedPlacements.get(key);
+			if (retained !== undefined) committed.set(key, retained);
 		}
 		for (const placement of next) {
 			if (!emittedRegions.some(region => placement.row >= region.top && placement.row < region.bottom)) continue;
-			committed.set(this.#kittyPlacementKey(placement), placement);
+			committed.set(
+				this.#kittyPlacementKey(placement),
+				paintManual ? { ...placement, manualPainted: true } : placement,
+			);
 		}
 		return [...committed.values()];
 	}
@@ -8030,7 +8054,7 @@ export class TUI extends Container {
 			this.#kittyPlacementSpans = this.#kittyCommittedPlacementsAfterPaint(
 				[],
 				nextKittyPlacementSpans,
-				{ deletedKeys: new Set<string>(), output: "" },
+				{ deletedKeys: new Set<string>(), retainedPlacements: new Map(), output: "" },
 				[{ top: mapping.start, bottom: newLines.length }],
 			);
 			this.#restartViewportRepaintPending = false;
@@ -8115,13 +8139,6 @@ export class TUI extends Container {
 			? this.#manualTranscriptCapacity(height, suffixLineCount) - Number(partialTail)
 			: height;
 		const noticeRows = paintManual && this.#manualOutputNotice && height > suffixLineCount ? 1 : 0;
-		const deletePlan = this.#kittyPlacementDeletePlan(
-			placementsToClear,
-			placementsToPaint,
-			[{ top: this.#viewportTopRow, bottom: this.#viewportTopRow + height }],
-			false,
-			paintManual ? ["suffix", "overlay"] : [],
-		);
 		const emittedRegions: KittyPlacementRegion[] = paintManual
 			? [
 					{ top: nextViewportTop, bottom: nextViewportTop + transcriptCapacity },
@@ -8158,6 +8175,66 @@ export class TUI extends Container {
 			this.#rasterLeases.size > 0 &&
 			this.#rasterCleanup.size === 0 &&
 			!visibleLines.some(line => TERMINAL.isImageLine(line));
+		const previousViewportRegion = { top: this.#viewportTopRow, bottom: this.#viewportTopRow + height };
+		const retainedReplacements = new Map<string, KittyPlacementSpan>();
+		const preservedKeys = new Set<string>();
+		let croppedPlacementsOutput = "";
+		// A live viewport repaint can cut through an inline image whose anchor row
+		// has already scrolled above the screen. Deleting that placement without a
+		// replacement leaves its reserved rows blank in both the viewport and native
+		// scrollback. Placements archived in scrollback stay attached to their rows;
+		// visible fragments are repainted with a cropped source rectangle.
+		if (!paintManual && !preserveRasterLeases) {
+			const nextByKey = new Map(placementsToPaint.map(placement => [this.#kittyPlacementKey(placement), placement]));
+			for (const placement of placementsToClear) {
+				const key = this.#kittyPlacementKey(placement);
+				const candidate = nextByKey.get(key);
+				if (
+					candidate === undefined ||
+					!this.#kittyPlacementIntersectsRegion(placement, previousViewportRegion) ||
+					candidate.row >= nextViewportTop
+				)
+					continue;
+				const unchanged = candidate.row === placement.row && candidate.rows === placement.rows;
+				if (unchanged && placement.row < this.#nativeScrollbackViewportTop && !placement.manualPainted) {
+					preservedKeys.add(key);
+					continue;
+				}
+				// A placement repositioned by manual paging no longer sits in native
+				// scrollback; repainting live must remove it instead of cropping stale pixels.
+				if (placement.manualPainted) continue;
+				const cutRows = nextViewportTop - candidate.row;
+				const visibleRows = Math.min(candidate.rows - cutRows, height);
+				const geometry = candidate.geometry;
+				if (visibleRows <= 0 || geometry === undefined) continue;
+				const sourceHeight = geometry.sourceHeightPx;
+				const sourceY = Math.min(
+					sourceHeight - 1,
+					Math.max(0, Math.round((sourceHeight * cutRows) / candidate.rows)),
+				);
+				const sourceBottom = Math.max(
+					sourceY + 1,
+					Math.min(sourceHeight, Math.round((sourceHeight * (cutRows + visibleRows)) / candidate.rows)),
+				);
+				croppedPlacementsOutput += encodeKittyPlacement({
+					imageId: candidate.imageId,
+					placementId: candidate.placementId,
+					columns: geometry.columns,
+					rows: visibleRows,
+					source: { x: 0, y: sourceY, width: geometry.sourceWidthPx, height: sourceBottom - sourceY },
+				});
+				retainedReplacements.set(key, candidate);
+			}
+		}
+		const deletePlan = this.#kittyPlacementDeletePlan(
+			placementsToClear,
+			placementsToPaint,
+			[previousViewportRegion],
+			false,
+			paintManual ? ["suffix", "overlay"] : [],
+			preservedKeys,
+			retainedReplacements,
+		);
 		let buffer = `${preserveRasterLeases ? "\x1b[?2026h" : ""}${deletePlan.output}${preserveRasterLeases ? "\x1b[?25l" : ""}`;
 		// Growth can expose shell rows above the old frame. Before homing, extend
 		// from its cursor-relative bottom: LF consumes space below it or scrolls
@@ -8192,6 +8269,7 @@ export class TUI extends Container {
 		) {
 			buffer += `\x1b[${height}M`;
 		}
+		if (!preserveRasterLeases && croppedPlacementsOutput.length > 0) buffer += croppedPlacementsOutput;
 		const committedTranscriptRows: Array<number | null> = [];
 		const selectableStart = Math.max(this.#leadingToolRows, clipBefore);
 		// An unidentified host may clip rather than reflow. In either case
@@ -8321,6 +8399,7 @@ export class TUI extends Container {
 					placementsToPaint,
 					deletePlan,
 					emittedRegions,
+					paintManual,
 				);
 				onPainted?.();
 				this.#paintedManualOutputNotice = paintManual && this.#manualOutputNotice;

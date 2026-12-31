@@ -802,6 +802,7 @@ describe("update-cli package-manager verification", () => {
 			expect(verificationCalls).toBe(1);
 			expect(output.filter(line => line.includes("Updated to 0.7.8"))).toHaveLength(1);
 			expect(output.filter(line => line.includes("Restart gjc to use the new version"))).toHaveLength(1);
+			expect(output.join("\n")).toContain("Other open gjc sessions also need a restart");
 		} finally {
 			logSpy.mockRestore();
 		}
