@@ -410,6 +410,10 @@ function selectWithinBudget(input: SelectionInput): SelectionOutcome | null {
 		toolKind === "bash"
 			? [...input.errorIndexes, ...input.exceptionIndexes]
 			: input.structureIndexes.filter(index => /^\s*(?:Showing files\b|Skipped\b)/.test(lines[index]!));
+	const forcedOrder =
+		toolKind === "bash"
+			? [...trackByRank(input.errorIndexes, scoreByIndex), ...trackByRank(input.exceptionIndexes, scoreByIndex)]
+			: trackByRank(forcedIndexes, scoreByIndex);
 	const exceptionSet = new Set(input.exceptionIndexes);
 	const evictSoftFrameFor = (group: readonly number[]): boolean => {
 		const evicted: number[] = [];
@@ -436,7 +440,7 @@ function selectWithinBudget(input: SelectionInput): SelectionOutcome | null {
 		);
 		return false;
 	};
-	for (const index of trackByRank(forcedIndexes, scoreByIndex)) {
+	for (const index of forcedOrder) {
 		if (kept.has(index)) continue;
 		// Forced lines claim budget before context so first/last/best-ranked errors stay prioritized.
 		const group = toolKind === "search" ? withRequiredHeadings(index) : [index];
