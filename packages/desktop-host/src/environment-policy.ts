@@ -140,9 +140,13 @@ function trustedEnvironmentValue(
 	name: string,
 	environment: Record<string, string | undefined>,
 	project: ProjectEnvSnapshot,
+	requireExport = environment === process.env || environment === Bun.env,
 ): string | undefined {
 	const raw = environment[name];
 	if (raw === undefined) return undefined;
+	// Bun's live environment may outlast a removed or changed dotenv file. A fresh
+	// snapshot cannot prove origin. Explicitly supplied records are caller inputs.
+	if (requireExport && exportedEnvValue(name) !== raw) return undefined;
 	const key = canonicalEnvKey(name);
 	const declared = project.values[key];
 	if (declared !== undefined && (project.dynamic.has(key) || declared === raw)) {
@@ -163,7 +167,7 @@ export function withoutProjectDotenvOverrides(
 	const project = projectEnvironmentSnapshot(environment);
 	const result = { ...environment };
 	for (const key of guardedDesktopVariables) {
-		if (trustedEnvironmentValue(key, environment, project) === undefined) delete result[key];
+		if (trustedEnvironmentValue(key, environment, project, true) === undefined) delete result[key];
 	}
 	if (operatorSessionOwnership(environment, project) === undefined) delete result.GJC_SESSION_OWNERSHIP;
 	return result;
@@ -280,6 +284,9 @@ export function prepareDesktopEnvironment(environment: Record<string, string | u
 		environment.XDG_CACHE_HOME = path.join(root, "cache");
 	} else {
 		environment.HOME = home;
+		// Keep the explicit desktop selection for the second preparation pass. Its
+		// derived GJC_CODING_AGENT_DIR is not an operator-exported profile selector.
+		if (explicitAgent) environment.GJC_DESKTOP_AGENT_DIR = explicitAgent;
 		// The same agent directory a terminal started from this environment uses, so both read one
 		// config.yml (credentials, model profiles and `session.ownership.mode`).
 		agentDir = path.resolve(explicitAgent || inheritedAgent || path.join(home, configDirName(roots), "agent"));
