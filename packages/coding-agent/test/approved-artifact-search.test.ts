@@ -204,6 +204,32 @@ describe("ApprovedArtifactSearch", () => {
 		expect(scope.search("2").hits[0]?.snippet).not.toMatch(/BEGIN-SECRET|END-SECRET|hidden-line/);
 	});
 
+	it("masks sanitize-joined secrets before an excerpt boundary can cut them", async () => {
+		const entries: SecretEntry[] = [
+			{ type: "regex", content: "TOKEN-[0-9]{4}" },
+			{ type: "plain", content: "secretpassword123" },
+		];
+		const store = new Map([
+			["3", record("3", `TOK\u001b[31mEN-5678${`y`.repeat(120)} needle`)],
+			["4", record("4", `sec\u0007retpassword123${`x`.repeat(120)} needle`)],
+		]);
+		const scope = createScope(
+			"session-a",
+			(_, id) => store.get(id) ?? null,
+			() => true,
+			entries,
+		);
+		await admit(scope, "3", "4");
+		for (const secret of ["EN-5678", "5678", "secretpassword123", "word123"])
+			expect(scope.search(secret).hits).toEqual([]);
+		const hits = scope.search("needle").hits;
+		expect(hits.map(hit => hit.id).sort()).toEqual(["3", "4"]);
+		for (const hit of hits) {
+			expect(hit.snippet).toContain("needle");
+			expect(hit.snippet).not.toMatch(/5678|word123|TOKEN-|secretpassword123/);
+		}
+	});
+
 	it("withholds full-text hits from another generation or a null record", async () => {
 		const store = new Map<string, ArtifactCommittedRecord | null>([["1", record("1", "alpha", "g1", "d1")]]);
 		const scope = createScope("session-a", (_sessionId, id) => store.get(id) ?? null);

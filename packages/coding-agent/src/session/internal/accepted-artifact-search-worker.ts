@@ -1,6 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
 import * as threads from "node:worker_threads";
-import { sanitizeDisplayLine } from "@gajae-code/utils";
 import type { AcceptedSearchRequest, AcceptedSearchResult } from "./accepted-artifact-search";
 import { ApprovedArtifactSearch } from "./approved-artifact-search";
 import {
@@ -73,14 +72,7 @@ async function search(
 			await index.drain();
 		}
 		const result = index.search(request.query);
-		const delivered: AcceptedSearchResult = {
-			kind: result.kind,
-			hits: result.hits.map(({ id, snippet }) => ({
-				id,
-				snippet: index.redact(sanitizeDisplayLine(snippet.replace(/[\t\u2028\u2029]+/gu, " "))),
-			})),
-		};
-		return isDeepStrictEqual(group, await inspect()) ? delivered : null;
+		return isDeepStrictEqual(group, await inspect()) ? result : null;
 	} finally {
 		index.close();
 	}

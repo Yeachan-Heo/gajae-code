@@ -1,3 +1,4 @@
+import { sanitizeDisplayLine } from "@gajae-code/utils";
 import { createLinePreservingSecretRedactor, type SecretEntry } from "../../secrets";
 import { truncateHeadBytes, truncateTailBytes } from "../streaming-output";
 import {
@@ -44,7 +45,7 @@ export class ApprovedArtifactSearch {
 	readonly #index: ArtifactSearchIndex;
 	readonly #isCurrent: () => boolean;
 	readonly #readApproved: ArtifactCommittedReader;
-	readonly #redact: (text: string) => string;
+	#redact: ((text: string) => string) | undefined;
 	#collect?: (id: string, body: string) => void;
 	#checking = false;
 	#closed = false;
@@ -86,6 +87,11 @@ export class ApprovedArtifactSearch {
 		});
 	}
 
+	#redactText(text: string): string {
+		if (!this.#redact) throw new Error("artifact_search_scope_closed");
+		return this.#redact(text);
+	}
+
 	#assertCurrent(): void {
 		if (this.#closed) throw new Error("artifact_search_scope_closed");
 		if (this.#checking) throw new Error("artifact_search_reader_reentry");
@@ -123,7 +129,11 @@ export class ApprovedArtifactSearch {
 			return null;
 		// Mask before both tokenization and slicing. A query hit alone could
 		// otherwise disclose a secret even if the displayed text were clean.
-		const masked = this.#redact(body);
+		// Redact raw text first for multiline patterns, then normalize exactly as
+		// delivery does and redact again so a secret joined by display sanitization
+		// is masked before an excerpt boundary can cut it.
+		const normalized = sanitizeDisplayLine(this.#redactText(body).replace(/[\t\u2028\u2029]+/gu, " "));
+		const masked = this.#redactText(normalized);
 		if (Buffer.byteLength(masked) > ARTIFACT_SEARCH_MAX_BODY_BYTES) return null;
 		this.#collect?.(id, masked);
 		return { id, generation, digest, body: masked };
@@ -132,12 +142,6 @@ export class ApprovedArtifactSearch {
 	enqueue(id: string): boolean {
 		this.#assertCurrent();
 		return this.#index.enqueue(id);
-	}
-
-	/** Reapply the same policy to a sanitized excerpt before delivery. */
-	redact(text: string): string {
-		this.#assertCurrent();
-		return this.#redact(text);
 	}
 
 	drain(): Promise<void> {
@@ -190,6 +194,7 @@ export class ApprovedArtifactSearch {
 	close(): void {
 		if (this.#closed) return;
 		this.#closed = true;
+		this.#redact = undefined;
 		this.#index.close();
 	}
 }

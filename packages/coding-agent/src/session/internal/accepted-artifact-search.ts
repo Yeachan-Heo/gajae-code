@@ -57,15 +57,21 @@ function snapshot<T>(input: readonly T[], limit: number): T[] {
 function snapshotSecretEntries(plainSecrets: readonly string[], secretEntries: readonly SecretEntry[]): SecretEntry[] {
 	const plain = snapshot(plainSecrets, 256);
 	const extra = snapshot(secretEntries, 256);
-	if (plain.length + extra.length > 256) throw new Error("artifact_search_refused");
 	const result: SecretEntry[] = [];
+	const seen = new Set<string>();
 	let total = 0;
+	const add = (entry: SecretEntry): void => {
+		const key = `${entry.type}\0${entry.content}\0${entry.flags ?? ""}`;
+		if (seen.has(key)) return;
+		seen.add(key);
+		total += entry.content.length;
+		if (total > 16384 || result.length >= 256) throw new Error("artifact_search_refused");
+		result.push(entry);
+	};
 	for (const content of plain) {
 		if (typeof content !== "string" || content.length > 16384 || !content.isWellFormed())
 			throw new Error("artifact_search_refused");
-		total += content.length;
-		if (total > 16384) throw new Error("artifact_search_refused");
-		result.push({ type: "plain", content });
+		add({ type: "plain", content });
 	}
 	for (const entry of extra) {
 		if (
@@ -79,9 +85,7 @@ function snapshotSecretEntries(plainSecrets: readonly string[], secretEntries: r
 				(typeof entry.flags !== "string" || entry.flags.length > 16 || !entry.flags.isWellFormed()))
 		)
 			throw new Error("artifact_search_refused");
-		total += entry.content.length;
-		if (total > 16384) throw new Error("artifact_search_refused");
-		result.push(
+		add(
 			entry.flags === undefined
 				? { type: entry.type, content: entry.content }
 				: { type: entry.type, content: entry.content, flags: entry.flags },
@@ -96,7 +100,7 @@ export async function searchAcceptedArtifacts(
 	scope: AcceptedArtifactSearchScope,
 	query: string,
 	signal: AbortSignal,
-	secretEntries: readonly SecretEntry[] = [],
+	secretEntries: readonly SecretEntry[],
 ): Promise<AcceptedSearchResult> {
 	signal.throwIfAborted();
 	if (active) throw new Error("artifact_search_busy");
@@ -137,6 +141,7 @@ export async function searchAcceptedArtifacts(
 		approvedIds.some(id => !Number.isSafeInteger(id) || id < 0 || Object.is(id, -0))
 	)
 		throw new Error("artifact_search_refused");
+	if (!Array.isArray(secretEntries)) throw new Error("artifact_search_refused");
 	const policy = snapshotSecretEntries(scope.plainSecrets, secretEntries);
 	if (
 		[sessionId, generation, attemptId, name, transcriptId, ...(owner ? [owner.name] : [])].some(

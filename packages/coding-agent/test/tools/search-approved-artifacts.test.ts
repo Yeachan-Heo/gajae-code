@@ -256,6 +256,61 @@ describe.skipIf(process.platform !== "linux")("search artifact discovery opt-in"
 	);
 
 	it.serial(
+		"redacts sanitize-joined secrets straddling an excerpt boundary on the direct route",
+		async () => {
+			const settings = await settingsForSecrets("- type: regex\n  content: 'TOKEN-[0-9]{4}'\n");
+			const ansi = `TOK\u001b[31mEN-5678${"y".repeat(120)} needle`;
+			const control = `sec\u0007retpassword123${"x".repeat(120)} needle`;
+			const { target, transaction, expected } = await setup([
+				{ tool: "bash", bytes: Buffer.from(ansi) },
+				{ tool: "bash", bytes: Buffer.from(control) },
+			]);
+			const approvedIds = [transaction.start, transaction.start + 1];
+			await recordPrivateArtifactAcceptance(target, transaction, expected);
+			const session = sessionFor(target, { generation: 1 }, settings);
+			bindArtifactDiscovery(session, scope(target, transaction, approvedIds, ["secretpassword123"]));
+			const tool = await searchTool(session);
+			const result = await tool.execute("boundary-joined", {
+				pattern: "needle",
+				paths: ["artifact://approved"],
+			});
+			const text = resultText(result);
+			const display = (result.details as { displayContent?: string } | undefined)?.displayContent ?? "";
+			for (const out of [text, display]) {
+				expect(out).toContain(`ID ${approvedIds[0]}:`);
+				expect(out).toContain(`ID ${approvedIds[1]}:`);
+				expect(out).toContain("needle");
+				expect(out).not.toMatch(/EN-5678|5678|secretpassword123|word123|TOKEN-/);
+				expect(out).not.toMatch(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/);
+			}
+		},
+		20_000,
+	);
+
+	it.serial(
+		"revokes discovery when the configured secret policy changes",
+		async () => {
+			const settings = await settingsForSecrets("- type: regex\n  content: 'TOKEN-[0-9]{4}'\n");
+			const { target, transaction, expected } = await setup([
+				{ tool: "bash", bytes: Buffer.from("alpha TOKEN-1234 needle omega") },
+			]);
+			await recordPrivateArtifactAcceptance(target, transaction, expected);
+			const session = sessionFor(target, { generation: 1 }, settings);
+			bindArtifactDiscovery(session, scope(target, transaction, [transaction.start]));
+			const tool = await searchTool(session);
+			const before = resultText(
+				await tool.execute("before-change", { pattern: "alpha", paths: ["artifact://approved"] }),
+			);
+			expect(before).toContain("[REDACTED]");
+			expect(before).not.toContain("TOKEN-1234");
+			fs.writeFileSync(path.join(settings.getAgentDir(), "secrets.yml"), "[]\n");
+			await expectRefusal(tool.execute("after-change", { pattern: "alpha", paths: ["artifact://approved"] }));
+			expect(tool.description).not.toContain("artifact://approved");
+		},
+		20_000,
+	);
+
+	it.serial(
 		"refuses discovery when the configured secret policy cannot be loaded",
 		async () => {
 			for (const secretsYaml of ["not-a-list\n", "- type: regex\n  content: '(unclosed'\n"]) {

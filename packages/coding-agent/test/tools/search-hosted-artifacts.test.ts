@@ -217,11 +217,11 @@ describe.skipIf(process.platform !== "linux")("hosted artifact search", () => {
 				expect(exact).not.toContain(`ID ${gapId}:`);
 			}
 			const direct = scope(f.target, f.transaction, [approvedId, gapId], ["hunter2"]);
-			expect(await acceptedSearch.searchAcceptedArtifacts(direct, "needle", signal())).toMatchObject({
+			expect(await acceptedSearch.searchAcceptedArtifacts(direct, "needle", signal(), [])).toMatchObject({
 				kind: "fulltext",
 			});
 			expect(
-				await acceptedSearch.searchAcceptedArtifacts(direct, `artifact://${approvedId}`, signal()),
+				await acceptedSearch.searchAcceptedArtifacts(direct, `artifact://${approvedId}`, signal(), []),
 			).toMatchObject({
 				kind: "exact",
 			});
@@ -334,7 +334,12 @@ describe.skipIf(process.platform !== "linux")("hosted artifact search", () => {
 				{ ...f.target, owner: { ...f.target.owner, transcripts: f.target.transcripts } },
 			])
 				await expect(
-					acceptedSearch.searchAcceptedArtifacts(scope(wrong, f.transaction, [approvedId]), "needle", signal()),
+					acceptedSearch.searchAcceptedArtifacts(
+						scope(wrong, f.transaction, [approvedId]),
+						"needle",
+						signal(),
+						[],
+					),
 				).rejects.toThrow();
 			for (const change of ["host-close", "owner-transcript-close", "host-change"] as const) {
 				const current = await setup([{ tool: "bash", bytes: Buffer.from("needle accepted") }]);

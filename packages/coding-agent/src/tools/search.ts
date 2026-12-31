@@ -16,6 +16,7 @@ import { searchAcceptedArtifacts } from "../session/internal/accepted-artifact-s
 import {
 	artifactDiscoveryFor,
 	guardDiscoveryDelivery,
+	retainDiscoverySecretPolicy,
 	takeDiscoveryDeliveryCheck,
 } from "../session/internal/artifact-discovery";
 import {
@@ -420,12 +421,14 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 				// This is a search selector, never an artifact URL or filesystem path.
 				try {
 					const secretSnapshot = await loadOutboundSecretSnapshot(this.session.settings);
+					const secretEntries = secretSnapshot?.entries ?? [];
 					throwIfSearchCancelled();
+					retainDiscoverySecretPolicy(this.session, secretEntries);
 					const result = await searchAcceptedArtifacts(
 						grant.scope,
 						pattern,
 						AbortSignal.any([combinedSignal, grant.signal]),
-						secretSnapshot?.entries ?? [],
+						secretEntries,
 					);
 					const lines = result.hits.map(({ id, snippet }) => {
 						const line = sanitizeDisplayLine(snippet.replace(/[\t\u2028\u2029]+/gu, " "));
