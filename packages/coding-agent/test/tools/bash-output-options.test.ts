@@ -91,6 +91,17 @@ describe("OutputSink view", () => {
 		expect(published).toEqual([]);
 	});
 
+	it("preserves trailing whitespace when matching original source lines", async () => {
+		const { summary, published } = await dumpView(["value  \n"], { match: "value", maxBytes: 1024 });
+		expect(summary.output).toBe("value  \n[output filter: 1 matching line]");
+		expect(summary.outputBytes).toBe(7);
+		expect(summary.truncated).toBe(false);
+		expect(published).toEqual([]);
+
+		const multi = await dumpView(["skip\nvalue  \n"], { match: "value", maxBytes: 1024 });
+		expect(multi.summary.output).toBe("value  \n[output filter: 1 matching line]");
+	});
+
 	it("searches the newest output when the stream exceeds the search window", async () => {
 		const filler = `${"y".repeat(1023)}\n`.repeat(1024);
 		const { summary } = await dumpView(["early error\n", ...Array(24).fill(filler), "late error\n"], {
@@ -203,6 +214,14 @@ describe("bash output option", () => {
 				expect(text.startsWith("1900\n1910\n")).toBe(true);
 				expect(text).toContain("[output filter: 10 matching lines]");
 				expect(text).toContain("artifact://3");
+			});
+
+			it("preserves trailing whitespace in matching output", async () => {
+				const text = await run(createTool(managed), {
+					command: "printf 'value  \\n'",
+					output: { match: "value" },
+				});
+				expect(text).toContain("value  \n[output filter: 1 matching line]");
 			});
 
 			it("keeps the requested budget and exit status when the command fails", async () => {

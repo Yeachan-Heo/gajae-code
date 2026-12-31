@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@gajae-code/agent-core";
+import { search } from "@gajae-code/natives";
 import type { Component } from "@gajae-code/tui";
 import { getKeybindings, ImageProtocol, TERMINAL, Text, visibleWidth } from "@gajae-code/tui";
 import { getProjectDir, getTrustedHomeDir, isEnoent, logger, prompt } from "@gajae-code/utils";
@@ -655,7 +656,6 @@ function resolveOutputView(output: BashOutputOptions | undefined): OutputView | 
 		return undefined;
 	if (output.match !== undefined) {
 		// Fail before the command runs: its side effects cannot be repeated to fix a pattern.
-		const { search } = require("@gajae-code/natives") as Pick<typeof import("@gajae-code/natives"), "search">;
 		const { error } = search("probe\n", { pattern: output.match, maxCount: 1 });
 		if (error) throw new ToolError(`Invalid output.match regex: ${error}`);
 	}

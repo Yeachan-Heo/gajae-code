@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentToolUpdateCallback } from "@gajae-code/agent-core";
+import { search } from "@gajae-code/natives";
 
 import { formatBytes, sanitizeText } from "@gajae-code/utils";
 import { sanitizeWithOptionalSixelPassthrough } from "../utils/sixel";
@@ -1680,6 +1681,29 @@ function lastLines(text: string, count: number): string {
 	return text.slice(start + 1);
 }
 
+/**
+ * Return the original source lines at the 1-indexed line numbers, preserving
+ * whitespace that the native search strips from its display lines.
+ */
+function sourceLinesAt(source: string, lineNumbers: readonly number[]): string {
+	const wanted = new Set(lineNumbers);
+	const lines = new Map<number, string>();
+	let lineNumber = 1;
+	let start = 0;
+	while (wanted.size > 0) {
+		const newline = source.indexOf(NL, start);
+		const end = newline === -1 ? source.length : newline;
+		if (wanted.has(lineNumber)) {
+			lines.set(lineNumber, source.slice(start, end));
+			wanted.delete(lineNumber);
+		}
+		if (newline === -1) break;
+		start = newline + 1;
+		lineNumber++;
+	}
+	return lineNumbers.map(number => lines.get(number) ?? "").join(NL);
+}
+
 export class OutputSink {
 	readonly #tail = new TailChunkQueue();
 	#head = "";
@@ -2484,7 +2508,6 @@ export class OutputSink {
 		if (this.#matchSourceTrimmed) source = source.slice(source.indexOf(NL) + 1);
 		// Redact first: a filter could otherwise return one line of a multiline secret.
 		if (this.#redact) source = this.#redact(source);
-		const { search } = require("@gajae-code/natives") as Pick<typeof import("@gajae-code/natives"), "search">;
 		const counted = search(source, { pattern: view.match, mode: "count" as never });
 		if (counted.error) {
 			// The command already ran, so return its tail rather than losing the result.
@@ -2498,7 +2521,12 @@ export class OutputSink {
 		const keep = Math.min(total, view.lines ?? view.maxBytes, view.maxBytes);
 		const matches =
 			keep === 0 ? [] : search(source, { pattern: view.match, offset: total - keep, maxCount: keep }).matches;
-		const selected = matches.map(match => match.line).join(NL);
+		// The native search trims trailing whitespace from its display lines. Select the
+		// original source lines by line number so a match filter preserves the output.
+		const selected = sourceLinesAt(
+			source,
+			matches.map(match => match.lineNumber),
+		);
 		const joined =
 			this.#maxColumns > 0
 				? truncateTextWithSecretAwareness(selected, this.#maxColumns, this.#plainSecrets ?? []).text
