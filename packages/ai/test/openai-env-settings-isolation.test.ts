@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { streamAzureOpenAIResponses } from "../src/providers/azure-openai-responses";
 import { streamOpenAICompletions } from "../src/providers/openai-completions";
 import { streamOpenAIResponses } from "../src/providers/openai-responses";
 import type { Context, Model } from "../src/types";
@@ -108,6 +109,35 @@ describe("OpenAI account env settings isolation", () => {
 			expect(headers.get("openai-project")).toBeNull();
 			expect(headers.get("x-leak")).toBeNull();
 			expect(headers.get("authorization")).toBe("Bearer provider-key");
+			expect(headers.get("x-provider-header")).toBe("provider-value");
+		} finally {
+			restore();
+		}
+	});
+
+	it("does not send OpenAI account env settings to an Azure Responses provider", async () => {
+		const restore = withEnv(ACCOUNT_ENV);
+		try {
+			const captured: Headers[] = [];
+			const model: Model<"azure-openai-responses"> = {
+				...createBaseModel("azure-openai-responses"),
+				provider: "azure",
+				baseUrl: "https://example.openai.azure.com/openai/v1",
+				headers: { "X-Provider-Header": "provider-value" },
+			};
+			const result = await streamAzureOpenAIResponses(model, SIMPLE_CONTEXT, {
+				apiKey: "provider-key",
+				fetch: capturingFetch(captured, RESPONSES_EVENTS),
+			}).result();
+
+			expect(result.stopReason).toBe("stop");
+			expect(captured).toHaveLength(1);
+			const headers = captured[0]!;
+			expect(headers.get("openai-organization")).toBeNull();
+			expect(headers.get("openai-project")).toBeNull();
+			expect(headers.get("x-leak")).toBeNull();
+			expect(headers.get("authorization")).toBeNull();
+			expect(headers.get("api-key")).toBe("provider-key");
 			expect(headers.get("x-provider-header")).toBe("provider-value");
 		} finally {
 			restore();
