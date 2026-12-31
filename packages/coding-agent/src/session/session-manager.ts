@@ -4099,11 +4099,24 @@ function projectSessionContext(
 				else {
 					const validated = ps.validateSessionModelProfileState(configuredChain.sessionModelProfileState);
 					if (validated) sessionModelProfileState = validated;
-					else
+					else {
 						logger.warn("Ignored unreadable embedded session_model_profile_state chain payload", {
 							entryId: entry.id,
 						});
+						// An unreadable payload cannot preserve earlier session-owned state either.
+						sessionModelProfileState = undefined;
+					}
 				}
+			} else if (
+				configuredChain &&
+				configuredChain.role === "default" &&
+				configuredChain.origin === "model_selection" &&
+				sessionModelProfileState !== undefined
+			) {
+				// A base-version default model selection cannot carry the session-state
+				// clear that head appends with its own selection. Retire earlier
+				// session-owned profile state so the later default selection wins on resume.
+				sessionModelProfileState = undefined;
 			} else if (
 				configuredChain &&
 				configuredChain.role === "default" &&

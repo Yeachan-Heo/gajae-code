@@ -762,6 +762,70 @@ describe("session-owned model profile state", () => {
 		}
 	});
 
+	it("retires stale session-scoped profile state after a later base-version model_selection chain", async () => {
+		const saved = await createSavedSession("session-a");
+		let resumed: AgentSession | undefined;
+		const settings = isolatedSettings();
+		try {
+			const before = saved.session.sessionManager.buildSessionContext();
+			expect(before.sessionModelProfileState).toMatchObject({ preset: "session-a", sessionScoped: true });
+			// Simulate a newer base-version default model selection on the same branch: it records a
+			// model_selection chain that cannot carry head's session-state payload or clear marker.
+			saved.session.sessionManager.appendConfiguredModelChain({
+				role: "default",
+				entries: ["anthropic/claude-sonnet-4-6"],
+				origin: "model_selection",
+				explicitHead: true,
+				cleared: false,
+			});
+			saved.session.sessionManager.appendModelChange("anthropic/claude-sonnet-4-6", "default");
+			await saveFile(saved.session);
+			const context = saved.session.sessionManager.buildSessionContext();
+			expect(context.sessionModelProfileState).toBeUndefined();
+			expect(context.configuredModelChains.default).toMatchObject({
+				origin: "model_selection",
+				entries: ["anthropic/claude-sonnet-4-6"],
+			});
+			await saved.session.dispose();
+			resumed = await cold(settings, saved.file);
+			expect(resumed.model?.id).toBe("claude-sonnet-4-6");
+			expect(resumed.getActiveModelProfile()).toBeUndefined();
+			expect(resumed.getAgentModelOverrides().critic).not.toBe("anthropic/claude-sonnet-4-5:high");
+		} finally {
+			await resumed?.dispose();
+			await saved.session.dispose();
+			await saved.settings.close();
+			await settings.close();
+		}
+	});
+
+	it("preserves valid session profile state explicitly carried by a later model_selection chain", () => {
+		const manager = SessionManager.inMemory(tempDir.path());
+		const state = {
+			version: 1 as const,
+			preset: "session-a",
+			sessionScoped: true,
+			roleOverrides: { modelRoles: {}, agentModelOverrides: {} },
+		};
+		manager.appendConfiguredModelChain({
+			role: "default",
+			entries: ["anthropic/claude-sonnet-4-5"],
+			origin: "profile-activation",
+			identity: "session-a",
+			explicitHead: true,
+			cleared: false,
+		});
+		manager.appendConfiguredModelChain({
+			role: "default",
+			entries: ["anthropic/claude-sonnet-4-6"],
+			origin: "model_selection",
+			explicitHead: true,
+			cleared: false,
+			sessionModelProfileState: state,
+		});
+		expect(manager.buildSessionContext().sessionModelProfileState).toEqual(state);
+	});
+
 	it("warns when a legacy session's saved preset is missing and no global preset exists", async () => {
 		const fixture = path.join(import.meta.dir, "fixtures", "model-profile-session-v0.24.3.jsonl");
 		const file = path.join(tempDir.path(), `v0243-missing-${crypto.randomUUID()}.jsonl`);
