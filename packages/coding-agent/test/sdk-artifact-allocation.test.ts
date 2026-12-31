@@ -571,6 +571,91 @@ describe("SDK output artifact allocation", () => {
 		}
 	});
 
+	it("lease boundary strips local Spotlight marker links after store replacement", async () => {
+		const { session, sessionManager, tempDir } = await createFixture("explicit", {
+			asyncJobs: true,
+			toolNames: ["bash", "job"],
+		});
+		try {
+			await enableColdRetirement(session);
+			session.settings.set("tools.bashOutputHeadBytes", 0);
+			session.settings.set("tools.bashOutputTailBytes", 1024);
+			session.settings.set("spotlight.enabled", true);
+			session.settings.set("spotlight.url", "http://127.0.0.1:1");
+			session.settings.set("spotlight.timeoutMs", 1_000);
+			session.settings.set("spotlight.minBytes", 100);
+			vi.spyOn(spotlightConfig, "createSpotlightScorer").mockResolvedValue({
+				score: async (lines: readonly string[]) => lines.map(line => (line.includes("needle") ? 1 : 0)),
+				usesRegexRedaction: () => false,
+			} as never);
+			const jobs = session.getAsyncJobManager();
+			const bash = session.getToolByName("bash");
+			if (!jobs || !bash) throw new Error("Expected async Spotlight Bash");
+			const failure = new Error("cancel provisional fork");
+			let jobId = "";
+			const command = `seq 1 240 | awk 'BEGIN{n=121} { if ($1==n) printf "row %04d needle https://example.invalid/needle artifact:\\057\\05799999 payload padding padding\\n", $1; else printf "row %04d payload padding padding padding padding padding padding\\n", $1 }'; printf 'printed artifact:%s99999 https://example.invalid/tail\\n' '//'`;
+			await interceptMcpRetirement(session, async () => {
+				const queued = Promise.withResolvers<void>();
+				const stop = jobs.onChange(() => {
+					if (session.yieldQueue.has("async-result")) queued.resolve();
+				});
+				try {
+					const start = await bash.execute(
+						"spotlight-boundary",
+						{ command, async: true, timeout: 30 },
+						undefined,
+						undefined,
+						{
+							sessionManager: createReadonlySessionManager(sessionManager),
+						} as unknown as AgentToolContext,
+					);
+					jobId = (start.details as { async?: { jobId?: string } }).async?.jobId ?? "";
+					await withTimeout(queued.promise, 10_000, "Missing queued Spotlight result");
+				} finally {
+					stop();
+				}
+				throw failure;
+			});
+			await expect(session.fork()).rejects.toBe(failure);
+			const job = jobs.getJob(jobId);
+			if (!job) throw new Error("Expected completed Spotlight job");
+			const rawResult = job.resultText ?? "";
+			const markers = rawResult
+				.split("\n")
+				.filter(line => line.startsWith("… [") && line.includes("full output: artifact://"));
+			expect(markers.length).toBeGreaterThan(0);
+			const artifactId = markers[0]!.match(/artifact:\/\/(\d+)/u)?.[1] ?? "";
+			if (!artifactId) throw new Error(`Missing generated Spotlight artifact reference: ${rawResult}`);
+			expect(rawResult).toContain("printed artifact://99999 https://example.invalid/tail");
+			expect(rawResult).toContain("needle https://example.invalid/needle artifact://99999");
+			sessionManager.adoptArtifactManager(new ArtifactManager(path.join(tempDir, "replacement")));
+			await expect(sessionManager.getArtifactManager()!.readRange(artifactId)).rejects.toThrow();
+			expect(jobs.isCurrentEndpointJob(job)).toBe(false);
+			const batch = session.yieldQueue.drainStepBoundary();
+			expect(batch).toHaveLength(1);
+			const queuedText = JSON.stringify(batch);
+			expect(queuedText).not.toContain(`artifact://${artifactId}`);
+			expect(queuedText).not.toContain("full output: artifact://");
+			expect(queuedText).toContain("[Output saved in the previous session.]");
+			expect(queuedText).toContain("printed artifact://99999 https://example.invalid/tail");
+			expect(queuedText).toContain("needle https://example.invalid/needle artifact://99999");
+			const jobTool = session.getToolByName("job");
+			if (!jobTool) throw new Error("Expected job tool");
+			for (const query of [{ list: true }, { poll: [jobId] }]) {
+				const snapshot = await jobTool.execute("inspect-spotlight", query);
+				for (const output of [textOf(snapshot), JSON.stringify(snapshot.details)]) {
+					expect(output).not.toContain(`artifact://${artifactId}`);
+					expect(output).not.toContain("full output: artifact://");
+					expect(output).toContain("[Output saved in the previous session.]");
+					expect(output).toContain("printed artifact://99999 https://example.invalid/tail");
+					expect(output).toContain("needle https://example.invalid/needle artifact://99999");
+				}
+			}
+		} finally {
+			await session.dispose();
+		}
+	}, 20_000);
+
 	it("removes already queued references after same-transcript store replacement", async () => {
 		const { session, sessionManager, tempDir } = await createFixture("explicit", { asyncJobs: true });
 		try {

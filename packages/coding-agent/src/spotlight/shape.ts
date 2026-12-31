@@ -16,6 +16,13 @@ import type { SpotlightCallContext, SpotlightOmittedRange, SpotlightScorer, Spot
 
 const FENCE_OPEN = "<untrusted-content>\n";
 const FENCE_CLOSE = "\n</untrusted-content>";
+const generatedOutputNotices = new WeakMap<SpotlightShapingMeta, readonly string[]>();
+
+/** Generated marker notices that carry the final artifact link for this shaping result. */
+export function spotlightGeneratedOutputNotices(meta: SpotlightShapingMeta | undefined): readonly string[] {
+	return meta ? (generatedOutputNotices.get(meta) ?? []) : [];
+}
+
 const FORCED_HEAD_LINES = 3;
 const FORCED_TAIL_LINES = 3;
 const CONTEXT_RADIUS = 1;
@@ -152,9 +159,10 @@ function render(
 	fenced: boolean,
 	toolKind: "bash" | "search",
 	prefixes: FlagPrefixes,
-): { text: string; omittedRanges: SpotlightOmittedRange[] } {
+): { text: string; omittedRanges: SpotlightOmittedRange[]; markers: string[] } {
 	const pieces: string[] = [];
 	const omittedRanges: SpotlightOmittedRange[] = [];
+	const markers: string[] = [];
 	let i = 0;
 	while (i < lines.length) {
 		if (kept.has(i)) {
@@ -169,12 +177,14 @@ function render(
 			start: markerLineNumber(start, fenced),
 			end: markerLineNumber(end, fenced),
 		});
-		pieces.push(markerText(start, end, artifactId, { fenced, toolKind, prefixes }));
+		const marker = markerText(start, end, artifactId, { fenced, toolKind, prefixes });
+		markers.push(marker);
+		pieces.push(marker);
 	}
 	let body = pieces.join("\n");
 	if (trailingNewline) body += "\n";
 	if (fenced) body = `${FENCE_OPEN}${body}${FENCE_CLOSE}`;
-	return { text: body, omittedRanges };
+	return { text: body, omittedRanges, markers };
 }
 
 function lowerBound(sorted: readonly number[], value: number): number {
@@ -234,6 +244,7 @@ interface SelectionInput {
 interface SelectionOutcome {
 	readonly text: string;
 	readonly omittedRanges: readonly SpotlightOmittedRange[];
+	readonly markers: readonly string[];
 	readonly keptLines: number;
 	readonly kept: Set<number>;
 	readonly removable: readonly number[];
@@ -367,6 +378,7 @@ function selectWithinBudget(input: SelectionInput): SelectionOutcome | null {
 	return {
 		text: final.text,
 		omittedRanges: final.omittedRanges,
+		markers: final.markers,
 		keptLines: kept.size,
 		kept,
 		removable,
@@ -509,6 +521,7 @@ export async function shapeSpotlightResult(input: ShapeSpotlightInput): Promise<
 		): {
 			text: string;
 			omittedRanges: readonly SpotlightOmittedRange[];
+			markers: readonly string[];
 			keptLines: number;
 			tokensAfter: number;
 		} | null => {
@@ -527,6 +540,7 @@ export async function shapeSpotlightResult(input: ShapeSpotlightInput): Promise<
 					return {
 						text: final.text,
 						omittedRanges: final.omittedRanges,
+						markers: final.markers,
 						keptLines: kept.size,
 						tokensAfter,
 					};
@@ -561,19 +575,18 @@ export async function shapeSpotlightResult(input: ShapeSpotlightInput): Promise<
 		if (!finalized) return null;
 
 		const totalLines = splitLines(input.text).lines.length;
-		return {
-			text: finalized.text,
-			meta: {
-				kind: "spotlight",
-				artifactId,
-				tokensBefore,
-				tokensAfter: finalized.tokensAfter,
-				capturedTokensBefore,
-				totalLines,
-				keptLines: finalized.keptLines,
-				omittedRanges: finalized.omittedRanges,
-			},
+		const meta: SpotlightShapingMeta = {
+			kind: "spotlight",
+			artifactId,
+			tokensBefore,
+			tokensAfter: finalized.tokensAfter,
+			capturedTokensBefore,
+			totalLines,
+			keptLines: finalized.keptLines,
+			omittedRanges: finalized.omittedRanges,
 		};
+		generatedOutputNotices.set(meta, finalized.markers);
+		return { text: finalized.text, meta };
 	} catch {
 		return null;
 	}
