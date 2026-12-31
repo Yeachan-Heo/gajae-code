@@ -68,6 +68,10 @@ describe("session-owned model profile state", () => {
       planner: anthropic/claude-sonnet-4-6
       critic: anthropic/claude-sonnet-4-5
       architect: anthropic/claude-opus-5-6
+  default-only:
+    required_providers: [anthropic]
+    model_mapping:
+      default: anthropic/claude-sonnet-4-5
 `,
 		);
 		modelRegistry = new ModelRegistry(authStorage, modelsPath);
@@ -1273,6 +1277,73 @@ describe("session-owned model profile state", () => {
 			await laterSettings?.close();
 			await saved.session.dispose();
 			await saved.settings.close();
+			await settings.close();
+		}
+	});
+
+	it("preserves an inherited runtime override when resetting an unmapped role in a session preset", async () => {
+		const sonnet = resolveModel("claude-sonnet-4-5");
+		const settings = isolatedSettings();
+		settings.override("task.agentModelOverrides", { executor: "anthropic/claude-opus-5-6" });
+		const session = makeSession(sonnet, settings);
+		const controls = createSdkPreferenceControls(session);
+		try {
+			await session.setModel(sonnet, "default", {
+				cause: "restore",
+				selector: "anthropic/claude-sonnet-4-5",
+				thinkingLevel: ThinkingLevel.Off,
+			});
+			await activateModelProfile(
+				{ session, modelRegistry, settings, profileName: "default-only" },
+				{ persistDefault: false },
+			);
+			expect(session.getActiveModelProfile()).toBe("default-only");
+			expect(session.getAgentModelOverrides().executor).toBe("anthropic/claude-opus-5-6");
+			const applied = await controls.setRole({ role: "executor", modelId: "anthropic/claude-sonnet-4-6" });
+			expect(applied.applied).toBe(true);
+			expect(session.getAgentModelOverrides().executor).toBe("anthropic/claude-sonnet-4-6");
+			expect(settings.get("task.agentModelOverrides").executor).toBe("anthropic/claude-opus-5-6");
+			const cleared = await controls.setRole({ role: "executor", modelId: null });
+			expect(cleared.applied).toBe(true);
+			expect(session.getAgentModelOverrides().executor).toBe("anthropic/claude-opus-5-6");
+			expect(settings.get("task.agentModelOverrides").executor).toBe("anthropic/claude-opus-5-6");
+		} finally {
+			controls.dispose();
+			await session.dispose();
+			await settings.close();
+		}
+	});
+
+	it("restores the inherited baseline when resetting an unmapped role replaced by a session-owned edit", async () => {
+		const sonnet = resolveModel("claude-sonnet-4-5");
+		const settings = isolatedSettings();
+		settings.override("task.agentModelOverrides", { executor: "anthropic/claude-opus-5-6" });
+		const session = makeSession(sonnet, settings);
+		const controls = createSdkPreferenceControls(session);
+		try {
+			await session.setModel(sonnet, "default", {
+				cause: "restore",
+				selector: "anthropic/claude-sonnet-4-5",
+				thinkingLevel: ThinkingLevel.Off,
+			});
+			await activateModelProfile(
+				{ session, modelRegistry, settings, profileName: "default-only" },
+				{ persistDefault: false },
+			);
+			expect(
+				session.setSessionModelRoleAssignments(new Map([["executor", "anthropic/claude-sonnet-4-6" as const]])),
+			).toBe(true);
+			expect(settings.get("task.agentModelOverrides").executor).toBe("anthropic/claude-sonnet-4-6");
+			const applied = await controls.setRole({ role: "executor", modelId: "anthropic/claude-sonnet-4-5" });
+			expect(applied.applied).toBe(true);
+			expect(session.getAgentModelOverrides().executor).toBe("anthropic/claude-sonnet-4-5");
+			const cleared = await controls.setRole({ role: "executor", modelId: null });
+			expect(cleared.applied).toBe(true);
+			expect(session.getAgentModelOverrides().executor).toBe("anthropic/claude-opus-5-6");
+			expect(settings.get("task.agentModelOverrides").executor).toBe("anthropic/claude-opus-5-6");
+		} finally {
+			controls.dispose();
+			await session.dispose();
 			await settings.close();
 		}
 	});

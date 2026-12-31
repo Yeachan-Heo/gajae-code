@@ -22735,7 +22735,8 @@ export class AgentSession {
 	/**
 	 * SDK task-role choices stay runtime-owned unless a session-scoped profile owns the role.
 	 * Under such a preset, persist them in session profile role overrides so cold resume keeps
-	 * the choice; clearing resets to the preset's snapshotted role (or inherited settings when unmapped).
+	 * the choice; clearing resets to the preset's snapshotted role, or to the tracked baseline
+	 * when a session-owned role edit replaced an inherited binding.
 	 */
 	#persistSessionProfileAgentRoleSelection(role: SessionAgentModelRole, model: Model | null): boolean {
 		if (this.#sessionScopedProfileName() === undefined) return false;
@@ -22759,8 +22760,29 @@ export class AgentSession {
 		const presetValue = state.presetRoles?.agentModelOverrides[role];
 		const current = { ...(this.settings.getOverride(path) ?? {}) };
 		const next = { ...current };
-		if (presetValue !== undefined) next[role] = structuredClone(presetValue);
-		else delete next[role];
+		let restoredOwnedBaseline = false;
+		if (presetValue !== undefined) {
+			next[role] = structuredClone(presetValue);
+		} else if (this.#activeProfileInstalledAgentOverrides.has(role)) {
+			// The preset does not map this role. Reset only a value this session installed
+			// and return to its tracked baseline; an inherited runtime binding stays intact.
+			const installed = this.#activeProfileInstalledAgentOverrideValues.get(role);
+			const ownedEntryRevision = this.#activeProfileInstalledAgentOverrideEntryRevisions.get(role);
+			const ownsCurrent =
+				installed !== undefined &&
+				util.isDeepStrictEqual(
+					normalizeModelSelectorValue(current[role]),
+					normalizeModelSelectorValue(installed),
+				) &&
+				(ownedEntryRevision === undefined ||
+					this.settings.getOverrideEntryRevision(path, role) === ownedEntryRevision);
+			if (ownsCurrent) {
+				const baseline = this.#activeProfileInstalledAgentOverrides.get(role);
+				if (baseline === undefined) delete next[role];
+				else next[role] = structuredClone(baseline);
+				restoredOwnedBaseline = true;
+			}
+		}
 		let settingsChanged = false;
 		if (!util.isDeepStrictEqual(next, current)) {
 			publishRoleOverrideMap(this.settings, path, next, [role]);
@@ -22770,8 +22792,15 @@ export class AgentSession {
 			);
 			settingsChanged = true;
 		}
-		if (presetValue !== undefined) this.#activeProfileInstalledAgentOverrideValues.set(role, presetValue);
-		else this.#activeProfileInstalledAgentOverrideValues.delete(role);
+		if (presetValue !== undefined) {
+			this.#activeProfileInstalledAgentOverrideValues.set(role, presetValue);
+		} else if (restoredOwnedBaseline) {
+			this.#activeProfileInstalledAgentOverrides.delete(role);
+			this.#activeProfileInstalledAgentOverrideValues.delete(role);
+			this.#activeProfileInstalledAgentOverrideEntryRevisions.delete(role);
+		} else {
+			this.#activeProfileInstalledAgentOverrideValues.delete(role);
+		}
 		this.#activeProfileManualAgentModelOverrides.delete(role);
 		return settingsChanged;
 	}
