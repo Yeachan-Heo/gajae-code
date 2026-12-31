@@ -9,6 +9,7 @@ import { getProjectDir, getTrustedHomeDir, isEnoent, logger, prompt } from "@gaj
 import { projectSafeSpawnEnv, stripProjectSpawnHooks } from "@gajae-code/utils/shell-config";
 import * as z from "zod/v4";
 import { AsyncJobManager, type FoldReason } from "../async";
+import type { Settings } from "../config/settings";
 import {
 	type BashArtifactSaveResult,
 	type BashResult,
@@ -56,6 +57,7 @@ import type { SessionArtifactPublication } from "../session/session-manager";
 import {
 	activeOutputRedactionFailed,
 	activeOutputRedactor,
+	activeOutputSecretSnapshot,
 	awaitBoundedArtifactOperation,
 	boundArtifactSaveDiagnostic,
 	DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS,
@@ -91,7 +93,7 @@ import { buildSpotlightCallContext } from "../spotlight/context";
 import { buildExhaustiveProjection } from "../spotlight/exhaustive";
 import { isExhaustiveRequest } from "../spotlight/intent";
 import { SPOTLIGHT_SEARCH_TERMS_FIELD, spotlightSearchTermsSchema } from "../spotlight/schema";
-import type { SpotlightCallContext, SpotlightSkipReason } from "../spotlight/types";
+import type { SpotlightCallContext, SpotlightDecisionMeta, SpotlightSkipReason } from "../spotlight/types";
 import { renderStatusLine } from "../tui";
 import { CachedOutputBlock, getOutputBlockContentWidth } from "../tui/output-block";
 import { truncateToWidth } from "../tui/utils";
@@ -446,7 +448,7 @@ async function prepareClientTerminalOutput(
 	);
 	let artifactSaveResult: BashOriginalArtifactSaveResult | undefined;
 	if (locallyTruncated && !current.truncated) {
-		artifactSaveResult = await saveBashOriginalArtifact(artifactPublication, current.output);
+		artifactSaveResult = await saveBashOriginalArtifact(artifactPublication, current.output, session.settings);
 		if (artifactSaveResult.status === "saved") appendRawArtifactFooter(summary, artifactSaveResult);
 		else if (artifactSaveResult.status === "failed") {
 			summary.artifactFailureDiagnostic = failedArtifactSaveDiagnostic(artifactSaveResult.diagnostic);
@@ -534,7 +536,23 @@ function countNewlines(text: string): number {
 	return count;
 }
 
-function maskArtifactForActiveRedaction(text: string): { ok: true; text: string } | { ok: false; diagnostic: string } {
+async function maskArtifactForRedaction(
+	text: string,
+	settings: Settings,
+): Promise<{ ok: true; text: string } | { ok: false; diagnostic: string }> {
+	if (settings.get("secrets.enabled") === true) {
+		try {
+			const redactor = await createOutboundRedactor(settings, activeOutputSecretSnapshot());
+			if (!redactor) return { ok: true, text };
+			const masked = redactor.redact(text);
+			if (countNewlines(masked) !== countNewlines(text)) {
+				return { ok: false, diagnostic: "failed: artifact redaction changed line layout" };
+			}
+			return { ok: true, text: masked };
+		} catch {
+			return { ok: false, diagnostic: "failed: secret redaction failed" };
+		}
+	}
 	if (activeOutputRedactionFailed()) return { ok: false, diagnostic: "failed: secret redaction failed" };
 	const redactor = activeOutputRedactor();
 	if (!redactor) return { ok: true, text };
@@ -557,10 +575,11 @@ function appendArtifactDetails(text: string, result: BashResult | BashInteractiv
 async function publishBashOriginalArtifact(
 	artifactPublication: SessionArtifactPublication | undefined,
 	originalText: string,
+	settings: Settings,
 ): Promise<BashOriginalArtifactSaveResult> {
 	if (!artifactPublication) return { status: "unavailable" };
 	try {
-		const masked = maskArtifactForActiveRedaction(originalText);
+		const masked = await maskArtifactForRedaction(originalText, settings);
 		if (!masked.ok) return { status: "failed", diagnostic: masked.diagnostic };
 		const artifactId = await artifactPublication(masked.text, "bash-original");
 		return artifactId ? summarizeOriginalArtifactSave(artifactId, originalText) : { status: "unavailable" };
@@ -572,9 +591,10 @@ async function publishBashOriginalArtifact(
 async function saveBashOriginalArtifact(
 	artifactPublication: SessionArtifactPublication | undefined,
 	originalText: string,
+	settings: Settings,
 ): Promise<BashOriginalArtifactSaveResult> {
 	if (!artifactPublication) return { status: "unavailable" };
-	const masked = maskArtifactForActiveRedaction(originalText);
+	const masked = await maskArtifactForRedaction(originalText, settings);
 	if (!masked.ok) return { status: "failed", diagnostic: masked.diagnostic };
 	const timeoutMs = DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS;
 	const outcome = await awaitBoundedArtifactOperation(() => artifactPublication(masked.text, "bash-original"));
@@ -593,11 +613,12 @@ async function saveBashOriginalArtifact(
 
 function createBashArtifactPublisher(
 	artifactPublication: SessionArtifactPublication | undefined,
+	settings: Settings,
 ): TerminalArtifactPublisher {
 	return async (content, _info): Promise<TerminalArtifactPublishResult> => {
 		if (!artifactPublication) return { status: "unavailable" };
 		try {
-			const masked = maskArtifactForActiveRedaction(content);
+			const masked = await maskArtifactForRedaction(content, settings);
 			if (!masked.ok) return { status: "failed", diagnostic: masked.diagnostic };
 			const artifactId = await artifactPublication(masked.text, "bash");
 			return artifactId ? { status: "published", artifactId } : { status: "unavailable" };
@@ -613,7 +634,7 @@ export async function saveBashOriginalArtifactForTests(
 	onResult?: (result: BashOriginalArtifactSaveResult) => void,
 ): Promise<string | undefined> {
 	const artifactPublication = session.captureArtifactPublication?.();
-	const result = await saveBashOriginalArtifact(artifactPublication, originalText);
+	const result = await saveBashOriginalArtifact(artifactPublication, originalText, session.settings);
 	onResult?.(result);
 	return result.status === "saved" ? result.artifactId : undefined;
 }
@@ -1201,14 +1222,52 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		} else {
 			const exhaustivePageable =
 				spotlightMeta?.stage === "exhaustive" && spotlightMeta.exhaustive?.pageable === true;
+			const exhaustiveShownRange =
+				exhaustivePageable &&
+				spotlightMeta.exhaustive?.shownStartLine !== undefined &&
+				spotlightMeta.exhaustive?.shownEndLine !== undefined
+					? {
+							start: spotlightMeta.exhaustive.shownStartLine,
+							end: spotlightMeta.exhaustive.shownEndLine,
+						}
+					: null;
 			resultBuilder.truncationFromSummary(result, {
 				direction: exhaustivePageable ? "head" : "tail",
 				...(shortArtifactInBody || exhaustivePageable ? { noticeOwner: "body" } : {}),
 				...(artifactFailureOwnedByBody ? { artifactFailureNoticeOwner: "body" } : {}),
+				...(exhaustivePageable
+					? {
+							shownRange: exhaustiveShownRange,
+							nextOffset:
+								exhaustiveShownRange && exhaustiveShownRange.end < result.totalLines
+									? exhaustiveShownRange.end + 1
+									: null,
+						}
+					: {}),
 			});
 		}
 		this.#buildResultText(result, timeoutSec, outputText);
-		return resultBuilder.done();
+		const built = resultBuilder.done();
+		if (!spotlightMeta || (spotlightMeta.outcome !== "skipped" && spotlightMeta.stage !== undefined)) {
+			return built;
+		}
+		const builtDetails = built.details as BashToolDetails | undefined;
+		const finalMeta = builtDetails?.meta;
+		const finalVisibleText = outputText + formatOutputNotice(finalMeta);
+		const finalTokens = estimateTextTokensHeuristic(finalVisibleText);
+		const disabled = spotlightMeta.enabled === false || this.session.settings.get("spotlight.enabled") !== true;
+		const finalizedSpotlight: SpotlightDecisionMeta = {
+			...spotlightMeta,
+			stage: spotlightMeta.stage ?? (disabled ? "disabled" : "shaping"),
+			...(spotlightMeta.outcome === "skipped" ? { tokensBefore: finalTokens, tokensAfter: finalTokens } : {}),
+		};
+		return {
+			...built,
+			details: {
+				...(builtDetails ?? { timeoutSeconds: timeoutSec }),
+				meta: { ...(finalMeta ?? {}), spotlight: finalizedSpotlight },
+			},
+		};
 	}
 
 	#buildBackgroundStartResult(
@@ -1375,7 +1434,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			"bash",
 			label,
 			async ({ jobId, signal: runSignal, reportProgress }) => {
-				const artifactPublisher = createBashArtifactPublisher(options.artifactPublication);
+				const artifactPublisher = createBashArtifactPublisher(options.artifactPublication, this.session.settings);
 				const spillThreshold = resolveBashOutputSinkTailBytes(this.session.settings);
 				const headBytes = resolveBashOutputSinkHeadBytes(this.session.settings);
 				const tailBuffer = new TailBuffer(spillThreshold);
@@ -1429,7 +1488,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 									awaitingInput.push(chunk);
 								},
 								onMinimizedSave: async originalText =>
-									publishBashOriginalArtifact(options.artifactPublication, originalText),
+									publishBashOriginalArtifact(
+										options.artifactPublication,
+										originalText,
+										this.session.settings,
+									),
 								spotlightContext: options.spotlightContext,
 								spotlightSecretSnapshot: options.spotlightSecretSnapshot,
 								spotlightAuthStorage: options.spotlightAuthStorage,
@@ -2117,7 +2180,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			"bash",
 			label,
 			async ({ jobId: id, signal, reportProgress }) => {
-				const artifactPublisher = createBashArtifactPublisher(artifactPublication);
+				const artifactPublisher = createBashArtifactPublisher(artifactPublication, this.session.settings);
 				const spillThreshold = resolveBashOutputSinkTailBytes(this.session.settings);
 				const headBytes = resolveBashOutputSinkHeadBytes(this.session.settings);
 				const tailBuffer = new TailBuffer(spillThreshold);
@@ -2152,7 +2215,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							cursorOffset = slice.nextOffset;
 							dispatchLines(slice.text);
 						},
-						onMinimizedSave: originalText => publishBashOriginalArtifact(artifactPublication, originalText),
+						onMinimizedSave: originalText =>
+							publishBashOriginalArtifact(artifactPublication, originalText, this.session.settings),
 					});
 					flushTrailingLine();
 					const resultText = appendArtifactDetails(result.output || "(no output)", result);
@@ -2935,7 +2999,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							},
 						};
 					} else {
-						const artifactPublisher = createBashArtifactPublisher(artifactPublication);
+						const artifactPublisher = createBashArtifactPublisher(artifactPublication, this.session.settings);
 						let spotlightHandled = false;
 						let acpArtifactMasker: ((text: string) => string) | undefined;
 						let acpRedactionFailed = false;
@@ -2963,6 +3027,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							spotlightConfig.exhaustiveEnabled &&
 							isExhaustiveRequest(context) &&
 							spotlightSourceBytes >= spotlightTrigger &&
+							spotlightSourceBytes === prepared.summary.totalBytes &&
 							(prepared.summary.columnTruncatedLines ?? 0) === 0 &&
 							(prepared.summary.artifactTruncatedBytes ?? 0) === 0 &&
 							acpSourceNewlines === acpRawNewlines &&
@@ -3036,6 +3101,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 										...(projection.pages === undefined ? {} : { pages: projection.pages }),
 										...(projection.artifactId === undefined ? {} : { artifactId: projection.artifactId }),
 										completeInOutput: projection.completeInOutput,
+										...(projection.shownStartLine === undefined
+											? {}
+											: { shownStartLine: projection.shownStartLine }),
+										...(projection.shownEndLine === undefined
+											? {}
+											: { shownEndLine: projection.shownEndLine }),
 									},
 									...(projection.artifactId === undefined ? {} : { artifactId: projection.artifactId }),
 								};
@@ -3379,7 +3450,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			},
 		});
 
-		const artifactPublisher = createBashArtifactPublisher(artifactPublication);
+		const artifactPublisher = createBashArtifactPublisher(artifactPublication, this.session.settings);
 
 		const interactiveUi = directMasterSpawn ? undefined : ptyUi;
 		if (interactiveUi && this.session.filesystemRoot) {
@@ -3591,7 +3662,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					onChunk: streamTailUpdates(tailBuffer, onUpdate),
 					// onChunk is throttled and drops chunks; the detector needs all of them.
 					onRawChunk: chunk => awaitingInput.push(chunk),
-					onMinimizedSave: originalText => publishBashOriginalArtifact(artifactPublication, originalText),
+					onMinimizedSave: originalText =>
+						publishBashOriginalArtifact(artifactPublication, originalText, this.session.settings),
 					spotlightContext: spotlightInvocation?.context,
 					spotlightSecretSnapshot: spotlightInvocation?.secretSnapshot,
 					spotlightAuthStorage: spotlightInvocation?.authStorage,

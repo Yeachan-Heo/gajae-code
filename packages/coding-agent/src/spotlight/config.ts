@@ -257,6 +257,8 @@ export interface SpotlightDecisionAuthContext {
 
 export interface SpotlightScorerSetupResult {
 	readonly scorer?: SpotlightScorer;
+	/** Completion-time line-preserving redactor used for artifacts and final rendering. */
+	readonly redact?: (text: string) => string;
 	readonly failure?: "redaction-failed" | "scorer-error";
 }
 
@@ -280,9 +282,11 @@ export async function createSpotlightScorerDetailed(
 					scorer: new Bm25SpotlightScorer({
 						...(redactor === undefined ? {} : { redact: redactor.redact, hasRegexRedaction: redactor.hasRegex }),
 					}),
+					...(redactor === undefined ? {} : { redact: redactor.redact }),
 				};
 			}
 			return {
+				...(redactor === undefined ? {} : { redact: redactor.redact }),
 				scorer: new Bm25DecisionFallbackScorer({
 					backend: decisionConfig.backend,
 					...(decisionConfig.model === undefined ? {} : { model: decisionConfig.model }),
@@ -298,6 +302,7 @@ export async function createSpotlightScorerDetailed(
 			};
 		}
 		return {
+			...(redactor === undefined ? {} : { redact: redactor.redact }),
 			scorer: new HttpSpotlightScorer({
 				url: config.url,
 				timeoutMs: config.timeoutMs,

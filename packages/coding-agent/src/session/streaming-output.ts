@@ -5,6 +5,7 @@ import * as path from "node:path";
 import type { AgentToolUpdateCallback } from "@gajae-code/agent-core";
 
 import { formatBytes, sanitizeText } from "@gajae-code/utils";
+import type { OutboundSecretSnapshot } from "../spotlight/config";
 import { sanitizeWithOptionalSixelPassthrough } from "../utils/sixel";
 
 function sanitizeOutputChunk(rawChunk: string): string {
@@ -87,6 +88,7 @@ interface OutputRedactionScope {
 	plainSecrets: readonly string[];
 	redact?: (text: string) => string;
 	secretsLoadFailed?: boolean;
+	secretSnapshot?: OutboundSecretSnapshot;
 }
 
 const outputRedactionScope = new AsyncLocalStorage<OutputRedactionScope>();
@@ -97,8 +99,9 @@ export function runWithOutputRedaction<T>(
 	fn: () => T,
 	redact?: (text: string) => string,
 	secretsLoadFailed = false,
+	secretSnapshot?: OutboundSecretSnapshot,
 ): T {
-	return outputRedactionScope.run({ plainSecrets, redact, secretsLoadFailed }, fn);
+	return outputRedactionScope.run({ plainSecrets, redact, secretsLoadFailed, secretSnapshot }, fn);
 }
 
 /** Get the active redactor from AsyncLocalStorage, if any is set. */
@@ -109,6 +112,11 @@ export function activeOutputRedactor(): ((text: string) => string) | undefined {
 /** True when secrets are enabled in this tool call but loading/redaction failed. */
 export function activeOutputRedactionFailed(): boolean {
 	return outputRedactionScope.getStore()?.secretsLoadFailed === true;
+}
+
+/** Admission-time secret snapshot for completion-time artifact redaction, if any. */
+export function activeOutputSecretSnapshot(): OutboundSecretSnapshot | undefined {
+	return outputRedactionScope.getStore()?.secretSnapshot;
 }
 
 /** Get the active plain secrets from AsyncLocalStorage, if any are set. */

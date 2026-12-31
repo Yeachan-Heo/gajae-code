@@ -21,6 +21,10 @@ export interface ExhaustiveProjection {
 	readonly pageable: boolean;
 	readonly pages?: number;
 	readonly artifactId?: string;
+	/** First original physical source line shown in a pageable projection. */
+	readonly shownStartLine?: number;
+	/** Last original physical source line shown in a pageable projection. */
+	readonly shownEndLine?: number;
 }
 
 export type ExhaustiveProjectionResult =
@@ -221,6 +225,8 @@ export async function buildExhaustiveProjection(
 			completeInOutput: shown === displayEntries.length,
 			pageable: true,
 			artifactId,
+			...(firstPhysicalLine === undefined ? {} : { shownStartLine: firstPhysicalLine }),
+			...(displayEntries[shown - 1] === undefined ? {} : { shownEndLine: displayEntries[shown - 1]!.physicalLine }),
 		},
 	};
 }

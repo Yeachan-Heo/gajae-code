@@ -218,7 +218,10 @@ results (and in Bash runs configured with a larger tail).
   not run again. Completed non-PTY ACP client-terminal Bash output and
   public `AgentSession.executeBash()` / SDK direct shell output go through the
   same eligibility, shaping, artifact, and fallback handling (skipping output
-  that the client already reports as truncated).
+  that the client already reports as truncated). Direct `executeBash()` also
+  runs under the same plain-secret-aware column-cap scope as the Bash tool, and
+  secret-bearing artifacts always reload the completion-time redactor before
+  publication.
 - **Search-type results**: the `output-meta` wrapper runs after the existing
   spill and inline backstop, then scores the original text against
   `min(2,000 bytes, today's visible bytes)`, retaining any non-truncation notice
@@ -430,8 +433,13 @@ rows; Find counts path rows while excluding skipped-missing and timeout notices;
 Bash counts and labels non-empty output lines ("N non-empty output lines").
 Exhaustive projection requires the normal size trigger,
 so tiny Bash outputs are never rewritten. Every listed line is verified against
-the complete source, not merely the count banner. The behavior has its own
-`spotlight.exhaustive.enabled` switch.
+the complete source, not merely the count banner. Bash projection requires an
+unmodified complete capture: column truncation, artifact truncation, or any
+byte/layout mismatch between processed and raw output falls back instead of
+publishing a processed stream as the complete original. Search-type exhaustive
+projection masks the source before both inline rendering and artifact saving,
+and fails closed on completion-time secret load or layout errors. The behavior
+has its own `spotlight.exhaustive.enabled` switch.
 
 ## Independent switches and local records
 

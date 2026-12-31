@@ -1204,6 +1204,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 					outputBytes: number;
 					artifactId?: string;
 					pageable: boolean;
+					shownStartLine?: number;
+					shownEndLine?: number;
 			  }
 			| undefined;
 		let spotlightContextValue: SpotlightCallContext | undefined;
@@ -1257,6 +1259,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				spotlightConfig.exhaustiveEnabled &&
 				isExhaustiveRequest(context) &&
 				exhaustiveSourceBytes >= spotlightTriggerBytes(spotlightConfig, "bash") &&
+				exhaustiveSourceBytes === summary.totalBytes &&
 				(summary.columnTruncatedLines ?? 0) === 0 &&
 				(summary.artifactTruncatedBytes ?? 0) === 0 &&
 				exhaustiveSourceNewlines === exhaustiveRawNewlines &&
@@ -1315,6 +1318,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 						outputBytes: projectionBytes,
 						...(projection.artifactId === undefined ? {} : { artifactId: projection.artifactId }),
 						pageable: projection.pageable,
+						...(projection.shownStartLine === undefined ? {} : { shownStartLine: projection.shownStartLine }),
+						...(projection.shownEndLine === undefined ? {} : { shownEndLine: projection.shownEndLine }),
 					};
 					spotlightDecision = {
 						version: 1,
@@ -1335,6 +1340,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 							...(projection.pages === undefined ? {} : { pages: projection.pages }),
 							...(projection.artifactId === undefined ? {} : { artifactId: projection.artifactId }),
 							completeInOutput: projection.completeInOutput,
+							...(projection.shownStartLine === undefined ? {} : { shownStartLine: projection.shownStartLine }),
+							...(projection.shownEndLine === undefined ? {} : { shownEndLine: projection.shownEndLine }),
 						},
 						...(projection.artifactId === undefined ? {} : { artifactId: projection.artifactId }),
 					};

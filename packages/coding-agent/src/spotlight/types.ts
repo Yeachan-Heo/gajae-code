@@ -128,6 +128,10 @@ export interface SpotlightExhaustiveMeta {
 	readonly pages?: number;
 	readonly artifactId?: string;
 	readonly completeInOutput: boolean;
+	/** First original physical source line shown for a pageable projection. */
+	readonly shownStartLine?: number;
+	/** Last original physical source line shown for a pageable projection. */
+	readonly shownEndLine?: number;
 }
 
 /** Local-only Spotlight decision metadata persisted with a tool result (never model-visible). */

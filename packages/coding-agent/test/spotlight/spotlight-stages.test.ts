@@ -84,6 +84,10 @@ describe("exhaustive request projection", () => {
 		expect(built.projection.pageable).toBe(true);
 		expect(built.projection.completeInOutput).toBe(false);
 		expect(built.projection.artifactId).toBe("art-exhaustive");
+		const shownLines = (built.projection.text.match(/EVENT_APPLY/g) ?? []).length;
+		expect(shownLines).toBeGreaterThan(0);
+		expect(built.projection.shownStartLine).toBe(1);
+		expect(built.projection.shownEndLine).toBe(shownLines);
 		expect(built.projection.text).toContain("artifact://art-exhaustive:1-2000");
 		expect(built.projection.text).toContain("1 EVENT_APPLY");
 		expect(Buffer.byteLength(built.projection.text, "utf8")).toBeLessThanOrEqual(10 * 1024);
@@ -759,6 +763,41 @@ describe("exhaustive request projection", () => {
 		}
 	}, 20_000);
 
+	test("Bash exhaustive projection refuses column-truncated processed output", async () => {
+		const cwd = await tempDir();
+		const lines = Array.from(
+			{ length: 400 },
+			(_, i) => `${i + 1} EVENT_APPLY ordinal=${i + 1} payload padding padding padding`,
+		);
+		await fs.writeFile(path.join(cwd, "events.log"), `${lines.join("\n")}\n`);
+		const settings = Settings.isolated({
+			"spotlight.enabled": true,
+			"spotlight.minBytes": 100,
+			"tools.outputMaxColumns": 20,
+			"tools.maxInlineResultBytes": 1,
+			"tools.bashOutputTailBytes": 1,
+		});
+		try {
+			const result = await executeBash("grep EVENT_APPLY events.log", {
+				cwd,
+				timeout: 5_000,
+				settings,
+				spotlightContext: context({
+					task: "List every EVENT_APPLY line and report the exact count.",
+					recentTask: "List every EVENT_APPLY line and report the exact count.",
+				}),
+				oneShot: true,
+				disableShellSnapshot: true,
+			});
+			expect(result.spotlight?.stage).not.toBe("exhaustive");
+			expect(result.shaping).toBeUndefined();
+			expect(result.spotlight?.reason).toBe("column-truncated");
+			expect(result.output).not.toContain("EVENT_APPLY ordinal=1 payload padding padding padding");
+		} finally {
+			await settings.close();
+		}
+	});
+
 	test("Bash exhaustive projection reserves caller notice bytes inside the inline cap", async () => {
 		const cwd = await tempDir();
 		const lines = Array.from({ length: 400 }, (_, i) =>
@@ -849,6 +888,15 @@ describe("exhaustive request projection", () => {
 				sourceText: source,
 				maxInlineBytes: 1,
 				saveArtifact: async () => "art-small-budget",
+			}),
+		).toEqual({
+			ok: false,
+			reason: "inline-budget",
+		});
+		expect(
+			await buildExhaustiveProjection({
+				sourceText: "\n\n\n",
+				maxInlineBytes: 8,
 			}),
 		).toEqual({
 			ok: false,

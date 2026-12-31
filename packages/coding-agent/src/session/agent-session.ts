@@ -665,6 +665,7 @@ import {
 	resolveCurrentWorkflowEntry,
 } from "../skill-state/workflow-mutation-guard";
 import {
+	createOutboundRedactor,
 	createOutboundRedactorFromSnapshot,
 	type OutboundSecretSnapshot,
 	resolveSpotlightConfig,
@@ -42920,10 +42921,17 @@ export class AgentSession {
 				return count;
 			};
 			const publishRedactedArtifact = async (content: string, toolType: string): Promise<string | undefined> => {
-				if (secretsEnabled && secretsLoadFailed) {
-					throw new Error("secret redaction failed");
+				let masker: ((text: string) => string) | undefined;
+				if (secretsEnabled) {
+					try {
+						masker = (await createOutboundRedactor(this.settings, outputRedaction?.spotlightSecretSnapshot))
+							?.redact;
+					} catch {
+						throw new Error("secret redaction failed");
+					}
+				} else {
+					masker = outputRedaction?.artifactMasker;
 				}
-				const masker = outputRedaction?.artifactMasker;
 				const masked = masker ? masker(content) : content;
 				if (masker && countLineBreaks(masked) !== countLineBreaks(content)) {
 					throw new Error("artifact redaction changed line layout");
@@ -43035,6 +43043,7 @@ export class AgentSession {
 							runExecute,
 							outputRedaction.artifactMasker,
 							secretsLoadFailed,
+							outputRedaction.spotlightSecretSnapshot,
 						)
 					: await runExecute();
 			}

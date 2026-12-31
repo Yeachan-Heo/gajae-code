@@ -3242,6 +3242,7 @@ describe("Spotlight security and route regressions", () => {
 									direction?: string;
 									noticeOwner?: string;
 									shownRange?: { start?: number; end?: number };
+									nextOffset?: number;
 								};
 							};
 					  }
@@ -3249,7 +3250,11 @@ describe("Spotlight security and route regressions", () => {
 				expect(message?.role).toBe("bashExecution");
 				expect(message?.meta?.spotlight).toMatchObject({ stage: "exhaustive" });
 				expect(message?.meta?.truncation).toMatchObject({ direction: "head", noticeOwner: "body" });
-				expect(message?.meta?.truncation?.shownRange?.start).toBe(1);
+				const shown = message?.meta?.truncation?.shownRange;
+				expect(shown?.start).toBe(1);
+				expect(shown?.end).toBeGreaterThan(0);
+				expect(shown?.end).toBeLessThan(400);
+				expect(message?.meta?.truncation?.nextOffset).toBe((shown?.end ?? 0) + 1);
 			} finally {
 				await session.dispose();
 			}
@@ -3423,6 +3428,228 @@ describe("Spotlight security and route regressions", () => {
 		expect(meta?.tokensBefore).toBe(meta?.tokensAfter);
 		expect(meta!.tokensBefore!).toBeLessThan(estimateTextTokensHeuristic(input) / 2);
 	});
+
+	test("records skipped Bash token metadata including retained notices", async () => {
+		const settings = Settings.isolated({
+			"spotlight.enabled": true,
+			"spotlight.minBytes": 1_000_000,
+			"tools.bashOutputTailBytes": 200,
+		});
+		const noticeText = "\n\nSome retained post-shape notice padding padding";
+		try {
+			const result = await executeBash("seq 1 500", {
+				settings,
+				timeout: 5_000,
+				spotlightContext: baseContext,
+				baselineIncludesTruncationNotice: true,
+				spotlightNoticeText: noticeText,
+				oneShot: true,
+				disableShellSnapshot: true,
+			});
+			expect(result.spotlight).toMatchObject({ outcome: "skipped" });
+			const expected = estimateTextTokensHeuristic(bashTodayVisible(result) + noticeText);
+			expect(result.spotlight?.tokensBefore).toBe(expected);
+			expect(result.spotlight?.tokensAfter).toBe(expected);
+		} finally {
+			await settings.close();
+		}
+	});
+
+	test("completion-time secret reload masks Search scorer input and artifact", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-completion-secret-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const oldSecret = "admission-secret-1234567890";
+		const rotatedSecret = "rotated-secret-1234567890";
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		await Bun.write(path.join(agentDir, "secrets.yml"), `- type: plain\n  content: ${oldSecret}\n`);
+		const server = scoringServer();
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "Find the handler error and inspect the result." }],
+			timestamp: Date.now(),
+		});
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				`secrets:\n  enabled: true\nspotlight:\n  enabled: true\n  url: ${server.url}\n  timeoutMs: 1000\n  minBytes: 100\ntools:\n  artifactSpillThreshold: 100000\n  maxInlineResultBytes: 100000\n`,
+			);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			try {
+				const rows = Array.from({ length: 220 }, (_, i) =>
+					i === 80
+						? `*${i + 2}|src/handler.ts:${i + 2}: needle handler ${rotatedSecret} padding padding padding`
+						: `*${i + 2}|src/handler.ts:${i + 2}: row ${i} padding padding padding padding`,
+				);
+				const input = rows.join("\n");
+				const tool = {
+					name: "search",
+					description: "",
+					parameters: { type: "object", properties: {} },
+					execute: async () => {
+						await Bun.write(
+							path.join(agentDir, "secrets.yml"),
+							`- type: plain\n  content: ${oldSecret}\n- type: plain\n  content: ${rotatedSecret}\n`,
+						);
+						return { content: [{ type: "text", text: input }] };
+					},
+				} as unknown as AgentTool;
+				const result = await wrapToolWithMetaNotice(tool).execute("completion-secret", {}, undefined, undefined, {
+					settings,
+					sessionManager: createReadonlySessionManager(manager),
+				} as unknown as AgentToolContext);
+				expect(server.requests.length).toBeGreaterThan(0);
+				expect(JSON.stringify(server.requests)).not.toContain(rotatedSecret);
+				const visible = textOf(result);
+				expect(visible).not.toContain(rotatedSecret);
+				expect(visible).toContain("REDACTED");
+				const meta = (result.details as { meta?: { shaping?: { artifactId?: string } } } | undefined)?.meta;
+				expect(meta?.shaping?.artifactId).toBeTruthy();
+				const artifactPath = await manager.getArtifactPath(meta!.shaping!.artifactId!);
+				expect(artifactPath).toBeTruthy();
+				const artifact = await Bun.file(artifactPath!).text();
+				expect(artifact).not.toContain(rotatedSecret);
+				expect(artifact).toContain("REDACTED");
+			} finally {
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("masks completion-time rotated secrets in Search exhaustive projections and artifacts", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-exhaustive-rotated-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const oldSecret = "admission-secret-1122334455";
+		const rotatedSecret = "rotated-secret-1122334455";
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		await Bun.write(path.join(agentDir, "secrets.yml"), `- type: plain\n  content: ${oldSecret}\n`);
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: true\n  minBytes: 100\ntools:\n  artifactSpillThreshold: 100000\n  maxInlineResultBytes: 1\n",
+			);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			try {
+				const manager = SessionManager.inMemory();
+				manager.appendMessage({
+					role: "user",
+					content: [{ type: "text", text: "List every matching line and report the exact count." }],
+					timestamp: Date.now(),
+				});
+				const lines = Array.from({ length: 240 }, (_, i) =>
+					i === 2
+						? `*${i + 2}|src/file.ts:${i + 2}: needle ${rotatedSecret} padding padding padding`
+						: `*${i + 2}|src/file.ts:${i + 2}: noise padding padding padding padding`,
+				);
+				const input = lines.join("\n");
+				const tool = {
+					name: "ast_grep",
+					description: "",
+					parameters: { type: "object", properties: {} },
+					execute: async () => {
+						await Bun.write(
+							path.join(agentDir, "secrets.yml"),
+							`- type: plain\n  content: ${oldSecret}\n- type: plain\n  content: ${rotatedSecret}\n`,
+						);
+						return { content: [{ type: "text", text: input }] };
+					},
+				} as unknown as AgentTool;
+				const result = await wrapToolWithMetaNotice(tool).execute("exhaustive-rotated", {}, undefined, undefined, {
+					settings,
+					sessionManager: createReadonlySessionManager(manager),
+				} as unknown as AgentToolContext);
+				const decision = (
+					result.details as
+						| {
+								meta?: {
+									spotlight?: { stage?: string; outcome?: string; exhaustive?: { artifactId?: string } };
+								};
+						  }
+						| undefined
+				)?.meta?.spotlight;
+				expect(decision).toMatchObject({ stage: "exhaustive", outcome: "projected" });
+				const visible = textOf(result);
+				expect(visible).not.toContain(rotatedSecret);
+				expect(visible).toContain("REDACTED");
+				const artifactPath = await manager.getArtifactPath(decision!.exhaustive!.artifactId!);
+				expect(artifactPath).toBeTruthy();
+				const artifact = await Bun.file(artifactPath!).text();
+				expect(artifact).not.toContain(rotatedSecret);
+				expect(artifact).toContain("REDACTED");
+			} finally {
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("masks completion-time rotated secrets in pre-Spotlight spill and backstop artifacts", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-pre-spill-secret-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const oldSecret = "admission-secret-0987654321";
+		const rotatedSecret = "rotated-secret-0987654321";
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		await Bun.write(path.join(agentDir, "secrets.yml"), `- type: plain\n  content: ${oldSecret}\n`);
+		try {
+			for (const mode of ["spill", "backstop"] as const) {
+				await Bun.write(
+					path.join(agentDir, "config.yml"),
+					`secrets:\n  enabled: true\nspotlight:\n  enabled: true\n  minBytes: 1000000\ntools:\n  artifactSpillThreshold: ${mode === "spill" ? 1 : 100000}\n  maxInlineResultBytes: ${mode === "backstop" ? 1 : 100000}\n`,
+				);
+				const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+				try {
+					const lines = Array.from({ length: 160 }, (_, i) =>
+						i === 50
+							? `row ${i} needle ${rotatedSecret} padding padding padding padding`
+							: `row ${i} payload padding padding padding padding padding`,
+					);
+					const input = lines.join("\n");
+					const manager = SessionManager.inMemory();
+					const tool = {
+						name: "ast_grep",
+						description: "",
+						parameters: { type: "object", properties: {} },
+						execute: async () => {
+							await Bun.write(
+								path.join(agentDir, "secrets.yml"),
+								`- type: plain\n  content: ${oldSecret}\n- type: plain\n  content: ${rotatedSecret}\n`,
+							);
+							return { content: [{ type: "text", text: input }] };
+						},
+					} as unknown as AgentTool;
+					const result = await wrapToolWithMetaNotice(tool).execute(`${mode}-secret`, {}, undefined, undefined, {
+						settings,
+						sessionManager: createReadonlySessionManager(manager),
+					} as unknown as AgentToolContext);
+					const visible = textOf(result);
+					expect(visible).not.toContain(rotatedSecret);
+					expect(visible).not.toContain(oldSecret);
+					const artifactId = (result.details as { meta?: { truncation?: { artifactId?: string } } } | undefined)
+						?.meta?.truncation?.artifactId;
+					expect(artifactId).toBeTruthy();
+					const artifactPath = await manager.getArtifactPath(artifactId!);
+					expect(artifactPath).toBeTruthy();
+					const artifact = await Bun.file(artifactPath!).text();
+					expect(artifact).not.toContain(rotatedSecret);
+					expect(artifact).not.toContain(oldSecret);
+					expect(artifact).toContain("REDACTED");
+				} finally {
+					await settings.close();
+				}
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
 
 	test("captures coalesced Bash output before taking the Spotlight snapshot", async () => {
 		const previous = process.env.PI_OUTPUT_SANITIZE_COALESCE;

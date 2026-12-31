@@ -175,6 +175,10 @@ export interface TruncationSummaryOptions {
 	totalFileLines?: number;
 	noticeOwner?: "body";
 	artifactFailureNoticeOwner?: "body";
+	/** Override the source line range shown by a body-owned projection; null omits it. */
+	shownRange?: { start: number; end: number } | null;
+	/** Override pagination offset; null omits it. */
+	nextOffset?: number | null;
 }
 
 export interface TruncationTextOptions {
@@ -480,6 +484,14 @@ export class OutputMetaBuilder {
 			shownStart = startLine;
 			shownEnd = startLine + summary.outputLines - 1;
 		}
+		const resolvedShownRange =
+			options.shownRange === null ? undefined : (options.shownRange ?? { start: shownStart, end: shownEnd });
+		const resolvedNextOffset =
+			direction !== "head"
+				? undefined
+				: options.nextOffset === null
+					? undefined
+					: (options.nextOffset ?? (resolvedShownRange ? resolvedShownRange.end + 1 : undefined));
 
 		this.#meta.truncation = {
 			direction,
@@ -489,12 +501,12 @@ export class OutputMetaBuilder {
 			totalBytes: summary.totalBytes,
 			outputLines: summary.outputLines,
 			outputBytes: summary.outputBytes,
-			shownRange: { start: shownStart, end: shownEnd },
+			...(resolvedShownRange === undefined ? {} : { shownRange: resolvedShownRange }),
 			artifactId: summary.artifactId,
 			artifactTruncatedBytes,
 			artifactFailureDiagnostic,
 			...failureOwner,
-			nextOffset: direction === "head" ? shownEnd + 1 : undefined,
+			...(resolvedNextOffset === undefined ? {} : { nextOffset: resolvedNextOffset }),
 		};
 
 		return this;
@@ -1114,11 +1126,72 @@ function countTextLines(text: string): number {
 	return newlines + (text.endsWith("\n") ? 0 : 1);
 }
 
+type SecretMaskOutcome =
+	| { readonly ok: true; readonly text: string }
+	| { readonly ok: false; readonly reason: "redaction-failed" | "layout-change" | "too-large" };
+
+function maskResultTextForSecrets(
+	text: string,
+	artifactMasker: ((text: string) => string) | undefined,
+	secretsLoadFailed: boolean,
+): SecretMaskOutcome {
+	if (secretsLoadFailed) return { ok: false, reason: "redaction-failed" };
+	if (!artifactMasker) return { ok: true, text };
+	try {
+		const masked = artifactMasker(text);
+		if (countNewlineCharacters(masked) !== countNewlineCharacters(text)) {
+			return { ok: false, reason: "layout-change" };
+		}
+		if (Buffer.byteLength(masked, "utf-8") > DEFAULT_ARTIFACT_MAX_BYTES) {
+			return { ok: false, reason: "too-large" };
+		}
+		return { ok: true, text: masked };
+	} catch {
+		return { ok: false, reason: "redaction-failed" };
+	}
+}
+
+function replaceResultText(result: AgentToolResult, text: string): AgentToolResult {
+	const content: (TextContent | ImageContent)[] = [];
+	let replaced = false;
+	for (const block of result.content) {
+		if (block.type === "text") {
+			if (!replaced) {
+				content.push({ type: "text", text });
+				replaced = true;
+			}
+		} else {
+			content.push(block);
+		}
+	}
+	if (!replaced) content.push({ type: "text", text });
+	return { ...result, content };
+}
+
+function withheldSecretResult(
+	result: AgentToolResult,
+	reason: "redaction-failed" | "layout-change" | "too-large",
+): AgentToolResult {
+	const message =
+		reason === "layout-change"
+			? "[Output withheld because secret redaction changed line layout.]"
+			: reason === "too-large"
+				? "[Output withheld because secret-redacted output exceeds the artifact size limit.]"
+				: "[Output withheld because secret redaction failed.]";
+	const base = replaceResultText(result, message);
+	const details = result.details as { meta?: OutputMeta } | undefined;
+	if (!details?.meta) return base;
+	const { truncation: _truncation, ...restMeta } = details.meta;
+	return { ...base, details: { ...details, meta: restMeta } };
+}
+
 async function spillLargeResultToArtifact(
 	result: AgentToolResult,
 	toolName: string,
 	context: AgentToolContext | undefined,
 	plainSecrets: readonly string[] | undefined,
+	artifactMasker?: (text: string) => string,
+	secretsLoadFailed = false,
 ): Promise<AgentToolResult> {
 	if (toolName === "read" && (result.details as { spillEligible?: boolean } | undefined)?.spillEligible !== true) {
 		return result;
@@ -1149,18 +1222,31 @@ async function spillLargeResultToArtifact(
 	}
 	if (textParts.length === 0) return result;
 
-	const fullText = textParts.length === 1 ? textParts[0] : textParts.join("\n");
-	const totalBytes = Buffer.byteLength(fullText, "utf-8");
-	if (totalBytes <= effectiveThreshold) return result;
+	const rawFullText = textParts.length === 1 ? textParts[0] : textParts.join("\n");
+	if (Buffer.byteLength(rawFullText, "utf-8") <= effectiveThreshold) return result;
+	const maskedFull = maskResultTextForSecrets(rawFullText, artifactMasker, secretsLoadFailed);
+	if (!maskedFull.ok) return withheldSecretResult(result, maskedFull.reason);
+	const fullText = maskedFull.text;
 
 	// Save full output as artifact
 	let artifactId: string | undefined;
 	try {
 		artifactId = await artifactCapability.saveArtifact(fullText, toolName);
 	} catch {
-		return inlineExcerpt(result, fullText, context?.settings, undefined, plainSecrets);
+		return inlineExcerpt(
+			result,
+			rawFullText,
+			context?.settings,
+			undefined,
+			plainSecrets,
+			artifactMasker,
+			secretsLoadFailed,
+		);
 	}
-	if (!artifactId) return result;
+	if (!artifactId) {
+		if (!artifactMasker && !secretsLoadFailed) return result;
+		return replaceResultText(result, fullText);
+	}
 
 	// Truncate: middle elision when a head budget is configured, otherwise tail-only.
 	const useMiddle = headBytes > 0;
@@ -1276,6 +1362,8 @@ async function enforceInlineResultBackstop(
 	toolName: string,
 	context: AgentToolContext | undefined,
 	plainSecrets: readonly string[] | undefined,
+	artifactMasker?: (text: string) => string,
+	secretsLoadFailed = false,
 ): Promise<AgentToolResult> {
 	const { maxInlineBytes } = getSpillConfig(context?.settings);
 	if (maxInlineBytes <= 0) return result;
@@ -1291,30 +1379,60 @@ async function enforceInlineResultBackstop(
 	if (textParts.length === 0) return result;
 
 	const renderedText = textParts.length === 1 ? textParts[0] : textParts.join("\n");
-	const fullText = stripBodyOwnedTruncationFooter(renderedText, result.details);
-	const totalBytes = Buffer.byteLength(fullText, "utf-8");
-	if (totalBytes <= maxInlineBytes) return result;
+	const rawFullText = stripBodyOwnedTruncationFooter(renderedText, result.details);
+	if (Buffer.byteLength(rawFullText, "utf-8") <= maxInlineBytes) return result;
+	const maskedFull = maskResultTextForSecrets(rawFullText, artifactMasker, secretsLoadFailed);
+	if (!maskedFull.ok) return withheldSecretResult(result, maskedFull.reason);
+	const fullText = maskedFull.text;
 
 	// Reuse an existing artifact (avoid double-artifacting); otherwise save the
 	// full output so the truncated view keeps a reference to the complete text.
 	const existingMeta: OutputMeta | undefined = result.details?.meta;
-	let artifactId = existingMeta?.truncation?.artifactId;
+	const mayReuseExisting = !artifactMasker && !secretsLoadFailed;
+	let artifactId = mayReuseExisting ? existingMeta?.truncation?.artifactId : undefined;
 	const artifactCapability = artifactCapabilityForContext(context);
 	if (!artifactId && existingMeta?.truncation?.artifactFailureDiagnostic) {
-		return inlineExcerpt(result, fullText, context?.settings, undefined, plainSecrets);
+		return inlineExcerpt(
+			result,
+			rawFullText,
+			context?.settings,
+			undefined,
+			plainSecrets,
+			artifactMasker,
+			secretsLoadFailed,
+		);
 	}
 	if (!artifactId && artifactCapability) {
 		try {
 			artifactId = await artifactCapability.saveArtifact(fullText, toolName);
 		} catch {
-			return inlineExcerpt(result, fullText, context?.settings, undefined, plainSecrets);
+			return inlineExcerpt(
+				result,
+				rawFullText,
+				context?.settings,
+				undefined,
+				plainSecrets,
+				artifactMasker,
+				secretsLoadFailed,
+			);
 		}
 	}
 	// Without an artifact the elided text would be unrecoverable (e.g. standalone
 	// `gjc read` has no session store), so an uncapped result beats silent loss.
-	if (!artifactId) return result;
+	if (!artifactId) {
+		if (!artifactMasker && !secretsLoadFailed) return result;
+		return replaceResultText(result, fullText);
+	}
 
-	return inlineExcerpt(result, fullText, context?.settings, artifactId, plainSecrets);
+	return inlineExcerpt(
+		result,
+		rawFullText,
+		context?.settings,
+		artifactId,
+		plainSecrets,
+		artifactMasker,
+		secretsLoadFailed,
+	);
 }
 
 export function bashArtifactSaveFailureNotice(diagnostic: string): string {
@@ -1338,12 +1456,21 @@ function inlineExcerpt(
 	settings: Settings | undefined,
 	artifactId: string | undefined,
 	plainSecrets?: readonly string[],
+	artifactMasker?: (text: string) => string,
+	secretsLoadFailed = false,
 ): AgentToolResult {
 	const existingMeta: OutputMeta | undefined = result.details?.meta;
 	const { maxInlineBytes: cap, tailLines } = getSpillConfig(settings);
 	const { headBytes, tailBytes } = resolveInlineExcerptBudgets(result, settings);
 	// Mask before cutting so a partial secret cannot bypass downstream redaction.
-	const fullText = plainSecrets ? maskExcerptSecrets(text, plainSecrets) : text;
+	let fullText = text;
+	if (artifactMasker || secretsLoadFailed) {
+		const masked = maskResultTextForSecrets(text, artifactMasker, secretsLoadFailed);
+		if (!masked.ok) return withheldSecretResult(result, masked.reason);
+		fullText = masked.text;
+	} else if (plainSecrets) {
+		fullText = maskExcerptSecrets(text, plainSecrets);
+	}
 	let maxInlineBytes = cap;
 	if (!artifactId) {
 		// Include the failure notice in the budget, even for a tail-only excerpt.
@@ -1762,6 +1889,8 @@ async function shapeSearchResultWithSpotlight(args: {
 					...(projection.pages === undefined ? {} : { pages: projection.pages }),
 					...(projection.artifactId === undefined ? {} : { artifactId: projection.artifactId }),
 					completeInOutput: projection.completeInOutput,
+					...(projection.shownStartLine === undefined ? {} : { shownStartLine: projection.shownStartLine }),
+					...(projection.shownEndLine === undefined ? {} : { shownEndLine: projection.shownEndLine }),
 				},
 				...(projection.artifactId === undefined ? {} : { artifactId: projection.artifactId }),
 			});
@@ -1776,7 +1905,9 @@ async function shapeSearchResultWithSpotlight(args: {
 						totalBytes: sourceBytes,
 						outputLines: projectionLines,
 						outputBytes: projectionBytes,
-						shownRange: { start: 1, end: projectionLines },
+						...(projection.shownStartLine === undefined || projection.shownEndLine === undefined
+							? {}
+							: { shownRange: { start: projection.shownStartLine, end: projection.shownEndLine } }),
 						...(projection.artifactId === undefined ? {} : { artifactId: projection.artifactId }),
 					}
 				: undefined;
@@ -1808,6 +1939,8 @@ async function shapeSearchResultWithSpotlight(args: {
 	});
 	if (!scorerSetup.scorer) return skip(scorerSetup.failure ?? "scorer-error");
 	const scorer = scorerSetup.scorer;
+	const completionArtifactMasker = scorerSetup.redact ?? artifactMasker;
+	const secretsEnabled = settings.get("secrets.enabled") === true;
 
 	const existingArtifactId = existingMeta?.truncation?.artifactId;
 	const outcome = await shapeSpotlightResultDetailed({
@@ -1823,11 +1956,11 @@ async function shapeSearchResultWithSpotlight(args: {
 		guardsEnabled: config.guardsEnabled,
 		exhaustiveEnabled: config.exhaustiveEnabled,
 		artifact: {
-			// A baseline artifact may hold unmasked output; when secret masking is active,
-			// publish a fresh masked copy and name that artifact in the markers.
-			existingId: artifactMasker ? undefined : existingArtifactId,
+			// A baseline artifact may hold unmasked output; while secret masking is active,
+			// publish a fresh masked copy with the completion-time redactor.
+			existingId: secretsEnabled || completionArtifactMasker ? undefined : existingArtifactId,
 			save: capability
-				? original => saveMaskedSpotlightArtifact(capability, original, artifactMasker, toolName)
+				? original => saveMaskedSpotlightArtifact(capability, original, completionArtifactMasker, toolName)
 				: undefined,
 		},
 	});
@@ -1885,7 +2018,13 @@ async function wrappedExecute(
 		const run = () => originalExecute.call(this, toolCallId, params, signal, onUpdate, context);
 		let result =
 			plainSecrets || artifactMasker || secretsLoadFailed
-				? await runWithOutputRedaction(plainSecrets ?? [], run, artifactMasker, secretsLoadFailed)
+				? await runWithOutputRedaction(
+						plainSecrets ?? [],
+						run,
+						artifactMasker,
+						secretsLoadFailed,
+						spotlightSecretSnapshot,
+					)
 				: await run();
 
 		const spotlightConfig = settings ? resolveSpotlightConfig(settings) : undefined;
@@ -1977,12 +2116,38 @@ async function wrappedExecute(
 			}
 		}
 
+		let spillMasker = artifactMasker;
+		let spillSecretsFailed = secretsLoadFailed;
+		if (settings?.get("secrets.enabled") === true) {
+			try {
+				spillMasker = (await createOutboundRedactor(settings, spotlightSecretSnapshot))?.redact;
+				spillSecretsFailed = false;
+			} catch {
+				spillMasker = undefined;
+				spillSecretsFailed = true;
+			}
+		}
+
 		// Spill large results to artifact, truncate to tail
-		result = await spillLargeResultToArtifact(result, this.name, context, plainSecrets);
+		result = await spillLargeResultToArtifact(
+			result,
+			this.name,
+			context,
+			plainSecrets,
+			spillMasker,
+			spillSecretsFailed,
+		);
 
 		// Absolute inline-size backstop: catches oversized text the threshold spill
 		// skipped (read exemption, tools with pre-existing partial artifact meta).
-		result = await enforceInlineResultBackstop(result, this.name, context, plainSecrets);
+		result = await enforceInlineResultBackstop(
+			result,
+			this.name,
+			context,
+			plainSecrets,
+			spillMasker,
+			spillSecretsFailed,
+		);
 
 		if (spotlightConfig && spotlightSource && settings) {
 			const shaped = await shapeSearchResultWithSpotlight({
