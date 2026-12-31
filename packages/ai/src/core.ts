@@ -14,6 +14,7 @@ export * from "./auth-storage";
 export * from "./codex-tools";
 export * from "./context-cap-policy";
 export * from "./credential-exposure";
+export * from "./decision-client";
 export * from "./model-cache";
 export * from "./model-cache-snapshot";
 export * from "./model-manager";

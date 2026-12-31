@@ -1,0 +1,85 @@
+# Decision-model client
+
+`packages/ai/src/decision-client.ts` provides one provider-neutral `DecisionClient` for
+typed decision questions over shared evidence. It is groundwork only: no feature calls
+it and no default behaviour or network traffic changes.
+
+> **Opt-in and data egress.** Calling `DecisionClient.decide()` sends the evidence and
+> question text to the selected provider. Callers must opt in explicitly, and should
+> pass a `redact` callback when evidence may contain secrets. The callback is applied to
+> every caller-supplied outbound string (model, evidence, question names and
+> instructions, choice values and descriptions, score level labels and descriptions)
+> before questions are split into batches or serialized.
+
+## Usage
+
+```ts
+import { DecisionClient } from "@gajae-code/ai/decision-client";
+
+const client = new DecisionClient({
+	backend: "openai", // or "typesafe"
+	authStorage, // existing AuthStorage; apiKey or OPENAI_API_KEY/TYPESAFE_API_KEY also work
+	credentialSessionId,
+	redact: text => scrubSecrets(text),
+});
+
+const result = await client.decide({
+	evidence: "The export button crashes in Safari.",
+	questions: [
+		{ type: "predicate", name: "is_bug", instructions: "Does this report a bug?" },
+		{
+			type: "choice",
+			name: "department",
+			instructions: "Which team should handle this?",
+			choices: [
+				{ value: "billing", description: "Payments and invoices." },
+				{ value: "technical", description: "Product failures." },
+			],
+		},
+		{
+			type: "score",
+			name: "severity",
+			instructions: "How severe is this?",
+			levels: ["low", "medium", "high"],
+		},
+	],
+});
+
+if (!result.ok) {
+	// result.error.code is a typed DecisionErrorCode; messages never include response bodies or keys.
+} else {
+	// result.answers is in the original question order; result.usage is present when reported.
+}
+```
+
+## Backends and mapping
+
+- **OpenAI Decisions** (`POST /v1/decisions`, default model `gpt-6-luna`): supports
+  `predicate`, `choice` (string or boolean values), `score`, and `refusal` answers.
+  Requests above 400 questions are split into batches of at most 400.
+- **TypeSafe System One** (`POST /v1/systemone`, default model `jev-latest`): supports
+  `predicate` as `noul`, `choice` with string values, and `score`. Boolean choice values
+  and `refusal` answers are not supported and return an explicit error instead of being
+  emulated. TypeSafe documents no question-count limit (only a 64K-token per-request
+  context), so the client does not split TypeSafe requests; question text is sent in one
+  request and callers keep it within the context budget.
+
+If any batch fails, the whole call fails; a partial answer set is never returned as
+complete.
+
+## Credentials, endpoints and limits
+
+The client has no second credential store. It uses an explicit `apiKey`, an existing
+`AuthStorage`-shaped `authStorage`, or the existing environment-key resolution
+(`OPENAI_API_KEY` for OpenAI, `TYPESAFE_API_KEY` for TypeSafe). Base URLs reuse
+`resolveOpenAIProviderBaseUrl` (`OPENAI_BASE_URL`) and the trusted `TYPESAFE_BASE_URL`
+endpoint setting. OAuth credentials are not used: official OpenAI Decisions docs
+describe API-key authentication, and whether ChatGPT/Codex OAuth credentials can call
+`/v1/decisions` is unverified, so the client rejects OAuth credential types.
+
+Each call enforces a timeout (default 15s) and caller `AbortSignal`, refuses redirects,
+bounds the response body (default 1 MiB), and strictly validates the JSON envelope,
+names, answer types, probabilities (0–1), score levels and usage. Errors are typed and
+never include raw response bodies or API keys.
+
+Live endpoint calls are unverified; tests use local fake HTTP servers only.
