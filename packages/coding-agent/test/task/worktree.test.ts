@@ -1756,6 +1756,54 @@ describe("worktree isolation helpers", () => {
 		expect(await fs.readFile(path.join(nested, "value.txt"), "utf8")).toBe("task\nline2\nline3\nline4\nconcurrent\n");
 	});
 
+	it("race proof: reports rollback unverified when the index stages the postimage after forward apply", async () => {
+		const { repo } = await createGitRepo();
+		const nestedDirs = [path.join(repo, "nested-a"), path.join(repo, "nested-b")];
+		const patches: Array<{ relativePath: string; patch: string }> = [];
+		for (const [index, nested] of nestedDirs.entries()) {
+			await fs.mkdir(nested, { recursive: true });
+			await runGit(nested, ["init"]);
+			await runGit(nested, ["config", "user.email", "nested@example.com"]);
+			await runGit(nested, ["config", "user.name", "Nested"]);
+			await fs.writeFile(path.join(nested, "value.txt"), `base-${index}\n`);
+			await runGit(nested, ["add", "value.txt"]);
+			await runGit(nested, ["commit", "-m", "base"]);
+			await fs.writeFile(path.join(nested, "value.txt"), `task-${index}\n`);
+			patches.push({
+				relativePath: path.basename(nested),
+				patch: `${await runGit(nested, ["diff", "--binary", "--", "value.txt"])}\n`,
+			});
+			await runGit(nested, ["checkout", "--", "value.txt"]);
+		}
+		const realApplyText = gitUtils.patch.applyText.bind(gitUtils.patch);
+		vi.spyOn(gitUtils.patch, "applyText").mockImplementation(async (cwd, patchText, options = {}) => {
+			if (!options.reverse && cwd === nestedDirs[1]) {
+				// A concurrent process stages the already-applied worktree bytes.
+				await runGit(nestedDirs[0]!, ["add", "value.txt"]);
+				throw new Error("simulated later apply failure");
+			}
+			await realApplyText(cwd, patchText, options);
+		});
+
+		let error: unknown;
+		try {
+			await applyNestedPatches(repo, patches);
+		} catch (err) {
+			error = err;
+		}
+
+		expect(error).toBeInstanceOf(NestedPatchApplyError);
+		const failure = error as NestedPatchApplyError;
+		expect(failure.appliedRepos).toEqual(["nested-a"]);
+		expect(failure.rollbackUnverified).toEqual(["nested-a"]);
+		expect(failure.rollbackFailures).toEqual(["nested-a"]);
+		expect(failure.message).toContain("rollback unverified for: nested-a");
+		expect(failure.message).not.toContain("earlier nested patches were rolled back");
+		expect(await fs.readFile(path.join(nestedDirs[0]!, "value.txt"), "utf8")).toBe("task-0\n");
+		expect(await runGit(nestedDirs[0]!, ["diff", "--cached", "--", "value.txt"])).toContain("+task-0");
+		expect(await runGit(nestedDirs[0]!, ["diff", "--", "value.txt"])).toBe("");
+	});
+
 	it("race proof: compares bracket patch paths literally during applied rollback", async () => {
 		const { repo } = await createGitRepo();
 		const nestedA = path.join(repo, "nested-a");

@@ -306,6 +306,13 @@ async function captureRepoCurrentTreeWithApply(repoDir: string): Promise<string>
 	]);
 }
 
+/** Capture only the index layer so rollback can distinguish staged state from worktree bytes. */
+async function captureRepoIndexTreeWithApply(repoDir: string): Promise<string> {
+	const currentHead = (await git.head.sha(repoDir)) ?? "";
+	const currentStaged = await git.diff(repoDir, { binary: true, cached: true });
+	return await writeSyntheticTreeWithApply(repoDir, currentHead, [currentStaged]);
+}
+
 async function changedPathsBetween(repoDir: string, baseTree: string, headTree: string): Promise<string[]> {
 	if (baseTree === headTree) return [];
 	const output = await git.diff.tree(repoDir, baseTree, headTree, {
@@ -400,6 +407,7 @@ export async function applyNestedPatches(
 		nestedDir: string;
 		combinedPatch: string;
 		beforeTree: string;
+		beforeIndexTree: string;
 		mode: "applied" | "unverified";
 		expectedPostimage?: string;
 		touchedPaths?: string[];
@@ -410,6 +418,7 @@ export async function applyNestedPatches(
 			assertOwner?.();
 			throwIfAborted(signal);
 			const beforeTree = await captureRepoCurrentTreeWithApply(entry.nestedDir);
+			const beforeIndexTree = await captureRepoIndexTreeWithApply(entry.nestedDir);
 			try {
 				await git.patch.applyText(entry.nestedDir, entry.combinedPatch, {
 					assertOwner,
@@ -436,12 +445,12 @@ export async function applyNestedPatches(
 				} catch {
 					unverified = true;
 				}
-				if (unverified) rollbackEntries.push({ ...entry, beforeTree, mode: "unverified" });
+				if (unverified) rollbackEntries.push({ ...entry, beforeTree, beforeIndexTree, mode: "unverified" });
 				throw error;
 			}
 			// Record the completed write before observing cancellation so rollback
 			// also reverses the repository whose apply just finished.
-			rollbackEntries.push({ ...entry, beforeTree, mode: "applied" });
+			rollbackEntries.push({ ...entry, beforeTree, beforeIndexTree, mode: "applied" });
 			assertOwner?.();
 			throwIfAborted(signal);
 		}
@@ -457,6 +466,7 @@ export async function applyNestedPatches(
 			let expectedPostimage: string;
 			let touchedPaths: string[];
 			let currentTree: string;
+			let currentIndexTree: string;
 			try {
 				expectedPostimage =
 					entry.expectedPostimage ??
@@ -474,6 +484,13 @@ export async function applyNestedPatches(
 					rollbackUnverified.push(entry.relativePath);
 					continue;
 				}
+				currentIndexTree = await captureRepoIndexTreeWithApply(entry.nestedDir);
+				if (currentIndexTree !== entry.beforeIndexTree) {
+					// Another process staged work after our worktree-only apply. The
+					// composite tree can still match; preserve the staged state.
+					rollbackUnverified.push(entry.relativePath);
+					continue;
+				}
 			} catch {
 				rollbackUnverified.push(entry.relativePath);
 				continue;
@@ -486,7 +503,11 @@ export async function applyNestedPatches(
 			}
 			try {
 				const restoredTree = await captureRepoCurrentTreeWithApply(entry.nestedDir);
-				if (!(await samePathsBetween(entry.nestedDir, entry.beforeTree, restoredTree, touchedPaths))) {
+				const restoredIndexTree = await captureRepoIndexTreeWithApply(entry.nestedDir);
+				if (
+					restoredIndexTree !== entry.beforeIndexTree ||
+					!(await samePathsBetween(entry.nestedDir, entry.beforeTree, restoredTree, touchedPaths))
+				) {
 					rollbackUnverified.push(entry.relativePath);
 				}
 			} catch {
