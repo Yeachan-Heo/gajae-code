@@ -893,7 +893,7 @@ export function resolveConfiguredModelPatterns(
 export interface AgentModelPatternResolutionOptions {
 	settingsOverride?: ModelSelectorValue;
 	agentModel?: ModelSelectorValue;
-	settings?: Settings;
+	settings?: ModelRoleSettings;
 	activeModelPattern?: string;
 	fallbackModelPattern?: string;
 }

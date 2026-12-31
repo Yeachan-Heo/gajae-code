@@ -4709,6 +4709,7 @@ async function createRegisteredSession(
 		toolSession.getAgentModelOverrides = () =>
 			session?.getAgentModelOverrides() ?? settings.get("task.agentModelOverrides");
 		toolSession.hasSessionAgentModelOverride = role => session?.hasSessionAgentModelOverride(role) ?? false;
+		toolSession.getEffectiveModelRole = role => resolveSessionModelRole(role);
 		// Live parent profile accessor for task/subagent dispatch: profile-owned
 		// persisted model overrides may resolve through preset-equivalent aliases
 		// only while an active profile claims them (see task/executor.ts).

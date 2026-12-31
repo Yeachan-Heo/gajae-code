@@ -2931,6 +2931,115 @@ describe("session-owned model profile state", () => {
 		}
 	});
 
+	it("expands a session-scoped preset's pi/default task alias through the session default overlay", async () => {
+		const profileName = "alias-preset";
+		const modelsFile = path.join(tempDir.path(), "models-alias-preset.yml");
+		await Bun.write(
+			modelsFile,
+			`profiles:
+  ${profileName}:
+    required_providers: [anthropic]
+    model_mapping:
+      default: anthropic/claude-sonnet-4-5
+      executor: pi/default
+`,
+		);
+		const registry = new ModelRegistry(authStorage, modelsFile);
+		const sessionDir = path.join(tempDir.path(), "alias-preset-sessions");
+		const savedManager = SessionManager.create(tempDir.path(), sessionDir);
+		savedManager.appendSessionModelProfileState({
+			version: 1,
+			preset: profileName,
+			sessionScoped: true,
+			presetRoles: {
+				defaultSelector: "anthropic/claude-sonnet-4-5",
+				modelRoles: {},
+				agentModelOverrides: { executor: "pi/default" },
+			},
+			roleOverrides: { modelRoles: {}, agentModelOverrides: {} },
+		});
+		savedManager.appendConfiguredModelChain({
+			role: "default",
+			entries: ["anthropic/claude-sonnet-4-5"],
+			origin: "profile-activation",
+			identity: profileName,
+			explicitHead: true,
+		});
+		await savedManager.ensureOnDisk();
+		await savedManager.flush();
+		const sessionFile = savedManager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected alias-preset session file");
+		await savedManager.close();
+
+		const settings = isolatedSettings();
+		settings.set("modelRoles", { default: "anthropic/claude-sonnet-4-5" });
+		let resumed: AgentSession | undefined;
+		const previousTheme = theme;
+		let selector: ModelSelectorComponent | undefined;
+		try {
+			setThemeInstance(await loadTestTheme());
+			const manager = await SessionManager.open(sessionFile);
+			const created = await createAgentSession({
+				cwd: tempDir.path(),
+				agentDir: tempDir.path(),
+				authStorage,
+				modelRegistry: registry,
+				settings,
+				sessionManager: manager,
+				agentId: `alias-preset-${crypto.randomUUID()}`,
+				agentRegistry: new AgentRegistry(),
+				disableExtensionDiscovery: true,
+				extensions: [],
+				skills: [],
+				rules: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+				toolNames: [],
+				skipPythonPreflight: true,
+				deferOptionalModelRefresh: true,
+			});
+			resumed = created.session;
+			expect(resumed.getActiveModelProfile()).toBe(profileName);
+			expect(resumed.getAgentModelOverrides().executor).toBe("pi/default");
+			expect(resumed.getEffectiveModelRole("default")).toBe("anthropic/claude-sonnet-4-5");
+			expect(
+				resumed.setSessionModelRoleAssignments(new Map([["default", "anthropic/claude-opus-5-6" as const]])),
+			).toBe(true);
+			expect(settings.getModelRole("default")).toBe("anthropic/claude-sonnet-4-5");
+			expect(resumed.getEffectiveModelRole("default")).toBe("anthropic/claude-opus-5-6");
+			expect(resumed.resolveRoleModel("executor")).toMatchObject({ provider: "anthropic", id: "claude-opus-5-6" });
+
+			selector = new ModelSelectorComponent(
+				{ requestRender() {}, requestLayoutRender() {} } as unknown as TUI,
+				resumed.model,
+				settings,
+				registry,
+				registry.getAvailable(resumed.credentialSessionId).map(model => ({ model })),
+				() => {},
+				() => {},
+				{
+					activeModelProfile: resumed.getActiveModelProfile(),
+					currentThinkingLevel: resumed.thinkingLevel,
+					getAgentModelOverrides: () => resumed!.getAgentModelOverrides(),
+					getModelRole: role => resumed!.getEffectiveModelRole(role),
+				},
+			);
+			for (let i = 0; i < 8; i++) await Bun.sleep(0);
+			const rendered = Bun.stripANSI(selector.render(150).join("\n"));
+			const executorLine = rendered.split("\n").find(line => line.includes("EXECUTOR"));
+			expect(executorLine).toContain("claude-opus-5-6");
+			expect(executorLine).not.toContain("claude-sonnet-4-5");
+		} finally {
+			selector?.dispose?.();
+			await resumed?.dispose();
+			setThemeInstance(previousTheme);
+			await settings.close();
+		}
+	});
+
 	it("activates eager task delegation after replaying cold-resumed role overrides", async () => {
 		authStorage.setRuntimeApiKey("openai", "test-key");
 		const modelsFile = path.join(tempDir.path(), "models-vendor-split.yml");

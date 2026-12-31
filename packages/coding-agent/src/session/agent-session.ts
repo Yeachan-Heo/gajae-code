@@ -408,6 +408,7 @@ import {
 	formatModelSelectorValue,
 	formatModelString,
 	isModelAllowedByEnabledPatternsSync,
+	type ModelRoleSettings,
 	managedCursorFallbackUnavailableReason,
 	parseModelPattern,
 	parseModelString,
@@ -32075,6 +32076,10 @@ export class AgentSession {
 		);
 	}
 
+	#effectiveModelRoleSettings(): ModelRoleSettings {
+		return { getModelRole: role => this.#effectiveModelRoleValue(role) };
+	}
+
 	#effectiveModelRoleValue(role: string): ModelSelectorValue | undefined {
 		if (this.#failedProfileModelRoleExclusions.has(role)) {
 			return this.#failedProfileModelRoleExclusions.get(role);
@@ -38676,7 +38681,7 @@ export class AgentSession {
 		}
 
 		const resolved = resolveModelRoleValue(roleModelStr, availableModels, {
-			settings: this.settings,
+			settings: this.#effectiveModelRoleSettings(),
 			matchPreferences: { usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
 			modelRegistry: this.#modelRegistry,
 			credentialSessionId: this.credentialSessionId,
@@ -38754,7 +38759,7 @@ export class AgentSession {
 				: this.#persistedModelProfileAliasIntent(role);
 		}
 		if (!roleModelValue) return [];
-		const patterns = resolveConfiguredModelPatterns(roleModelValue, this.settings);
+		const patterns = resolveConfiguredModelPatterns(roleModelValue, this.#effectiveModelRoleSettings());
 		if (patterns.length === 0) return [];
 		const matchPreferences = { usageOrder: this.settings.getStorage()?.getModelUsageOrder() };
 		const models: Model[] = [];
