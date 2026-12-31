@@ -7270,6 +7270,12 @@ pub(crate) mod platform {
 			rename_checked_no_replace(parent_fd, parent_fd, &name, &quarantine, Some(&verified))
 		{
 			let hard_link_surplus = identity.allow_hard_link && identity.require_hard_link;
+			// On mounts without no-replace rename flags, the fallback re-verifies
+			// identity and then unlinks by pathname: this retains an inherent
+			// same-UID verify-then-unlink TOCTOU window. Scope is restricted to
+			// verified single-link inert remnants (nlink == 1, no hard-link flags)
+			// requested only by the managed reaper; live publications, retained
+			// deletions, and hard-link aliases do not enter this branch.
 			let verified_single_link = direct_unlink_fallback
 				&& !identity.allow_hard_link
 				&& !identity.require_hard_link

@@ -1379,7 +1379,27 @@ export function repairPinnedLockStagingHardLinksSync(
 		candidates.push({ pathname, stat, ...(destination ? { destination } : {}) });
 	};
 	for (const name of stagingNames) observeCandidate(name);
-	for (const candidate of quarantineCandidates) observeCandidate(candidate.name, candidate.destination);
+	type InertLockQuarantineCandidate = {
+		readonly pathname: string;
+		readonly stat: fs.BigIntStats;
+		readonly destination: string;
+	};
+	const lockQuarantineInertCandidates: InertLockQuarantineCandidate[] = [];
+	for (const candidate of quarantineCandidates) {
+		reserve?.(1);
+		const pathname = path.join(directory, candidate.name);
+		let stat: fs.BigIntStats;
+		try {
+			stat = fs.lstatSync(pathname, { bigint: true });
+		} catch (error) {
+			if (isEnoent(error)) continue;
+			throw error;
+		}
+		if (!isRegularReaperFile(stat) || stat.size > 4096n) continue;
+		if (stat.nlink === 2n) candidates.push({ pathname, stat, destination: candidate.destination });
+		else if (stat.nlink === 1n)
+			lockQuarantineInertCandidates.push({ pathname, stat, destination: candidate.destination });
+	}
 	type InertQuarantineCandidate = {
 		readonly pathname: string;
 		readonly stat: fs.BigIntStats;
@@ -1402,7 +1422,8 @@ export function repairPinnedLockStagingHardLinksSync(
 		if (!candidate.terminal && stat.size > 4096n) continue;
 		inertCandidates.push({ pathname, stat, terminal: candidate.terminal });
 	}
-	if (candidates.length === 0 && inertCandidates.length === 0) return { repaired: 0, failures: 0 };
+	if (candidates.length === 0 && inertCandidates.length === 0 && lockQuarantineInertCandidates.length === 0)
+		return { repaired: 0, failures: 0 };
 
 	let repaired = 0;
 	let failures = 0;
@@ -1496,6 +1517,27 @@ export function repairPinnedLockStagingHardLinksSync(
 		if (removed.ok) repaired += 1;
 		else if (!isBenignReaperRace(removed)) failures += 1;
 	}
+	for (const candidate of lockQuarantineInertCandidates) {
+		reserve?.(1);
+		if (candidate.stat.mtimeMs > inertQuarantineCutoff) continue;
+		reserve?.(1);
+		const destinationPath = path.join(directory, candidate.destination);
+		let destinationStat: fs.BigIntStats | undefined;
+		try {
+			destinationStat = fs.lstatSync(destinationPath, { bigint: true });
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+		}
+		if (destinationStat && destinationStat.dev === candidate.stat.dev && destinationStat.ino === candidate.stat.ino)
+			continue;
+		const parent = ensureParentIdentity();
+		if (!parent) continue;
+		const sha256 = hashReaperFileSync(candidate.pathname, candidate.stat);
+		if (!sha256) continue;
+		const removed = exactReaperUnlinkSync(candidate.pathname, candidate.stat, sha256, false, parent);
+		if (removed.ok) repaired += 1;
+		else if (!isBenignReaperRace(removed)) failures += 1;
+	}
 	return { repaired, failures };
 }
 
@@ -1562,7 +1604,12 @@ export function reapScrubbedProtocolRemnantsSync(
 			quarantineInertDestination !== undefined &&
 			lockRoleName !== undefined &&
 			isPinnedLockStagingName(quarantineInertDestination);
-		const singleLinkQuarantine = !alias && (quarantineInertTerminal || quarantineInertPinned);
+		const quarantineInertLockRole =
+			quarantineInertDestination !== undefined &&
+			lockRoleName !== undefined &&
+			lockRoleName(quarantineInertDestination);
+		const singleLinkQuarantine =
+			!alias && (quarantineInertTerminal || quarantineInertPinned || quarantineInertLockRole);
 		if (!terminalRemnant && !pinnedStagingCandidate && !alias && !singleLinkQuarantine) continue;
 		const pathname = path.join(directory, name);
 		try {
@@ -1576,10 +1623,23 @@ export function reapScrubbedProtocolRemnantsSync(
 					: alias?.staging;
 			if (!named || !isRegularReaperFile(named)) continue;
 			if (terminalRemnant && (named.nlink !== 1n || named.size !== 0n)) continue;
-			if (pinnedStagingCandidate && named.nlink !== 1n) continue;
+			if (pinnedStagingCandidate && (named.nlink !== 1n || named.size > 4096n)) continue;
 			if (singleLinkQuarantine && named.nlink !== 1n) continue;
 			if (singleLinkQuarantine && quarantineInertTerminal && named.size !== 0n) continue;
 			if (singleLinkQuarantine && quarantineInertPinned && named.size > 4096n) continue;
+			if (singleLinkQuarantine && quarantineInertLockRole) {
+				if (named.size > 4096n) continue;
+				const destination = quarantineInertDestination;
+				if (!destination) continue;
+				let destinationNamesInode = false;
+				try {
+					const destinationStat = fs.lstatSync(path.join(directory, destination), { bigint: true });
+					destinationNamesInode = destinationStat.dev === named.dev && destinationStat.ino === named.ino;
+				} catch (error) {
+					if (!isEnoent(error)) throw error;
+				}
+				if (destinationNamesInode) continue;
+			}
 			if (named.mtimeMs > cutoff) continue;
 			const bound = protectedSlots.get(name);
 			if (
@@ -1689,7 +1749,12 @@ export async function reapScrubbedProtocolRemnants(
 			quarantineInertDestination !== undefined &&
 			lockRoleName !== undefined &&
 			isPinnedLockStagingName(quarantineInertDestination);
-		const singleLinkQuarantine = !alias && (quarantineInertTerminal || quarantineInertPinned);
+		const quarantineInertLockRole =
+			quarantineInertDestination !== undefined &&
+			lockRoleName !== undefined &&
+			lockRoleName(quarantineInertDestination);
+		const singleLinkQuarantine =
+			!alias && (quarantineInertTerminal || quarantineInertPinned || quarantineInertLockRole);
 		if (!terminalRemnant && !pinnedStagingCandidate && !alias && !singleLinkQuarantine) continue;
 		const pathname = path.join(directory, name);
 		try {
@@ -1701,10 +1766,23 @@ export async function reapScrubbedProtocolRemnants(
 					: alias?.staging;
 			if (!named || !isRegularReaperFile(named)) continue;
 			if (terminalRemnant && (named.nlink !== 1n || named.size !== 0n)) continue;
-			if (pinnedStagingCandidate && named.nlink !== 1n) continue;
+			if (pinnedStagingCandidate && (named.nlink !== 1n || named.size > 4096n)) continue;
 			if (singleLinkQuarantine && named.nlink !== 1n) continue;
 			if (singleLinkQuarantine && quarantineInertTerminal && named.size !== 0n) continue;
 			if (singleLinkQuarantine && quarantineInertPinned && named.size > 4096n) continue;
+			if (singleLinkQuarantine && quarantineInertLockRole) {
+				if (named.size > 4096n) continue;
+				const destination = quarantineInertDestination;
+				if (!destination) continue;
+				let destinationNamesInode = false;
+				try {
+					const destinationStat = await fsp.lstat(path.join(directory, destination), { bigint: true });
+					destinationNamesInode = destinationStat.dev === named.dev && destinationStat.ino === named.ino;
+				} catch (error) {
+					if (!isEnoent(error)) throw error;
+				}
+				if (destinationNamesInode) continue;
+			}
 			if (named.mtimeMs > cutoff) continue;
 			const bound = protectedSlots.get(name);
 			if (

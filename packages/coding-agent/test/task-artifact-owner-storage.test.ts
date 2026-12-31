@@ -494,6 +494,53 @@ describe("verified storage consumes task artifact owners", () => {
 		}
 	});
 
+	it("recovers an aged single-link lock-role quarantine only when the lock role no longer names that inode", async () => {
+		const fixture = await makeFixture();
+		const target = bindManagedGcSessionRetirementTarget(fixture.scope, fixture.transcriptPath);
+		await publishManagedGcSessionRetirementReceipt(fixture.scope, {
+			...target,
+			state: "prepared",
+			taskArtifactOwnerDeletionEvidence: fixture.evidence,
+		});
+		const inspect = managedGcProtocolScopeInspectorForScope(fixture.scope);
+		const locksPath = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "locks");
+		const lockName = `gc-retirement-${crypto.createHash("sha256").update("lock-role-quarantine-inspection").digest("hex")}`;
+		const lock = await acquireManagedLock(
+			locksPath,
+			lockName,
+			fixture.context.rootAuthority,
+			fixture.context.securityPolicy,
+		);
+		const destinationNames = [
+			path.basename(lock.path),
+			`gc-retirement-${crypto.createHash("sha256").update("absent-lock-role-quarantine").digest("hex")}.lock`,
+		];
+		const quarantines: string[] = [];
+		try {
+			for (const destinationName of destinationNames) {
+				const quarantinePath = path.join(
+					locksPath,
+					`.gjc-remnant-reap-${Buffer.from(destinationName).toString("hex")}-${crypto.randomUUID()}`,
+				);
+				fs.writeFileSync(quarantinePath, "stale lock role bytes", { mode: 0o600 });
+				const old = new Date(Date.now() - 60 * 60 * 1000);
+				fs.utimesSync(quarantinePath, old, old);
+				quarantines.push(quarantinePath);
+				expect(fs.lstatSync(quarantinePath, { bigint: true }).nlink).toBe(1n);
+				const [snapshot] = await inspect([protocolInputFor(fixture.scope)]);
+				expect(snapshot?.directories.find(directory => directory.role === "locks")?.files.length).toBeGreaterThan(
+					0,
+				);
+				expect(fs.existsSync(quarantinePath)).toBe(false);
+				expect(fs.existsSync(lock.path)).toBe(true);
+				expect(fs.lstatSync(lock.path, { bigint: true }).nlink).toBe(1n);
+			}
+		} finally {
+			for (const quarantinePath of quarantines) if (fs.existsSync(quarantinePath)) fs.unlinkSync(quarantinePath);
+			await lock.release();
+		}
+	});
+
 	it("recovers a crash-left terminal-remnant reaper quarantine", async () => {
 		const fixture = await makeFixture();
 		const directory = path.join(fixture.root, ".remnant-reaper-recovery");

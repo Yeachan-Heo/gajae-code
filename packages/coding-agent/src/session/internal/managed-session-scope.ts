@@ -4852,6 +4852,7 @@ function managedGcProtocolFileSnapshot(
 	store: ManagedSessionDescendantStore,
 	relativePath: string,
 	receiptHistories?: Map<string, MutableManagedGcReceiptHistory>,
+	preReadSizeCheck?: (before: fs.BigIntStats) => void,
 ): {
 	readonly snapshot: ManagedFileSnapshot;
 	readonly identity: ManagedGcProtocolFileSnapshot;
@@ -4875,6 +4876,7 @@ function managedGcProtocolFileSnapshot(
 		"file",
 	);
 	if (!security.ok) throw new Error("managed_gc_protocol_file_invalid");
+	preReadSizeCheck?.(before);
 	let snapshot: ManagedFileSnapshot | null;
 	if (isManagedGcRetirementReceiptPath(relativePath)) {
 		let history: MutableManagedGcReceiptHistory | undefined;
@@ -5280,7 +5282,26 @@ function managedGcProtocolScopeInspectorWithOperation(
 									new Uint8Array(),
 									journals,
 								);
-							captured = managedGcProtocolFileSnapshot(candidateScope, store, relative, receiptHistories);
+							const lockPreReadSizeCheck =
+								role === MANAGED_LOCKS_DIRECTORY
+									? (before: fs.BigIntStats): void => {
+											if (isPinnedLockStagingName(name)) {
+												if (before.size > 4096n) throw new Error("managed_gc_protocol_lock_role_invalid");
+											} else if (isManagedLockQuarantineName(name)) {
+												if (before.size !== 0n)
+													throw new Error("managed_gc_protocol_lock_quarantine_invalid");
+											} else if (isManagedGcLockRoleName(name) && before.size > 4096n) {
+												throw new Error("managed_gc_protocol_lock_invalid");
+											}
+										}
+									: undefined;
+							captured = managedGcProtocolFileSnapshot(
+								candidateScope,
+								store,
+								relative,
+								receiptHistories,
+								lockPreReadSizeCheck,
+							);
 							if (role === MANAGED_LOCKS_DIRECTORY) {
 								if (isPinnedLockStagingName(name)) {
 									// An interrupted private pinned-lock publication is an inert
