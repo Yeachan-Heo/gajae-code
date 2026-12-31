@@ -1518,7 +1518,15 @@ describe("provider onboarding setup core", () => {
 			{ id: "qwen4-max", input: image, contextWindow: 1_000_000, maxTokens: 131_072 },
 		];
 		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
-			providers?: Record<string, { discovery?: unknown; disableImplicitDiscovery?: unknown; models?: unknown }>;
+			providers?: Record<
+				string,
+				{
+					discovery?: unknown;
+					disableImplicitDiscovery?: unknown;
+					models?: unknown;
+					modelOverrides?: unknown;
+				}
+			>;
 		};
 		const provider = parsed.providers?.quicksilverpro;
 
@@ -1530,6 +1538,7 @@ describe("provider onboarding setup core", () => {
 			api: "openai-completions",
 			apiKeyEnv: "QUICKSILVERPRO_API_KEY",
 			compat: { supportsStore: false, maxTokensField: "max_tokens" },
+			modelOverrides: { "deepseek-v4.1-flash-1214": { reasoning: true } },
 		});
 		expect(provider?.discovery).toBeUndefined();
 		expect(provider?.disableImplicitDiscovery).toBe(true);
@@ -1549,9 +1558,139 @@ describe("provider onboarding setup core", () => {
 					api: "openai-completions",
 				});
 			}
+			expect(registry.find("quicksilverpro", "deepseek-v4.1-flash-1214")).toMatchObject({ reasoning: true });
 		} finally {
 			await registry.dispose();
 			authStorage.close();
+		}
+	});
+
+	it("replays QuickSilver DeepSeek reasoning_content on a tool-call continuation", async () => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "quicksilverpro", modelsPath });
+		const auth = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		auth.setRuntimeApiKey("quicksilverpro", "test-key");
+		const requests: Record<string, unknown>[] = [];
+		using _hook = hookFetch(async (input, init) => {
+			const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+			if (request.url !== "https://api.quicksilverpro.io/v1/chat/completions") {
+				throw new Error(`Unexpected URL: ${request.url}`);
+			}
+			requests.push((await request.json()) as Record<string, unknown>);
+			if (requests.length === 1) {
+				return new Response(
+					'data: {"choices":[{"index":0,"delta":{"reasoning_content":"Checking"},"finish_reason":null}]}\n\n' +
+						'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{\\"path\\":\\"a.txt\\"}"}}]},"finish_reason":"tool_calls"}]}\n\n' +
+						"data: [DONE]\n\n",
+					{ headers: { "Content-Type": "text/event-stream" } },
+				);
+			}
+			return new Response(
+				'data: {"choices":[{"index":0,"delta":{"content":"Done"},"finish_reason":"stop"}]}\n\n' +
+					"data: [DONE]\n\n",
+				{ headers: { "Content-Type": "text/event-stream" } },
+			);
+		});
+		const registry = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			const model = registry.find("quicksilverpro", "deepseek-v4.1-flash-1214");
+			if (model?.api !== "openai-completions") throw new Error("Missing QuickSilver DeepSeek model");
+			expect(model.reasoning).toBe(true);
+			const tools = [
+				{
+					name: "read",
+					description: "Read a file",
+					parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+				},
+			];
+			const options = { apiKey: "test-key", maxTokens: 512 };
+			const prompt: Message = { role: "user", content: "Read a.txt", timestamp: Date.now() };
+			const first = await streamOpenAICompletions(model, { messages: [prompt], tools }, options).result();
+			expect(first.stopReason).toBe("toolUse");
+			expect(first.content).toContainEqual({
+				type: "thinking",
+				thinking: "Checking",
+				thinkingSignature: "reasoning_content",
+			});
+			const followup = await streamOpenAICompletions(
+				model,
+				{
+					messages: [
+						prompt,
+						first,
+						{
+							role: "toolResult",
+							toolName: "read",
+							toolCallId: "call_1",
+							content: [{ type: "text", text: "ok" }],
+							isError: false,
+							timestamp: Date.now(),
+						},
+					],
+					tools,
+				},
+				options,
+			).result();
+			expect(followup.stopReason).toBe("stop");
+			expect(requests).toHaveLength(2);
+			expect(requests[1]).toMatchObject({
+				model: "deepseek-v4.1-flash-1214",
+				messages: [
+					{ role: "user" },
+					{
+						role: "assistant",
+						reasoning_content: "Checking",
+						tool_calls: [{ id: "call_1", function: { name: "read" } }],
+					},
+					{ role: "tool", tool_call_id: "call_1", content: "ok" },
+				],
+			});
+		} finally {
+			await registry.dispose();
+			auth.close();
+		}
+	});
+
+	it("prices QuickSilver gpt-6.2-sol at the GJC long-context tier above 272K input tokens", async () => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "quicksilverpro", modelsPath });
+		const auth = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		auth.setRuntimeApiKey("quicksilverpro", "test-key");
+		const registry = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			const model = registry.find("quicksilverpro", "gpt-6.2-sol");
+			if (!model) throw new Error("Missing QuickSilver GPT-6.2 Sol model");
+			expect(model.longContextPricing).toEqual({
+				threshold: 272_000,
+				cost: { input: 4, output: 15, cacheRead: 0.2, cacheWrite: 5 },
+			});
+			const price = (input: number, output: number, cacheRead: number, cacheWrite: number) => {
+				const usage = {
+					input,
+					output,
+					cacheRead,
+					cacheWrite,
+					totalTokens: input + output + cacheRead + cacheWrite,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				};
+				calculateCost(model, usage);
+				return usage.cost;
+			};
+
+			const atThreshold = price(200_000, 1_000, 72_000, 0);
+			expect(atThreshold.input).toBeCloseTo(0.4, 9);
+			expect(atThreshold.output).toBeCloseTo(0.01, 9);
+			expect(atThreshold.cacheRead).toBeCloseTo(0.0072, 9);
+
+			const aboveThreshold = price(200_000, 1_000, 72_000, 1);
+			expect(aboveThreshold.input).toBeCloseTo(0.8, 9);
+			expect(aboveThreshold.output).toBeCloseTo(0.015, 9);
+			expect(aboveThreshold.cacheRead).toBeCloseTo(0.0144, 9);
+			expect(aboveThreshold.cacheWrite).toBeCloseTo(0.000005, 9);
+			expect(aboveThreshold.total).toBeCloseTo(0.829405, 9);
+		} finally {
+			await registry.dispose();
+			auth.close();
 		}
 	});
 

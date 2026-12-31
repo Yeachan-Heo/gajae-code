@@ -2568,6 +2568,11 @@ function finalizeCustomModel(model: CustomModelOverlay, options: CustomModelBuil
 		(options.useDefaults ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } : undefined);
 	const input = resolvedModel.input ?? reference?.input ?? (options.useDefaults ? ["text"] : undefined);
 	const output = resolvedModel.output ?? reference?.output;
+	const longContextPricing = resolvedModel.cost === undefined ? reference?.longContextPricing : undefined;
+	const longContextPricingTiers =
+		resolvedModel.cost === undefined
+			? (reference?.longContextPricingTiers ?? (longContextPricing ? [longContextPricing] : undefined))
+			: undefined;
 	const modelReasoningEffortMap = hasReasoningEffortMap(resolvedModel.compat);
 	const referenceCompat = modelReasoningEffortMap ? omitReasoningEffortMap(reference?.compat) : reference?.compat;
 	return enrichModelThinking({
@@ -2583,6 +2588,8 @@ function finalizeCustomModel(model: CustomModelOverlay, options: CustomModelBuil
 		input: input as Model<Api>["input"],
 		output: output as ("text" | "image")[] | undefined,
 		cost,
+		longContextPricing,
+		longContextPricingTiers,
 		contextWindow:
 			resolvedModel.contextWindow ?? reference?.contextWindow ?? (options.useDefaults ? 128000 : undefined),
 		maxTokens: resolvedModel.maxTokens ?? reference?.maxTokens ?? (options.useDefaults ? 16384 : undefined),
