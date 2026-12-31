@@ -677,11 +677,7 @@ test("a retired row without a lifecycle request id refuses a successor marker af
 			return true;
 		});
 		try {
-			const response = await broker.handleRequest(
-				"session.close",
-				{ sessionId },
-				"reused-pid-without-request",
-			);
+			const response = await broker.handleRequest("session.close", { sessionId }, "reused-pid-without-request");
 			expect(signals).toEqual([]);
 			expect(response).toMatchObject({ ok: false, error: { code: "close_refused" } });
 		} finally {
@@ -748,11 +744,7 @@ test("a retired row without a lifecycle request id or pinned incarnation refuses
 			return true;
 		});
 		try {
-			const response = await broker.handleRequest(
-				"session.close",
-				{ sessionId },
-				"unpinned-without-request",
-			);
+			const response = await broker.handleRequest("session.close", { sessionId }, "unpinned-without-request");
 			expect(signals).toEqual([]);
 			expect(response).toMatchObject({ ok: false, error: { code: "close_refused" } });
 		} finally {

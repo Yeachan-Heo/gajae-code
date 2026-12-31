@@ -5531,7 +5531,7 @@ type SignalTarget = {
  * match that authority too. Legacy unretired rows without either require a live
  * matching broker registration, and marker-less rows require an explicit process
  * incarnation on the row (owner-routed rows omit it on purpose).
- */async function hasDurableProcessIdentity(
+ */ async function hasDurableProcessIdentity(
 	broker: BrokerIndex,
 	target: SignalTarget,
 	id: string,
