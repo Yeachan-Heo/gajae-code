@@ -5512,6 +5512,7 @@ type SignalTarget = {
 	pid: number;
 	lifecycleRequestId?: string;
 	processIncarnation?: string;
+	hostIncarnation?: string;
 };
 
 /**
@@ -5533,7 +5534,19 @@ async function hasDurableProcessIdentity(target: SignalTarget, id: string, expec
 			(!expected || sameEffectMarker(marker, expected)) &&
 			marker.incarnation === processIncarnation(target.pid)
 		);
-	if (expected && (expected.pid !== target.pid || target.lifecycleRequestId !== expected.effectMarker)) return false;
+	if (expected) {
+		const recordedIncarnation = target.hostIncarnation ?? target.processIncarnation;
+		if (
+			expected.pid !== target.pid ||
+			target.lifecycleRequestId !== expected.effectMarker ||
+			recordedIncarnation !== expected.incarnation
+		)
+			return false;
+		return processIncarnation(target.pid) === expected.incarnation;
+	}
+	// Without an expected lifecycle authority, only a row that explicitly carries a
+	// process incarnation can prove the signal target. Owner-routed rows omit it on
+	// purpose so a predating broker refuses instead of signalling the shared owner.
 	return target.processIncarnation !== undefined && target.processIncarnation === processIncarnation(target.pid);
 }
 
@@ -8416,7 +8429,14 @@ type CloseRecord = {
 	lifecycleRequestId?: string;
 	closeCapability?: string;
 	processIncarnation?: string;
+	hostIncarnation?: string;
 };
+
+function effectiveCloseIncarnation(
+	record: Pick<CloseRecord, "hostIncarnation" | "processIncarnation">,
+): string | undefined {
+	return record.hostIncarnation ?? record.processIncarnation;
+}
 
 function requestedCloseAuthority(input: Input): { authority: CloseAuthority | undefined } | { error: BrokerResponse } {
 	const endpointGeneration = input.endpointGeneration;
@@ -8496,6 +8516,7 @@ async function revalidateCloseGeneration(
 	id: string,
 	expected: CloseRecord,
 	authority: CloseAuthority | undefined,
+	signalAuthority: EffectMarker | undefined,
 ): Promise<BrokerResponse | undefined> {
 	await broker.index.refresh();
 	const current = broker.index.listSessions().sessions.find(session => session.sessionId === id);
@@ -8524,16 +8545,18 @@ async function revalidateCloseGeneration(
 			candidate.endpointGeneration > 0 &&
 			!(candidate.endpointGeneration === expected.endpointGeneration && candidate.pid === expected.pid),
 	);
-	if (!hasLiveSuccessor) {
+	if (!hasLiveSuccessor && signalAuthority !== undefined) {
+		const expectedIncarnation = effectiveCloseIncarnation(expected);
 		const retired = identities.some(candidate => {
 			if (!candidate.terminal || candidate.terminalUncertain) return false;
+			if (
+				expectedIncarnation === undefined ||
+				effectiveCloseIncarnation(candidate) !== expectedIncarnation ||
+				candidate.lifecycleRequestId !== signalAuthority.effectMarker
+			)
+				return false;
 			if (authority) {
-				return (
-					sameCloseEndpointIdentity(expected, candidate) &&
-					(expected.processIncarnation === undefined ||
-						candidate.processIncarnation === expected.processIncarnation) &&
-					sameCloseAuthority(authority, candidate, id)
-				);
+				return sameCloseEndpointIdentity(expected, candidate) && sameCloseAuthority(authority, candidate, id);
 			}
 			return sameCloseEndpointIdentity(expected, candidate) || sameCloseStoredProcessIdentity(expected, candidate);
 		});
@@ -9586,9 +9609,13 @@ async function executeLifecycleResponse(
 		if (requestedAuthority.authority && !sameCloseAuthority(requestedAuthority.authority, record, id))
 			return fail("endpoint_stale", "session endpoint is stale");
 		await broker.ledger.transition(identity, "effect_started", { intendedSessionId: id, effectMarker: randomUUID() });
+		const effectiveIncarnation = record.hostIncarnation ?? record.processIncarnation;
 		const signalAuthority: EffectMarker | undefined =
-			typeof record.lifecycleRequestId === "string" && typeof record.processIncarnation === "string"
-				? { pid: record.pid, effectMarker: record.lifecycleRequestId, incarnation: record.processIncarnation }
+			typeof record.lifecycleRequestId === "string" &&
+			record.lifecycleRequestId.length > 0 &&
+			typeof effectiveIncarnation === "string" &&
+			effectiveIncarnation.length > 0
+				? { pid: record.pid, effectMarker: record.lifecycleRequestId, incarnation: effectiveIncarnation }
 				: undefined;
 		let processExitObserver = stableProcessExitObserver(record);
 
@@ -9682,7 +9709,13 @@ async function executeLifecycleResponse(
 					refreshedEndpoint.token !== endpoint.token
 				)
 					return fail("endpoint_stale", "session endpoint is stale");
-				const stale = await revalidateCloseGeneration(broker, id, record, requestedAuthority.authority);
+				const stale = await revalidateCloseGeneration(
+					broker,
+					id,
+					record,
+					requestedAuthority.authority,
+					signalAuthority,
+				);
 				if (stale) return stale;
 				// A launched host proves the close with its lifecycle request; a host whose owner
 				// closes the session in place, with the close marker it published.
@@ -9745,7 +9778,13 @@ async function executeLifecycleResponse(
 				return fail("close_refused", "Session endpoint could not accept an idle-fenced close.", undefined, {
 					closeDispatched,
 				});
-			const stale = await revalidateCloseGeneration(broker, id, record, requestedAuthority.authority);
+			const stale = await revalidateCloseGeneration(
+				broker,
+				id,
+				record,
+				requestedAuthority.authority,
+				signalAuthority,
+			);
 			if (stale) return stale;
 			processExitObserver ??= stableProcessExitObserver(record);
 			const exited =
@@ -9778,7 +9817,13 @@ async function executeLifecycleResponse(
 				"The session's owner accepted the close but did not let go of the session in time; its process is never signalled.",
 			);
 		if (!closed && !usedSignalFallback) {
-			const stale = await revalidateCloseGeneration(broker, id, record, requestedAuthority.authority);
+			const stale = await revalidateCloseGeneration(
+				broker,
+				id,
+				record,
+				requestedAuthority.authority,
+				signalAuthority,
+			);
 			if (stale) return stale;
 			if (!(await signalVerifiedSession(record, id, "SIGTERM", signalAuthority))) {
 				await recordTerminalUncertain(broker, id, record.locator.stateRoot, record.pid);
@@ -9792,7 +9837,13 @@ async function executeLifecycleResponse(
 			closed = await waitForClose(broker, id, record, CLOSE_TIMEOUT_MS, processExitObserver);
 		}
 		if (!closed) {
-			const stale = await revalidateCloseGeneration(broker, id, record, requestedAuthority.authority);
+			const stale = await revalidateCloseGeneration(
+				broker,
+				id,
+				record,
+				requestedAuthority.authority,
+				signalAuthority,
+			);
 			if (stale) return stale;
 			if (!(await signalVerifiedSession(record, id, "SIGKILL", signalAuthority))) {
 				await recordTerminalUncertain(broker, id, record.locator.stateRoot, record.pid);

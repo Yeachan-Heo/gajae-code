@@ -356,7 +356,7 @@ test("an indexed host without a lifecycle request id refuses idle close without 
 			),
 		};
 	});
-	const kill = spyOn(process, "kill");
+	const kill = spyOn(process, "kill").mockImplementation((() => true) as typeof process.kill);
 	try {
 		await host.idle();
 		expect(await host.close()).toMatchObject({ ok: false, error: { code: "close_refused" } });
@@ -470,6 +470,116 @@ test("an authority-targeted close completes when a graceful host retires behind 
 			result: { sessionId: host.sessionId, note: expect.stringContaining("sent SIGTERM") },
 		});
 	} finally {
+		await host.broker.index.append({ type: "host_unregistered", ...fence }).catch(() => undefined);
+		await host.cleanup();
+	}
+}, 20_000);
+
+test("a retired close refuses escalation when a successor lifecycle marker is valid only for the current PID owner", async () => {
+	const host = await fixture();
+	const fenceIncarnation = processIncarnation(process.pid);
+	const fence = {
+		sessionId: host.sessionId,
+		locator: { cwd: host.root, worktreeRoot: null, stateRoot: host.agentDir },
+		endpointGeneration: 0,
+		pid: process.pid,
+		...(fenceIncarnation === undefined ? {} : { processIncarnation: fenceIncarnation }),
+	};
+	let listSpy: ReturnType<typeof spyOn> | undefined;
+	let identitiesSpy: ReturnType<typeof spyOn> | undefined;
+	const kill = spyOn(process, "kill").mockImplementation((() => true) as typeof process.kill);
+	try {
+		await host.idle();
+		await host.state("slow-close");
+		await host.broker.index.refresh();
+		const rawRow = host.broker.index.listSessions().sessions.find(session => session.sessionId === host.sessionId);
+		if (!rawRow) throw new Error("Missing indexed row");
+		expect(rawRow.hostIncarnation).toBeString();
+		expect(rawRow.processIncarnation).toBe(rawRow.hostIncarnation);
+		const markerPath = path.join(rawRow.locator.stateRoot, "sdk", `${host.sessionId}.lifecycle.json`);
+		const originalMarker = (await Bun.file(markerPath).json()) as {
+			pid?: number;
+			effectMarker?: string;
+			incarnation?: string;
+		};
+		expect(originalMarker).toMatchObject({
+			pid: rawRow.pid,
+			effectMarker: rawRow.lifecycleRequestId,
+			incarnation: rawRow.hostIncarnation,
+		});
+		// A broker-launched host registration records its effective authority as
+		// hostIncarnation; processIncarnation is absent from this row shape. With
+		// PID reuse the current owner's incarnation differs from the retired host's.
+		const retiredIncarnation = "linux:retired-incarnation";
+		const listSessions = host.broker.index.listSessions.bind(host.broker.index);
+		const listSessionIdentities = host.broker.index.listSessionIdentities.bind(host.broker.index);
+		const retiredRowShape = <T extends { sessionId: string; hostIncarnation?: string; processIncarnation?: string }>(
+			rows: T[],
+		): T[] =>
+			rows.map(row => {
+				if (row.sessionId !== host.sessionId) return row;
+				const { processIncarnation: _ignored, ...rest } = row;
+				return { ...rest, hostIncarnation: retiredIncarnation };
+			});
+		listSpy = spyOn(host.broker.index, "listSessions").mockImplementation(() => {
+			const listed = listSessions();
+			return { ...listed, sessions: retiredRowShape(listed.sessions) };
+		});
+		identitiesSpy = spyOn(host.broker.index, "listSessionIdentities").mockImplementation((probed, ids) =>
+			retiredRowShape(listSessionIdentities(probed, ids)),
+		);
+		const row = host.broker.index.listSessions().sessions.find(session => session.sessionId === host.sessionId);
+		if (!row) throw new Error("Missing retired indexed row");
+		const incarnation = endpointIncarnation(row, host.sessionId);
+		if (!incarnation) throw new Error("Missing endpoint incarnation");
+		expect(row.hostIncarnation).toBe(retiredIncarnation);
+		expect(row.processIncarnation).toBeUndefined();
+		await host.broker.index.append({ type: "host_registered", ...fence });
+		const closePromise = host.broker.handleRequest(
+			"session.close",
+			{
+				sessionId: host.sessionId,
+				ifIdle: true,
+				endpointGeneration: row.endpointGeneration,
+				endpointIncarnation: incarnation,
+			},
+			"pid-reuse",
+		);
+		await waitFor(async () => {
+			await host.broker.index.refresh();
+			const registration = host.broker.index.findHostRegistration(
+				host.sessionId,
+				row.endpointGeneration,
+				row.pid,
+				row.lifecycleRequestId,
+			);
+			if (!registration || !host.broker.index.hostUnregisteredAfter(registration)) return undefined;
+			try {
+				await fs.access(path.join(row.locator.stateRoot, "sdk", `${host.sessionId}.json`));
+				return undefined;
+			} catch {
+				return true;
+			}
+		}, "retired host endpoint removal");
+		// A concurrent resume publishes its replacement marker before its registration is
+		// visible; with PID reuse it validates only against the current PID owner.
+		const currentIncarnation = processIncarnation(row.pid);
+		if (!currentIncarnation) throw new Error("Missing current process incarnation");
+		expect(currentIncarnation).not.toBe(retiredIncarnation);
+		await Bun.write(
+			markerPath,
+			JSON.stringify({
+				pid: row.pid,
+				effectMarker: "successor-lifecycle-request",
+				incarnation: currentIncarnation,
+			}),
+		);
+		expect(await closePromise).toMatchObject({ ok: false, error: { code: "terminal_uncertain" } });
+		expect(terminatingSignals(kill)).toEqual([]);
+	} finally {
+		kill.mockRestore();
+		identitiesSpy?.mockRestore();
+		listSpy?.mockRestore();
 		await host.broker.index.append({ type: "host_unregistered", ...fence }).catch(() => undefined);
 		await host.cleanup();
 	}
