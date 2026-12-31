@@ -64,7 +64,10 @@ async function launch() {
 	};
 	const open = async (name: string, enabled: boolean) => {
 		const projectPath = path.join(directory, name);
-		await Bun.write(path.join(projectPath, ".gjc", "config.yml"), `retry:\n  enabled: ${enabled}\n`);
+		await Bun.write(
+			path.join(projectPath, ".gjc", "config.yml"),
+			`compaction:\n  enabled: ${enabled}\nretry:\n  enabled: ${enabled}\n`,
+		);
 		const project = await call<DesktopProject>("project.open", { path: projectPath });
 		return call<DesktopSession>("session.create", { projectId: project.id });
 	};
@@ -77,8 +80,10 @@ test("resolves selected-project settings rather than the desktop catalog directo
 	const second = await open("second-project", true);
 	const firstSettings = await call<DesktopSetting[]>("settings.get", { sessionId: first.id });
 	const secondSettings = await call<DesktopSetting[]>("settings.get", { sessionId: second.id });
-	expect(firstSettings.find(setting => setting.path === "retry.enabled")?.value).toBe(false);
-	expect(secondSettings.find(setting => setting.path === "retry.enabled")?.value).toBe(true);
+	expect(firstSettings.find(setting => setting.path === "compaction.enabled")?.value).toBe(false);
+	expect(secondSettings.find(setting => setting.path === "compaction.enabled")?.value).toBe(true);
+	// Retry policy is project-scoped in the SDK but has no desktop UI metadata.
+	expect(firstSettings.some(setting => setting.path === "retry.enabled")).toBe(false);
 	expect(captures[0]?.settings?.get("retry.enabled")).toBe(false);
 	expect(captures[1]?.settings?.get("retry.enabled")).toBe(true);
 	expect(captures[0]?.modelRegistry).not.toBe(captures[1]?.modelRegistry);
