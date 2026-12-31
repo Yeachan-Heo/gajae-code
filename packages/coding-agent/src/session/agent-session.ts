@@ -31244,10 +31244,16 @@ export class AgentSession {
 							stagedModels!.commit();
 							if (prepared) {
 								activationPublicationStarted = true;
-								publishPreparedModelProfileActivation(prepared, {
-									preserveDefaultModelSelection,
-									preserveLiveModelSelection,
-								});
+								publishPreparedModelProfileActivation(
+									prepared,
+									{
+										preserveDefaultModelSelection,
+										preserveLiveModelSelection,
+									},
+									prepared.previousSessionModelProfileState === undefined
+										? undefined
+										: { kind: "restore", state: prepared.previousSessionModelProfileState },
+								);
 							}
 							if (preparedLiveModelSelection) {
 								this.#assertPreparedProfileModelSelectionCurrent(preparedLiveModelSelection);
@@ -34993,6 +34999,16 @@ export class AgentSession {
 							true,
 						);
 						options?.onAfterMutation?.();
+						// The session-scoped profile role overlay is now published; refresh the live
+						// tool policy and prompt that were prepared before it. A failed refresh leaves
+						// delegation dirty so prompt admission retries before the next turn.
+						try {
+							await this.syncEagerDelegation();
+						} catch (error) {
+							logger.warn("Failed to sync eager delegation after session default model selection", {
+								error: error instanceof Error ? error.message : String(error),
+							});
+						}
 						return { provider: model.provider, modelId: model.id, thinkingLevel: effectiveLevel };
 					}
 					const durableRoleBaseline = this.#captureDurableModelRoleBaseline();

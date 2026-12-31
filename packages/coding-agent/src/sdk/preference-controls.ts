@@ -516,7 +516,8 @@ export class SdkPreferenceControls {
 				target === "task.agentModelOverrides"
 					? installed.agentModelOverrides.has(role) && !installed.manualAgentModelOverrides.has(role)
 					: installed.modelRoles.has(role) && !installed.manualModelRoles.has(role);
-			const configured = target === "task.agentModelOverrides" ? overrides[role] : this.#settings.getModelRole(role);
+			const configured =
+				target === "task.agentModelOverrides" ? overrides[role] : this.#session.getEffectiveModelRole(role);
 			const resolved = this.#session.resolveRoleModelWithThinking(role, allowedModels);
 			roles.push({
 				role,

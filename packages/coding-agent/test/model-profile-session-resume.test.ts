@@ -3073,8 +3073,6 @@ describe("session-owned model profile state", () => {
 			if (!openai) throw new Error("Missing openai/gpt-4o-mini fixture model");
 			await resumed.setDefaultModelSelection(openai, undefined);
 			expect(resumed.resolveRoleModel("default")).toMatchObject({ provider: "openai", id: "gpt-4o-mini" });
-			await resumed.syncEagerDelegation();
-			await resumed.refreshBaseSystemPrompt();
 			expect(resumed.getActiveToolNames()).toContain("task");
 			expect(resumed.systemPrompt.join("\n")).toContain("Delegate by default for multi-file changes");
 		} finally {
