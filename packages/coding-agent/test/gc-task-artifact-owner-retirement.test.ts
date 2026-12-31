@@ -3995,7 +3995,21 @@ describe("journal closed", () => {
 
 		const prepared = await publishPrepared(fixture, 2);
 		expect(prepared.receipt.artifactPlan?.directory).not.toBeNull();
-
+		const recycled = path.join(fixture.scope.directoryPath, "recycled-directory");
+		const originalRoot = fs.lstatSync(artifactsA, { bigint: true });
+		const rawStat = fs.lstatSync;
+		const statSpy = vi.spyOn(fs, "lstatSync").mockImplementation(((
+			target: fs.PathLike,
+			opts?: fs.StatSyncOptions,
+		) => {
+			const stat = rawStat(target, opts);
+			if (String(target) === recycled && opts?.bigint && stat)
+				return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, {
+					dev: originalRoot.dev,
+					ino: originalRoot.ino,
+				});
+			return stat;
+		}) as typeof fs.lstatSync);
 		const remove = native.exactRemoveDirectoryTree;
 		const complete = vi.spyOn(native, "exactRemoveDirectoryTree").mockImplementation((pathname, tree, options) => {
 			if (
@@ -4004,6 +4018,8 @@ describe("journal closed", () => {
 			)
 				return remove(pathname, tree, options);
 			fs.rmSync(pathname, { recursive: true });
+			if (path.basename(pathname) === prepared.receipt.artifactPlan?.quarantineName)
+				fs.mkdirSync(recycled, { mode: 0o700 });
 			return { ok: true };
 		});
 		const canonicalTranscript = fs.realpathSync(fixture.transcriptPath);
@@ -4025,7 +4041,9 @@ describe("journal closed", () => {
 		} finally {
 			complete.mockRestore();
 			unlink.mockRestore();
+			statSpy.mockRestore();
 		}
+		expect(fs.existsSync(recycled)).toBe(true);
 		const retired = await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath);
 		if (retired?.state !== "owner_retired") throw new Error(`fixture_owner_retired_missing:${retired?.state}`);
 		expect(retired.taskArtifactOwnerRetirementOutcome?.kind).toBe("completed");

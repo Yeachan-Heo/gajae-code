@@ -5221,7 +5221,9 @@ async function publishRetirementState(
 				(producer === "disk-gc" || currentRead.prepared.artifactPlan)
 			) {
 				// Detach can finish before this collector acquires the journal lock.
-				const fence = new LegacyArtifactGcFence();
+				// Keep the exact removal witness across lock acquisition. A new fence
+				// cannot distinguish an immediately recycled inode from a moved tree.
+				const fence = removal ?? new LegacyArtifactGcFence();
 				fence.beginPreparedReplay(currentRead.prepared.artifactPlan);
 				if (producer === "disk-gc") {
 					const planned = currentRead.prepared.artifactPlan?.directory;
@@ -5229,7 +5231,10 @@ async function publishRetirementState(
 						inspectDisplacedGcTrees(
 							scope.sessionsRoot,
 							new Map([
-								[`${planned.dev}:${planned.ino}`, path.relative(scope.sessionsRoot, receipt.transcriptPath)],
+								[
+									gcReservationKey(planned.dev, planned.ino),
+									path.relative(scope.sessionsRoot, receipt.transcriptPath),
+								],
 							]),
 							() => {
 								throw new Error("artifact_quarantine_retained");
