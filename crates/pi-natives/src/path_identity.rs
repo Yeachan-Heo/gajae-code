@@ -8114,8 +8114,27 @@ pub(crate) mod platform {
 		parent_ino: u64,
 		data: &[u8],
 	) -> Result<String, String> {
-		use std::io::Write as _;
+		create_pinned_lock_file_with(path, parent_dev, parent_ino, data, write_pinned_lock_record)
+	}
 
+	#[cfg(test)]
+	pub(super) fn create_pinned_lock_file_with_record_writer(
+		path: &Path,
+		parent_dev: u64,
+		parent_ino: u64,
+		data: &[u8],
+		write_record: impl FnOnce(&mut File, &[u8]) -> std::io::Result<()>,
+	) -> Result<String, String> {
+		create_pinned_lock_file_with(path, parent_dev, parent_ino, data, write_record)
+	}
+
+	fn create_pinned_lock_file_with(
+		path: &Path,
+		parent_dev: u64,
+		parent_ino: u64,
+		data: &[u8],
+		write_record: impl FnOnce(&mut File, &[u8]) -> std::io::Result<()>,
+	) -> Result<String, String> {
 		let _ = super::pinned_lock_leaf_name(path)?;
 		super::validate_pinned_lock_data(data)?;
 		let (parent_fd, name) = match open_parent_no_follow(path) {
@@ -8135,51 +8154,208 @@ pub(crate) mod platform {
 			if parent.st_mode & libc::S_IFMT != libc::S_IFDIR {
 				return Err("not_directory".to_owned());
 			}
-			// SAFETY: parent_fd is live, name is NUL-terminated, and the exclusive flags
-			// and owner-only mode are valid for the new lock entry.
+			// Preserve the existing-entry fast path without touching the directory;
+			// publication still rechecks atomically in case a contender wins later.
+			let mut existing: libc::stat = unsafe { std::mem::zeroed() };
+			// SAFETY: parent_fd is live, name is NUL-terminated, and existing is
+			// writable stat output storage; AT_SYMLINK_NOFOLLOW never follows an entry.
+			if unsafe {
+				libc::fstatat(parent_fd, name.as_ptr(), &mut existing, libc::AT_SYMLINK_NOFOLLOW)
+			} == 0
+			{
+				return Ok("exists".to_owned());
+			}
+			let existing_error = std::io::Error::last_os_error();
+			if existing_error.raw_os_error() != Some(libc::ENOENT) {
+				return Err(security_code(&existing_error).to_owned());
+			}
+			let (staging, mut file, created) = create_pinned_lock_staging(parent_fd)?;
+			let identity = (created.st_dev as u64, created.st_ino as u64);
+			let cleanup_staging =
+				|| unlink_pinned_lock_staging(parent_fd, &staging, identity.0, identity.1);
+			if created.st_mode & libc::S_IFMT != libc::S_IFREG {
+				cleanup_staging();
+				return Err("not_regular_file".to_owned());
+			}
+			// The private staging entry is the only object this call may write. It
+			// receives the owner-only mode and the complete synced record before any
+			// publication can expose the `.lock` name.
+			// SAFETY: file holds the live creation descriptor and 0600 is a valid mode.
+			if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
+				let code = security_code(&std::io::Error::last_os_error()).to_owned();
+				cleanup_staging();
+				return Err(code);
+			}
+			if let Err(error) = write_record(&mut file, data) {
+				let code = security_code(&error).to_owned();
+				cleanup_staging();
+				return Err(code);
+			}
+			if !pinned_lock_entry_matches(parent_fd, &staging, identity.0, identity.1) {
+				cleanup_staging();
+				return Err("identity_mismatch".to_owned());
+			}
+			let published = publish_pinned_lock_staging(parent_fd, &staging, &name);
+			match published {
+				Ok(true) => {
+					if !pinned_lock_entry_matches(parent_fd, &name, identity.0, identity.1) {
+						cleanup_staging();
+						return Err("identity_mismatch".to_owned());
+					}
+					if !cleanup_staging() {
+						return Err("io_error".to_owned());
+					}
+					Ok(format!("{}:{}", identity.0, identity.1))
+				},
+				Ok(false) => {
+					cleanup_staging();
+					Ok("exists".to_owned())
+				},
+				Err(code) => {
+					cleanup_staging();
+					Err(code)
+				},
+			}
+		})();
+		// SAFETY: parent_fd is the live no-follow parent descriptor owned by this call
+		// and is closed exactly once here.
+		unsafe { libc::close(parent_fd) };
+		result
+	}
+
+	fn write_pinned_lock_record(file: &mut File, data: &[u8]) -> std::io::Result<()> {
+		use std::io::Write as _;
+
+		file.write_all(data).and_then(|()| file.sync_all())
+	}
+
+	fn pinned_lock_staging_name() -> CString {
+		static NEXT_PINNED_LOCK_STAGING: std::sync::atomic::AtomicU64 =
+			std::sync::atomic::AtomicU64::new(0);
+		let sequence = NEXT_PINNED_LOCK_STAGING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+		let nanos = std::time::SystemTime::now()
+			.duration_since(std::time::UNIX_EPOCH)
+			.map_or(0, |duration| duration.as_nanos());
+		CString::new(format!(
+			".gjc-pinned-lock-stage-{:x}-{:x}-{:x}",
+			std::process::id(),
+			sequence,
+			nanos,
+		))
+		.expect("pinned lock staging name contains no NUL")
+	}
+
+	fn create_pinned_lock_staging(
+		parent_fd: libc::c_int,
+	) -> Result<(CString, File, libc::stat), String> {
+		const STAGING_ATTEMPTS: u32 = 16;
+
+		let mut last_collision = None;
+		for _ in 0..STAGING_ATTEMPTS {
+			let staging = pinned_lock_staging_name();
+			// SAFETY: parent_fd is live, staging is NUL-terminated, and the exclusive
+			// owner-only flags are valid for a fresh private entry.
 			let fd = unsafe {
 				libc::openat(
 					parent_fd,
-					name.as_ptr(),
+					staging.as_ptr(),
 					libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
 					0o600,
 				)
 			};
 			if fd < 0 {
 				let error = std::io::Error::last_os_error();
-				if matches!(error.raw_os_error(), Some(libc::EEXIST) | Some(libc::ELOOP)) {
-					return Ok("exists".to_owned());
+				if error.raw_os_error() == Some(libc::EEXIST) {
+					last_collision = Some(error);
+					continue;
 				}
 				return Err(security_code(&error).to_owned());
 			}
 			// SAFETY: fd is a freshly created descriptor owned by this call; File closes
 			// it exactly once on every return.
-			let mut file = unsafe { File::from_raw_fd(fd) };
+			let file = unsafe { File::from_raw_fd(fd) };
 			let mut created: libc::stat = unsafe { std::mem::zeroed() };
 			// SAFETY: file holds the live creation descriptor and created is writable stat
 			// output storage.
 			if unsafe { libc::fstat(file.as_raw_fd(), &mut created) } != 0 {
 				return Err(security_code(&std::io::Error::last_os_error()).to_owned());
 			}
-			let identity = (created.st_dev as u64, created.st_ino as u64);
-			if created.st_mode & libc::S_IFMT != libc::S_IFREG {
-				return Err("not_regular_file".to_owned());
-			}
-			// SAFETY: file holds the live creation descriptor and 0600 is a valid mode.
-			if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
-				let code = security_code(&std::io::Error::last_os_error()).to_owned();
-				return Err(code);
-			}
-			if let Err(error) = file.write_all(data).and_then(|()| file.sync_all()) {
-				let code = security_code(&error).to_owned();
-				return Err(code);
-			}
-			Ok(format!("{}:{}", identity.0, identity.1))
-		})();
-		// SAFETY: parent_fd is the live no-follow parent descriptor owned by this call
-		// and is closed exactly once here.
-		unsafe { libc::close(parent_fd) };
-		result
+			return Ok((staging, file, created));
+		}
+		Err(
+			last_collision
+				.as_ref()
+				.map_or("io_error", security_code)
+				.to_owned(),
+		)
+	}
+
+	/// True only while `name` still resolves to the exact regular inode created
+	/// by this call. Never authorize deletion or publication of a replacement.
+	fn pinned_lock_entry_matches(
+		parent_fd: libc::c_int,
+		name: &CString,
+		dev: u64,
+		ino: u64,
+	) -> bool {
+		let mut named: libc::stat = unsafe { std::mem::zeroed() };
+		// SAFETY: parent_fd is live, name is NUL-terminated, and named is writable
+		// output storage; AT_SYMLINK_NOFOLLOW refuses a substituted link.
+		(unsafe { libc::fstatat(parent_fd, name.as_ptr(), &mut named, libc::AT_SYMLINK_NOFOLLOW) })
+			== 0 && named.st_dev as u64 == dev
+			&& named.st_ino as u64 == ino
+			&& named.st_mode & libc::S_IFMT == libc::S_IFREG
+	}
+
+	fn unlink_pinned_lock_staging(
+		parent_fd: libc::c_int,
+		staging: &CString,
+		dev: u64,
+		ino: u64,
+	) -> bool {
+		let mut named: libc::stat = unsafe { std::mem::zeroed() };
+		// SAFETY: parent_fd is live, staging is NUL-terminated, and named is writable
+		// output storage; AT_SYMLINK_NOFOLLOW refuses a substituted link.
+		if unsafe {
+			libc::fstatat(parent_fd, staging.as_ptr(), &mut named, libc::AT_SYMLINK_NOFOLLOW)
+		} != 0
+		{
+			return std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT);
+		}
+		if named.st_dev as u64 != dev
+			|| named.st_ino as u64 != ino
+			|| named.st_mode & libc::S_IFMT != libc::S_IFREG
+		{
+			// Publication may have renamed our entry away or a successor may now
+			// occupy the private name. Never unlink an object this call did not create.
+			return true;
+		}
+		// SAFETY: parent_fd is live and staging is a verified private component.
+		(unsafe { libc::unlinkat(parent_fd, staging.as_ptr(), 0) }) == 0
+	}
+
+	/// Publish the complete owner-only staging inode at `name` without replacing
+	/// any existing entry. Rename-flags are used where available; filesystems
+	/// that reject them use the `linkat` no-replace stand-in.
+	fn publish_pinned_lock_staging(
+		parent_fd: libc::c_int,
+		staging: &CString,
+		name: &CString,
+	) -> Result<bool, String> {
+		match rename_checked_no_replace(parent_fd, parent_fd, staging, name, None) {
+			Ok(()) => Ok(true),
+			Err("quarantine_collision") => Ok(false),
+			Err("atomic_unavailable" | "invalid_request") => {
+				match link_no_replace(parent_fd, staging, parent_fd, name) {
+					Ok(()) => Ok(true),
+					Err("already_exists") => Ok(false),
+					Err("not_found") => Err("not_found".to_owned()),
+					Err(_) => Err("io_error".to_owned()),
+				}
+			},
+			Err("not_found") => Err("not_found".to_owned()),
+			Err(_) => Err("io_error".to_owned()),
+		}
 	}
 
 	#[expect(
@@ -19517,9 +19693,12 @@ mod platform {
 		let ino =
 			(u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow);
 		let size = (u64::from(information.nFileSizeHigh) << 32) | u64::from(information.nFileSizeLow);
-		let filetime = (u64::from(information.ftLastWriteTime.dwHighDateTime) << 32)
-			| u64::from(information.ftLastWriteTime.dwLowDateTime);
-		let mtime_ns = windows_filetime_to_unix_ns(i128::from(filetime));
+		// Bun's BigIntStats.ctimeNs exposes NTFS ChangeTime, not LastWriteTime.
+		// The snapshot must carry the same metadata generation the GC compares
+		// against, including after a rename leaves mtime and ctime distinct.
+		let basic = handle_basic_info(handle).ok_or("io_error")?;
+		let mtime_ns = windows_filetime_to_unix_ns(i128::from(basic.LastWriteTime));
+		let ctime_ns = windows_filetime_to_unix_ns(i128::from(basic.ChangeTime));
 		Ok(NativeDirectoryTreeEntry {
 			relative_path,
 			kind: kind.to_owned(),
@@ -19529,7 +19708,7 @@ mod platform {
 			nlink: information.nNumberOfLinks.to_string(),
 			size: size.to_string(),
 			mtime_ns: mtime_ns.to_string(),
-			ctime_ns: mtime_ns.to_string(),
+			ctime_ns: ctime_ns.to_string(),
 			sha256: if is_directory {
 				None
 			} else {
@@ -20416,6 +20595,60 @@ mod platform {
 			assert_eq!(result.code.as_deref(), Some("identity_mismatch"));
 			assert_eq!(fs::read(&destination).expect("read destination"), b"old bytes");
 			assert_eq!(fs::read(&staged).expect("read staged"), b"new bytes");
+		}
+
+		#[test]
+		fn tree_snapshot_records_actual_change_time_for_root_and_child() {
+			let temporary = TempDir::new();
+			let target = temporary.0.join("target");
+			let child = target.join("state.jsonl");
+			let away = temporary.0.join("away");
+			fs::create_dir(&target).expect("create snapshot target");
+			fs::write(&child, b"stable").expect("write snapshot child");
+			let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+			// Attribute and rename changes advance ChangeTime without touching
+			// LastWriteTime, so repeat until the child and root diverge from mtime.
+			while identity(&child).ctime_ns == Some(identity(&child).mtime_ns) {
+				assert!(std::time::Instant::now() < deadline, "child ChangeTime did not advance");
+				for readonly in [true, false] {
+					let mut permissions = fs::metadata(&child)
+						.expect("stat snapshot child")
+						.permissions();
+					permissions.set_readonly(readonly);
+					fs::set_permissions(&child, permissions).expect("toggle snapshot child readonly");
+				}
+				std::thread::sleep(std::time::Duration::from_millis(20));
+			}
+			while directory_identity(&target).ctime_ns == Some(directory_identity(&target).mtime_ns) {
+				assert!(std::time::Instant::now() < deadline, "root ChangeTime did not advance");
+				fs::rename(&target, &away).expect("rename root away");
+				fs::rename(&away, &target).expect("rename root back");
+				std::thread::sleep(std::time::Duration::from_millis(20));
+			}
+			let expected_root = directory_identity(&target);
+			let expected_child = identity(&child);
+			assert_ne!(expected_root.ctime_ns, Some(expected_root.mtime_ns));
+			assert_ne!(expected_child.ctime_ns, Some(expected_child.mtime_ns));
+			let snapshot = snapshot_directory_tree(&target)
+				.snapshot
+				.expect("snapshot stable metadata-divergent tree");
+			let root_entry = snapshot
+				.entries
+				.iter()
+				.find(|entry| entry.relative_path.is_empty())
+				.expect("root snapshot entry");
+			let child_entry = snapshot
+				.entries
+				.iter()
+				.find(|entry| entry.relative_path == "state.jsonl")
+				.expect("child snapshot entry");
+			assert_eq!(root_entry.mtime_ns, expected_root.mtime_ns.to_string());
+			assert_eq!(child_entry.mtime_ns, expected_child.mtime_ns.to_string());
+			assert_eq!(root_entry.ctime_ns, expected_root.ctime_ns.unwrap().to_string());
+			assert_eq!(child_entry.ctime_ns, expected_child.ctime_ns.unwrap().to_string());
+			let removed = exact_remove_directory_tree_with_mode(&target, &snapshot, None, false);
+			assert!(removed.ok, "stable tree removal failed: {:?}", removed.code);
+			assert!(!target.exists());
 		}
 	}
 }
@@ -24817,6 +25050,32 @@ mod pinned_lock_file_tests {
 		assert_eq!(metadata.len(), data.len() as u64);
 		assert_eq!(created, format!("{}:{}", metadata.dev(), metadata.ino()));
 		assert_eq!(fs::read(&path).expect("read lock record"), data);
+		let names: Vec<_> = fs::read_dir(&root.0)
+			.expect("list lock parent")
+			.map(|entry| entry.expect("read lock parent entry").file_name())
+			.collect();
+		assert_eq!(names, vec![std::ffi::OsString::from("scope.lock")]);
+	}
+
+	#[test]
+	fn failed_first_record_write_leaves_no_lock_or_private_staging_entry() {
+		let root = TempDir::new();
+		let path = root.0.join("failed.lock");
+		let (dev, ino) = parent_identity(&root.0);
+		let result = platform::create_pinned_lock_file_with_record_writer(
+			&path,
+			dev,
+			ino,
+			b"{\"attempt\":1}\n",
+			|_, _| Err(std::io::Error::other("injected first record failure")),
+		);
+		assert_eq!(result, Err("io_error".to_owned()));
+		assert!(!path.exists(), "failed first record must not publish an empty lock");
+		let entries: Vec<_> = fs::read_dir(&root.0)
+			.expect("list lock parent")
+			.map(|entry| entry.expect("read lock parent entry").file_name())
+			.collect();
+		assert!(entries.is_empty(), "private staging must be cleaned: {entries:?}");
 	}
 
 	#[test]
@@ -24883,6 +25142,12 @@ mod pinned_lock_file_tests {
 		assert_eq!(fs::read(&path).expect("read raced lock"), winning_data);
 		let metadata = fs::symlink_metadata(&path).expect("stat raced lock");
 		assert_eq!(identity, format!("{}:{}", metadata.dev(), metadata.ino()));
+		let mut names: Vec<_> = fs::read_dir(&root.0)
+			.expect("list raced lock parent")
+			.map(|entry| entry.expect("read raced lock entry").file_name())
+			.collect();
+		names.sort();
+		assert_eq!(names, vec![std::ffi::OsString::from("race.lock")]);
 	}
 
 	#[test]
@@ -25156,12 +25421,14 @@ fn validate_pinned_lock_data(data: &[u8]) -> Result<(), &'static str> {
 }
 
 /// Create an exclusive owner-only `.lock` file relative to the pinned parent
-/// directory, durably write `data` through the creation handle before it
-/// closes, and return `"exists"` for an existing entry or `"dev:ino"` for the
-/// newly created file.
+/// directory. The complete record is written and synced through an owner-only
+/// private staging handle, then published at the `.lock` name with atomic
+/// no-replace semantics. Return `"exists"` for an existing entry or
+/// `"dev:ino"` for the newly published file.
 ///
-/// The initial lease record must contain 1..=4096 bytes. Never unlink an
-/// uncertain write by name: a successor may already occupy that name.
+/// The initial lease record must contain 1..=4096 bytes. A failed record write
+/// removes only the verified private staging inode, never an existing or
+/// replacement `.lock` entry.
 #[napi]
 pub fn create_pinned_lock_file(
 	path: String,

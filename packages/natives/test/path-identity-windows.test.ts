@@ -9,6 +9,7 @@ import * as path from "node:path";
 import {
 	applyOwnerOnlyPathSecurity,
 	canonicalExistingDirectoryIdentity,
+	createPinnedLockFile,
 	directoryCaseSensitive,
 	exactRemoveDirectoryTree,
 	exactReplacePath,
@@ -82,6 +83,37 @@ describe("directory case sensitivity API", () => {
 
 	it.skipIf(process.platform === "win32")("preserves text off Windows", () => {
 		expect(windowsOrdinalCaseFold("İ")).toBe("İ");
+	});
+});
+
+describe.skipIf(process.platform === "win32")("Unix pinned lock custody proof", () => {
+	it("keeps the existing lock record as the custody proof when publication is contended", async () => {
+		const root = await temporaryDirectory();
+		const lock = path.join(root, "scope.lock");
+		const existing = '{"attemptId":"winner"}\n';
+		await fs.writeFile(lock, existing);
+		await fs.chmod(lock, 0o600);
+		const before = await fs.stat(lock, { bigint: true });
+		const parent = await fs.stat(root, { bigint: true });
+
+		expect(
+			createPinnedLockFile(
+				lock,
+				parent.dev.toString(),
+				parent.ino.toString(),
+				Buffer.from('{"attemptId":"loser"}\n'),
+			),
+		).toBe("exists");
+
+		const after = await fs.stat(lock, { bigint: true });
+		expect({ dev: after.dev, ino: after.ino, mode: after.mode, size: after.size }).toEqual({
+			dev: before.dev,
+			ino: before.ino,
+			mode: before.mode,
+			size: before.size,
+		});
+		expect(await fs.readFile(lock, "utf8")).toBe(existing);
+		expect(await fs.readdir(root)).toEqual(["scope.lock"]);
 	});
 });
 
@@ -1658,6 +1690,62 @@ setTimeout(() => { try { fs.closeSync(fd); } catch {} process.exit(0); }, Number
 		expect(exactRemoveDirectoryTree(detached, snapshot.snapshot)).toEqual({ ok: true });
 		expect(
 			await fs.stat(detached).then(
+				() => true,
+				() => false,
+			),
+		).toBe(false);
+	});
+	it("records an actual ChangeTime custody proof for a stable tree with a divergent child", async () => {
+		const parent = await temporaryDirectory();
+		const tree = path.join(parent, "tree");
+		const child = path.join(tree, "child");
+		const file = path.join(child, "state.jsonl");
+		await fs.mkdir(child, { recursive: true });
+		await fs.writeFile(file, "stable artifacts");
+		const renameUntilDistinct = async (target: string, away: string) => {
+			const deadline = Date.now() + 5000;
+			let stat = await fs.stat(target, { bigint: true });
+			while (stat.ctimeNs === stat.mtimeNs) {
+				if (Date.now() > deadline) throw new Error(`ChangeTime did not diverge for ${target}`);
+				await fs.rename(target, away);
+				await fs.rename(away, target);
+				await new Promise(resolve => setTimeout(resolve, 20));
+				stat = await fs.stat(target, { bigint: true });
+			}
+			return stat;
+		};
+		let fileStat = await fs.stat(file, { bigint: true });
+		const fileDeadline = Date.now() + 5000;
+		while (fileStat.ctimeNs === fileStat.mtimeNs) {
+			if (Date.now() > fileDeadline) throw new Error(`ChangeTime did not diverge for ${file}`);
+			await fs.chmod(file, 0o444);
+			await fs.chmod(file, 0o644);
+			await new Promise(resolve => setTimeout(resolve, 20));
+			fileStat = await fs.stat(file, { bigint: true });
+		}
+		const childStat = await renameUntilDistinct(child, path.join(parent, "child-away"));
+		const rootStat = await renameUntilDistinct(tree, path.join(parent, "tree-away"));
+		expect(fileStat.ctimeNs).not.toBe(fileStat.mtimeNs);
+		expect(childStat.ctimeNs).not.toBe(childStat.mtimeNs);
+		expect(rootStat.ctimeNs).not.toBe(rootStat.mtimeNs);
+
+		const snapshot = snapshotDirectoryTree(tree);
+		if (!snapshot.ok || !snapshot.snapshot) throw new Error(`snapshot failed: ${snapshot.code}`);
+		const rootEntry = snapshot.snapshot.entries.find(entry => entry.relativePath === "");
+		const childEntry = snapshot.snapshot.entries.find(entry => entry.relativePath === "child");
+		const fileEntry = snapshot.snapshot.entries.find(entry => entry.relativePath === "child/state.jsonl");
+		if (!rootEntry || !childEntry || !fileEntry) throw new Error("missing snapshot entries");
+		// Bun exposes NTFS ChangeTime as ctimeNs; GC compares these values against
+		// its native tree snapshot before deleting a stable tree.
+		expect(rootEntry.ctimeNs).toBe(rootStat.ctimeNs.toString());
+		expect(rootEntry.mtimeNs).toBe(rootStat.mtimeNs.toString());
+		expect(childEntry.ctimeNs).toBe(childStat.ctimeNs.toString());
+		expect(childEntry.mtimeNs).toBe(childStat.mtimeNs.toString());
+		expect(fileEntry.ctimeNs).toBe(fileStat.ctimeNs.toString());
+		expect(fileEntry.mtimeNs).toBe(fileStat.mtimeNs.toString());
+		expect(exactRemoveDirectoryTree(tree, snapshot.snapshot)).toEqual({ ok: true });
+		expect(
+			await fs.stat(tree).then(
 				() => true,
 				() => false,
 			),
