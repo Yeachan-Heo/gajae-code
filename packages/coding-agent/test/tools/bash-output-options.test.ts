@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
-import * as fs from "node:fs";
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolContext } from "@gajae-code/agent-core";
@@ -239,7 +239,7 @@ describe("bash output option", () => {
 	let manager: AsyncJobManager | undefined;
 
 	beforeEach(async () => {
-		dir = fs.mkdtempSync(path.join(os.tmpdir(), "bash-output-options-"));
+		dir = await fs.mkdtemp(path.join(os.tmpdir(), "bash-output-options-"));
 		resetSettingsForTest();
 		await Settings.init({ inMemory: true, cwd: dir });
 		settings = Settings.isolated({ "async.enabled": false, "bash.autoBackground.enabled": false });
@@ -250,7 +250,7 @@ describe("bash output option", () => {
 		manager = undefined;
 		await disposeAllShellSessions();
 		resetSettingsForTest();
-		fs.rmSync(dir, { recursive: true, force: true });
+		await fs.rm(dir, { recursive: true, force: true });
 	});
 
 	function createTool(managed = false): BashTool {
