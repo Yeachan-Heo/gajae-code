@@ -963,10 +963,6 @@ function pendingWorkInvalid(): Error {
 	return new Error("managed_replace_cleanup_receipt_invalid");
 }
 
-function simulatedForeignPlatform(): boolean {
-	return process.platform !== os.platform();
-}
-
 function lstatMaybeSync(pathname: string): fs.Stats | undefined {
 	try {
 		return fs.lstatSync(pathname);
@@ -1173,9 +1169,6 @@ function ensurePendingWorkKeyDirectory(
 	const rootStat = lstatMaybeSync(markerRoot);
 	if (rootStat) {
 		if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw pendingWorkInvalid();
-	} else if (simulatedForeignPlatform()) {
-		fs.mkdirSync(markerRoot, { mode: 0o700 });
-		fsyncDirectory(root.canonicalPath);
 	} else {
 		ensureManagedDirectory(markerRoot, root, policy);
 		fsyncDirectory(root.canonicalPath);
@@ -1184,9 +1177,6 @@ function ensurePendingWorkKeyDirectory(
 	const keyStat = lstatMaybeSync(keyDir);
 	if (keyStat) {
 		if (!keyStat.isDirectory() || keyStat.isSymbolicLink()) throw pendingWorkInvalid();
-	} else if (simulatedForeignPlatform()) {
-		fs.mkdirSync(keyDir, { mode: 0o700 });
-		fsyncDirectory(markerRoot);
 	} else {
 		ensureManagedDirectory(keyDir, root, policy);
 		fsyncDirectory(markerRoot);
@@ -1243,12 +1233,11 @@ function registerPendingWorkMarker(input: {
 			);
 			let staged: ManagedFileSnapshot["identity"];
 			try {
-				if (simulatedForeignPlatform()) fs.fchmodSync(fd, 0o600);
-				else secureFileDescriptor(tempPath, fd, "apply");
+				secureFileDescriptor(tempPath, fd, "apply");
 				let offset = 0;
 				while (offset < bytes.byteLength) offset += fs.writeSync(fd, bytes, offset, bytes.byteLength - offset);
 				fs.fsyncSync(fd);
-				if (!simulatedForeignPlatform()) secureFileDescriptor(tempPath, fd, "verify");
+				secureFileDescriptor(tempPath, fd, "verify");
 				staged = identity(fs.fstatSync(fd, { bigint: true }), digest);
 			} finally {
 				fs.closeSync(fd);
@@ -4242,9 +4231,15 @@ export class ManagedSessionDescendantStore {
 		} finally {
 			directory.closeSync();
 		}
+		// Schedule the remnant reaper before throwing the receipt-limit error. The
+		// reaper is the only thing that can bring a saturated scope back under the
+		// bound, so scheduling after the throw left recovery unreachable exactly when
+		// it was needed: a scope over the limit failed every mutation forever and
+		// could never reclaim the inert remnants blocking eviction. Reaping is
+		// asynchronous and never fails the triggering mutation.
+		if (reapCandidates.length > 0) this.#scheduleRemnantReap([...reapCandidates, ...pendingSlotNames]);
 		if (examined > REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT)
 			throw new Error("managed_replace_cleanup_receipt_limit_exceeded");
-		if (reapCandidates.length > 0) this.#scheduleRemnantReap([...reapCandidates, ...pendingSlotNames]);
 		if (!markerAuthority) {
 			for (const name of receiptNames) this.#reconcileRootReplacementReceipt(name);
 			return;

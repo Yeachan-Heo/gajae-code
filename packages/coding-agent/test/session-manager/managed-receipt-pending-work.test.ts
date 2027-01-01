@@ -85,6 +85,15 @@ function openStore(targetRoot: string, baseDir: string): ManagedSessionDescendan
 	return new ManagedSessionDescendantStore(managedDirectoryRoot(targetRoot), baseDir);
 }
 
+async function waitFor(predicate: () => boolean, timeoutMs = 10_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (predicate()) return;
+		await Bun.sleep(20);
+	}
+	throw new Error("waitFor timed out");
+}
+
 function markerFiles(targetRoot: string): string[] {
 	const pendingRoot = path.join(targetRoot, ".gjc-pending-work");
 	if (!fs.existsSync(pendingRoot)) return [];
@@ -662,7 +671,7 @@ describe("pending-work bounded root accounting", () => {
 		}, 120_000);
 	}
 
-	it("still rejects unbounded receipt growth during cold migration", () => {
+	it("still rejects unbounded receipt growth during cold migration while scheduling remnant reaping", async () => {
 		const scope = createScope(root);
 		for (let index = 0; index < 50_001; index++) {
 			fs.closeSync(
@@ -673,12 +682,18 @@ describe("pending-work bounded root accounting", () => {
 				),
 			);
 		}
+		const remnant = path.join(scope, ".gjc-exact-unlink-placeholder-over-limit");
+		fs.writeFileSync(remnant, "", { mode: 0o600 });
+		const aged = new Date(Date.now() - 60 * 60 * 1000);
+		fs.utimesSync(remnant, aged, aged);
 		fs.writeFileSync(path.join(scope, "session.jsonl"), "predecessor\n", { mode: 0o600 });
 		const store = openStore(root, scope);
 		try {
 			expect(() => store.replaceSync("session.jsonl", Buffer.from("blocked\n"))).toThrow(
 				"managed_replace_cleanup_receipt_limit_exceeded",
 			);
+			// Reaping was scheduled before the limit throw, so a saturated scope drains instead of staying wedged.
+			await waitFor(() => !fs.existsSync(remnant));
 			expect(fs.readFileSync(path.join(scope, "session.jsonl"), "utf8")).toBe("predecessor\n");
 		} finally {
 			store.close();
