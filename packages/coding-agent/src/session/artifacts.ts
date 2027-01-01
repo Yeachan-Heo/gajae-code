@@ -540,15 +540,27 @@ export class ArtifactManager {
 			parsed.kind === "named" &&
 			(expected === undefined || parsed.filename === expected) &&
 			(unless === undefined || parsed.filename !== unless);
+		let directoryFd: number | undefined;
 		try {
 			if (this.#store?.hasRetainedAuthority()) {
-				const current = this.#store.readExpected(claimName);
-				if (!current || current.bytes.byteLength === 0) return;
-				if (!matches(parseArtifactClaimBytes(current.bytes, id))) return;
-				this.#store.replaceSync(claimName, new Uint8Array());
-				return;
+				try {
+					const current = this.#store.readExpected(claimName);
+					if (!current || current.bytes.byteLength === 0) return;
+					if (!matches(parseArtifactClaimBytes(current.bytes, id))) return;
+					this.#store.replaceSync(claimName, new Uint8Array());
+					return;
+				} catch {
+					// Fall through to direct in-place demotion when replacement fails.
+				}
 			}
-			const claimPath = path.join(this.#dir, claimName);
+			let claimPath = path.join(this.#dir, claimName);
+			if (Buffer.byteLength(claimPath, "utf8") >= FILESYSTEM_PATH_MAX_BYTES) {
+				if (process.platform === "win32") return;
+				const fdRoot = process.platform === "linux" ? "/proc/self/fd" : "/dev/fd";
+				const { O_RDONLY, O_DIRECTORY } = fsSync.constants;
+				directoryFd = fsSync.openSync(this.#dir, O_RDONLY | (O_DIRECTORY ?? 0));
+				claimPath = path.join(fdRoot, String(directoryFd), claimName);
+			}
 			const stat = fsSync.lstatSync(claimPath, { bigint: true, throwIfNoEntry: false });
 			if (
 				!stat?.isFile() ||
@@ -558,7 +570,16 @@ export class ArtifactManager {
 			)
 				return;
 			const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fsSync.constants;
-			const fd = fsSync.openSync(claimPath, O_RDONLY | (O_NOFOLLOW ?? 0) | (O_NONBLOCK ?? 0));
+			const readFlags = O_RDONLY | (O_NOFOLLOW ?? 0) | (O_NONBLOCK ?? 0);
+			let fd: number;
+			try {
+				fd = fsSync.openSync(claimPath, readFlags);
+			} catch (error) {
+				const code = (error as NodeJS.ErrnoException | undefined)?.code;
+				if (code !== "EACCES" && code !== "EPERM") throw error;
+				fsSync.chmodSync(claimPath, Number(stat.mode & 0o777n) | 0o600);
+				fd = fsSync.openSync(claimPath, readFlags);
+			}
 			let bytes: Buffer;
 			try {
 				const before = fsSync.fstatSync(fd, { bigint: true });
@@ -574,9 +595,19 @@ export class ArtifactManager {
 				fsSync.closeSync(fd);
 			}
 			if (!matches(parseArtifactClaimBytes(bytes, id))) return;
-			writeExplicitOwnerOnlyTextSync(claimPath, "");
+			const writeEmpty = () => writeExplicitOwnerOnlyTextSync(claimPath, "");
+			try {
+				writeEmpty();
+			} catch (error) {
+				const code = (error as NodeJS.ErrnoException | undefined)?.code;
+				if (code !== "EACCES" && code !== "EPERM") throw error;
+				fsSync.chmodSync(claimPath, Number(stat.mode & 0o777n) | 0o600);
+				writeEmpty();
+			}
 		} catch {
 			// Preserve the original publication failure.
+		} finally {
+			if (directoryFd !== undefined) fsSync.closeSync(directoryFd);
 		}
 	}
 

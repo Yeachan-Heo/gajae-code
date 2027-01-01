@@ -1683,6 +1683,27 @@ describe("named-claim artifact lookup", () => {
 		}
 	});
 
+	it("clears a read-only claim before a named write adds a duplicate", async () => {
+		for (const targetKind of ["plain", "store", "pathbacked"] as const) {
+			const previous = ManagedSessionStorageTestHooks.forcePathBacked;
+			if (targetKind === "pathbacked") ManagedSessionStorageTestHooks.forcePathBacked = true;
+			try {
+				const { store, dir } = await openRoot(0);
+				const manager = new ArtifactManager(targetKind === "plain" ? dir : store);
+				await manager.save("one", "read");
+				const claimPath = path.join(dir, ".artifact-id-0");
+				fsSync.chmodSync(claimPath, 0o400);
+				await manager.replaceNamed("0.other.log", "two");
+				expect(fsSync.readFileSync(claimPath)).toEqual(Buffer.alloc(0));
+				expect(await fsp.readFile(path.join(dir, "0.other.log"), "utf8")).toBe("two");
+				await expect(manager.exists("0")).rejects.toThrow("artifact://0 ambiguous id");
+			} finally {
+				if (previous === undefined) delete ManagedSessionStorageTestHooks.forcePathBacked;
+				else ManagedSessionStorageTestHooks.forcePathBacked = previous;
+			}
+		}
+	});
+
 	it("leaves an empty claim when a plain staging filename exceeds NAME_MAX", async () => {
 		const toolType = "a".repeat(204);
 		expect(Buffer.byteLength(`0.${toolType}.log`)).toBe(210);
