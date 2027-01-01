@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
@@ -39,13 +40,13 @@ function chain(entries: string[], origin = "model_selection"): ConfiguredModelCh
 	};
 }
 
-function findSidecarCommit(rootDir: string): string | undefined {
+async function findSidecarCommit(rootDir: string): Promise<string | undefined> {
 	const stack = [rootDir];
 	while (stack.length > 0) {
 		const dir = stack.pop()!;
 		let entries: fs.Dirent[];
 		try {
-			entries = fs.readdirSync(dir, { withFileTypes: true });
+			entries = await fsPromises.readdir(dir, { withFileTypes: true });
 		} catch {
 			continue;
 		}
@@ -761,7 +762,7 @@ describe("SessionManager configured model chain persistence", () => {
 				await initial.close();
 			}
 
-			const markerPath = findSidecarCommit(root);
+			const markerPath = await findSidecarCommit(root);
 			if (!markerPath) throw new Error("Expected a sidecar commit marker");
 			const marker = JSON.parse(await Bun.file(markerPath).text());
 			expect(marker.providerStateKeyVersion).toBe(2);
