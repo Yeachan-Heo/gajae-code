@@ -31,6 +31,7 @@ import {
 	type LookupClaimRead,
 	type LookupRootStamp,
 	MAX_ARTIFACT_CLAIM_BYTES,
+	MAX_ARTIFACT_FILENAME_BYTES,
 	type ParsedArtifactClaim,
 	parseArtifactClaimBytes,
 	resolveArtifactById,
@@ -98,10 +99,14 @@ function isSafeFilename(filename: string): boolean {
 }
 
 const ARTIFACT_CLAIM_PREFIX = ".artifact-id-";
-const MAX_CLAIM_FILENAME_BYTES = 255;
+// publishManagedFileNoReplace stages a plain leaf as `.${basename}.${uuid}.staging`.
+const PLAIN_PUBLICATION_STAGING_FILENAME_EXTRA_BYTES = 1 + 1 + 36 + ".staging".length;
+// Managed store publication creates `.gjc-publish-${pid}-${uuid}` beside the leaf.
+const STORE_PUBLICATION_TEMPORARY_BASENAME_BYTES = ".gjc-publish-".length + String(process.pid).length + 1 + 36;
+const FILESYSTEM_PATH_MAX_BYTES = process.platform === "win32" ? 260 : process.platform === "darwin" ? 1024 : 4096;
 
 function claimFilenameTooLong(id: string): boolean {
-	return Buffer.byteLength(`${ARTIFACT_CLAIM_PREFIX}${id}`, "utf8") > MAX_CLAIM_FILENAME_BYTES;
+	return Buffer.byteLength(`${ARTIFACT_CLAIM_PREFIX}${id}`, "utf8") > MAX_ARTIFACT_FILENAME_BYTES;
 }
 
 function observedAllocationId(name: string): number | null {
@@ -465,11 +470,31 @@ export class ArtifactManager {
 					})
 				)
 					return true;
-			} catch {
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException | undefined)?.code === "ENAMETOOLONG")
+					return this.#directoryNamesContain(this.#outOfRangeNames);
 				return true;
 			}
 		}
 		return false;
+	}
+
+	#directoryNamesContain(names: readonly string[]): boolean {
+		const wanted = new Set(names);
+		let directory: fsSync.Dir;
+		try {
+			directory = fsSync.opendirSync(this.#dir);
+		} catch {
+			return true;
+		}
+		try {
+			for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
+				if (wanted.has(entry.name)) return true;
+			}
+			return false;
+		} finally {
+			directory.closeSync();
+		}
 	}
 
 	#refreshExistingIds(): Promise<void> {
@@ -489,9 +514,82 @@ export class ArtifactManager {
 		return `.artifact-id-${id}`;
 	}
 
+	#maxClaimContentBytes(): number {
+		const pathLimit = FILESYSTEM_PATH_MAX_BYTES - 1;
+		const directoryBytes = Buffer.byteLength(this.#dir, "utf8");
+		if (this.#store?.hasRetainedAuthority()) {
+			if (directoryBytes + 1 + STORE_PUBLICATION_TEMPORARY_BASENAME_BYTES > pathLimit) return 0;
+			return Math.max(0, Math.min(MAX_ARTIFACT_FILENAME_BYTES, pathLimit - directoryBytes - 1));
+		}
+		return Math.max(
+			0,
+			Math.min(
+				MAX_ARTIFACT_FILENAME_BYTES - PLAIN_PUBLICATION_STAGING_FILENAME_EXTRA_BYTES,
+				pathLimit - directoryBytes - 1 - PLAIN_PUBLICATION_STAGING_FILENAME_EXTRA_BYTES,
+			),
+		);
+	}
+
+	#claimContent(content: string | undefined): string {
+		return content !== undefined && Buffer.byteLength(content, "utf8") <= this.#maxClaimContentBytes() ? content : "";
+	}
+
+	#demoteClaimToEmpty(id: string, expected?: string, unless?: string): void {
+		const claimName = `${ARTIFACT_CLAIM_PREFIX}${id}`;
+		const matches = (parsed: ParsedArtifactClaim): boolean =>
+			parsed.kind === "named" &&
+			(expected === undefined || parsed.filename === expected) &&
+			(unless === undefined || parsed.filename !== unless);
+		try {
+			if (this.#store?.hasRetainedAuthority()) {
+				const current = this.#store.readExpected(claimName);
+				if (!current || current.bytes.byteLength === 0) return;
+				if (!matches(parseArtifactClaimBytes(current.bytes, id))) return;
+				this.#store.replaceSync(claimName, new Uint8Array());
+				return;
+			}
+			const claimPath = path.join(this.#dir, claimName);
+			const stat = fsSync.lstatSync(claimPath, { bigint: true, throwIfNoEntry: false });
+			if (
+				!stat?.isFile() ||
+				stat.isSymbolicLink() ||
+				stat.size === 0n ||
+				stat.size > BigInt(MAX_ARTIFACT_CLAIM_BYTES)
+			)
+				return;
+			const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fsSync.constants;
+			const fd = fsSync.openSync(claimPath, O_RDONLY | (O_NOFOLLOW ?? 0) | (O_NONBLOCK ?? 0));
+			let bytes: Buffer;
+			try {
+				const before = fsSync.fstatSync(fd, { bigint: true });
+				if (!before.isFile() || before.nlink !== 1n || before.size !== stat.size) return;
+				bytes = Buffer.alloc(Number(before.size));
+				let offset = 0;
+				while (offset < bytes.byteLength) {
+					const count = fsSync.readSync(fd, bytes, offset, bytes.byteLength - offset, offset);
+					if (count === 0) return;
+					offset += count;
+				}
+			} finally {
+				fsSync.closeSync(fd);
+			}
+			if (!matches(parseArtifactClaimBytes(bytes, id))) return;
+			writeExplicitOwnerOnlyTextSync(claimPath, "");
+		} catch {
+			// Preserve the original publication failure.
+		}
+	}
+
+	#demoteClaimForNamedArtifact(filename: string): void {
+		if (this.#isNamespaceScoped()) return;
+		const id = artifactFileId(filename);
+		if (id !== undefined) this.#demoteClaimToEmpty(id, undefined, filename);
+	}
+
 	#claimFilenameForToolType(id: number, toolType: string): string | undefined {
 		try {
-			return this.#filename(String(id), toolType);
+			const filename = this.#filename(String(id), toolType);
+			return Buffer.byteLength(filename, "utf8") <= this.#maxClaimContentBytes() ? filename : undefined;
 		} catch {
 			return undefined;
 		}
@@ -522,21 +620,27 @@ export class ArtifactManager {
 		let conflicts = 0;
 		for (let attempt = 0; attempt < MAX_ID_CLAIM_ATTEMPTS; attempt++) {
 			const start = this.#takeCandidateBlock(count);
+			const publishedInAttempt: Array<{ id: string; content: string }> = [];
 			try {
 				// Claims are permanent, including a partial prefix on conflict or failure.
 				for (let offset = 0; offset < count; offset++) {
-					const candidateId = start + offset;
-					assertOwner?.();
-					await this.#publish(
-						contentFor?.(candidateId, offset) ?? "",
-						this.#claimFilename(candidateId),
-						assertOwner,
-					);
-					assertOwner?.();
-					this.#assertNamespace();
+					const candidateId = String(start + offset);
+					const content = this.#claimContent(contentFor?.(start + offset, offset));
+					try {
+						assertOwner?.();
+						await this.#publish(content, this.#claimFilename(start + offset), assertOwner);
+						assertOwner?.();
+						this.#assertNamespace();
+					} catch (error) {
+						if (!(error instanceof Error) || error.message !== "destination_conflict")
+							this.#demoteClaimToEmpty(candidateId, content);
+						throw error;
+					}
+					publishedInAttempt.push({ id: candidateId, content });
 				}
 				return start;
 			} catch (error) {
+				for (const claim of publishedInAttempt) this.#demoteClaimToEmpty(claim.id, claim.content);
 				if (!(error instanceof Error) || error.message !== "destination_conflict") throw error;
 				// Move past a small peer collision without listing; refresh only after
 				// sustained conflict shows the peer advanced far ahead.
@@ -644,6 +748,7 @@ export class ArtifactManager {
 		await this.#ensureDir([filename]);
 		this.#assertNamespace();
 		this.#notePreOwnMutation();
+		this.#demoteClaimForNamedArtifact(filename);
 		if (this.#store) await this.#store.replace(filename, Buffer.from(content, "utf8"));
 		else if (this.#issuedPathRoot) this.#replaceAttemptBytes(filename, Buffer.from(content, "utf8"));
 		else {
@@ -668,6 +773,7 @@ export class ArtifactManager {
 		await this.#ensureDir([filename]);
 		this.#assertNamespace();
 		this.#notePreOwnMutation();
+		this.#demoteClaimForNamedArtifact(filename);
 		if (this.#store) await this.#store.replace(filename, bytes);
 		else if (this.#issuedPathRoot) this.#replaceAttemptBytes(filename, bytes);
 		else {
@@ -822,6 +928,7 @@ export class ArtifactManager {
 		await this.#ensureDir([filename]);
 		this.#assertNamespace();
 		this.#notePreOwnMutation();
+		this.#demoteClaimForNamedArtifact(filename);
 		const id = /^(\d+)\.[a-zA-Z0-9_-]+\.log$/.exec(filename)?.[1];
 		const proof =
 			id && this.#stagingParent && this.#allocatedIds.has(id)
@@ -1113,19 +1220,24 @@ export class ArtifactManager {
 
 	/** Publish without yielding after the session's final lifecycle check. */
 	publishAllocatedSync(id: string, toolType: string, input: Uint8Array): void {
-		const bytes = this.#publicationBytes(input);
 		using _write = this.#beginWrite();
 		this.#assertNamespace();
-		if (!this.#isNamespaceScoped()) checkLegacyArtifactWriterSync(this.#dir, !!this.#store);
-		if (!this.#allocatedIds.has(id)) throw new Error("unmapped_staged_artifact");
-		const filename = this.#filename(id, toolType);
-		this.#trackNamespaceToolType(id, toolType, true);
-		this.#notePreOwnMutation();
-		this.#publishBytesSync(bytes, filename);
-		this.#reserveOwnArtifactId(filename);
-		this.#noteOwnRawPayload(filename);
-		this.#noteOwnMutation();
-		if (this.#stagingParent) this.#savedFiles.set(filename, { size: bytes.byteLength, digest: sha256(bytes) });
+		const allocated = this.#allocatedIds.has(id);
+		try {
+			const bytes = this.#publicationBytes(input);
+			if (!this.#isNamespaceScoped()) checkLegacyArtifactWriterSync(this.#dir, !!this.#store);
+			if (!allocated) throw new Error("unmapped_staged_artifact");
+			const filename = this.#filename(id, toolType);
+			this.#trackNamespaceToolType(id, toolType, true);
+			this.#notePreOwnMutation();
+			this.#publishBytesSync(bytes, filename);
+			this.#reserveOwnArtifactId(filename);
+			this.#noteOwnMutation();
+			if (this.#stagingParent) this.#savedFiles.set(filename, { size: bytes.byteLength, digest: sha256(bytes) });
+		} catch (error) {
+			if (allocated) this.#demoteClaimToEmpty(id);
+			throw error;
+		}
 	}
 
 	/**
@@ -1835,10 +1947,10 @@ export class ArtifactManager {
 		if (options.persist === false) return { outcome: "unavailable", diagnostic: "artifact persistence disabled" };
 		if (bytes.byteLength > maxBytes) return { outcome: "incomplete", bytes: bytes.byteLength, maxBytes };
 		let published: AttemptPublication | undefined;
+		let id: string | undefined;
 		try {
 			using _write = this.#beginWrite();
 			const toolType = options.toolType ?? "evicted";
-			let id: string;
 			if (this.#isNamespaceScoped()) {
 				await this.#ensureDir();
 				this.#assertNamespace();
@@ -1884,6 +1996,7 @@ export class ArtifactManager {
 			};
 		} catch (error) {
 			if (published) await this.#rollbackPublication(published.filename, published.identity);
+			if (id !== undefined) this.#demoteClaimToEmpty(id);
 			return { outcome: "failed", diagnostic: error instanceof Error ? error.message : String(error) };
 		}
 	}
