@@ -704,11 +704,16 @@ async function readHostRecoveredHumanMarker(
 	return best ? { state: "unverifiable", marker: best.marker } : { state: "absent" };
 }
 
-async function readHostRecoveredStoppedHistoryFence(
+interface HostStoppedHistoryMarker {
+	marker: StoppedHistoryMarker;
+	mtimeMs: number;
+}
+
+async function readHostRecoveredStoppedHistoryMarkers(
 	cwd: string,
 	sessionId: string,
-): Promise<MarkerVerification<StoppedHistoryMarker>> {
-	let best: { marker: StoppedHistoryMarker; mtimeMs: number } | undefined;
+): Promise<HostStoppedHistoryMarker[]> {
+	const markers: HostStoppedHistoryMarker[] = [];
 	for (const { parts, mtimeMs } of await readHostRecoveredReceiptPayloads(STOPPED_HISTORY_DOMAIN, cwd, sessionId)) {
 		if (parts[0] !== "stopped-history" || parts.length < 4 || parts.length > 5) continue;
 		const state = parts[3];
@@ -726,9 +731,18 @@ async function readHostRecoveredStoppedHistoryFence(
 		} else {
 			marker = { state };
 		}
-		if (!best || mtimeMs >= best.mtimeMs) best = { marker, mtimeMs };
+		markers.push({ marker, mtimeMs });
 	}
-	return best ? { state: "unverifiable", marker: best.marker } : { state: "absent" };
+	return markers;
+}
+
+async function readHostRecoveredHumanStopGenerations(cwd: string, sessionId: string): Promise<string[]> {
+	const generations: string[] = [];
+	for (const { parts } of await readHostRecoveredReceiptPayloads(HUMAN_CANCELLATION_DOMAIN, cwd, sessionId)) {
+		if (parts[0] !== "human-cancellation" || parts.length < 5 || parts.length > 6) continue;
+		if (parts.length === 6 && typeof parts[5] === "string" && parts[5].length > 0) generations.push(parts[5]);
+	}
+	return generations;
 }
 
 async function readWorkspaceHumanMarker(
@@ -966,13 +980,47 @@ async function readWorkspaceStoppedHistoryFence(
 	);
 }
 
+function stoppedHistoryCovers(marker: StoppedHistoryMarker, generations: readonly string[]): boolean {
+	const recorded = new Set(marker.stopGenerations ?? []);
+	return generations.every(generation => recorded.has(generation));
+}
+
 async function readAuthenticatedStoppedHistoryFence(
 	cwd: string,
 	sessionId: string,
 ): Promise<MarkerVerification<StoppedHistoryMarker>> {
 	const workspace = await readWorkspaceStoppedHistoryFence(cwd, sessionId);
 	if (workspace.state !== "absent") return workspace;
-	return await readHostRecoveredStoppedHistoryFence(cwd, sessionId);
+	// With the workspace marker missing, reconcile every published host receipt by
+	// stop-generation coverage instead of trusting only the newest receipt.
+	const hostMarkers = await readHostRecoveredStoppedHistoryMarkers(cwd, sessionId);
+	if (hostMarkers.length === 0) return { state: "absent" };
+	const current = await readAuthenticatedStopGenerations(cwd, sessionId);
+	const required = current.generations;
+	const resumed = hostMarkers.filter(entry => entry.marker.state === "resumed");
+	const validResumed = resumed
+		.filter(entry => stoppedHistoryCovers(entry.marker, required))
+		.sort(
+			(a, b) =>
+				(b.marker.stopGenerations?.length ?? 0) - (a.marker.stopGenerations?.length ?? 0) || b.mtimeMs - a.mtimeMs,
+		)[0];
+	if (validResumed) return { state: "unverifiable", marker: validResumed.marker };
+	const stopped = hostMarkers.filter(entry => entry.marker.state === "stopped");
+	const validStopped = stopped
+		.filter(entry => stoppedHistoryCovers(entry.marker, required))
+		.sort((a, b) => (b.marker.stopGenerations?.length ?? 0) - (a.marker.stopGenerations?.length ?? 0))[0];
+	if (validStopped) return { state: "unverifiable", marker: validStopped.marker };
+	const stopGenerations = new Set<string>(required);
+	for (const entry of hostMarkers) {
+		for (const generation of entry.marker.stopGenerations ?? []) stopGenerations.add(generation);
+	}
+	if (stopGenerations.size === 0 && resumed.length > 0) {
+		return { state: "unverifiable", marker: resumed.sort((a, b) => b.mtimeMs - a.mtimeMs)[0]!.marker };
+	}
+	return {
+		state: "unverifiable",
+		marker: { state: "stopped", stopGenerations: [...stopGenerations].sort() },
+	};
 }
 
 /** Persistent distinction between a stopped transcript tail and work admitted after the stop. */
@@ -1004,6 +1052,11 @@ export async function readAuthenticatedStopGenerations(
 	if (human.state !== "absent") {
 		if (human.marker.stopGeneration !== undefined) generations.add(human.marker.stopGeneration);
 		else ungenerated = true;
+	}
+	for (const generation of await readHostRecoveredHumanStopGenerations(cwd, sessionId)) generations.add(generation);
+	for (const { marker } of await readHostRecoveredStoppedHistoryMarkers(cwd, sessionId)) {
+		if (marker.state !== "stopped") continue;
+		for (const generation of marker.stopGenerations ?? []) generations.add(generation);
 	}
 	const inline = await scanAuthenticatedInlineMarkers(cwd, sessionId);
 	for (const entry of inline.entries) {

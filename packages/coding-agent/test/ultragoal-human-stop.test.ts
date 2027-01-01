@@ -27,15 +27,19 @@ import { runNativeStateCommand } from "../src/gjc-runtime/state-runtime";
 import * as stateWriter from "../src/gjc-runtime/state-writer";
 import {
 	createHumanCancellationMarker,
+	createInlineGoalCancellationMarker,
+	createStoppedHistoryMarker,
 	hasPendingInlineGoalCancellation,
 	humanCancellationHoldsGoal,
 	humanCancellationPath,
 	inlineGoalCancellationEvidenceExists,
 	inlineGoalCancellationPath,
 	isUltragoalRunHeld,
+	markStoppedHistoryMarkerPublished,
 	readPublicationGeneration,
 	readStoppedHistoryMarker,
 	readStoppedHistoryState,
+	resumedHistorySupersededByStop,
 	stoppedHistoryFenceExists,
 	stoppedHistoryFencePath,
 	ultragoalStopFenceLockPath,
@@ -5844,5 +5848,106 @@ describe("human-authoritative Ultragoal stop", () => {
 		).rejects.toMatchObject({ code: "invalid_input" });
 		expect(h.session.getGoalModeState()?.goal.id).toBe(saved.goal.id);
 		expect(h.session.getGoalModeState()?.goal.status).toBe("active");
+	});
+
+	test("a replayed resumed workspace marker does not hide a newer published stopped-history receipt", async () => {
+		const previousConfigDir = process.env.GJC_CONFIG_DIR;
+		const previousAgentDir = process.env.GJC_CODING_AGENT_DIR;
+		const previousPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const agentDir = TempDir.createSync("@gjc-history-replay-agent-");
+		const cwd = TempDir.createSync("@gjc-history-replay-cwd-");
+		try {
+			await withTempHome(async () => {
+				delete process.env.GJC_CONFIG_DIR;
+				delete process.env.PI_CODING_AGENT_DIR;
+				process.env.GJC_CODING_AGENT_DIR = agentDir.path();
+				resetAgentDirFromEnvironment();
+				const root = cwd.path();
+				const sessionId = "history-replay-session";
+				const stoppedPath = stoppedHistoryFencePath(root, sessionId);
+				await fs.mkdir(path.dirname(stoppedPath), { recursive: true });
+				const writeWorkspace = (marker: unknown) => Bun.write(stoppedPath, `${JSON.stringify(marker)}\n`);
+				const writeInline = async (goalId: string, eventId: string) => {
+					const marker = await createInlineGoalCancellationMarker(root, sessionId, goalId, { eventId });
+					const file = inlineGoalCancellationPath(root, sessionId, goalId);
+					await fs.mkdir(path.dirname(file), { recursive: true });
+					await Bun.write(file, `${JSON.stringify(marker)}\n`);
+				};
+
+				const stopped1 = await createStoppedHistoryMarker(root, sessionId, "stopped", ["G1"]);
+				await writeWorkspace(stopped1);
+				await markStoppedHistoryMarkerPublished(root, sessionId, stopped1);
+				await writeInline("goal-1", "G1");
+				const resumed1 = await createStoppedHistoryMarker(root, sessionId, "resumed", ["G1"]);
+				await writeWorkspace(resumed1);
+				await markStoppedHistoryMarkerPublished(root, sessionId, resumed1);
+				const stopped2 = await createStoppedHistoryMarker(root, sessionId, "stopped", ["G1", "G2"]);
+				await writeWorkspace(stopped2);
+				await markStoppedHistoryMarkerPublished(root, sessionId, stopped2);
+				await writeInline("goal-2", "G2");
+
+				// Replay an older resumed marker and drop the newer workspace inline marker;
+				// the published newer stop receipt must still invalidate the resume.
+				await writeWorkspace(resumed1);
+				await fs.rm(inlineGoalCancellationPath(root, sessionId, "goal-2"));
+				expect(await readStoppedHistoryState(root, sessionId)).toBe("resumed");
+				expect(await resumedHistorySupersededByStop(root, sessionId)).toBe(true);
+
+				// A genuine resume after the latest stop still clears the fence even when the
+				// older stopped receipt remains published.
+				const resumed2 = await createStoppedHistoryMarker(root, sessionId, "resumed", ["G1", "G2"]);
+				await writeWorkspace(resumed2);
+				await markStoppedHistoryMarkerPublished(root, sessionId, resumed2);
+				expect(await readStoppedHistoryState(root, sessionId)).toBe("resumed");
+				expect(await resumedHistorySupersededByStop(root, sessionId)).toBe(false);
+			});
+		} finally {
+			if (previousConfigDir === undefined) delete process.env.GJC_CONFIG_DIR;
+			else process.env.GJC_CONFIG_DIR = previousConfigDir;
+			if (previousAgentDir === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+			else process.env.GJC_CODING_AGENT_DIR = previousAgentDir;
+			if (previousPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previousPiAgentDir;
+			resetAgentDirFromEnvironment();
+			agentDir.removeSync();
+			cwd.removeSync();
+		}
+	});
+
+	test("a genuine resume still wins when workspace markers are lost and receipts are superseded", async () => {
+		const previousConfigDir = process.env.GJC_CONFIG_DIR;
+		const previousAgentDir = process.env.GJC_CODING_AGENT_DIR;
+		const previousPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const agentDir = TempDir.createSync("@gjc-history-lost-agent-");
+		const cwd = TempDir.createSync("@gjc-history-lost-cwd-");
+		try {
+			await withTempHome(async () => {
+				delete process.env.GJC_CONFIG_DIR;
+				delete process.env.PI_CODING_AGENT_DIR;
+				process.env.GJC_CODING_AGENT_DIR = agentDir.path();
+				resetAgentDirFromEnvironment();
+				const root = cwd.path();
+				const sessionId = "history-lost-session";
+				const stoppedPath = stoppedHistoryFencePath(root, sessionId);
+				const stopped1 = await createStoppedHistoryMarker(root, sessionId, "stopped", ["G1"]);
+				await markStoppedHistoryMarkerPublished(root, sessionId, stopped1);
+				const resumed1 = await createStoppedHistoryMarker(root, sessionId, "resumed", ["G1"]);
+				await markStoppedHistoryMarkerPublished(root, sessionId, resumed1);
+				// No workspace marker exists; the only published resume superseded the stop receipt.
+				expect(await readStoppedHistoryState(root, sessionId)).toBe("resumed");
+				expect(await resumedHistorySupersededByStop(root, sessionId)).toBe(false);
+				expect(fsSync.existsSync(stoppedPath)).toBe(false);
+			});
+		} finally {
+			if (previousConfigDir === undefined) delete process.env.GJC_CONFIG_DIR;
+			else process.env.GJC_CONFIG_DIR = previousConfigDir;
+			if (previousAgentDir === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+			else process.env.GJC_CODING_AGENT_DIR = previousAgentDir;
+			if (previousPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previousPiAgentDir;
+			resetAgentDirFromEnvironment();
+			agentDir.removeSync();
+			cwd.removeSync();
+		}
 	});
 });
