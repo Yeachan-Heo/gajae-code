@@ -19161,6 +19161,22 @@ mod platform {
 		}
 	}
 
+	#[cfg(test)]
+	pub(super) fn windows_file_identity_for_test(path: &Path) -> String {
+		let handle = match open_exact(path, "file", FILE_READ_ATTRIBUTES) {
+			Ok(handle) => handle,
+			Err(result) => panic!("open identity file: {:?}", result.code),
+		};
+		let mut information: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+		// SAFETY: handle.target is a live file handle and information is writable
+		// output storage.
+		assert_ne!(unsafe { GetFileInformationByHandle(handle.target, &mut information) }, 0);
+		let dev = u64::from(information.dwVolumeSerialNumber);
+		let ino =
+			(u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow);
+		format!("{dev}:{ino}")
+	}
+
 	fn write_windows_pinned_lock_record(
 		file: &mut std::fs::File,
 		data: &[u8],
@@ -26497,7 +26513,7 @@ mod pinned_lock_file_windows_tests {
 		let metadata = fs::symlink_metadata(&path).expect("stat created lock");
 		assert!(metadata.is_file());
 		assert_eq!(metadata.len(), data.len() as u64);
-		assert_eq!(created, format!("{dev}:{ino}"));
+		assert_eq!(created, platform::windows_file_identity_for_test(&path));
 		assert_eq!(fs::read(&path).expect("read lock record"), data);
 		let verified = platform::verify_owner_only_path_security(&path, "file");
 		assert!(verified.ok, "lock ACL is not owner-only: {:?}", verified.code);

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.24.4] - 2027-01-01
+
+### Fixed
+
+- The native loader now installs the Tokio runtime only after a candidate addon passes version and capability validation. Rejecting a stale addon during fallback no longer leaves its runtime and Rayon pool alive alongside the accepted addon.
+
 ## [0.24.3] - 2026-12-30
 
 ### Fixed
