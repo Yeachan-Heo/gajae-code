@@ -8,6 +8,7 @@
 import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { $which } from "@gajae-code/utils/which";
 import { videoFileIdentity } from "./video";
 
@@ -139,6 +140,7 @@ export async function decodeMedia(
 	const formatWhitelist = name === "ffprobe" ? formats.ffprobe : formats.ffmpeg;
 	const options = ["-protocol_whitelist", source ? "fd" : "file", "-format_whitelist", formatWhitelist];
 	const child = Bun.spawn([binary, "-v", "error", ...options, ...args], {
+		env: projectSafeSpawnEnv(),
 		stdin: handle?.fd ?? input.fd,
 		stdout: "pipe",
 		stderr: "ignore",
