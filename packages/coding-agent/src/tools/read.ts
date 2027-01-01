@@ -24,6 +24,12 @@ import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import { getActiveSkills } from "../extensibility/skills";
 import { gillConfigProof, resolveGillConfig, resolveGillDecisionConfig } from "../gill/config";
 import { buildGillCallContext } from "../gill/context";
+import {
+	computeDeterministicLiteralMatches,
+	extractDeterministicLiteralRequest,
+	extractDeterministicSourcePaths,
+	formatDeterministicLiteralResult,
+} from "../gill/deterministic";
 import { isEnumerativeRequest, isExhaustiveRequest, isVerificationRequest } from "../gill/intent";
 import {
 	buildExactLogPreview,
@@ -3683,6 +3689,89 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					const collectEndExclusive =
 						rawSelector || isBareReceipt ? null : startLine + effectiveLimit + leadingContext + trailingContext;
 					const previewConfig = resolveGillConfig(this.session.settings);
+					if (
+						isBareReceipt &&
+						parsed.kind === "none" &&
+						!rawSelector &&
+						params.truncation === undefined &&
+						previewConfig !== undefined &&
+						previewConfig.exhaustiveEnabled
+					) {
+						let deterministicBranch: SessionEntry[] = [];
+						try {
+							deterministicBranch = _toolContext?.sessionManager?.getBranch() ?? [];
+						} catch {
+							deterministicBranch = [];
+						}
+						const deterministicContext = buildGillCallContext({
+							branch: deterministicBranch,
+							toolName: "read",
+							toolCallId: _toolCallId,
+							params,
+						});
+						const deterministicRequestText =
+							deterministicContext.recentTask.trim() || deterministicContext.task.trim();
+						const deterministicRequest = extractDeterministicLiteralRequest(deterministicRequestText);
+						if (deterministicRequest !== undefined && deterministicRequest.literal.length > 0) {
+							const namedPaths = extractDeterministicSourcePaths(deterministicRequestText);
+							let sourceMatches = namedPaths.length === 1;
+							if (sourceMatches) {
+								try {
+									sourceMatches = resolveReadPath(namedPaths[0]!, this.session.cwd) === absolutePath;
+								} catch {
+									sourceMatches = false;
+								}
+							}
+							if (sourceMatches && !activeOutputRedactionFailed()) {
+								try {
+									const rawBytes = await readFileBytesInsideActiveWorkspace(absolutePath);
+									let sourceText: string | undefined;
+									try {
+										sourceText = new TextDecoder("utf-8", { fatal: true }).decode(rawBytes);
+									} catch {
+										sourceText = undefined;
+									}
+									if (sourceText !== undefined) {
+										const redactor = activeOutputRedactor();
+										if (redactor) {
+											const masked = redactor(sourceText);
+											const countLines = (value: string) =>
+												value.length === 0
+													? 0
+													: value.split(/\r\n|\n|\r/).length - (value.endsWith("\n") ? 1 : 0);
+											if (countLines(masked) !== countLines(sourceText)) sourceText = undefined;
+											else sourceText = masked;
+										}
+									}
+									if (sourceText !== undefined) {
+										const computed = computeDeterministicLiteralMatches(
+											sourceText,
+											deterministicRequest.literal,
+										);
+										const maxColumns = resolveOutputMaxColumns(this.session.settings);
+										const exceedsColumns =
+											maxColumns > 0 &&
+											computed.ok &&
+											computed.matchedLines.some(match => match.text.length > maxColumns);
+										if (computed.ok && !exceedsColumns) {
+											const outputText = formatDeterministicLiteralResult(absolutePath, computed);
+											const details: ReadToolDetails = {
+												resolvedPath: absolutePath,
+												suffixResolution,
+												displayContent: { text: outputText, startLine: 1 },
+											};
+											return toolResult<ReadToolDetails>(details)
+												.text(outputText)
+												.sourcePath(absolutePath)
+												.done();
+										}
+									}
+								} catch {
+									// Fall through to the normal read path on unreadable or changed files.
+								}
+							}
+						}
+					}
 					const logPreviewCandidate =
 						isBareReceipt &&
 						parsed.kind === "none" &&

@@ -3013,7 +3013,7 @@ export const SETTINGS_SCHEMA = {
 			tab: "tools",
 			label: "GJC Gill Output Shaping",
 			description:
-				"Rank lines of large Bash and search results against the current task, keeping relevant lines with gap markers and saving the full original as an artifact (enabled by default; local BM25 scorer unless gill.url is set).",
+				"Rank lines of large Bash and search results against the current task, keeping relevant lines with gap markers and saving the full original as an artifact (enabled by default; local BM25 scorer unless gill.url is set; honors secrets.enabled; non-exhaustive shaped output is never larger in bytes or tokens than today's result, with the default 1 KB Bash tail gaining relevance rather than size).",
 		},
 	},
 	"gill.preview.enabled": {

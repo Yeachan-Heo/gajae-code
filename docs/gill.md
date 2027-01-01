@@ -426,6 +426,19 @@ with neighbours and rare templates as original lines, marks omitted ranges, and
 points to `<path>:1-<total>` and `<path>:raw` for the exact original. It is never used for
 full, explicit-range, or count requests, and an exact preview is attempted first.
 
+### Deterministic literal source results
+
+When the current request names one source path and explicitly asks to list all
+or count lines containing one literal, a bare `read` of that named file returns
+the exact computed count and the complete ordered matching rows directly,
+instead of a truncated receipt or preview. Matching is plain substring (never a
+regex), preserves numeric fields, duplicates, CRLF line endings and UTF-8 text,
+reports zero matches explicitly, and rejects empty literals. The source goes
+through the normal read authorization, masking, layout check and column-cap
+checks; any failure or redaction uncertainty falls back to the normal read path.
+More than one named source, an implicit request, or a non-list/count request
+keeps the normal read behavior.
+
 ## Exhaustive requests
 
 When the request explicitly asks for every match, an exact count, or a complete
