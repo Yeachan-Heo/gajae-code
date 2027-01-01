@@ -497,23 +497,37 @@ describe("configuration hot reload watcher", () => {
 				}
 			},
 		);
+		// Removing the file even briefly can deliver a legitimate deletion snapshot.
+		// Fail one reread instead, leaving the candidate's bytes and identity intact.
+		const originalFile = Bun.file.bind(Bun);
+		const readFailure = Object.assign(new Error("temporary read contention"), { code: "EAGAIN" });
+		let injected = false;
+		using _fileSpy = spyOn(Bun, "file").mockImplementation(
+			(arg: string | URL | Uint8Array | ArrayBufferLike | number, opts?: BlobPropertyBag) => {
+				const file = originalFile(arg as string, opts);
+				if (!injected && validationAttempts.length === 1 && arg === paths.configPath) {
+					injected = true;
+					file.text = async () => {
+						throw readFailure;
+					};
+				}
+				return file;
+			},
+		);
 		await watcher.start(paths);
-
 		await atomicReplace(paths.configPath, "config: transient-read-recovered\n");
-		await waitFor(() => validationAttempts[0]);
-		await fs.rm(paths.configPath);
-		await fs.mkdir(paths.configPath);
-		await Bun.sleep(160);
-		await fs.rm(paths.configPath, { recursive: true });
-		await fs.writeFile(paths.configPath, "config: transient-read-recovered\n");
 
 		const appliedCandidate = await waitFor(() => applied[0]);
+		expect(errors.map(error => [error.operation, error.code])).toEqual([
+			["validate", "EAGAIN"],
+			["read", "EAGAIN"],
+		]);
 		expect(appliedCandidate.config.text).toBe("config: transient-read-recovered\n");
 		expect(validationAttempts).toHaveLength(2);
 		expect(validationAttempts[1]).toBe(validationAttempts[0]);
 		await Bun.sleep(550);
 		expect(validationAttempts).toHaveLength(2);
-		expect(errors.some(error => error.operation === "validate")).toBe(true);
+		expect(applied).toHaveLength(1);
 	});
 
 	test("an older validation retry read does not cancel a newer candidate's retry", async () => {

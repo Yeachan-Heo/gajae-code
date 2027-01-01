@@ -15,11 +15,11 @@ import {
 	prompt,
 	untilAborted,
 } from "@gajae-code/utils";
+import { TempDir } from "@gajae-code/utils/temp";
 import * as z from "zod/v4";
 import { isNotebookPath, readEditableNotebookText } from "../edit/notebook";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import { getActiveSkills } from "../extensibility/skills";
-
 import { InternalUrlRouter } from "../internal-urls";
 import { normalizeInternalUrlInput, parseInternalUrl } from "../internal-urls/parse";
 import type { InternalUrl } from "../internal-urls/types";
@@ -37,6 +37,7 @@ import {
 	truncateTailBytes,
 	truncateTextWithSecretAwareness,
 } from "../session/streaming-output";
+import { TranscriptionError, transcribe } from "../stt/transcriber";
 import { fileHyperlink, renderCodeCell, renderMarkdownCell, renderStatusLine, tryResolveInternalUrlSync } from "../tui";
 import { CachedOutputBlock } from "../tui/output-block";
 import { audioMimeType, createAudioReference, isAudioOnlyWebm, prepareAudio } from "../utils/audio";
@@ -46,7 +47,13 @@ import { MAX_IMAGE_INPUT_BYTES } from "../utils/image-limits";
 import { ImageInputTooLargeError, loadImageInput } from "../utils/image-loading";
 import { convertBufferWithMarkit, convertFileWithMarkit } from "../utils/markit";
 import { createVideoReference, videoMimeType } from "../utils/video";
-import { probeVideoReadMetadata, readVideoSelection, type VideoSelection, withVideoPreview } from "../utils/video-read";
+import {
+	extractVideoTranscriptAudio,
+	probeVideoReadMetadata,
+	readVideoSelection,
+	type VideoSelection,
+	withVideoPreview,
+} from "../utils/video-read";
 import { buildDirectoryTree, type DirectoryTree } from "../workspace-tree";
 import { type ArchiveReader, openArchive, parseArchivePathCandidates } from "./archive-reader";
 import { captureToolArtifactOwner, guardArtifactDirectories } from "./artifact-owner";
@@ -1218,11 +1225,17 @@ function prependSuffixResolutionNotice(text: string, suffixResolution?: { from: 
 const readSchema = z
 	.object({
 		path: z.string().describe('path or url; append :<sel> for line ranges or raw mode (e.g. "src/foo.ts:50-100")'),
+		transcriptLanguage: z
+			.string()
+			.optional()
+			.describe(
+				"Local video :transcript only: spoken language code (ko, ja, en) or auto, not the translation target. Omit unless specified.",
+			),
 		truncation: z
 			.enum(["head", "last", "both"])
 			.optional()
 			.describe(
-				"which end of an over-budget result to keep: head | last | both. Route defaults are route-aware: read.truncation is consulted for bare local and archive-member routes (factory default: last), while URL, converted, directory, range, internal, and other routes default to head. SQLite row, schema, and query reads ignore this parameter; raw reads honor explicit directions.",
+				"which end of an over-budget result to keep: head | last | both. Route defaults are route-aware: read.truncation is consulted for bare local and archive-member routes (factory default: last), while URL, converted, directory, range, internal, and other routes default to head. SQLite row, schema, and query reads ignore this parameter; raw reads honor explicit directions. Video :transcript supports head only.",
 			),
 	})
 	.strict();
@@ -1372,6 +1385,10 @@ function splitMediaReadTarget(rawPath: string): { path: string; sel?: string } |
 		if (videoMimeType(base) || (audioMimeType(base) && parseAudioClipRange(sel))) return { path: base, sel };
 	}
 	return null;
+}
+
+function isVideoTranscriptSelector(selector: string | undefined): boolean {
+	return selector === "transcript" || selector?.endsWith(":transcript") === true;
 }
 
 function formatAudioClipSeconds(seconds: number): string {
@@ -1541,6 +1558,25 @@ function isExplicitTransportUnavailable(error: unknown): boolean {
 
 function isClientAuthorityDenial(error: unknown): boolean {
 	return !isExplicitTransportUnavailable(error);
+}
+
+function transcriptionUnavailableReason(error: unknown): string {
+	if (error instanceof TranscriptionError) {
+		switch (error.code) {
+			case "python-missing":
+			case "whisper-missing":
+				return "Local Whisper is unavailable. Run `gjc setup stt` to check or install it.";
+			case "timeout":
+				return "Transcription timed out. Try a shorter interval.";
+			case "output-too-large":
+				return "Speech recognition output is too large. Use a shorter interval.";
+			case "unsupported-audio":
+				return "The extracted audio could not be transcribed (unsupported audio).";
+			case "failed":
+				return "Transcription failed. Check local Whisper with `gjc setup stt --check`.";
+		}
+	}
+	return "Transcription failed. Check local Whisper with `gjc setup stt --check`.";
 }
 
 export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
@@ -2707,20 +2743,31 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		absolutePath: string,
 		selector: string | undefined,
 		signal?: AbortSignal,
+		transcriptLanguage?: string,
 	): Promise<AgentToolResult<ReadToolDetails>> {
-		const selection = selector === undefined ? undefined : parseVideoSelection(selector);
+		const transcriptSuffix = ":transcript";
+		const clipSelector = selector?.endsWith(transcriptSuffix)
+			? selector.slice(0, -transcriptSuffix.length)
+			: undefined;
+		const wantsTranscript = isVideoTranscriptSelector(selector);
+		const range = clipSelector === undefined ? undefined : parseAudioClipRange(clipSelector);
+		if (range === null) throw new ToolError("Invalid transcript interval. Use :transcript or :1:30-2:30:transcript.");
+		const selection = selector === undefined || wantsTranscript ? undefined : parseVideoSelection(selector);
 		const cwd = this.session.cwd;
 		const sampled = this.session.useSampledVideoFrames?.() === true;
 		const permitted = () =>
-			this.session.canReadVideo?.() === true &&
+			(wantsTranscript || this.session.canReadVideo?.() === true) &&
 			!this.session.settings.get("images.blockImages") &&
 			getActiveWorkspaceConfinement() === undefined &&
 			this.session.filesystemRoot === undefined &&
 			this.session.cwd === cwd &&
 			(this.session.useSampledVideoFrames?.() === true) === sampled;
 		const unavailable = (reason: string) =>
-			toolResult<ReadToolDetails>({}).text(`(video not attached: ${reason})`).done();
+			toolResult<ReadToolDetails>({})
+				.text(`(${wantsTranscript ? "transcript unavailable" : "video not attached"}: ${reason})`)
+				.done();
 		const unavailableReason = (): string => {
+			if (wantsTranscript) return "Local transcription is disabled for blocked media or confined sessions.";
 			const model = this.session.model;
 			if (model && !model.input.includes("image")) {
 				return "this model does not accept images, so video frames cannot be sent";
@@ -2743,6 +2790,47 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			return unavailable("Use an exact video path inside this workspace.");
 		}
 		throwIfAborted(signal);
+		if (wantsTranscript) {
+			const { settings } = this.session;
+			const configuredLanguage = settings.has("stt.language") ? settings.get("stt.language") : undefined;
+			const source = transcriptLanguage ?? configuredLanguage ?? "auto";
+			if (!/^(?:auto|[a-z]{2,3}(?:-[a-z]{2})?)$/i.test(source)) {
+				throw new ToolError("Use a spoken language code such as ko, ja, en, or auto for video transcription.");
+			}
+			const language = source.toLowerCase().split("-")[0];
+			const configuredModel = settings.get("stt.modelName");
+			const modelName = language === "en" ? configuredModel : configuredModel.replace(/\.en$/, "");
+			using temp = TempDir.createSync("@gjc-video-transcript-");
+			const wav = path.join(temp.path(), "speech.wav");
+			const audioDurationSeconds = await extractVideoTranscriptAudio(reference, wav, range ?? undefined, signal);
+			throwIfAborted(signal);
+			if (typeof audioDurationSeconds === "string") return unavailable(audioDurationSeconds);
+			if (!permitted()) return unavailable(unavailableReason());
+			let text: string;
+			try {
+				text = await transcribe(wav, {
+					modelName,
+					language,
+					audioDurationSeconds,
+					signal,
+				});
+			} catch (error) {
+				throwIfAborted(signal);
+				if (error instanceof TranscriptionError && error.code === "unsupported-language") {
+					throw new ToolError("Unsupported Whisper language. Use a supported spoken language code or auto.");
+				}
+				return unavailable(transcriptionUnavailableReason(error));
+			}
+			throwIfAborted(signal);
+			if (!permitted()) return unavailable(unavailableReason());
+			const notice = "\n\n[Transcript truncated. Read a shorter interval.]";
+			const bounded = truncateHeadBytes(text, DEFAULT_MAX_BYTES - Buffer.byteLength(notice));
+			const output = truncateHead(bounded.text, { maxLines: DEFAULT_MAX_LINES - 2 });
+			const visible = output.truncated || bounded.text !== text ? output.content + notice : text;
+			return toolResult<ReadToolDetails>({})
+				.text(visible || "(no speech detected)")
+				.done();
+		}
 		let metadata: VideoMetadataWireOutput;
 		let frames: NonNullable<VideoReadMediaWireOutput["frames"]> | undefined;
 		if (selection || sampled) {
@@ -2875,13 +2963,22 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		if (urlReadsDisabled && (hasNonLocalFileUrlAuthority(readPath) || isNetworkSharePath(readPath))) {
 			throw new ToolError("URL reads are disabled by settings. Only local file reads are allowed.");
 		}
-		if (readPath.startsWith("file://")) {
+		if (/^file:\/\//i.test(readPath)) {
 			readPath = expandPath(readPath);
 			if (urlReadsDisabled && isNetworkSharePath(readPath)) {
 				throw new ToolError("URL reads are disabled by settings. Only local file reads are allowed.");
 			}
 		}
 
+		const languageError = "transcriptLanguage requires a local video :transcript selector.";
+		if (
+			params.transcriptLanguage != null &&
+			(!isVideoTranscriptSelector(splitMediaReadTarget(readPath)?.sel) ||
+				isNetworkSharePath(readPath) ||
+				/^[a-z][a-z0-9+.-]*:\/\//i.test(readPath))
+		) {
+			throw new ToolError(languageError);
+		}
 		const conflictUri = parseConflictUri(readPath);
 		if (conflictUri) {
 			if (conflictUri.id === "*") {
@@ -2898,6 +2995,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 		const parsedUrlTarget = parseReadUrlTarget(readPath);
 		if (parsedUrlTarget) {
+			if (params.transcriptLanguage != null) throw new ToolError(languageError);
 			if (!this.session.settings.get("fetch.enabled")) {
 				throw new ToolError("URL reads are disabled by settings.");
 			}
@@ -2948,6 +3046,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		// off the URL and surfaced via parseSel rather than confusing handlers.
 		const internalRouter = InternalUrlRouter.instance();
 		if (internalRouter.canHandle(readPath)) {
+			if (params.transcriptLanguage != null) throw new ToolError(languageError);
 			const internalTarget = splitInternalUrlSel(normalizeInternalUrlInput(readPath), {
 				activeSkillNames: getActiveSkills().map(skill => skill.name),
 			});
@@ -2960,6 +3059,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 		const archivePath = await this.#resolveArchiveReadPath(readPath, signal);
 		if (archivePath) {
+			if (params.transcriptLanguage != null) throw new ToolError(languageError);
 			const stat = await statInsideActiveWorkspace(archivePath.absolutePath);
 			if (stat.specialKind) {
 				throw new ToolError(
@@ -2979,6 +3079,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 		const sqlitePath = await this.#resolveSqliteReadPath(readPath, signal);
 		if (sqlitePath) {
+			if (params.transcriptLanguage != null) throw new ToolError(languageError);
 			return this.#readSqlite(sqlitePath, signal, params.truncation);
 		}
 
@@ -3041,6 +3142,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		}
 
 		if (isDirectory) {
+			if (isVideoTranscriptSelector(mediaTarget?.sel)) {
+				throw new ToolError("Use :transcript on a regular video file, not a directory.");
+			}
 			if (isMultiRange(parsed)) {
 				throw new ToolError("Multi-range line selectors are not supported for directory listings.");
 			}
@@ -3066,6 +3170,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			throw new ToolError(
 				`Cannot open '${localReadPath}': it is a ${stat.specialKind}, not a regular file or directory.`,
 			);
+		}
+
+		if (videoMimeType(absolutePath) && isVideoTranscriptSelector(localTarget.sel)) {
+			if (params.truncation != null && params.truncation !== "head")
+				throw new ToolError("Video transcripts support only head truncation. Select a shorter interval.");
+			return this.#readVideoFile(absolutePath, localTarget.sel, signal, params.transcriptLanguage);
 		}
 
 		const canReopenForAudio =

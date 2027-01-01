@@ -1,10 +1,12 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import type { VideoReferenceContent } from "@gajae-code/ai/core";
 import { Settings } from "../src/config/settings";
+import * as transcriber from "../src/stt/transcriber";
 import type { ToolSession } from "../src/tools";
 import { ReadTool } from "../src/tools/read";
 import { ToolError } from "../src/tools/tool-errors";
@@ -42,6 +44,18 @@ function canEncodeFixture(args: string[]): boolean {
 	}
 }
 
+function wavPcm(bytes: Uint8Array): Uint8Array {
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	let offset = 12;
+	while (offset + 8 <= bytes.length) {
+		const id = new TextDecoder().decode(bytes.subarray(offset, offset + 4));
+		const size = view.getUint32(offset + 4, true);
+		if (id === "data") return bytes.subarray(offset + 8, Math.min(bytes.length, offset + 8 + size));
+		offset += 8 + size + (size % 2);
+	}
+	throw new Error("WAV has no data chunk");
+}
+
 function symlinkCreationAllowed(): boolean {
 	const dir = fsSync.mkdtempSync(path.join(os.tmpdir(), "read-video-symlink-probe-"));
 	try {
@@ -61,6 +75,22 @@ const canEncodeWebm = canEncodeFixture([
 	"lavfi",
 	"-i",
 	"sine=frequency=440:duration=0.5",
+	"-c:a",
+	"libopus",
+	"-f",
+	"webm",
+]);
+const canEncodeVideoWebm = canEncodeFixture([
+	"-f",
+	"lavfi",
+	"-i",
+	"color=size=64x48:duration=0.5",
+	"-f",
+	"lavfi",
+	"-i",
+	"sine=frequency=440:duration=0.5",
+	"-c:v",
+	"libvpx",
 	"-c:a",
 	"libopus",
 	"-f",
@@ -157,8 +187,11 @@ function expectTextOnly(result: { content: Array<{ type: string; text?: string }
 	}
 }
 
-function runRead(session: ToolSession, pathArg: string, toolCallId = "read-video-test") {
-	return new ReadTool(session).execute(toolCallId, { path: pathArg });
+function runRead(session: ToolSession, pathArg: string, toolCallId = "read-video-test", transcriptLanguage?: string) {
+	return new ReadTool(session).execute(toolCallId, {
+		path: pathArg,
+		...(transcriptLanguage === undefined ? {} : { transcriptLanguage }),
+	});
 }
 
 function expectVideoFile(result: {
@@ -267,15 +300,26 @@ describe("read tool video files", () => {
 		}
 	});
 
-	test.skipIf(!hasMediaBinaries)(":0-1 returns bounded frames inside the requested interval", async () => {
-		const result = await runRead(createSession(workspaceDir, { canReadVideo: true }), "clip.mp4:0-1");
+	test.skipIf(!hasMediaBinaries)("clock intervals return bounded frames inside the requested interval", async () => {
+		const name = "clock-interval.mp4";
+		runFfmpeg([
+			"-f",
+			"lavfi",
+			"-i",
+			"testsrc=size=64x48:rate=1:duration=152",
+			"-c:v",
+			"mpeg4",
+			path.join(workspaceDir, name),
+		]);
+		const session = createSession(workspaceDir, { canReadVideo: true });
+		const result = await runRead(session, `${name}:1:30-2:30`);
 		const output = expectVideoFile(result);
 
 		expect(output.reference.codexPreview).toBeUndefined();
-		const frames = expectJpegFrames(output.frames, { min: 1, max: 8 });
+		const frames = expectJpegFrames(output.frames, { min: 8, max: 8 });
 		for (const frame of frames) {
-			expect(frame.timestamp_seconds).toBeGreaterThanOrEqual(0);
-			expect(frame.timestamp_seconds).toBeLessThan(1);
+			expect(frame.timestamp_seconds).toBeGreaterThanOrEqual(90);
+			expect(frame.timestamp_seconds).toBeLessThan(150);
 		}
 		expectVideoId(textOutput(result), output.reference.videoId);
 		expectTextOnly(result);
@@ -294,6 +338,267 @@ describe("read tool video files", () => {
 		}
 		expectVideoId(textOutput(result), output.reference.videoId);
 		expectTextOnly(result);
+	});
+
+	test.skipIf(!hasMediaBinaries)(
+		"transcribes only the selected audio and returns text even without video capability",
+		async () => {
+			let audioPath = "";
+			using transcribe = spyOn(transcriber, "transcribe").mockImplementation(async file => {
+				audioPath = file;
+				expect(path.relative(os.tmpdir(), file)).toMatch(/^gjc-video-transcript-/);
+				const wav = await Bun.file(file).bytes();
+				expect(new TextDecoder().decode(wav.subarray(0, 4))).toBe("RIFF");
+				expect(wav.length).toBeGreaterThan(32_000);
+				expect(wav.length).toBeLessThan(33_024);
+				return "Speech fixture.";
+			});
+			const session = createSession(workspaceDir);
+			const result = await runRead(session, "clip.mp4:0:00-0:01:transcript");
+			expect(textOutput(result)).toBe("Speech fixture.");
+			expect(result.providerMetadata).toBeUndefined();
+			expect(await Bun.file(audioPath).exists()).toBe(false);
+			const blocked = createSession(workspaceDir, { settings: { "images.blockImages": true } });
+			expect(textOutput(await runRead(blocked, "clip.mp4:transcript"))).toContain("transcript unavailable");
+			expect(textOutput(await runRead(session, `${outsideVideoPath}:transcript`))).toContain(
+				"inside this workspace",
+			);
+			expect(textOutput(await runRead(session, "clip.mp4:1:30-2:30:transcript"))).toContain("inside the video");
+			await expect(runRead(session, "clip.mp4:2:30-1:30:transcript")).rejects.toThrow("Invalid transcript interval");
+			expect(transcribe).toHaveBeenCalledTimes(1);
+		},
+	);
+
+	test.skipIf(!hasMediaBinaries)("passes the extracted audio duration to the transcriber", async () => {
+		let receivedDuration: number | undefined;
+		using transcribe = spyOn(transcriber, "transcribe").mockImplementation(async (_file, options) => {
+			receivedDuration = options?.audioDurationSeconds;
+			return "Speech fixture.";
+		});
+		const result = await runRead(createSession(workspaceDir), "clip.mp4:0:00-0:01:transcript");
+		expect(textOutput(result)).toBe("Speech fixture.");
+		expect(receivedDuration).toBeCloseTo(1, 3);
+		expect(transcribe).toHaveBeenCalledTimes(1);
+	});
+
+	test.skipIf(!hasMediaBinaries)(
+		"returns specific safe transcription failure reasons without leaking stderr",
+		async () => {
+			using transcribe = spyOn(transcriber, "transcribe");
+			const cases = [
+				{ code: "whisper-missing", expected: "gjc setup stt" },
+				{ code: "python-missing", expected: "gjc setup stt" },
+				{ code: "timeout", expected: "timed out" },
+				{ code: "output-too-large", expected: "too large" },
+				{ code: "unsupported-audio", expected: "unsupported audio" },
+				{ code: "failed", expected: "Transcription failed" },
+			] as const;
+			for (const { code, expected } of cases) {
+				transcribe.mockRejectedValueOnce(
+					new transcriber.TranscriptionError(code, "Traceback /var/tmp/secret-path/stderr.py line 1"),
+				);
+				const result = textOutput(await runRead(createSession(workspaceDir), "clip.mp4:transcript"));
+				expect(result).toContain(expected);
+				expect(result).not.toContain("secret-path");
+				expect(result).not.toContain("Traceback");
+			}
+		},
+	);
+
+	test.skipIf(!hasMediaBinaries)("preserves the opening PCM samples when transcribing MP4/AAC audio", async () => {
+		let productWav: Uint8Array | undefined;
+		using transcribe = spyOn(transcriber, "transcribe").mockImplementation(async file => {
+			productWav = await Bun.file(file).bytes();
+			return "Speech fixture.";
+		});
+		const result = await runRead(createSession(workspaceDir), "clip.mp4:0-1:transcript");
+		expect(textOutput(result)).toBe("Speech fixture.");
+		expect(transcribe).toHaveBeenCalledTimes(1);
+		if (!productWav) throw new Error("Expected extracted transcript WAV");
+
+		const directPath = path.join(tempDir, "direct-start.wav");
+		runFfmpeg([
+			"-nostdin",
+			"-abort_on",
+			"empty_output",
+			"-i",
+			videoPath,
+			"-ss",
+			"0.000000",
+			"-t",
+			"1.000000",
+			"-vn",
+			"-ac",
+			"1",
+			"-ar",
+			"16000",
+			"-map",
+			"0:a:0",
+			"-c:a",
+			"pcm_s16le",
+			directPath,
+		]);
+		const directWav = await Bun.file(directPath).bytes();
+		expect(wavPcm(productWav)).toEqual(wavPcm(directWav));
+	});
+
+	test.skipIf(!canEncodeVideoWebm)("transcribes a whole video WebM without a media-capable model", async () => {
+		const name = "video-speech.webm";
+		runFfmpeg(["-i", videoPath, "-c:v", "libvpx", "-c:a", "libopus", path.join(workspaceDir, name)]);
+		using transcribe = spyOn(transcriber, "transcribe").mockResolvedValue("Whole speech.");
+		const result = await runRead(createSession(workspaceDir), `${name}:transcript`);
+		expect(textOutput(result)).toBe("Whole speech.");
+		expectTextOnly(result);
+		expect(result.providerMetadata).toBeUndefined();
+		expect(transcribe).toHaveBeenCalledTimes(1);
+	});
+
+	test.skipIf(!canEncodeVideoWebm)("accepts a bounded clip of a WebM with no declared duration", async () => {
+		const name = "live-speech.webm";
+		runFfmpeg(["-i", videoPath, "-c:v", "libvpx", "-c:a", "libopus", "-live", "1", path.join(workspaceDir, name)]);
+		using transcribe = spyOn(transcriber, "transcribe").mockResolvedValue("Bounded speech.");
+		const session = createSession(workspaceDir);
+		expect(textOutput(await runRead(session, `${name}:transcript`))).toContain("transcript unavailable");
+		expect(textOutput(await runRead(session, `${name}:0-1:transcript`))).toBe("Bounded speech.");
+		expect(transcribe).toHaveBeenCalledTimes(1);
+	});
+
+	test.skipIf(!hasMediaBinaries)(
+		"preserves a UTF-8 prefix when a single transcript line exceeds the output limit",
+		async () => {
+			using transcribe = spyOn(transcriber, "transcribe").mockResolvedValue("음성 ".repeat(20_000));
+			const result = textOutput(await runRead(createSession(workspaceDir), "clip.mp4:transcript"));
+			expect(result).toStartWith("음성 음성 ");
+			expect(result).toContain("Transcript truncated");
+			expect(result).not.toContain("�");
+			expect(Buffer.byteLength(result)).toBeLessThanOrEqual(50 * 1024);
+			expect(transcribe).toHaveBeenCalledTimes(1);
+		},
+	);
+
+	test.skipIf(!hasMediaBinaries)("resolves transcript language and Whisper model variants in a table", async () => {
+		using transcribe = spyOn(transcriber, "transcribe").mockResolvedValue("Speech fixture.");
+		const cases = [
+			{
+				transcriptLanguage: undefined,
+				settings: {},
+				expected: { language: "auto", modelName: "base" },
+			},
+			{
+				transcriptLanguage: undefined,
+				settings: { "stt.language": "en" },
+				expected: { language: "en", modelName: "base.en" },
+			},
+			{
+				transcriptLanguage: undefined,
+				settings: { "stt.language": "ko" },
+				expected: { language: "ko", modelName: "base" },
+			},
+			{
+				transcriptLanguage: "ja",
+				settings: { "stt.language": "ko" },
+				expected: { language: "ja", modelName: "base" },
+			},
+			{
+				transcriptLanguage: "auto",
+				settings: { "stt.language": "ko" },
+				expected: { language: "auto", modelName: "base" },
+			},
+			{
+				transcriptLanguage: undefined,
+				settings: { "stt.modelName": "small.en", "stt.language": "ko" },
+				expected: { language: "ko", modelName: "small" },
+			},
+			{
+				transcriptLanguage: "auto",
+				settings: { "stt.modelName": "small.en", "stt.language": "en" },
+				expected: { language: "auto", modelName: "small" },
+			},
+		] as const;
+		for (const [index, testCase] of cases.entries()) {
+			const session = createSession(workspaceDir, { settings: testCase.settings });
+			const result = await runRead(
+				session,
+				"clip.mp4:0-1:transcript",
+				"read-video-language-case",
+				testCase.transcriptLanguage,
+			);
+			expect(textOutput(result)).toBe("Speech fixture.");
+			expect(transcribe.mock.calls[index]?.[1]).toMatchObject(testCase.expected);
+		}
+		expect(transcribe).toHaveBeenCalledTimes(cases.length);
+	});
+
+	test.skipIf(!hasMediaBinaries)(
+		"keeps settings unchanged after a language override and reuses the configuration later",
+		async () => {
+			using transcribe = spyOn(transcriber, "transcribe").mockResolvedValue("Speech fixture.");
+			const session = createSession(workspaceDir, { settings: { "stt.language": "ko" } });
+			const configuredModel = session.settings.get("stt.modelName");
+
+			const overridden = await runRead(session, "clip.mp4:0-1:transcript", "read-video-language-override", "ja");
+			expect(textOutput(overridden)).toBe("Speech fixture.");
+			expect(session.settings.get("stt.language")).toBe("ko");
+			expect(session.settings.get("stt.modelName")).toBe(configuredModel);
+
+			const subsequent = await runRead(session, "clip.mp4:0-1:transcript", "read-video-language-after-override");
+			expect(textOutput(subsequent)).toBe("Speech fixture.");
+			expect(session.settings.get("stt.language")).toBe("ko");
+			expect(session.settings.get("stt.modelName")).toBe(configuredModel);
+			expect(transcribe).toHaveBeenCalledTimes(2);
+			expect(transcribe.mock.calls[0]?.[1]).toMatchObject({ language: "ja", modelName: "base" });
+			expect(transcribe.mock.calls[1]?.[1]).toMatchObject({ language: "ko", modelName: "base" });
+		},
+	);
+
+	test.skipIf(!hasMediaBinaries)("rejects invalid transcriptLanguage values with ToolError", async () => {
+		using transcribe = spyOn(transcriber, "transcribe").mockResolvedValue("Speech fixture.");
+		const session = createSession(workspaceDir, { canReadVideo: true });
+		for (const transcriptLanguage of ["korean", "ko/KR", "--", ""]) {
+			await expect(
+				runRead(session, "clip.mp4:transcript", "read-video-invalid-language", transcriptLanguage),
+			).rejects.toBeInstanceOf(ToolError);
+		}
+		expect(transcribe).not.toHaveBeenCalled();
+	});
+
+	test.skipIf(!hasMediaBinaries)(
+		"rejects transcriptLanguage outside local video :transcript reads with ToolError",
+		async () => {
+			const session = createSession(workspaceDir, { canReadVideo: true });
+			for (const pathArg of [
+				"clip.mp4",
+				"clip.mp4:0-1",
+				"https://example.test/demo.mp4:transcript",
+				"agent://foo/demo.mp4:transcript",
+			]) {
+				await expect(
+					runRead(session, pathArg, "read-video-language-without-transcript", "ko"),
+				).rejects.toBeInstanceOf(ToolError);
+			}
+		},
+	);
+
+	test.skipIf(!hasMediaBinaries)("reads a transcript from a file URL with %2E encoding", async () => {
+		using transcribe = spyOn(transcriber, "transcribe").mockResolvedValue("Speech fixture.");
+		const fileUrl = pathToFileURL(videoPath).href.replace(/\.mp4$/, "%2Emp4");
+		for (const url of [fileUrl, fileUrl.replace(/^file:/, "FiLe:")]) {
+			const result = await runRead(createSession(workspaceDir), `${url}:transcript`, "read-video-file-url", "ko");
+			expect(textOutput(result)).toBe("Speech fixture.");
+		}
+		expect(transcribe).toHaveBeenCalledTimes(2);
+		expect(transcribe.mock.calls[0]?.[1]).toMatchObject({ language: "ko", modelName: "base" });
+	});
+
+	test.skipIf(!hasMediaBinaries)("rejects non-head explicit truncation for video transcripts", async () => {
+		using transcribe = spyOn(transcriber, "transcribe").mockResolvedValue("Speech fixture.");
+		const tool = new ReadTool(createSession(workspaceDir, { canReadVideo: true }));
+		for (const truncation of ["last", "both"] as const) {
+			await expect(
+				tool.execute("read-video-transcript-truncation", { path: "clip.mp4:transcript", truncation }),
+			).rejects.toBeInstanceOf(ToolError);
+		}
+		expect(transcribe).not.toHaveBeenCalled();
 	});
 
 	test.skipIf(!hasMediaBinaries)("rejects a negative video selector with ToolError", async () => {

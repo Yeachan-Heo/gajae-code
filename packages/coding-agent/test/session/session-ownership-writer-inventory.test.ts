@@ -151,6 +151,14 @@ const CURRENT_WRITERS: Record<string, Writer> = {
 	appendCompaction: (m, { first }) => m.appendCompaction("summary", undefined, first, 1),
 	appendCustomEntry: m => m.appendCustomEntry("inventory", { v: 1 }),
 	appendModelProfileOwnershipMarker: m => m.appendModelProfileOwnershipMarker({ kind: "cleared" }),
+	appendSessionModelProfileState: m =>
+		m.appendSessionModelProfileState({
+			version: 1,
+			preset: "inventory-profile",
+			sessionScoped: true,
+			presetRoles: { modelRoles: {}, agentModelOverrides: {} },
+			roleOverrides: { modelRoles: {}, agentModelOverrides: {} },
+		}),
 	appendRestartCleanupWarning: {
 		setup: async (m, { cwd, agentDir }) => {
 			const sourceSessionId = m.getSessionId();

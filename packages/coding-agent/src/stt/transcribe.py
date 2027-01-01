@@ -56,7 +56,13 @@ def main() -> None:
     audio_path = sys.argv[1]
     model_name = sys.argv[2] if len(sys.argv) > 2 else "base.en"
     language = sys.argv[3] if len(sys.argv) > 3 else "en"
-    if not re.fullmatch(r"[A-Za-z]{2,3}(-[A-Za-z]{2})?", language):
+    if sys.argv[4:] == ["--video"]:
+        if language == "auto":
+            language = None
+        elif language not in whisper.tokenizer.LANGUAGES:
+            print("Unsupported Whisper language code", file=sys.stderr)
+            sys.exit(1)
+    elif not re.fullmatch(r"[A-Za-z]{2,3}(-[A-Za-z]{2})?", language):
         print(f"Invalid language code: {language}", file=sys.stderr)
         sys.exit(1)
 

@@ -3,6 +3,7 @@ import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import type { VideoReferenceContent } from "@gajae-code/ai/core";
 import { MAX_VIDEO_FRAMES, VIDEO_LIMIT_DIAGNOSTIC } from "@gajae-code/ai/video-limits";
+import * as shellConfig from "@gajae-code/utils/shell-config";
 import { TempDir } from "@gajae-code/utils/temp";
 import { createVideoReference, videoFileIdentity } from "../src/utils/video";
 import {
@@ -228,6 +229,32 @@ describe("video_read decoder", () => {
 					if (process.platform === "win32") expect(argv).toContain("fd:");
 				}
 			} finally {
+				spawn.mockRestore();
+			}
+		});
+
+		it("passes the project-safe spawn environment to ffprobe and ffmpeg", async () => {
+			const spawn = vi.spyOn(Bun, "spawn");
+			const safeEnv = vi.spyOn(shellConfig, "projectSafeSpawnEnv");
+			try {
+				const output = await executeVideoRead(video, {
+					startSeconds: 0,
+					endSeconds: 0.5,
+					modalities: ["frames"],
+					frames: { fps: 1 },
+				});
+				if (typeof output === "string") throw new Error(output);
+				expect(output.frames?.length).toBe(1);
+				expect(spawn.mock.calls.length).toBeGreaterThanOrEqual(2);
+				expect(spawn.mock.calls.length).toBe(safeEnv.mock.calls.length);
+				for (const [index, [, options]] of spawn.mock.calls.entries()) {
+					const filtered = safeEnv.mock.results[index]?.value;
+					expect(filtered).toBeDefined();
+					// Compare identities without printing process environment values on failure.
+					expect(options?.env === filtered).toBe(true);
+				}
+			} finally {
+				safeEnv.mockRestore();
 				spawn.mockRestore();
 			}
 		});
