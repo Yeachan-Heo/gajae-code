@@ -130,7 +130,17 @@ function spawnKillFixture(step: string) {
 	});
 }
 
-function snapshot(file: string) {
+interface ManagedFileSnapshot {
+	readonly dev: string;
+	readonly ino: string;
+	readonly nlink: string;
+	readonly size: string;
+	readonly mtimeNs: string;
+	readonly ctimeNs: string;
+	readonly sha256: string;
+}
+
+function snapshot(file: string): ManagedFileSnapshot {
 	const stat = fs.lstatSync(file, { bigint: true });
 	return {
 		dev: stat.dev.toString(),
@@ -143,7 +153,7 @@ function snapshot(file: string) {
 	};
 }
 
-function canonicalCleanupReceiptName(predecessor: ReturnType<typeof snapshot>, receipt: ReturnType<typeof snapshot>) {
+function canonicalCleanupReceiptName(predecessor: ManagedFileSnapshot, receipt: ManagedFileSnapshot) {
 	return `.gjc-replace-cleanup-${BigInt(predecessor.dev).toString(16)}-${BigInt(predecessor.ino).toString(16)}-receipt-${BigInt(receipt.dev).toString(16)}-${BigInt(receipt.ino).toString(16)}.json`;
 }
 
