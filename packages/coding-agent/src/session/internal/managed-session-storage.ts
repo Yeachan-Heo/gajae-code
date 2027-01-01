@@ -721,6 +721,28 @@ function replacementReceiptIsOwned(bytes: Uint8Array): boolean {
 	return observed.status !== "present" || observed.incarnation === publisher.incarnation;
 }
 
+/**
+ * Prepared receipts carry their publisher once written. Incomplete or malformed
+ * evidence names no owner, so it is retained: a paused live writer must never
+ * lose its prepared file, and one bad file must never fail a save or pass.
+ */
+function preparedReceiptRemovalIsRetained(bytes: Uint8Array): boolean {
+	const parsed = parseReplacementCleanupReceipt(bytes);
+	if (!parsed?.publisher) return true;
+	try {
+		return replacementReceiptIsOwned(bytes);
+	} catch {
+		return true;
+	}
+}
+
+function pendingWorkMarkerReceiptIdentity(markerPath: string): PendingWorkReceiptIdentity | undefined {
+	const match = PENDING_WORK_MARKER_NAME.exec(path.basename(markerPath));
+	const identity = match?.[1]?.split("-");
+	if (identity?.length !== 2 || !identity[0] || !identity[1]) return undefined;
+	return { dev: BigInt(`0x${identity[0]}`), ino: BigInt(`0x${identity[1]}`) };
+}
+
 /** Only positive local process-incarnation evidence proves a mismatched receipt's publisher is stale. */
 function replacementReceiptPublisherIsVerifiedDead(bytes: Uint8Array): boolean {
 	const publisher = replacementReceiptPublisher(bytes);
@@ -944,6 +966,7 @@ const PENDING_WORK_KEY_DIR_NAME = /^[0-9a-f]{64}$/;
 const PENDING_WORK_TEMP_NAME = /^\.tmp-[1-9][0-9]*-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const PENDING_WORK_ORPHAN_SWEEP_ROOTS = 64;
 const PENDING_WORK_ORPHAN_SWEEP_ENTRIES = 512;
+const PENDING_WORK_PARENT_COMPONENT_LENGTH_LIMIT = 1024;
 
 type RegisteredPendingWorkMarker = { readonly keyDir: string; readonly markerPath: string };
 
@@ -1017,6 +1040,7 @@ function selectPendingWorkRoot(
 		try {
 			if (relativeWithinManagedRoot(candidate.canonicalPath, baseDir).length === 0) continue;
 			if (pendingWorkMarkerAuthorityUnsafe(candidate, baseDir)) continue;
+			if (!pendingWorkMarkerParentRepresentable(candidate, baseDir)) continue;
 			return candidate;
 		} catch {
 			// Candidates that do not contain the bound parent cannot key this parent safely.
@@ -1103,8 +1127,8 @@ function isSafeCleanupReceiptBasename(value: unknown): value is string {
 	);
 }
 
-function validatePendingWorkParentComponents(value: unknown): readonly string[] {
-	if (!Array.isArray(value) || value.length === 0) throw pendingWorkInvalid();
+function validPendingWorkParentComponents(value: unknown): readonly string[] | undefined {
+	if (!Array.isArray(value) || value.length === 0) return undefined;
 	const components: string[] = [];
 	let length = 0;
 	for (const component of value) {
@@ -1117,12 +1141,69 @@ function validatePendingWorkParentComponents(value: unknown): readonly string[] 
 			component.includes("/") ||
 			(managedStoragePlatform() === "win32" && component.includes("\\"))
 		)
-			throw pendingWorkInvalid();
+			return undefined;
+		if (Buffer.from(component, "utf8").toString("utf8") !== component) return undefined;
+		try {
+			if (JSON.parse(JSON.stringify(component)) !== component) return undefined;
+		} catch {
+			return undefined;
+		}
 		length += component.length + (components.length === 0 ? 0 : 1);
-		if (length > 1024) throw pendingWorkInvalid();
+		if (length > PENDING_WORK_PARENT_COMPONENT_LENGTH_LIMIT) return undefined;
 		components.push(component);
 	}
 	return components;
+}
+
+function validatePendingWorkParentComponents(value: unknown): readonly string[] {
+	const components = validPendingWorkParentComponents(value);
+	if (!components) throw pendingWorkInvalid();
+	return components;
+}
+
+function pendingWorkMarkerPathLimit(): number {
+	const platform = managedStoragePlatform();
+	if (platform === "win32") return 32766;
+	if (platform === "darwin") return 1023;
+	return 4095;
+}
+
+function pendingWorkMarkerPathLength(value: string): number {
+	return managedStoragePlatform() === "win32" ? value.length : Buffer.byteLength(value, "utf8");
+}
+
+function pendingWorkMarkerParentRepresentable(root: ManagedDirectoryRoot, parent: string): boolean {
+	let components: readonly string[] | undefined;
+	try {
+		components = validPendingWorkParentComponents(managedRelativePath(root, parent));
+	} catch {
+		return false;
+	}
+	if (!components) return false;
+	const markerRoot = pendingWorkRootPath(root);
+	const keyDir = path.join(
+		markerRoot,
+		createHash("sha256")
+			.update(`pending-work-v1\0${JSON.stringify(components)}`)
+			.digest("hex"),
+	);
+	const maxMarkerName = `.marker-${U64_MAX.toString(16)}-${U64_MAX.toString(16)}.json`;
+	const maxTempName = `.tmp-${"9".repeat(10)}-00000000-0000-0000-0000-000000000000`;
+	const worstPath =
+		path.join(keyDir, maxMarkerName).length >= path.join(keyDir, maxTempName).length
+			? path.join(keyDir, maxMarkerName)
+			: path.join(keyDir, maxTempName);
+	if (pendingWorkMarkerPathLength(worstPath) > pendingWorkMarkerPathLimit()) return false;
+	const maxPendingName = `.gjc-replace-receipt-pending-${U64_MAX.toString(16)}-${U64_MAX.toString(16)}-receipt-${U64_MAX.toString(16)}-${U64_MAX.toString(16)}.json`;
+	const maxCleanupName = `.gjc-replace-cleanup-${U64_MAX.toString(16)}-${U64_MAX.toString(16)}-receipt-${U64_MAX.toString(16)}-${U64_MAX.toString(16)}.json`;
+	const maxPreparedName = `.gjc-replace-receipt-prepared-00000000-0000-0000-0000-000000000000.json`;
+	const serialized = serializePendingWorkMarker({
+		pendingName: maxPendingName,
+		cleanupName: maxCleanupName,
+		preparedName: maxPreparedName,
+		parentComponents: components,
+	});
+	return serialized.byteLength <= PENDING_WORK_MARKER_MAX_BYTES;
 }
 
 function isSafePreparedReceiptBasename(value: unknown): value is string {
@@ -1792,6 +1873,7 @@ function reapPreparedReceiptStagingSync(
 ): boolean {
 	const bytes = readPreparedReceiptReaperSync(receiptPath, expected);
 	if (!bytes) return false;
+	if (preparedReceiptRemovalIsRetained(bytes)) return false;
 	const parsed = parseReplacementCleanupReceipt(bytes);
 	const successor = parsed ? parseReplacementIdentity(parsed.successor) : undefined;
 	if (!parsed || !successor) return false;
@@ -2254,8 +2336,11 @@ export function reapScrubbedProtocolRemnantsSync(
 				}
 				parentIdentity = { dev: parent.dev, ino: parent.ino };
 			}
-			if (preparedReceiptCandidate && !reapPreparedReceiptStagingSync(directory, pathname, named, parentIdentity))
-				continue;
+			if (preparedReceiptCandidate) {
+				if (!reapPreparedReceiptStagingSync(directory, pathname, named, parentIdentity)) continue;
+				const current = readPreparedReceiptReaperSync(pathname, named);
+				if (!current || preparedReceiptRemovalIsRetained(current)) continue;
+			}
 			const removed = exactReaperUnlinkSync(
 				pathname,
 				named,
@@ -2420,8 +2505,11 @@ export async function reapScrubbedProtocolRemnants(
 				}
 				parentIdentity = { dev: parentDev, ino: parentIno };
 			}
-			if (preparedReceiptCandidate && !reapPreparedReceiptStagingSync(directory, pathname, named, parentIdentity))
-				continue;
+			if (preparedReceiptCandidate) {
+				if (!reapPreparedReceiptStagingSync(directory, pathname, named, parentIdentity)) continue;
+				const current = readPreparedReceiptReaperSync(pathname, named);
+				if (!current || preparedReceiptRemovalIsRetained(current)) continue;
+			}
 			const removed = await exactReaperUnlinkSync(
 				pathname,
 				named,
@@ -3872,6 +3960,7 @@ export class ManagedSessionDescendantStore {
 		receiptPath: string,
 		parentDir: string = this.#baseDir,
 		parentIdentity: ReaperParentIdentity = this.#subtreeRoot,
+		retainedCheck?: () => boolean,
 	): void {
 		const parsed = parseReplacementCleanupReceipt(bytes);
 		const successor = parsed ? parseReplacementIdentity(parsed.successor) : undefined;
@@ -3907,6 +3996,11 @@ export class ManagedSessionDescendantStore {
 		} else if (stagingStat.nlink === 1n) {
 			allowHardLink = false;
 		} else return;
+		if (retainedCheck?.())
+			throw new ReplacementReceiptCaptureDeferredError(
+				receiptPath,
+				new Error("managed_replace_prepared_receipt_owned"),
+			);
 		const removed = exactReaperUnlinkSync(staging, stagingStat, successor.sha256, allowHardLink, parentIdentity);
 		reportNativeRemnantNames(
 			parentDir,
@@ -4213,17 +4307,44 @@ export class ManagedSessionDescendantStore {
 		throw publishFailure(outcome);
 	}
 
+	#preparedPendingReceiptIsRetained(parentPath: string, markerPath: string, marker: PendingWorkMarkerNames): boolean {
+		if (!marker.preparedName) return false;
+		const expected = pendingWorkMarkerReceiptIdentity(markerPath);
+		if (!expected) return false;
+		const preparedPath = path.join(parentPath, marker.preparedName);
+		const named = lstatBigIntMaybeSync(preparedPath);
+		if (!named) return false;
+		if (!named.isFile() || named.isSymbolicLink() || named.nlink !== 1n) return true;
+		if (
+			canonicalDeviceId(named.dev, managedStoragePlatform()) !== expected.dev ||
+			canonicalFileId(named.ino) !== expected.ino
+		)
+			return false;
+		let prepared: ManagedFileSnapshot;
+		try {
+			prepared = captureManagedFilePrefixNoFollow(preparedPath, REPLACEMENT_CLEANUP_RECEIPT_MAX_BYTES);
+		} catch (error) {
+			if (isEnoent(error)) return false;
+			return true;
+		}
+		if (
+			canonicalDeviceId(prepared.identity.dev, managedStoragePlatform()) !== expected.dev ||
+			canonicalFileId(prepared.identity.ino) !== expected.ino
+		)
+			return true;
+		return preparedReceiptRemovalIsRetained(prepared.bytes);
+	}
+
 	#removePreparedPendingReceipt(parentPath: string, markerPath: string, marker: PendingWorkMarkerNames): boolean {
 		if (!marker.preparedName) return true;
 		const preparedPath = path.join(parentPath, marker.preparedName);
 		const named = lstatBigIntMaybeSync(preparedPath);
 		if (!named) return true;
 		if (!named.isFile() || named.isSymbolicLink() || named.nlink !== 1n) return false;
-		const match = PENDING_WORK_MARKER_NAME.exec(path.basename(markerPath));
-		const markerIdentity = match?.[1]?.split("-");
-		if (markerIdentity?.length !== 2) return false;
-		const expectedDev = BigInt(`0x${markerIdentity[0]}`);
-		const expectedIno = BigInt(`0x${markerIdentity[1]}`);
+		const expected = pendingWorkMarkerReceiptIdentity(markerPath);
+		if (!expected) return false;
+		const expectedDev = expected.dev;
+		const expectedIno = expected.ino;
 		if (
 			canonicalDeviceId(named.dev, managedStoragePlatform()) !== expectedDev ||
 			canonicalFileId(named.ino) !== expectedIno
@@ -4241,6 +4362,7 @@ export class ManagedSessionDescendantStore {
 			canonicalFileId(prepared.identity.ino) !== expectedIno
 		)
 			return false;
+		if (preparedReceiptRemovalIsRetained(prepared.bytes)) return false;
 		let parentIdentity: ReaperParentIdentity;
 		if (parentPath === this.#baseDir) {
 			parentIdentity = this.#subtreeRoot;
@@ -4250,14 +4372,40 @@ export class ManagedSessionDescendantStore {
 			parentIdentity = { dev: parentStat.dev, ino: parentStat.ino };
 		}
 		try {
-			this.#repairReplacementReceiptStaging(prepared.bytes, preparedPath, parentPath, parentIdentity);
+			this.#repairReplacementReceiptStaging(prepared.bytes, preparedPath, parentPath, parentIdentity, () => {
+				let current: ManagedFileSnapshot;
+				try {
+					current = captureManagedFilePrefixNoFollow(preparedPath, REPLACEMENT_CLEANUP_RECEIPT_MAX_BYTES);
+				} catch {
+					return true;
+				}
+				if (
+					canonicalDeviceId(current.identity.dev, managedStoragePlatform()) !== expectedDev ||
+					canonicalFileId(current.identity.ino) !== expectedIno
+				)
+					return true;
+				return preparedReceiptRemovalIsRetained(current.bytes);
+			});
 		} catch (error) {
 			if (isRetryableReplacementReceiptCleanupError(error)) return false;
 			throw error;
 		}
+		let current: ManagedFileSnapshot;
+		try {
+			current = captureManagedFilePrefixNoFollow(preparedPath, REPLACEMENT_CLEANUP_RECEIPT_MAX_BYTES);
+		} catch (error) {
+			if (isEnoent(error)) return true;
+			return false;
+		}
+		if (
+			canonicalDeviceId(current.identity.dev, managedStoragePlatform()) !== expectedDev ||
+			canonicalFileId(current.identity.ino) !== expectedIno
+		)
+			return false;
+		if (preparedReceiptRemovalIsRetained(current.bytes)) return false;
 		removeOwnEntry(
 			preparedPath,
-			{ dev: canonicalDeviceId(prepared.identity.dev), ino: canonicalFileId(prepared.identity.ino) },
+			{ dev: canonicalDeviceId(current.identity.dev), ino: canonicalFileId(current.identity.ino) },
 			"orphaned pending-work prepared receipt",
 		);
 		return true;
@@ -4270,17 +4418,66 @@ export class ManagedSessionDescendantStore {
 		marker: PendingWorkMarkerNames,
 	): boolean {
 		if (!this.#removePreparedPendingReceipt(parentPath, markerPath, marker)) return false;
+		if (
+			(marker.pendingName && pendingWorkPathExists(parentPath, marker.pendingName)) ||
+			(marker.cleanupName && pendingWorkPathExists(parentPath, marker.cleanupName))
+		)
+			return false;
+		if (this.#preparedPendingReceiptIsRetained(parentPath, markerPath, marker)) return false;
 		removeOwnEntry(markerPath, identity, "orphaned pending-work marker");
 		return true;
 	}
 
-	#isFreshReservedPendingWorkMarker(
+	#isRetainedReservedPendingWorkMarker(
 		parentPath: string,
+		markerPath: string,
 		marker: PendingWorkMarkerNames,
 		snapshot: ManagedFileSnapshot,
 	): boolean {
 		if (!marker.preparedName || !pendingWorkPathExists(parentPath, marker.preparedName)) return false;
-		return Number(snapshot.identity.mtimeNs / 1_000_000n) > Date.now() - SCRUBBED_REMNANT_MIN_AGE_MS;
+		if (Number(snapshot.identity.mtimeNs / 1_000_000n) > Date.now() - SCRUBBED_REMNANT_MIN_AGE_MS) return true;
+		return this.#preparedPendingReceiptIsRetained(parentPath, markerPath, marker);
+	}
+
+	#pendingWorkMarkerStagingIsRetained(
+		markerAuthority: ManagedDirectoryRoot,
+		keyDir: string,
+		tempPath: string,
+	): boolean {
+		let bytes: Uint8Array;
+		try {
+			bytes = captureManagedFileNoFollowBounded(tempPath, PENDING_WORK_MARKER_MAX_BYTES).bytes;
+		} catch {
+			return true;
+		}
+		let marker: PendingWorkMarkerNames;
+		try {
+			marker = parsePendingWorkMarker(bytes);
+		} catch {
+			return true;
+		}
+		if (!marker.parentComponents) return true;
+		let parentPath: string;
+		try {
+			parentPath = pendingWorkParentPath(markerAuthority, marker.parentComponents);
+		} catch {
+			return true;
+		}
+		if (path.resolve(pendingWorkKeyDir(markerAuthority, parentPath)) !== path.resolve(keyDir)) return true;
+		if (
+			(marker.pendingName && pendingWorkPathExists(parentPath, marker.pendingName)) ||
+			(marker.cleanupName && pendingWorkPathExists(parentPath, marker.cleanupName))
+		)
+			return true;
+		if (!marker.preparedName) return false;
+		const preparedPath = path.join(parentPath, marker.preparedName);
+		let prepared: ManagedFileSnapshot;
+		try {
+			prepared = captureManagedFilePrefixNoFollow(preparedPath, REPLACEMENT_CLEANUP_RECEIPT_MAX_BYTES);
+		} catch (error) {
+			return !isEnoent(error);
+		}
+		return preparedReceiptRemovalIsRetained(prepared.bytes);
 	}
 
 	#sweepOrphanPendingWorkMarkers(): void {
@@ -4350,7 +4547,10 @@ export class ManagedSessionDescendantStore {
 						keep = true;
 						continue;
 					}
-					if (Number(named.mtimeNs / 1_000_000n) > Date.now() - SCRUBBED_REMNANT_MIN_AGE_MS) {
+					if (
+						Number(named.mtimeNs / 1_000_000n) > Date.now() - SCRUBBED_REMNANT_MIN_AGE_MS ||
+						this.#pendingWorkMarkerStagingIsRetained(markerAuthority, keyDir, tempPath)
+					) {
 						keep = true;
 						continue;
 					}
@@ -4406,7 +4606,7 @@ export class ManagedSessionDescendantStore {
 					keep = true;
 					continue;
 				}
-				if (parentStat && this.#isFreshReservedPendingWorkMarker(parentPath, marker, snapshot)) {
+				if (parentStat && this.#isRetainedReservedPendingWorkMarker(parentPath, markerPath, marker, snapshot)) {
 					keep = true;
 					continue;
 				}
@@ -4470,7 +4670,10 @@ export class ManagedSessionDescendantStore {
 					const named = lstatBigIntMaybeSync(tempPath);
 					if (!named) continue;
 					if (!named.isFile() || named.isSymbolicLink()) throw pendingWorkInvalid();
-					if (Number(named.mtimeNs / 1_000_000n) <= Date.now() - SCRUBBED_REMNANT_MIN_AGE_MS) {
+					if (
+						Number(named.mtimeNs / 1_000_000n) <= Date.now() - SCRUBBED_REMNANT_MIN_AGE_MS &&
+						!this.#pendingWorkMarkerStagingIsRetained(markerAuthority, keyDir, tempPath)
+					) {
 						removeOwnEntry(
 							tempPath,
 							{ dev: canonicalDeviceId(named.dev), ino: canonicalFileId(named.ino) },
@@ -4491,7 +4694,7 @@ export class ManagedSessionDescendantStore {
 				const pendingExists = marker.pendingName ? pendingWorkPathExists(this.#baseDir, marker.pendingName) : false;
 				const cleanupExists = marker.cleanupName ? pendingWorkPathExists(this.#baseDir, marker.cleanupName) : false;
 				if (!pendingExists && !cleanupExists) {
-					if (this.#isFreshReservedPendingWorkMarker(this.#baseDir, marker, snapshot)) {
+					if (this.#isRetainedReservedPendingWorkMarker(this.#baseDir, markerPath, marker, snapshot)) {
 						occupied++;
 						if (occupied > REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT)
 							throw new Error("managed_replace_cleanup_receipt_limit_exceeded");
@@ -7604,12 +7807,14 @@ function publishManagedFileOrReceiptSync(
 		if (!named.isFile() || named.isSymbolicLink() || named.dev !== staged.dev || named.ino !== staged.ino) {
 			throw new Error("destination_identity_changed");
 		}
+		const verifiedIdentity = identity(named, publishedIdentity.sha256);
 		if (fd !== undefined) {
 			secureFileDescriptor(destination, fd, "verify");
 			fs.closeSync(fd);
 			fd = undefined;
-		} else if (!sameIdentity(publishedIdentity, identity(named)))
+		} else if (!sameIdentity(publishedIdentity, verifiedIdentity))
 			throw new Error("managed_publish_identity_mismatch");
+		publishedIdentity = verifiedIdentity;
 		assertManagedDirectoryRoot(receiptParent);
 		fsyncDirectory(parent);
 	} catch (error) {
@@ -7728,6 +7933,8 @@ function replaceManagedFileGeneratedSync(
 	onPendingWorkRegistrationFailed?: () => void,
 ): ManagedFileSnapshot["identity"] {
 	const parent = path.dirname(destination);
+	pendingWorkRoot =
+		pendingWorkRoot && pendingWorkMarkerParentRepresentable(pendingWorkRoot, parent) ? pendingWorkRoot : undefined;
 	ensureManagedDirectory(parent, root, policy);
 	const attemptId = randomUUID();
 	const staging = path.join(parent, `.${path.basename(destination)}.${attemptId}.replacement`);

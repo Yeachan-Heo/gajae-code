@@ -6,6 +6,7 @@ import * as path from "node:path";
 import type { NativeExactUnlinkResult } from "@gajae-code/natives";
 import * as native from "@gajae-code/natives";
 import { captureManagedFileNoFollow } from "../../src/sdk/session-readonly/inspection";
+import { ManagedSessionScopeTestHooks } from "../../src/sdk/session-readonly/scope";
 import {
 	ManagedSessionDescendantStore,
 	ManagedSessionStorageTestHooks,
@@ -16,6 +17,8 @@ import {
 } from "../../src/session/internal/managed-session-storage";
 
 const killFixture = path.join(import.meta.dir, "../fixtures/managed-receipt-step-kill.ts");
+const pauseFixture = path.join(import.meta.dir, "../fixtures/managed-receipt-step-pause.ts");
+const deepCrashFixture = path.join(import.meta.dir, "../fixtures/managed-receipt-deep-crash.ts");
 const repoRoot = path.resolve(import.meta.dir, "../../../..");
 let root: string;
 let previousForcePathBacked: boolean | undefined;
@@ -1973,6 +1976,438 @@ describe("pending-work delayed remnant reaping", () => {
 		} finally {
 			store.close();
 			vi.useRealTimers();
+		}
+	});
+});
+
+function agePreparedProtocolFiles(scope: string): void {
+	const aged = new Date(Date.now() - SCRUBBED_REMNANT_MIN_AGE_MS - 5_000);
+	for (const name of fs.readdirSync(scope)) {
+		if (
+			name.startsWith(".gjc-replace-receipt-prepared-") ||
+			name.startsWith(".gjc-replace-receipt-pending-") ||
+			name.startsWith(".gjc-replace-cleanup-")
+		)
+			fs.utimesSync(path.join(scope, name), aged, aged);
+	}
+	for (const marker of markerFiles(root)) fs.utimesSync(marker, aged, aged);
+}
+
+async function waitForChildStopped(pid: number): Promise<void> {
+	if (!fs.existsSync("/proc/self/stat")) {
+		await Bun.sleep(200);
+		return;
+	}
+	await waitFor(() => {
+		try {
+			const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+			return stat.slice(stat.lastIndexOf(")") + 2).startsWith("T");
+		} catch {
+			return false;
+		}
+	});
+}
+
+function spawnPauseFixture(step: string, readyPath: string) {
+	return Bun.spawn([process.execPath, "--no-env-file", pauseFixture, root, step, readyPath], {
+		cwd: repoRoot,
+		env: { ...process.env, GJC_SDK_DISABLE: "1", RAYON_NUM_THREADS: "1", UV_THREADPOOL_SIZE: "1" },
+		stdin: "ignore",
+		stdout: "ignore",
+		stderr: "pipe",
+	});
+}
+
+async function runPeerAndDelayedPasses(scope: string): Promise<void> {
+	const peer = openStore(root, scope);
+	try {
+		peer.publishNoReplaceSync("peer.log", Buffer.from("peer\n"));
+	} finally {
+		peer.close();
+	}
+	vi.useFakeTimers();
+	try {
+		const delayed = openStore(root, scope);
+		const signal = path.join(scope, ".gjc-exact-unlink-placeholder-delayed-pause");
+		await writePrivateFile(signal, "");
+		try {
+			delayed.publishNoReplaceSync("delayed.log", Buffer.from("delayed\n"));
+			await yieldRealIo();
+			vi.advanceTimersByTime(SCRUBBED_REMNANT_MIN_AGE_MS + 1_000);
+			await waitForRealIo(() => !fs.existsSync(signal));
+		} finally {
+			delayed.close();
+		}
+	} finally {
+		vi.useRealTimers();
+	}
+}
+
+function serializedIdentityFromSnapshot(value: ManagedFileSnapshot) {
+	return {
+		dev: value.dev,
+		ino: value.ino,
+		nlink: value.nlink,
+		size: value.size,
+		mtimeNs: value.mtimeNs,
+		ctimeNs: value.ctimeNs,
+		sha256: value.sha256,
+	};
+}
+
+describe("prepared receipt ownership", () => {
+	for (const step of ["prepared-receipt", "marker-before-receipt"] as const) {
+		it.skipIf(process.platform === "win32")(
+			`keeps a live SIGSTOP writer paused at ${step} across aged peer mutation, close, and delayed pass`,
+			async () => {
+				const scope = createScope(root);
+				const destination = path.join(scope, "session.jsonl");
+				const ready = path.join(root, `ready-${step}`);
+				const child = spawnPauseFixture(step, ready);
+				try {
+					await waitFor(() => fs.existsSync(ready));
+					await waitForChildStopped(child.pid);
+					const prepared = fs.readdirSync(scope).find(name => name.startsWith(".gjc-replace-receipt-prepared-"));
+					if (!prepared) throw new Error("prepared receipt missing");
+					agePreparedProtocolFiles(scope);
+					await runPeerAndDelayedPasses(scope);
+					expect(fs.existsSync(path.join(scope, prepared))).toBe(true);
+					if (step === "marker-before-receipt") expect(markerFiles(root)).toHaveLength(1);
+					child.kill("SIGCONT");
+					const childExit = await child.exited;
+					if (childExit !== 0)
+						throw new Error(
+							`Paused fixture exited ${childExit} at ${step}: ${await new Response(child.stderr).text()}`,
+						);
+					expect(childExit).toBe(0);
+					expect(await Bun.file(destination).text()).toBe("successor\n");
+					expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-"))).toEqual([]);
+					expect(
+						fs
+							.readdirSync(scope)
+							.filter(name => name.startsWith(".session.jsonl.") && name.endsWith(".replacement")),
+					).toEqual([]);
+					expect(markerFiles(root)).toEqual([]);
+				} finally {
+					if (child.exitCode === null) {
+						child.kill("SIGCONT");
+						child.kill("SIGKILL");
+					}
+				}
+			},
+		);
+
+		it(`cleans an aged dead writer killed at ${step} after peer mutation, close, and delayed pass`, async () => {
+			const scope = createScope(root);
+			const destination = path.join(scope, "session.jsonl");
+			const child = spawnKillFixture(step);
+			await child.exited;
+			expect(child.exitCode).toBeNull();
+			agePreparedProtocolFiles(scope);
+			await runPeerAndDelayedPasses(scope);
+			await waitFor(
+				() =>
+					fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-")).length === 0 &&
+					fs.readdirSync(scope).filter(name => name.startsWith(".session.jsonl.") && name.endsWith(".replacement"))
+						.length === 0 &&
+					markerFiles(root).length === 0,
+			);
+			expect(await Bun.file(destination).text()).toBe("predecessor\n");
+		});
+	}
+
+	it.skipIf(process.platform === "win32")(
+		"keeps another store's warm saves at zero root entries while a live writer is paused",
+		async () => {
+			const scope = createScope(root);
+			const destination = path.join(scope, "session.jsonl");
+			const ready = path.join(root, "ready-warm-paused");
+			const child = spawnPauseFixture("marker-before-receipt", ready);
+			try {
+				await waitFor(() => fs.existsSync(ready));
+				await waitForChildStopped(child.pid);
+				agePreparedProtocolFiles(scope);
+				const other = openStore(root, scope);
+				try {
+					other.publishNoReplaceSync("warm.log", Buffer.from("warm seed\n"));
+					await yieldRealIo(50);
+					const counter = installRootEntryCounter(scope);
+					try {
+						for (let index = 0; index < 6; index++) {
+							other.replaceSync("warm.log", Buffer.from(`warm ${index}\n`));
+							expect(counter.entries).toBe(0);
+						}
+					} finally {
+						counter.restore();
+					}
+					expect(await Bun.file(path.join(scope, "warm.log")).text()).toBe("warm 5\n");
+				} finally {
+					other.close();
+				}
+				child.kill("SIGCONT");
+				const childExit = await child.exited;
+				if (childExit !== 0)
+					throw new Error(`Paused fixture exited ${childExit}: ${await new Response(child.stderr).text()}`);
+				expect(await Bun.file(destination).text()).toBe("successor\n");
+				expect(markerFiles(root)).toEqual([]);
+			} finally {
+				if (child.exitCode === null) {
+					child.kill("SIGCONT");
+					child.kill("SIGKILL");
+				}
+			}
+		},
+	);
+
+	it("keeps a remote-host prepared receipt and its marker across peer sweeps", async () => {
+		const scope = createScope(root);
+		const destination = path.join(scope, "session.jsonl");
+		await writePrivateFile(destination, "predecessor\n");
+		const attemptId = randomUUID();
+		const stagingName = `.session.jsonl.${attemptId}.replacement`;
+		const stagingPath = path.join(scope, stagingName);
+		await writePrivateFile(stagingPath, "successor\n");
+		const predecessor = serializedIdentityFromSnapshot(await snapshot(destination));
+		const successor = serializedIdentityFromSnapshot(await snapshot(stagingPath));
+		const preparedName = `.gjc-replace-receipt-prepared-${randomUUID()}.json`;
+		const preparedPath = path.join(scope, preparedName);
+		const receipt = {
+			version: 3,
+			staging: stagingPath,
+			destination,
+			successor,
+			predecessor,
+			publisher: {
+				attemptId,
+				ownerId: randomUUID(),
+				pid: process.pid,
+				incarnation: "linux:1",
+				host: "remote-host.invalid",
+			},
+		};
+		await writePrivateFile(preparedPath, JSON.stringify(receipt));
+		const preparedStat = fs.lstatSync(preparedPath, { bigint: true });
+		const key = createHash("sha256")
+			.update(`pending-work-v1\0${JSON.stringify(["scope"])}`)
+			.digest("hex");
+		const keyDir = path.join(root, ".gjc-pending-work", key);
+		fs.mkdirSync(keyDir, { recursive: true, mode: 0o700 });
+		const markerPath = path.join(
+			keyDir,
+			`.marker-${BigInt(preparedStat.dev).toString(16)}-${BigInt(preparedStat.ino).toString(16)}.json`,
+		);
+		const pendingName = `.gjc-replace-receipt-pending-0-0-receipt-${predecessor.dev}-${predecessor.ino}.json`;
+		await writePrivateFile(
+			markerPath,
+			JSON.stringify({
+				version: 1,
+				parentComponents: ["scope"],
+				preparedName,
+				pendingName,
+			}),
+		);
+		const aged = new Date(Date.now() - SCRUBBED_REMNANT_MIN_AGE_MS - 5_000);
+		fs.utimesSync(preparedPath, aged, aged);
+		fs.utimesSync(markerPath, aged, aged);
+		await runPeerAndDelayedPasses(scope);
+		expect(fs.existsSync(preparedPath)).toBe(true);
+		expect(fs.existsSync(stagingPath)).toBe(true);
+		expect(fs.existsSync(markerPath)).toBe(true);
+	});
+
+	it("does not fail a peer save or close on a malformed prepared receipt", async () => {
+		const scope = createScope(root);
+		const destination = path.join(scope, "session.jsonl");
+		await writePrivateFile(destination, "predecessor\n");
+		const attemptId = "not-a-uuid";
+		const predecessor = serializedIdentityFromSnapshot(await snapshot(destination));
+		const malformedPath = path.join(scope, `.gjc-replace-receipt-prepared-${randomUUID()}.json`);
+		await writePrivateFile(
+			malformedPath,
+			JSON.stringify({
+				version: 3,
+				staging: path.join(scope, `.session.jsonl.${attemptId}.replacement`),
+				destination,
+				successor: predecessor,
+				predecessor,
+				publisher: {
+					attemptId,
+					ownerId: "bad",
+					pid: process.pid,
+					incarnation: "linux:1",
+					host: os.hostname(),
+				},
+			}),
+		);
+		const aged = new Date(Date.now() - SCRUBBED_REMNANT_MIN_AGE_MS - 5_000);
+		fs.utimesSync(malformedPath, aged, aged);
+		await runPeerAndDelayedPasses(scope);
+		expect(fs.existsSync(malformedPath)).toBe(true);
+	});
+});
+
+function componentsWithJoinedLength(total: number): string[] {
+	const components: string[] = [];
+	let remaining = total;
+	while (remaining > 0) {
+		if (remaining <= 200) {
+			components.push("x".repeat(remaining));
+			break;
+		}
+		let length = Math.min(200, remaining);
+		if (remaining - length === 1) length -= 1;
+		components.push("x".repeat(length));
+		remaining -= length + 1;
+	}
+	return components;
+}
+
+function createNestedScope(targetRoot: string, relativeLength: number): string {
+	const scope = path.join(targetRoot, ...componentsWithJoinedLength(relativeLength));
+	fs.mkdirSync(scope, { recursive: true, mode: 0o700 });
+	return scope;
+}
+
+describe("marker representation bounds", () => {
+	for (const [relativeLength, expectMarkers] of [
+		[1023, true],
+		[1024, true],
+		[1025, false],
+	] as const) {
+		it(`replaces a file at parent length ${relativeLength} with ${expectMarkers ? "markers" : "markerless reconciliation"}`, async () => {
+			const scope = createNestedScope(root, relativeLength);
+			const destination = path.join(scope, "session.jsonl");
+			await writePrivateFile(destination, "predecessor\n");
+			const store = openStore(root, scope);
+			try {
+				store.replaceSync("session.jsonl", Buffer.from("successor\n"));
+			} finally {
+				store.close();
+			}
+			expect(await Bun.file(destination).text()).toBe("successor\n");
+			expect(fs.existsSync(path.join(root, ".gjc-pending-work"))).toBe(expectMarkers);
+			expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-"))).toEqual([]);
+		});
+	}
+
+	it("replaces a file at six 200-character parent components and recovers a crash", async () => {
+		const components = Array.from({ length: 6 }, (_, index) => `${index}${"d".repeat(199)}`);
+		const scope = path.join(root, ...components);
+		expect(components.join("/").length).toBeGreaterThan(1024);
+		fs.mkdirSync(scope, { recursive: true, mode: 0o700 });
+		const destination = path.join(scope, "session.jsonl");
+		await writePrivateFile(destination, "predecessor\n");
+		const store = openStore(root, scope);
+		try {
+			store.replaceSync("session.jsonl", Buffer.from("successor\n"));
+		} finally {
+			store.close();
+		}
+		expect(await Bun.file(destination).text()).toBe("successor\n");
+		expect(fs.existsSync(path.join(root, ".gjc-pending-work"))).toBe(false);
+
+		const crashChild = Bun.spawn([process.execPath, "--no-env-file", deepCrashFixture, root, "receipt-pending"], {
+			cwd: repoRoot,
+			env: { ...process.env, GJC_SDK_DISABLE: "1", RAYON_NUM_THREADS: "1", UV_THREADPOOL_SIZE: "1" },
+			stdin: "ignore",
+			stdout: "ignore",
+			stderr: "pipe",
+		});
+		// The fixture overwrites the destination with its own predecessor before killing.
+		await crashChild.exited;
+		expect(crashChild.exitCode).toBeNull();
+		expect(await Bun.file(destination).text()).toBe("predecessor\n");
+		const reopened = openStore(root, scope);
+		try {
+			reopened.publishNoReplaceSync("reopened.log", Buffer.from("reopened\n"));
+		} finally {
+			reopened.close();
+		}
+		const recovered = openStore(root, scope);
+		try {
+			recovered.replaceSync("session.jsonl", Buffer.from("recovered\n"));
+			recovered.replaceSync("session.jsonl", Buffer.from("recovered again\n"));
+		} finally {
+			recovered.close();
+		}
+		expect(await Bun.file(destination).text()).toBe("recovered again\n");
+		expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-"))).toEqual([]);
+	});
+
+	it("falls back markerless when a within-length parent would overflow the marker file", async () => {
+		const components = componentsWithJoinedLength(1024).map(component => "\u0001".repeat(component.length));
+		const scope = path.join(root, ...components);
+		fs.mkdirSync(scope, { recursive: true, mode: 0o700 });
+		const destination = path.join(scope, "session.jsonl");
+		await writePrivateFile(destination, "predecessor\n");
+		const store = openStore(root, scope);
+		try {
+			store.replaceSync("session.jsonl", Buffer.from("successor\n"));
+		} finally {
+			store.close();
+		}
+		expect(await Bun.file(destination).text()).toBe("successor\n");
+		expect(fs.existsSync(path.join(root, ".gjc-pending-work"))).toBe(false);
+	});
+
+	it("switches marker fallback around the platform marker path bound", async () => {
+		const previousPlatform = ManagedSessionScopeTestHooks.platform;
+		ManagedSessionScopeTestHooks.platform = "darwin";
+		try {
+			const maxMarkerName = `.marker-${"f".repeat(16)}-${"f".repeat(16)}.json`;
+			const maxTempName = `.tmp-${"9".repeat(10)}-00000000-0000-0000-0000-000000000000`;
+			const relativeSuffix =
+				Math.max(
+					path.join(".gjc-pending-work", "0".repeat(64), maxMarkerName).length,
+					path.join(".gjc-pending-work", "0".repeat(64), maxTempName).length,
+				) + 1;
+			for (const [caseIndex, markerPathLength, expectMarkers] of [
+				[0, 1022, true],
+				[1, 1023, true],
+				[2, 1024, false],
+			] as const) {
+				const targetConfiguredLength = markerPathLength - relativeSuffix;
+				const relativeLength = targetConfiguredLength - root.length - 1;
+				const components = componentsWithJoinedLength(relativeLength);
+				components[0] = `${caseIndex}${components[0]!.slice(1)}`;
+				const configured = path.join(root, ...components);
+				const scope = path.join(configured, "scope");
+				fs.mkdirSync(scope, { recursive: true, mode: 0o700 });
+				const destination = path.join(scope, "session.jsonl");
+				await writePrivateFile(destination, "predecessor\n");
+				const store = openStore(configured, scope);
+				try {
+					store.replaceSync("session.jsonl", Buffer.from("successor\n"));
+				} finally {
+					store.close();
+				}
+				expect(await Bun.file(destination).text()).toBe("successor\n");
+				expect(fs.existsSync(path.join(configured, ".gjc-pending-work"))).toBe(expectMarkers);
+			}
+		} finally {
+			ManagedSessionScopeTestHooks.platform = previousPlatform;
+		}
+	});
+
+	it("falls back markerless when the marker path would exceed the platform path bound", async () => {
+		const previousPlatform = ManagedSessionScopeTestHooks.platform;
+		ManagedSessionScopeTestHooks.platform = "darwin";
+		try {
+			const configured = createNestedScope(root, 900);
+			const scope = path.join(configured, "scope");
+			fs.mkdirSync(scope, { recursive: true, mode: 0o700 });
+			const destination = path.join(scope, "session.jsonl");
+			await writePrivateFile(destination, "predecessor\n");
+			const store = openStore(configured, scope);
+			try {
+				store.replaceSync("session.jsonl", Buffer.from("successor\n"));
+			} finally {
+				store.close();
+			}
+			expect(await Bun.file(destination).text()).toBe("successor\n");
+			expect(fs.existsSync(path.join(configured, ".gjc-pending-work"))).toBe(false);
+		} finally {
+			ManagedSessionScopeTestHooks.platform = previousPlatform;
 		}
 	});
 });
