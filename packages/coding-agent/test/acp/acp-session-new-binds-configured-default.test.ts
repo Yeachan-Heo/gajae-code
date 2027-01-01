@@ -2,7 +2,7 @@ import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { SessionNotification } from "@agentclientprotocol/sdk/unstable";
-import { TempDir } from "@gajae-code/utils";
+
 import packageJson from "../../package.json" with { type: "json" };
 import {
 	AcpAgent,
@@ -14,6 +14,12 @@ import type { AcpStartupOptions } from "../../src/modes/acp/startup-options";
 import { writeBrokerDiscovery } from "../../src/sdk/broker/discovery";
 import { SessionIndex } from "../../src/sdk/broker/session-index";
 import { SESSION_INDEX_EVENT_VERSION } from "../../src/sdk/broker/state-version";
+import { trackTempDirs } from "../helpers/tracked-temp-dirs";
+
+// The fixture aborts the ACP connection and removes its directory at once, but the
+// agent tears its sessions down asynchronously and reopens the session index,
+// recreating agent/sdk/sessions; the tracked sweep removes it at the end of the file.
+const trackedTemp = trackTempDirs();
 
 setDefaultTimeout(20_000);
 
@@ -28,7 +34,7 @@ interface BindingFixtureOptions {
 }
 
 async function createBindingFixture(options: BindingFixtureOptions = {}) {
-	const tempDir = TempDir.createSync("@acp-bind-default-");
+	const tempDir = trackedTemp.tempDirSync("@acp-bind-default-");
 	const agentDir = path.join(tempDir.path(), "agent");
 	const cwd = path.join(tempDir.path(), "workspace");
 	const sessionId = `bind-default-session-${++fixtureCounter}`;
