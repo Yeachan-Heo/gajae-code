@@ -750,6 +750,92 @@ describe("SessionManager configured model chain persistence", () => {
 	});
 
 	itPosix(
+		"retires a legacy staged role override across an omitted non-provider parent on compacted replay",
+		async () => {
+			const root = makeTempDir();
+			const cwd = path.join(root, "project");
+			const agentDir = path.join(root, "agent");
+			await fsPromises.mkdir(cwd, { recursive: true });
+			const storage = new FileSessionStorage();
+			const destination = SessionManager.managedDestination(cwd, agentDir, storage);
+			const imageSelector = "anthropic/claude-opus-5-6";
+			const staleOrderedImageChain = [`${imageSelector}:high`, "openai/gpt-4o"];
+			const baseState = {
+				version: 1 as const,
+				preset: "session-a",
+				sessionScoped: true,
+				presetRoles: { defaultSelector: "anthropic/claude-sonnet-4-5", modelRoles: {}, agentModelOverrides: {} },
+				roleOverrides: { modelRoles: {}, agentModelOverrides: {} },
+			};
+			const profileState = {
+				...baseState,
+				roleOverrides: { modelRoles: { image: staleOrderedImageChain }, agentModelOverrides: {} },
+			};
+
+			const initial = SessionManager.create(cwd, destination, storage);
+			let sessionFile = "";
+			try {
+				initial.appendMessage({ role: "user", content: "before role selection", timestamp: Date.now() });
+				initial.appendSessionModelProfileState(baseState);
+				await initial.ensureOnDisk();
+				await initial.flush();
+				// Base-format default-only staging chain and default model_change. The
+				// staged chain introduced the stale image override relative to the prior
+				// persisted state.
+				initial.appendConfiguredModelChain({
+					role: "default",
+					entries: staleOrderedImageChain,
+					origin: "profile-activation",
+					identity: "session-a",
+					explicitHead: true,
+					cleared: false,
+					sessionModelProfileState: profileState,
+				});
+				initial.appendThinkingLevelChange("high");
+				initial.appendModelChange(imageSelector, "default");
+				// An ordinary message between the staged default write and the interrupted
+				// legacy role model_change is a real parent barrier. Compaction provider-state
+				// projection omits it; synthetic reparenting must not fabricate pairing.
+				initial.appendMessage({ role: "user", content: "intervening message", timestamp: Date.now() });
+				initial.appendModelChange(imageSelector, "image");
+				const keptId = initial.appendMessage({
+					role: "user",
+					content: "kept after role write",
+					timestamp: Date.now(),
+				});
+				initial.appendMessage({ role: "user", content: "kept tail", timestamp: Date.now() });
+				initial.appendCompaction("summary", undefined, keptId, 10_000);
+				initial.setSessionMemoryMode("enabled");
+				sessionFile = initial.getSessionFile() ?? "";
+				expect(sessionFile).not.toBe("");
+			} finally {
+				await initial.close();
+			}
+
+			const cold = await SessionManager.open(sessionFile, destination, storage, "copy-retain", "enabled");
+			let coldContext: SessionContext;
+			try {
+				expect(cold.getSessionMemoryStats().coldRetirementActive).toBe(true);
+				coldContext = cold.buildSessionContext();
+				expect(coldContext.sessionModelProfileState?.roleOverrides.modelRoles.image).toBeUndefined();
+			} finally {
+				await cold.close();
+			}
+
+			const eager = await SessionManager.open(sessionFile, destination, storage, "copy-retain", "off");
+			try {
+				expect(
+					eager.buildSessionContext().sessionModelProfileState?.roleOverrides.modelRoles.image,
+				).toBeUndefined();
+				expect(eager.buildSessionContext()).toEqual(coldContext);
+			} finally {
+				await eager.close();
+			}
+		},
+		60_000,
+	);
+
+	itPosix(
 		"rejects a legacy provider-state sidecar commit and rebuilds missing role model changes",
 		async () => {
 			const root = makeTempDir();

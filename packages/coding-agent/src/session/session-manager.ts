@@ -980,6 +980,13 @@ export interface SessionEntryBase {
 	id: string;
 	parentId: string | null;
 	timestamp: string;
+	/**
+	 * Marker-only field on in-memory bounded provider-state projection clones: the
+	 * transcript parent id before synthetic reparenting, so replay can validate
+	 * parent-child provenance instead of trusting fabricated adjacency. Never
+	 * written to the session transcript.
+	 */
+	providerStateOriginalParentId?: string | null;
 }
 
 export interface ColdSpillRef {
@@ -1282,6 +1289,8 @@ export type ConfiguredModelChainEntry = SharedConfiguredModelChainEntry & {
 	 * chain for its provider-state key. Never written to the session transcript.
 	 */
 	providerStateLegacyPreviousChain?: true;
+	/** Marker-only field on bounded provider-state projection clones; see {@link SessionEntryBase}. */
+	providerStateOriginalParentId?: string | null;
 };
 
 export type ConfiguredModelChain = Pick<
@@ -4072,13 +4081,27 @@ function buildDetachedProviderContextEntries(
 	let syntheticParentId: string | null = null;
 	for (const stateEntry of resolvedProviderState) {
 		if (projectedIds.has(stateEntry.id)) continue;
-		providerStateEntries.push({ ...stateEntry, parentId: syntheticParentId });
+		providerStateEntries.push({
+			...stateEntry,
+			providerStateOriginalParentId:
+				stateEntry.providerStateOriginalParentId !== undefined
+					? stateEntry.providerStateOriginalParentId
+					: stateEntry.parentId,
+			parentId: syntheticParentId,
+		});
 		syntheticParentId = stateEntry.id;
 	}
 	const detachedEntries = [...providerStateEntries, ...providerEntries];
 	if (providerEntries[0] && syntheticParentId) {
 		// Re-parent only the projected entry, not its identity used for receipt validation.
-		detachedEntries[providerStateEntries.length] = { ...providerEntries[0], parentId: syntheticParentId };
+		detachedEntries[providerStateEntries.length] = {
+			...providerEntries[0],
+			providerStateOriginalParentId:
+				providerEntries[0].providerStateOriginalParentId !== undefined
+					? providerEntries[0].providerStateOriginalParentId
+					: providerEntries[0].parentId,
+			parentId: syntheticParentId,
+		};
 	}
 	return detachedEntries;
 }
@@ -4185,12 +4208,18 @@ function projectSessionContext(
 		sawDefaultModelChange: boolean;
 		model?: string;
 		correlationId?: string;
+		/** Last real transcript entry in the staged chain; validates contiguous pairing. */
+		stagedEntryId?: string;
+		/** Real default model_change id expected as the role entry's direct parent. */
+		defaultModelChangeId?: string;
 		baseRoleSelection?: {
 			entries: readonly string[];
 			state: ps.SessionModelProfileState;
 			previousState: ps.SessionModelProfileState | undefined;
 		};
 	};
+	const transcriptParentIdOf = (entry: SessionEntry): string | null =>
+		entry.providerStateOriginalParentId !== undefined ? entry.providerStateOriginalParentId : entry.parentId;
 	const reconcileModelChangeRoleOverride = (
 		role: string,
 		model: string | undefined,
@@ -4292,8 +4321,16 @@ function projectSessionContext(
 		const pendingRoleSelection = stagedRoleSelection;
 		stagedRoleSelection = undefined;
 		if (entry.type === "thinking_level_change") {
-			if (pendingRoleSelection && !pendingRoleSelection.sawDefaultModelChange)
-				stagedRoleSelection = pendingRoleSelection;
+			if (
+				pendingRoleSelection &&
+				!pendingRoleSelection.sawDefaultModelChange &&
+				// Legacy base-format staging has no correlation id; bounded projection can
+				// place reduced entries next to each other, so require the real parent link.
+				(pendingRoleSelection.correlationId !== undefined ||
+					pendingRoleSelection.baseRoleSelection === undefined ||
+					transcriptParentIdOf(entry) === pendingRoleSelection.stagedEntryId)
+			)
+				stagedRoleSelection = { ...pendingRoleSelection, stagedEntryId: entry.id };
 			thinkingLevel = entry.thinkingLevel ?? "off";
 		} else if (entry.type === "model_change") {
 			const role = entry.role ?? "default";
@@ -4302,12 +4339,16 @@ function projectSessionContext(
 				pendingRoleSelection &&
 				!pendingRoleSelection.sawDefaultModelChange &&
 				!entry.cleared &&
-				entry.model
+				entry.model &&
+				(pendingRoleSelection.correlationId !== undefined ||
+					pendingRoleSelection.baseRoleSelection === undefined ||
+					transcriptParentIdOf(entry) === pendingRoleSelection.stagedEntryId)
 			)
 				stagedRoleSelection = {
 					...pendingRoleSelection,
 					sawDefaultModelChange: true,
 					model: entry.model,
+					defaultModelChangeId: entry.id,
 				};
 			if (entry.cleared) {
 				delete models[role];
@@ -4331,6 +4372,10 @@ function projectSessionContext(
 					pendingRoleSelection.correlationId === undefined &&
 					entry.roleSelectionCorrelationId === undefined &&
 					!entry.cleared &&
+					pendingRoleSelection.defaultModelChangeId !== undefined &&
+					// Synthetic provider-state reparenting must never make an unpaired legacy
+					// role write look adjacent to the staged default model_change.
+					transcriptParentIdOf(entry) === pendingRoleSelection.defaultModelChangeId &&
 					pendingRoleSelection.model === entry.model &&
 					baseStagedRoleSelectionMatchesOverride(pendingRoleSelection, role, entry.model);
 				reconcileModelChangeRoleOverride(
@@ -4367,6 +4412,7 @@ function projectSessionContext(
 								stagedRoleSelection = {
 									sawDefaultModelChange: false,
 									correlationId: configuredChain.roleSelectionCorrelationId,
+									stagedEntryId: entry.id,
 								};
 							else if (
 								configuredChain.sessionModelProfileState !== null &&
@@ -4374,6 +4420,7 @@ function projectSessionContext(
 							)
 								stagedRoleSelection = {
 									sawDefaultModelChange: false,
+									stagedEntryId: entry.id,
 									baseRoleSelection: {
 										entries: configuredChain.entries,
 										state: validated,
