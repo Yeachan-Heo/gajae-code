@@ -435,8 +435,12 @@ export class ArtifactManager {
 		// Memoized: concurrent first writers must not each rescan and restart the
 		// ID counter at the same value, which would collide on publish.
 		if (!this.#initializedComplete) {
-			await this.#refreshExistingIds();
-			this.#assertNamespace();
+			for (let attempt = 0; attempt < 2; attempt++) {
+				await this.#refreshExistingIds();
+				this.#assertNamespace();
+				if (this.#initializedComplete) break;
+			}
+			if (!this.#initializedComplete) throw new Error("artifact_lookup_state_unstable");
 		}
 	}
 
@@ -933,6 +937,11 @@ export class ArtifactManager {
 		if (!this.#legacyArtifacts || !this.#lookupRootStamp) return;
 		const id = artifactFileId(filename);
 		if (id === undefined) return;
+		const numericId = Number(id);
+		if (Number.isSafeInteger(numericId)) {
+			this.#lookupPayloadMaxId = Math.max(this.#lookupPayloadMaxId, numericId);
+			this.#nextId = Math.max(this.#nextId, numericId + 1);
+		}
 		const existing = this.#lookupEntry(id);
 		if (existing?.kind === "ambiguous" || (existing?.kind === "file" && existing.filename !== filename)) {
 			this.#lookupOverrides.set(id, { kind: "ambiguous" });
@@ -985,6 +994,7 @@ export class ArtifactManager {
 		if (this.#ownRootStamp && sameLookupRootStamp(current, this.#ownRootStamp)) return;
 		const nextId = this.#nextId;
 		await this.#refreshExistingIds();
+		if (!this.#legacyArtifacts || !this.#lookupRootStamp) throw new Error("artifact_lookup_state_unstable");
 		// Preserve pending claim-conflict retries while still reserving unclaimed
 		// legacy payload IDs discovered by the refresh.
 		this.#nextId = Math.max(nextId, this.#lookupPayloadMaxId + 1);
@@ -999,6 +1009,7 @@ export class ArtifactManager {
 		if (this.#ownRootStamp && sameLookupRootStamp(current, this.#ownRootStamp)) return;
 		const nextId = this.#nextId;
 		this.#refreshExistingIdsSync();
+		if (!this.#legacyArtifacts || !this.#lookupRootStamp) throw new Error("artifact_lookup_state_unstable");
 		this.#nextId = Math.max(nextId, this.#lookupPayloadMaxId + 1);
 		this.#ownRootStamp = undefined;
 	}
@@ -1027,13 +1038,20 @@ export class ArtifactManager {
 		this.#store?.assertBound();
 		const rootAfter = captureLookupRootStamp(this.#dir);
 		const stable = rootBefore !== null && rootAfter !== null && sameLookupRootStamp(rootBefore, rootAfter);
+		this.#lookupOverrides.clear();
+		this.#ownRootStamp = undefined;
+		if (!stable) {
+			this.#legacyArtifacts = undefined;
+			this.#lookupRootStamp = undefined;
+			this.#lookupRootStampTrusted = false;
+			this.#initializedComplete = false;
+			return;
+		}
 		this.#nextId = Math.max(this.#nextId, built.maxId + 1);
 		this.#lookupPayloadMaxId = built.maxPayloadId;
-		this.#lookupOverrides.clear();
-		this.#legacyArtifacts = stable ? built.map : undefined;
-		this.#lookupRootStamp = stable ? rootAfter : undefined;
-		this.#ownRootStamp = undefined;
-		this.#lookupRootStampTrusted = stable ? lookupStampClearlyOlderThanListing(rootAfter, listingStartedMs) : false;
+		this.#legacyArtifacts = built.map;
+		this.#lookupRootStamp = rootAfter;
+		this.#lookupRootStampTrusted = lookupStampClearlyOlderThanListing(rootAfter, listingStartedMs);
 		this.#initializedComplete = true;
 	}
 
@@ -1053,13 +1071,20 @@ export class ArtifactManager {
 		this.#store?.assertBound();
 		const rootAfter = captureLookupRootStamp(this.#dir);
 		const stable = rootBefore !== null && rootAfter !== null && sameLookupRootStamp(rootBefore, rootAfter);
+		this.#lookupOverrides.clear();
+		this.#ownRootStamp = undefined;
+		if (!stable) {
+			this.#legacyArtifacts = undefined;
+			this.#lookupRootStamp = undefined;
+			this.#lookupRootStampTrusted = false;
+			this.#initializedComplete = false;
+			throw new Error("artifact_lookup_state_unstable");
+		}
 		this.#nextId = Math.max(this.#nextId, built.maxId + 1);
 		this.#lookupPayloadMaxId = built.maxPayloadId;
-		this.#lookupOverrides.clear();
-		this.#legacyArtifacts = stable ? built.map : undefined;
-		this.#lookupRootStamp = stable ? rootAfter : undefined;
-		this.#ownRootStamp = undefined;
-		this.#lookupRootStampTrusted = stable ? lookupStampClearlyOlderThanListing(rootAfter, listingStartedMs) : false;
+		this.#legacyArtifacts = built.map;
+		this.#lookupRootStamp = rootAfter;
+		this.#lookupRootStampTrusted = lookupStampClearlyOlderThanListing(rootAfter, listingStartedMs);
 	}
 
 	/**

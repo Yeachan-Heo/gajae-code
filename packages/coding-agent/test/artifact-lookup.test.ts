@@ -441,6 +441,62 @@ describe("named-claim artifact lookup", () => {
 		expect(await manager.readRange("5")).toBe("own");
 	});
 
+	it("reserves an own numeric named write before later allocations", async () => {
+		const { store } = await openRoot(4);
+		const manager = new ArtifactManager(store);
+		expect(await manager.exists("999999")).toBe(false);
+		await manager.publishNamedNoReplace("0.read.log", Buffer.from("own"));
+		expect(await manager.save("next", "bash")).toBe("1");
+
+		const second = await openRoot(4);
+		const other = new ArtifactManager(second.store);
+		expect(await other.exists("999999")).toBe(false);
+		await other.publishNamedNoReplace("0.read.log", Buffer.from("own"));
+		expect((await other.allocatePath("bash")).id).toBe("1");
+		expect(other.allocateId()).toBe(2);
+	});
+
+	it("retries an unstable cold scan before allocating", async () => {
+		const { store, dir } = await openRoot(1);
+		const manager = new ArtifactManager(store);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let intercepted = false;
+		const original = fsp.opendir;
+		const spy = vi.spyOn(fsp, "opendir").mockImplementation(((...args: Parameters<typeof fsp.opendir>) => {
+			const pending = original(...args);
+			if (path.resolve(String(args[0])) !== path.resolve(dir) || intercepted) return pending;
+			intercepted = true;
+			return pending.then(directory => {
+				const wrapper = {
+					async *[Symbol.asyncIterator]() {
+						let first = true;
+						for await (const entry of directory) {
+							yield entry;
+							if (first) {
+								first = false;
+								entered.resolve();
+								await release.promise;
+							}
+						}
+					},
+					close: () => directory.close(),
+				};
+				return wrapper as unknown as typeof directory;
+			});
+		}) as typeof fsp.opendir);
+		restores.push(() => spy.mockRestore());
+
+		const first = manager.exists("999999").catch(error => error);
+		await entered.promise;
+		await store.publishNoReplace("0.old.log", Buffer.from("old"));
+		const past = new Date(Date.now() - 1000);
+		fsSync.utimesSync(dir, past, past);
+		release.resolve();
+		expect(await first).toBe(false);
+		expect(await manager.save("next", "read")).toBe("1");
+	});
+
 	it("refreshes before an own commit when beforePublish adds an external payload", async () => {
 		const { store } = await openRoot(4);
 		const manager = new ArtifactManager(store);
