@@ -1257,6 +1257,8 @@ export interface ModelChangeEntry extends SessionEntryBase {
 	reason?: string;
 	/** Effective thinking level when the change was recorded. */
 	thinkingLevel?: string | null;
+	/** Correlates a head-native role model_change with its staged default-chain operation. */
+	roleSelectionCorrelationId?: string;
 }
 
 /** Persisted configured fallback chain for one model role. */
@@ -1272,6 +1274,7 @@ export type ConfiguredModelChain = Pick<
 	| "explicitHead"
 	| "cleared"
 	| "sessionModelProfileState"
+	| "roleSelectionCorrelationId"
 >;
 
 export interface DefaultModelSelectionEntriesOptions {
@@ -4112,9 +4115,10 @@ function projectSessionContext(
 	let hasExplicitDefaultModel = false;
 	// A head-native staged role selection writes its updated profile state into a
 	// configured default chain and then appends [optional thinking, default
-	// model_change, role model_change] in one atomic group. Track that exact durable
-	// sequence so unrelated legacy model_change entries cannot inherit its provenance.
-	let headNativeRoleSelection: { sawDefaultModelChange: boolean; model?: string } | undefined;
+	// model_change, role model_change] in one atomic group. The chain and role
+	// model_change share an operation-specific correlation id so an adjacent
+	// same-model legacy model_change cannot inherit that provenance.
+	let headNativeRoleSelection: { sawDefaultModelChange: boolean; model?: string; correlationId: string } | undefined;
 
 	for (const entry of path) {
 		const pendingRoleSelection = headNativeRoleSelection;
@@ -4132,7 +4136,11 @@ function projectSessionContext(
 				!entry.cleared &&
 				entry.model
 			)
-				headNativeRoleSelection = { sawDefaultModelChange: true, model: entry.model };
+				headNativeRoleSelection = {
+					sawDefaultModelChange: true,
+					model: entry.model,
+					correlationId: pendingRoleSelection.correlationId,
+				};
 			if (entry.cleared) {
 				delete models[role];
 				if (role === "default") hasExplicitDefaultModel = true;
@@ -4143,6 +4151,8 @@ function projectSessionContext(
 			if (role !== "default") {
 				const pairedHeadNativeRoleSelection =
 					pendingRoleSelection?.sawDefaultModelChange === true &&
+					pendingRoleSelection.correlationId !== undefined &&
+					entry.roleSelectionCorrelationId === pendingRoleSelection.correlationId &&
 					!entry.cleared &&
 					pendingRoleSelection.model === entry.model;
 				reconcileModelChangeRoleOverride(role, entry.model, pairedHeadNativeRoleSelection);
@@ -4162,8 +4172,15 @@ function projectSessionContext(
 					const validated = ps.validateSessionModelProfileState(configuredChain.sessionModelProfileState);
 					if (validated) {
 						sessionModelProfileState = validated;
-						if (configuredChain.role === "default" && configuredChain.origin === "profile-activation")
-							headNativeRoleSelection = { sawDefaultModelChange: false };
+						if (
+							configuredChain.role === "default" &&
+							configuredChain.origin === "profile-activation" &&
+							configuredChain.roleSelectionCorrelationId !== undefined
+						)
+							headNativeRoleSelection = {
+								sawDefaultModelChange: false,
+								correlationId: configuredChain.roleSelectionCorrelationId,
+							};
 					} else {
 						logger.warn("Ignored unreadable embedded session_model_profile_state chain payload", {
 							entryId: entry.id,
@@ -21174,6 +21191,8 @@ export class SessionManager {
 			entries.push(temporaryEntry);
 			parentId = temporaryEntry.id;
 		}
+		const roleSelectionCorrelationId =
+			options?.selectionRole && options.selectionRole !== "default" ? crypto.randomUUID() : undefined;
 		if (options?.configuredDefaultChain) {
 			const chainEntry: ConfiguredModelChainEntry = {
 				type: "configured_model_chain",
@@ -21192,6 +21211,7 @@ export class SessionManager {
 				...(options.sessionModelProfileState !== undefined
 					? { sessionModelProfileState: options.sessionModelProfileState }
 					: {}),
+				...(roleSelectionCorrelationId ? { roleSelectionCorrelationId } : {}),
 				...(thinkingLevel !== undefined ? { selectionThinkingLevel: thinkingLevel } : {}),
 			};
 			entryIds.set(chainEntry.id, chainEntry);
@@ -21229,6 +21249,7 @@ export class SessionManager {
 				timestamp: new Date().toISOString(),
 				model,
 				role: options.selectionRole,
+				...(roleSelectionCorrelationId ? { roleSelectionCorrelationId } : {}),
 			};
 			entries.push(roleEntry);
 		}

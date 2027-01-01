@@ -30,6 +30,8 @@ export interface ModelChangeEntry extends SessionEntryBase {
 	reason?: string;
 	/** Effective thinking level when the change was recorded. */
 	thinkingLevel?: string | null;
+	/** Correlates a head-native role model_change with its staged default-chain operation. */
+	roleSelectionCorrelationId?: string;
 }
 
 export interface ServiceTierChangeEntry extends SessionEntryBase {
@@ -136,6 +138,8 @@ export interface ConfiguredModelChainEntry extends SessionEntryBase {
 	selectionThinkingLevel?: string | null;
 	/** Session-profile state atomically paired with a profile-activation chain; null clears it. */
 	sessionModelProfileState?: unknown;
+	/** Correlates this staged chain with the role model_change written by the same operation. */
+	roleSelectionCorrelationId?: string;
 }
 
 export interface CustomCompactionSessionEntries {}

@@ -148,6 +148,7 @@ describe("session-owned model profile state", () => {
 		mpreset?: string,
 		startupModel?: Model,
 		registry: ModelRegistry = modelRegistry,
+		options?: { toolNames?: string[] },
 	) {
 		const manager = file ? await SessionManager.open(file) : SessionManager.create(tempDir.path(), tempDir.path());
 		const created = await createAgentSession({
@@ -169,7 +170,7 @@ describe("session-owned model profile state", () => {
 			slashCommands: [],
 			enableMCP: false,
 			enableLsp: false,
-			toolNames: [],
+			toolNames: options?.toolNames ?? [],
 			skipPythonPreflight: true,
 			deferOptionalModelRefresh: true,
 		});
@@ -907,6 +908,41 @@ describe("session-owned model profile state", () => {
 			await saved.session.dispose();
 			settings.set("task.agentModelOverrides", { executor: selected });
 			resumed = await cold(settings, saved.file);
+			expect(resumed.getAgentModelOverrides().executor).toBe(selected);
+			expect(resumed.resolveRoleModel("executor")?.id).toBe("claude-opus-5-6");
+		} finally {
+			await resumed?.dispose();
+			await saved.session.dispose();
+			await saved.settings.close();
+			await settings.close();
+		}
+	});
+
+	it("retires a saved ordered selector list after a head default stage and an interrupted same-model legacy role model_change", async () => {
+		const saved = await createSavedSession("session-a");
+		let resumed: AgentSession | undefined;
+		const settings = isolatedSettings();
+		try {
+			const first = "anthropic/claude-sonnet-4-6";
+			const selected = "anthropic/claude-opus-5-6";
+			saved.session.setSessionModelRoleAssignments(new Map([["executor", [first, selected]]]));
+			// Complete a head-native default stage for the same model as the saved override's
+			// second member. This writes a state-bearing profile-activation chain plus a
+			// default model_change, without a paired role model_change.
+			await saved.session.setDefaultModelSelection(resolveModel("claude-opus-5-6"), ThinkingLevel.Off);
+			// Simulate a downgraded base-version selection interrupted between its role
+			// model_change append and its later role model_selection chain append.
+			saved.session.sessionManager.appendModelChange(selected, "executor");
+			await saveFile(saved.session);
+			const context = saved.session.sessionManager.buildSessionContext();
+			expect(context.sessionModelProfileState?.roleOverrides.agentModelOverrides.executor).toBeUndefined();
+			expect(context.configuredModelChains.executor).toMatchObject({
+				entries: [selected],
+				origin: "legacy_session",
+			});
+			await saved.session.dispose();
+			settings.set("task.agentModelOverrides", { executor: selected });
+			resumed = await cold(settings, saved.file, undefined, undefined, modelRegistry, { toolNames: ["read"] });
 			expect(resumed.getAgentModelOverrides().executor).toBe(selected);
 			expect(resumed.resolveRoleModel("executor")?.id).toBe("claude-opus-5-6");
 		} finally {
@@ -3870,7 +3906,7 @@ describe("session-owned model profile state", () => {
 			await saveFile(saved.session);
 			await saved.session.dispose();
 			expect(settings.getModelRole("image")).toBeUndefined();
-			resumed = await cold(settings, saved.file);
+			resumed = await cold(settings, saved.file, undefined, undefined, modelRegistry, { toolNames: ["read"] });
 			expect(resumed.getEffectiveModelRole("image")).toBe(selectedImage);
 			expect(resumed.resolveRoleModel("image")?.id).toBe("claude-opus-5-6");
 			const imageTool = resumed.agent.state.tools.find(tool => tool.name === "generate_image");
@@ -3880,6 +3916,108 @@ describe("session-owned model profile state", () => {
 			await resumed?.dispose();
 			await saved.session.dispose();
 			await saved.settings.close();
+			await settings.close();
+		}
+	});
+
+	it("keeps generate_image inactive after restoring a session-only IMAGE role with an explicit empty tool selection", async () => {
+		const saved = await createSavedSession("session-a");
+		let resumed: AgentSession | undefined;
+		const settings = isolatedSettings();
+		try {
+			const selectedImage = "anthropic/claude-opus-5-6";
+			expect(saved.session.setSessionModelRoleAssignments(new Map([["image", selectedImage]]))).toBe(true);
+			await saveFile(saved.session);
+			await saved.session.dispose();
+			resumed = await cold(settings, saved.file);
+			expect(resumed.isExplicitEmptyToolSelection()).toBe(true);
+			expect(resumed.getEffectiveModelRole("image")).toBe(selectedImage);
+			expect(resumed.getActiveToolNames()).not.toContain("generate_image");
+			expect(resumed.agent.state.tools.some(tool => tool.name === "generate_image")).toBe(false);
+		} finally {
+			await resumed?.dispose();
+			await saved.session.dispose();
+			await saved.settings.close();
+			await settings.close();
+		}
+	});
+
+	it("deactivates and reactivates generate_image across session switches based on the resolvable IMAGE role", async () => {
+		const savedImage = await createSavedSession("session-a");
+		const savedPlain = await createSavedSession("session-b");
+		let resumed: AgentSession | undefined;
+		const settings = isolatedSettings();
+		try {
+			const selectedImage = "anthropic/claude-opus-5-6";
+			expect(savedImage.session.setSessionModelRoleAssignments(new Map([["image", selectedImage]]))).toBe(true);
+			const imageFile = await saveFile(savedImage.session);
+			const plainFile = await saveFile(savedPlain.session);
+			resumed = await cold(settings, imageFile, undefined, undefined, modelRegistry, { toolNames: ["read"] });
+			expect(resumed.getEffectiveModelRole("image")).toBe(selectedImage);
+			expect(resumed.getActiveToolNames()).toContain("generate_image");
+			expect(await resumed.switchSession(plainFile)).toBe(true);
+			expect(resumed.getEffectiveModelRole("image")).toBeUndefined();
+			expect(resumed.getActiveToolNames()).not.toContain("generate_image");
+			expect(await resumed.switchSession(imageFile)).toBe(true);
+			expect(resumed.getEffectiveModelRole("image")).toBe(selectedImage);
+			expect(resumed.getActiveToolNames()).toContain("generate_image");
+		} finally {
+			await resumed?.dispose();
+			await savedImage.session.dispose();
+			await savedPlain.session.dispose();
+			await savedImage.settings.close();
+			await savedPlain.settings.close();
+			await settings.close();
+		}
+	});
+
+	it("rolls back a failed image tool publication and retries synchronization", async () => {
+		const settings = isolatedSettings();
+		const manager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "image-sync-retry-source"));
+		const imageSelector = "anthropic/claude-opus-5-6";
+		const profileState = {
+			version: 1 as const,
+			preset: "session-a",
+			sessionScoped: true,
+			presetRoles: { defaultSelector: "anthropic/claude-sonnet-4-5", modelRoles: {}, agentModelOverrides: {} },
+			roleOverrides: { modelRoles: { image: imageSelector }, agentModelOverrides: {} },
+		};
+		manager.appendSessionModelProfileState(profileState);
+		manager.appendConfiguredModelChain({
+			role: "default",
+			entries: ["anthropic/claude-sonnet-4-5"],
+			origin: "profile-activation",
+			identity: "session-a",
+			explicitHead: true,
+			sessionModelProfileState: profileState,
+		});
+		let failImagePublication = true;
+		const session = new AgentSession({
+			agent: new Agent({
+				initialState: { model: resolveModel("claude-sonnet-4-5"), systemPrompt: ["Test"], tools: [], messages: [] },
+			}),
+			sessionManager: manager,
+			settings,
+			modelRegistry,
+			rebuildSystemPrompt: async toolNames => {
+				if (failImagePublication && toolNames.includes("generate_image")) {
+					failImagePublication = false;
+					throw new Error("injected image tool publication failure");
+				}
+				return { systemPrompt: [`tools:${toolNames.join(",")}`] };
+			},
+		});
+		try {
+			const restored = await session.restorePersistedSessionModelProfile();
+			expect(restored.restored).toBe(true);
+			expect(session.getEffectiveModelRole("image")).toBe(imageSelector);
+			expect(session.getActiveToolNames()).not.toContain("generate_image");
+			expect(session.getAllToolNames()).not.toContain("generate_image");
+			await session.syncEagerDelegation();
+			expect(session.getAllToolNames()).toContain("generate_image");
+			expect(session.getActiveToolNames()).toContain("generate_image");
+		} finally {
+			await session.dispose();
 			await settings.close();
 		}
 	});

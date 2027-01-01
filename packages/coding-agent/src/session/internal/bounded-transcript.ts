@@ -115,6 +115,9 @@ export function normalizeConfiguredModelChainEntry(entry: unknown): ConfiguredMo
 		...("sessionModelProfileState" in candidate && candidate.sessionModelProfileState !== undefined
 			? { sessionModelProfileState: candidate.sessionModelProfileState }
 			: {}),
+		...(typeof candidate.roleSelectionCorrelationId === "string" && candidate.roleSelectionCorrelationId.length > 0
+			? { roleSelectionCorrelationId: candidate.roleSelectionCorrelationId }
+			: {}),
 		explicitHead: candidate.explicitHead === true,
 	};
 }

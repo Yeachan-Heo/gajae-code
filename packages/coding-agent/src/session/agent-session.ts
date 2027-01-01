@@ -32003,6 +32003,7 @@ export class AgentSession {
 				await this.activateDiscoveredTools(["task"]);
 			}
 		}
+		await this.#reconcileImageGenTool();
 		await this.refreshBaseSystemPrompt();
 		if (this.#eagerDelegationDirty === dirty && this.#isCurrentEagerDelegation(dirty)) {
 			this.#eagerDelegationDirty = undefined;
@@ -33559,24 +33560,19 @@ export class AgentSession {
 				error: error instanceof Error ? error.message : String(error),
 			});
 		}
-		// The factory evaluated image-tool eligibility against shared Settings before saved
-		// session-only IMAGE role overrides existed; re-evaluate once they are effective.
-		try {
-			await this.#syncRestoredImageGenTool();
-		} catch (error) {
-			logger.warn("Failed to register image-generation tool after restoring saved session profile roles", {
-				profile: resolved,
-				error: error instanceof Error ? error.message : String(error),
-			});
-		}
 		this.#restoredPersistentSessionProfileName = resolved;
 		return { restored: true, profileName: rawPreset };
 	}
 
-	async #syncRestoredImageGenTool(): Promise<void> {
+	/**
+	 * Keep the image-generation tool registry and active set in sync with the
+	 * effective IMAGE role. Registration is retried independently of active
+	 * publication, and an adapter inserted by a failed or superseded publication
+	 * is removed so a later sync can recover.
+	 */
+	async #reconcileImageGenTool(): Promise<void> {
 		if (this.#trustedPromptOnly || this.#isDisposed) return;
 		if (!this.#isStrictToolNameAllowed("generate_image")) return;
-		if (this.#toolRegistry.has("generate_image")) return;
 		const manager = this.sessionManager;
 		const startSessionId = manager.getSessionId();
 		const startIdentityGeneration = manager.getSessionIdentityGeneration();
@@ -33589,26 +33585,57 @@ export class AgentSession {
 			manager.getSessionId() === startSessionId &&
 			manager.getSessionIdentityGeneration() === startIdentityGeneration &&
 			this.#promptGeneration === startPromptGeneration;
-		const fence: SessionViewRestoreFence = { isCurrent, onApplied: () => {} };
+		if (!isCurrent()) return;
 		const tools = await getImageGenToolsWithRegistry(this.#modelRegistry, this.#effectiveModelRoleSettings());
-		if (tools.length === 0 || !isCurrent()) return;
-		const previousActiveToolNames = this.getActiveToolNames();
-		const getCustomToolContext = () => this.#getCustomToolContext();
-		const addedToolNames: string[] = [];
-		for (const customTool of tools) {
-			if (!this.#isStrictToolNameAllowed(customTool.name) || this.#toolRegistry.has(customTool.name)) continue;
-			const wrapped = CustomToolAdapter.wrap(customTool, getCustomToolContext) as AgentTool;
-			const finalTool = (
-				this.#extensionRunner ? new ExtensionToolWrapper(wrapped, this.#extensionRunner) : wrapped
-			) as AgentTool;
-			this.#toolRegistry.set(finalTool.name, finalTool);
-			addedToolNames.push(finalTool.name);
+		if (!isCurrent()) return;
+		const resolvable = tools.length > 0;
+		const shouldActivate = resolvable && !this.#explicitEmptyToolSelection;
+		const insertedTools = new Map<string, AgentTool>();
+		if (resolvable) {
+			const getCustomToolContext = () => this.#getCustomToolContext();
+			for (const customTool of tools) {
+				if (!this.#isStrictToolNameAllowed(customTool.name) || this.#toolRegistry.has(customTool.name)) continue;
+				const wrapped = CustomToolAdapter.wrap(customTool, getCustomToolContext) as AgentTool;
+				const finalTool = (
+					this.#extensionRunner ? new ExtensionToolWrapper(wrapped, this.#extensionRunner) : wrapped
+				) as AgentTool;
+				this.#toolRegistry.set(finalTool.name, finalTool);
+				insertedTools.set(finalTool.name, finalTool);
+			}
 		}
-		if (addedToolNames.length === 0) return;
-		await this.#applyActiveToolsByName([...previousActiveToolNames, ...addedToolNames], {
-			fence,
-			persistMCPSelection: false,
-		});
+		const activeToolNames = this.getActiveToolNames();
+		const nextActiveToolNames = shouldActivate
+			? [
+					...activeToolNames,
+					...tools
+						.map(customTool => customTool.name)
+						.filter(name => this.#toolRegistry.has(name) && !activeToolNames.includes(name)),
+				]
+			: activeToolNames.filter(name => name.toLowerCase() !== "generate_image");
+		const desiredChanged =
+			nextActiveToolNames.length !== activeToolNames.length ||
+			nextActiveToolNames.some((name, index) => name !== activeToolNames[index]);
+		if (!desiredChanged) return;
+		const fence: SessionViewRestoreFence = { isCurrent, onApplied: () => {} };
+		const rollbackInsertedTools = (): void => {
+			for (const [name, tool] of insertedTools) {
+				if (this.#toolRegistry.get(name) === tool) this.#toolRegistry.delete(name);
+			}
+		};
+		let applied: number | undefined;
+		try {
+			applied = await this.#applyActiveToolsByName(nextActiveToolNames, {
+				fence,
+				persistMCPSelection: false,
+			});
+		} catch (error) {
+			if (!this.getActiveToolNames().some(name => insertedTools.has(name))) rollbackInsertedTools();
+			throw error;
+		}
+		if (applied === undefined) {
+			rollbackInsertedTools();
+			throw new Error("Image-generation tool availability sync was superseded");
+		}
 	}
 	async #applySwitchedGlobalProfile(
 		profileName: string | undefined,
