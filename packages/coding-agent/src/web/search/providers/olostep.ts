@@ -1,0 +1,251 @@
+/**
+ * Olostep Web Search Provider
+ *
+ * Calls the Olostep Search API with a user-provided API key and maps result
+ * descriptions into the unified SearchResponse shape. Requires OLOSTEP_API_KEY
+ * or a stored "olostep" credential.
+ */
+import { type AuthStorage, getEnvApiKey } from "@gajae-code/ai/core";
+import type { SearchResponse, SearchSource } from "../../../web/search/types";
+import { SearchProviderError } from "../../../web/search/types";
+import { clampNumResults, dateToAgeSeconds } from "../utils";
+import type { SearchParams } from "./base";
+import { SearchProvider } from "./base";
+import { classifyProviderHttpError, withHardTimeout } from "./utils";
+
+const OLOSTEP_SEARCH_URL = "https://api.olostep.com/v1/searches";
+const DEFAULT_NUM_RESULTS = 10;
+/** The API rejects a larger limit. */
+const MAX_NUM_RESULTS = 25;
+/** Descriptions can hold long page extracts; keep each result to a readable snippet. */
+const MAX_SNIPPET_CHARS = 2000;
+/** Cap on provider-supplied error text surfaced in fallback warnings and tool errors. */
+const MAX_ERROR_MESSAGE_CHARS = 200;
+/** Whitespace, control, and format characters that remote text must not carry through. */
+const UNSAFE_TEXT_RUN = /[\s\p{Cc}\p{Cf}]+/gu;
+const UNSAFE_URL_CHAR = /[\s\p{Cc}\p{Cf}]/u;
+
+export interface OlostepSearchParams {
+	query: string;
+	num_results?: number;
+	signal?: AbortSignal;
+}
+
+interface OlostepSearchResult {
+	title?: string | null;
+	url?: string | null;
+	description?: string | null;
+	/** Publication date, present for some results. */
+	published_at?: string | null;
+}
+
+interface OlostepSearchResponse {
+	/** Rows are unvalidated; `toSource` keeps the usable ones. */
+	links: unknown[];
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+	if (typeof value !== "object" || value === null) return null;
+	return value as Record<string, unknown>;
+}
+
+function malformedResponse(detail: string): never {
+	throw new SearchProviderError("olostep", `Olostep API returned malformed response body (${detail})`, 502);
+}
+
+/**
+ * Validate a 2xx body. A missing, null, or non-array `result.links` is a provider failure,
+ * so the caller tries its fallback providers; `links: []` is a real no-hit answer.
+ */
+function parseSearchResponse(value: unknown): OlostepSearchResponse {
+	const result = asRecord(asRecord(value)?.result);
+	if (!result) malformedResponse("expected a result object");
+	if (!Array.isArray(result.links)) malformedResponse("result.links must be an array");
+	return { links: result.links };
+}
+
+/** Collapse whitespace, control, and format characters in remote text to single spaces. */
+function cleanText(value: unknown): string {
+	return typeof value === "string" ? value.replace(UNSAFE_TEXT_RUN, " ").trim() : "";
+}
+
+/**
+ * Accept only absolute credential-free http(s) URLs without whitespace or control
+ * characters, and return the parsed form, so a slashless `https:host/path` cannot
+ * be read as a relative reference and embedded userinfo never reaches citations.
+ */
+function usableUrl(value: unknown): string | null {
+	if (typeof value !== "string" || value.length === 0 || UNSAFE_URL_CHAR.test(value)) return null;
+	let parsed: URL;
+	try {
+		parsed = new URL(value);
+	} catch {
+		return null;
+	}
+	if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+	if (parsed.username || parsed.password) return null;
+	return parsed.href;
+}
+
+/** Map one result row to a source, or null when the row has no http(s) URL to cite. */
+function toSource(row: unknown): SearchSource | null {
+	const result = asRecord(row) as OlostepSearchResult | null;
+	if (!result) return null;
+	const url = usableUrl(result.url);
+	if (!url) return null;
+	const publishedDate = cleanText(result.published_at);
+	const ageSeconds = dateToAgeSeconds(publishedDate);
+	return {
+		title: cleanText(result.title) || url,
+		url,
+		snippet: truncateText(cleanText(result.description), MAX_SNIPPET_CHARS) || undefined,
+		publishedDate: ageSeconds === undefined ? undefined : publishedDate,
+		ageSeconds,
+	};
+}
+
+function getErrorMessage(value: unknown): string | null {
+	if (typeof value === "string") {
+		const trimmed = value.trim();
+		return trimmed.length > 0 ? trimmed : null;
+	}
+
+	if (Array.isArray(value)) {
+		const messages: string[] = [];
+		for (const entry of value) {
+			const message = getErrorMessage(entry);
+			if (message) messages.push(message);
+		}
+		return messages.length > 0 ? messages.join("; ") : null;
+	}
+
+	const record = asRecord(value);
+	if (!record) return null;
+
+	for (const key of ["detail", "message", "error", "title", "msg"]) {
+		const message = getErrorMessage(record[key]);
+		if (message) return message;
+	}
+
+	return null;
+}
+
+/** Cap text at `maxChars`, cutting on code points so a surrogate pair is never split. */
+function truncateText(text: string, maxChars: number): string {
+	if (text.length <= maxChars) return text;
+	const chars = Array.from(text);
+	return chars.length <= maxChars ? text : `${chars.slice(0, maxChars - 1).join("")}…`;
+}
+
+/** Find Olostep API key through AuthStorage's unified refresh pipeline. */
+export async function findApiKey(
+	authStorage: AuthStorage,
+	sessionId: string | undefined,
+	signal: AbortSignal | undefined,
+): Promise<string | null> {
+	return (await authStorage.getApiKey("olostep", sessionId, { signal, baseUrl: OLOSTEP_SEARCH_URL })) ?? null;
+}
+
+/** Exported for testing. Builds the Olostep search body from unified params. */
+export function buildRequestBody(params: OlostepSearchParams): Record<string, unknown> {
+	return {
+		query: params.query,
+		limit: clampNumResults(params.num_results, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS),
+	};
+}
+
+async function callOlostepSearch(apiKey: string, params: OlostepSearchParams): Promise<OlostepSearchResponse> {
+	let response: Response;
+	try {
+		response = await fetch(OLOSTEP_SEARCH_URL, {
+			method: "POST",
+			headers: {
+				Accept: "application/json",
+				"Content-Type": "application/json",
+				Authorization: `Bearer ${apiKey}`,
+			},
+			body: JSON.stringify(buildRequestBody(params)),
+			// A followed redirect could forward the keyed request; fail closed instead.
+			redirect: "error",
+			signal: withHardTimeout(params.signal, "api"),
+		});
+	} catch (error) {
+		if (error instanceof DOMException && (error.name === "AbortError" || error.name === "TimeoutError")) throw error;
+		throw new SearchProviderError("olostep", "Olostep request failed (network error or refused redirect)", 502);
+	}
+
+	if (!response.ok) {
+		const errorText = await response.text();
+		const classified = classifyProviderHttpError("olostep", response.status, errorText);
+		if (classified) throw classified;
+		let message = errorText.trim();
+		if (message.length === 0) {
+			message = response.statusText;
+		} else {
+			try {
+				message = getErrorMessage(JSON.parse(errorText)) ?? message;
+			} catch {
+				// Keep raw text fallback.
+			}
+		}
+		// The body is remote text that ends up in model-facing output; a key reflected in it must not.
+		const redacted = message.split(apiKey).join("[redacted]");
+		throw new SearchProviderError(
+			"olostep",
+			`Olostep API error (${response.status}): ${truncateText(cleanText(redacted), MAX_ERROR_MESSAGE_CHARS)}`,
+			response.status,
+		);
+	}
+
+	const body = await response.json().catch(error => {
+		if (error instanceof SyntaxError) malformedResponse("invalid JSON");
+		throw error;
+	});
+	return parseSearchResponse(body);
+}
+
+/** Execute Olostep web search. */
+export async function searchOlostep(params: SearchParams): Promise<SearchResponse> {
+	const olostepParams: OlostepSearchParams = {
+		query: params.query,
+		num_results: params.numSearchResults ?? params.limit,
+		signal: params.signal,
+	};
+	const apiKey = (await findApiKey(params.authStorage, params.sessionId, params.signal))?.trim();
+	if (!apiKey) {
+		throw new Error(
+			'Olostep credentials not found. Set OLOSTEP_API_KEY or configure an API key for provider "olostep".',
+		);
+	}
+
+	const numResults = clampNumResults(olostepParams.num_results, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS);
+	const response = await callOlostepSearch(apiKey, olostepParams);
+	const sources: SearchSource[] = [];
+	for (const row of response.links) {
+		const source = toSource(row);
+		if (source) sources.push(source);
+	}
+	// A nonempty array with nothing citable is as broken as a missing one: throw so
+	// the fallback chain runs. `links: []` stays a valid no-hit answer.
+	if (response.links.length > 0 && sources.length === 0) malformedResponse("no result has an http(s) URL");
+
+	return {
+		provider: "olostep",
+		sources: sources.slice(0, numResults),
+		authMode: "api_key",
+	};
+}
+
+/** Search provider for Olostep web search. Requires a user-provided API key. */
+export class OlostepProvider extends SearchProvider {
+	readonly id = "olostep";
+	readonly label = "Olostep";
+
+	isAvailable(authStorage: AuthStorage): boolean {
+		return authStorage.hasAuth("olostep") || !!getEnvApiKey("olostep");
+	}
+
+	search(params: SearchParams): Promise<SearchResponse> {
+		return searchOlostep(params);
+	}
+}

@@ -33,6 +33,7 @@
   - `packages/coding-agent/src/web/search/providers/tinyfish.ts` — TinyFish search API adapter.
   - `packages/coding-agent/src/web/search/providers/searchapi.ts` — SearchApi search API adapter.
   - `packages/coding-agent/src/web/search/providers/serpapi.ts` — SerpApi Google organic search adapter.
+  - `packages/coding-agent/src/web/search/providers/olostep.ts` — Olostep search API adapter.
   - `packages/coding-agent/src/web/search/providers/webrouter.ts` — WebRouter CLI adapter (keyless, runs through `uvx`).
   - `packages/coding-agent/src/web/search/providers/synthetic.ts` — Synthetic search adapter.
   - `packages/coding-agent/src/web/search/providers/tavily.ts` — Tavily search adapter.
@@ -122,6 +123,7 @@ Streaming: none. `WebSearchTool.execute()` forwards its abort signal to the prov
   - **TinyFish selection**: set `providers.webSearch` to `tinyfish` (or list it in `web_search.fallback`) and provide `TINYFISH_API_KEY`. Keys are created at https://agent.tinyfish.ai/api-keys. Like other standalone providers it is never picked in `auto`.
   - **SearchApi selection**: set `providers.webSearch` to `searchapi` (or list it in `web_search.fallback`) and provide `SEARCHAPI_API_KEY`. Keys are created at https://www.searchapi.io. Like other standalone providers it is never picked in `auto`.
   - **SerpApi selection**: set `providers.webSearch` to `serpapi` (or list it in `web_search.fallback`) and set `SERPAPI_API_KEY` in your shell or store a `serpapi` credential. Get a [SerpApi key](https://serpapi.com/manage-api-key). This is a different service from SearchApi. It is never selected automatically, and without credentials the chain skips it.
+  - **Olostep selection**: set `providers.webSearch` to `olostep` (or list it in `web_search.fallback`) and provide `OLOSTEP_API_KEY`. Keys are created at https://www.olostep.com/dashboard/api-keys. Like other standalone providers it is never picked in `auto`.
   - **WebRouter selection**: set `providers.webSearch` to `webrouter` (or list it in `web_search.fallback`). It needs no key, only [uv](https://docs.astral.sh/uv/) with `uvx` on `PATH`. Like other standalone providers it is never picked in `auto`, and without `uvx` the search falls through with an install hint.
   - **Active-model-gated auto**: in `auto` mode, resolution first maps the active model's provider to its own native search via `MODEL_PROVIDER_TO_SEARCH` (`openai|openai-codex→codex`, `anthropic→anthropic`, `google|gemini→gemini`, `moonshot|kimi-code|kimi→kimi`, `zai`, `perplexity`, `synthetic`) and `inferNativeProviderFromModel()`, used when that provider's canonical creds exist. When no canonical native is selected, `activeContextNativeId()` drives native search through the active model's OWN credential + `baseUrl` (native-over-proxy), dispatched by wire `api`: `anthropic-messages`+`claude-*`→`anthropic` (reuses `ctx` key/baseUrl via `searchAnthropic`), `openai-responses`/`openai-completions`→`openai-compatible`, `google-generative-ai`+`gemini-*`→`gemini` (Generative Language `generateContent`). The native provider fails closed (and the chain falls through to DuckDuckGo) if the endpoint does not actually support web search. `SEARCH_PROVIDER_ORDER` no longer drives auto credential scanning — it is retained for explicit selection, labels, and CLI option lists.
 - **Provider adapters**
@@ -259,6 +261,11 @@ Streaming: none. `WebSearchTool.execute()` forwards its abort signal to the prov
     - Sends one [Google search](https://serpapi.com/search-api) to `https://serpapi.com/search.json`. SerpApi requires the key as a query parameter, so keep request tracing off. The adapter refuses redirects and omits remote error bodies and request URLs from diagnostics.
     - `recency` maps to the Google `tbs` filter (`qdr:d`, `qdr:w`, `qdr:m`, `qdr:y`). `num_search_results` takes precedence over `limit`; the adapter keeps the first 1–10 usable organic results in response order. No pagination, generated answer or ads.
     - Output: `sources` with title, HTTP(S) URL, optional snippet and date; `authMode: "api_key"`. [Successful empty searches](https://serpapi.com/api-status-and-error-codes) return no sources. Failed searches, invalid responses, bodies over 1 MiB and nonempty lists with no usable links trigger fallback.
+  - **Olostep** — `packages/coding-agent/src/web/search/providers/olostep.ts`
+    - Availability: `olostep` credential in `AuthStorage` or env `OLOSTEP_API_KEY` (user-provided key required).
+    - Querying: POST `https://api.olostep.com/v1/searches` with `{ query, limit }` and `Authorization: Bearer <key>`, using `redirect: "error"` so a redirect cannot forward the keyed POST. The API has no time filter, so `recency` is ignored, as are `max_tokens` and `temperature`.
+    - `limit` and `num_search_results` are collapsed together before dispatch, clamped to `1..25`, default `10`.
+    - Output: `sources` only (snippet from `description`, capped at 2000 characters; control characters and whitespace runs in titles, snippets and dates collapsed to single spaces; `publishedDate`/`ageSeconds` from `published_at` when present); `authMode: "api_key"`. Rows without an absolute credential-free `http(s)` URL are dropped; a nonempty `result.links` array with no usable row, or a body without that array, is a `502` provider error so the fallback chain runs. A key reflected in an error body is redacted.
   - **WebRouter** — `packages/coding-agent/src/web/search/providers/webrouter.ts`
     - Availability: always available once selected; no API key. A missing `uvx` is reported by the search, so the fallback chain runs. Only user/global config can select it: a project `.gjc/settings.json` or `.gjc/config.yml` cannot set it as the primary provider or add it to the fallback list.
     - Querying: runs `uvx --python ">=3.11" --from webrouter==0.19.0 python -c <runner> search -n <count> --no-data-apis --timeout 30 [--recency <window>]` without a shell, from the directory that holds `uvx`; the runner reads `<query>` from stdin and runs the CLI in-process, so the query never appears in child argv (including Linux `/proc/<pid>/cmdline`). The first search downloads the package (and a Python 3.11+ if uv has none). The query is cut to 2000 characters.
@@ -298,6 +305,7 @@ Streaming: none. `WebSearchTool.execute()` forwards its abort signal to the prov
 - TinyFish result count: default `10`, max `10` (`packages/coding-agent/src/web/search/providers/tinyfish.ts`).
 - SearchApi result count: default and max `10`, one Google page (`packages/coding-agent/src/web/search/providers/searchapi.ts`).
 - SerpApi result count: default and max `10`, one Google page (`packages/coding-agent/src/web/search/providers/serpapi.ts`).
+- Olostep result count: default `10`, max `25` (`packages/coding-agent/src/web/search/providers/olostep.ts`).
 - WebRouter result count: default `10`, max `20` (`packages/coding-agent/src/web/search/providers/webrouter.ts`).
 - SpecStream result count: default `10`, max `20` (`packages/coding-agent/src/web/search/providers/specstream.ts`).
 - Sofya result count: default `10`, max `20` (`packages/coding-agent/src/web/search/providers/sofya.ts`).
