@@ -504,6 +504,9 @@ describe("pending-work receipt migration and crash recovery", () => {
 		expect(markerFiles(root)).toEqual([]);
 		expect(fs.existsSync(path.join(scope, prepared[0]!))).toBe(false);
 		expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-"))).toEqual([]);
+		expect(
+			fs.readdirSync(scope).filter(name => name.startsWith(".session.jsonl.") && name.endsWith(".replacement")),
+		).toEqual([]);
 		expect(await Bun.file(path.join(scope, "session.jsonl")).text()).toBe("predecessor\n");
 	});
 
@@ -544,6 +547,9 @@ describe("pending-work receipt migration and crash recovery", () => {
 			reopened.close();
 		}
 		expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-"))).toEqual([]);
+		expect(
+			fs.readdirSync(scope).filter(name => name.startsWith(".session.jsonl.") && name.endsWith(".replacement")),
+		).toEqual([]);
 		expect(markerFiles(root)).toEqual([]);
 		expect(await Bun.file(path.join(scope, "session.jsonl")).text()).toBe("predecessor\n");
 	});
@@ -876,6 +882,39 @@ describe("unindexed old-writer recovery and marker failures", () => {
 		});
 	}
 
+	it("cleans pre-exchange old-writer next-id staging on the next cold mutation", async () => {
+		const scope = createScope(root);
+		const warm = openStore(root, scope);
+		try {
+			warm.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
+			const child = spawnKillFixture("old-writer-cleanup-receipt", "next-id");
+			await child.exited;
+			if (child.exitCode !== null) {
+				throw new Error(
+					`Fixture exited ${child.exitCode} without killing: ${await new Response(child.stderr).text()}`,
+				);
+			}
+			expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-cleanup-"))).toHaveLength(1);
+			expect(
+				fs.readdirSync(scope).filter(name => name.startsWith(".next-id.") && name.endsWith(".replacement")),
+			).toHaveLength(1);
+			expect(warm.readExpected("next-id")?.bytes.toString("utf8")).toBe("predecessor\n");
+		} finally {
+			warm.close();
+		}
+		const cold = openStore(root, scope);
+		try {
+			cold.replaceSync("next-id", Buffer.from("cold-next\n"));
+			expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-cleanup-"))).toEqual([]);
+			expect(
+				fs.readdirSync(scope).filter(name => name.startsWith(".next-id.") && name.endsWith(".replacement")),
+			).toEqual([]);
+			expect(markerFiles(root)).toEqual([]);
+		} finally {
+			cold.close();
+		}
+	});
+
 	it("recovers marker-explained post-exchange residue with one cold pass for the dead publisher", async () => {
 		const scope = createScope(root);
 		const destination = path.join(scope, "session.jsonl");
@@ -1071,6 +1110,48 @@ describe("unindexed old-writer recovery and marker failures", () => {
 				counter.restore();
 			}
 			expect(fs.lstatSync(destination, { bigint: true }).nlink).toBe(2n);
+		} finally {
+			store.close();
+		}
+	});
+
+	it("retries unexplained hardlink recovery after a transient cold failure", async () => {
+		const scope = createScope(root);
+		const destination = path.join(scope, "session.jsonl");
+		await writePrivateFile(destination, "predecessor\n");
+		const store = openStore(root, scope);
+		try {
+			store.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
+			const external = path.join(scope, "external-link");
+			fs.linkSync(destination, external);
+			const realOpendirSync = fs.opendirSync;
+			let failed = false;
+			const opendirSpy = vi.spyOn(fs, "opendirSync");
+			opendirSpy.mockImplementation(((target: fs.PathLike, options?: fs.OpenDirOptions) => {
+				if (!failed && path.resolve(String(target)) === path.resolve(scope)) {
+					failed = true;
+					throw new Error("transient hardlink cold failure");
+				}
+				return realOpendirSync(target, options);
+			}) as typeof fs.opendirSync);
+			try {
+				expect(() => store.readExpected("session.jsonl")).toThrow("transient hardlink cold failure");
+			} finally {
+				opendirSpy.mockRestore();
+			}
+			expect(failed).toBe(true);
+			const counter = installRootEntryCounter(scope);
+			try {
+				expect(() => store.readExpected("session.jsonl")).toThrow("source_changed");
+				expect(counter.entries).toBeGreaterThan(0);
+				counter.reset();
+				expect(() => store.readExpected("session.jsonl")).toThrow("source_changed");
+				expect(counter.entries).toBe(0);
+			} finally {
+				counter.restore();
+			}
+			await fs.promises.unlink(external);
+			expect(store.readExpected("session.jsonl")?.bytes.toString("utf8")).toBe("predecessor\n");
 		} finally {
 			store.close();
 		}

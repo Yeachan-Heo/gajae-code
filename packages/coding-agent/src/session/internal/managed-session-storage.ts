@@ -1752,6 +1752,79 @@ function exactReaperUnlinkSync(
 	return nativeSessionStorage().exactUnlinkDirect(pathname, identity);
 }
 
+function readPreparedReceiptReaperSync(pathname: string, expected: fs.BigIntStats): Buffer | undefined {
+	let descriptor: number | undefined;
+	try {
+		descriptor = fs.openSync(
+			pathname,
+			fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0),
+		);
+		const opened = fs.fstatSync(descriptor, { bigint: true });
+		if (
+			!isRegularReaperFile(opened) ||
+			!sameReaperFileIdentity(opened, expected) ||
+			opened.size > BigInt(REPLACEMENT_CLEANUP_RECEIPT_MAX_BYTES)
+		)
+			return undefined;
+		const bytes = Buffer.alloc(Number(opened.size));
+		let offset = 0;
+		while (offset < bytes.byteLength) {
+			const count = fs.readSync(descriptor, bytes, offset, bytes.byteLength - offset, offset);
+			if (count === 0) break;
+			offset += count;
+		}
+		if (offset !== bytes.byteLength) return undefined;
+		const after = fs.fstatSync(descriptor, { bigint: true });
+		return isRegularReaperFile(after) && sameReaperFileIdentity(after, expected) ? bytes : undefined;
+	} catch (error) {
+		if (isEnoent(error) || (error as NodeJS.ErrnoException).code === "ELOOP") return undefined;
+		throw error;
+	} finally {
+		if (descriptor !== undefined) fs.closeSync(descriptor);
+	}
+}
+
+function reapPreparedReceiptStagingSync(
+	directory: string,
+	receiptPath: string,
+	expected: fs.BigIntStats,
+	parentIdentity: ReaperParentIdentity,
+): boolean {
+	const bytes = readPreparedReceiptReaperSync(receiptPath, expected);
+	if (!bytes) return false;
+	const parsed = parseReplacementCleanupReceipt(bytes);
+	const successor = parsed ? parseReplacementIdentity(parsed.successor) : undefined;
+	if (!parsed || !successor) return false;
+	const destination = path.resolve(parsed.destination);
+	const staging = path.resolve(parsed.staging);
+	if (
+		path.dirname(destination) !== directory ||
+		path.dirname(staging) !== directory ||
+		replacementStagingDestination(path.basename(staging)) !== path.basename(destination)
+	)
+		return false;
+	const stagingStat = lstatBigIntMaybeSync(staging);
+	if (!stagingStat) {
+		const destinationStat = lstatBigIntMaybeSync(destination);
+		if (destinationStat && matchesReplacementSuccessor(destinationStat, successor) && destinationStat.nlink > 1n)
+			return false;
+		return true;
+	}
+	if (!stagingStat.isFile() || stagingStat.isSymbolicLink()) return false;
+	if (!matchesReplacementSuccessor(stagingStat, successor)) return false;
+	const destinationStat = lstatBigIntMaybeSync(destination);
+	if (!destinationStat?.isFile() || destinationStat.isSymbolicLink()) return false;
+	let allowHardLink: boolean;
+	if (destinationStat.dev === stagingStat.dev && destinationStat.ino === stagingStat.ino) {
+		if (stagingStat.nlink <= 1n) return false;
+		allowHardLink = true;
+	} else if (stagingStat.nlink === 1n) {
+		allowHardLink = false;
+	} else return false;
+	const removed = exactReaperUnlinkSync(staging, stagingStat, successor.sha256, allowHardLink, parentIdentity);
+	return removed.ok || removed.code === "not_found";
+}
+
 function isBenignReaperRace(result: NativeExactUnlinkResult): boolean {
 	return (
 		result.code === "not_found" ||
@@ -2181,6 +2254,8 @@ export function reapScrubbedProtocolRemnantsSync(
 				}
 				parentIdentity = { dev: parent.dev, ino: parent.ino };
 			}
+			if (preparedReceiptCandidate && !reapPreparedReceiptStagingSync(directory, pathname, named, parentIdentity))
+				continue;
 			const removed = exactReaperUnlinkSync(
 				pathname,
 				named,
@@ -2345,6 +2420,8 @@ export async function reapScrubbedProtocolRemnants(
 				}
 				parentIdentity = { dev: parentDev, ino: parentIno };
 			}
+			if (preparedReceiptCandidate && !reapPreparedReceiptStagingSync(directory, pathname, named, parentIdentity))
+				continue;
 			const removed = await exactReaperUnlinkSync(
 				pathname,
 				named,
@@ -3798,7 +3875,6 @@ export class ManagedSessionDescendantStore {
 		if (
 			path.dirname(destination) !== this.#baseDir ||
 			path.dirname(staging) !== this.#baseDir ||
-			destination === path.join(this.#baseDir, "next-id") ||
 			replacementStagingDestination(path.basename(staging)) !== path.basename(destination)
 		)
 			return;
@@ -4141,9 +4217,22 @@ export class ManagedSessionDescendantStore {
 			canonicalFileId(named.ino) !== expectedIno
 		)
 			return;
+		let prepared: ManagedFileSnapshot;
+		try {
+			prepared = captureManagedFilePrefixNoFollow(preparedPath, REPLACEMENT_CLEANUP_RECEIPT_MAX_BYTES);
+		} catch (error) {
+			if (isEnoent(error)) return;
+			throw error;
+		}
+		if (
+			canonicalDeviceId(prepared.identity.dev, managedStoragePlatform()) !== expectedDev ||
+			canonicalFileId(prepared.identity.ino) !== expectedIno
+		)
+			return;
+		this.#repairReplacementReceiptStaging(prepared.bytes, preparedPath);
 		removeOwnEntry(
 			preparedPath,
-			{ dev: canonicalDeviceId(named.dev), ino: canonicalFileId(named.ino) },
+			{ dev: canonicalDeviceId(prepared.identity.dev), ino: canonicalFileId(prepared.identity.ino) },
 			"orphaned pending-work prepared receipt",
 		);
 	}
@@ -4583,6 +4672,8 @@ export class ManagedSessionDescendantStore {
 		this.#reconcilingReplacementCleanup = true;
 		try {
 			if (!this.#pendingWorkRoot) {
+				// Markerless root==base stores (including picker-style stores where markers
+				// cannot live safely) retain their existing per-mutation cold reconciliation.
 				this.#coldMigrateReplacementCleanupReceipts();
 				return;
 			}
@@ -4739,30 +4830,35 @@ export class ManagedSessionDescendantStore {
 		const named = lstatBigIntMaybeSync(resolved);
 		if (!named?.isFile() || named.isSymbolicLink() || named.nlink <= 1n) return false;
 		const key = this.#hardLinkAttemptKey(named);
-		if (this.#unindexedHardLinkAttempts.get(resolved) === key) return false;
-		if (this.#unindexedHardLinkAttempts.size >= UNINDEXED_HARD_LINK_ATTEMPT_LIMIT) {
-			const oldest = this.#unindexedHardLinkAttempts.keys().next().value;
-			if (oldest !== undefined) this.#unindexedHardLinkAttempts.delete(oldest);
-		}
-		this.#unindexedHardLinkAttempts.set(resolved, key);
 		this.#assertBound();
 		const explaining = this.#findExplainingPendingWorkMarker(resolved);
-		if (explaining) {
-			const deadPublisherKey = this.#claimDeadPublisherMarkerRecovery(explaining.entry);
-			this.#processLoadedPendingWorkMarker(explaining.entry);
-			if (explaining.keyDir) this.#removeEmptyPendingWorkKeyDir(explaining.keyDir);
-			if (deadPublisherKey !== undefined) {
-				this.#deadPublisherColdPassRetry = true;
-				if (this.#forceColdReconcileReplacementCleanupReceipts()) {
-					this.#deadPublisherColdPassRetry = false;
-					this.#rememberDeadPublisherColdPassKey(deadPublisherKey);
-				}
-			}
-		} else {
+		if (!explaining) {
+			if (this.#unindexedHardLinkAttempts.get(resolved) === key) return false;
 			this.#forceColdReconcileReplacementCleanupReceipts();
+			const after = lstatBigIntMaybeSync(resolved);
+			if (after?.isFile() && after.nlink > 1n) {
+				if (this.#unindexedHardLinkAttempts.size >= UNINDEXED_HARD_LINK_ATTEMPT_LIMIT) {
+					const oldest = this.#unindexedHardLinkAttempts.keys().next().value;
+					if (oldest !== undefined) this.#unindexedHardLinkAttempts.delete(oldest);
+				}
+				this.#unindexedHardLinkAttempts.set(resolved, this.#hardLinkAttemptKey(after));
+			} else {
+				this.#unindexedHardLinkAttempts.delete(resolved);
+			}
+			this.#assertBound();
+			return true;
 		}
-		const after = lstatBigIntMaybeSync(resolved);
-		if (after?.isFile()) this.#unindexedHardLinkAttempts.set(resolved, this.#hardLinkAttemptKey(after));
+		const deadPublisherKey = this.#claimDeadPublisherMarkerRecovery(explaining.entry);
+		this.#processLoadedPendingWorkMarker(explaining.entry);
+		if (explaining.keyDir) this.#removeEmptyPendingWorkKeyDir(explaining.keyDir);
+		if (deadPublisherKey !== undefined) {
+			this.#deadPublisherColdPassRetry = true;
+			if (this.#forceColdReconcileReplacementCleanupReceipts()) {
+				this.#deadPublisherColdPassRetry = false;
+				this.#rememberDeadPublisherColdPassKey(deadPublisherKey);
+			}
+		}
+		this.#unindexedHardLinkAttempts.delete(resolved);
 		this.#assertBound();
 		return true;
 	}
