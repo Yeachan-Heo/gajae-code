@@ -4363,21 +4363,28 @@ async function checkpointUltragoalGoalForSession(
 	// the run permanently unable to complete even after the terminal critic
 	// records OKAY. A mutated goal row keeps the fail-loud tamper handling in
 	// the idempotent branch below.
-	const staleCompleteReceiptReplay =
+	const unresolvedGuardRefusal = unresolvedUltragoalGuardRefusal(ledgerBefore) !== undefined;
+	const completeReplayIdentity =
 		input.status === "complete" &&
 		goal.status === "complete" &&
 		goal.evidence === evidence &&
-		Boolean(matchingIdempotentEvent) &&
-		(!goal.completionVerification ||
-			(goal.completionVerification.verifiedAt === goal.updatedAt &&
-				(validateReceiptFreshBase({
-					plan,
-					ledger: ledgerBefore,
-					goal,
-					receipt: goal.completionVerification,
-					receiptKind: goal.completionVerification.receiptKind,
-				}) !== null ||
-					finalAggregateReceiptMissingCriticOkay(ledgerBefore, goal.completionVerification))));
+		Boolean(matchingIdempotentEvent);
+	const completionVerification = goal.completionVerification;
+	const receiptRowUnchanged = !completionVerification || completionVerification.verifiedAt === goal.updatedAt;
+	const guardRefusalCompleteReplay = completeReplayIdentity && receiptRowUnchanged && unresolvedGuardRefusal;
+	const staleCompleteReceiptReplay =
+		completeReplayIdentity &&
+		(!completionVerification ||
+			(completionVerification.verifiedAt === goal.updatedAt &&
+				(unresolvedGuardRefusal ||
+					validateReceiptFreshBase({
+						plan,
+						ledger: ledgerBefore,
+						goal,
+						receipt: completionVerification,
+						receiptKind: completionVerification.receiptKind,
+					}) !== null ||
+					finalAggregateReceiptMissingCriticOkay(ledgerBefore, completionVerification))));
 	if (
 		goal.status === input.status &&
 		goal.evidence === evidence &&
@@ -4446,7 +4453,7 @@ async function checkpointUltragoalGoalForSession(
 			: input.qualityGateJson
 				? await readStructuredValue(input.cwd, input.qualityGateJson)
 				: undefined;
-	if (input.status === "complete" && !staleCompleteReceiptReplay) {
+	if (input.status === "complete" && (!staleCompleteReceiptReplay || guardRefusalCompleteReplay)) {
 		// Validation consumes an asynchronous source snapshot. Re-capture directly
 		// after it returns and require the authoritative digest to remain identical;
 		// otherwise a concurrent edit could be committed against bytes that were not

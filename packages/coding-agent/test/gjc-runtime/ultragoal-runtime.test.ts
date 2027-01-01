@@ -39,6 +39,7 @@ import {
 	hashStructuredValue,
 	readUltragoalLedger,
 	readUltragoalPlan,
+	recordUltragoalGuardRefusal,
 	recordUltragoalReviewBlockers,
 	resolveCliReplayCommand,
 	resolveGitBase,
@@ -4323,6 +4324,87 @@ describe("native GJC ultragoal runtime", () => {
 		expect((await readUltragoalLedger(root)).filter(event => event.event === "goal_checkpointed")).toHaveLength(
 			checkpointsBefore + 1,
 		);
+	});
+
+	it("re-verifies an identical complete replay to clear an unresolved guard refusal after the last goal", async () => {
+		const root = await tempDir();
+		await createUltragoalPlan({ cwd: root, brief: "Ship the fix" });
+		await startNextUltragoalGoal({ cwd: root });
+		await checkpointUltragoalGoal({
+			cwd: root,
+			goalId: "G001",
+			status: "complete",
+			evidence: "first goal verified",
+			qualityGateJson: await passingLiveQualityGate(root),
+		});
+		expect((await verifyUltragoalDurableCompletionState({ cwd: root, sessionId: TEST_SESSION_ID })).state).toBe(
+			"active_verified_complete",
+		);
+		await recordUltragoalGuardRefusal({
+			cwd: root,
+			sessionId: TEST_SESSION_ID,
+			tool: "bash",
+			reason: "gjc-target",
+		});
+		expect((await verifyUltragoalDurableCompletionState({ cwd: root, sessionId: TEST_SESSION_ID })).state).not.toBe(
+			"active_verified_complete",
+		);
+		const checkpointsBefore = (await readUltragoalLedger(root)).filter(
+			event => event.event === "goal_checkpointed",
+		).length;
+
+		const replayed = await checkpointUltragoalGoal({
+			cwd: root,
+			goalId: "G001",
+			status: "complete",
+			evidence: "first goal verified",
+			qualityGateJson: await passingLiveQualityGate(root),
+		});
+		expect(replayed.goals[0]?.status).toBe("complete");
+		expect((await readUltragoalLedger(root)).filter(event => event.event === "goal_checkpointed")).toHaveLength(
+			checkpointsBefore + 1,
+		);
+		expect((await verifyUltragoalDurableCompletionState({ cwd: root, sessionId: TEST_SESSION_ID })).state).toBe(
+			"active_verified_complete",
+		);
+
+		// Without an unresolved refusal the identical replay stays idempotent.
+		await checkpointUltragoalGoal({
+			cwd: root,
+			goalId: "G001",
+			status: "complete",
+			evidence: "first goal verified",
+			qualityGateJson: await passingLiveQualityGate(root),
+		});
+		expect((await readUltragoalLedger(root)).filter(event => event.event === "goal_checkpointed")).toHaveLength(
+			checkpointsBefore + 1,
+		);
+
+		// A refusal recorded after the replay remains unresolved.
+		await recordUltragoalGuardRefusal({
+			cwd: root,
+			sessionId: TEST_SESSION_ID,
+			tool: "bash",
+			reason: "gjc-target",
+		});
+		expect((await verifyUltragoalDurableCompletionState({ cwd: root, sessionId: TEST_SESSION_ID })).state).not.toBe(
+			"active_verified_complete",
+		);
+
+		// The tampered-row gate still applies when a refusal makes the replay repair-eligible.
+		const goalsPath = path.join(sessionUltragoalDir(root, TEST_SESSION_ID), "goals.json");
+		const saved = JSON.parse(await Bun.file(goalsPath).text());
+		saved.goals[0].updatedAt = new Date(Date.now() + 1000).toISOString();
+		await fs.writeFile(goalsPath, `${JSON.stringify(saved, null, 2)}\n`);
+		await expect(
+			checkpointUltragoalGoal({
+				cwd: root,
+				goalId: "G001",
+				status: "complete",
+				evidence: "first goal verified",
+				qualityGateJson: await passingLiveQualityGate(root),
+			}),
+		).rejects.toThrow("changed after its completion receipt was verified");
 	});
 
 	it("rejects identical-evidence replay when the goal row changed after receipt verification", async () => {
