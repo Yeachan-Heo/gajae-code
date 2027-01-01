@@ -111,6 +111,11 @@ async function yieldRealIo(attempts = 20): Promise<void> {
 	for (let attempt = 0; attempt < attempts; attempt++) await fs.promises.lstat(root);
 }
 
+async function writePrivateFile(pathname: string, data: string | Uint8Array): Promise<void> {
+	await Bun.write(pathname, data);
+	fs.chmodSync(pathname, 0o600);
+}
+
 function markerFiles(targetRoot: string): string[] {
 	const pendingRoot = path.join(targetRoot, ".gjc-pending-work");
 	if (!fs.existsSync(pendingRoot)) return [];
@@ -143,7 +148,7 @@ interface ManagedFileSnapshot {
 	readonly sha256: string;
 }
 
-function snapshot(file: string): ManagedFileSnapshot {
+async function snapshot(file: string): Promise<ManagedFileSnapshot> {
 	const stat = fs.lstatSync(file, { bigint: true });
 	return {
 		dev: stat.dev.toString(),
@@ -152,7 +157,9 @@ function snapshot(file: string): ManagedFileSnapshot {
 		size: stat.size.toString(),
 		mtimeNs: stat.mtimeNs.toString(),
 		ctimeNs: stat.ctimeNs.toString(),
-		sha256: createHash("sha256").update(fs.readFileSync(file)).digest("hex"),
+		sha256: createHash("sha256")
+			.update(Buffer.from(await Bun.file(file).arrayBuffer()))
+			.digest("hex"),
 	};
 }
 
@@ -200,7 +207,7 @@ describe("pending-work receipt migration and crash recovery", () => {
 			const pending = entries.filter(name => name.startsWith(".gjc-replace-receipt-pending-"));
 			const cleanup = entries.filter(name => name.startsWith(".gjc-replace-cleanup-"));
 			const markers = markerFiles(root);
-			const destinationText = fs.readFileSync(destination, "utf8");
+			const destinationText = await Bun.file(destination).text();
 			if (step === "staging") {
 				expect(pending).toEqual([]);
 				expect(cleanup).toEqual([]);
@@ -215,7 +222,7 @@ describe("pending-work receipt migration and crash recovery", () => {
 				expect(pending).toHaveLength(1);
 				expect(cleanup).toEqual([]);
 				expect(markers).toHaveLength(1);
-				expect(JSON.parse(fs.readFileSync(markers[0]!, "utf8"))).toMatchObject({
+				expect(JSON.parse(await Bun.file(markers[0]!).text())).toMatchObject({
 					version: 1,
 					pendingName: pending[0],
 				});
@@ -224,7 +231,7 @@ describe("pending-work receipt migration and crash recovery", () => {
 				expect(pending).toEqual([]);
 				expect(cleanup).toHaveLength(1);
 				expect(markers).toHaveLength(1);
-				expect(JSON.parse(fs.readFileSync(markers[0]!, "utf8"))).toMatchObject({
+				expect(JSON.parse(await Bun.file(markers[0]!).text())).toMatchObject({
 					version: 1,
 					cleanupName: cleanup[0],
 				});
@@ -259,7 +266,7 @@ describe("pending-work receipt migration and crash recovery", () => {
 			} finally {
 				recovered.close();
 			}
-			expect(fs.readFileSync(destination, "utf8")).toBe("recovered again\n");
+			expect(await Bun.file(destination).text()).toBe("recovered again\n");
 			const after = fs.readdirSync(scope);
 			expect(after.filter(name => name.startsWith(".gjc-replace-receipt-pending-"))).toEqual([]);
 			expect(after.filter(name => name.startsWith(".gjc-replace-cleanup-"))).toEqual([]);
@@ -267,23 +274,24 @@ describe("pending-work receipt migration and crash recovery", () => {
 		});
 	}
 
-	it("aborts before mutation when durable marker registration fails, then recovers the pending receipt cold", () => {
+	it("aborts before mutation when durable marker registration fails, then recovers the pending receipt cold", async () => {
 		const scope = createScope(root);
 		const destination = path.join(scope, "session.jsonl");
-		fs.writeFileSync(destination, "predecessor\n", { mode: 0o600 });
+		await writePrivateFile(destination, "predecessor\n");
 		const store = openStore(root, scope);
 		try {
 			store.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
-			const before = snapshot(destination);
+			const before = await snapshot(destination);
 			ManagedSessionStorageTestHooks.afterReplaceStep = (step, target) => {
 				if (step === "staging" && target === destination)
+					// This synchronous hook must inject the marker-root obstacle before the replacement proceeds.
 					fs.writeFileSync(path.join(root, ".gjc-pending-work"), "not a directory", { mode: 0o600 });
 			};
 			expect(() => store.replaceSync("session.jsonl", Buffer.from("blocked\n"))).toThrow(
 				"managed_replace_cleanup_receipt_invalid",
 			);
 			delete ManagedSessionStorageTestHooks.afterReplaceStep;
-			const afterFailure = snapshot(destination);
+			const afterFailure = await snapshot(destination);
 			expect(afterFailure.ino).toBe(before.ino);
 			expect(afterFailure.sha256).toBe(before.sha256);
 			expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-receipt-pending-"))).toHaveLength(1);
@@ -298,15 +306,15 @@ describe("pending-work receipt migration and crash recovery", () => {
 		} finally {
 			recovered.close();
 		}
-		expect(fs.readFileSync(destination, "utf8")).toBe("recovered again\n");
+		expect(await Bun.file(destination).text()).toBe("recovered again\n");
 		expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-cleanup-"))).toEqual([]);
 		expect(markerFiles(root)).toEqual([]);
 	});
 
-	it("finds another manager's marker without walking the root", () => {
+	it("finds another manager's marker without walking the root", async () => {
 		const scope = createScope(root);
 		const destination = path.join(scope, "session.jsonl");
-		fs.writeFileSync(destination, "predecessor\n", { mode: 0o600 });
+		await writePrivateFile(destination, "predecessor\n");
 		const owner = openStore(root, scope);
 		const peer = openStore(root, scope);
 		try {
@@ -329,7 +337,7 @@ describe("pending-work receipt migration and crash recovery", () => {
 			peer.close();
 			owner.close();
 		}
-		expect(fs.readFileSync(destination, "utf8")).toBe("peer recovered\n");
+		expect(await Bun.file(destination).text()).toBe("peer recovered\n");
 		expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-"))).toEqual([]);
 		expect(markerFiles(root)).toEqual([]);
 	});
@@ -337,7 +345,7 @@ describe("pending-work receipt migration and crash recovery", () => {
 	it("finds a marker left by a killed process without walking the root", async () => {
 		const scope = createScope(root);
 		const destination = path.join(scope, "session.jsonl");
-		fs.writeFileSync(destination, "predecessor\n", { mode: 0o600 });
+		await writePrivateFile(destination, "predecessor\n");
 		const live = openStore(root, scope);
 		try {
 			live.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
@@ -354,7 +362,7 @@ describe("pending-work receipt migration and crash recovery", () => {
 			} finally {
 				counter.restore();
 			}
-			expect(fs.readFileSync(destination, "utf8")).toBe("live recovered\n");
+			expect(await Bun.file(destination).text()).toBe("live recovered\n");
 			expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-"))).toEqual([]);
 			expect(markerFiles(root)).toEqual([]);
 		} finally {
@@ -362,34 +370,33 @@ describe("pending-work receipt migration and crash recovery", () => {
 		}
 	});
 
-	it("discovers an older version's unregistered receipts only on the next cold open, safely", () => {
+	it("discovers an older version's unregistered receipts only on the next cold open, safely", async () => {
 		const scope = createScope(root);
 		const destination = path.join(scope, "session.jsonl");
-		fs.writeFileSync(destination, "warm destination\n", { mode: 0o600 });
+		await writePrivateFile(destination, "warm destination\n");
 		const predecessorPath = path.join(scope, "predecessor");
-		fs.writeFileSync(predecessorPath, "predecessor\n", { mode: 0o600 });
-		const predecessor = snapshot(predecessorPath);
+		await writePrivateFile(predecessorPath, "predecessor\n");
+		const predecessor = await snapshot(predecessorPath);
 		const warm = openStore(root, scope);
 		try {
 			warm.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
 			const pending = path.join(scope, `.gjc-replace-receipt-pending-${randomUUID()}.json`);
-			fs.writeFileSync(
+			await writePrivateFile(
 				pending,
 				JSON.stringify({
 					version: 3,
 					staging: path.join(scope, `.session.jsonl.${randomUUID()}.replacement`),
 					destination,
 					predecessor,
-					successor: snapshot(destination),
+					successor: await snapshot(destination),
 				}),
-				{ mode: 0o600 },
 			);
-			const pendingBytes = fs.readFileSync(pending);
+			const pendingBytes = Buffer.from(await Bun.file(pending).arrayBuffer());
 			const tempCleanup = path.join(root, `.cleanup-seed-${randomUUID()}`);
-			fs.writeFileSync(tempCleanup, "old unregistered cleanup receipt\n", { mode: 0o600 });
-			const cleanupPath = path.join(scope, canonicalCleanupReceiptName(predecessor, snapshot(tempCleanup)));
+			await writePrivateFile(tempCleanup, "old unregistered cleanup receipt\n");
+			const cleanupPath = path.join(scope, canonicalCleanupReceiptName(predecessor, await snapshot(tempCleanup)));
 			fs.renameSync(tempCleanup, cleanupPath);
-			const cleanupBytes = fs.readFileSync(cleanupPath);
+			const cleanupBytes = Buffer.from(await Bun.file(cleanupPath).arrayBuffer());
 			const counter = installRootEntryCounter(scope);
 			try {
 				warm.replaceSync("session.jsonl", Buffer.from("warm save\n"));
@@ -397,9 +404,9 @@ describe("pending-work receipt migration and crash recovery", () => {
 			} finally {
 				counter.restore();
 			}
-			expect(fs.readFileSync(destination, "utf8")).toBe("warm save\n");
-			expect(fs.readFileSync(pending)).toEqual(pendingBytes);
-			expect(fs.readFileSync(cleanupPath)).toEqual(cleanupBytes);
+			expect(await Bun.file(destination).text()).toBe("warm save\n");
+			expect(Buffer.from(await Bun.file(pending).arrayBuffer())).toEqual(pendingBytes);
+			expect(Buffer.from(await Bun.file(cleanupPath).arrayBuffer())).toEqual(cleanupBytes);
 			expect(markerFiles(root)).toEqual([]);
 		} finally {
 			warm.close();
@@ -417,7 +424,7 @@ describe("pending-work receipt migration and crash recovery", () => {
 			} finally {
 				counter.restore();
 			}
-			expect(fs.readFileSync(destination, "utf8")).toBe("cold recovered again\n");
+			expect(await Bun.file(destination).text()).toBe("cold recovered again\n");
 			expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-receipt-pending-"))).toEqual([]);
 			expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-cleanup-"))).toEqual([]);
 			expect(markerFiles(root)).toEqual([]);
@@ -446,7 +453,7 @@ describe("unindexed old-writer recovery and marker failures", () => {
 			const scope = path.join(root, "scope with\\backslash");
 			fs.mkdirSync(scope, { recursive: true, mode: 0o700 });
 			const destination = path.join(scope, "session.jsonl");
-			await Bun.write(destination, "predecessor\n", { mode: 0o600 });
+			await writePrivateFile(destination, "predecessor\n");
 			const store = openStore(root, scope);
 			try {
 				ManagedSessionStorageTestHooks.afterReplaceStep = (step, target) => {
@@ -509,7 +516,7 @@ describe("unindexed old-writer recovery and marker failures", () => {
 	it("leaves a failed marker registration discoverable by the active store's next mutation", async () => {
 		const scope = createScope(root);
 		const destination = path.join(scope, "session.jsonl");
-		await Bun.write(destination, "predecessor\n", { mode: 0o600 });
+		await writePrivateFile(destination, "predecessor\n");
 		const store = openStore(root, scope);
 		try {
 			store.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
@@ -539,7 +546,7 @@ describe("unindexed old-writer recovery and marker failures", () => {
 	it("repairs an old writer's interrupted exchange before active-store reads and retries once", async () => {
 		const scope = createScope(root);
 		const destination = path.join(scope, "session.jsonl");
-		await Bun.write(destination, "predecessor\n", { mode: 0o600 });
+		await writePrivateFile(destination, "predecessor\n");
 		const store = openStore(root, scope);
 		try {
 			store.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
@@ -573,7 +580,7 @@ describe("unindexed old-writer recovery and marker failures", () => {
 	it("repairs an old writer's interrupted exchange before an active-store replacement retries once", async () => {
 		const scope = createScope(root);
 		const destination = path.join(scope, "session.jsonl");
-		await Bun.write(destination, "predecessor\n", { mode: 0o600 });
+		await writePrivateFile(destination, "predecessor\n");
 		const store = openStore(root, scope);
 		try {
 			store.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
@@ -686,7 +693,7 @@ describe("unindexed old-writer recovery and marker failures", () => {
 	it("bounds repeated cold reconciliation when a file stays multiply linked", async () => {
 		const scope = createScope(root);
 		const destination = path.join(scope, "session.jsonl");
-		await Bun.write(destination, "linked\n", { mode: 0o600 });
+		await writePrivateFile(destination, "linked\n");
 		const external = path.join(scope, "external-link");
 		fs.linkSync(destination, external);
 		const store = openStore(root, scope);
@@ -727,7 +734,7 @@ describe("unindexed old-writer recovery and marker failures", () => {
 			fs.mkdirSync(caseRoot, { recursive: true, mode: 0o700 });
 			const scope = createScope(caseRoot);
 			const destination = path.join(scope, "session.jsonl");
-			await Bun.write(destination, "predecessor\n", { mode: 0o600 });
+			await writePrivateFile(destination, "predecessor\n");
 			const store = openStore(caseRoot, scope);
 			try {
 				store.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
@@ -741,7 +748,7 @@ describe("unindexed old-writer recovery and marker failures", () => {
 				const record = JSON.parse(await Bun.file(markers[0]!).text()) as Record<string, unknown>;
 				delete record.parentComponents;
 				Object.assign(record, replacement);
-				await Bun.write(markers[0]!, JSON.stringify(record));
+				await writePrivateFile(markers[0]!, JSON.stringify(record));
 				expect(() => store.replaceSync("session.jsonl", Buffer.from("rejected\n"))).toThrow(
 					"managed_replace_cleanup_receipt_invalid",
 				);
@@ -842,7 +849,7 @@ describe("unindexed old-writer recovery and marker failures", () => {
 });
 
 describe("pending-work placement and orphan reclamation", () => {
-	it("shares the configured-root marker namespace with a nested destination store", () => {
+	it("shares the configured-root marker namespace with a nested destination store", async () => {
 		const configuredRoot = path.join(root, "agent");
 		fs.mkdirSync(configuredRoot, { mode: 0o700 });
 		const sessionsDir = path.join(configuredRoot, "sessions");
@@ -852,7 +859,7 @@ describe("pending-work placement and orphan reclamation", () => {
 		const artifactsDir = path.join(scope, "artifacts");
 		fs.mkdirSync(artifactsDir, { mode: 0o700 });
 		const destination = path.join(artifactsDir, "session.jsonl");
-		fs.writeFileSync(destination, "predecessor\n", { mode: 0o600 });
+		await writePrivateFile(destination, "predecessor\n");
 		const parent = new ManagedSessionDescendantStore(
 			managedDirectoryRoot(configuredRoot),
 			artifactsDir,
@@ -884,7 +891,7 @@ describe("pending-work placement and orphan reclamation", () => {
 				counter.restore();
 			}
 			vi.restoreAllMocks();
-			expect(fs.readFileSync(destination, "utf8")).toBe("nested recovered\n");
+			expect(await Bun.file(destination).text()).toBe("nested recovered\n");
 			expect(markerFiles(configuredRoot)).toEqual([]);
 		} finally {
 			nested.close();
@@ -892,13 +899,13 @@ describe("pending-work placement and orphan reclamation", () => {
 		}
 	});
 
-	it("delays marker discovery across different configured roots safely and reclaims both key directories", () => {
+	it("delays marker discovery across different configured roots safely and reclaims both key directories", async () => {
 		const sharedRoot = path.join(root, "sharedRoot");
 		fs.mkdirSync(sharedRoot, { mode: 0o700 });
 		const artifactsDir = path.join(sharedRoot, "artifacts");
 		fs.mkdirSync(artifactsDir, { mode: 0o700 });
 		const destination = path.join(artifactsDir, "session.jsonl");
-		fs.writeFileSync(destination, "predecessor\n", { mode: 0o600 });
+		await writePrivateFile(destination, "predecessor\n");
 		const narrowStore = new ManagedSessionDescendantStore(managedDirectoryRoot(sharedRoot), artifactsDir);
 		const broadStore = new ManagedSessionDescendantStore(managedDirectoryRoot(root), artifactsDir);
 		try {
@@ -918,7 +925,7 @@ describe("pending-work placement and orphan reclamation", () => {
 			} finally {
 				counter.restore();
 			}
-			expect(fs.readFileSync(destination, "utf8")).toBe("broad save\n");
+			expect(await Bun.file(destination).text()).toBe("broad save\n");
 			expect(markerFiles(sharedRoot)).toHaveLength(1);
 		} finally {
 			broadStore.close();
@@ -928,7 +935,7 @@ describe("pending-work placement and orphan reclamation", () => {
 		try {
 			reopened.replaceSync("session.jsonl", Buffer.from("reopened save\n"));
 			reopened.replaceSync("session.jsonl", Buffer.from("reopened drained\n"));
-			expect(fs.readFileSync(destination, "utf8")).toBe("reopened drained\n");
+			expect(await Bun.file(destination).text()).toBe("reopened drained\n");
 			expect(markerFiles(root)).toEqual([]);
 		} finally {
 			reopened.close();
@@ -942,15 +949,15 @@ describe("pending-work placement and orphan reclamation", () => {
 		}
 	});
 
-	it("never places a marker under a session-rooted picker-style store", () => {
+	it("never places a marker under a session-rooted picker-style store", async () => {
 		const sessionDir = path.join(root, "session");
 		fs.mkdirSync(sessionDir, { mode: 0o700 });
 		const destination = path.join(sessionDir, "session.jsonl");
-		fs.writeFileSync(destination, "predecessor\n", { mode: 0o600 });
+		await writePrivateFile(destination, "predecessor\n");
 		const store = new ManagedSessionDescendantStore(managedDirectoryRoot(sessionDir), sessionDir);
 		try {
 			store.replaceSync("session.jsonl", Buffer.from("picker updated\n"));
-			expect(fs.readFileSync(destination, "utf8")).toBe("picker updated\n");
+			expect(await Bun.file(destination).text()).toBe("picker updated\n");
 			expect(fs.existsSync(path.join(sessionDir, ".gjc-pending-work"))).toBe(false);
 			expect(fs.readdirSync(sessionDir).filter(name => name.startsWith(".gjc-replace-"))).toEqual([]);
 		} finally {
@@ -958,11 +965,11 @@ describe("pending-work placement and orphan reclamation", () => {
 		}
 	});
 
-	it("does not create markers for direct staged file replacements", () => {
+	it("does not create markers for direct staged file replacements", async () => {
 		const stagingDir = path.join(root, ".staging");
 		fs.mkdirSync(stagingDir, { mode: 0o700 });
 		const destination = path.join(stagingDir, "session.jsonl");
-		fs.writeFileSync(destination, "predecessor\n", { mode: 0o600 });
+		await writePrivateFile(destination, "predecessor\n");
 		const expected = captureManagedFileNoFollow(destination).identity;
 		const steps: string[] = [];
 		ManagedSessionStorageTestHooks.afterReplaceStep = step => steps.push(step);
@@ -976,7 +983,7 @@ describe("pending-work placement and orphan reclamation", () => {
 				expected,
 				"staged",
 			);
-			expect(fs.readFileSync(destination, "utf8")).toBe("staged replacement\n");
+			expect(await Bun.file(destination).text()).toBe("staged replacement\n");
 			expect(fs.existsSync(path.join(stagingDir, ".gjc-pending-work"))).toBe(false);
 			expect(steps).not.toContain("pending-work");
 		} finally {
@@ -984,10 +991,10 @@ describe("pending-work placement and orphan reclamation", () => {
 		}
 	});
 
-	it("reclaims a key directory when its parent directory is deleted", () => {
+	it("reclaims a key directory when its parent directory is deleted", async () => {
 		const scope = createScope(root);
 		const destination = path.join(scope, "session.jsonl");
-		fs.writeFileSync(destination, "predecessor\n", { mode: 0o600 });
+		await writePrivateFile(destination, "predecessor\n");
 		const owner = openStore(root, scope);
 		try {
 			ManagedSessionStorageTestHooks.afterReplaceStep = (step, target) => {
@@ -1010,10 +1017,10 @@ describe("pending-work placement and orphan reclamation", () => {
 		}
 	});
 
-	it("reclaims a key directory after the parent is renamed", () => {
+	it("reclaims a key directory after the parent is renamed", async () => {
 		const scope = createScope(root);
 		const destination = path.join(scope, "session.jsonl");
-		fs.writeFileSync(destination, "predecessor\n", { mode: 0o600 });
+		await writePrivateFile(destination, "predecessor\n");
 		const owner = openStore(root, scope);
 		try {
 			ManagedSessionStorageTestHooks.afterReplaceStep = (step, target) => {
@@ -1031,7 +1038,7 @@ describe("pending-work placement and orphan reclamation", () => {
 			try {
 				movedStore.publishNoReplaceSync("new.log", Buffer.from("new\n"));
 				expect(markerFiles(root)).toEqual([]);
-				expect(fs.readFileSync(path.join(moved, "session.jsonl"), "utf8")).toBe("predecessor\n");
+				expect(await Bun.file(path.join(moved, "session.jsonl")).text()).toBe("predecessor\n");
 			} finally {
 				movedStore.close();
 			}
@@ -1040,10 +1047,10 @@ describe("pending-work placement and orphan reclamation", () => {
 		}
 	});
 
-	it("reclaims a marker when close observes its parent already deleted", () => {
+	it("reclaims a marker when close observes its parent already deleted", async () => {
 		const scope = createScope(root);
 		const destination = path.join(scope, "session.jsonl");
-		fs.writeFileSync(destination, "predecessor\n", { mode: 0o600 });
+		await writePrivateFile(destination, "predecessor\n");
 		const owner = openStore(root, scope);
 		try {
 			ManagedSessionStorageTestHooks.afterReplaceStep = (step, target) => {
@@ -1074,7 +1081,7 @@ describe("pending-work bounded root accounting", () => {
 				);
 			}
 			for (let index = 0; index < 6; index++) {
-				fs.writeFileSync(path.join(scope, `target-${index}.log`), "seed\n", { mode: 0o600 });
+				await writePrivateFile(path.join(scope, `target-${index}.log`), "seed\n");
 			}
 			const store = openStore(root, scope);
 			const counter = installRootEntryCounter(scope);
@@ -1144,10 +1151,10 @@ describe("pending-work bounded root accounting", () => {
 			);
 		}
 		const remnant = path.join(scope, ".gjc-exact-unlink-placeholder-over-limit");
-		fs.writeFileSync(remnant, "", { mode: 0o600 });
+		await writePrivateFile(remnant, "");
 		const aged = new Date(Date.now() - 60 * 60 * 1000);
 		fs.utimesSync(remnant, aged, aged);
-		fs.writeFileSync(path.join(scope, "session.jsonl"), "predecessor\n", { mode: 0o600 });
+		await writePrivateFile(path.join(scope, "session.jsonl"), "predecessor\n");
 		const store = openStore(root, scope);
 		try {
 			expect(() => store.replaceSync("session.jsonl", Buffer.from("blocked\n"))).toThrow(
@@ -1155,7 +1162,7 @@ describe("pending-work bounded root accounting", () => {
 			);
 			// Reaping was scheduled before the limit throw, so a saturated scope drains instead of staying wedged.
 			await waitFor(() => !fs.existsSync(remnant));
-			expect(fs.readFileSync(path.join(scope, "session.jsonl"), "utf8")).toBe("predecessor\n");
+			expect(await Bun.file(path.join(scope, "session.jsonl")).text()).toBe("predecessor\n");
 		} finally {
 			store.close();
 			fs.rmSync(scope, { recursive: true, force: true });
@@ -1164,11 +1171,11 @@ describe("pending-work bounded root accounting", () => {
 
 	it.skipIf(process.platform !== "linux")(
 		"retained warm replace performs one fixed-name pending lookup without receipts or fsyncs",
-		() => {
+		async () => {
 			ManagedSessionStorageTestHooks.forcePathBacked = false;
 			const scope = createScope(root);
 			const destination = path.join(scope, "session.jsonl");
-			fs.writeFileSync(destination, "predecessor\n", { mode: 0o600 });
+			await writePrivateFile(destination, "predecessor\n");
 			const store = openStore(root, scope);
 			try {
 				store.replaceSync("session.jsonl", Buffer.from("first\n"));
@@ -1185,7 +1192,7 @@ describe("pending-work bounded root accounting", () => {
 				expect(markerLookups).toHaveLength(1);
 				expect(fsync).not.toHaveBeenCalled();
 				vi.restoreAllMocks();
-				expect(fs.readFileSync(destination, "utf8")).toBe("warm\n");
+				expect(await Bun.file(destination).text()).toBe("warm\n");
 				expect(fs.existsSync(markerRoot)).toBe(false);
 				expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-"))).toEqual([]);
 			} finally {
@@ -1194,13 +1201,13 @@ describe("pending-work bounded root accounting", () => {
 		},
 	);
 
-	it("keeps the configured top-level marker directory stable across replacement cycles", () => {
+	it("keeps the configured top-level marker directory stable across replacement cycles", async () => {
 		const configuredRoot = path.join(root, "agent");
 		fs.mkdirSync(configuredRoot, { mode: 0o700 });
 		const scope = path.join(configuredRoot, "sessions", "scope");
 		fs.mkdirSync(scope, { recursive: true, mode: 0o700 });
 		const destination = path.join(scope, "session.jsonl");
-		fs.writeFileSync(destination, "predecessor\n", { mode: 0o600 });
+		await writePrivateFile(destination, "predecessor\n");
 		const store = openStore(configuredRoot, scope);
 		try {
 			store.replaceSync("session.jsonl", Buffer.from("first\n"));
@@ -1225,7 +1232,7 @@ describe("pending-work delayed remnant reaping", () => {
 		vi.useFakeTimers();
 		const scope = createScope(root);
 		const remnant = path.join(scope, ".gjc-exact-unlink-placeholder-fresh");
-		await Bun.write(remnant, "", { mode: 0o600 });
+		await writePrivateFile(remnant, "");
 		const store = openStore(root, scope);
 		const counter = installRootEntryCounter(scope);
 		try {
@@ -1249,7 +1256,7 @@ describe("pending-work delayed remnant reaping", () => {
 		vi.useFakeTimers();
 		const scope = createScope(root);
 		const remnant = path.join(scope, ".gjc-exact-unlink-placeholder-close");
-		await Bun.write(remnant, "", { mode: 0o600 });
+		await writePrivateFile(remnant, "");
 		const store = openStore(root, scope);
 		const counter = installRootEntryCounter(scope);
 		try {
@@ -1269,7 +1276,7 @@ describe("pending-work delayed remnant reaping", () => {
 	it("preserves a young detached receipt slot and canonical placeholder across the delayed remnant pass", async () => {
 		const scope = createScope(root);
 		const destination = path.join(scope, "session.jsonl");
-		await Bun.write(destination, "predecessor\n", { mode: 0o600 });
+		await writePrivateFile(destination, "predecessor\n");
 		let slotName: string | undefined;
 		let cleanupName: string | undefined;
 		const creator = openStore(root, scope);
@@ -1315,7 +1322,7 @@ describe("pending-work delayed remnant reaping", () => {
 		vi.useFakeTimers();
 		const store = openStore(root, scope);
 		const signal = path.join(scope, ".gjc-exact-unlink-placeholder-delayed-signal");
-		await Bun.write(signal, "", { mode: 0o600 });
+		await writePrivateFile(signal, "");
 		try {
 			store.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
 			await yieldRealIo();
@@ -1334,11 +1341,73 @@ describe("pending-work delayed remnant reaping", () => {
 		}
 	});
 
+	it("protects a warm-created detached receipt slot across the idle timer without reopening", async () => {
+		vi.useFakeTimers();
+		const scope = createScope(root);
+		const destination = path.join(scope, "session.jsonl");
+		await writePrivateFile(destination, "predecessor\n");
+		const store = openStore(root, scope);
+		try {
+			store.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
+			await yieldRealIo();
+			let slotName: string | undefined;
+			let cleanupName: string | undefined;
+			const signal = path.join(scope, ".gjc-exact-unlink-placeholder-warm-signal");
+			const realExactUnlink = native.exactUnlink;
+			let intercepted = false;
+			vi.spyOn(native, "exactUnlink").mockImplementation((pathname, expected) => {
+				if (
+					!intercepted &&
+					pathname.includes(".gjc-replace-cleanup-") &&
+					expected.quarantineName?.startsWith(".gjc-receipt-remove-")
+				) {
+					intercepted = true;
+					slotName = expected.quarantineName;
+					cleanupName = path.basename(pathname);
+					const slot = path.join(scope, slotName);
+					fs.renameSync(pathname, slot);
+					// The synchronous native unlink hook must materialize the failure state before returning.
+					fs.writeFileSync(pathname, "", { mode: 0o600 });
+					fs.writeFileSync(slot, "", { mode: 0o600 });
+					return {
+						ok: false,
+						code: "cleanup_pending",
+						payloadDurable: true,
+						detachedPath: slot,
+						retainedSuccessorPath: signal,
+						retainedPlaceholderPath: pathname,
+					} as NativeExactUnlinkResult;
+				}
+				return realExactUnlink(pathname, expected);
+			});
+			expect(() => store.replaceSync("session.jsonl", Buffer.from("successor\n"))).toThrow();
+			expect(intercepted).toBe(true);
+			expect(slotName).toBeDefined();
+			expect(cleanupName).toBeDefined();
+			const slotPath = path.join(scope, slotName!);
+			const cleanupPath = path.join(scope, cleanupName!);
+			expect(fs.statSync(slotPath).size).toBe(0);
+			expect(fs.statSync(cleanupPath).size).toBe(0);
+			expect(markerFiles(root)).toHaveLength(1);
+			await writePrivateFile(signal, "");
+			vi.advanceTimersByTime(SCRUBBED_REMNANT_MIN_AGE_MS + 1_000);
+			await waitForRealIo(() => !fs.existsSync(signal));
+			expect(fs.existsSync(slotPath)).toBe(true);
+			expect(fs.existsSync(cleanupPath)).toBe(true);
+			store.replaceSync("session.jsonl", Buffer.from("after warm timer\n"));
+			expect(await Bun.file(destination).text()).toBe("after warm timer\n");
+			expect(markerFiles(root)).toEqual([]);
+		} finally {
+			store.close();
+			vi.useRealTimers();
+		}
+	});
+
 	it("does not postpone a tracked fresh remnant across markerless cold passes", async () => {
 		vi.useFakeTimers();
 		const scope = createScope(root);
 		const remnant = path.join(scope, ".gjc-exact-unlink-placeholder-markerless");
-		await Bun.write(remnant, "", { mode: 0o600 });
+		await writePrivateFile(remnant, "");
 		const store = new ManagedSessionDescendantStore(managedDirectoryRoot(scope), scope);
 		try {
 			store.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));

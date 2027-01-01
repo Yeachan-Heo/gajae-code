@@ -13,7 +13,8 @@ if (!root || !step) throw new Error("Invalid fixture arguments");
 const baseDir = path.join(root, "scope");
 fs.mkdirSync(baseDir, { recursive: true, mode: 0o700 });
 const destination = path.join(baseDir, "session.jsonl");
-await Bun.write(destination, "predecessor\n", { mode: 0o600 });
+await Bun.write(destination, "predecessor\n");
+fs.chmodSync(destination, 0o600);
 ManagedSessionStorageTestHooks.forcePathBacked = true;
 if (step === "old-writer-post-exchange" || step === "current-writer-post-exchange") {
 	const before = fs.lstatSync(destination, { bigint: true });

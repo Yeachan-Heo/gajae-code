@@ -1457,6 +1457,10 @@ function isColdReapPrelistName(name: string): boolean {
 	);
 }
 
+function isPendingWorkCleanupReceiptName(name: string): boolean {
+	return name.startsWith(".gjc-replace-cleanup-") && replacementCleanupReceiptBinding(name) !== undefined;
+}
+
 function reportNativeRemnantNames(
 	parent: string,
 	onRemnantNames: ((names: readonly string[]) => void) | undefined,
@@ -1473,7 +1477,7 @@ function reportNativeRemnantNames(
 	]) {
 		if (!candidate || path.dirname(path.resolve(candidate)) !== parentPath) continue;
 		const name = path.basename(candidate);
-		if (isRemnantReapCandidateName(name)) names.push(name);
+		if (isRemnantReapCandidateName(name) || isPendingWorkCleanupReceiptName(name)) names.push(name);
 	}
 	if (names.length > 0) onRemnantNames(names);
 }
@@ -4625,11 +4629,23 @@ export class ManagedSessionDescendantStore {
 	#noteCreatedRemnantNames(names: readonly string[]): void {
 		if (this.#closed) return;
 		const dueAt = Date.now() + SCRUBBED_REMNANT_MIN_AGE_MS + 1_000;
+		const cleanupSlots: string[] = [];
 		for (const name of names) {
-			if (!isRemnantReapCandidateName(name) || name !== path.basename(name)) continue;
+			if (name !== path.basename(name)) continue;
+			if (isPendingWorkCleanupReceiptName(name)) {
+				if (this.#knownRemnantPendingSlots.has(name) || cleanupSlots.includes(name)) continue;
+				cleanupSlots.push(name);
+				continue;
+			}
+			if (!isRemnantReapCandidateName(name)) continue;
 			if (this.#knownRemnants.has(name)) continue;
 			if (this.#knownRemnants.size >= KNOWN_REMNANT_LIMIT) break;
 			this.#knownRemnants.set(name, dueAt);
+		}
+		if (this.#knownRemnants.size === 0) return;
+		for (const name of cleanupSlots) {
+			if (this.#knownRemnantPendingSlots.size >= KNOWN_REMNANT_SLOT_LIMIT) break;
+			this.#knownRemnantPendingSlots.add(name);
 		}
 		this.#armRemnantReapTimer();
 	}
