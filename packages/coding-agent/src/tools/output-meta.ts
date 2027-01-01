@@ -157,11 +157,9 @@ export interface TruncationOptions {
 	direction: "head" | "tail" | "middle";
 	startLine?: number;
 	totalFileLines?: number;
-	rangeBase?: "file" | "window";
 	artifactId?: string;
 	maxBytes?: number;
 	noticeOwner?: "body";
-	suppressNextOffset?: boolean;
 }
 
 export interface TruncationSummaryOptions {
@@ -212,9 +210,7 @@ export class OutputMetaBuilder {
 	truncation(result: TruncationResult, options: TruncationOptions): this {
 		if (!result.truncated) return this;
 
-		const { direction, startLine = 1, totalFileLines, rangeBase, artifactId, noticeOwner, maxBytes, suppressNextOffset } =
-			options;
-		const rangeBaseMeta = rangeBase !== undefined ? { rangeBase } : {};
+		const { direction, startLine = 1, totalFileLines, artifactId, noticeOwner, maxBytes } = options;
 		const outputLines = result.outputLines ?? result.totalLines;
 		const outputBytes = result.outputBytes ?? result.totalBytes;
 		const isMiddle = direction === "middle" || result.truncatedBy === "middle";
@@ -240,7 +236,6 @@ export class OutputMetaBuilder {
 				direction: "middle",
 				truncatedBy: "middle",
 				...owner,
-				...rangeBaseMeta,
 				totalLines: effectiveTotalLines,
 				totalBytes: result.totalBytes,
 				outputLines,
@@ -271,7 +266,6 @@ export class OutputMetaBuilder {
 			direction,
 			truncatedBy,
 			...owner,
-			...rangeBaseMeta,
 			totalLines: effectiveTotalLines,
 			totalBytes: result.totalBytes,
 			outputLines,
@@ -279,7 +273,7 @@ export class OutputMetaBuilder {
 			...(maxBytes !== undefined ? { maxBytes } : {}),
 			shownRange: { start: shownStart, end: shownEnd },
 			artifactId,
-			nextOffset: direction === "head" && !suppressNextOffset ? shownEnd + 1 : undefined,
+			nextOffset: direction === "head" ? shownEnd + 1 : undefined,
 		};
 
 		return this;
@@ -897,37 +891,6 @@ function fenceLineCount(text: string): number {
 	return lines;
 }
 
-function stripOuterUntrustedFence(text: string): string {
-	return hasOuterUntrustedFence(text)
-		? text.slice(UNTRUSTED_FENCE_OPEN.length, text.length - UNTRUSTED_FENCE_CLOSE.length)
-		: text;
-}
-
-function outerUntrustedFenceOverhead(text: string): { lines: number; bytes: number } {
-	if (!hasOuterUntrustedFence(text)) return { lines: 0, bytes: 0 };
-	const body = stripOuterUntrustedFence(text);
-	const bodyLines = body.length === 0 ? 0 : body.split("\n").length;
-	return {
-		lines: Math.max(0, fenceLineCount(text) - bodyLines),
-		bytes: Math.max(0, Buffer.byteLength(text, "utf-8") - Buffer.byteLength(body, "utf-8")),
-	};
-}
-
-function hasTrustedUntrustedFence(result: AgentToolResult): boolean {
-	return (result.details as { untrustedFenced?: unknown } | undefined)?.untrustedFenced !== false;
-}
-
-function getBodyTruncationFooter(details: unknown): string | undefined {
-	const footer = (details as { __bodyTruncationFooter?: unknown } | undefined)?.__bodyTruncationFooter;
-	return typeof footer === "string" && footer.length > 0 ? footer : undefined;
-}
-
-function getPreservedBodyTruncationFooter(details: unknown): string | undefined {
-	const footer = getBodyTruncationFooter(details);
-	if (!footer) return undefined;
-	return footer.includes("[Raw read capped at") || footer.includes("⚠") ? footer : undefined;
-}
-
 function hideFenceCloser(value: string): string {
 	return value.replace(/<\/untrusted-content>/gi, "&lt;/untrusted-content>");
 }
@@ -1148,7 +1111,7 @@ async function spillLargeResultToArtifact(
 	const existingMeta: OutputMeta | undefined = result.details?.meta;
 	if (existingMeta?.truncation?.artifactId || existingMeta?.truncation?.artifactFailureDiagnostic) return result;
 
-	// Measure total text content without body-owned footer notices.
+	// Measure total text content
 	const textParts: string[] = [];
 	for (const block of result.content) {
 		if (block.type === "text" && block.text) {
@@ -1157,30 +1120,19 @@ async function spillLargeResultToArtifact(
 	}
 	if (textParts.length === 0) return result;
 
-	const renderedText = textParts.length === 1 ? textParts[0] : textParts.join("\n");
-	const storedFooter = getPreservedBodyTruncationFooter(result.details);
-	const fullText = stripBodyOwnedTruncationFooter(renderedText, result.details);
+	const fullText = textParts.length === 1 ? textParts[0] : textParts.join("\n");
 	const totalBytes = Buffer.byteLength(fullText, "utf-8");
 	if (totalBytes <= effectiveThreshold) return result;
 
 	// Save full output as artifact
 	let artifactId: string | undefined;
 	try {
-		artifactId = await artifactCapability.saveArtifact(renderedText, toolName);
+		artifactId = await artifactCapability.saveArtifact(fullText, toolName);
 	} catch {
-		return inlineExcerpt(result, fullText, context?.settings, undefined, plainSecrets, storedFooter);
+		return inlineExcerpt(result, fullText, context?.settings, undefined, plainSecrets);
 	}
 	if (!artifactId) return result;
 
-	if (
-		existingMeta?.truncation &&
-		(existingMeta.truncation.rangeBase !== undefined || existingMeta.truncation.nextOffset !== undefined)
-	) {
-		return inlineExcerpt(result, fullText, context?.settings, artifactId, plainSecrets, storedFooter);
-	}
-
-	const trustedFence = hasTrustedUntrustedFence(result);
-	const fenced = trustedFence && hasOuterUntrustedFence(fullText);
 	// Truncate: middle elision when a head budget is configured, otherwise tail-only.
 	const useMiddle = headBytes > 0;
 	const truncated = useMiddle
@@ -1190,12 +1142,11 @@ async function spillLargeResultToArtifact(
 				maxHeadBytes: headBytes,
 				maxHeadLines: tailLines,
 			})
-		: (trustedFence ? truncateTailKeepingUntrustedFence : truncateTail)(fullText, {
+		: truncateTailKeepingUntrustedFence(fullText, {
 				maxBytes: tailBytes,
 				maxLines: tailLines,
 			});
 
-	const renderedTruncatedContent = storedFooter ? `${truncated.content}\n\n${storedFooter}` : truncated.content;
 	// Rebuild content preserving original block order while replacing text content.
 	const newContent: (TextContent | ImageContent)[] = [];
 	let textReplaced = false;
@@ -1203,7 +1154,7 @@ async function spillLargeResultToArtifact(
 		if (block.type === "text") {
 			// Replace the first text block with truncated content, keep subsequent blocks in order.
 			if (!textReplaced) {
-				newContent.push({ type: "text", text: renderedTruncatedContent });
+				newContent.push({ type: "text", text: truncated.content });
 				textReplaced = true;
 			}
 		} else {
@@ -1212,55 +1163,47 @@ async function spillLargeResultToArtifact(
 	}
 	// If there was no text block (edge case), add the truncated text at the end.
 	if (!textReplaced) {
-		newContent.push({ type: "text", text: renderedTruncatedContent });
+		newContent.push({ type: "text", text: truncated.content });
 	}
 
-	// Build truncation meta in source coordinates even when the rendered content is fenced.
-	const fenceOverhead = fenced ? outerUntrustedFenceOverhead(fullText) : { lines: 0, bytes: 0 };
-	const sourceTotalLines = Math.max(0, truncated.totalLines - fenceOverhead.lines);
-	const sourceTotalBytes = Math.max(0, truncated.totalBytes - fenceOverhead.bytes);
-	const retainedSourceContent = fenced ? stripOuterUntrustedFence(truncated.content) : truncated.content;
-	const outputLines = fenced
-		? retainedSourceContent.length === 0
-			? 0
-			: retainedSourceContent.split("\n").length
-		: (truncated.outputLines ?? truncated.totalLines);
-	const outputBytes = fenced
-		? Buffer.byteLength(retainedSourceContent, "utf-8")
-		: (truncated.outputBytes ?? truncated.totalBytes);
+	// Build truncation meta
+	const outputLines = truncated.outputLines ?? truncated.totalLines;
+	const outputBytes = truncated.outputBytes ?? truncated.totalBytes;
 	let truncationMeta: TruncationMeta;
 	if (truncated.truncatedBy === "middle") {
-		const elidedLines = truncated.elidedLines ?? Math.max(0, sourceTotalLines - outputLines);
-		const elidedBytes = truncated.elidedBytes ?? Math.max(0, sourceTotalBytes - outputBytes);
+		const elidedLines = truncated.elidedLines ?? Math.max(0, truncated.totalLines - outputLines);
+		const elidedBytes = truncated.elidedBytes ?? Math.max(0, truncated.totalBytes - outputBytes);
 		const keptLines = Math.max(0, outputLines - 1); // -1 for marker line
 		const headLines = Math.ceil(keptLines / 2);
 		const tailLineCount = keptLines - headLines;
 		truncationMeta = {
 			direction: "middle",
 			truncatedBy: "middle",
-			totalLines: sourceTotalLines,
-			totalBytes: sourceTotalBytes,
+			totalLines: truncated.totalLines,
+			totalBytes: truncated.totalBytes,
 			outputLines,
 			outputBytes,
 			maxBytes: headBytes + tailBytes,
 			headRange: headLines > 0 ? { start: 1, end: headLines } : undefined,
 			tailRange:
-				tailLineCount > 0 ? { start: sourceTotalLines - tailLineCount + 1, end: sourceTotalLines } : undefined,
+				tailLineCount > 0
+					? { start: truncated.totalLines - tailLineCount + 1, end: truncated.totalLines }
+					: undefined,
 			elidedLines,
 			elidedBytes,
 			artifactId,
 		};
 	} else {
-		const shownStart = sourceTotalLines - outputLines + 1;
+		const shownStart = truncated.totalLines - outputLines + 1;
 		truncationMeta = {
 			direction: "tail",
 			truncatedBy: truncated.truncatedBy ?? "bytes",
-			totalLines: sourceTotalLines,
-			totalBytes: sourceTotalBytes,
+			totalLines: truncated.totalLines,
+			totalBytes: truncated.totalBytes,
 			outputLines,
 			outputBytes,
 			maxBytes: tailBytes,
-			shownRange: { start: shownStart, end: sourceTotalLines },
+			shownRange: { start: shownStart, end: truncated.totalLines },
 			artifactId,
 		};
 	}
@@ -1318,7 +1261,6 @@ async function enforceInlineResultBackstop(
 	if (textParts.length === 0) return result;
 
 	const renderedText = textParts.length === 1 ? textParts[0] : textParts.join("\n");
-	const storedFooter = getPreservedBodyTruncationFooter(result.details);
 	const fullText = stripBodyOwnedTruncationFooter(renderedText, result.details);
 	const totalBytes = Buffer.byteLength(fullText, "utf-8");
 	if (totalBytes <= maxInlineBytes) return result;
@@ -1329,20 +1271,20 @@ async function enforceInlineResultBackstop(
 	let artifactId = existingMeta?.truncation?.artifactId;
 	const artifactCapability = artifactCapabilityForContext(context);
 	if (!artifactId && existingMeta?.truncation?.artifactFailureDiagnostic) {
-		return inlineExcerpt(result, fullText, context?.settings, undefined, plainSecrets, storedFooter);
+		return inlineExcerpt(result, fullText, context?.settings, undefined, plainSecrets);
 	}
 	if (!artifactId && artifactCapability) {
 		try {
-			artifactId = await artifactCapability.saveArtifact(renderedText, toolName);
+			artifactId = await artifactCapability.saveArtifact(fullText, toolName);
 		} catch {
-			return inlineExcerpt(result, fullText, context?.settings, undefined, plainSecrets, storedFooter);
+			return inlineExcerpt(result, fullText, context?.settings, undefined, plainSecrets);
 		}
 	}
 	// Without an artifact the elided text would be unrecoverable (e.g. standalone
 	// `gjc read` has no session store), so an uncapped result beats silent loss.
 	if (!artifactId) return result;
 
-	return inlineExcerpt(result, fullText, context?.settings, artifactId, plainSecrets, storedFooter);
+	return inlineExcerpt(result, fullText, context?.settings, artifactId, plainSecrets);
 }
 
 export function bashArtifactSaveFailureNotice(diagnostic: string): string {
@@ -1366,7 +1308,6 @@ function inlineExcerpt(
 	settings: Settings | undefined,
 	artifactId: string | undefined,
 	plainSecrets?: readonly string[],
-	bodyFooterSuffix?: string,
 ): AgentToolResult {
 	const existingMeta: OutputMeta | undefined = result.details?.meta;
 	const { maxInlineBytes: cap, tailLines } = getSpillConfig(settings);
@@ -1388,14 +1329,7 @@ function inlineExcerpt(
 	const headBudget = Math.max(0, Math.min(headBytes, Math.floor(budget / 2)));
 	const tailBudget = Math.max(0, Math.min(tailBytes, budget - headBudget));
 	const tailOnlyBytes = Math.min(maxInlineBytes, tailBytes);
-	const trustedFence = hasTrustedUntrustedFence(result);
-	const fullTextIsFenced = trustedFence && hasOuterUntrustedFence(fullText);
-	const tailTruncate = trustedFence ? truncateTailKeepingUntrustedFence : truncateTail;
-	const preservePriorPartialLine = existingMeta?.truncation?.partialLine !== undefined;
-	const useMiddle =
-		!preservePriorPartialLine &&
-		headBudget > 0 &&
-		(artifactId !== undefined || !fullTextIsFenced || !fullText.includes(UNTRUSTED_FENCE_OPEN));
+	const useMiddle = headBudget > 0 && (artifactId !== undefined || !fullText.includes(UNTRUSTED_FENCE_OPEN));
 	let truncated = useMiddle
 		? truncateMiddle(fullText, {
 				maxBytes: headBudget + tailBudget,
@@ -1403,16 +1337,13 @@ function inlineExcerpt(
 				maxHeadBytes: headBudget,
 				maxHeadLines: tailLines,
 			})
-		: tailTruncate(fullText, { maxBytes: tailOnlyBytes, maxLines: tailLines });
+		: truncateTailKeepingUntrustedFence(fullText, { maxBytes: tailOnlyBytes, maxLines: tailLines });
 
 	// Defensive clamp: guarantee the contract even for pathological marker sizes.
 	if (Buffer.byteLength(truncated.content, "utf-8") > maxInlineBytes) {
-		truncated = tailTruncate(fullText, { maxBytes: tailOnlyBytes, maxLines: tailLines });
+		truncated = truncateTailKeepingUntrustedFence(fullText, { maxBytes: tailOnlyBytes, maxLines: tailLines });
 	}
 
-	const renderedTruncatedContent = bodyFooterSuffix
-		? `${truncated.content}\n\n${bodyFooterSuffix}`
-		: truncated.content;
 	// Rebuild content preserving original block order while replacing text content.
 	const newContent: (TextContent | ImageContent)[] = [];
 	let textReplaced = false;
@@ -1420,7 +1351,7 @@ function inlineExcerpt(
 		if (block.type === "text") {
 			// Replace the first text block with truncated content, keep subsequent blocks in order.
 			if (!textReplaced) {
-				newContent.push({ type: "text", text: renderedTruncatedContent });
+				newContent.push({ type: "text", text: truncated.content });
 				textReplaced = true;
 			}
 		} else {
@@ -1429,16 +1360,11 @@ function inlineExcerpt(
 	}
 	// If there was no text block (edge case), add the truncated text at the end.
 	if (!textReplaced) {
-		newContent.push({ type: "text", text: renderedTruncatedContent });
+		newContent.push({ type: "text", text: truncated.content });
 	}
 
-	const fenceOverhead = fullTextIsFenced ? outerUntrustedFenceOverhead(fullText) : { lines: 0, bytes: 0 };
-	const fullTextSource = fullTextIsFenced ? stripOuterUntrustedFence(fullText) : fullText;
-	const retainedSourceContent = fullTextIsFenced ? stripOuterUntrustedFence(truncated.content) : truncated.content;
-	const retainedSourceLines = retainedSourceContent.length === 0 ? 0 : retainedSourceContent.split("\n").length;
-	const retainedSourceBytes = Buffer.byteLength(retainedSourceContent, "utf-8");
-	const outputLines = fullTextIsFenced ? retainedSourceLines : (truncated.outputLines ?? truncated.totalLines);
-	const outputBytes = fullTextIsFenced ? retainedSourceBytes : (truncated.outputBytes ?? truncated.totalBytes);
+	const outputLines = truncated.outputLines ?? truncated.totalLines;
+	const outputBytes = truncated.outputBytes ?? truncated.totalBytes;
 
 	// If a prior truncation exists from spillLargeResultToArtifact (not from tool-owned window
 	// metadata like read with explicit ranges), preserve its totals instead of using the
@@ -1451,35 +1377,11 @@ function inlineExcerpt(
 	// Detect tool-owned window metadata by checking for nextOffset (present in read windows).
 	// The read tool produces nextOffset for pagination, which must survive the backstop.
 	const isToolOwnedWindow = priorTruncation?.nextOffset !== undefined;
-	const rangeBaseProp = priorTruncation?.rangeBase ? { rangeBase: priorTruncation.rangeBase } : {};
-	const rawPriorStart =
-		priorTruncation?.shownRange?.start ??
-		priorTruncation?.tailRange?.start ??
-		priorTruncation?.headRange?.start;
-	const rawPriorEnd =
-		priorTruncation?.shownRange?.end ??
-		priorTruncation?.tailRange?.end ??
-		priorTruncation?.headRange?.end;
-	const hasValidPriorRange =
-		rawPriorEnd !== undefined &&
-		rawPriorEnd >= 1 &&
-		(rawPriorStart === undefined || rawPriorEnd >= rawPriorStart);
-	const priorStart = hasValidPriorRange ? rawPriorStart : undefined;
-	const priorEnd = hasValidPriorRange ? rawPriorEnd : undefined;
 	// Preserve prior totals when they exist (either from spill or tool-owned window).
 	// The backstop's truncated view has reduced totalLines/totalBytes that don't reflect
 	// the original full output or window.
-	const realTotalLines =
-		priorTruncation?.totalLines ??
-		(fullTextIsFenced ? Math.max(0, truncated.totalLines - fenceOverhead.lines) : truncated.totalLines);
-	const realTotalBytes =
-		priorTruncation?.totalBytes ??
-		(fullTextIsFenced ? Buffer.byteLength(fullTextSource, "utf-8") : truncated.totalBytes);
-	const tailShownRange =
-		priorEnd !== undefined
-			? { start: Math.max(priorStart ?? 1, priorEnd - retainedSourceLines + 1), end: priorEnd }
-			: { start: realTotalLines - retainedSourceLines + 1, end: realTotalLines };
-	const priorPartialLine = priorTruncation?.partialLine;
+	const realTotalLines = priorTruncation?.totalLines ?? truncated.totalLines;
+	const realTotalBytes = priorTruncation?.totalBytes ?? truncated.totalBytes;
 	const elidedLines = Math.max(0, realTotalLines - outputLines);
 	const elidedBytes = Math.max(0, realTotalBytes - outputBytes);
 
@@ -1505,7 +1407,6 @@ function inlineExcerpt(
 					outputLines,
 					outputBytes,
 					maxBytes: maxInlineBytes,
-					...rangeBaseProp,
 					headRange: undefined,
 					tailRange: undefined,
 					elidedLines,
@@ -1522,16 +1423,7 @@ function inlineExcerpt(
 					outputLines,
 					outputBytes,
 					maxBytes: maxInlineBytes,
-					...rangeBaseProp,
-					...(priorPartialLine
-						? {
-								partialLine: {
-									line: priorPartialLine.line,
-									bytes: Math.min(priorPartialLine.bytes, retainedSourceBytes),
-									sourceBytes: priorPartialLine.sourceBytes,
-								},
-							}
-						: { shownRange: tailShownRange }),
+					shownRange: { start: realTotalLines - outputLines + 1, end: realTotalLines },
 					artifactId,
 					...nextOffsetProp,
 					...artifactFailureNoticeOwnerProp,
