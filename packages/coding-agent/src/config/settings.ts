@@ -605,6 +605,7 @@ const GLOBAL_ONLY_SETTINGS = new Set<SettingPath>([
 	"gill.minBytes",
 	"gill.preview.enabled",
 	"gill.preview.notice.enabled",
+	"gill.preview.firstRequest.enabled",
 	"gill.preview.lossy",
 	"gill.guards.enabled",
 	"gill.exhaustive.enabled",

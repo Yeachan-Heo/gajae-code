@@ -3036,6 +3036,16 @@ export const SETTINGS_SCHEMA = {
 				"Add a local completeness notice to successful exact log previews; only when the preview plus notice stays shorter than today's output. Off by default until live comparison.",
 		},
 	},
+	"gill.preview.firstRequest.enabled": {
+		type: "boolean",
+		default: false,
+		ui: {
+			tab: "tools",
+			label: "GJC Gill first-request log preview",
+			description:
+				"Before the first model request of a session, attach a versioned, masked, untrusted exact preview when the user names exactly one authorized .log file with a read-only question. Off by default until live comparison; never prefetches unnamed paths and never changes tool schemas.",
+		},
+	},
 	"gill.preview.lossy": {
 		type: "boolean",
 		default: false,

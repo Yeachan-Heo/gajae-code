@@ -273,6 +273,8 @@ describe("opt-in decision-model fallback", () => {
 			timeoutMs: 2_000,
 			minBytes: 2_600,
 			previewEnabled: true,
+			exactPreviewNoticeEnabled: false,
+			firstRequestPreviewEnabled: false,
 			lossyPreviewEnabled: false,
 			guardsEnabled: true,
 			exhaustiveEnabled: true,

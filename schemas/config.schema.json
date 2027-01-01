@@ -2485,6 +2485,17 @@
 							},
 							"additionalProperties": false
 						},
+						"firstRequest": {
+							"type": "object",
+							"properties": {
+								"enabled": {
+									"type": "boolean",
+									"description": "Before the first model request of a session, attach a versioned, masked, untrusted exact preview when the user names exactly one authorized .log file with a read-only question. Off by default until live comparison; never prefetches unnamed paths and never changes tool schemas.",
+									"default": false
+								}
+							},
+							"additionalProperties": false
+						},
 						"lossy": {
 							"type": "boolean",
 							"description": "Experimental high-variation log preview that keeps first/last, rare templates, warning/error lines with neighbors and latency extremes, and marks omitted ranges with original ranges/:raw recovery. Off by default. Never used for full, explicit range, or count requests.",

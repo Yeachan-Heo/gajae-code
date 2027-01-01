@@ -39,6 +39,8 @@ export interface GillConfig {
 	readonly previewEnabled: boolean;
 	/** Add the exact-preview completeness notice (off by default). */
 	readonly exactPreviewNoticeEnabled: boolean;
+	/** First-request exact log preview feature switch (off by default). */
+	readonly firstRequestPreviewEnabled: boolean;
 	/** Experimental lossy high-variation log preview switch (off by default). */
 	readonly lossyPreviewEnabled: boolean;
 	/** Narrowed HTTP/exit status guard switch (ablation switch; error lines stay protected). */
@@ -128,6 +130,7 @@ function strictBooleanSetting(
 	key:
 		| "gill.preview.enabled"
 		| "gill.preview.notice.enabled"
+		| "gill.preview.firstRequest.enabled"
 		| "gill.preview.lossy"
 		| "gill.guards.enabled"
 		| "gill.exhaustive.enabled",
@@ -172,6 +175,7 @@ export function resolveGillConfig(settings: Settings | undefined): GillConfig | 
 		minBytes,
 		previewEnabled: strictBooleanSetting(settings, "gill.preview.enabled", true),
 		exactPreviewNoticeEnabled: strictBooleanSetting(settings, "gill.preview.notice.enabled", false),
+		firstRequestPreviewEnabled: strictBooleanSetting(settings, "gill.preview.firstRequest.enabled", false),
 		lossyPreviewEnabled: strictBooleanSetting(settings, "gill.preview.lossy", false),
 		guardsEnabled: strictBooleanSetting(settings, "gill.guards.enabled", true),
 		exhaustiveEnabled: strictBooleanSetting(settings, "gill.exhaustive.enabled", true),
