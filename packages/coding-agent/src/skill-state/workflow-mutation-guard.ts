@@ -281,6 +281,8 @@ const PYTHON_DYNAMIC_EXECUTION_IDENTIFIER_RE =
 const PYTHON_DYNAMIC_EXECUTION_TOKEN_RE =
 	/\b(?:exec|eval|execfile|__import__|exec_module|import_module|run_path|run_module|getattr|setattr|__getattr__|__getattribute__|__dict__|__builtins__|builtins|__globals__|__subclasses__|__class__|__bases__|__mro__|__loader__|__spec__|vars|globals|locals|importlib)\b/;
 const PYTHON_SYS_MODULES_RE = /\bsys\s*\.\s*modules\b/;
+const PYTHON_NO_ARG_SHORT_FLAGS = "BbdEhiIOqsSuvVxP";
+const PYTHON_CLUSTER_CODE_OPTION_RE = new RegExp(`^(-[${PYTHON_NO_ARG_SHORT_FLAGS}]*c)([\\s\\S]*)$`);
 /** JavaScript evaluation exposes unscanned code. */
 const JAVASCRIPT_DYNAMIC_EXECUTION_IDENTIFIER_RE = /^(?:eval|Function)(?![\w$])/;
 const BASH_HEREDOC_OPAQUE_INTERPRETER_WRITE_RE = new RegExp(
@@ -813,6 +815,7 @@ function extractFindMutationTargets(
 	targets: ExtractedTargets,
 	depth: number,
 	perlStartupConfigured: boolean,
+	pythonStartupRisk: PythonStartupRisk,
 ): void {
 	const parts = shellWords(matchArgs);
 	let mutating = false;
@@ -840,7 +843,7 @@ function extractFindMutationTargets(
 			// A recognized mutator action can carry its own explicit destination
 			// (`find /usr -exec rm -rf .gjc/...`). Scan its operands instead of
 			// trusting only the find traversal roots.
-			const nested = extractBashTargets({ command: execLine }, depth + 1, perlStartupConfigured);
+			const nested = extractBashTargets({ command: execLine }, depth + 1, perlStartupConfigured, pythonStartupRisk);
 			mergeExtractedTargets(targets, nested);
 			mutating = true;
 		} else if (depth >= 2) {
@@ -851,7 +854,7 @@ function extractFindMutationTargets(
 			// A shell or interpreter payload passed to `-exec` is opaque to the
 			// immediate-executable allowlist. Scan it like a nested command and
 			// fail closed when its write destinations cannot be established.
-			const nested = extractBashTargets({ command: execLine }, depth + 1, perlStartupConfigured);
+			const nested = extractBashTargets({ command: execLine }, depth + 1, perlStartupConfigured, pythonStartupRisk);
 			const hasEffect =
 				nested.explicitMutation ||
 				nested.unknown ||
@@ -2917,6 +2920,7 @@ function collectPythonSystemWrites(
 	targets: ExtractedTargets,
 	depth: number,
 	perlStartupConfigured: boolean,
+	pythonStartupRisk: PythonStartupRisk,
 ): void {
 	const calls = pythonSystemCallArguments(script);
 	if (calls.unclassifiable) {
@@ -2930,7 +2934,7 @@ function collectPythonSystemWrites(
 			targets.unknown = true;
 			continue;
 		}
-		const nested = extractBashTargets({ command: payload }, depth + 1, perlStartupConfigured);
+		const nested = extractBashTargets({ command: payload }, depth + 1, perlStartupConfigured, pythonStartupRisk);
 		if (nested.unknown) nested.explicitMutation = true;
 		mergeExtractedTargets(targets, nested);
 	}
@@ -3037,11 +3041,12 @@ function collectFindMutationWrites(
 	targets: ExtractedTargets,
 	depth: number,
 	perlStartupConfigured: boolean,
+	pythonStartupRisk: PythonStartupRisk,
 ): void {
 	for (const match of command.matchAll(BASH_FIND_COMMAND_RE)) {
 		const matchIndex = match.index ?? 0;
 		if (!shellSyntaxPosition(command, matchIndex)) continue;
-		extractFindMutationTargets(match[1] ?? "", targets, depth, perlStartupConfigured);
+		extractFindMutationTargets(match[1] ?? "", targets, depth, perlStartupConfigured, pythonStartupRisk);
 	}
 }
 
@@ -3050,6 +3055,7 @@ function collectInterpreterOneLinerWrites(
 	targets: ExtractedTargets,
 	depth: number,
 	perlStartupConfigured: boolean,
+	pythonStartupRisk: PythonStartupRisk,
 ): void {
 	const api = new RegExp(BASH_INTERPRETER_WRITE_API, "i");
 	const names = new RegExp(
@@ -3082,6 +3088,7 @@ function collectInterpreterOneLinerWrites(
 		// proof that option parsing ended.
 		let sawUnmodeledOption = false;
 		let sawCodeOption = false;
+		let codeOptionIndex = -1;
 		const positionals: string[] = [];
 		for (let index = 0; index < parts.length; index++) {
 			const part = parts[index] ?? "";
@@ -3108,15 +3115,27 @@ function collectInterpreterOneLinerWrites(
 				}
 			}
 			let rawScript: string | undefined;
+			const pythonClusterCode = /^(?:python|pypy)/.test(binary) ? PYTHON_CLUSTER_CODE_OPTION_RE.exec(part) : null;
 			const option = options.find(
 				candidate =>
 					part === candidate || (candidate.length === 2 && part.startsWith(candidate) && part.length > 2),
 			);
-			if (option && part === option) {
+			if (pythonClusterCode) {
 				sawCodeOption = true;
+				codeOptionIndex = index;
+				const rawWord = words[index] ?? "";
+				if ((pythonClusterCode[2] ?? "").length > 0) {
+					rawScript = rawWord.startsWith("-") ? rawWord.slice(pythonClusterCode[1]!.length) : pythonClusterCode[2];
+				} else {
+					rawScript = words[++index];
+				}
+			} else if (option && part === option) {
+				sawCodeOption = true;
+				codeOptionIndex = index;
 				rawScript = words[++index];
 			} else if (option) {
 				sawCodeOption = true;
+				codeOptionIndex = index;
 				const rawWord = words[index] ?? "";
 				rawScript = rawWord.startsWith("-") ? rawWord.slice(option.length) : part.slice(option.length);
 			} else {
@@ -3141,6 +3160,7 @@ function collectInterpreterOneLinerWrites(
 					continue;
 				}
 				sawCodeOption = true;
+				codeOptionIndex = index;
 				rawScript = words[index]?.slice(equalsFormOption.length + 1);
 			}
 			if (rawScript === undefined) continue;
@@ -3160,7 +3180,7 @@ function collectInterpreterOneLinerWrites(
 					targets.unknown = true;
 					return;
 				}
-				const nested = extractBashTargets({ command: script }, depth + 1, perlStartupConfigured);
+				const nested = extractBashTargets({ command: script }, depth + 1, perlStartupConfigured, pythonStartupRisk);
 				mergeExtractedTargets(targets, nested);
 				continue;
 			}
@@ -3173,13 +3193,19 @@ function collectInterpreterOneLinerWrites(
 						: "perl";
 			if (/^(?:python|pypy)/.test(binary)) {
 				scanInterpreterWrites(script, "py", targets);
+				const startupSafe = pythonOutputExemptionStartupSafe(pythonStartupRisk, parts, codeOptionIndex);
 				if (
-					interpreterCodeContainsWriteApi(script, "py", new RegExp(BASH_INTERPRETER_WRITE_API_EXCLUDING_OPEN, "i"))
+					interpreterCodeContainsWriteApi(
+						script,
+						"py",
+						new RegExp(BASH_INTERPRETER_WRITE_API_EXCLUDING_OPEN, "i"),
+						startupSafe,
+					)
 				) {
 					targets.explicitMutation = true;
 					targets.unknown = true;
 				}
-				collectPythonSystemWrites(script, targets, depth, perlStartupConfigured);
+				collectPythonSystemWrites(script, targets, depth, perlStartupConfigured, pythonStartupRisk);
 				continue;
 			}
 			if (interpreterCodeContainsWriteApi(script, language, api)) {
@@ -3339,13 +3365,12 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 	code = collapsePythonReferenceParens(code.replace(/\\\r?\n/g, " "));
 
 	if (
-		/(?:^|[^\w])(?:setattr|delattr|__setattr__|__delattr__)\s*\(/.test(code) ||
+		/(?:^|[^\w])(?:setattr|__setattr__|__delattr__)\s*\(/.test(code) ||
 		/(?:^|[^\w])del\s+[^;\n]*(?:\.\s*(?:stdout|stderr|write)\b|\bsys\b)/.test(code) ||
 		/\b(?:import|from)\s+[^\n]*\bas\s+sys\b/.test(code)
 	) {
 		compromised = true;
 	}
-	if (/\b(?:redirect_stdout|redirect_stderr)\b/.test(code)) redirected = true;
 
 	const parameterListBindsSys = (params: string): boolean => {
 		let depth = 0;
@@ -3420,7 +3445,7 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 	}
 	if (sysShadowed) compromised = true;
 	if (
-		/(?:^|[;\n])[ \t]*[A-Za-z_]\w*[ \t]*(?::[^=\n;]+?)?[ \t]*=(?![=>])[ \t]*\([^;\n]*\bsys\b/.test(code) ||
+		/(?:^|[;\n:])[ \t]*[A-Za-z_]\w*[ \t]*(?::[^=\n;]+?)?[ \t]*=(?![=>])[ \t]*\([^;\n]*\bsys\b/.test(code) ||
 		/\)\s*\.\s*(?:stdout|stderr|write)\b\s*(?:\|\|=|&&=|\?\?=|[+\-*/%&|^@]?=)(?!=|>)/.test(code)
 	)
 		compromised = true;
@@ -3428,14 +3453,14 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 	const sysAliases = new Set<string>(["sys"]);
 	const streamAliases = new Set<string>();
 	const redirectAliases = new Set<string>(["redirect_stdout", "redirect_stderr"]);
-	for (const statement of code.matchAll(/(?:^|[;\n])\s*import\s+([^\n;]+)/g)) {
+	for (const statement of code.matchAll(/(?:^|[;\n:])\s*import\s+([^\n;]+)/g)) {
 		for (const item of (statement[1] ?? "").split(",")) {
 			const match = /^\s*([A-Za-z_]\w*)(?:\s+as\s+([A-Za-z_]\w*))?\s*$/.exec(item);
 			if (!match) continue;
 			if (match[1] === "sys") sysAliases.add(match[2] ?? "sys");
 		}
 	}
-	for (const statement of code.matchAll(/(?:^|[;\n])\s*from\s+sys\s+import\s+(?:\(([^)]*)\)|([^\n;]+))/g)) {
+	for (const statement of code.matchAll(/(?:^|[;\n:])\s*from\s+sys\s+import\s+(?:\(([^)]*)\)|([^\n;]+))/g)) {
 		const names = statement[1] ?? statement[2] ?? "";
 		for (const item of names.split(",")) {
 			const match = /^\s*([A-Za-z_]\w*|\*)(?:\s+as\s+([A-Za-z_]\w*))?\s*$/.exec(item.trim());
@@ -3448,7 +3473,7 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 			if (match[1] === "stdout" || match[1] === "stderr") streamAliases.add(match[2] ?? match[1]);
 		}
 	}
-	for (const statement of code.matchAll(/(?:^|[;\n])\s*from\s+contextlib\s+import\s+(?:\(([^)]*)\)|([^\n;]+))/g)) {
+	for (const statement of code.matchAll(/(?:^|[;\n:])\s*from\s+contextlib\s+import\s+(?:\(([^)]*)\)|([^\n;]+))/g)) {
 		const names = statement[1] ?? statement[2] ?? "";
 		for (const item of names.split(",")) {
 			const match = /^\s*([A-Za-z_]\w*)(?:\s+as\s+([A-Za-z_]\w*))?\s*$/.exec(item.trim());
@@ -3456,6 +3481,24 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 			if (match[1] === "redirect_stdout" || match[1] === "redirect_stderr") {
 				redirectAliases.add(match[2] ?? match[1]);
 			}
+		}
+	}
+	let redirectAliasChanged = true;
+	while (redirectAliasChanged) {
+		redirectAliasChanged = false;
+		for (const statement of code.matchAll(
+			/(?:^|[;\n:])[ \t]*([A-Za-z_]\w*)[ \t]*(?::[^=\n;]+?)?[ \t]*=(?![=>])[ \t]*(?:\(\s*)?([A-Za-z_]\w*)(?:[ \t]*\.[ \t]*([A-Za-z_]\w*))?\s*\)?/g,
+		)) {
+			const target = statement[1]!;
+			if (redirectAliases.has(target)) continue;
+			const sourceRoot = statement[2]!;
+			const sourceAttr = statement[3];
+			const sourceIsRedirect = sourceAttr
+				? sourceAttr === "redirect_stdout" || sourceAttr === "redirect_stderr"
+				: redirectAliases.has(sourceRoot);
+			if (!sourceIsRedirect) continue;
+			redirectAliases.add(target);
+			redirectAliasChanged = true;
 		}
 	}
 
@@ -3500,12 +3543,14 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 		return undefined;
 	};
 	for (const statement of code.matchAll(
-		/(?:^|[;\n])[ \t]*((?:[A-Za-z_]\w*[ \t]*(?::[^=\n;]+?)?[ \t]*=(?![=>])[ \t]*)+)/g,
+		/(?:^|[;\n:])[ \t]*((?:[A-Za-z_]\w*[ \t]*(?::[^=\n;]+?)?[ \t]*(?::=|=(?![=>]))[ \t]*)+)/g,
 	)) {
 		const rhsStart = (statement.index ?? 0) + statement[0].length;
 		const reference = referenceAt(rhsStart);
 		if (!reference) continue;
-		for (const target of (statement[1] ?? "").matchAll(/([A-Za-z_]\w*)[ \t]*(?::[^=\n;]+?)?[ \t]*=(?![=>])/g)) {
+		for (const target of (statement[1] ?? "").matchAll(
+			/([A-Za-z_]\w*)[ \t]*(?::[^=\n;]+?)?[ \t]*(?::=|=(?![=>]))/g,
+		)) {
 			const name = target[1]!;
 			if (reference === "sys") sysAliases.add(name);
 			else streamAliases.add(name);
@@ -3521,13 +3566,22 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 		`(?<![\\w$])(?:${escapeList(sysAliases)})(?:\\s*\\.\\s*(?:stdout|stderr|write)(?![\\w$])|\\s*\\[\\s*["'](?:stdout|stderr|write)["']\\s*\\])${chain}${annotation}\\s*${assignment}`,
 	);
 	const streamRoots = streamAliases.size > 0 ? escapeList(streamAliases) : undefined;
+	const streamAliasSource = streamRoots ? `${escapeList(sysAliases)}|${streamRoots}` : escapeList(sysAliases);
+	const delattrStreamTarget = new RegExp(
+		`(?:^|[^\\w])delattr\\s*\\(\\s*(?:(?:${streamAliasSource})\\b|[A-Za-z_]\\w*\\s*\\.\\s*(?:stdout|stderr|write)\\b)`,
+	);
 	const streamObjectMutation = streamRoots
 		? new RegExp(
 				`(?<![\\w$])(?:${streamRoots})(?:\\s*\\.\\s*write(?![\\w$])|\\s*\\[\\s*["']write["']\\s*\\])${chain}${annotation}\\s*${assignment}`,
 			)
 		: undefined;
 	const sysRebinding = new RegExp(`(?:^|[^\\w.$])sys(?:\\s*:\\s*[^=\\n;]+?)?\\s*${assignment}`);
-	if (sysStreamMutation.test(code) || (streamObjectMutation?.test(code) ?? false) || sysRebinding.test(code)) {
+	if (
+		sysStreamMutation.test(code) ||
+		(streamObjectMutation?.test(code) ?? false) ||
+		sysRebinding.test(code) ||
+		delattrStreamTarget.test(code)
+	) {
 		compromised = true;
 	}
 	const redirectCall = new RegExp(`(?:^|[^\\w])(?:${escapeList(redirectAliases)})\\s*\\(`);
@@ -3539,6 +3593,7 @@ function interpreterCodeContainsWriteApi(
 	script: string,
 	language: "py" | "js" | "ruby" | "perl",
 	api?: RegExp,
+	pythonStartupSafe = true,
 ): boolean {
 	const apiAtStart = api ? new RegExp(`^(?:${api.source})`, "i") : undefined;
 	// Reflective mutation of a stream object defeats the stdout/stderr write
@@ -3653,7 +3708,7 @@ function interpreterCodeContainsWriteApi(
 				!streamMutated &&
 				/^\.\s*write\s*\(/.test(script.slice(index)) &&
 				(/\b(?:process|Bun)\s*\.\s*(?:stdout|stderr)\s*$/.test(prefix) ||
-					(language === "py" && /\bsys\s*\.\s*(?:stdout|stderr)\s*$/.test(prefix)));
+					(language === "py" && pythonStartupSafe && /\bsys\s*\.\s*(?:stdout|stderr)\s*$/.test(prefix)));
 			if (!outputWrite) return true;
 		}
 		index += 1;
@@ -4549,11 +4604,13 @@ function collectAwkProgramWrites(command: string, targets: ExtractedTargets): vo
 	}
 }
 
-function hasPerlStartupAssignment(dequotedView: string): boolean {
+function hasStartupAssignment(dequotedView: string, variableSource: string): boolean {
+	const segmentAssignment = new RegExp(`(?:^|\\s)(?:${variableSource})[=_]`);
+	const wordAssignment = new RegExp(`^(?:${variableSource})[=_]`);
 	return commandListSegments(dequotedView.replace(/([<>])&(?=\s*(?:\d|-))/g, "$1")).some(segment => {
 		const command = commandPositionWords(segment)[0];
 		if (command && ["export", "declare", "typeset", "local", "readonly"].includes(command))
-			return /(?:^|\s)PERL5(?:OPT|DB)[=_]/.test(segment);
+			return segmentAssignment.test(segment);
 		let operand = false;
 		let wrapper = false;
 		let env = false;
@@ -4576,12 +4633,58 @@ function hasPerlStartupAssignment(dequotedView: string): boolean {
 				operand = ["-n", "-u", "--unset", "-C", "--chdir", "-a", "--argv0"].includes(word);
 				continue;
 			}
-			if (env && /^PERL5(?:OPT|DB)[=_]/.test(word)) return true;
+			if (env && wordAssignment.test(word)) return true;
 			if (!/^\w+=/.test(word)) break;
-			if (/^PERL5(?:OPT|DB)=/.test(word)) return true;
+			if (wordAssignment.test(word)) return true;
 		}
 		return false;
 	});
+}
+
+function hasPerlStartupAssignment(dequotedView: string): boolean {
+	return hasStartupAssignment(dequotedView, "PERL5(?:OPT|DB)");
+}
+
+type PythonStartupRisk = "none" | "site" | "env";
+
+function mergePythonStartupRisk(left: PythonStartupRisk, right: PythonStartupRisk): PythonStartupRisk {
+	if (left === "env" || right === "env") return "env";
+	if (left === "site" || right === "site") return "site";
+	return "none";
+}
+
+function pythonStartupRiskFromEnv(record: Record<string, unknown> | null | undefined): PythonStartupRisk {
+	if (!record) return "none";
+	for (const name of ["PYTHONHOME", "PYTHONSTARTUP", "PYTHONINSPECT"]) {
+		if (record[name] !== undefined) return "env";
+	}
+	for (const name of ["PYTHONPATH", "PYTHONUSERBASE"]) {
+		if (record[name] !== undefined) return "site";
+	}
+	return "none";
+}
+
+function pythonStartupRiskFromAssignment(dequotedView: string): PythonStartupRisk {
+	if (hasStartupAssignment(dequotedView, "PYTHONHOME|PYTHONSTARTUP|PYTHONINSPECT")) return "env";
+	if (hasStartupAssignment(dequotedView, "PYTHONPATH|PYTHONUSERBASE")) return "site";
+	return "none";
+}
+
+function pythonOutputExemptionStartupSafe(risk: PythonStartupRisk, parts: string[], codeIndex: number): boolean {
+	if (risk === "none") return true;
+	let noSite = false;
+	let ignoreEnv = false;
+	for (const part of parts.slice(0, codeIndex + 1)) {
+		if (part === "--") break;
+		if (!part.startsWith("-") || part === "-" || part.startsWith("--")) continue;
+		for (const character of part.slice(1)) {
+			if (character === "S") noSite = true;
+			else if (character === "E" || character === "I") ignoreEnv = true;
+			else if (character === "c" || character === "m" || character === "W" || character === "X") break;
+			else if (!PYTHON_NO_ARG_SHORT_FLAGS.includes(character)) break;
+		}
+	}
+	return risk === "env" ? ignoreEnv : noSite || ignoreEnv;
 }
 
 const BASH_GIT_COMMAND_RE = new RegExp(
@@ -5319,7 +5422,12 @@ function parseRsyncCommand(parts: string[]): RsyncCommandPlan {
 	return { operands, writePaths, dryRun, removeSourceFiles, malformed };
 }
 
-function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = false): ExtractedTargets {
+function extractBashTargets(
+	args: unknown,
+	depth = 0,
+	perlStartupConfigured = false,
+	pythonStartupRisk: PythonStartupRisk = "none",
+): ExtractedTargets {
 	const record = getRecord(args);
 	const command = safeString(record?.command);
 	const env = getRecord(record?.env);
@@ -5334,6 +5442,14 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 	perlStartupConfigured ||=
 		Boolean(env?.PERL5OPT || env?.PERL5DB || process.env.PERL5OPT || process.env.PERL5DB) ||
 		hasPerlStartupAssignment(scanned.dequoted);
+	pythonStartupRisk = mergePythonStartupRisk(
+		pythonStartupRisk,
+		mergePythonStartupRisk(
+			pythonStartupRiskFromEnv(env),
+			pythonStartupRiskFromEnv(process.env as Record<string, unknown>),
+		),
+	);
+	pythonStartupRisk = mergePythonStartupRisk(pythonStartupRisk, pythonStartupRiskFromAssignment(scanned.dequoted));
 	// A literal `sh|bash|zsh -c '<script>'` payload is a real command list. Its
 	// mutations never match the top-level patterns, so recurse into it; anything
 	// deeper than a bounded depth is not statically analyzable and fails closed.
@@ -5343,7 +5459,12 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 			targets.unknown = true;
 			break;
 		}
-		const nested = extractBashTargets({ command: match[2] ?? match[4] ?? "" }, depth + 1, perlStartupConfigured);
+		const nested = extractBashTargets(
+			{ command: match[2] ?? match[4] ?? "" },
+			depth + 1,
+			perlStartupConfigured,
+			pythonStartupRisk,
+		);
 		mergeExtractedTargets(targets, nested);
 	}
 	// `$(...)` / backticks are a nested command list, exactly like `sh -c`: the
@@ -5357,7 +5478,12 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 			targets.unknown = true;
 			break;
 		}
-		const nested = extractBashTargets({ command: substitution.body }, depth + 1, perlStartupConfigured);
+		const nested = extractBashTargets(
+			{ command: substitution.body },
+			depth + 1,
+			perlStartupConfigured,
+			pythonStartupRisk,
+		);
 		mergeExtractedTargets(targets, nested);
 	}
 	// Heredoc bodies fed to data consumers are inert document payloads; mask them
@@ -5550,12 +5676,12 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 		// fail closed rather than allowing a targetless mutation through planning.
 		if (!extractedTarget) targets.unknown = true;
 	}
-	collectFindMutationWrites(heredoc.masked, targets, depth, perlStartupConfigured);
+	collectFindMutationWrites(heredoc.masked, targets, depth, perlStartupConfigured, pythonStartupRisk);
 	collectArchiveExtractionWrites(heredoc.masked, targets);
 	collectDownloaderWrites(heredoc.masked, targets);
 	// `sed w file` and `s///w file` write without `-i`. `awk 'print > "file"'`
 	// writes inside the program, which is not a shell redirection.
-	collectInterpreterOneLinerWrites(heredoc.masked, targets, depth, perlStartupConfigured);
+	collectInterpreterOneLinerWrites(heredoc.masked, targets, depth, perlStartupConfigured, pythonStartupRisk);
 	collectSedScriptWrites(heredoc.masked, targets);
 	collectAwkProgramWrites(heredoc.masked, targets);
 	return targets;
@@ -5666,7 +5792,7 @@ function nextCallArg(code: string, end: number): { raw: string; end: number } | 
 	return readArg(code, cursor + 1);
 }
 
-function openModeWrites(code: string, first: { raw: string; end: number }): boolean | null {
+function openModeWrites(code: string, first: { raw: string; end: number }, omittedWrites = false): boolean | null {
 	let cursor = first.end;
 	let positionalIndex = 1;
 	let mode: string | undefined;
@@ -5693,7 +5819,7 @@ function openModeWrites(code: string, first: { raw: string; end: number }): bool
 		cursor = argument.end;
 	}
 	if (unknownMode) return null;
-	return modeWrites(mode);
+	return mode === undefined ? omittedWrites : modeWrites(mode);
 }
 
 /** Whitespace or a backslash-newline may sit before an attribute (`shutil .copy`). */
@@ -5806,13 +5932,25 @@ function pathlibOpenModeWrites(code: string, methodAt: number): boolean | null {
 	return unknownMode ? null : modeWrites(mode);
 }
 
-type PythonFileImportModule = "os" | "shutil" | "pathlib" | "zipfile" | "io";
+type PythonFileImportModule = "os" | "shutil" | "pathlib" | "zipfile" | "io" | "logging";
+
+interface PythonFileAliasReference {
+	module: PythonFileImportModule;
+	name: string;
+}
 
 interface PythonFileImportAliases {
-	direct: Map<string, { module: PythonFileImportModule; name: string }>;
+	direct: Map<string, PythonFileAliasReference[]>;
 	modules: Map<string, PythonFileImportModule>;
 	star: Set<PythonFileImportModule>;
 }
+
+const PYTHON_FILE_STREAM_HANDLERS = new Set([
+	"FileHandler",
+	"WatchedFileHandler",
+	"RotatingFileHandler",
+	"TimedRotatingFileHandler",
+]);
 
 /** Track imported filesystem mutator and module aliases so direct spellings are not required. */
 function collectPythonFileImportAliases(code: string): PythonFileImportAliases {
@@ -5828,30 +5966,39 @@ function collectPythonFileImportAliases(code: string): PythonFileImportAliases {
 		}
 	}
 	sanitized = collapsePythonReferenceParens(sanitized.replace(/\\\r?\n/g, " "));
-	const direct = new Map<string, { module: PythonFileImportModule; name: string }>();
+	const direct = new Map<string, PythonFileAliasReference[]>();
 	const modules = new Map<string, PythonFileImportModule>();
 	const star = new Set<PythonFileImportModule>();
 	const known = (value: string): PythonFileImportModule | undefined => {
 		// CPython exposes the POSIX filesystem primitives through both `os` and `posix`.
-		const normalized = value === "posix" ? "os" : value;
+		const normalized = value === "posix" ? "os" : value === "logging.handlers" ? "logging" : value;
 		return normalized === "os" ||
 			normalized === "shutil" ||
 			normalized === "pathlib" ||
 			normalized === "zipfile" ||
-			normalized === "io"
+			normalized === "io" ||
+			normalized === "logging"
 			? normalized
 			: undefined;
 	};
-	for (const statement of sanitized.matchAll(/(?:^|[;\n])\s*import\s+([^\n;]+)/g)) {
+	const addReference = (target: string, reference: PythonFileAliasReference): boolean => {
+		const current = direct.get(target) ?? [];
+		if (current.some(item => item.module === reference.module && item.name === reference.name)) return false;
+		direct.set(target, [...current, reference]);
+		return true;
+	};
+	for (const statement of sanitized.matchAll(/(?:^|[;\n:])\s*import\s+([^\n;]+)/g)) {
 		for (const item of (statement[1] ?? "").split(",")) {
-			const match = /^\s*([A-Za-z_]\w*)(?:\s+as\s+([A-Za-z_]\w*))?\s*$/.exec(item);
+			const match = /^\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)(?:\s+as\s+([A-Za-z_]\w*))?\s*$/.exec(item);
 			const module = match ? known(match[1] ?? "") : undefined;
-			if (!module) continue;
-			modules.set(match![2] ?? match![1]!, module);
+			if (!match || !module) continue;
+			const importedName = match[1]!;
+			const alias = match[2] ?? (importedName.includes(".") ? importedName.split(".")[0]! : importedName);
+			modules.set(alias, module);
 		}
 	}
 	for (const statement of sanitized.matchAll(
-		/(?:^|[;\n])\s*from\s+(os|posix|shutil|pathlib|zipfile|io)\s+import\s+(?:\(([^)]*)\)|([^\n;]+))/g,
+		/(?:^|[;\n:])\s*from\s+(os|posix|shutil|pathlib|zipfile|io|logging(?:\.handlers)?)\s+import\s+(?:\(([^)]*)\)|([^\n;]+))/g,
 	)) {
 		const module = known(statement[1] ?? "") as PythonFileImportModule;
 		for (const rawItem of (statement[2] ?? statement[3] ?? "").split(",")) {
@@ -5864,42 +6011,46 @@ function collectPythonFileImportAliases(code: string): PythonFileImportAliases {
 			const match = /^([A-Za-z_]\w*)(?:\s+as\s+([A-Za-z_]\w*))?$/.exec(item);
 			if (!match) continue;
 			const imported = match[1]!;
-			direct.set(match[2] ?? imported, { module, name: imported });
+			addReference(match[2] ?? imported, { module, name: imported });
 		}
 	}
 	let changed = true;
 	while (changed) {
 		changed = false;
 		for (const statement of sanitized.matchAll(
-			/(?:^|[;\n])[ \t]*([A-Za-z_]\w*)[ \t]*=[ \t]*([A-Za-z_]\w*)(?:[ \t]*\.[ \t]*([A-Za-z_]\w*))?/g,
+			/(?:^|[;\n:])[ \t]*([A-Za-z_]\w*)[ \t]*(?::[^=\n;]+?)?[ \t]*=(?![=>])[ \t]*([A-Za-z_]\w*)(?:[ \t]*\.[ \t]*([A-Za-z_]\w*))?/g,
 		)) {
 			const target = statement[1]!;
 			const sourceRoot = statement[2]!;
 			const sourceAttr = statement[3];
-			let reference: { module: PythonFileImportModule; name: string } | undefined;
+			const references: PythonFileAliasReference[] = [];
 			if (sourceAttr) {
 				if (
 					sourceAttr === "ZipFile" &&
 					(sourceRoot === "zipfile" || modules.get(sourceRoot) === "zipfile" || star.has("zipfile"))
 				) {
-					reference = { module: "zipfile", name: "ZipFile" };
+					references.push({ module: "zipfile", name: "ZipFile" });
 				} else if (
 					sourceAttr === "open" &&
 					(sourceRoot === "io" || modules.get(sourceRoot) === "io" || star.has("io"))
 				) {
-					reference = { module: "io", name: "open" };
+					references.push({ module: "io", name: "open" });
+				} else if (
+					PYTHON_FILE_STREAM_HANDLERS.has(sourceAttr) &&
+					(sourceRoot === "logging" || modules.get(sourceRoot) === "logging" || star.has("logging"))
+				) {
+					references.push({ module: "logging", name: sourceAttr });
 				}
 			} else if (sourceRoot === "ZipFile") {
-				reference = { module: "zipfile", name: "ZipFile" };
+				references.push({ module: "zipfile", name: "ZipFile" });
 			} else if (sourceRoot === "open") {
-				reference = { module: "io", name: "open" };
+				references.push({ module: "io", name: "open" });
 			} else {
-				reference = direct.get(sourceRoot);
+				references.push(...(direct.get(sourceRoot) ?? []));
 			}
-			if (!reference) continue;
-			if (direct.get(target)?.module === reference.module && direct.get(target)?.name === reference.name) continue;
-			direct.set(target, reference);
-			changed = true;
+			for (const reference of references) {
+				if (addReference(target, reference)) changed = true;
+			}
 		}
 	}
 	return { direct, modules, star };
@@ -5985,27 +6136,37 @@ function scanInterpreterWrites(inputCode: string, language: "py" | "js", targets
 			cursor = methodAt + dotted.length;
 		}
 		const paren = /^\s*\(/.exec(code.slice(cursor));
-		const importedDirect = language === "py" && dotted === "" ? pythonAliases?.direct.get(name) : undefined;
+		const directReferences = language === "py" && dotted === "" ? (pythonAliases?.direct.get(name) ?? []) : [];
 		const importedModule = language === "py" ? pythonAliases?.modules.get(name) : undefined;
-		const effectiveName = importedDirect?.name ?? name;
-		const helper = (effectiveName === "write" || effectiveName === "append") && dotted === "";
+		const helper =
+			dotted === "" &&
+			(directReferences.length > 0
+				? directReferences.some(ref => ref.name === "write" || ref.name === "append")
+				: name === "write" || name === "append");
 		const openCall =
 			language === "py"
 				? (name === "open" && dotted === "") ||
-					(dotted === "" && importedDirect?.module === "io" && importedDirect.name === "open") ||
+					directReferences.some(ref => ref.module === "io" && ref.name === "open") ||
 					(dotted === "open" &&
 						(name === "io" || importedModule === "io" || (pythonAliases?.star.has("io") ?? false)))
 				: name === "openSync";
 		const pathCtor =
 			(dotted === "" &&
-				(name === "Path" || (importedDirect?.module === "pathlib" && importedDirect.name === "Path"))) ||
+				(name === "Path" || directReferences.some(ref => ref.module === "pathlib" && ref.name === "Path"))) ||
 			(language === "py" && dotted === "Path" && (name === "pathlib" || importedModule === "pathlib"));
 		const zipFileCtor =
 			language === "py" &&
 			((dotted === "" &&
-				(name === "ZipFile" || (importedDirect?.module === "zipfile" && importedDirect.name === "ZipFile"))) ||
+				(name === "ZipFile" || directReferences.some(ref => ref.module === "zipfile" && ref.name === "ZipFile"))) ||
 				(dotted === "ZipFile" &&
 					(name === "zipfile" || importedModule === "zipfile" || (pythonAliases?.star.has("zipfile") ?? false))));
+		const fileHandlerCtor =
+			language === "py" &&
+			((dotted === "" &&
+				(PYTHON_FILE_STREAM_HANDLERS.has(name) ||
+					directReferences.some(ref => ref.module === "logging" && PYTHON_FILE_STREAM_HANDLERS.has(ref.name)))) ||
+				(PYTHON_FILE_STREAM_HANDLERS.has(dotted) &&
+					(name === "logging" || importedModule === "logging" || (pythonAliases?.star.has("logging") ?? false))));
 		const moduleName =
 			importedModule === "os" || importedModule === "shutil"
 				? importedModule
@@ -6018,14 +6179,14 @@ function scanInterpreterWrites(inputCode: string, language: "py" | "js", targets
 			PY_OS_MUTATORS.has(name);
 		const osCall =
 			language === "py" &&
-			((importedDirect !== undefined &&
-				(importedDirect.module === "os" || importedDirect.module === "shutil") &&
-				PY_OS_MUTATORS.has(importedDirect.name)) ||
-				(importedDirect === undefined && moduleName !== undefined && PY_OS_MUTATORS.has(dotted)) ||
+			(directReferences.some(
+				ref => (ref.module === "os" || ref.module === "shutil") && PY_OS_MUTATORS.has(ref.name),
+			) ||
+				(directReferences.length === 0 && moduleName !== undefined && PY_OS_MUTATORS.has(dotted)) ||
 				starMutator);
 		const jsCall =
 			language === "js" && ((JS_FS_MUTATORS.has(name) && dotted === "") || (name === "Bun" && dotted === "write"));
-		if (!paren || (!helper && !openCall && !pathCtor && !zipFileCtor && !osCall && !jsCall)) {
+		if (!paren || (!helper && !openCall && !pathCtor && !zipFileCtor && !fileHandlerCtor && !osCall && !jsCall)) {
 			index += name.length;
 			continue;
 		}
@@ -6077,14 +6238,20 @@ function scanInterpreterWrites(inputCode: string, language: "py" | "js", targets
 			index = Math.max(argAt, index + 1);
 			continue;
 		}
-		if (openCall || zipFileCtor) {
-			literalWrite(targets, first.raw, openModeWrites(code, first));
+		if (openCall || zipFileCtor || fileHandlerCtor) {
+			literalWrite(targets, first.raw, openModeWrites(code, first, fileHandlerCtor));
 			index = Math.max(first.end, index + 1);
 			continue;
 		}
 		literalWrite(targets, first.raw, true);
 		let end = first.end;
-		if (TWO_ARG_MUTATORS.has(dotted || effectiveName)) {
+		const twoArgMutator =
+			dotted !== ""
+				? TWO_ARG_MUTATORS.has(dotted)
+				: directReferences.length > 0
+					? directReferences.some(ref => TWO_ARG_MUTATORS.has(ref.name))
+					: TWO_ARG_MUTATORS.has(name);
+		if (twoArgMutator) {
 			const second = nextCallArg(code, first.end);
 			if (!second) literalWrite(targets, undefined, null);
 			else {
@@ -6108,7 +6275,13 @@ function extractCodeToolTargets(toolName: string, args: unknown): ExtractedTarge
 		if ((safeString(record.action) || "execute") === "clear") return targets;
 		if (typeof record.code !== "string" || record.code.trim() === "") return targets;
 		scanInterpreterWrites(record.code, "py", targets);
-		collectPythonSystemWrites(record.code, targets, 0, false);
+		collectPythonSystemWrites(
+			record.code,
+			targets,
+			0,
+			false,
+			pythonStartupRiskFromEnv(process.env as Record<string, unknown>),
+		);
 		return targets;
 	}
 	if (!Array.isArray(record.cells)) {
@@ -6125,7 +6298,13 @@ function extractCodeToolTargets(toolName: string, args: unknown): ExtractedTarge
 		}
 		if (cellRecord.language === "py") {
 			scanInterpreterWrites(cellRecord.code, "py", targets);
-			collectPythonSystemWrites(cellRecord.code, targets, 0, false);
+			collectPythonSystemWrites(
+				cellRecord.code,
+				targets,
+				0,
+				false,
+				pythonStartupRiskFromEnv(process.env as Record<string, unknown>),
+			);
 		} else if (cellRecord.language === "js") {
 			scanInterpreterWrites(cellRecord.code, "js", targets);
 			if (interpreterCodeContainsWriteApi(cellRecord.code, "js")) {

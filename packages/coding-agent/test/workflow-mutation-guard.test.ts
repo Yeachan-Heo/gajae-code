@@ -4756,4 +4756,117 @@ describe("unresolved bash mutation guard", () => {
 		expect(lambdaDecision.blocked).toBe(true);
 		expect(await Bun.file(marker).text()).toBe(persisted);
 	});
+
+	it("blocks compound-suite stream rebinding through a FileHandler into protected .gjc state", async () => {
+		const cwd = await makeTempRoot();
+		const statePath = path.join(cwd, ".gjc", "state", "skill-active-state.json");
+		await fs.mkdir(path.dirname(statePath), { recursive: true });
+		const persisted = '{"active":"ultragoal"}\n';
+		await Bun.write(statePath, persisted);
+		const target = path.relative(cwd, statePath);
+		for (const command of [
+			`python3 -c 'import logging, sys; if True: stream=sys; stream.stdout=logging.FileHandler(${JSON.stringify(target)}, "w").stream; sys.stdout.write("{}")'`,
+			`python3 -c 'import logging, sys; if True: stream=sys; stream.stdout=logging.FileHandler(${JSON.stringify(target)}).stream; sys.stdout.write("{}")'`,
+			`python3 -c 'import logging, sys; logging.FileHandler(${JSON.stringify(target)}, "w"); sys.stdout.write("{}")'`,
+			`python3 -c 'import logging, sys; logging.FileHandler(${JSON.stringify(target)}); sys.stdout.write("{}")'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+		}
+		expect(await Bun.file(statePath).text()).toBe(persisted);
+	});
+
+	it("keeps Python stdout writes fail-closed when Python startup hooks can run", async () => {
+		const cwd = await makeTempRoot();
+		const hookDir = path.join(cwd, "python-hooks");
+		await fs.mkdir(hookDir, { recursive: true });
+		await Bun.write(path.join(hookDir, "sitecustomize.py"), "import sys\n");
+		const base = `python3 -c 'import sys; sys.stdout.write("x")'`;
+		for (const command of [
+			`PYTHONPATH=${JSON.stringify(hookDir)} ${base}`,
+			`PYTHONPATH=${JSON.stringify(hookDir)} python3 -Bc 'import sys; sys.stdout.write("x")'`,
+			`env PYTHONPATH=${JSON.stringify(hookDir)} ${base}`,
+			`export PYTHONPATH=${JSON.stringify(hookDir)}; ${base}`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+			expect(decision.reason).toBe("unknown-target");
+		}
+		const envDecision = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("bash"),
+			args: { command: base, env: { PYTHONPATH: hookDir } },
+		});
+		expect(envDecision.blocked).toBe(true);
+		const homeDecision = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("bash"),
+			args: { command: `python3 -S -c 'import sys; sys.stdout.write("x")'`, env: { PYTHONHOME: hookDir } },
+		});
+		expect(homeDecision.blocked).toBe(true);
+		const suppressed = await decideBash(
+			cwd,
+			`PYTHONPATH=${JSON.stringify(hookDir)} python3 -S -c 'import sys; sys.stdout.write("x")'`,
+		);
+		expect(suppressed.blocked).toBe(false);
+		const suppressedCluster = await decideBash(
+			cwd,
+			`PYTHONPATH=${JSON.stringify(hookDir)} python3 -Sc 'import sys; sys.stdout.write("x")'`,
+		);
+		expect(suppressedCluster.blocked).toBe(false);
+	});
+
+	it("does not disable Python stdout exemption for unused contextlib redirect imports", async () => {
+		const cwd = await makeTempRoot();
+		for (const command of [
+			`python3 -c 'import sys; from contextlib import redirect_stdout; sys.stdout.write("x")'`,
+			`python3 -c 'import sys; from contextlib import redirect_stderr as redirect; sys.stdout.write("x")'`,
+			`python3 -c 'import contextlib, sys; sys.stdout.write("x")'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+		for (const command of [
+			`python3 -c 'import sys; from contextlib import redirect_stdout; redirect_stdout(sys.stderr); sys.stdout.write("x")'`,
+			`python3 -c 'import contextlib as c, sys; r = c.redirect_stdout; r(sys.stderr); sys.stdout.write("x")'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+		}
+	});
+
+	it("converges when Python file aliases are reassigned between constructors", async () => {
+		const cwd = await makeTempRoot();
+		const runtimeState = sessionRuntimeStatePath(cwd, "session-b");
+		await fs.mkdir(path.dirname(runtimeState), { recursive: true });
+		const persisted = '{"version":1,"status":"idle"}\n';
+		await Bun.write(runtimeState, persisted);
+		const target = path.relative(cwd, runtimeState);
+		for (const command of [
+			`python3 -c 'import sys; from zipfile import ZipFile; factory = open; factory = ZipFile; factory(${JSON.stringify(target)}, "w"); sys.stdout.write("x")'`,
+			`python3 -c 'import sys, zipfile; factory = open; factory = zipfile.ZipFile; factory(${JSON.stringify(target)}, "w"); sys.stdout.write("x")'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+		}
+		expect(await Bun.file(runtimeState).text()).toBe(persisted);
+	});
+
+	it("ignores unrelated delattr calls but still blocks stream-targeted ones", async () => {
+		const cwd = await makeTempRoot();
+		const allowed = await decideBash(
+			cwd,
+			`python3 -c 'import sys; from types import SimpleNamespace; ns=SimpleNamespace(x=1); delattr(ns, "x"); sys.stdout.write("ok")'`,
+		);
+		expect(allowed.blocked).toBe(false);
+		for (const command of [
+			`python3 -c 'import sys; delattr(sys, "stdout"); sys.stdout.write("x")'`,
+			`python3 -c 'import sys; delattr(sys.stdout, "write"); sys.stdout.write("x")'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+		}
+	});
 });
