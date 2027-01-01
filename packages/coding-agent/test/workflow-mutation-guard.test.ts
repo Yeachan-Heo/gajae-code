@@ -1589,6 +1589,32 @@ describe("workflow mutation guard", () => {
 		await Bun.write(path.join(cwd, "triple.py"), 'open(""".gjc/triple""", "w").write("x")\n');
 		await Bun.write(path.join(cwd, "bad[1].js"), 'require("node:fs").writeFileSync(".gjc/x", "x");\n');
 		await Bun.write(path.join(cwd, "guard.test.ts"), 'require("node:fs").writeFileSync(".gjc/x", "x");\n');
+		await Bun.write(
+			path.join(cwd, "fs-async.js"),
+			'import fs from "node:fs/promises"; await fs.rm(".gjc/x", { recursive: true });\n',
+		);
+		await Bun.write(
+			path.join(cwd, "fs-rm-options.js"),
+			'const fs = require("node:fs"); fs.rmSync(".", { force: true, recursive: true });\n',
+		);
+		await Bun.write(
+			path.join(cwd, "fs-link.js"),
+			'const fs = require("node:fs"); fs.symlinkSync("outside", ".gjc/link");\n',
+		);
+		await Bun.write(
+			path.join(cwd, "fs-var.js"),
+			'const p = ".gjc/x"; const fs = require("node:fs"); fs.writeFileSync(p, "x");\n',
+		);
+		await Bun.write(path.join(cwd, "py-var.py"), 'p = ".gjc/x"\nopen(p, "w").write("x")\n');
+		await Bun.write(
+			path.join(cwd, "py-subprocess.py"),
+			'import subprocess\nsubprocess.run("printf x > .gjc/x", shell=True)\n',
+		);
+		await Bun.write(
+			path.join(cwd, "js-child.js"),
+			'const cp = require("node:child_process"); cp.execSync("printf x > .gjc/x");\n',
+		);
+		await Bun.write(path.join(cwd, "sh-var.sh"), 'marker=".gjc/x"\nprintf x > "$marker"\n');
 		await Bun.write(path.join(cwd, "bad.sh"), "printf x > .gjc/x\n");
 		await Bun.write(path.join(cwd, "nested.sh"), "python3 bad.py\n");
 		await Bun.write(
@@ -1624,6 +1650,15 @@ describe("workflow mutation guard", () => {
 			"bun 'bad[1].js'",
 			"node --conditions production 'bad[1].js'",
 			"bun test guard.test.ts",
+			"node fs-async.js",
+			"node fs-rm-options.js",
+			"node fs-link.js",
+			"node fs-var.js",
+			"python3 py-var.py",
+			"python3 py-subprocess.py",
+			"node js-child.js",
+			"sh sh-var.sh",
+			'deno eval --no-check \'Deno.writeTextFileSync(".gjc/x", "x")\'',
 		]) {
 			const decision = await decideBash(command);
 			expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
@@ -1658,6 +1693,64 @@ describe("workflow mutation guard", () => {
 			"bun test",
 		]) {
 			const decision = await decideBash(command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+	});
+
+	it("allows normal scripts that mention or read .gjc while writing elsewhere or spawning", async () => {
+		const cwd = await makeTempRoot();
+		await writeActiveSkill(cwd, "ultragoal", "active");
+		await Bun.write(
+			path.join(cwd, "mention.ts"),
+			'import * as fs from "node:fs";\nconst mentioned = ".gjc/state/x";\nfs.writeFileSync("out.txt", mentioned);\nconsole.log(fs.readFileSync(mentioned, "utf8"));\n',
+		);
+		await Bun.write(
+			path.join(cwd, "mention.py"),
+			'from pathlib import Path\nmention = ".gjc/state/x"\nPath("out.txt").write_text(mention)\nprint(open(mention).read())\nimport subprocess\nsubprocess.run(["true"])\n',
+		);
+		await Bun.write(
+			path.join(cwd, "mention.sh"),
+			"printf '%s\\n' \".gjc/state/x\"\nprintf ok > out.txt\npython3 mention.py\n",
+		);
+		for (const command of ["bun mention.ts", "python3 mention.py", "sh mention.sh"]) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("bash"),
+				args: { command },
+			});
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+	});
+
+	it("ignores JS template text, read-only opens, and post-script argv during planning", async () => {
+		const cwd = await makeTempRoot();
+		await writeActiveSkill(cwd, "ralplan", "planner");
+		await Bun.write(path.join(cwd, "bad.py"), 'open(".gjc/x", "w").write("x")\n');
+		await Bun.write(path.join(cwd, "bad.js"), 'require("node:fs").writeFileSync(".gjc/x", "x");\n');
+		await Bun.write(path.join(cwd, "safe.js"), 'console.log("ok");\n');
+		await Bun.write(
+			path.join(cwd, "template.js"),
+			'const fixture = `require("node:fs").writeFileSync(".gjc/x", "x")`; console.log(fixture);\n',
+		);
+		await Bun.write(
+			path.join(cwd, "open-read.js"),
+			'const fs = require("node:fs"); fs.openSync(".gjc/state.json", "r");\n',
+		);
+		for (const command of [
+			"node template.js",
+			"node open-read.js",
+			"python3 -u -c 'print(1)' bad.py",
+			"node --inspect -e 'console.log(1)' bad.js",
+			"bun safe.js --foo bad.js",
+			"node safe.js --require harmless",
+		]) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("bash"),
+				args: { command },
+			});
 			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
 		}
 	});

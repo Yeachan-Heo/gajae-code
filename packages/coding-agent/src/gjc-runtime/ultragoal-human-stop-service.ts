@@ -82,7 +82,7 @@ async function publishStoppedHistoryMarker(
 ): Promise<void> {
 	await writeJsonAtomic(path, marker, { cwd, durable: true, lockHeld: true });
 	if (!(await markStoppedHistoryMarkerPublished(cwd, sessionId, marker))) {
-		logger.warn("Failed to mark stopped-history recovery receipt published", { path });
+		throw new Error("Unable to mark host stopped-history stop recovery receipt published");
 	}
 }
 
@@ -324,7 +324,7 @@ export async function cancelUltragoalRun(
 						durable: true,
 					});
 					if (!(await markHumanCancellationMarkerPublished(cwd, sessionId, marker))) {
-						logger.warn("Failed to mark host stop recovery receipt published", { path: holdPath });
+						throw new Error("Unable to mark host stop recovery receipt published");
 					}
 				},
 				{ cwd },

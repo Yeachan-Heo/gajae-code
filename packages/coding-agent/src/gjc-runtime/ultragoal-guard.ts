@@ -603,7 +603,7 @@ export async function verifyUltragoalDurableCompletionState(input: {
 		return {
 			state: "active_missing_receipt",
 			message:
-				"A GJC guard refusal has a workable alternative and is resolvable; it does not justify completion without verification. Resolve it with the alternative named in the refusal first.",
+				"A GJC guard refusal has a workable alternative and is resolvable; it does not justify completion without verification. Use the alternative named in the refusal, then record a later active/complete `gjc ultragoal checkpoint` first.",
 		};
 	}
 
@@ -1015,6 +1015,8 @@ export function isUltragoalBypassPrompt(prompt: string): boolean {
 export interface UltragoalPauseBlockDiagnostic {
 	blocked: boolean;
 	reason: string;
+	/** True when the pause is blocked specifically by an unresolved GJC guard refusal. */
+	guardRefusal?: boolean;
 	/** Event id of the `human_blocked` classification, set only when its verified receipt is what allows the pause. */
 	classificationEventId?: string;
 	/** Whether that classification's single `ask` was already spent on an answered question. */
@@ -1065,8 +1067,9 @@ export async function isUltragoalPauseBlocked(
 	if (guardRefusal) {
 		return {
 			blocked: true,
+			guardRefusal: true,
 			reason:
-				"A GJC guard refusal has a workable alternative and is resolvable; it does not justify a pause or ask. Resolve it with the alternative named in the refusal before classifying any blocker.",
+				"A GJC guard refusal has a workable alternative and is resolvable; it does not justify a pause or ask. Use the alternative named in the refusal, then record a later active/complete `gjc ultragoal checkpoint` to clear this refusal before classifying any blocker.",
 		};
 	}
 

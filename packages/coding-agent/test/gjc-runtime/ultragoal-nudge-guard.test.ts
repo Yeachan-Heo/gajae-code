@@ -375,7 +375,7 @@ describe("ultragoal nudge guard", () => {
 		await expect(assertUltragoalPauseAllowed(cwd)).rejects.toThrow(/try-harder nudge \(2\/2\)/);
 		await expect(assertUltragoalPauseAllowed(cwd)).rejects.toThrow(/guard refusal.*workable alternative/i);
 		await expect(assertUltragoalAskAllowed(cwd, { sessionId: TEST_SESSION_ID })).rejects.toThrow(
-			/Ultragoal ask guard blocked ask/,
+			/Ultragoal ask guard blocked ask[\s\S]*workable alternative[\s\S]*checkpoint/i,
 		);
 		await expect(
 			assertCanCompleteCurrentGoal({ cwd, currentGoal: DEFAULT_OBJECTIVE_GOAL, sessionId: TEST_SESSION_ID }),

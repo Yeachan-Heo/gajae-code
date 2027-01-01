@@ -661,8 +661,7 @@ export async function recordUltragoalGuardRefusal(input: {
 	const sessionId = input.sessionId?.trim() || process.env.GJC_SESSION_ID?.trim();
 	if (!sessionId) return;
 	const plan = await readUltragoalPlan(input.cwd, sessionId);
-	if (!plan) return;
-	if (getUltragoalRunCompletionState(plan).incompleteGoals.length === 0) return;
+	if (!plan || plan.supersededPlanSha256) return;
 	const paths = getUltragoalPaths(input.cwd, sessionId);
 	await withWorkflowStateLock(
 		paths.ledgerPath,
@@ -5062,7 +5061,7 @@ export async function recordUltragoalBlockerClassification(input: {
 				const refusal = unresolvedUltragoalGuardRefusal(ledger);
 				if (refusal) {
 					throw new Error(
-						`Guard refusal (${String(refusal.reason ?? "guarded mutation")}) has a workable alternative and is resolvable; it does not justify human_blocked. Resolve it with the alternative named in the refusal before classifying any blocker.`,
+						`Guard refusal (${String(refusal.reason ?? "guarded mutation")}) has a workable alternative and is resolvable; it does not justify human_blocked. Use the alternative named in the refusal, then record a later active/complete \`gjc ultragoal checkpoint\` to clear this refusal before classifying any blocker.`,
 					);
 				}
 			}
@@ -5129,7 +5128,7 @@ export async function recordUltragoalCriticVerdict(input: {
 				}
 				if (input.verdict === "OKAY" && unresolvedUltragoalGuardRefusal(ledger)) {
 					throw new Error(
-						"A GJC guard refusal has a workable alternative and is resolvable; it cannot back an OKAY pause critic verdict. Resolve it with the alternative named in the refusal first.",
+						"A GJC guard refusal has a workable alternative and is resolvable; it cannot back an OKAY pause critic verdict. Use the alternative named in the refusal, then record a later active/complete `gjc ultragoal checkpoint` first.",
 					);
 				}
 			}

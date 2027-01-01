@@ -95,6 +95,26 @@ function stopRecoveryHmac(keyHex: string, domain: string, payload: string, hostA
 		.digest("hex");
 }
 
+async function ensureStopRecoveryDirectory(directory: string, create = true): Promise<boolean> {
+	try {
+		const existing = await fs.lstat(directory).catch(() => undefined);
+		if (existing && (!existing.isDirectory() || existing.isSymbolicLink())) return false;
+		if (!existing) {
+			if (!create) return false;
+			await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+		}
+		const stat = await fs.lstat(directory);
+		if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
+		if (process.platform !== "win32" && typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+			return false;
+		}
+		if (process.platform !== "win32") await fs.chmod(directory, 0o700);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 async function readRegularUtf8File(file: string): Promise<string | undefined> {
 	try {
 		const before = await fs.lstat(file);
@@ -239,8 +259,7 @@ async function recordStopRecoveryReceipt(
 	const digest = stopRecoveryDigest(domain, payload, hostAuth, keyId);
 	for (const directory of stopRecoveryDirectories()) {
 		try {
-			await fs.mkdir(directory, { recursive: true, mode: 0o700 });
-			if (process.platform !== "win32") await fs.chmod(directory, 0o700);
+			if (!(await ensureStopRecoveryDirectory(directory))) continue;
 			const key = await loadOrCreateStopRecoveryKey(path.join(directory, STOP_RECOVERY_KEY_FILENAME));
 			if (!key) continue;
 			if (
@@ -270,6 +289,7 @@ async function hasStopRecoveryReceipt(
 ): Promise<boolean> {
 	const digest = stopRecoveryDigest(domain, payload, hostAuth, keyId);
 	for (const directory of stopRecoveryDirectories()) {
+		if (!(await ensureStopRecoveryDirectory(directory, false))) continue;
 		const raw = await readRegularUtf8File(path.join(directory, `${digest}.json`));
 		if (raw === undefined) continue;
 		let parsed: unknown;
@@ -280,19 +300,15 @@ async function hasStopRecoveryReceipt(
 		}
 		if (!isRecord(parsed) || parsed.version !== 1 || parsed.digest !== digest || parsed.domain !== domain) continue;
 		const keyText = (await readRegularUtf8File(path.join(directory, STOP_RECOVERY_KEY_FILENAME)))?.trim();
-		if (keyText && /^[0-9a-f]{64}$/.test(keyText)) {
-			const expected = stopRecoveryHmac(keyText, domain, payload, hostAuth, keyId);
-			if (
-				typeof parsed.hmac === "string" &&
-				HOST_AUTH_PATTERN.test(parsed.hmac) &&
-				crypto.timingSafeEqual(Buffer.from(parsed.hmac, "hex"), Buffer.from(expected, "hex"))
-			)
-				return true;
-			continue;
+		if (!keyText || !STOP_RECOVERY_KEY_PATTERN.test(keyText)) continue;
+		const expected = stopRecoveryHmac(keyText, domain, payload, hostAuth, keyId);
+		if (
+			typeof parsed.hmac === "string" &&
+			HOST_AUTH_PATTERN.test(parsed.hmac) &&
+			crypto.timingSafeEqual(Buffer.from(parsed.hmac, "hex"), Buffer.from(expected, "hex"))
+		) {
+			return true;
 		}
-		// A host-owned receipt for this exact evidence remains recovery evidence when
-		// its recovery key is itself unavailable.
-		return true;
 	}
 	return false;
 }
@@ -408,17 +424,27 @@ async function markStopRecoveryReceiptPublished(
 	const digest = stopRecoveryDigest(domain, payload, hostAuth, keyId);
 	let marked = false;
 	for (const directory of stopRecoveryDirectories()) {
+		if (!(await ensureStopRecoveryDirectory(directory))) continue;
 		const receiptPath = path.join(directory, `${digest}.json`);
 		try {
-			await fs.lstat(receiptPath);
+			const receipt = await fs.lstat(receiptPath);
+			if (!receipt.isFile()) continue;
 		} catch {
 			continue;
 		}
 		try {
-			await fs.appendFile(stopRecoveryIndexPath(directory, domain, cwd, sessionId), `${digest}\n`, {
-				mode: 0o600,
-				flag: "a",
-			});
+			const handle = await fs.open(
+				stopRecoveryIndexPath(directory, domain, cwd, sessionId),
+				fsSync.constants.O_WRONLY | fsSync.constants.O_APPEND | fsSync.constants.O_CREAT,
+				0o600,
+			);
+			try {
+				await handle.write(Buffer.from(`${digest}\n`));
+				await handle.chmod(0o600);
+				await handle.sync();
+			} finally {
+				await handle.close();
+			}
 			marked = true;
 		} catch {}
 	}
@@ -587,6 +613,7 @@ async function readHostRecoveredReceiptPayloads(
 	const identity = markerCwdIdentity(cwd);
 	const results: HostRecoveredReceiptPayload[] = [];
 	for (const directory of stopRecoveryDirectories()) {
+		if (!(await ensureStopRecoveryDirectory(directory, false))) continue;
 		const indexPath = stopRecoveryIndexPath(directory, domain, cwd, sessionId);
 		const indexText = await readRegularUtf8File(indexPath);
 		if (indexText === undefined) continue;
@@ -630,12 +657,9 @@ async function readHostRecoveredReceiptPayloads(
 			}
 			const expectedDigest = stopRecoveryDigest(domain, payload, hostAuth, keyId);
 			if (digest !== expectedDigest || entry !== `${expectedDigest}.json`) continue;
-			if (usableKey) {
-				const expectedHmac = stopRecoveryHmac(usableKey, domain, payload, hostAuth, keyId);
-				if (hmac !== expectedHmac) continue;
-			} else if (keyText) {
-				continue;
-			}
+			if (!usableKey) continue;
+			const expectedHmac = stopRecoveryHmac(usableKey, domain, payload, hostAuth, keyId);
+			if (hmac !== expectedHmac) continue;
 			let parts: unknown;
 			try {
 				parts = JSON.parse(payload);

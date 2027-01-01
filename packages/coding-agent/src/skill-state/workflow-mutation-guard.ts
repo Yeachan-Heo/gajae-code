@@ -40,7 +40,7 @@ export const ULTRAGOAL_GOAL_PLANNING_MUTATION_BLOCK_MESSAGE =
 export const AUTORESEARCH_MUTATION_BLOCK_MESSAGE =
 	"Autoresearch research-only boundary: this workflow produces findings, evidence, and a verdict — never product code. Product-code mutation tools and patch execution are blocked everywhere, on every branch. Write the root `autoresearch.sh` only with direct file tools; mission state stays writable through the sanctioned `gjc autoresearch` CLI. Run experiments through the `python` tool, or finish the mission and hand off to an approved implementation workflow.";
 export const GUARD_REFUSAL_RESOLVABLE_NOTE =
-	"A guard refusal with a workable alternative is resolvable, not a human-only blocker: it does not justify `human_blocked`, a pause, an `ask`, or completing without verification. Use the named workable alternative instead.";
+	"A guard refusal with a workable alternative is resolvable, not a human-only blocker: it does not justify `human_blocked`, a pause, an `ask`, or completing without verification. Use the named workable alternative instead (in an active Ultragoal run, record a later active/complete `gjc ultragoal checkpoint` after using it to clear this refusal).";
 
 /** Resolve the phase-boundary block message for the active planning skill. */
 function planningPhaseBlockMessage(skill: CanonicalGjcWorkflowSkill): string {
@@ -182,17 +182,19 @@ const BASH_CWD_CHANGE_COMMAND_RE = new RegExp(
 const BASH_INTERPRETER_WRITE_API_PATTERNS = [
 	"open\\s*\\(",
 	"writeFile(?:Sync)?\\s*\\(",
+	"writeTextFile(?:Sync)?\\s*\\(",
 	"appendFile(?:Sync)?\\s*\\(",
 	"file_put_contents\\s*\\(",
 	"fwrite\\s*\\(",
 	"fputs\\s*\\(",
-	"unlink\\s*\\(",
-	"rename\\s*\\(",
-	"mkdir\\s*\\(",
-	"rmdir\\s*\\(",
-	"copy\\s*\\(",
-	"symlink\\s*\\(",
-	"link\\s*\\(",
+	"unlink(?:Sync)?\\s*\\(",
+	"rename(?:Sync)?\\s*\\(",
+	"mkdir(?:Sync)?\\s*\\(",
+	"rmdir(?:Sync)?\\s*\\(",
+	"copy(?:File)?(?:Sync)?\\s*\\(",
+	"symlink(?:Sync)?\\s*\\(",
+	"link(?:Sync)?\\s*\\(",
+	"rm(?:Sync)?\\s*\\(",
 	"move_uploaded_file\\s*\\(",
 	"truncate\\s*\\(",
 	"touch\\s*\\(",
@@ -917,6 +919,14 @@ function stripInterpreterNoiseForReferences(code: string, language: "py" | "js")
 				while (index < code.length && !(code[index] === "*" && code[index + 1] === "/")) index++;
 				index += 2;
 				result += " ";
+				continue;
+			}
+		}
+		if (language === "js" && ch === "`") {
+			const template = readJavaScriptTemplate(code, index);
+			if (template) {
+				result += ` ${template.expressions.map(expression => stripInterpreterNoiseForReferences(expression, "js")).join(" ")} `;
+				index = template.end;
 				continue;
 			}
 		}
@@ -3241,6 +3251,27 @@ function collectInterpreterOneLinerWrites(
 				return;
 			}
 		}
+		if (binary === "deno" && cleanShellWord(parts[0] ?? "") === "eval") {
+			for (const rawCode of words.slice(1)) {
+				if (rawCode.startsWith("-")) continue;
+				const script = cleanInterpreterCodeWord(rawCode);
+				if (
+					script === undefined ||
+					(!rawCode.startsWith("$'") && shellWordHasExpansion(rawCode)) ||
+					containsOpaqueInterpreterSource(script, binary)
+				) {
+					targets.explicitMutation = true;
+					targets.unknown = true;
+					continue;
+				}
+				scanInterpreterWrites(script, "js", targets);
+				if (interpreterCodeContainsWriteApi(script, "js", api)) {
+					targets.explicitMutation = true;
+					targets.unknown = true;
+				}
+			}
+			continue;
+		}
 		const options = interpreterCodeOptions(binary);
 		const valueOptions = interpreterValueOptions(binary);
 		// An option-shaped word this scanner does not model may consume the next word as its
@@ -3284,7 +3315,7 @@ function collectInterpreterOneLinerWrites(
 			}
 			// Node/Bun preload flags load a module the scanner never sees, so fail closed
 			// for every detached, attached, and equals-form spelling.
-			if (/^(?:node|bun)$/.test(binary)) {
+			if (/^(?:node|bun)$/.test(binary) && !scriptSeen) {
 				// `--` ends Node/Bun option parsing and the remaining words are the program's
 				// own argv, unless an option this scanner cannot model came first.
 				if (flagWord === "--" && !sawUnmodeledOption) {
@@ -3331,15 +3362,17 @@ function collectInterpreterOneLinerWrites(
 					// instead of assuming the shell produced a plain operand. Check the original shell word
 					// `words[index]` for unquoted glob characters, not the dequoted `flagWord`, so that quoted
 					// globs like `--require="[a-z]"` are treated as literal strings, not glob patterns.
+					const opaqueWord = hasUnquotedGlobCharacters(originalWord) || shellWordHasExpansion(originalWord);
 					if (!flagWord.startsWith("-")) {
 						positionals.push(originalWord);
-						if (!sawUnmodeledOption) scriptSeen = true;
+						const word = cleanShellWord(originalWord);
+						const subcommand =
+							(binary === "bun" &&
+								(word === "run" || word === "exec" || BUN_NON_SCRIPT_SUBCOMMANDS.has(word))) ||
+							(binary === "deno" && (word === "run" || DENO_NON_SCRIPT_SUBCOMMANDS.has(word)));
+						if (!sawUnmodeledOption && !opaqueWord && !subcommand) scriptSeen = true;
 					}
-					if (
-						flagWord.startsWith("-") ||
-						hasUnquotedGlobCharacters(originalWord) ||
-						shellWordHasExpansion(originalWord)
-					) {
+					if (flagWord.startsWith("-") || opaqueWord) {
 						sawUnmodeledOption = true;
 					}
 					continue;
@@ -3392,24 +3425,26 @@ function collectInterpreterOneLinerWrites(
 				return;
 			}
 		}
-		if (moduleMode || positionals.length === 0) continue;
-		if (sawCodeOption && !sawUnmodeledOption) continue;
+		if (sawCodeOption || moduleMode || positionals.length === 0) continue;
 		const first = cleanShellWord(positionals[0] ?? "") ?? "";
 		if (binary === "bun" || binary === "deno") {
 			const nonScriptSubcommands = binary === "bun" ? BUN_NON_SCRIPT_SUBCOMMANDS : DENO_NON_SCRIPT_SUBCOMMANDS;
 			const isTestSubcommand = first === "test";
-			if (!sawUnmodeledOption && nonScriptSubcommands.has(first) && !isTestSubcommand) continue;
+			const isRunSubcommand = first === "run" || first === "exec";
+			if (scriptSeen || !sawUnmodeledOption) {
+				if (nonScriptSubcommands.has(first) && !isTestSubcommand) continue;
+			}
 			const operands = isTestSubcommand
 				? positionals.slice(1)
-				: sawUnmodeledOption
-					? positionals
-					: [first === "run" || first === "exec" ? positionals[1] : positionals[0]].filter(
-							(value): value is string => value !== undefined,
-						);
+				: scriptSeen
+					? [positionals[isRunSubcommand ? 1 : 0]].filter((value): value is string => value !== undefined)
+					: sawUnmodeledOption
+						? positionals
+						: [positionals[0]].filter((value): value is string => value !== undefined);
 			for (const rawOperand of operands) {
 				const operand = cleanShellWord(rawOperand);
 				if (!operand || operand === "run" || operand === "exec" || operand.startsWith("-")) continue;
-				if (sawUnmodeledOption && !isTestSubcommand && nonScriptSubcommands.has(operand)) continue;
+				if (sawUnmodeledOption && !scriptSeen && !isTestSubcommand && nonScriptSubcommands.has(operand)) continue;
 				addFileBackedInterpreter(targets, rawOperand, "js");
 			}
 			continue;
@@ -3421,7 +3456,7 @@ function collectInterpreterOneLinerWrites(
 				: /^(?:bash|ash|sh|zsh|dash|ksh|fish)$/.test(binary)
 					? "shell"
 					: "unknown";
-		if (sawUnmodeledOption) {
+		if (sawUnmodeledOption && !scriptSeen) {
 			// Unknown options may consume the following word as their value. Treat
 			// every remaining non-flag word as a candidate script operand; unreadable
 			// candidates are ignored when the files are scanned.
@@ -5568,10 +5603,16 @@ function readArg(code: string, index: number): { raw: string; end: number } | nu
 	if (cursor >= code.length || code[cursor] === ")") return null;
 	const start = cursor;
 	let depth = 0;
+	let braceDepth = 0;
+	let bracketDepth = 0;
 	while (cursor < code.length) {
 		const character = code[cursor];
 		if (character === "(") depth += 1;
-		else if ((character === "," || character === ")") && depth === 0) break;
+		else if (character === "{") braceDepth += 1;
+		else if (character === "}") braceDepth = Math.max(0, braceDepth - 1);
+		else if (character === "[") bracketDepth += 1;
+		else if (character === "]") bracketDepth = Math.max(0, bracketDepth - 1);
+		else if ((character === "," || character === ")") && depth === 0 && braceDepth === 0 && bracketDepth === 0) break;
 		else if (character === ")") depth -= 1;
 		else if (character === "'" || character === '"') {
 			const quote = character;
@@ -5602,13 +5643,17 @@ const PY_OS_MUTATORS = new Set(
 );
 /** Copy and rename write the destination, not only the source. */
 const TWO_ARG_MUTATORS = new Set(
-	"rename replace move copy copy2 copyfile symlink link renameSync copyFileSync".split(" "),
-);
-const JS_FS_MUTATORS = new Set(
-	"writeFileSync writeFile appendFileSync appendFile rmSync unlinkSync renameSync copyFileSync mkdirSync openSync".split(
+	"rename replace move copy copy2 copyfile symlink link renameSync copyFileSync rename copyFile symlinkSync symlink linkSync link".split(
 		" ",
 	),
 );
+const JS_FS_MUTATORS = new Set(
+	"writeFileSync writeFile appendFileSync appendFile rmSync rm rmdirSync rmdir unlinkSync unlink renameSync rename copyFileSync copyFile mkdirSync mkdir symlinkSync symlink linkSync link".split(
+		" ",
+	),
+);
+const JS_CHILD_PROCESS_COMMANDS = new Set(["execSync", "exec", "execFileSync", "execFile", "spawnSync", "spawn"]);
+
 /** pathlib methods that mutate the receiver path or its parent entry. */
 const PYTHON_PATH_MUTATING_METHODS = new Set(
 	"unlink rmdir mkdir chmod lchmod rename symlink_to hardlink_to".split(" "),
@@ -5678,10 +5723,43 @@ function skipCallGap(code: string, index: number): number {
 	return cursor;
 }
 
-function literalWrite(targets: ExtractedTargets, raw: string | undefined, write: boolean | null): void {
+function collectSimpleInterpreterAssignments(code: string, language: "py" | "js"): Map<string, string> {
+	const assignments = new Map<string, string>();
+	const record = (name: string, rawValue: string): void => {
+		const literal = simpleLiteral(rawValue);
+		if (literal === null) return;
+		if (assignments.has(name) && assignments.get(name) !== literal) assignments.delete(name);
+		else assignments.set(name, literal);
+	};
+	if (language === "py") {
+		for (const match of code.matchAll(
+			/(?:^|\n)\s*([A-Za-z_]\w*)\s*=\s*((?:'[^'\n]*'|"[^"\n]*"|"""[\s\S]*?"""|'''[\s\S]*?'''))\s*(?:#.*)?(?=$|\n)/g,
+		)) {
+			if (match[1] && match[2]) record(match[1], match[2]);
+		}
+	} else {
+		for (const match of code.matchAll(
+			/(?:^|[;\n]\s*)(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*((?:'[^'\n]*'|"[^"\n]*"))\s*(?:;|$)/g,
+		)) {
+			if (match[1] && match[2]) record(match[1], match[2]);
+		}
+	}
+	return assignments;
+}
+
+function literalWrite(
+	targets: ExtractedTargets,
+	raw: string | undefined,
+	write: boolean | null,
+	assignments?: ReadonlyMap<string, string>,
+): void {
 	if (write === false) return;
 	targets.explicitMutation = true;
-	const literal = raw === undefined ? null : simpleLiteral(raw);
+	let literal = raw === undefined ? null : simpleLiteral(raw);
+	if (literal === null && raw !== undefined) {
+		const identifier = raw.trim();
+		if (/^[A-Za-z_$][\w$]*$/.test(identifier)) literal = assignments?.get(identifier) ?? null;
+	}
 	if (write === null || literal === null || literal.length === 0) {
 		targets.unknown = true;
 		return;
@@ -5829,7 +5907,19 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 	let index = 0;
 	const recognizedPathMethodIndexes = new Set<number>();
 	const pythonAliases = language === "py" ? collectPythonFileImportAliases(code) : undefined;
+	const assignments = collectSimpleInterpreterAssignments(code, language);
 	while (index < code.length) {
+		if (language === "js" && code[index] === "`") {
+			const template = readJavaScriptTemplate(code, index);
+			if (template) {
+				for (const expression of template.expressions) scanInterpreterWrites(expression, "js", targets);
+				index = template.end;
+				continue;
+			}
+			targets.explicitMutation = true;
+			targets.unknown = true;
+			return;
+		}
 		if (language === "js" && code[index] === "/" && code[index + 1] !== "/" && code[index + 1] !== "*") {
 			const regexEnd = skipJavaScriptRegex(code, index);
 			if (regexEnd !== undefined && regexEnd > index) {
@@ -5926,12 +6016,21 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 				PY_OS_MUTATORS.has(importedDirect.name)) ||
 				(importedDirect === undefined && moduleName !== undefined && PY_OS_MUTATORS.has(dotted)) ||
 				starMutator);
+		const jsOpenCall =
+			language === "js" && ((dotted === "" && name === "openSync") || dotted === "openSync" || dotted === "open");
+		const jsShellCall =
+			language === "js" &&
+			/\bchild_process\b/.test(code) &&
+			((dotted === "" && JS_CHILD_PROCESS_COMMANDS.has(name)) || JS_CHILD_PROCESS_COMMANDS.has(dotted));
 		const jsCall =
 			language === "js" &&
 			((JS_FS_MUTATORS.has(name) && dotted === "") ||
 				JS_FS_MUTATORS.has(dotted) ||
 				(name === "Bun" && dotted === "write"));
-		if (!paren || (!helper && !(open && dotted === "") && !pathCtor && !osCall && !jsCall)) {
+		if (
+			!paren ||
+			(!helper && !(open && dotted === "") && !jsOpenCall && !pathCtor && !osCall && !jsCall && !jsShellCall)
+		) {
 			index += name.length;
 			continue;
 		}
@@ -5961,7 +6060,7 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 						const callAt = ctor.after + method[0].indexOf("(");
 						const destination = readArg(code, callAt + 1);
 						if (!destination) targets.unknown = true;
-						else literalWrite(targets, destination.raw, true);
+						else literalWrite(targets, destination.raw, true, assignments);
 					} else if (method[1] === "symlink_to" || method[1] === "hardlink_to") {
 						// The link receiver aliases its target operand; a later write through
 						// the fresh link reaches runtime-owned `.gjc/**` when the target does.
@@ -5979,31 +6078,48 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 			continue;
 		}
 		if (!first) {
-			literalWrite(targets, undefined, null);
+			literalWrite(targets, undefined, null, assignments);
 			index = Math.max(argAt, index + 1);
 			continue;
 		}
-		if (open && dotted === "") {
-			literalWrite(targets, first.raw, openModeWrites(code, first));
+		if (jsShellCall) {
+			const command = simpleLiteral(first.raw);
+			if (command !== null) {
+				mergeExtractedTargets(targets, extractBashTargets({ command }, 1, false));
+			} else {
+				targets.explicitMutation = true;
+				targets.unknown = true;
+			}
+			index = Math.max(first.end, index + 1);
+			continue;
+		}
+		if ((open && dotted === "") || jsOpenCall) {
+			literalWrite(targets, first.raw, openModeWrites(code, first), assignments);
 			index = Math.max(first.end, index + 1);
 			continue;
 		}
 		const recursiveDelete =
 			(language === "py" && (dotted === "rmtree" || effectiveName === "rmtree")) ||
 			(language === "js" &&
-				(dotted === "rmSync" || (dotted === "" && effectiveName === "rmSync")) &&
+				(dotted === "rmSync" ||
+					dotted === "rm" ||
+					(dotted === "" && (effectiveName === "rmSync" || effectiveName === "rm"))) &&
 				hasRecursiveOptionAfter(code, first.end));
-		literalWrite(targets, first.raw, true);
+		literalWrite(targets, first.raw, true, assignments);
 		if (recursiveDelete) {
-			const literal = simpleLiteral(first.raw);
+			let literal = simpleLiteral(first.raw);
+			if (literal === null) {
+				const identifier = first.raw.trim();
+				if (/^[A-Za-z_$][\w$]*$/.test(identifier)) literal = assignments.get(identifier) ?? null;
+			}
 			if (literal && literal.length > 0) addRecursivePath(targets, literal);
 		}
 		let end = first.end;
 		if (TWO_ARG_MUTATORS.has(dotted || effectiveName)) {
 			const second = nextCallArg(code, first.end);
-			if (!second) literalWrite(targets, undefined, null);
+			if (!second) literalWrite(targets, undefined, null, assignments);
 			else {
-				literalWrite(targets, second.raw, true);
+				literalWrite(targets, second.raw, true, assignments);
 				end = second.end;
 			}
 		}
@@ -6309,6 +6425,57 @@ async function readFileBackedScript(cwd: string, operand: string): Promise<strin
 	}
 }
 
+function collectPythonSubprocessLiteralWrites(script: string, targets: ExtractedTargets): void {
+	const pattern = /\bsubprocess\s*\.\s*(?:run|call|check_call|check_output|Popen|getoutput|getstatusoutput)\s*\(\s*/g;
+	for (const match of script.matchAll(pattern)) {
+		const start = (match.index ?? 0) + match[0].length;
+		const first = script[start];
+		let command: string | null = null;
+		if (first === "'" || first === '"') {
+			const arg = readArg(script, start);
+			command = arg ? simpleLiteral(arg.raw) : null;
+		} else if (first === "[") {
+			let cursor = start + 1;
+			let depth = 1;
+			while (cursor < script.length && depth > 0) {
+				const character = script[cursor];
+				if (character === "[") depth++;
+				else if (character === "]") depth--;
+				else if (character === "'" || character === '"') {
+					cursor++;
+					while (cursor < script.length && script[cursor] !== character) {
+						cursor += script[cursor] === "\\" ? 2 : 1;
+					}
+				}
+				cursor++;
+			}
+			const list = script.slice(start, cursor);
+			const tokens = [...list.matchAll(/['"]([^'"]*)['"]/g)].map(token => token[1] ?? "");
+			if (tokens.length > 0) command = tokens.join(" ");
+		}
+		if (command !== null) {
+			mergeExtractedTargets(targets, extractBashTargets({ command }, 1, false));
+		}
+	}
+}
+
+function resolveSimpleShellVariables(script: string): string {
+	const variables = new Map<string, string>();
+	const pattern = /(?:^|[;\n]\s*)(?:export\s+)?([A-Za-z_]\w*)=((?:"[^"\n]*"|'[^'\n]*'|[^\s;&|]+))(?=$|[;\n])/g;
+	for (const match of script.matchAll(pattern)) {
+		const name = match[1];
+		const raw = match[2];
+		if (!name || !raw) continue;
+		const literal = simpleLiteral(raw) ?? (/^[A-Za-z0-9_./-]+$/.test(raw) ? raw : null);
+		if (literal?.includes(".gjc") && !/[$`*?[\]{}()\\]/.test(literal)) variables.set(name, literal);
+	}
+	if (variables.size === 0) return script;
+	return script.replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g, (match, braced, plain) => {
+		const name = braced ?? plain;
+		return variables.get(name) ?? match;
+	});
+}
+
 /**
  * Apply the existing literal-write scanner for one script language. Dynamic
  * script destinations are deliberately discarded: only literal write targets
@@ -6317,7 +6484,7 @@ async function readFileBackedScript(cwd: string, operand: string): Promise<strin
 function scanFileBackedScriptTargets(script: string, language: "py" | "js" | "shell"): ExtractedTargets {
 	const scanned: ExtractedTargets = { paths: [], unknown: false };
 	if (language === "shell") {
-		const nested = extractBashTargets({ command: script });
+		const nested = extractBashTargets({ command: resolveSimpleShellVariables(script) });
 		return {
 			paths: nested.paths,
 			unknown: false,
@@ -6327,7 +6494,10 @@ function scanFileBackedScriptTargets(script: string, language: "py" | "js" | "sh
 		};
 	}
 	scanInterpreterWrites(script, language, scanned);
-	if (language === "py") collectPythonSystemWrites(script, scanned, 0, false);
+	if (language === "py") {
+		collectPythonSystemWrites(script, scanned, 0, false);
+		collectPythonSubprocessLiteralWrites(script, scanned);
+	}
 	return {
 		paths: scanned.paths,
 		unknown: false,
