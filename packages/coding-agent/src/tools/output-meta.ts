@@ -895,6 +895,22 @@ function fenceLineCount(text: string): number {
 	return lines;
 }
 
+function stripOuterUntrustedFence(text: string): string {
+	return hasOuterUntrustedFence(text)
+		? text.slice(UNTRUSTED_FENCE_OPEN.length, text.length - UNTRUSTED_FENCE_CLOSE.length)
+		: text;
+}
+
+function outerUntrustedFenceOverhead(text: string): { lines: number; bytes: number } {
+	if (!hasOuterUntrustedFence(text)) return { lines: 0, bytes: 0 };
+	const body = stripOuterUntrustedFence(text);
+	const bodyLines = body.length === 0 ? 0 : body.split("\n").length;
+	return {
+		lines: Math.max(0, fenceLineCount(text) - bodyLines),
+		bytes: Math.max(0, Buffer.byteLength(text, "utf-8") - Buffer.byteLength(body, "utf-8")),
+	};
+}
+
 function hideFenceCloser(value: string): string {
 	return value.replace(/<\/untrusted-content>/gi, "&lt;/untrusted-content>");
 }
@@ -1170,44 +1186,53 @@ async function spillLargeResultToArtifact(
 		newContent.push({ type: "text", text: truncated.content });
 	}
 
-	// Build truncation meta
-	const outputLines = truncated.outputLines ?? truncated.totalLines;
-	const outputBytes = truncated.outputBytes ?? truncated.totalBytes;
+	// Build truncation meta in source coordinates even when the rendered content is fenced.
+	const fenceOverhead = outerUntrustedFenceOverhead(fullText);
+	const sourceTotalLines = Math.max(0, truncated.totalLines - fenceOverhead.lines);
+	const sourceTotalBytes = Math.max(0, truncated.totalBytes - fenceOverhead.bytes);
+	const retainedSourceContent = stripOuterUntrustedFence(truncated.content);
+	const fenced = hasOuterUntrustedFence(fullText);
+	const outputLines = fenced
+		? retainedSourceContent.length === 0
+			? 0
+			: retainedSourceContent.split("\n").length
+		: (truncated.outputLines ?? truncated.totalLines);
+	const outputBytes = fenced
+		? Buffer.byteLength(retainedSourceContent, "utf-8")
+		: (truncated.outputBytes ?? truncated.totalBytes);
 	let truncationMeta: TruncationMeta;
 	if (truncated.truncatedBy === "middle") {
-		const elidedLines = truncated.elidedLines ?? Math.max(0, truncated.totalLines - outputLines);
-		const elidedBytes = truncated.elidedBytes ?? Math.max(0, truncated.totalBytes - outputBytes);
+		const elidedLines = truncated.elidedLines ?? Math.max(0, sourceTotalLines - outputLines);
+		const elidedBytes = truncated.elidedBytes ?? Math.max(0, sourceTotalBytes - outputBytes);
 		const keptLines = Math.max(0, outputLines - 1); // -1 for marker line
 		const headLines = Math.ceil(keptLines / 2);
 		const tailLineCount = keptLines - headLines;
 		truncationMeta = {
 			direction: "middle",
 			truncatedBy: "middle",
-			totalLines: truncated.totalLines,
-			totalBytes: truncated.totalBytes,
+			totalLines: sourceTotalLines,
+			totalBytes: sourceTotalBytes,
 			outputLines,
 			outputBytes,
 			maxBytes: headBytes + tailBytes,
 			headRange: headLines > 0 ? { start: 1, end: headLines } : undefined,
 			tailRange:
-				tailLineCount > 0
-					? { start: truncated.totalLines - tailLineCount + 1, end: truncated.totalLines }
-					: undefined,
+				tailLineCount > 0 ? { start: sourceTotalLines - tailLineCount + 1, end: sourceTotalLines } : undefined,
 			elidedLines,
 			elidedBytes,
 			artifactId,
 		};
 	} else {
-		const shownStart = truncated.totalLines - outputLines + 1;
+		const shownStart = sourceTotalLines - outputLines + 1;
 		truncationMeta = {
 			direction: "tail",
 			truncatedBy: truncated.truncatedBy ?? "bytes",
-			totalLines: truncated.totalLines,
-			totalBytes: truncated.totalBytes,
+			totalLines: sourceTotalLines,
+			totalBytes: sourceTotalBytes,
 			outputLines,
 			outputBytes,
 			maxBytes: tailBytes,
-			shownRange: { start: shownStart, end: truncated.totalLines },
+			shownRange: { start: shownStart, end: sourceTotalLines },
 			artifactId,
 		};
 	}
@@ -1372,18 +1397,9 @@ function inlineExcerpt(
 	}
 
 	const fullTextIsFenced = hasOuterUntrustedFence(fullText);
-	const fullTextSource = fullTextIsFenced
-		? fullText.slice(UNTRUSTED_FENCE_OPEN.length, fullText.length - UNTRUSTED_FENCE_CLOSE.length)
-		: fullText;
-	const fenceOverheadLines = fullTextIsFenced
-		? Math.max(0, fenceLineCount(fullText) - (fullTextSource.length === 0 ? 0 : fullTextSource.split("\n").length))
-		: 0;
-	const retainedSourceContent = hasOuterUntrustedFence(truncated.content)
-		? truncated.content.slice(
-				UNTRUSTED_FENCE_OPEN.length,
-				truncated.content.length - UNTRUSTED_FENCE_CLOSE.length,
-			)
-		: truncated.content;
+	const fenceOverhead = outerUntrustedFenceOverhead(fullText);
+	const fullTextSource = stripOuterUntrustedFence(fullText);
+	const retainedSourceContent = stripOuterUntrustedFence(truncated.content);
 	const retainedSourceLines = retainedSourceContent.length === 0 ? 0 : retainedSourceContent.split("\n").length;
 	const retainedSourceBytes = Buffer.byteLength(retainedSourceContent, "utf-8");
 	const outputLines = fullTextIsFenced ? retainedSourceLines : (truncated.outputLines ?? truncated.totalLines);
@@ -1420,7 +1436,7 @@ function inlineExcerpt(
 	// the original full output or window.
 	const realTotalLines =
 		priorTruncation?.totalLines ??
-		(fullTextIsFenced ? Math.max(0, truncated.totalLines - fenceOverheadLines) : truncated.totalLines);
+		(fullTextIsFenced ? Math.max(0, truncated.totalLines - fenceOverhead.lines) : truncated.totalLines);
 	const realTotalBytes =
 		priorTruncation?.totalBytes ??
 		(fullTextIsFenced ? Buffer.byteLength(fullTextSource, "utf-8") : truncated.totalBytes);

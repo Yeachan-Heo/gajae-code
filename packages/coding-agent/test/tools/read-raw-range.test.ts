@@ -792,6 +792,11 @@ describe("read raw line ranges", () => {
 			{ length: 120 },
 			(_, index) => `wide-${String(index + 1).padStart(3, "0")} ${"x".repeat(700)}`,
 		).join("\n");
+		const spillMultiUrl = "https://8.8.8.8/read-raw-range-spill-multi";
+		const spillMultiBody = Array.from(
+			{ length: 810 },
+			(_, index) => `spill-${String(index + 1).padStart(4, "0")} ${"p".repeat(390)}`,
+		).join("\n");
 		const normalizeUrl = (value: string): string => {
 			const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(value) ? value : `https://${value}`;
 			try {
@@ -804,6 +809,7 @@ describe("read raw line ranges", () => {
 			[normalizeUrl(url), page],
 			[normalizeUrl(multiUrl), multiBody],
 			[normalizeUrl(wideUrl), wideBody],
+			[normalizeUrl(spillMultiUrl), spillMultiBody],
 			[normalizeUrl("https://8.8.8.8"), "root line 1\nroot line 2\nroot line 3"],
 			[normalizeUrl("https://8.8.8.8:8443"), "port line 1\nport line 2"],
 			[normalizeUrl("https://8.8.8.8/wiki/File"), "file line 1\nfile line 2"],
@@ -907,6 +913,51 @@ describe("read raw line ranges", () => {
 			const urlInlineMeta = urlInline.details?.meta?.truncation;
 			expect(urlLargeBaseMeta?.totalLines).toBeGreaterThan(0);
 			expect(urlInlineMeta?.totalLines).toBe(urlLargeBaseMeta?.totalLines);
+
+			const spillRanges = Array.from({ length: 8 }, (_, index) => {
+				const start = 7 + index * 101;
+				return `${start}-${start + 99}`;
+			}).join(",");
+			const spillSelector = `${spillMultiUrl}:${spillRanges}:raw`;
+			const spillBase = await new ReadTool(createSession(tmpDir)).execute("url-multi-spill-base", {
+				path: spillSelector,
+			});
+			expect(spillBase.details?.truncation).toBeUndefined();
+			const spillSource = textOf(spillBase).slice(
+				"<untrusted-content>\n".length,
+				-"\n</untrusted-content>".length,
+			);
+			const spillSourceLines = spillSource.split("\n").length;
+			const spillSourceBytes = Buffer.byteLength(spillSource, "utf-8");
+			const spillOnlySettings = Settings.isolated({
+				"read.summarize.enabled": false,
+				"tools.maxInlineResultBytes": 1024,
+			});
+			const spillOnlyWrapped = wrapToolWithMetaNotice(new ReadTool(createSession(tmpDir, spillOnlySettings)));
+			const spillOnly = await spillOnlyWrapped.execute(
+				"url-multi-spill-only",
+				{ path: spillSelector },
+				undefined,
+				undefined,
+				createContext(spillOnlySettings, tmpDir),
+			);
+			const spillOnlyMeta = spillOnly.details?.meta?.truncation;
+			expect(spillOnlyMeta?.totalLines).toBe(spillSourceLines);
+			expect(spillOnlyMeta?.totalBytes).toBe(spillSourceBytes);
+			const spillBackstopSettings = Settings.isolated({ "read.summarize.enabled": false });
+			const spillBackstopWrapped = wrapToolWithMetaNotice(
+				new ReadTool(createSession(tmpDir, spillBackstopSettings)),
+			);
+			const spillBackstop = await spillBackstopWrapped.execute(
+				"url-multi-spill-backstop",
+				{ path: spillSelector },
+				undefined,
+				undefined,
+				createContext(spillBackstopSettings, tmpDir),
+			);
+			const spillBackstopMeta = spillBackstop.details?.meta?.truncation;
+			expect(spillBackstopMeta?.totalLines).toBe(spillSourceLines);
+			expect(spillBackstopMeta?.totalBytes).toBe(spillSourceBytes);
 			const nonRawMulti = await wrapped.execute("url-multi-nonraw-cap", {
 				path: `${wideUrl}:7-106,108-108`,
 			});
