@@ -43,7 +43,7 @@ Validation in `parseLineRangeChunk()`:
 
 Selector parsing intentionally falls through for unrecognized trailing `:...`; archive and SQLite paths consume their own colon syntax.
 
-URL selectors are parsed separately in `packages/coding-agent/src/tools/fetch.ts` and support only `:raw`, `:N`, `:A-B`, and `:A+C` — no optional `L` prefix there.
+URL selectors are parsed separately in `packages/coding-agent/src/tools/fetch.ts` and support `:raw`, `:N`, `:A-B`, `:A+C`, and compound `:range:raw` / `:raw:range` — no optional `L` prefix there.
 
 ## Outputs
 - Single-shot `AgentToolResult` built through `toolResult()` in `packages/coding-agent/src/tools/tool-result.ts`.
@@ -121,7 +121,7 @@ For supported [Astra audio inputs](../models.md#local-audio-with-gpt-63-astra), 
   - Bare local text uses the receipt budgets (`read.receiptBudgetLines` / `read.receiptBudgetBytes`), whose factory defaults are 50 lines and 10 KiB, and keeps the tail by default (`read.truncation` controls the configured direction). `read.defaultLimit` defaults to 300, but it is a collection/selection limit, not the bare receipt window.
   - Bare archive members use the shared 3000-line / 50 KiB cap and keep the tail by default.
   - Converted documents, notebooks, URLs, and directory listings default to head; explicit `truncation` selects another end when that route supports it.
-  - Explicit ranges expand by `RANGE_LEADING_CONTEXT_LINES = 1` / `RANGE_TRAILING_CONTEXT_LINES = 3` on the constrained sides only.
+  - Explicit non-raw ranges expand by `RANGE_LEADING_CONTEXT_LINES = 1` / `RANGE_TRAILING_CONTEXT_LINES = 3` on the constrained sides only.
   - Non-raw output uses `resolveFileDisplayMode()`:
     - optional line numbers when `readLineNumbers === true`
     - raw mode suppresses both
@@ -321,7 +321,7 @@ Notes: ...
 
 ## Notes
 - `readSchema` examples include `https://example.com:L1-L40`, but URL selector parsing in `packages/coding-agent/src/tools/fetch.ts` does not accept `L` prefixes.
-- Raw reads omit line anchors to preserve verbatim content. Bounded raw ranges apply only formatting differences and never expand the requested end line; this applies across local files, ACP buffers, archives, converted documents, and internal URLs.
+- Raw reads omit line anchors to preserve verbatim content. Bounded raw ranges (`:A-B:raw`, `:raw:A-B`, `:A+C:raw`) use the explicit end exactly and add no leading/trailing context or continuation footer; this applies across local files, ACP buffers, archives, converted documents, notebooks, internal URLs, and web URLs, including multi-range selectors. Plain `:raw` and open-ended `:A-:raw` keep existing behavior.
 - `splitPathAndSel()` intentionally treats unknown trailing `:...` as part of the path so `archive.zip:inner/file` and `db.sqlite:table:key` still work.
 - `resolveReadPath()` contains macOS-specific filename fallbacks for screenshot timestamps, NFD Unicode normalization, and curly apostrophes.
 - A bare `/` resolves to the session cwd, not the filesystem root.

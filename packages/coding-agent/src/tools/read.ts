@@ -455,6 +455,22 @@ function formatRawReadCapNotice(maxBytes: number, fileSize: number, direction: T
 	return `[Raw read capped at ${formatBytes(maxBytes)} of ${formatBytes(fileSize)}${directionPart}; re-read a line range to narrow the view]`;
 }
 
+function formatRawRangeCapNotice(
+	maxLines: number,
+	maxBytes: number,
+	totalLines: number,
+	totalBytes: number,
+	truncatedBy: "lines" | "bytes" | "middle" | undefined,
+	direction: TruncationDirection,
+): string {
+	const lineCapped =
+		truncatedBy === "lines" || (truncatedBy === "middle" && totalBytes <= maxBytes) || (totalBytes <= maxBytes && totalLines > maxLines);
+	if (!lineCapped) return formatRawReadCapNotice(maxBytes, totalBytes, direction);
+	const retained = direction === "last" ? "last" : direction === "both" ? "first and last" : "first";
+	const directionPart = direction === "head" ? "" : `; retained ${retained} lines`;
+	return `[Raw read capped at ${maxLines} lines of ${totalLines}${directionPart}; re-read a line range to narrow the view]`;
+}
+
 /**
  * Footer appended to summarized reads telling the model how to recover the
  * elided body. Without this hint, agents either ignore the `...`/`{ .. }`
@@ -2038,6 +2054,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 		const parts: string[] = [];
 		let hasPartialSegment = false;
+		let firstTruncation: TruncationResult | undefined;
 		const outOfBounds: LineRange[] = [];
 		for (const range of ranges) {
 			if (range.startLine > totalLines) {
@@ -2059,6 +2076,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				const disclosurePath =
 					options.sourceInternal ?? options.sourceUrl ?? options.sourcePath ?? options.entityLabel;
 				blockOutput = `${blockOutput}\n\n${formatDirectionalFooter(disclosurePath, window)}`;
+			} else if (options.raw && window.kind !== "full") {
+				const blockBytes = Buffer.byteLength(blockText, "utf-8");
+				blockOutput = `${blockOutput}\n\n${formatRawRangeCapNotice(blockMaxLines, blockMaxBytes, blockLines.length, blockBytes, windowTruncatedBy(window), direction)}`;
+			}
+			if (options.raw && window.kind !== "full" && !firstTruncation) {
+				firstTruncation = makeWindowResult(window, blockText);
 			}
 			parts.push(blockOutput);
 		}
@@ -2071,6 +2094,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		}
 		const finalText =
 			notices.length > 0 ? (outputText ? `${outputText}\n${notices.join("\n")}` : notices.join("\n")) : outputText;
+		if (firstTruncation) details.truncation = firstTruncation;
 		details.spillEligible = parts.length > 0 && !hasPartialSegment;
 		resultBuilder.text(options.wrapUntrusted ? wrapUntrustedContent(finalText) : finalText);
 		if (columnTruncated > 0) resultBuilder.limits({ columnMax: columnTruncated });
@@ -2095,6 +2119,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		outputText: string;
 		contentLineCount: number;
 		columnTruncated: number;
+		truncation?: TruncationResult;
 		bridgeResult?: AgentToolResult<ReadToolDetails>;
 	}> {
 		const rawSelector = isRawSelector(parsed);
@@ -2150,6 +2175,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		const notices: string[] = [];
 		let columnTruncated = 0;
 		let contentLineCount = 0;
+		let firstTruncation: TruncationResult | undefined;
 
 		for (const range of ranges) {
 			const rangeStart = range.startLine - 1; // 0-indexed
@@ -2164,6 +2190,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				maxBytesForRead,
 				maxLines,
 				signal,
+				"head",
+				range.endLine ?? null,
 			);
 			const totalFileLines = streamResult.totalFileLines;
 
@@ -2185,14 +2213,36 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			contentLineCount += collectedLines.length;
 
 			const blockText = collectedLines.join("\n");
-			blocks.push(formatTextWithMode(blockText, range.startLine, shouldAddLineNumbers));
+			let blockOutput = formatTextWithMode(blockText, range.startLine, shouldAddLineNumbers);
+			const availableEndExclusive = range.endLine === undefined ? totalFileLines : Math.min(range.endLine, totalFileLines);
+			const availableLines = Math.max(0, availableEndExclusive - rangeStart);
+			const blockTruncated = rawSelector && (collectedLines.length < availableLines || streamResult.stoppedByByteLimit);
+			if (blockTruncated) {
+				const blockBytes = streamResult.windowBytesTotal;
+				const truncatedBy = streamResult.stoppedByByteLimit ? "bytes" : "lines";
+				blockOutput = `${blockOutput}\n\n${formatRawRangeCapNotice(maxLines, maxBytesForRead, availableLines, blockBytes, truncatedBy, direction)}`;
+				if (!firstTruncation) {
+					firstTruncation = {
+						content: blockText,
+						truncated: true,
+						truncatedBy,
+						totalLines: availableLines,
+						totalBytes: blockBytes,
+						outputLines: collectedLines.length,
+						outputBytes: streamResult.collectedBytes,
+						lastLinePartial: false,
+						firstLineExceedsLimit: false,
+					};
+				}
+			}
+			blocks.push(blockOutput);
 		}
 
 		let outputText = blocks.join("\n\n…\n\n");
 		if (notices.length > 0) {
 			outputText = outputText ? `${outputText}\n${notices.join("\n")}` : notices.join("\n");
 		}
-		return { outputText, contentLineCount, columnTruncated };
+		return { outputText, contentLineCount, columnTruncated, truncation: firstTruncation };
 	}
 
 	async #readArchiveDirectory(
@@ -3028,6 +3078,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					sourceUrl: cached.details.finalUrl,
 					entityLabel: "URL output",
 					immutable: true,
+					raw: parsedUrlTarget.raw,
 					wrapUntrusted: true,
 					truncationDirection: direction,
 					protectedPrefixChars: selectorInput.preambleChars,
@@ -3410,7 +3461,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					if (multiResult.bridgeResult) return multiResult.bridgeResult;
 					content = [{ type: "text", text: multiResult.outputText }];
 					sourcePath = absolutePath;
-					details = { spillEligible: multiResult.contentLineCount > 0 };
+					details = {
+						spillEligible: multiResult.contentLineCount > 0,
+						...(multiResult.truncation ? { truncation: multiResult.truncation } : {}),
+					};
 					if (multiResult.columnTruncated > 0) {
 						columnTruncated = multiResult.columnTruncated;
 					}
