@@ -22,7 +22,7 @@ import { Settings } from "../src/config/settings";
 import { loadExtensions } from "../src/extensibility/extensions/loader";
 import { ExtensionRunner } from "../src/extensibility/extensions/runner";
 import { consumePendingGoalModeRequest, writePendingGoalModeRequest } from "../src/gjc-runtime/goal-mode-request";
-import { auditPath, modeStatePath, sessionStateDir } from "../src/gjc-runtime/session-layout";
+import { auditPath, modeStatePath, sessionStateDir, sessionUltragoalDir } from "../src/gjc-runtime/session-layout";
 import { runNativeStateCommand } from "../src/gjc-runtime/state-runtime";
 import * as stateWriter from "../src/gjc-runtime/state-writer";
 import {
@@ -5937,6 +5937,204 @@ describe("human-authoritative Ultragoal stop", () => {
 				expect(await readStoppedHistoryState(root, sessionId)).toBe("resumed");
 				expect(await resumedHistorySupersededByStop(root, sessionId)).toBe(false);
 				expect(fsSync.existsSync(stoppedPath)).toBe(false);
+			});
+		} finally {
+			if (previousConfigDir === undefined) delete process.env.GJC_CONFIG_DIR;
+			else process.env.GJC_CONFIG_DIR = previousConfigDir;
+			if (previousAgentDir === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+			else process.env.GJC_CODING_AGENT_DIR = previousAgentDir;
+			if (previousPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previousPiAgentDir;
+			resetAgentDirFromEnvironment();
+			agentDir.removeSync();
+			cwd.removeSync();
+		}
+	});
+
+	test("legacy base-format stop receipts stay discoverable after the workspace marker is lost", async () => {
+		const previousConfigDir = process.env.GJC_CONFIG_DIR;
+		const previousAgentDir = process.env.GJC_CODING_AGENT_DIR;
+		const previousPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const agentDir = TempDir.createSync("@gjc-legacy-receipt-agent-");
+		const cwd = TempDir.createSync("@gjc-legacy-receipt-cwd-");
+		const otherCwd = TempDir.createSync("@gjc-legacy-receipt-other-");
+		try {
+			await withTempHome(async () => {
+				delete process.env.GJC_CONFIG_DIR;
+				delete process.env.PI_CODING_AGENT_DIR;
+				process.env.GJC_CODING_AGENT_DIR = agentDir.path();
+				resetAgentDirFromEnvironment();
+				const root = cwd.path();
+				const otherRoot = otherCwd.path();
+				const sessionId = "legacy-receipt-session";
+				const stopGeneration = "legacy-stop-generation";
+				const recoveryDirs = [
+					path.join(getAgentDir(), "ultragoal-stop-recovery"),
+					path.join(getTrustedHomeDir(), ".gjc-ultragoal-stop-recovery"),
+				];
+				const listReceiptFiles = async (): Promise<string[]> => {
+					const files: string[] = [];
+					for (const directory of recoveryDirs) {
+						try {
+							for (const entry of await fs.readdir(directory)) {
+								if (entry.endsWith(".json")) files.push(path.join(directory, entry));
+							}
+						} catch {}
+					}
+					return files;
+				};
+				const downgradeReceiptsToBaseFormat = async (): Promise<Map<string, Record<string, unknown>>> => {
+					const saved = new Map<string, Record<string, unknown>>();
+					for (const directory of recoveryDirs) {
+						try {
+							for (const entry of await fs.readdir(directory)) {
+								const file = path.join(directory, entry);
+								if (entry.startsWith("index-") && entry.endsWith(".txt")) {
+									await fs.rm(file, { force: true });
+									continue;
+								}
+								if (!entry.endsWith(".json")) continue;
+								const raw = JSON.parse(await Bun.file(file).text()) as Record<string, unknown>;
+								saved.set(file, raw);
+								await Bun.write(
+									file,
+									`${JSON.stringify({ version: 1, digest: raw.digest, domain: raw.domain, hmac: raw.hmac })}\n`,
+								);
+							}
+						} catch {}
+					}
+					return saved;
+				};
+				const humanMarker = await createHumanCancellationMarker(root, sessionId, undefined, stopGeneration);
+				await fs.mkdir(path.dirname(humanCancellationPath(root, sessionId)), { recursive: true });
+				await Bun.write(humanCancellationPath(root, sessionId), `${JSON.stringify(humanMarker)}\n`);
+				const stoppedHistory = await createStoppedHistoryMarker(root, sessionId, "stopped", [stopGeneration]);
+				await Bun.write(stoppedHistoryFencePath(root, sessionId), `${JSON.stringify(stoppedHistory)}\n`);
+				const currentReceipts = new Set(await listReceiptFiles());
+				const otherSessionHuman = await createHumanCancellationMarker(
+					root,
+					"other-session",
+					"other-goal",
+					"other-stop",
+				);
+				await fs.mkdir(path.dirname(humanCancellationPath(root, "other-session")), { recursive: true });
+				await Bun.write(humanCancellationPath(root, "other-session"), `${JSON.stringify(otherSessionHuman)}\n`);
+				const otherCwdHuman = await createHumanCancellationMarker(
+					otherRoot,
+					sessionId,
+					"other-cwd-goal",
+					"other-cwd-stop",
+				);
+				await fs.mkdir(path.dirname(humanCancellationPath(otherRoot, sessionId)), { recursive: true });
+				await Bun.write(humanCancellationPath(otherRoot, sessionId), `${JSON.stringify(otherCwdHuman)}\n`);
+				const otherCwdStopped = await createStoppedHistoryMarker(otherRoot, sessionId, "stopped", [
+					"other-cwd-stop",
+				]);
+				await Bun.write(stoppedHistoryFencePath(otherRoot, sessionId), `${JSON.stringify(otherCwdStopped)}\n`);
+				const savedReceipts = await downgradeReceiptsToBaseFormat();
+				for (const file of await listReceiptFiles()) {
+					if (file.includes("index-")) await fs.rm(file, { force: true });
+				}
+				// The upgraded head sees the legacy workspace marker removed before its first read.
+				await fs.rm(humanCancellationPath(root, sessionId), { force: true });
+				expect(await isUltragoalRunHeld(root, sessionId)).toBe(true);
+
+				// A tampered legacy receipt HMAC is not evidence.
+				const currentHumanReceipt = [...currentReceipts].find(file => {
+					const raw = savedReceipts.get(file);
+					return raw?.domain === "ultragoal-human-cancellation";
+				});
+				expect(currentHumanReceipt).toBeTruthy();
+				const originalReceipt = await Bun.file(currentHumanReceipt!).text();
+				const tampered = JSON.parse(originalReceipt) as Record<string, unknown>;
+				await Bun.write(currentHumanReceipt!, `${JSON.stringify({ ...tampered, hmac: "0".repeat(64) })}\n`);
+				expect(await isUltragoalRunHeld(root, sessionId)).toBe(false);
+				await Bun.write(currentHumanReceipt!, originalReceipt);
+				expect(await isUltragoalRunHeld(root, sessionId)).toBe(true);
+
+				// Receipts for another session or cwd are not evidence for this session.
+				for (const file of currentReceipts) {
+					const raw = savedReceipts.get(file);
+					if (raw?.domain === "ultragoal-human-cancellation") await fs.rm(file, { force: true });
+				}
+				expect(await isUltragoalRunHeld(root, sessionId)).toBe(false);
+				expect(await isUltragoalRunHeld(otherRoot, sessionId)).toBe(true);
+			});
+		} finally {
+			if (previousConfigDir === undefined) delete process.env.GJC_CONFIG_DIR;
+			else process.env.GJC_CONFIG_DIR = previousConfigDir;
+			if (previousAgentDir === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+			else process.env.GJC_CODING_AGENT_DIR = previousAgentDir;
+			if (previousPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previousPiAgentDir;
+			resetAgentDirFromEnvironment();
+			agentDir.removeSync();
+			cwd.removeSync();
+			otherCwd.removeSync();
+		}
+	});
+
+	test("legacy stopped-history receipts allow a genuine resume and do not hide a newer stop", async () => {
+		const previousConfigDir = process.env.GJC_CONFIG_DIR;
+		const previousAgentDir = process.env.GJC_CODING_AGENT_DIR;
+		const previousPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const agentDir = TempDir.createSync("@gjc-legacy-resume-agent-");
+		const cwd = TempDir.createSync("@gjc-legacy-resume-cwd-");
+		try {
+			await withTempHome(async () => {
+				delete process.env.GJC_CONFIG_DIR;
+				delete process.env.PI_CODING_AGENT_DIR;
+				process.env.GJC_CODING_AGENT_DIR = agentDir.path();
+				resetAgentDirFromEnvironment();
+				const root = cwd.path();
+				const sessionId = "legacy-resume-session";
+				const recoveryDirs = [
+					path.join(getAgentDir(), "ultragoal-stop-recovery"),
+					path.join(getTrustedHomeDir(), ".gjc-ultragoal-stop-recovery"),
+				];
+				const downgradeReceipts = async (): Promise<void> => {
+					for (const directory of recoveryDirs) {
+						try {
+							for (const entry of await fs.readdir(directory)) {
+								const file = path.join(directory, entry);
+								if (entry.startsWith("index-") && entry.endsWith(".txt")) {
+									await fs.rm(file, { force: true });
+									continue;
+								}
+								if (!entry.endsWith(".json")) continue;
+								const raw = JSON.parse(await Bun.file(file).text()) as Record<string, unknown>;
+								await Bun.write(
+									file,
+									`${JSON.stringify({ version: 1, digest: raw.digest, domain: raw.domain, hmac: raw.hmac })}\n`,
+								);
+							}
+						} catch {}
+					}
+				};
+				const ledgerPath = path.join(sessionUltragoalDir(root, sessionId), "ledger.jsonl");
+				await fs.mkdir(path.dirname(ledgerPath), { recursive: true });
+				await Bun.write(
+					ledgerPath,
+					`${JSON.stringify({ eventId: "G1", event: "human_cancelled", source: "human", cancelledAt: new Date().toISOString() })}\n`,
+				);
+				await createStoppedHistoryMarker(root, sessionId, "stopped", ["G1"]);
+				await createStoppedHistoryMarker(root, sessionId, "resumed", ["G1"]);
+				await downgradeReceipts();
+				expect(await readStoppedHistoryState(root, sessionId)).toBe("resumed");
+				expect(await resumedHistorySupersededByStop(root, sessionId)).toBe(false);
+
+				await Bun.write(
+					ledgerPath,
+					`${JSON.stringify({ eventId: "G1", event: "human_cancelled", source: "human", cancelledAt: new Date().toISOString() })}\n${JSON.stringify({ eventId: "G2", event: "human_cancelled", source: "human", cancelledAt: new Date().toISOString() })}\n`,
+				);
+				await createStoppedHistoryMarker(root, sessionId, "stopped", ["G1", "G2"]);
+				await downgradeReceipts();
+				expect(await readStoppedHistoryState(root, sessionId)).toBe("stopped");
+
+				await createStoppedHistoryMarker(root, sessionId, "resumed", ["G1", "G2"]);
+				await downgradeReceipts();
+				expect(await readStoppedHistoryState(root, sessionId)).toBe("resumed");
+				expect(await resumedHistorySupersededByStop(root, sessionId)).toBe(false);
 			});
 		} finally {
 			if (previousConfigDir === undefined) delete process.env.GJC_CONFIG_DIR;

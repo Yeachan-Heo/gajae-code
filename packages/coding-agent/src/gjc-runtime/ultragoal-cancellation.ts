@@ -3,7 +3,12 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getAgentDir, getAgentProfileAuthority, getTrustedHomeDir, resolveEquivalentPath } from "@gajae-code/utils";
-import { signHostEvidenceEnvelope, verifyHostEvidenceStatus } from "../config/machine-identity";
+import {
+	hostEvidenceEnvelopeForExistingSecret,
+	readExistingHostEvidenceSecret,
+	signHostEvidenceEnvelope,
+	verifyHostEvidenceStatus,
+} from "../config/machine-identity";
 import { sessionStateDir, sessionUltragoalDir } from "./session-layout";
 
 export function humanCancellationPath(cwd: string, sessionId: string): string {
@@ -607,7 +612,7 @@ interface HostRecoveredReceiptPayload {
  * canonical cwd identity and session id, so deleting the workspace file cannot
  * clear a committed stop.
  */
-async function readHostRecoveredReceiptPayloads(
+async function readIndexedHostRecoveredReceiptPayloads(
 	domain: string,
 	cwd: string,
 	sessionId: string,
@@ -675,6 +680,297 @@ async function readHostRecoveredReceiptPayloads(
 		}
 	}
 	return results;
+}
+
+const MAX_LEGACY_RECOVERY_SCAN_ENTRIES = 4096;
+const MAX_LEGACY_RECOVERY_RECEIPT_BYTES = 384;
+const MAX_LEGACY_CANDIDATE_VALUES = 64;
+const MAX_LEGACY_CANDIDATE_FILE_BYTES = 256 * 1024;
+
+interface LegacyStopRecoveryReceipt {
+	digest: string;
+	hmac: string;
+	usableKey?: string;
+	mtimeMs: number;
+}
+
+interface LegacyStopCandidateValues {
+	stopValues: Set<string>;
+	goalValues: Set<string>;
+}
+
+async function readBoundedRegularJsonText(file: string): Promise<string | undefined> {
+	const stat = await fs.lstat(file).catch(() => undefined);
+	if (!stat?.isFile() || stat.isSymbolicLink()) return undefined;
+	if (stat.size > MAX_LEGACY_CANDIDATE_FILE_BYTES) return undefined;
+	return await readRegularUtf8File(file);
+}
+
+function addLegacyCandidateValue(set: Set<string>, value: unknown): void {
+	if (typeof value !== "string" || value.length === 0 || value.length > 512) return;
+	if (set.size < MAX_LEGACY_CANDIDATE_VALUES) set.add(value);
+}
+
+function collectStructuredLegacyCandidates(value: unknown, candidates: LegacyStopCandidateValues): void {
+	if (Array.isArray(value)) {
+		for (const item of value) collectStructuredLegacyCandidates(item, candidates);
+		return;
+	}
+	if (!isRecord(value)) return;
+	for (const [key, item] of Object.entries(value)) {
+		if (key === "stopGenerations" && Array.isArray(item)) {
+			for (const generation of item) addLegacyCandidateValue(candidates.stopValues, generation);
+			continue;
+		}
+		if (key === "goalId" || key === "id") {
+			addLegacyCandidateValue(candidates.goalValues, item);
+			continue;
+		}
+		if (key === "stopGeneration" || key === "generation" || key === "eventId" || key === "mutation_id") {
+			addLegacyCandidateValue(candidates.stopValues, item);
+			continue;
+		}
+		collectStructuredLegacyCandidates(item, candidates);
+	}
+}
+
+async function readJsonlCandidates(
+	file: string,
+	candidates: LegacyStopCandidateValues,
+	filter?: (row: Record<string, unknown>) => boolean,
+): Promise<void> {
+	const text = await readBoundedRegularJsonText(file);
+	if (!text) return;
+	for (const line of text.split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (!trimmed) continue;
+		let row: unknown;
+		try {
+			row = JSON.parse(trimmed);
+		} catch {
+			continue;
+		}
+		if (!isRecord(row) || (filter && !filter(row))) continue;
+		collectStructuredLegacyCandidates(row, candidates);
+	}
+}
+
+async function collectLegacyStopCandidateValues(cwd: string, sessionId: string): Promise<LegacyStopCandidateValues> {
+	const candidates: LegacyStopCandidateValues = { stopValues: new Set(), goalValues: new Set() };
+	const addJson = async (file: string): Promise<void> => {
+		const text = await readBoundedRegularJsonText(file);
+		if (!text) return;
+		try {
+			collectStructuredLegacyCandidates(JSON.parse(text), candidates);
+		} catch {}
+	};
+	await addJson(humanCancellationPath(cwd, sessionId));
+	await addJson(stoppedHistoryFencePath(cwd, sessionId));
+	await addJson(publicationGenerationPath(cwd, sessionId));
+	const ultragoalDir = sessionUltragoalDir(cwd, sessionId);
+	await addJson(path.join(ultragoalDir, "goals.json"));
+	let entries: { name: string; isFile(): boolean }[] = [];
+	try {
+		entries = await fs.readdir(ultragoalDir, { withFileTypes: true });
+	} catch {}
+	for (const entry of entries) {
+		if (!entry.isFile()) continue;
+		if (entry.name.startsWith(INLINE_CANCELLATION_PREFIX) && entry.name.endsWith(".json")) {
+			await addJson(path.join(ultragoalDir, entry.name));
+		}
+	}
+	await readJsonlCandidates(
+		path.join(ultragoalDir, "ledger.jsonl"),
+		candidates,
+		row => row.event === "human_cancelled",
+	);
+	await readJsonlCandidates(path.join(sessionStateDir(cwd, sessionId), "audit.jsonl"), candidates, row => {
+		const paths = row.paths;
+		return (
+			Array.isArray(paths) &&
+			paths.some(entry => typeof entry === "string" && entry.endsWith("human-cancellation.json"))
+		);
+	});
+	const indexedDomains = [HUMAN_CANCELLATION_DOMAIN, STOPPED_HISTORY_DOMAIN, INLINE_CANCELLATION_DOMAIN];
+	const indexed = await Promise.all(
+		indexedDomains.map(domain => readIndexedHostRecoveredReceiptPayloads(domain, cwd, sessionId)),
+	);
+	for (const list of indexed) {
+		for (const { parts } of list) {
+			if (parts[0] === "human-cancellation") {
+				addLegacyCandidateValue(candidates.goalValues, parts[3]);
+				addLegacyCandidateValue(candidates.stopValues, parts[5]);
+			} else if (parts[0] === "stopped-history" && Array.isArray(parts[4])) {
+				for (const generation of parts[4]) addLegacyCandidateValue(candidates.stopValues, generation);
+			} else if (parts[0] === "inline-cancellation") {
+				addLegacyCandidateValue(candidates.stopValues, parts[5]);
+			}
+		}
+	}
+	return candidates;
+}
+
+async function scanUnindexedLegacyStopRecoveryReceipts(domain: string): Promise<LegacyStopRecoveryReceipt[]> {
+	const receipts: LegacyStopRecoveryReceipt[] = [];
+	let scannedEntries = 0;
+	const processReceipt = async (
+		file: string,
+		digest: string,
+		usableKey: string | undefined,
+	): Promise<LegacyStopRecoveryReceipt | undefined> => {
+		const stat = await fs.lstat(file).catch(() => undefined);
+		if (!stat?.isFile() || stat.isSymbolicLink()) return undefined;
+		if (process.platform !== "win32" && typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+			return undefined;
+		}
+		if (stat.size > MAX_LEGACY_RECOVERY_RECEIPT_BYTES) return undefined;
+		const raw = await readRegularUtf8File(file);
+		if (!raw) return undefined;
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(raw);
+		} catch {
+			return undefined;
+		}
+		if (!isRecord(parsed) || parsed.version !== 1 || parsed.digest !== digest || parsed.domain !== domain)
+			return undefined;
+		if (typeof parsed.hmac !== "string" || !HOST_AUTH_PATTERN.test(parsed.hmac)) return undefined;
+		// The base receipt format is exactly version, digest, domain, and HMAC.
+		if ("payload" in parsed || "hostAuth" in parsed || "hostAuthKeyId" in parsed) return undefined;
+		return { digest, hmac: parsed.hmac, ...(usableKey ? { usableKey } : {}), mtimeMs: stat.mtimeMs };
+	};
+	for (const directory of stopRecoveryDirectories()) {
+		if (!(await ensureStopRecoveryDirectory(directory, false))) continue;
+		let dirents: { name: string; isFile(): boolean }[];
+		try {
+			dirents = await fs.readdir(directory, { withFileTypes: true });
+		} catch {
+			continue;
+		}
+		const keyText = (await readRegularUtf8File(path.join(directory, STOP_RECOVERY_KEY_FILENAME)))?.trim();
+		const usableKey = keyText && STOP_RECOVERY_KEY_PATTERN.test(keyText) ? keyText : undefined;
+		const candidates: Array<{ file: string; digest: string }> = [];
+		let exhausted = false;
+		for (const entry of dirents) {
+			if (++scannedEntries > MAX_LEGACY_RECOVERY_SCAN_ENTRIES) {
+				exhausted = true;
+				break;
+			}
+			if (!entry.isFile()) continue;
+			const match = /^([0-9a-f]{64})\.json$/.exec(entry.name);
+			if (!match?.[1]) continue;
+			candidates.push({ file: path.join(directory, entry.name), digest: match[1] });
+		}
+		for (let offset = 0; offset < candidates.length; offset += 64) {
+			const batch = candidates.slice(offset, offset + 64);
+			const parsedBatch = await Promise.all(
+				batch.map(candidate => processReceipt(candidate.file, candidate.digest, usableKey)),
+			);
+			for (const receipt of parsedBatch) if (receipt) receipts.push(receipt);
+		}
+		if (exhausted) return receipts;
+	}
+	return receipts;
+}
+
+async function readLegacyStopRecoveredReceiptPayloads(
+	domain: string,
+	cwd: string,
+	sessionId: string,
+	receipts: readonly LegacyStopRecoveryReceipt[],
+	candidates: LegacyStopCandidateValues,
+): Promise<HostRecoveredReceiptPayload[]> {
+	if (receipts.length === 0) return [];
+	const payloads = new Set<string>();
+	const stopValues = [...candidates.stopValues];
+	if (domain === HUMAN_CANCELLATION_DOMAIN) {
+		const goalIds: Array<string | undefined> = [undefined, ...candidates.goalValues];
+		const stops: Array<string | undefined> = [undefined, ...stopValues];
+		for (const goalId of goalIds) {
+			for (const stopGeneration of stops) {
+				const marker: HumanCancellationMarker = goalId
+					? { held: true, goalId, ...(stopGeneration ? { stopGeneration } : {}) }
+					: { held: true, scope: "run", ...(stopGeneration ? { stopGeneration } : {}) };
+				payloads.add(humanMarkerPayload(cwd, sessionId, marker));
+			}
+		}
+	} else if (domain === STOPPED_HISTORY_DOMAIN) {
+		const sorted = [...candidates.stopValues].sort().slice(0, 12);
+		const generationSets: Array<string[] | undefined> = [undefined, []];
+		for (const generation of sorted) generationSets.push([generation]);
+		if (sorted.length > 0) {
+			generationSets.push(sorted);
+			for (let length = 1; length <= sorted.length; length++) generationSets.push(sorted.slice(0, length));
+		}
+		if (sorted.length > 0 && sorted.length <= 6) {
+			for (let mask = 1; mask < 1 << sorted.length; mask++) {
+				generationSets.push(sorted.filter((_generation, index) => (mask & (1 << index)) !== 0));
+			}
+		}
+		for (const state of ["stopped", "resumed"] as const) {
+			for (const stopGenerations of generationSets) {
+				const marker: StoppedHistoryMarker = stopGenerations === undefined ? { state } : { state, stopGenerations };
+				payloads.add(stoppedHistoryMarkerPayload(cwd, sessionId, marker));
+			}
+		}
+	} else {
+		return [];
+	}
+	const results: HostRecoveredReceiptPayload[] = [];
+	const installationSecret = await readExistingHostEvidenceSecret();
+	if (!installationSecret) return results;
+	for (const payload of payloads) {
+		const envelope = hostEvidenceEnvelopeForExistingSecret(installationSecret, domain, payload);
+		if (!envelope) continue;
+		const digest = stopRecoveryDigest(domain, payload, envelope.hostAuth, envelope.hostAuthKeyId);
+		for (const receipt of receipts) {
+			if (receipt.digest !== digest) continue;
+			if (receipt.usableKey) {
+				const expected = stopRecoveryHmac(
+					receipt.usableKey,
+					domain,
+					payload,
+					envelope.hostAuth,
+					envelope.hostAuthKeyId,
+				);
+				if (
+					receipt.hmac.length !== expected.length ||
+					!crypto.timingSafeEqual(Buffer.from(receipt.hmac, "hex"), Buffer.from(expected, "hex"))
+				) {
+					continue;
+				}
+			}
+			let parts: unknown;
+			try {
+				parts = JSON.parse(payload);
+			} catch {
+				continue;
+			}
+			if (
+				!Array.isArray(parts) ||
+				parts.length < 3 ||
+				parts[1] !== markerCwdIdentity(cwd) ||
+				parts[2] !== sessionId
+			) {
+				continue;
+			}
+			results.push({ parts, mtimeMs: receipt.mtimeMs });
+		}
+	}
+	return results;
+}
+
+async function readHostRecoveredReceiptPayloads(
+	domain: string,
+	cwd: string,
+	sessionId: string,
+): Promise<HostRecoveredReceiptPayload[]> {
+	const indexed = await readIndexedHostRecoveredReceiptPayloads(domain, cwd, sessionId);
+	const legacyReceipts = await scanUnindexedLegacyStopRecoveryReceipts(domain);
+	if (legacyReceipts.length === 0) return indexed;
+	const candidates = await collectLegacyStopCandidateValues(cwd, sessionId);
+	const legacy = await readLegacyStopRecoveredReceiptPayloads(domain, cwd, sessionId, legacyReceipts, candidates);
+	return [...indexed, ...legacy];
 }
 
 async function readHostRecoveredHumanMarker(

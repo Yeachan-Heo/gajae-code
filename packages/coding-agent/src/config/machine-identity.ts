@@ -540,6 +540,31 @@ export async function signHostEvidence(
 	return (await signHostEvidenceEnvelope(domain, payload, deps)).hostAuth;
 }
 
+export function hostEvidenceEnvelopeForExistingSecret(
+	installationSecret: string,
+	domain: string,
+	payload: string,
+): HostEvidenceEnvelope | undefined {
+	if (!/^[0-9a-f]{64}$/.test(installationSecret)) return undefined;
+	return {
+		hostAuth: hostEvidenceHmac(installationSecret, domain, payload),
+		hostAuthKeyId: hostEvidenceKeyId(installationSecret),
+	};
+}
+
+/**
+ * Compute the envelope an existing installation key would have signed for a
+ * payload without minting or persisting key material. Used by recovery to
+ * recognize unindexed legacy receipts for one workspace/session identity.
+ */
+export async function readExistingHostEvidenceSecret(deps: MachineIdentityDeps = {}): Promise<string | undefined> {
+	try {
+		return await readExistingInstallationSecret(deps);
+	} catch {
+		return undefined;
+	}
+}
+
 /**
  * Verify host-owned evidence. A signature or key id that does not match the
  * current installation key is invalid. Only a key that cannot be established
