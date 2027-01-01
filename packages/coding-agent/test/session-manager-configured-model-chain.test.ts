@@ -545,4 +545,78 @@ describe("SessionManager configured model chain persistence", () => {
 		},
 		60_000,
 	);
+
+	itPosix(
+		"preserves staged role-selection provenance when compaction splits the bounded replay",
+		async () => {
+			const root = makeTempDir();
+			const cwd = path.join(root, "project");
+			const agentDir = path.join(root, "agent");
+			fs.mkdirSync(cwd, { recursive: true });
+			const storage = new FileSessionStorage();
+			const destination = SessionManager.managedDestination(cwd, agentDir, storage);
+			const imageSelector = "anthropic/claude-opus-5-6";
+			const profileState = {
+				version: 1 as const,
+				preset: "session-a",
+				sessionScoped: true,
+				presetRoles: { defaultSelector: "anthropic/claude-sonnet-4-5", modelRoles: {}, agentModelOverrides: {} },
+				roleOverrides: {
+					modelRoles: { image: imageSelector },
+					agentModelOverrides: {},
+				},
+			};
+
+			const initial = SessionManager.create(cwd, destination, storage);
+			let sessionFile = "";
+			try {
+				initial.appendMessage({ role: "user", content: "before role selection", timestamp: Date.now() });
+				await initial.ensureOnDisk();
+				await initial.flush();
+				const stage = await initial.stageDefaultModelSelection(imageSelector, "off", {
+					appendThinkingLevel: true,
+					appendTemporaryModelChange: false,
+					configuredDefaultChain: [imageSelector],
+					configuredDefaultChainOrigin: "profile-activation",
+					configuredDefaultChainIdentity: "session-a",
+					selectionRole: "image",
+					sessionModelProfileState: profileState,
+				});
+				expect(initial.promoteDefaultModelSelection(stage)).toEqual({ kind: "promoted" });
+				const keptId = initial.appendMessage({
+					role: "user",
+					content: "kept after role selection",
+					timestamp: Date.now(),
+				});
+				initial.appendMessage({ role: "user", content: "kept tail", timestamp: Date.now() });
+				initial.appendCompaction("summary", undefined, keptId, 10_000);
+				initial.setSessionMemoryMode("enabled");
+				sessionFile = initial.getSessionFile() ?? "";
+				expect(sessionFile).not.toBe("");
+			} finally {
+				await initial.close();
+			}
+
+			const cold = await SessionManager.open(sessionFile, destination, storage, "copy-retain", "enabled");
+			let coldContext: SessionContext;
+			try {
+				expect(cold.getSessionMemoryStats().coldRetirementActive).toBe(true);
+				coldContext = cold.buildSessionContext();
+				expect(coldContext.sessionModelProfileState?.roleOverrides.modelRoles.image).toBe(imageSelector);
+			} finally {
+				await cold.close();
+			}
+
+			const eager = await SessionManager.open(sessionFile, destination, storage, "copy-retain", "off");
+			try {
+				expect(eager.buildSessionContext().sessionModelProfileState?.roleOverrides.modelRoles.image).toBe(
+					imageSelector,
+				);
+				expect(eager.buildSessionContext()).toEqual(coldContext);
+			} finally {
+				await eager.close();
+			}
+		},
+		60_000,
+	);
 });

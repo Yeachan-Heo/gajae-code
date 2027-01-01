@@ -33586,7 +33586,10 @@ export class AgentSession {
 			manager.getSessionIdentityGeneration() === startIdentityGeneration &&
 			this.#promptGeneration === startPromptGeneration;
 		if (!isCurrent()) return;
-		const tools = await getImageGenToolsWithRegistry(this.#modelRegistry, this.#effectiveModelRoleSettings());
+		const tools = await getImageGenToolsWithRegistry(this.#modelRegistry, this.#effectiveModelRoleSettings(), {
+			sessionId: this.sessionId,
+			credentialSessionId: this.credentialSessionId,
+		});
 		if (!isCurrent()) return;
 		const resolvable = tools.length > 0;
 		const shouldActivate = resolvable && !this.#explicitEmptyToolSelection;

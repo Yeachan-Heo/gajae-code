@@ -82,6 +82,7 @@ import {
 	validateModelProfileOwnershipMarker,
 } from "../config/model-profile-ownership";
 import * as ps from "../config/model-profile-session-state";
+import { normalizeModelSelectorValue } from "../config/model-selector-value";
 import { EDIT_SNAPSHOT_EXTERNALIZED_NOTICE, editSnapshotReceipt } from "../edit/renderer";
 import type { TtsrInjectionRecord } from "../export/ttsr";
 import {
@@ -1730,6 +1731,12 @@ function providerStateEntryKey(entry: SessionEntry): string | undefined {
 		(entry.customType === MODEL_PROFILE_OWNERSHIP_ENTRY || entry.customType === ps.SESSION_MODEL_PROFILE_STATE_ENTRY)
 	)
 		return `${entry.type}:${entry.customType}`;
+	if (entry.type === "model_change") {
+		// Keep every role's latest model change: a staged role selection needs both its
+		// default model_change and its role model_change when the bounded reducer replays
+		// provider state across a compaction boundary.
+		return `${entry.type}:${entry.role ?? "default"}`;
+	}
 	if (entry.type === "configured_model_chain") {
 		// A staged selection can carry its thinking change on the chain record. Keep
 		// that effort record under its own key so a later chain replacement without
@@ -4063,24 +4070,31 @@ function projectSessionContext(
 			selector => typeof selector === "string" && (selector === model || selector.startsWith(`${model}:`)),
 		);
 	};
+	type PendingRoleSelection = {
+		sawDefaultModelChange: boolean;
+		model?: string;
+		correlationId?: string;
+		baseRoleSelection?: { entries: readonly string[]; state: ps.SessionModelProfileState };
+	};
 	const reconcileModelChangeRoleOverride = (
 		role: string,
 		model: string | undefined,
-		pairedHeadNativeRoleSelection: boolean,
+		pairedRoleSelection: boolean,
 	): void => {
 		if (!sessionModelProfileState) return;
 		const overrides = sessionModelProfileState.roleOverrides;
 		const hasModelRole = Object.hasOwn(overrides.modelRoles, role);
 		const hasAgentRole = Object.hasOwn(overrides.agentModelOverrides, role);
 		if (!hasModelRole && !hasAgentRole) return;
-		// Only a head-native staged role selection carries operation-specific provenance:
-		// its updated state payload lives in the preceding configured default chain and the
-		// role model_change is appended in the same atomic group. An unpaired legacy
-		// model_change (for example a base setModel write interrupted before its
-		// model_selection chain) must retire the saved override even when its model occurs
-		// in a saved ordered selector list.
+		// A staged role selection carries operation-specific provenance: its updated state
+		// payload lives in the preceding configured default chain and the role model_change
+		// is appended in the same atomic group. Head-native writes correlate that pair by id;
+		// completed predecessor-format role cycles are matched by their exact staged chain and
+		// saved role override. An unpaired legacy model_change (for example a base setModel
+		// write interrupted before its model_selection chain) must retire the saved override
+		// even when its model occurs in a saved ordered selector list.
 		if (
-			pairedHeadNativeRoleSelection &&
+			pairedRoleSelection &&
 			model &&
 			(selectorMatchesModelChange(overrides.modelRoles[role], model) ||
 				selectorMatchesModelChange(overrides.agentModelOverrides[role], model))
@@ -4088,6 +4102,26 @@ function projectSessionContext(
 			return;
 		if (hasModelRole) delete overrides.modelRoles[role];
 		if (hasAgentRole) delete overrides.agentModelOverrides[role];
+	};
+	const baseStagedRoleSelectionMatchesOverride = (
+		pending: PendingRoleSelection,
+		role: string,
+		model: string | undefined,
+	): boolean => {
+		const staged = pending.baseRoleSelection;
+		if (!staged || !model) return false;
+		const stagedEntries = normalizeModelSelectorValue(staged.entries);
+		if (stagedEntries.length === 0) return false;
+		const overrides = staged.state.roleOverrides;
+		const candidates = [overrides.modelRoles[role], overrides.agentModelOverrides[role]].filter(
+			value => value !== undefined && value !== null,
+		);
+		if (candidates.length === 0) return false;
+		return candidates.every(
+			value =>
+				util.isDeepStrictEqual(normalizeModelSelectorValue(value), stagedEntries) &&
+				selectorMatchesModelChange(value, model),
+		);
 	};
 
 	let compaction: CompactionEntry | null = null;
@@ -4113,19 +4147,20 @@ function projectSessionContext(
 	// inference into `models.default`. This flag never feeds `getLastModelChangeRole`,
 	// which is keyed solely on the nearest `model_change` entry (R1).
 	let hasExplicitDefaultModel = false;
-	// A head-native staged role selection writes its updated profile state into a
-	// configured default chain and then appends [optional thinking, default
-	// model_change, role model_change] in one atomic group. The chain and role
-	// model_change share an operation-specific correlation id so an adjacent
-	// same-model legacy model_change cannot inherit that provenance.
-	let headNativeRoleSelection: { sawDefaultModelChange: boolean; model?: string; correlationId: string } | undefined;
+	// A staged role selection writes its updated profile state into a configured
+	// default chain and then appends [optional thinking, default model_change, role
+	// model_change] in one atomic group. Head-native writes share an
+	// operation-specific correlation id so an adjacent same-model legacy
+	// model_change cannot inherit that provenance. Completed predecessor-format
+	// role cycles have no id and are recognized by their exact staged chain/state.
+	let stagedRoleSelection: PendingRoleSelection | undefined;
 
 	for (const entry of path) {
-		const pendingRoleSelection = headNativeRoleSelection;
-		headNativeRoleSelection = undefined;
+		const pendingRoleSelection = stagedRoleSelection;
+		stagedRoleSelection = undefined;
 		if (entry.type === "thinking_level_change") {
 			if (pendingRoleSelection && !pendingRoleSelection.sawDefaultModelChange)
-				headNativeRoleSelection = pendingRoleSelection;
+				stagedRoleSelection = pendingRoleSelection;
 			thinkingLevel = entry.thinkingLevel ?? "off";
 		} else if (entry.type === "model_change") {
 			const role = entry.role ?? "default";
@@ -4136,10 +4171,10 @@ function projectSessionContext(
 				!entry.cleared &&
 				entry.model
 			)
-				headNativeRoleSelection = {
+				stagedRoleSelection = {
+					...pendingRoleSelection,
 					sawDefaultModelChange: true,
 					model: entry.model,
-					correlationId: pendingRoleSelection.correlationId,
 				};
 			if (entry.cleared) {
 				delete models[role];
@@ -4149,13 +4184,24 @@ function projectSessionContext(
 				if (role === "default") hasExplicitDefaultModel = true;
 			}
 			if (role !== "default") {
-				const pairedHeadNativeRoleSelection =
+				const pairedCorrelatedRoleSelection =
 					pendingRoleSelection?.sawDefaultModelChange === true &&
 					pendingRoleSelection.correlationId !== undefined &&
 					entry.roleSelectionCorrelationId === pendingRoleSelection.correlationId &&
 					!entry.cleared &&
 					pendingRoleSelection.model === entry.model;
-				reconcileModelChangeRoleOverride(role, entry.model, pairedHeadNativeRoleSelection);
+				const pairedBaseRoleSelection =
+					pendingRoleSelection?.sawDefaultModelChange === true &&
+					pendingRoleSelection.correlationId === undefined &&
+					entry.roleSelectionCorrelationId === undefined &&
+					!entry.cleared &&
+					pendingRoleSelection.model === entry.model &&
+					baseStagedRoleSelectionMatchesOverride(pendingRoleSelection, role, entry.model);
+				reconcileModelChangeRoleOverride(
+					role,
+					entry.model,
+					pairedCorrelatedRoleSelection || pairedBaseRoleSelection,
+				);
 			}
 		} else if (entry.type === "configured_model_chain") {
 			const selectionThinkingLevel = configuredModelChainSelectionThinkingLevel(entry);
@@ -4172,15 +4218,18 @@ function projectSessionContext(
 					const validated = ps.validateSessionModelProfileState(configuredChain.sessionModelProfileState);
 					if (validated) {
 						sessionModelProfileState = validated;
-						if (
-							configuredChain.role === "default" &&
-							configuredChain.origin === "profile-activation" &&
-							configuredChain.roleSelectionCorrelationId !== undefined
-						)
-							headNativeRoleSelection = {
-								sawDefaultModelChange: false,
-								correlationId: configuredChain.roleSelectionCorrelationId,
-							};
+						if (configuredChain.role === "default" && configuredChain.origin === "profile-activation") {
+							if (configuredChain.roleSelectionCorrelationId !== undefined)
+								stagedRoleSelection = {
+									sawDefaultModelChange: false,
+									correlationId: configuredChain.roleSelectionCorrelationId,
+								};
+							else if (configuredChain.sessionModelProfileState !== null)
+								stagedRoleSelection = {
+									sawDefaultModelChange: false,
+									baseRoleSelection: { entries: configuredChain.entries, state: validated },
+								};
+						}
 					} else {
 						logger.warn("Ignored unreadable embedded session_model_profile_state chain payload", {
 							entryId: entry.id,

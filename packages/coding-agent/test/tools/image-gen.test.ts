@@ -1501,6 +1501,20 @@ describe("imageGenTool modelRoles.image resolution", () => {
 		expect(tools).toHaveLength(0);
 	});
 
+	it("resolves the image role model through the supplied session credential scope", async () => {
+		const getAvailable = vi.fn((sessionId?: string) =>
+			sessionId === "image-credential-scope" ? [OPENAI_MODEL] : [],
+		);
+		const modelRegistry = makeMockRegistry({ getAvailable } as Partial<ModelRegistry>, []);
+		const settings = makeMockSettings("openai/gpt-5.5");
+		const tools = await getImageGenToolsWithRegistry(modelRegistry, settings, {
+			sessionId: "logical-session",
+			credentialSessionId: "image-credential-scope",
+		});
+		expect(tools).toHaveLength(1);
+		expect(getAvailable).toHaveBeenCalledWith("image-credential-scope");
+	});
+
 	it("errors at execute time when no image role model is set", async () => {
 		const ctx: CustomToolContext = {
 			sessionManager: {

@@ -148,7 +148,7 @@ describe("session-owned model profile state", () => {
 		mpreset?: string,
 		startupModel?: Model,
 		registry: ModelRegistry = modelRegistry,
-		options?: { toolNames?: string[] },
+		options?: { toolNames?: string[]; credentialSessionId?: string },
 	) {
 		const manager = file ? await SessionManager.open(file) : SessionManager.create(tempDir.path(), tempDir.path());
 		const created = await createAgentSession({
@@ -158,6 +158,7 @@ describe("session-owned model profile state", () => {
 			modelRegistry: registry,
 			settings,
 			...(startupModel ? { model: startupModel } : {}),
+			...(options?.credentialSessionId ? { credentialSessionId: options.credentialSessionId } : {}),
 			sessionManager: manager,
 			agentId: `profile-resume-${crypto.randomUUID()}`,
 			agentRegistry: new AgentRegistry(),
@@ -3888,6 +3889,83 @@ describe("session-owned model profile state", () => {
 			expect(session.resolveConfiguredDefaultModel()).toBeUndefined();
 		} finally {
 			await session.dispose();
+			await settings.close();
+		}
+	});
+
+	it("registers generate_image when the restored IMAGE role resolves only through the session credential scope", async () => {
+		const saved = await createSavedSession("session-a");
+		let resumed: AgentSession | undefined;
+		const settings = isolatedSettings();
+		const credentialSessionId = `image-scope-${crypto.randomUUID()}`;
+		const sonnet = resolveModel("claude-sonnet-4-5");
+		const imageModel = resolveModel("claude-sonnet-4-6");
+		const opus = resolveModel("claude-opus-5-6");
+		const availability = vi
+			.spyOn(modelRegistry, "getAvailable")
+			.mockImplementation((sessionId?: string) =>
+				sessionId === credentialSessionId ? [sonnet, imageModel, opus] : [sonnet, opus],
+			);
+		try {
+			const selectedImage = "anthropic/claude-sonnet-4-6";
+			expect(saved.session.setSessionModelRoleAssignments(new Map([["image", selectedImage]]))).toBe(true);
+			await saveFile(saved.session);
+			await saved.session.dispose();
+			resumed = await cold(settings, saved.file, undefined, undefined, modelRegistry, {
+				toolNames: ["read"],
+				credentialSessionId,
+			});
+			expect(resumed.credentialSessionId).toBe(credentialSessionId);
+			expect(resumed.getEffectiveModelRole("image")).toBe(selectedImage);
+			expect(resumed.resolveRoleModel("image")?.id).toBe("claude-sonnet-4-6");
+			expect(resumed.agent.state.tools.some(tool => tool.name === "generate_image")).toBe(true);
+			expect(resumed.getActiveToolNames()).toContain("generate_image");
+		} finally {
+			availability.mockRestore();
+			await resumed?.dispose();
+			await saved.session.dispose();
+			await saved.settings.close();
+			await settings.close();
+		}
+	});
+
+	it("preserves a completed base-format staged session role cycle on cold resume", async () => {
+		const saved = await createSavedSession("session-a");
+		let resumed: AgentSession | undefined;
+		const settings = isolatedSettings();
+		try {
+			const selectedImage = "anthropic/claude-opus-5-6";
+			settings.set("modelRoles", { image: "anthropic/claude-sonnet-4-5" });
+			saved.settings.set("modelRoles", { image: "anthropic/claude-sonnet-4-5" });
+			expect(saved.session.setSessionModelRoleAssignments(new Map([["image", selectedImage]]))).toBe(true);
+			const baseState = saved.session.sessionManager.buildSessionContext().sessionModelProfileState;
+			if (!baseState) throw new Error("Expected saved session profile state");
+			// Base producer completed role-cycle writes state-bearing chain plus default/role
+			// model_change entries without correlation ids.
+			saved.session.sessionManager.appendConfiguredModelChain({
+				role: "default",
+				entries: [selectedImage],
+				origin: "profile-activation",
+				identity: "session-a",
+				explicitHead: true,
+				cleared: false,
+				sessionModelProfileState: baseState,
+			});
+			saved.session.sessionManager.appendThinkingLevelChange(ThinkingLevel.Off);
+			saved.session.sessionManager.appendModelChange(selectedImage, "default");
+			saved.session.sessionManager.appendModelChange(selectedImage, "image");
+			await saveFile(saved.session);
+			const context = saved.session.sessionManager.buildSessionContext();
+			expect(context.sessionModelProfileState?.roleOverrides.modelRoles.image).toBe(selectedImage);
+			await saved.session.dispose();
+			resumed = await cold(settings, saved.file, undefined, undefined, modelRegistry, { toolNames: ["read"] });
+			expect(resumed.getEffectiveModelRole("image")).toBe(selectedImage);
+			expect(resumed.resolveRoleModel("image")?.id).toBe("claude-opus-5-6");
+			expect(resumed.getActiveToolNames()).toContain("generate_image");
+		} finally {
+			await resumed?.dispose();
+			await saved.session.dispose();
+			await saved.settings.close();
 			await settings.close();
 		}
 	});

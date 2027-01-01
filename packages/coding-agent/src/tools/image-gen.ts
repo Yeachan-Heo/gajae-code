@@ -2011,8 +2011,9 @@ export async function getImageGenTools(
 export async function getImageGenToolsWithRegistry(
 	modelRegistry: ModelRegistry,
 	settings: ModelRoleSettings,
+	options?: { sessionId?: string; credentialSessionId?: string },
 ): Promise<Array<CustomTool<typeof imageGenSchema, ImageGenToolDetails>>> {
-	const imageModel = resolveImageRoleModel(settings, modelRegistry);
+	const imageModel = resolveImageRoleModel(settings, modelRegistry, options);
 	if (!imageModel) return [];
 	return [imageGenTool];
 }
