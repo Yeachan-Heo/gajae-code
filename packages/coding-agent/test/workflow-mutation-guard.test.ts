@@ -4622,4 +4622,22 @@ describe("unresolved bash mutation guard", () => {
 		const redirected = await decideBash(cwd, `python3 -c 'import sys; sys.stdout.write("x")' > .gjc/state/test.json`);
 		expect(redirected.blocked).toBe(true);
 	});
+
+	it("blocks Python stdout reassignment through an aliased sys module or ZipFile target", async () => {
+		const cwd = await makeTempRoot();
+		const runtimeState = sessionRuntimeStatePath(cwd, "session-b");
+		await fs.mkdir(path.dirname(runtimeState), { recursive: true });
+		const persisted = '{"version":1,"status":"idle"}\n';
+		await Bun.write(runtimeState, persisted);
+		const target = path.relative(cwd, runtimeState);
+		for (const command of [
+			`python3 -c 'import sys, zipfile; stream=sys; stream.stdout=zipfile.ZipFile(${JSON.stringify(target)},"w"); sys.stdout.write("x")'`,
+			`python3 -c 'import sys as stream, zipfile; stream.stdout=zipfile.ZipFile(${JSON.stringify(target)},"w"); sys.stdout.write("x")'`,
+			`python3 -c 'import sys, zipfile; out=sys.stdout; out.write=zipfile.ZipFile(${JSON.stringify(target)},"w").write; sys.stdout.write("x")'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+		}
+		expect(await Bun.file(runtimeState).text()).toBe(persisted);
+	});
 });

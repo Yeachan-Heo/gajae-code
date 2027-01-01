@@ -3228,6 +3228,54 @@ function isEvalBridgeToolCall(script: string, index: number): boolean {
 	return /(?:^|[^\w$.])\(?\s*tool\s*\)?\s*\.\s*$/.test(script.slice(0, index));
 }
 
+/**
+ * A Python stdout/stderr write is only read-only while the stream binding is
+ * unmistakably the literal `sys.stdout`/`sys.stderr` call. An aliased or
+ * rebound `sys` module (`stream = sys; stream.stdout = ZipFile(...)`) can
+ * replace the stream, and aliasing the stream lets a later `.write = ...`
+ * replace the method. Strip strings/comments, preserve stream-key literals,
+ * and fail closed on any stream-targeted mutation or `sys` rebinding.
+ */
+function pythonOutputStreamProvenanceCompromised(script: string, depth = 0): boolean {
+	if (depth > 8) return true;
+	let code = "";
+	for (let index = 0; index < script.length; ) {
+		const isFString =
+			(script[index] === "'" || script[index] === '"') &&
+			/(?:^|[^\w])(?:[rR]?[fF]|[fF][rR])$/.test(script.slice(Math.max(0, index - 3), index));
+		const fString = isFString ? pythonFStringExecutableCode(script, index) : undefined;
+		if (fString) {
+			if (pythonOutputStreamProvenanceCompromised(fString.code, depth + 1)) return true;
+			code += ";";
+			index = fString.end;
+			continue;
+		}
+		const next = skipNoise(script, index, "py");
+		if (next !== index) {
+			const skipped = script.slice(index, next);
+			code += /^(['"])(?:stdout|stderr|write)\1$/.test(skipped) ? skipped : skipped.replace(/[^\n]/g, " ");
+			index = next;
+			continue;
+		}
+		code += script[index];
+		index++;
+	}
+	code = code.replace(/\\\r?\n/g, " ");
+
+	const assignment = "(?:\\*\\*=|\\/\\/=|>>=|<<=|:=|[+\\-*\\/%&|^@]?=(?!=|>))";
+	const streamAssignment = new RegExp(
+		`(?:\\.\\s*(?:stdout|stderr|write)(?![\\w$])|\\[\\s*["'](?:stdout|stderr|write)["']\\s*\\])(?:\\s*(?:\\.\\s*[A-Za-z_]\\w*|\\[[^\\]\\n]*\\]))*\\s*${assignment}`,
+	);
+	const sysRebinding = new RegExp(`(?:^|[^\\w.])sys\\s*(?::[^=\\n]+)?${assignment}`);
+	return (
+		streamAssignment.test(code) ||
+		sysRebinding.test(code) ||
+		/(?:^|[^\w])(?:setattr|delattr|__setattr__|__delattr__)\s*\(/.test(code) ||
+		/(?:^|[^\w])del\s+[^;\n]*(?:\.\s*(?:stdout|stderr|write)\b|\bsys\b)/.test(code) ||
+		/\b(?:import|from)\s+[^\n]*\bas\s+sys\b/.test(code)
+	);
+}
+
 function interpreterCodeContainsWriteApi(
 	script: string,
 	language: "py" | "js" | "ruby" | "perl",
@@ -3237,7 +3285,9 @@ function interpreterCodeContainsWriteApi(
 	// Reflective mutation of a stream object defeats the stdout/stderr write
 	// exemption: the method that runs may write to a file. Fail closed instead.
 	const streamMutated =
-		INTERPRETER_OUTPUT_METHOD_ASSIGNMENT_RE.test(script) || INTERPRETER_OUTPUT_STREAM_MUTATION_RE.test(script);
+		INTERPRETER_OUTPUT_METHOD_ASSIGNMENT_RE.test(script) ||
+		INTERPRETER_OUTPUT_STREAM_MUTATION_RE.test(script) ||
+		(language === "py" && pythonOutputStreamProvenanceCompromised(script));
 	let index = 0;
 	while (index < script.length) {
 		if (language === "js" && script[index] === "`") {
@@ -5556,6 +5606,11 @@ function collectPythonFileImportAliases(code: string): PythonFileImportAliases {
 
 /** Calls inside strings or comments are skipped. A non-literal write path fails closed. */
 function scanInterpreterWrites(code: string, language: "py" | "js", targets: ExtractedTargets): void {
+	if (language === "py" && pythonOutputStreamProvenanceCompromised(code)) {
+		targets.explicitMutation = true;
+		targets.unknown = true;
+		return;
+	}
 	let index = 0;
 	const recognizedPathMethodIndexes = new Set<number>();
 	const pythonAliases = language === "py" ? collectPythonFileImportAliases(code) : undefined;
