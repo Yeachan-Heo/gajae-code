@@ -33610,8 +33610,7 @@ export class AgentSession {
 			}
 		}
 		const ownedRegisteredImageTool =
-			this.#ownedImageGenTool &&
-			this.#toolRegistry.get(this.#ownedImageGenTool.name) === this.#ownedImageGenTool
+			this.#ownedImageGenTool && this.#toolRegistry.get(this.#ownedImageGenTool.name) === this.#ownedImageGenTool
 				? this.#ownedImageGenTool
 				: undefined;
 		const activeToolNames = this.getActiveToolNames();
@@ -33623,8 +33622,7 @@ export class AgentSession {
 						: []),
 				]
 			: activeToolNames.filter(
-					name =>
-						!ownedRegisteredImageTool || name.toLowerCase() !== ownedRegisteredImageTool.name.toLowerCase(),
+					name => !ownedRegisteredImageTool || name.toLowerCase() !== ownedRegisteredImageTool.name.toLowerCase(),
 				);
 		const desiredChanged =
 			nextActiveToolNames.length !== activeToolNames.length ||
