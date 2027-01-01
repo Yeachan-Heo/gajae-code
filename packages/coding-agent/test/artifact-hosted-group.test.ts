@@ -462,6 +462,8 @@ describe.skipIf(process.platform !== "linux")("hosted artifact attempts", () => 
 		expect(hostCount(reopened)).toBe(4);
 		expect(counters(reopened)).toEqual([4, 4]);
 		expect(open).toHaveBeenCalledWith(fixture.dirs.host);
-		expect(reap).toHaveBeenCalledWith(fixture.dirs.host);
+		// Cold reconciliation feeds the reaper its prelisted names instead of
+		// listing the root a second time from the asynchronous cleanup path.
+		expect(reap).not.toHaveBeenCalledWith(fixture.dirs.host);
 	});
 });
