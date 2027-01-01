@@ -38,6 +38,7 @@ import type { PlanModeState } from "../plan-mode/state";
 import planModeSubagentPrompt from "../prompts/system/plan-mode-subagent.md" with { type: "text" };
 import taskSummaryTemplate from "../prompts/tools/task-summary.md" with { type: "text" };
 import type { ForkContextSeed } from "../session/agent-session";
+import { wrapUntrustedContent } from "../session/messages";
 import { splitSelectorThinkingSuffix } from "../thinking";
 import { captureToolArtifactOwner } from "../tools/artifact-owner";
 import { formatBytes, formatDuration } from "../tools/render-utils";
@@ -384,6 +385,14 @@ const SAFE_BRANCH_CLEANUP_REASONS: ReadonlySet<string> = new Set([
 
 function safeBranchCleanupReason(reason: string): string {
 	return SAFE_BRANCH_CLEANUP_REASONS.has(reason) ? reason : "branch ref cleanup failed";
+}
+
+function frameMergeDiagnostics(diagnostics: readonly string[]): string {
+	const combined = diagnostics
+		.map(entry => entry.trim())
+		.filter(Boolean)
+		.join("\n");
+	return combined ? `\n\n${wrapUntrustedContent(combined)}` : "";
 }
 
 function isOwnershipLossError(error: unknown): boolean {
@@ -2449,7 +2458,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const progressMap = new Map<number, AgentProgress>();
 		const isolatedPatchBytes = new Map<string, Buffer>();
 		const branchCommits = new Map<string, string>();
-		const branchWorktreeCleanupFailures: string[] = [];
+		const branchWorktreeCleanupFailures: Array<{ taskId: string; cleanupFailure: string }> = [];
 
 		// Update callback
 		const emitProgress = () => {
@@ -3077,7 +3086,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 								signal,
 							);
 							if (commitResult?.cleanupFailure) {
-								branchWorktreeCleanupFailures.push(`${task.id}: ${commitResult.cleanupFailure}`);
+								branchWorktreeCleanupFailures.push({
+									taskId: task.id,
+									cleanupFailure: commitResult.cleanupFailure,
+								});
 							}
 							if (commitResult?.branchName) {
 								if (commitResult.commitSha) branchCommits.set(commitResult.branchName, commitResult.commitSha);
@@ -3291,7 +3303,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 								.filter((error): error is string => Boolean(error));
 							mergeSummary =
 								branchErrors.length > 0
-									? `\n\n<system-notification>No branches were applied. ${branchErrors.join("; ")}</system-notification>`
+									? `\n\n<system-notification>No branches were applied.</system-notification>${frameMergeDiagnostics([`Branch error diagnostics:\n${branchErrors.join("; ")}`])}`
 									: "\n\nNo changes to apply.";
 						} else {
 							this.#assertOwner();
@@ -3337,12 +3349,17 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 								};
 							}
 							const stashCleanupFailure = mergeResult.stashRestore?.cleanupFailure;
+							const preservedStash = mergeResult.stashPreserved;
+							const mergeDiagnostics: string[] = [];
 							const preservedPart =
-								mergeResult.stashPreserved && !restoreConflict
+								preservedStash && !restoreConflict
 									? stashCleanupFailure
-										? `\n\nStash entry preserved: ${mergeResult.stashPreserved.oid} (${mergeResult.stashPreserved.message}). The stash was already applied, but cleanup was not confirmed: ${stashCleanupFailure}. Do not re-apply this entry; verify this exact OID in the stash list and remove it manually only after verifying the restored changes.`
-										: `\n\nStash entry preserved: ${mergeResult.stashPreserved.oid} (${mergeResult.stashPreserved.message}). Verify this exact OID in the stash list; remove it manually only after verifying the restored changes.`
+										? `\n\nStash entry preserved: ${preservedStash.oid} (${preservedStash.message}). The stash was already applied, but cleanup was not confirmed. Do not re-apply this entry; verify this exact OID in the stash list and remove it manually only after verifying the restored changes.`
+										: `\n\nStash entry preserved: ${preservedStash.oid} (${preservedStash.message}). Verify this exact OID in the stash list; remove it manually only after verifying the restored changes.`
 									: "";
+							if (preservedStash && !restoreConflict && stashCleanupFailure) {
+								mergeDiagnostics.push(`Stash cleanup diagnostics:\n${stashCleanupFailure}`);
+							}
 							const mergedBranchNames = new Set(
 								mergeResult.merged.filter(branchName => !mergeResult.failed.includes(branchName)),
 							);
@@ -3358,7 +3375,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 								mergeSummary =
 									(hadAnyChanges
 										? `\n\nMerged ${mergeResult.merged.length} branch${mergeResult.merged.length === 1 ? "" : "es"}: ${mergeResult.merged.join(", ")}`
-										: "\n\nNo changes to apply.") + preservedPart;
+										: "\n\nNo changes to apply.") +
+									preservedPart +
+									frameMergeDiagnostics(mergeDiagnostics);
 							} else {
 								const summaryLines: string[] = [
 									mergeResult.failed.length === 0 && !mergeResult.conflict
@@ -3371,9 +3390,33 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 								if (mergeResult.failed.length > 0) {
 									summaryLines.push(`Failed: ${mergeResult.failed.join(", ")}.`);
 								}
-								if (mergeResult.conflict) summaryLines.push(`Conflict: ${mergeResult.conflict}`);
+								if (mergeResult.conflict) {
+									if (mergeResult.stashUnverified) {
+										summaryLines.push(
+											"Conflict: stash push did not complete cleanly; no task branches were cherry-picked.",
+										);
+										const oid = mergeResult.stashUnverified.oid
+											? `; stash OID: ${mergeResult.stashUnverified.oid}`
+											: "";
+										summaryLines.push(`Recovery marker: ${mergeResult.stashUnverified.marker}${oid}.`);
+									} else {
+										summaryLines.push(
+											"Conflict: task branch application did not complete cleanly. Inspect the worktree and resolve conflicts before retrying.",
+										);
+									}
+									mergeDiagnostics.push(`Merge conflict diagnostics:\n${mergeResult.conflict}`);
+								}
 								if (restoreConflict) {
-									summaryLines.push(`Stash restore conflict: ${restoreConflict}`);
+									const preserved = mergeResult.stashPreserved ?? mergeResult.stashRestore?.preserved;
+									const stashRef = preserved
+										? `${preserved.oid} (${preserved.message})`
+										: "the preserved stash entry";
+									summaryLines.push(
+										`Stash restore conflict: restoration was not confirmed; changes may be partially applied. Your saved changes remain in stash ${stashRef}. Inspect \`git status\` and the index, verify this exact OID in the stash list, and resolve conflicts before retrying. Do not blindly re-apply the stash.`,
+									);
+									if (!mergeResult.conflict?.includes(restoreConflict)) {
+										mergeDiagnostics.push(`Stash restore diagnostics:\n${restoreConflict}`);
+									}
 								}
 								const skippedNestedTaskIds = restoreConflict
 									? results
@@ -3394,7 +3437,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 								if (mergeResult.failed.length > 0) {
 									summaryLines.push("Unmerged branches remain for manual resolution.");
 								}
-								mergeSummary = `\n\n<system-notification>${summaryLines.join("\n")}${preservedPart}</system-notification>`;
+								mergeSummary = `\n\n<system-notification>${summaryLines.join("\n")}${preservedPart}</system-notification>${frameMergeDiagnostics(mergeDiagnostics)}`;
 							}
 						}
 
@@ -3464,7 +3507,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 											reason: safeBranchCleanupReason(entry.reason),
 										})),
 								];
-								const refs = remaining.map(entry => `${entry.branchName} (${entry.reason})`).join(", ");
+								const refs = remaining
+									.map(entry => `${entry.branchName} (${safeBranchCleanupReason(entry.reason)})`)
+									.join(", ");
 								mergeSummary += `\n\n<system-notification>Applied task branches remain in the repository because cleanup did not remove them: ${refs}.</system-notification>`;
 							} else if (cleanupError) {
 								if (safeEffectReceipt.publishedBranches?.length) {
@@ -3472,11 +3517,14 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 										entry.reason ? entry : { ...entry, reason: "branch ref cleanup failed" },
 									);
 								}
-								mergeSummary += `\n\n<system-notification>Applied task branches were persisted but temporary branch cleanup failed: ${cleanupError}. Remaining temporary branch refs may require manual removal.</system-notification>`;
+								mergeSummary += `\n\n<system-notification>Applied task branches were persisted but temporary branch cleanup failed. Remaining temporary branch refs may require manual removal.</system-notification>${frameMergeDiagnostics([`Branch cleanup diagnostics:\n${cleanupError}`])}`;
 							}
 						}
 						if (branchWorktreeCleanupFailures.length > 0) {
-							mergeSummary += `\n\n<system-notification>Temporary task branch worktree cleanup failed after branch publication: ${branchWorktreeCleanupFailures.join("; ")}.</system-notification>`;
+							const taskIds = branchWorktreeCleanupFailures.map(entry => entry.taskId).join(", ");
+							mergeSummary += `\n\n<system-notification>Temporary task branch worktree cleanup failed after branch publication for: ${taskIds}.</system-notification>${frameMergeDiagnostics(
+								branchWorktreeCleanupFailures.map(entry => `${entry.taskId}: ${entry.cleanupFailure}`),
+							)}`;
 						}
 					} else {
 						// Patch mode: combine and apply only successful task patches. Failed/interrupted patches remain recovery-only.
@@ -3627,7 +3675,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 							setRecoveryAvailable(result);
 						}
 					}
-					mergeSummary = `\n\n<system-notification>Merge phase failed: ${msg}\nTask outputs are preserved. Check the worktree for partially applied changes before retrying.</system-notification>`;
+					mergeSummary = `\n\n<system-notification>Merge phase failed. Task outputs are preserved. Check the worktree for partially applied changes before retrying.</system-notification>${frameMergeDiagnostics([`Merge phase diagnostics:\n${msg}`])}`;
 				}
 			}
 
