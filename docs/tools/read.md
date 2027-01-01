@@ -246,8 +246,8 @@ Notes: ...
 
 ---
 ```
-- URL truncation keeps the `URL:`/`Content-Type:`/`Method:` (and `Notes:`) preamble intact for plain URL reads and non-bounded single-range reads. `head` retains the historical whole-output byte accounting; explicit `last`/`both` apply the 300-line / 50 KiB cap to the body only and then reattach the preamble. Bounded raw single-range selectors return only their selected lines, and URL multi-range selectors return only their selected blocks, without the preamble.
-- URL truncation metadata (`totalLines` / `totalBytes` and shown counts) describes the body window, not the preamble. The preamble offset is recorded when the output is built; artifact rehydration stores a separate wrapped-coordinate offset so delimiter text is never rediscovered from content.
+- URL truncation keeps the `URL:`/`Content-Type:`/`Method:` (and `Notes:`) preamble intact for plain URL reads and non-bounded single-range reads. `head` retains the historical whole-output byte accounting; explicit `last`/`both` apply the 300-line / 50 KiB cap to the body only and then reattach the preamble. Bounded raw single-range selectors return only their selected lines. URL multi-range selectors select line coordinates against the cached URL output (including its header preamble when present) and return only their selected blocks without automatically reattaching the preamble.
+- For plain and single-range URL reads, URL truncation metadata (`totalLines` / `totalBytes` and shown counts) describes the body window, not the preamble. For URL multi-range reads, metadata describes the selected cached-output line coordinates, including the preamble when selected. The preamble offset is recorded when the output is built; artifact rehydration stores a separate wrapped-coordinate offset so delimiter text is never rediscovered from content.
 
 - `method` records the winning path (`json`, `feed`, `text`, `alternate-markdown`, `md-suffix`, `content-negotiation`, `image`, `markit`, `llms.txt`, `raw`, `raw-html`, etc.).
 - URL reads may return an inline image block when the fetched resource is a supported image and survives resizing.

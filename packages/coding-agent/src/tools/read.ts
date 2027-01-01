@@ -3663,6 +3663,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						entityLabel: "converted document",
 						raw: isRawSelector(parsed),
 						truncationDirection: direction,
+						rereadBypassesByteCap: true,
 					});
 				}
 				const { offset, limit } = selToOffsetLimit(parsed);

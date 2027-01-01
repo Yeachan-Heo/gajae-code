@@ -211,6 +211,26 @@ describe("read raw line ranges", () => {
 		}
 	});
 
+	it("uses full-block reread disclosure for partial converted multi-range blocks", async () => {
+		const pdf = path.join(tmpDir, "partial.pdf");
+		await fsp.writeFile(pdf, "placeholder");
+		const convertFileSpy = vi.spyOn(markit, "convertFileWithMarkit").mockResolvedValue({
+			ok: true,
+			content: ["small", "B".repeat(100_000), "middle", "end"].join("\n"),
+		});
+		try {
+			const result = await new ReadTool(createSession(tmpDir)).execute("document-partial", {
+				path: `${pdf}:1-2,4-4:raw`,
+				truncation: "both",
+			});
+			const text = textOf(result);
+			expect(text).toContain("for the full block");
+			expect(text).not.toContain("partial line remains byte-capped");
+		} finally {
+			convertFileSpy.mockRestore();
+		}
+	});
+
 	it("returns exact bounded raw lines for internal URLs", async () => {
 		const lines = numbered(20);
 		const router = InternalUrlRouter.instance();
