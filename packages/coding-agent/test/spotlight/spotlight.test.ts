@@ -22,6 +22,7 @@ import {
 	SessionManager,
 } from "../../src/session/session-manager";
 import { HttpSpotlightScorer, MAX_SPOTLIGHT_RESPONSE_BYTES } from "../../src/spotlight/client";
+import * as spotlightConfig from "../../src/spotlight/config";
 import {
 	createSpotlightScorer,
 	resolveSpotlightConfig,
@@ -30,7 +31,6 @@ import {
 	SPOTLIGHT_TIMEOUT_MAX_MS,
 	spotlightTriggerBytes,
 } from "../../src/spotlight/config";
-import * as spotlightConfig from "../../src/spotlight/config";
 import { buildSpotlightCallContext } from "../../src/spotlight/context";
 import {
 	SPOTLIGHT_BASH_WINDOW_BUDGET,
