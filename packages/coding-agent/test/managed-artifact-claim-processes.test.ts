@@ -36,28 +36,31 @@ async function bounded<T>(promise: Promise<T>, label: string, ms = 8_000): Promi
 }
 
 it.skipIf(process.platform === "win32")(
-	"refreshes again when another process claims the next 63 IDs after the first refresh",
+	"refreshes again when another process claims the next 63 IDs after a peer block",
 	async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-claim-refresh-"));
 		const store = new ManagedSessionDescendantStore(managedDirectoryRoot(root), path.join(root, "artifacts"));
 		try {
 			const manager = new ArtifactManager(store);
 			expect((await manager.allocatePath("bash")).id).toBe("0");
-			for (const id of [1, 400]) await store.publishNoReplace(`.artifact-id-${id}`, new Uint8Array());
+			store.ensureDirectory();
+			for (let id = 1; id <= 40; id++) {
+				await fs.writeFile(path.join(store.dir, `.artifact-id-${id}`), "", { flag: "wx", mode: 0o600 });
+			}
 			const publish = store.publishNoReplace.bind(store);
 			const claims: string[] = [];
 			store.publishNoReplace = async (name, bytes) => {
 				if (name.startsWith(".artifact-id-")) claims.push(name);
-				// The jump from 1 to 401 proves the first scan has completed. Hold that
-				// candidate until the peer has consumed the entire remaining retry budget.
-				if (name === ".artifact-id-401") {
+				// The jump from 1 to 41 proves the scan has completed. Hold that
+				// candidate until the peer has consumed the remaining retry budget.
+				if (name === ".artifact-id-41") {
 					const peer = Bun.spawnSync(
 						[
 							process.execPath,
 							"--no-env-file",
 							"-e",
 							`import * as fs from "node:fs/promises";
-							for (let id = 401; id <= 463; id++) {
+							for (let id = 41; id <= 103; id++) {
 								await fs.writeFile(".artifact-id-" + id, "", { flag: "wx", mode: 0o600 });
 							}`,
 						],
@@ -68,9 +71,10 @@ it.skipIf(process.platform === "win32")(
 				return publish(name, bytes);
 			};
 			const id = await manager.save("after peer", "bash");
-			expect(claims.slice(0, 2)).toEqual([".artifact-id-1", ".artifact-id-401"]);
+			expect(claims[0]).toBe(".artifact-id-1");
+			expect(claims).toContain(".artifact-id-41");
 			expect(claims.length).toBeLessThanOrEqual(64);
-			expect(id).toBe("464");
+			expect(id).toBe("104");
 			expect(await manager.readRange(id)).toBe("after peer");
 		} finally {
 			store.close();

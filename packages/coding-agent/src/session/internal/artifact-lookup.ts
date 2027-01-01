@@ -170,99 +170,89 @@ export interface ArtifactLookupAccess<T> {
 	hasLegacyState(): boolean;
 	rootStampChanged(): boolean;
 	orphanStampChanged(): boolean;
-	discard(result: T): void;
 }
 
 const AMBIGUOUS = (id: string) => new Error(`artifact://${id} ambiguous id`);
+const UNSTABLE = new Error("artifact_lookup_state_unstable");
 /**
- * Resolve one numeric artifact ID against a named claim and the shared legacy
- * cold-pass map. Named claims verify directly without listing the root; empty
- * claims consult the cold map and re-list when the root listing stamp changed.
+ * Resolve one numeric artifact ID against its claim and the shared cold-pass
+ * map. A named claim names its payload directly: no root listing is taken, even
+ * for a fresh manager or after foreign changes. Empty claims and misses use the
+ * map and refresh at most once per lookup when root evidence changed.
  */
 export async function resolveArtifactById<T>(id: string, access: ArtifactLookupAccess<T>): Promise<T | null> {
 	const claim = access.readClaim(id);
-	if (claim.kind === "named") {
-		if (!access.hasLegacyState() || access.rootStampChanged()) {
-			const refreshed = await access.ensureLegacyState(true);
-			if (!refreshed) return access.listDirect(id);
-		}
-		if (access.legacyEntry(id)?.kind === "ambiguous") return access.listDirect(id);
-		const verified = access.verifyLeaf(claim.filename);
-		const legacy = access.legacyEntry(id);
-		if (legacy?.kind === "file" && legacy.filename !== claim.filename) {
-			// GC may remove a claim while a stale allocator reuses the ID under a
-			// different filename. Verify both candidates instead of picking one.
-			const alternate = access.verifyLeaf(legacy.filename);
-			if (verified && alternate) {
-				access.discard(verified);
-				access.discard(alternate);
-				throw AMBIGUOUS(id);
-			}
-			if (alternate) return alternate;
-			return verified;
-		}
-		return verified;
-	}
+	if (claim.kind === "named") return access.verifyLeaf(claim.filename);
 	if (claim.kind === "invalid") return access.listDirect(id);
 
+	const hadState = access.hasLegacyState();
 	const ready = await access.ensureLegacyState(false);
-	if (!ready) return access.listDirect(id);
+	if (!ready) throw UNSTABLE;
+	let refreshed = false;
+	const refresh = async (): Promise<void> => {
+		if (refreshed) throw UNSTABLE;
+		refreshed = true;
+		if (!(await access.ensureLegacyState(true))) throw UNSTABLE;
+	};
+	const verifyFresh = (entry: LegacyArtifactEntry | undefined): T | null => {
+		if (entry?.kind === "file") return access.verifyLeaf(entry.filename);
+		return null;
+	};
 
-	for (let refresh = 0; refresh < 2; refresh++) {
-		const entry = access.legacyEntry(id);
-		if (entry?.kind === "ambiguous") return access.listDirect(id);
-		if (claim.kind === "empty") {
-			if (entry?.kind === "file") {
-				if (!entry.claimed || !entry.claim) return access.listDirect(id);
-				if (
-					entry.claim.ino !== claim.identity.ino ||
-					entry.claim.ctimeNs !== claim.identity.ctimeNs ||
-					access.rootStampChanged()
-				) {
-					const refreshed = await access.ensureLegacyState(true);
-					if (!refreshed) return access.listDirect(id);
-					continue;
-				}
-				const leaf = access.verifyLeaf(entry.filename);
-				if (leaf) return leaf;
-				if (access.rootStampChanged()) {
-					const refreshed = await access.ensureLegacyState(true);
-					if (!refreshed) return access.listDirect(id);
-					continue;
-				}
-				return access.listDirect(id);
+	const entry = access.legacyEntry(id);
+	if (entry?.kind === "ambiguous") {
+		if (!hadState) throw AMBIGUOUS(id);
+		return access.listDirect(id);
+	}
+	if (claim.kind === "empty") {
+		if (entry?.kind === "file") {
+			if (!entry.claimed || !entry.claim) return access.listDirect(id);
+			if (
+				entry.claim.ino !== claim.identity.ino ||
+				entry.claim.ctimeNs !== claim.identity.ctimeNs ||
+				access.rootStampChanged()
+			) {
+				await refresh();
+				const current = access.legacyEntry(id);
+				if (current?.kind === "ambiguous") throw AMBIGUOUS(id);
+				if (current?.kind === "file") return access.verifyLeaf(current.filename);
+				return null;
 			}
-			if (entry === undefined) {
-				// An empty claim absent from the cold map was created after that
-				// listing. List once now even if the coarse directory timestamp
-				// aliases; the refreshed map records its claim-only marker.
-				const refreshed = await access.ensureLegacyState(true);
-				if (!refreshed) return access.listDirect(id);
-			} else if (entry.kind === "claimOnly") {
-				if (!access.orphanStampChanged()) return null;
-				const refreshed = await access.ensureLegacyState(true);
-				if (!refreshed) return access.listDirect(id);
-				if (access.legacyEntry(id)?.kind === "claimOnly") return null;
-			}
-		} else {
-			// No claim at all: direct-list every lookup so GC claim removal and late
-			// raw duplicates stay visible and ambiguous.
-			if (entry?.kind === "file") return access.listDirect(id);
-			if (entry?.kind === "claimOnly") {
-				if (!access.orphanStampChanged()) return null;
-				const refreshed = await access.ensureLegacyState(true);
-				if (!refreshed) return access.listDirect(id);
-				if (access.legacyEntry(id)?.kind === "claimOnly") return null;
-				continue;
-			}
-			if (entry === undefined) {
-				if (!access.rootStampChanged()) return null;
-				const refreshed = await access.ensureLegacyState(true);
-				if (!refreshed) return access.listDirect(id);
-				continue;
-			}
+			const leaf = access.verifyLeaf(entry.filename);
+			return leaf ?? access.listDirect(id);
+		}
+		if (entry === undefined || entry.kind === "claimOnly") {
+			if (!hadState) return null;
+			if (entry?.kind === "claimOnly" && !access.orphanStampChanged()) return null;
+			await refresh();
+			const current = access.legacyEntry(id);
+			if (current?.kind === "ambiguous") throw AMBIGUOUS(id);
+			if (current?.kind === "file") return access.verifyLeaf(current.filename);
 			return null;
 		}
+		return null;
 	}
-	return access.listDirect(id);
+
+	// No claim at all: direct-list every lookup so GC claim removal and late raw
+	// duplicates stay visible and ambiguous.
+	if (entry?.kind === "file") {
+		if (!hadState) return access.verifyLeaf(entry.filename);
+		return access.listDirect(id);
+	}
+	if (entry?.kind === "claimOnly") {
+		if (!hadState) return null;
+		if (!access.orphanStampChanged()) return null;
+		await refresh();
+		const current = access.legacyEntry(id);
+		if (current?.kind === "ambiguous") throw AMBIGUOUS(id);
+		if (current?.kind === "claimOnly") return null;
+		return verifyFresh(current);
+	}
+	if (!hadState) return null;
+	if (!access.rootStampChanged()) return null;
+	await refresh();
+	const current = access.legacyEntry(id);
+	if (current?.kind === "ambiguous") throw AMBIGUOUS(id);
+	if (current?.kind === "file") return verifyFresh(current);
+	return null;
 }

@@ -5,6 +5,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { ArtifactManager } from "../src/session/artifacts";
 import { ManagedSessionDescendantStore, managedDirectoryRoot } from "../src/session/internal/managed-session-storage";
+import { SessionManager } from "../src/session/session-manager";
+import { createManagedTaskPersistence } from "../src/task/executor";
 
 interface RootCounter {
 	visits: number;
@@ -111,6 +113,80 @@ async function consumeStream(stream: ReadableStream<Uint8Array>): Promise<string
 	return await new Response(stream).text();
 }
 
+interface LookupWorkerEvent {
+	event: string;
+	op?: string;
+	id?: string;
+	text?: string;
+	visits?: number;
+	listings?: number;
+	asyncListings?: number;
+	syncListings?: number;
+	message?: string;
+}
+
+function spawnLookupWorker(root: string, dir: string) {
+	const fixture = path.join(import.meta.dir, "fixtures/artifact-lookup-process-worker.ts");
+	const events: LookupWorkerEvent[] = [];
+	let wake = Promise.withResolvers<void>();
+	const child = Bun.spawn([process.execPath, "--no-env-file", fixture, root, dir], {
+		cwd: dir,
+		env: {
+			PATH: process.env.PATH ?? "/usr/bin:/bin",
+			HOME: path.join(root, "home"),
+			TMPDIR: process.env.TMPDIR ?? os.tmpdir(),
+			NO_COLOR: "1",
+		},
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "pipe",
+		ipc(message) {
+			events.push(message as LookupWorkerEvent);
+			wake.resolve();
+			wake = Promise.withResolvers<void>();
+		},
+	});
+	const output = Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
+	async function waitFor(
+		predicate: (event: LookupWorkerEvent) => boolean,
+		timeoutMs = 30_000,
+	): Promise<LookupWorkerEvent> {
+		const started = Date.now();
+		for (;;) {
+			const found = events.find(predicate);
+			if (found) return found;
+			const error = events.find(event => event.event === "error");
+			if (error) throw new Error(`lookup worker error: ${error.message}`);
+			if (Date.now() - started > timeoutMs) {
+				const [stdout, stderr] = await output;
+				throw new Error(`lookup worker timeout: ${stdout}\n${stderr}`);
+			}
+			await Promise.race([wake.promise, Bun.sleep(10)]);
+		}
+	}
+	let sequence = 0;
+	return {
+		child,
+		output,
+		waitFor,
+		async ready() {
+			return await waitFor(event => event.event === "ready");
+		},
+		async request(command: "save" | "read", payload: { content?: string; id?: string } = {}) {
+			const op = `op-${++sequence}`;
+			child.send({ command, op, ...payload });
+			return await waitFor(event => event.event === "result" && event.op === op);
+		},
+		async close() {
+			const op = `close-${++sequence}`;
+			child.send({ command: "close", op });
+			await waitFor(event => event.event === "closed" && event.op === op);
+			await child.exited;
+			await output;
+		},
+	};
+}
+
 describe("named-claim artifact lookup", () => {
 	for (const inertCount of [8, 50_001]) {
 		it(`visits zero root entries for hit and miss on every read method (${inertCount} inert siblings)`, async () => {
@@ -132,6 +208,11 @@ describe("named-claim artifact lookup", () => {
 			expect(await manager.getPath("999999")).toBeNull();
 			await expect(manager.readRange("999999")).rejects.toThrow("not found");
 			await expect(manager.openReadStream("999999")).rejects.toThrow("not found");
+			expect(counter.visits).toBe(0);
+			expect(counter.listings).toBe(0);
+
+			const fresh = new ArtifactManager(store);
+			expect(await fresh.readRange(id)).toBe("payload");
 			expect(counter.visits).toBe(0);
 			expect(counter.listings).toBe(0);
 
@@ -238,8 +319,7 @@ describe("named-claim artifact lookup", () => {
 	it("caches an orphan empty-claim miss until root mtime or ctime changes", async () => {
 		const { store, dir } = await openRoot(8);
 		await store.publishNoReplace(".artifact-id-0", new Uint8Array());
-		// Make the directory timestamp clearly older than the listing start so
-		// the orphan-negative stamp is trusted (no product sleeps).
+		// Make the directory timestamp clearly older than the listing start.
 		await Bun.sleep(30);
 		const manager = new ArtifactManager(store);
 		const counter = installRootCounter(dir);
@@ -374,7 +454,7 @@ describe("named-claim artifact lookup", () => {
 		await expect(manager.readRange("0")).rejects.toThrow("ambiguous id");
 	});
 
-	it("keeps a named claim ambiguous with a surviving cached legacy payload", async () => {
+	it("resolves a named claim after GC reuse with a surviving orphan payload and zero listings", async () => {
 		const { store, dir } = await openRoot(4);
 		await store.publishNoReplace(".artifact-id-0", new Uint8Array());
 		await store.publishNoReplace("0.read.log", Buffer.from("old"));
@@ -384,7 +464,12 @@ describe("named-claim artifact lookup", () => {
 		fsSync.unlinkSync(path.join(dir, ".artifact-id-0"));
 		await store.publishNoReplace(".artifact-id-0", Buffer.from("0.bash.log"));
 		await store.publishNoReplace("0.bash.log", Buffer.from("reused"));
-		await expect(manager.readRange("0")).rejects.toThrow("ambiguous id");
+		const counter = installRootCounter(dir);
+		expect(await manager.readRange("0")).toBe("reused");
+		const fresh = new ArtifactManager(store);
+		expect(await fresh.readRange("0")).toBe("reused");
+		expect(counter.visits).toBe(0);
+		expect(counter.listings).toBe(0);
 	});
 
 	it("invalidates a cached plain map when directory content changes", async () => {
@@ -403,7 +488,7 @@ describe("named-claim artifact lookup", () => {
 		await expect(manager.readRange("5")).rejects.toThrow("ambiguous id");
 	});
 
-	it("keeps a plain named claim ambiguous with a surviving legacy payload", async () => {
+	it("resolves a plain named claim after GC reuse with zero listings", async () => {
 		const root = await fsp.mkdtemp(path.join(fsSync.realpathSync(os.tmpdir()), "gjc-plain-named-"));
 		directories.push(root);
 		const dir = path.join(root, "artifacts");
@@ -418,19 +503,27 @@ describe("named-claim artifact lookup", () => {
 		await fsp.writeFile(path.join(dir, "0.bash.log"), "reused", { flag: "wx", mode: 0o600 });
 		const past = new Date(Date.now() - 1000);
 		fsSync.utimesSync(dir, past, past);
-		await expect(manager.readRange("0")).rejects.toThrow("ambiguous id");
-		await expect(new ArtifactManager(dir).readRange("0")).rejects.toThrow("ambiguous id");
+		const counter = installRootCounter(dir);
+		expect(await manager.readRange("0")).toBe("reused");
+		expect(await new ArtifactManager(dir).readRange("0")).toBe("reused");
+		expect(counter.visits).toBe(0);
+		expect(counter.listings).toBe(0);
 	});
 
-	it("reserves an unclaimed legacy payload ID before an own save", async () => {
-		const { store } = await openRoot(4);
+	it("does not list to discover a raw payload without a claim before an own save", async () => {
+		const { store, dir } = await openRoot(4);
 		const manager = new ArtifactManager(store);
 		expect(await manager.save("zero", "read")).toBe("0");
 		await store.publishNoReplace("1.old.log", Buffer.from("old"));
 		const past = new Date(Date.now() - 1000);
-		fsSync.utimesSync(manager.dir, past, past);
-		expect(await manager.save("next", "read")).toBe("2");
-		expect(await manager.readRange("2")).toBe("next");
+		fsSync.utimesSync(dir, past, past);
+		const counter = installRootCounter(dir);
+		expect(await manager.save("next", "read")).toBe("1");
+		expect(counter.asyncListings).toBe(0);
+		counter.visits = 0;
+		counter.listings = 0;
+		expect(await manager.readRange("1")).toBe("next");
+		expect(counter.listings).toBe(0);
 	});
 
 	it("resolves an own numeric named write after an empty cold map", async () => {
@@ -460,16 +553,9 @@ describe("named-claim artifact lookup", () => {
 		const { store, dir } = await openRoot(1);
 		const manager = new ArtifactManager(store);
 		expect(await manager.exists("999999")).toBe(false);
-		const publish = store.publishNoReplace.bind(store);
-		let conflicted = false;
-		const publishSpy = vi.spyOn(store, "publishNoReplace").mockImplementation(async (name, bytes) => {
-			if (!conflicted && name === ".artifact-id-0") {
-				conflicted = true;
-				throw new Error("destination_conflict");
-			}
-			await publish(name, bytes);
-		});
-		restores.push(() => publishSpy.mockRestore());
+		for (let id = 0; id < 16; id++) {
+			fsSync.writeFileSync(path.join(dir, `.artifact-id-${id}`), "", { flag: "wx", mode: 0o600 });
+		}
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		let intercepted = false;
@@ -500,7 +586,7 @@ describe("named-claim artifact lookup", () => {
 
 		const saving = manager.save("next", "read").catch(error => error);
 		await entered.promise;
-		await publish("1.old.log", Buffer.from("old"));
+		await store.publishNoReplace("1.old.log", Buffer.from("old"));
 		const past = new Date(Date.now() - 1000);
 		fsSync.utimesSync(dir, past, past);
 		release.resolve();
@@ -546,7 +632,9 @@ describe("named-claim artifact lookup", () => {
 		const past = new Date(Date.now() - 1000);
 		fsSync.utimesSync(dir, past, past);
 		release.resolve();
-		expect(await first).toBe(false);
+		const failure = await first;
+		expect(failure).toBeInstanceOf(Error);
+		expect((failure as Error).message).toBe("artifact_lookup_state_unstable");
 		expect(await manager.save("next", "read")).toBe("1");
 	});
 
@@ -672,6 +760,179 @@ describe("named-claim artifact lookup", () => {
 		await fsp.writeFile(path.join(dir, "5.new.log"), "new", { flag: "wx", mode: 0o600 });
 		expect(await manager.readRange("5")).toBe("new");
 	});
+
+	it("keeps alternating saves and named reads at zero lookup listings", async () => {
+		for (const inertCount of [8, 50_001]) {
+			const { store, dir } = await openRoot(inertCount);
+			const a = new ArtifactManager(store);
+			const b = new ArtifactManager(store);
+			await a.save("warm-a", "read");
+			await b.save("warm-b", "read");
+			const counter = installRootCounter(dir);
+			const reset = () => {
+				counter.visits = 0;
+				counter.listings = 0;
+				counter.asyncListings = 0;
+				counter.syncListings = 0;
+			};
+			for (let index = 0; index < 3; index++) {
+				reset();
+				const aid = await a.save(`a-${index}`, "read");
+				expect(counter.asyncListings).toBe(0);
+				const visitsBeforeRead = counter.visits;
+				expect(await b.readRange(aid)).toBe(`a-${index}`);
+				expect(counter.visits).toBe(visitsBeforeRead);
+				expect(counter.asyncListings).toBe(0);
+
+				reset();
+				const bid = await b.save(`b-${index}`, "read");
+				expect(counter.asyncListings).toBe(0);
+				const visitsBeforeNamedRead = counter.visits;
+				expect(await a.readRange(bid)).toBe(`b-${index}`);
+				expect(counter.visits).toBe(visitsBeforeNamedRead);
+				expect(counter.asyncListings).toBe(0);
+			}
+			counter.restore();
+		}
+	}, 120_000);
+
+	it("lists a fresh orphan empty-claim miss once per lookup", async () => {
+		const { store, dir } = await openRoot(4);
+		await store.publishNoReplace(".artifact-id-0", new Uint8Array());
+		const manager = new ArtifactManager(store);
+		const counter = installRootCounter(dir);
+		expect(await manager.exists("0")).toBe(false);
+		expect(counter.asyncListings).toBe(1);
+	});
+
+	it("lists a miss and an empty claim at most once per foreign root change", async () => {
+		const { store, dir } = await openRoot(4);
+		const manager = new ArtifactManager(store);
+		expect(await manager.exists("999999")).toBe(false);
+		const counter = installRootCounter(dir);
+		const reset = () => {
+			counter.visits = 0;
+			counter.listings = 0;
+			counter.asyncListings = 0;
+			counter.syncListings = 0;
+		};
+		reset();
+		fsSync.writeFileSync(path.join(dir, "foreign.lock"), "", { mode: 0o600 });
+		const past = new Date(Date.now() - 1000);
+		fsSync.utimesSync(dir, past, past);
+		expect(await manager.exists("999999")).toBe(false);
+		expect(counter.asyncListings).toBe(1);
+		expect(await manager.exists("999999")).toBe(false);
+		expect(counter.asyncListings).toBe(1);
+
+		await store.publishNoReplace(".artifact-id-0", new Uint8Array());
+		await store.publishNoReplace("0.read.log", Buffer.from("legacy"));
+		fsSync.utimesSync(dir, past, past);
+		reset();
+		expect(await manager.exists("0")).toBe(true);
+		expect(counter.asyncListings).toBe(1);
+		expect(await manager.exists("0")).toBe(true);
+		expect(counter.asyncListings).toBe(1);
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"keeps two real processes alternating saves and named reads at zero lookup listings",
+		async () => {
+			for (const inertCount of [8, 50_001]) {
+				const { root, dir } = await openRoot(inertCount);
+				const a = spawnLookupWorker(root, dir);
+				const b = spawnLookupWorker(root, dir);
+				try {
+					await Promise.all([a.ready(), b.ready()]);
+					for (let index = 0; index < 3; index++) {
+						const contentA = `process-a-${index}`;
+						const savedA = await a.request("save", { content: contentA });
+						expect(savedA.id).toBeDefined();
+						expect(savedA.asyncListings).toBe(0);
+						const readA = await b.request("read", { id: savedA.id });
+						expect(readA.text).toBe(contentA);
+						expect(readA.listings).toBe(0);
+						expect(readA.visits).toBe(0);
+
+						const contentB = `process-b-${index}`;
+						const savedB = await b.request("save", { content: contentB });
+						expect(savedB.id).toBeDefined();
+						expect(savedB.asyncListings).toBe(0);
+						const readB = await a.request("read", { id: savedB.id });
+						expect(readB.text).toBe(contentB);
+						expect(readB.listings).toBe(0);
+						expect(readB.visits).toBe(0);
+					}
+					await Promise.all([a.close(), b.close()]);
+				} catch (error) {
+					a.child.kill();
+					b.child.kill();
+					throw error;
+				}
+			}
+		},
+		120_000,
+	);
+
+	it("keeps parent saves and named reads at zero lookup listings while a subagent writes", async () => {
+		for (const inertCount of [8, 50_001]) {
+			const root = await fsp.mkdtemp(path.join(fsSync.realpathSync(os.tmpdir()), "gjc-lookup-subagent-"));
+			directories.push(root);
+			const cwd = path.join(root, "workspace");
+			await fsp.mkdir(cwd, { recursive: true });
+			const parent = SessionManager.create(cwd, SessionManager.managedDestination(cwd, root));
+			let child: SessionManager | undefined;
+			try {
+				await parent.ensureOnDisk();
+				const artifacts = parent.getArtifactManager();
+				if (!artifacts) throw new Error("expected managed artifact manager");
+				const dir = artifacts.dir;
+				await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+				for (let start = 0; start < inertCount; start += 64) {
+					const writes: Promise<void>[] = [];
+					for (let index = start; index < Math.min(start + 64, inertCount); index++) {
+						writes.push(fsp.writeFile(path.join(dir, `inert-${index}`), "x", { flag: "wx", mode: 0o600 }));
+					}
+					await Promise.all(writes);
+				}
+				await artifacts.save("seed", "read");
+				const persistence = createManagedTaskPersistence(artifacts, "0-child");
+				child = await persistence.openSession(cwd);
+				child.adoptArtifactManager(artifacts);
+				child.appendMessage({ role: "user", content: "warm", timestamp: 1 });
+				await child.flush();
+
+				const counter = installRootCounter(dir);
+				const reset = () => {
+					counter.visits = 0;
+					counter.listings = 0;
+					counter.asyncListings = 0;
+					counter.syncListings = 0;
+				};
+				reset();
+				child.appendMessage({ role: "user", content: "running", timestamp: 2 });
+				await child.flush();
+				expect(counter.asyncListings).toBe(0);
+
+				reset();
+				await persistence.publishOutput("child output", Buffer.from("meta", "utf8"));
+				expect(counter.asyncListings).toBe(0);
+
+				reset();
+				const id = await artifacts.save("parent after child", "read");
+				expect(counter.asyncListings).toBe(0);
+
+				reset();
+				expect(await artifacts.readRange(id)).toBe("parent after child");
+				expect(counter.listings).toBe(0);
+				expect(counter.visits).toBe(0);
+				counter.restore();
+			} finally {
+				await child?.close();
+				await parent.close();
+			}
+		}
+	}, 120_000);
 
 	it("keeps sync allocateId claims empty and resolves their published payload", async () => {
 		const { store, dir } = await openRoot(0);
