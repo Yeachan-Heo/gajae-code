@@ -1452,6 +1452,7 @@ export interface ReadUrlToolDetails {
 	truncated: boolean;
 	notes: string[];
 	meta?: OutputMeta;
+	untrustedFenced?: boolean;
 }
 
 interface ReadUrlCacheEntry {
@@ -1871,6 +1872,7 @@ export async function executeReadUrl(
 	const details: ReadUrlToolDetails = {
 		...cacheEntry.details,
 		truncated: Boolean(cacheEntry.details.truncated || needsArtifact),
+		untrustedFenced: true,
 	};
 
 	const contentBlocks: Array<TextContent | ImageContent> = [

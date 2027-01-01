@@ -161,6 +161,7 @@ export interface TruncationOptions {
 	artifactId?: string;
 	maxBytes?: number;
 	noticeOwner?: "body";
+	suppressNextOffset?: boolean;
 }
 
 export interface TruncationSummaryOptions {
@@ -211,7 +212,8 @@ export class OutputMetaBuilder {
 	truncation(result: TruncationResult, options: TruncationOptions): this {
 		if (!result.truncated) return this;
 
-		const { direction, startLine = 1, totalFileLines, rangeBase, artifactId, noticeOwner, maxBytes } = options;
+		const { direction, startLine = 1, totalFileLines, rangeBase, artifactId, noticeOwner, maxBytes, suppressNextOffset } =
+			options;
 		const rangeBaseMeta = rangeBase !== undefined ? { rangeBase } : {};
 		const outputLines = result.outputLines ?? result.totalLines;
 		const outputBytes = result.outputBytes ?? result.totalBytes;
@@ -277,7 +279,7 @@ export class OutputMetaBuilder {
 			...(maxBytes !== undefined ? { maxBytes } : {}),
 			shownRange: { start: shownStart, end: shownEnd },
 			artifactId,
-			nextOffset: direction === "head" ? shownEnd + 1 : undefined,
+			nextOffset: direction === "head" && !suppressNextOffset ? shownEnd + 1 : undefined,
 		};
 
 		return this;
@@ -911,6 +913,21 @@ function outerUntrustedFenceOverhead(text: string): { lines: number; bytes: numb
 	};
 }
 
+function hasTrustedUntrustedFence(result: AgentToolResult): boolean {
+	return (result.details as { untrustedFenced?: unknown } | undefined)?.untrustedFenced !== false;
+}
+
+function getBodyTruncationFooter(details: unknown): string | undefined {
+	const footer = (details as { __bodyTruncationFooter?: unknown } | undefined)?.__bodyTruncationFooter;
+	return typeof footer === "string" && footer.length > 0 ? footer : undefined;
+}
+
+function getPreservedBodyTruncationFooter(details: unknown): string | undefined {
+	const footer = getBodyTruncationFooter(details);
+	if (!footer) return undefined;
+	return footer.includes("[Raw read capped at") || footer.includes("⚠") ? footer : undefined;
+}
+
 function hideFenceCloser(value: string): string {
 	return value.replace(/<\/untrusted-content>/gi, "&lt;/untrusted-content>");
 }
@@ -1131,7 +1148,7 @@ async function spillLargeResultToArtifact(
 	const existingMeta: OutputMeta | undefined = result.details?.meta;
 	if (existingMeta?.truncation?.artifactId || existingMeta?.truncation?.artifactFailureDiagnostic) return result;
 
-	// Measure total text content
+	// Measure total text content without body-owned footer notices.
 	const textParts: string[] = [];
 	for (const block of result.content) {
 		if (block.type === "text" && block.text) {
@@ -1140,19 +1157,30 @@ async function spillLargeResultToArtifact(
 	}
 	if (textParts.length === 0) return result;
 
-	const fullText = textParts.length === 1 ? textParts[0] : textParts.join("\n");
+	const renderedText = textParts.length === 1 ? textParts[0] : textParts.join("\n");
+	const storedFooter = getPreservedBodyTruncationFooter(result.details);
+	const fullText = stripBodyOwnedTruncationFooter(renderedText, result.details);
 	const totalBytes = Buffer.byteLength(fullText, "utf-8");
 	if (totalBytes <= effectiveThreshold) return result;
 
 	// Save full output as artifact
 	let artifactId: string | undefined;
 	try {
-		artifactId = await artifactCapability.saveArtifact(fullText, toolName);
+		artifactId = await artifactCapability.saveArtifact(renderedText, toolName);
 	} catch {
-		return inlineExcerpt(result, fullText, context?.settings, undefined, plainSecrets);
+		return inlineExcerpt(result, fullText, context?.settings, undefined, plainSecrets, storedFooter);
 	}
 	if (!artifactId) return result;
 
+	if (
+		existingMeta?.truncation &&
+		(existingMeta.truncation.rangeBase !== undefined || existingMeta.truncation.nextOffset !== undefined)
+	) {
+		return inlineExcerpt(result, fullText, context?.settings, artifactId, plainSecrets, storedFooter);
+	}
+
+	const trustedFence = hasTrustedUntrustedFence(result);
+	const fenced = trustedFence && hasOuterUntrustedFence(fullText);
 	// Truncate: middle elision when a head budget is configured, otherwise tail-only.
 	const useMiddle = headBytes > 0;
 	const truncated = useMiddle
@@ -1162,11 +1190,12 @@ async function spillLargeResultToArtifact(
 				maxHeadBytes: headBytes,
 				maxHeadLines: tailLines,
 			})
-		: truncateTailKeepingUntrustedFence(fullText, {
+		: (trustedFence ? truncateTailKeepingUntrustedFence : truncateTail)(fullText, {
 				maxBytes: tailBytes,
 				maxLines: tailLines,
 			});
 
+	const renderedTruncatedContent = storedFooter ? `${truncated.content}\n\n${storedFooter}` : truncated.content;
 	// Rebuild content preserving original block order while replacing text content.
 	const newContent: (TextContent | ImageContent)[] = [];
 	let textReplaced = false;
@@ -1174,7 +1203,7 @@ async function spillLargeResultToArtifact(
 		if (block.type === "text") {
 			// Replace the first text block with truncated content, keep subsequent blocks in order.
 			if (!textReplaced) {
-				newContent.push({ type: "text", text: truncated.content });
+				newContent.push({ type: "text", text: renderedTruncatedContent });
 				textReplaced = true;
 			}
 		} else {
@@ -1183,15 +1212,14 @@ async function spillLargeResultToArtifact(
 	}
 	// If there was no text block (edge case), add the truncated text at the end.
 	if (!textReplaced) {
-		newContent.push({ type: "text", text: truncated.content });
+		newContent.push({ type: "text", text: renderedTruncatedContent });
 	}
 
 	// Build truncation meta in source coordinates even when the rendered content is fenced.
-	const fenceOverhead = outerUntrustedFenceOverhead(fullText);
+	const fenceOverhead = fenced ? outerUntrustedFenceOverhead(fullText) : { lines: 0, bytes: 0 };
 	const sourceTotalLines = Math.max(0, truncated.totalLines - fenceOverhead.lines);
 	const sourceTotalBytes = Math.max(0, truncated.totalBytes - fenceOverhead.bytes);
-	const retainedSourceContent = stripOuterUntrustedFence(truncated.content);
-	const fenced = hasOuterUntrustedFence(fullText);
+	const retainedSourceContent = fenced ? stripOuterUntrustedFence(truncated.content) : truncated.content;
 	const outputLines = fenced
 		? retainedSourceContent.length === 0
 			? 0
@@ -1290,6 +1318,7 @@ async function enforceInlineResultBackstop(
 	if (textParts.length === 0) return result;
 
 	const renderedText = textParts.length === 1 ? textParts[0] : textParts.join("\n");
+	const storedFooter = getPreservedBodyTruncationFooter(result.details);
 	const fullText = stripBodyOwnedTruncationFooter(renderedText, result.details);
 	const totalBytes = Buffer.byteLength(fullText, "utf-8");
 	if (totalBytes <= maxInlineBytes) return result;
@@ -1300,20 +1329,20 @@ async function enforceInlineResultBackstop(
 	let artifactId = existingMeta?.truncation?.artifactId;
 	const artifactCapability = artifactCapabilityForContext(context);
 	if (!artifactId && existingMeta?.truncation?.artifactFailureDiagnostic) {
-		return inlineExcerpt(result, fullText, context?.settings, undefined, plainSecrets);
+		return inlineExcerpt(result, fullText, context?.settings, undefined, plainSecrets, storedFooter);
 	}
 	if (!artifactId && artifactCapability) {
 		try {
-			artifactId = await artifactCapability.saveArtifact(fullText, toolName);
+			artifactId = await artifactCapability.saveArtifact(renderedText, toolName);
 		} catch {
-			return inlineExcerpt(result, fullText, context?.settings, undefined, plainSecrets);
+			return inlineExcerpt(result, fullText, context?.settings, undefined, plainSecrets, storedFooter);
 		}
 	}
 	// Without an artifact the elided text would be unrecoverable (e.g. standalone
 	// `gjc read` has no session store), so an uncapped result beats silent loss.
 	if (!artifactId) return result;
 
-	return inlineExcerpt(result, fullText, context?.settings, artifactId, plainSecrets);
+	return inlineExcerpt(result, fullText, context?.settings, artifactId, plainSecrets, storedFooter);
 }
 
 export function bashArtifactSaveFailureNotice(diagnostic: string): string {
@@ -1337,6 +1366,7 @@ function inlineExcerpt(
 	settings: Settings | undefined,
 	artifactId: string | undefined,
 	plainSecrets?: readonly string[],
+	bodyFooterSuffix?: string,
 ): AgentToolResult {
 	const existingMeta: OutputMeta | undefined = result.details?.meta;
 	const { maxInlineBytes: cap, tailLines } = getSpillConfig(settings);
@@ -1358,11 +1388,14 @@ function inlineExcerpt(
 	const headBudget = Math.max(0, Math.min(headBytes, Math.floor(budget / 2)));
 	const tailBudget = Math.max(0, Math.min(tailBytes, budget - headBudget));
 	const tailOnlyBytes = Math.min(maxInlineBytes, tailBytes);
+	const trustedFence = hasTrustedUntrustedFence(result);
+	const fullTextIsFenced = trustedFence && hasOuterUntrustedFence(fullText);
+	const tailTruncate = trustedFence ? truncateTailKeepingUntrustedFence : truncateTail;
 	const preservePriorPartialLine = existingMeta?.truncation?.partialLine !== undefined;
 	const useMiddle =
 		!preservePriorPartialLine &&
 		headBudget > 0 &&
-		(artifactId !== undefined || !fullText.includes(UNTRUSTED_FENCE_OPEN));
+		(artifactId !== undefined || !fullTextIsFenced || !fullText.includes(UNTRUSTED_FENCE_OPEN));
 	let truncated = useMiddle
 		? truncateMiddle(fullText, {
 				maxBytes: headBudget + tailBudget,
@@ -1370,13 +1403,16 @@ function inlineExcerpt(
 				maxHeadBytes: headBudget,
 				maxHeadLines: tailLines,
 			})
-		: truncateTailKeepingUntrustedFence(fullText, { maxBytes: tailOnlyBytes, maxLines: tailLines });
+		: tailTruncate(fullText, { maxBytes: tailOnlyBytes, maxLines: tailLines });
 
 	// Defensive clamp: guarantee the contract even for pathological marker sizes.
 	if (Buffer.byteLength(truncated.content, "utf-8") > maxInlineBytes) {
-		truncated = truncateTailKeepingUntrustedFence(fullText, { maxBytes: tailOnlyBytes, maxLines: tailLines });
+		truncated = tailTruncate(fullText, { maxBytes: tailOnlyBytes, maxLines: tailLines });
 	}
 
+	const renderedTruncatedContent = bodyFooterSuffix
+		? `${truncated.content}\n\n${bodyFooterSuffix}`
+		: truncated.content;
 	// Rebuild content preserving original block order while replacing text content.
 	const newContent: (TextContent | ImageContent)[] = [];
 	let textReplaced = false;
@@ -1384,7 +1420,7 @@ function inlineExcerpt(
 		if (block.type === "text") {
 			// Replace the first text block with truncated content, keep subsequent blocks in order.
 			if (!textReplaced) {
-				newContent.push({ type: "text", text: truncated.content });
+				newContent.push({ type: "text", text: renderedTruncatedContent });
 				textReplaced = true;
 			}
 		} else {
@@ -1393,13 +1429,12 @@ function inlineExcerpt(
 	}
 	// If there was no text block (edge case), add the truncated text at the end.
 	if (!textReplaced) {
-		newContent.push({ type: "text", text: truncated.content });
+		newContent.push({ type: "text", text: renderedTruncatedContent });
 	}
 
-	const fullTextIsFenced = hasOuterUntrustedFence(fullText);
-	const fenceOverhead = outerUntrustedFenceOverhead(fullText);
-	const fullTextSource = stripOuterUntrustedFence(fullText);
-	const retainedSourceContent = stripOuterUntrustedFence(truncated.content);
+	const fenceOverhead = fullTextIsFenced ? outerUntrustedFenceOverhead(fullText) : { lines: 0, bytes: 0 };
+	const fullTextSource = fullTextIsFenced ? stripOuterUntrustedFence(fullText) : fullText;
+	const retainedSourceContent = fullTextIsFenced ? stripOuterUntrustedFence(truncated.content) : truncated.content;
 	const retainedSourceLines = retainedSourceContent.length === 0 ? 0 : retainedSourceContent.split("\n").length;
 	const retainedSourceBytes = Buffer.byteLength(retainedSourceContent, "utf-8");
 	const outputLines = fullTextIsFenced ? retainedSourceLines : (truncated.outputLines ?? truncated.totalLines);

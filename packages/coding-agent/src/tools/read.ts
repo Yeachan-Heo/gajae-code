@@ -1348,6 +1348,8 @@ export interface ReadToolDetails {
 	meta?: OutputMeta;
 	/** Whether this explicit content read may be spilled by output metadata. */
 	spillEligible?: boolean;
+	/** True when the tool itself wrapped the content in the untrusted-content fence. */
+	untrustedFenced?: boolean;
 
 	/** Raw text + start line for user-visible TUI rendering, set when content is text-like.
 	 * Mirrors the same lines the model receives without formatting prefixes,
@@ -1999,6 +2001,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				const firstLine = allLines[startLine] ?? "";
 				const firstLineBytes = Buffer.byteLength(firstLine, "utf-8");
 				const snippet = truncateHeadBytes(firstLine, legacyHeadByteCeiling);
+				truncationResult =
+					boundedRaw && snippet.text.length > 0 ? { ...legacy, outputLines: 1, outputBytes: snippet.bytes } : legacy;
+				details.truncation = truncationResult;
 				outputText = formatTextWithMode(snippet.text, startLineDisplay, shouldAddLineNumbers);
 				if (snippet.text.length === 0) {
 					outputText = `[Line ${startLineDisplay} is ${formatBytes(firstLineBytes)}, exceeds ${formatBytes(legacyHeadByteCeiling)} limit. Unable to display a valid UTF-8 snippet.]`;
@@ -2050,6 +2055,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			selectedContent.length > 0 &&
 			!windowHasPartialSegment(window) &&
 			!oversizedHeadFallback;
+		details.untrustedFenced = options.wrapUntrusted === true;
 		resultBuilder.text(options.wrapUntrusted ? wrapUntrustedContent(outputText) : outputText);
 		if (window.kind !== "full" && (!receipt || direction !== "head")) {
 			const receiptHead = receipt && direction === "head";
@@ -2070,6 +2076,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					startLine: startLineDisplay,
 					totalFileLines: boundedRaw ? rangeLines.length : totalLines,
 					rangeBase: boundedRaw ? "window" : undefined,
+					...(boundedRaw
+						? {
+								maxBytes: legacyHeadByteCeiling,
+								suppressNextOffset:
+									(truncationResult.outputLines ?? 0) >= rangeLines.length ||
+									truncationResult.outputLines === 0,
+							}
+						: {}),
 				});
 			} else {
 				// Only a directional window moves notice ownership into the body: its
@@ -2300,6 +2314,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			notices.length > 0 ? (outputText ? `${outputText}\n${notices.join("\n")}` : notices.join("\n")) : outputText;
 		if (firstTruncation) details.truncation = firstTruncation;
 		details.spillEligible = parts.length > 0 && !hasPartialSegment;
+		details.untrustedFenced = options.wrapUntrusted === true;
 		resultBuilder.text(options.wrapUntrusted ? wrapUntrustedContent(finalText) : finalText);
 		if (columnTruncated > 0) resultBuilder.limits({ columnMax: columnTruncated });
 		return resultBuilder.done();
@@ -3574,6 +3589,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						rangeBase?: "file" | "window";
 						noticeOwner?: "body";
 						maxBytes?: number;
+						suppressNextOffset?: boolean;
 					};
 			  }
 			| undefined;
@@ -3994,6 +4010,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 							rememberBodyTruncationFooter(details, `${bodyFooter}${conflictWarningText}`);
 						}
 						sourcePath = absolutePath;
+						details.untrustedFenced = false;
 						content = [{ type: "text", text: outputText }];
 					} else {
 						// Per-line column cap. Skipped in raw mode so `:raw` always returns
@@ -4049,6 +4066,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						if (truncation.firstLineExceedsLimit) {
 							const firstLineBytes = firstLineByteLength ?? 0;
 							const snippet = firstLinePreview ?? { text: "", bytes: 0 };
+							const reportedTruncation =
+								boundedRawRange && snippet.text.length > 0
+									? { ...truncation, outputLines: 1, outputBytes: snippet.bytes }
+									: truncation;
 
 							outputText = formatText(snippet.text, startLineDisplay);
 							if (snippet.text.length === 0) {
@@ -4056,11 +4077,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 									firstLineBytes,
 								)}, exceeds ${formatBytes(maxBytesForRead)} limit. Unable to display a valid UTF-8 snippet.]`;
 							}
-							details = { truncation, spillEligible: !isBareReceipt && collectedLines.length > 0 };
+							details = {
+								truncation: reportedTruncation,
+								spillEligible: !isBareReceipt && collectedLines.length > 0,
+							};
 
 							sourcePath = absolutePath;
 							truncationInfo = {
-								result: truncation,
+								result: reportedTruncation,
 								// Head receipts keep the wrapper notice: it carries the `:N to
 								// continue` hint, which the body footer does not duplicate.
 								// Only directional windows transfer notice ownership to the body.
@@ -4069,6 +4093,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 									startLine: startLineDisplay,
 									totalFileLines: boundedRawRange ? totalSelectedLines : totalFileLines,
 									rangeBase: boundedRawRange ? "window" : undefined,
+									...(boundedRawRange
+										? {
+												maxBytes: maxBytesForRead,
+												suppressNextOffset:
+													(reportedTruncation.outputLines ?? 0) >= totalSelectedLines ||
+													reportedTruncation.outputLines === 0,
+											}
+										: {}),
 								},
 							};
 						} else if (truncation.truncated) {
@@ -4153,6 +4185,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 							rememberBodyTruncationFooter(details, `${rawCapNotice}${conflictWarningText}`);
 						}
 
+						details.untrustedFenced = false;
 						content = [{ type: "text", text: outputText }];
 					}
 				}

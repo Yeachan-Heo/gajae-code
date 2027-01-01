@@ -210,6 +210,21 @@ describe("read raw line ranges", () => {
 		expect(offsetMeta?.nextOffset).toBe((offsetMeta?.shownRange?.end ?? 0) + 1);
 		expect(offsetNotice).toContain("of the selected 101-line range");
 		expect(offsetNotice).toContain(`Use :${offsetMeta?.nextOffset} to continue`);
+
+		const wrappedSettings = Settings.isolated({ "read.summarize.enabled": false });
+		const wrappedTool = wrapToolWithMetaNotice(new ReadTool(createSession(tmpDir, wrappedSettings)));
+		const wrappedOffset = await wrappedTool.execute(
+			"offset-range-raw-wrapped",
+			{ path: `${offsetFile}:100-200:raw` },
+			undefined,
+			undefined,
+			createContext(wrappedSettings, tmpDir),
+		);
+		const wrappedOffsetMeta = wrappedOffset.details?.meta?.truncation;
+		expect(wrappedOffsetMeta?.rangeBase).toBe("window");
+		expect(wrappedOffsetMeta?.totalLines).toBe(101);
+		expect(wrappedOffsetMeta?.nextOffset).toBe(offsetMeta?.nextOffset);
+		expect(formatOutputNotice(wrappedOffset.details?.meta)).toContain("of the selected 101-line range");
 	});
 
 	it("emits raw cap notices and metadata for capped multi-range reads", async () => {
@@ -368,6 +383,9 @@ describe("read raw line ranges", () => {
 			expect(textOf(archiveHuge)).toContain("h".repeat(100));
 			expect(archiveHuge.details?.meta?.truncation?.totalLines).toBe(1);
 			expect(textOf(archiveHuge)).toContain("selected 1-line range");
+			const archiveNotice = formatOutputNotice(archiveHuge.details?.meta);
+			expect(archiveNotice).not.toContain("Showing 0");
+			expect(archiveNotice).not.toContain("0B limit");
 			const archiveLast = await wrapped.execute("archive-huge-last-raw", {
 				path: `${archive}:docs/huge.txt:2-2:raw`,
 				truncation: "last",
@@ -462,6 +480,30 @@ describe("read raw line ranges", () => {
 		expect(textOf(openEnded)).toContain("Raw read capped at");
 		expect(textOf(openEnded)).not.toContain("partial line");
 		expect(openEnded.details?.meta?.truncation?.partialLine?.line).toBe(2);
+	});
+
+	it("does not treat literal fence-shaped file content as a trusted untrusted fence", async () => {
+		const file = path.join(tmpDir, "literal-fence.txt");
+		const body = Array.from({ length: 200 }, (_, index) => `literal body line ${index + 1}`);
+		const content = `<untrusted-content>\n${body.join("\n")}\n</untrusted-content>`;
+		await fsp.writeFile(file, content);
+		const settings = Settings.isolated({
+			"read.summarize.enabled": false,
+			"tools.maxInlineResultBytes": 1,
+			"tools.artifactHeadBytes": 0,
+		});
+		const wrapped = wrapToolWithMetaNotice(new ReadTool(createSession(tmpDir, settings)));
+		const result = await wrapped.execute(
+			"literal-fence-raw",
+			{ path: `${file}:raw` },
+			undefined,
+			undefined,
+			createContext(settings, tmpDir),
+		);
+		const text = textOf(result);
+		expect(text).not.toContain("&lt;/untrusted-content>");
+		expect(text).toContain("literal body line 200");
+		expect(result.details?.meta?.truncation?.totalLines).toBe(202);
 	});
 
 	it("notes partial raw lines in capped multi-range reads", async () => {
