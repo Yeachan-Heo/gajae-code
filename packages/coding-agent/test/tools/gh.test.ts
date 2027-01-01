@@ -11,7 +11,7 @@ import {
 	parseSearchDateBound,
 } from "@gajae-code/coding-agent/tools/gh";
 import * as git from "@gajae-code/coding-agent/utils/git";
-import { getAgentDir, hashPath, setAgentDir } from "@gajae-code/utils";
+import { getAgentDir, hashPath, setAgentDir, withTimeout } from "@gajae-code/utils";
 import * as z from "zod/v4";
 import { safeRm } from "../../../../scripts/safe-cleanup";
 
@@ -1623,6 +1623,148 @@ describe("github tool", () => {
 			}
 			expect(await fs.readdir(artifactsDir)).toEqual([]);
 		} finally {
+			await safeRm(artifactsDir, { recursive: true, force: true });
+		}
+	});
+
+	function stubRunWatchFailure(): void {
+		vi.spyOn(git.github, "json")
+			.mockResolvedValueOnce({
+				id: 77,
+				name: "CI",
+				display_title: "PR checks",
+				status: "completed",
+				conclusion: "failure",
+				head_branch: "feature/bugfix",
+				created_at: "2026-04-01T08:00:00Z",
+				updated_at: "2026-04-01T08:06:00Z",
+				html_url: "https://github.com/owner/repo/actions/runs/77",
+			})
+			.mockResolvedValueOnce({
+				total_count: 1,
+				jobs: [
+					{
+						id: 202,
+						name: "test",
+						status: "completed",
+						conclusion: "failure",
+						started_at: "2026-04-01T08:00:00Z",
+						completed_at: "2026-04-01T08:06:00Z",
+						html_url: "https://github.com/owner/repo/actions/runs/77/job/202",
+					},
+				],
+			});
+		vi.spyOn(git.github, "run").mockResolvedValue({
+			exitCode: 0,
+			stdout: "alpha\nbeta\ngamma\nzeta",
+			stderr: "",
+		});
+	}
+
+	it("bounds a run_watch artifact save that never settles", async () => {
+		const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "gh-run-watch-stall-"));
+		stubRunWatchFailure();
+		const stalled = Promise.withResolvers<{ id?: string; path?: string }>();
+		const allocateOutputArtifact = vi.fn(() => stalled.promise);
+		const session = {
+			...createSession("/tmp/test", Settings.isolated({ "github.enabled": true }), artifactsDir),
+			allocateOutputArtifact,
+		} as ToolSession;
+		const run = new GithubTool(session).execute("run-watch-stall", {
+			op: "run_watch",
+			run: "https://github.com/owner/repo/actions/runs/77",
+			tail: 3,
+		});
+		try {
+			const begin = Date.now();
+			const result = await withTimeout(run, 3_000, "run_watch artifact save blocked");
+			expect(Date.now() - begin).toBeGreaterThanOrEqual(900);
+			expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+			expect(text).toContain(
+				"Artifact storage failed: save timed out after 1000ms; no artifact reference is available",
+			);
+			expect(text).not.toContain("artifact://");
+			expect(result.details?.artifactId).toBeUndefined();
+			expect(result.details?.meta?.truncation?.artifactFailureDiagnostic).toBe(
+				"save timed out after 1000ms; no artifact reference is available",
+			);
+		} finally {
+			stalled.resolve({ id: "late", path: path.join(artifactsDir, "0-github.md") });
+			await run.catch(() => undefined);
+			await Bun.sleep(1);
+			await safeRm(artifactsDir, { recursive: true, force: true });
+		}
+	});
+
+	it("reports a failed run_watch artifact save without private details", async () => {
+		const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "gh-run-watch-fail-"));
+		stubRunWatchFailure();
+		const allocateOutputArtifact = vi.fn(async () => {
+			throw new Error("/private/session artifact://bogus");
+		});
+		const session = {
+			...createSession("/tmp/test", Settings.isolated({ "github.enabled": true }), artifactsDir),
+			allocateOutputArtifact,
+		} as ToolSession;
+		try {
+			const result = await new GithubTool(session).execute("run-watch-fail", {
+				op: "run_watch",
+				run: "https://github.com/owner/repo/actions/runs/77",
+				tail: 3,
+			});
+			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+			expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+			expect(text).toContain("Artifact storage failed: no artifact reference is available");
+			expect(text).not.toContain("artifact://");
+			expect(text).not.toContain("/private/session");
+			expect(JSON.stringify(result)).not.toContain("/private/session");
+			expect(result.details?.artifactId).toBeUndefined();
+			expect(await fs.readdir(artifactsDir)).toEqual([]);
+		} finally {
+			await safeRm(artifactsDir, { recursive: true, force: true });
+		}
+	});
+
+	it("does not link a run_watch artifact that finishes late after the session was switched", async () => {
+		const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "gh-run-watch-late-"));
+		stubRunWatchFailure();
+		const artifactPath = path.join(artifactsDir, "0-github.md");
+		let sessionId = "owner-a";
+		let identityGeneration = 0;
+		const stalled = Promise.withResolvers<{ id?: string; path?: string }>();
+		const allocateOutputArtifact = vi.fn(() => stalled.promise);
+		const session = {
+			...createSession("/tmp/test", Settings.isolated({ "github.enabled": true }), artifactsDir),
+			getSessionId: () => sessionId,
+			getSessionIdentityGeneration: () => identityGeneration,
+			allocateOutputArtifact,
+		} as ToolSession;
+		const run = new GithubTool(session).execute("run-watch-late", {
+			op: "run_watch",
+			run: "https://github.com/owner/repo/actions/runs/77",
+			tail: 3,
+		});
+		try {
+			const result = await withTimeout(run, 3_000, "run_watch late artifact save blocked");
+			const snapshot = JSON.stringify(result);
+			expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+			expect(result.details?.meta?.truncation?.artifactFailureDiagnostic).toBe(
+				"save timed out after 1000ms; no artifact reference is available",
+			);
+
+			sessionId = "owner-b";
+			identityGeneration += 1;
+			stalled.resolve({ id: "0", path: artifactPath });
+			await Bun.sleep(1);
+			expect(JSON.stringify(result)).toBe(snapshot);
+			expect(JSON.stringify(result)).not.toContain("artifact://");
+			await expect(fs.lstat(artifactPath)).rejects.toMatchObject({ code: "ENOENT" });
+			expect(await fs.readdir(artifactsDir)).toEqual([]);
+		} finally {
+			stalled.resolve({ id: "0", path: artifactPath });
+			await run.catch(() => undefined);
+			await Bun.sleep(1);
 			await safeRm(artifactsDir, { recursive: true, force: true });
 		}
 	});

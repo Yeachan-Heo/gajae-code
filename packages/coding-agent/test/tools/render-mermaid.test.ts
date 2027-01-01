@@ -1,6 +1,17 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { withTimeout } from "@gajae-code/utils";
 import type { ToolSession } from "../../src/tools";
 import { RenderMermaidTool } from "../../src/tools/render-mermaid";
+
+function textOf(result: { content: Array<{ type: string; text?: string }> }): string {
+	return result.content
+		.filter(block => block.type === "text")
+		.map(block => block.text ?? "")
+		.join("\n");
+}
 
 describe("RenderMermaidTool", () => {
 	it("returns a native-rendered Mermaid diagram", async () => {
@@ -13,5 +24,114 @@ describe("RenderMermaidTool", () => {
 		if (result.content[0]?.type !== "text") throw new Error("expected text output");
 		expect(result.content[0].text).toContain("Start");
 		expect(result.content[0].text).toContain("Stop");
+	});
+
+	it("bounds a save that never settles and keeps the diagram", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-mermaid-stall-"));
+		const artifactPath = path.join(root, "0.render_mermaid.log");
+		const stalled = Promise.withResolvers<{ id?: string; path?: string }>();
+		const allocateOutputArtifact = vi.fn(() => stalled.promise);
+		const session = { allocateOutputArtifact } as unknown as ToolSession;
+		const run = new RenderMermaidTool(session).execute("render-mermaid-stall", {
+			mermaid: "flowchart TD\nA[Start] --> B[Stop]",
+		});
+		try {
+			const begin = Date.now();
+			const result = await withTimeout(run, 3_000, "render_mermaid save blocked");
+			expect(Date.now() - begin).toBeGreaterThanOrEqual(900);
+			expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+			const text = textOf(result);
+			expect(text).toContain("Start");
+			expect(text).toContain("Stop");
+			expect(text).toContain(
+				"Artifact storage failed: save timed out after 1000ms; no artifact reference is available",
+			);
+			expect(text).not.toContain("artifact://");
+			expect(result.details?.artifactId).toBeUndefined();
+		} finally {
+			stalled.resolve({ id: "late", path: artifactPath });
+			await run.catch(() => undefined);
+			await Bun.sleep(1);
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it.skipIf(process.platform === "win32")("reports a failed publication without private details", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-mermaid-fail-"));
+		const victim = path.join(root, "victim.txt");
+		const artifactPath = path.join(root, "0.render_mermaid.log");
+		await fs.writeFile(victim, "SECRET-VICTIM", { mode: 0o600 });
+		await fs.symlink(victim, artifactPath);
+		const session = {
+			allocateOutputArtifact: async () => ({ id: "0", path: artifactPath }),
+		} as unknown as ToolSession;
+		try {
+			const result = await new RenderMermaidTool(session).execute("render-mermaid-fail", {
+				mermaid: "flowchart TD\nA[Start] --> B[Stop]",
+			});
+			const text = textOf(result);
+			expect(text).toContain("Artifact storage failed: no artifact reference is available");
+			expect(text).not.toContain("artifact://");
+			expect(text).not.toContain("symlink");
+			expect(text).not.toContain(victim);
+			expect(result.details?.artifactId).toBeUndefined();
+			expect(await fs.readFile(victim, "utf8")).toBe("SECRET-VICTIM");
+			expect((await fs.lstat(artifactPath)).isSymbolicLink()).toBe(true);
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("does not link a save that finishes late after the session was switched", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-mermaid-late-"));
+		const artifactPath = path.join(root, "0.render_mermaid.log");
+		let ownerToken = Symbol("owner-a");
+		let sessionFile = path.join(root, "owner-a.jsonl");
+		let sessionId = "owner-a";
+		let generation = 1;
+		const session = {
+			getArtifactOwnerToken: () => ownerToken,
+			getSessionFile: () => sessionFile,
+			getSessionId: () => sessionId,
+			getSessionIdentityGeneration: () => generation,
+			allocateOutputArtifact: async () => ({ id: "0", path: artifactPath }),
+		} as unknown as ToolSession;
+		const boundary = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let paused = false;
+		const originalLstat = fs.lstat.bind(fs);
+		const lstatSpy = vi.spyOn(fs, "lstat").mockImplementation((async (...args: Parameters<typeof fs.lstat>) => {
+			if (!paused && String(args[0]) === artifactPath) {
+				paused = true;
+				boundary.resolve();
+				await release.promise;
+			}
+			return originalLstat(...args);
+		}) as typeof fs.lstat);
+		try {
+			const run = new RenderMermaidTool(session).execute("render-mermaid-late", {
+				mermaid: "flowchart TD\nA[Start] --> B[Stop]",
+			});
+			const result = await withTimeout(run, 3_000, "render_mermaid late save blocked");
+			await boundary.promise;
+			const snapshot = JSON.stringify(result);
+			expect(textOf(result)).toContain("save timed out after 1000ms; no artifact reference is available");
+			expect(result.details?.artifactId).toBeUndefined();
+
+			ownerToken = Symbol("owner-b");
+			sessionFile = path.join(root, "owner-b.jsonl");
+			sessionId = "owner-b";
+			generation += 1;
+			release.resolve();
+			await Bun.sleep(1);
+			expect(JSON.stringify(result)).toBe(snapshot);
+			expect(textOf(result)).not.toContain("artifact://");
+			await expect(fs.lstat(artifactPath)).rejects.toMatchObject({ code: "ENOENT" });
+			expect(await fs.readdir(root)).toEqual([]);
+		} finally {
+			release.resolve();
+			lstatSpy.mockRestore();
+			await fs.rm(root, { recursive: true, force: true });
+		}
 	});
 });

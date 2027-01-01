@@ -12,9 +12,10 @@ import sshDescriptionBase from "../prompts/tools/ssh.md" with { type: "text" };
 import { escapePromptMetadata, escapeUntrustedContent } from "../session/messages";
 import type { SessionArtifactPublication } from "../session/session-manager";
 import {
+	artifactSaveFailureText,
 	awaitBoundedArtifactOperation,
-	DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS,
 	DEFAULT_MAX_BYTES,
+	formatArtifactTruncationNotice,
 	streamTailUpdates,
 	TailBuffer,
 	type TerminalArtifactPublisher,
@@ -316,20 +317,10 @@ interface StoredRemoteOutput {
 	failure?: string;
 }
 
-/** Map a bounded save outcome to the failure text shared by both SSH artifact routes. */
-function storedFailureForOutcome(outcome: { status: "settled" | "timed-out" | "busy" | "failed" }): string | undefined {
-	if (outcome.status === "timed-out") {
-		return `save timed out after ${DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS}ms; no artifact reference is available`;
-	}
-	if (outcome.status === "busy") return "save capacity exhausted; no artifact reference is available";
-	if (outcome.status === "failed") return "no artifact reference is available";
-	return undefined;
-}
-
 async function storeBoundedArtifact(factory: () => Promise<string | undefined>): Promise<StoredRemoteOutput> {
 	try {
 		const outcome = await awaitBoundedArtifactOperation(factory, "publication");
-		const failure = storedFailureForOutcome(outcome);
+		const failure = artifactSaveFailureText(outcome);
 		if (failure) return { failure };
 		if (outcome.status !== "settled" || !outcome.value) return {};
 		return { artifactId: outcome.value };
@@ -514,17 +505,33 @@ export class SshTool implements AgentTool<typeof sshSchema, SSHToolDetails> {
 		// reserved path, but publish through the bounded terminal publisher instead
 		// of an unbounded file sink after the command finishes.
 		let artifactPublisher = withSshArtifactOwner(createSshArtifactPublisher(artifactPublication), assertOwner);
+		let reservationFailure: string | undefined;
 		if (!artifactPublication) {
-			const allocated = (await this.session.allocateOutputArtifact?.("ssh")) ?? {};
-			const { path: artifactPath, id: artifactId } = allocated;
-			if (artifactPath && artifactId) {
-				artifactPublisher = withSshArtifactOwner(
-					createSshArtifactPublisher(async content => {
-						await publishExplicitArtifactText(artifactPath, content, assertOwner);
-						return artifactId;
-					}),
-					assertOwner,
-				);
+			const allocateOutputArtifact = this.session.allocateOutputArtifact;
+			if (allocateOutputArtifact) {
+				const outcome = await awaitBoundedArtifactOperation(async () => {
+					assertOwner();
+					const allocated = (await allocateOutputArtifact("ssh")) ?? {};
+					assertOwner();
+					return allocated;
+				}, "publication");
+				if (outcome.status === "settled") {
+					const { path: artifactPath, id: artifactId } = outcome.value;
+					if (artifactPath && artifactId) {
+						artifactPublisher = withSshArtifactOwner(async (content, info) => {
+							assertOwner();
+							const stored =
+								info.omittedBytes > 0
+									? `${content}${formatArtifactTruncationNotice(Buffer.byteLength(content, "utf-8"), info.omittedBytes)}`
+									: content;
+							await publishExplicitArtifactText(artifactPath, stored, assertOwner);
+							assertOwner();
+							return { status: "published" as const, artifactId };
+						}, assertOwner);
+					}
+				} else {
+					reservationFailure = artifactSaveFailureText(outcome);
+				}
 			}
 		}
 		assertOwner();
@@ -551,8 +558,15 @@ export class SshTool implements AgentTool<typeof sshSchema, SSHToolDetails> {
 		let ownerCurrent = ownerIsCurrent();
 		let storedArtifactId = ownerCurrent ? result.artifactId : undefined;
 		let storedFailure: string | undefined;
-		if (remote && exceedsInlineCap(remote, outputSettings) && !storedArtifactId && ownerCurrent) {
-			if (hasCompleteRemoteOutput(result, remote)) {
+		const needsArtifactSave =
+			remote &&
+			!storedArtifactId &&
+			ownerCurrent &&
+			(exceedsInlineCap(remote, outputSettings) || (reservationFailure !== undefined && result.truncated));
+		if (needsArtifactSave) {
+			if (reservationFailure) {
+				storedFailure = reservationFailure;
+			} else if (hasCompleteRemoteOutput(result, remote)) {
 				const stored = await storeFullRemoteOutput(this.session, remote, artifactPublication, assertOwner);
 				ownerCurrent = ownerIsCurrent();
 				storedArtifactId = ownerCurrent ? stored.artifactId : undefined;

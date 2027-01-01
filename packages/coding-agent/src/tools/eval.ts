@@ -3,6 +3,7 @@ import type { ImageContent } from "@gajae-code/ai/core";
 import type { Component } from "@gajae-code/tui";
 import { Markdown, Text } from "@gajae-code/tui";
 import * as z from "zod/v4";
+import { getDefault } from "../config/settings";
 import { jsBackend, pythonBackend } from "../eval";
 import type { ExecutorBackend } from "../eval/backend";
 import type { EvalCellResult, EvalDisplayOutput, EvalLanguage, EvalStatusEvent, EvalToolDetails } from "../eval/types";
@@ -10,7 +11,10 @@ import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import { truncateToVisualLines } from "../modes/components/visual-truncate";
 import { getMarkdownTheme, type Theme } from "../modes/theme/theme";
 import {
+	artifactSaveFailureText,
+	awaitBoundedArtifactOperation,
 	DEFAULT_MAX_BYTES,
+	formatArtifactTruncationNotice,
 	OutputSink,
 	type OutputSummary,
 	TailBuffer,
@@ -19,6 +23,7 @@ import {
 import { getTreeBranch, getTreeContinuePrefix, renderCodeCell } from "../tui";
 import { type NestedToolScope, resolveEvalBackends, type ToolSession } from ".";
 import { captureToolArtifactOwner } from "./artifact-owner";
+import { publishExplicitArtifactText } from "./fetch";
 import {
 	formatStyledTruncationWarning,
 	resolveOutputMaxColumns,
@@ -322,10 +327,20 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		else signal?.addEventListener("abort", abortFromCaller, { once: true });
 		let outputSink: OutputSink | undefined;
 		let outputSummary: OutputSummary | undefined;
+		let reservationFailure: string | undefined;
 		let outputDumped = false;
 		const finalizeOutput = async (): Promise<OutputSummary | undefined> => {
 			if (outputDumped || !outputSink) return outputSummary;
 			outputSummary = await outputSink.dump();
+			if (reservationFailure && !outputSummary.artifactId && !outputSummary.artifactFailureDiagnostic) {
+				const maxInlineBytes = Math.floor(
+					(settings.get("tools.maxInlineResultBytes") ?? getDefault("tools.maxInlineResultBytes")) * 1024,
+				);
+				const outputBytes = Buffer.byteLength(outputSummary.output, "utf-8");
+				if (outputSummary.truncated || (maxInlineBytes > 0 && outputBytes > maxInlineBytes)) {
+					outputSummary = { ...outputSummary, artifactFailureDiagnostic: reservationFailure };
+				}
+			}
 			outputDumped = true;
 			return outputSummary;
 		};
@@ -409,12 +424,28 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				};
 
 				assertActive();
-				const { path: artifactPath, id: artifactId } = (await session.allocateOutputArtifact?.("eval")) ?? {};
-				assertActive();
+				const allocateOutputArtifact = session.allocateOutputArtifact;
+				let artifactPath: string | undefined;
+				let artifactId: string | undefined;
+				if (allocateOutputArtifact) {
+					const outcome = await awaitBoundedArtifactOperation(async () => {
+						assertActive();
+						const allocated = (await allocateOutputArtifact("eval")) ?? {};
+						assertActive();
+						return allocated;
+					}, "publication");
+					assertActive();
+					if (outcome.status === "settled") {
+						artifactPath = outcome.value.path;
+						artifactId = outcome.value.id;
+					} else {
+						reservationFailure = artifactSaveFailureText(outcome) ?? "no artifact reference is available";
+					}
+				}
 				// Only the aggregate sink owns publication. A cell can move the session
 				// after its first chunk, so never open a staging file across SDK calls.
 				const reservedBy = artifactId ? session.getArtifactManager?.() : undefined;
-				const initialPublication = session.captureArtifactPublication?.();
+				const initialPublication = reservationFailure ? undefined : session.captureArtifactPublication?.();
 				const publish: TerminalArtifactPublisher | undefined = initialPublication
 					? async content => {
 							assertSessionOwnerUnchanged("result");
@@ -430,7 +461,24 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 							const id = await publication?.(content, "eval");
 							return id ? { status: "published", artifactId: id } : { status: "unavailable" };
 						}
-					: undefined;
+					: artifactId && artifactPath
+						? async (content, info) => {
+								try {
+									assertSessionOwnerUnchanged("result");
+									const stored =
+										info.omittedBytes > 0
+											? `${content}${formatArtifactTruncationNotice(Buffer.byteLength(content, "utf-8"), info.omittedBytes)}`
+											: content;
+									await publishExplicitArtifactText(artifactPath, stored, () =>
+										assertSessionOwnerUnchanged("result"),
+									);
+									assertSessionOwnerUnchanged("result");
+									return { status: "published", artifactId };
+								} catch {
+									return { status: "failed", diagnostic: "artifact save rejected" };
+								}
+							}
+						: undefined;
 				outputSink = new OutputSink({
 					...(publish ? { artifactPublisher: publish } : { artifactPath, artifactId }),
 					headBytes: resolveOutputSinkHeadBytes(settings),

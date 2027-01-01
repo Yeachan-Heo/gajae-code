@@ -8,6 +8,7 @@ import { getWorktreeDir, hashPath, isEnoent, prompt, untilAborted } from "@gajae
 import * as z from "zod/v4";
 import type { Settings } from "../config/settings";
 import githubDescription from "../prompts/tools/github.md" with { type: "text" };
+import { artifactSaveFailureText, awaitBoundedArtifactOperation } from "../session/streaming-output";
 import { assertWorkflowMutationAllowed } from "../skill-state/workflow-mutation-guard";
 import * as git from "../utils/git";
 import type { ToolSession } from ".";
@@ -2538,22 +2539,36 @@ function formatSearchReposResults(query: string, items: GhSearchRepoResult[]): s
 	return lines.join("\n").trim();
 }
 
+interface SavedGhArtifact {
+	artifactId?: string;
+	failure?: string;
+}
+
 async function saveArtifactText(
 	session: ToolSession,
 	toolType: string,
 	text: string,
 	assertOwner: () => void,
-): Promise<string | undefined> {
-	assertOwner();
-	const { path: artifactPath, id: artifactId } = (await session.allocateOutputArtifact?.(toolType)) ?? {};
-	assertOwner();
-	if (!artifactPath || !artifactId) {
-		return undefined;
+): Promise<SavedGhArtifact> {
+	try {
+		const outcome = await awaitBoundedArtifactOperation(async () => {
+			assertOwner();
+			const { path: artifactPath, id: artifactId } = (await session.allocateOutputArtifact?.(toolType)) ?? {};
+			assertOwner();
+			if (!artifactPath || !artifactId) {
+				return undefined;
+			}
+			await publishExplicitArtifactText(artifactPath, text, assertOwner);
+			assertOwner();
+			return artifactId;
+		}, "publication");
+		const failure = artifactSaveFailureText(outcome);
+		if (failure) return { failure };
+		if (outcome.status !== "settled" || !outcome.value) return {};
+		return { artifactId: outcome.value };
+	} catch {
+		return { failure: "no artifact reference is available" };
 	}
-
-	await publishExplicitArtifactText(artifactPath, text, assertOwner);
-	assertOwner();
-	return artifactId;
 }
 
 function appendArtifactReference(text: string, artifactId: string | undefined, label: string): string {
@@ -2568,15 +2583,38 @@ function buildTextResult(
 	text: string,
 	sourceUrl?: string,
 	details?: GhToolDetails,
-	options?: { artifactId?: string; artifactLabel?: string; untrusted?: boolean },
+	options?: {
+		artifactId?: string;
+		artifactLabel?: string;
+		artifactFailure?: string;
+		untrusted?: boolean;
+	},
 ): AgentToolResult<GhToolDetails> {
 	const visible = appendArtifactReference(text, options?.artifactId, options?.artifactLabel ?? "Saved artifact");
 	// Remote GitHub prose (titles, bodies, comments, search hits, logs) is third-party text.
 	// Pass untrusted:false only for a local confirmation that contains none of it.
-	const modelText = options?.untrusted === false ? visible : wrapUntrustedContent(visible);
+	const wrapped = options?.untrusted === false ? visible : wrapUntrustedContent(visible);
+	const failureNotice = options?.artifactFailure ? `Artifact storage failed: ${options.artifactFailure}` : undefined;
+	const modelText = failureNotice ? `${wrapped}\n\n${failureNotice}` : wrapped;
 	const builder = toolResult<GhToolDetails>(details).text(modelText);
 	if (sourceUrl) {
 		builder.sourceUrl(sourceUrl);
+	}
+	if (failureNotice && options?.artifactFailure) {
+		const totalBytes = Buffer.byteLength(modelText, "utf-8");
+		const totalLines = modelText.split("\n").length;
+		builder.truncationMeta({
+			direction: "tail",
+			truncatedBy: "lines",
+			totalLines,
+			totalBytes,
+			outputLines: totalLines,
+			outputBytes: totalBytes,
+			artifactFailureDiagnostic: options.artifactFailure,
+			artifactFailureNoticeOwner: "body",
+			artifactFailureNoticeText: failureNotice,
+			noticeOwner: "body",
+		});
 	}
 	return builder.done();
 }
@@ -3716,7 +3754,7 @@ async function executeRunWatch(
 					state: "completed",
 					failedJobLogs,
 				});
-				const artifactId = await saveArtifactText(
+				const saved = await saveArtifactText(
 					session,
 					toolName,
 					wrapUntrustedContent(formatRunWatchResult(repo, run, failedJobLogs, tail, { mode: "full" })),
@@ -3726,8 +3764,8 @@ async function executeRunWatch(
 				return buildTextResult(
 					formatRunWatchResult(repo, run, failedJobLogs, tail),
 					run.url,
-					{ ...finalDetails, artifactId },
-					{ artifactId, artifactLabel: "Full failed-job logs" },
+					{ ...finalDetails, artifactId: saved.artifactId },
+					{ artifactId: saved.artifactId, artifactLabel: "Full failed-job logs", artifactFailure: saved.failure },
 				);
 			}
 
@@ -3806,7 +3844,7 @@ async function executeRunWatch(
 				state: "completed",
 				failedJobLogs,
 			});
-			const artifactId = await saveArtifactText(
+			const saved = await saveArtifactText(
 				session,
 				toolName,
 				wrapUntrustedContent(
@@ -3818,8 +3856,8 @@ async function executeRunWatch(
 			return buildTextResult(
 				formatCommitRunWatchResult(repo, headSha, branch, runs, failedJobLogs, tail),
 				undefined,
-				{ ...finalDetails, artifactId },
-				{ artifactId, artifactLabel: "Full failed-job logs" },
+				{ ...finalDetails, artifactId: saved.artifactId },
+				{ artifactId: saved.artifactId, artifactLabel: "Full failed-job logs", artifactFailure: saved.failure },
 			);
 		}
 

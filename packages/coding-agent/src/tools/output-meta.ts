@@ -166,6 +166,7 @@ export interface TruncationOptions {
 	startLine?: number;
 	totalFileLines?: number;
 	artifactId?: string;
+	artifactFailureDiagnostic?: string;
 	maxBytes?: number;
 	noticeOwner?: "body";
 }
@@ -219,7 +220,15 @@ export class OutputMetaBuilder {
 	truncation(result: TruncationResult, options: TruncationOptions): this {
 		if (!result.truncated) return this;
 
-		const { direction, startLine = 1, totalFileLines, artifactId, noticeOwner, maxBytes } = options;
+		const {
+			direction,
+			startLine = 1,
+			totalFileLines,
+			artifactId,
+			artifactFailureDiagnostic,
+			noticeOwner,
+			maxBytes,
+		} = options;
 		const outputLines = result.outputLines ?? result.totalLines;
 		const outputBytes = result.outputBytes ?? result.totalBytes;
 		const isMiddle = direction === "middle" || result.truncatedBy === "middle";
@@ -256,6 +265,7 @@ export class OutputMetaBuilder {
 				elidedLines,
 				elidedBytes,
 				artifactId,
+				artifactFailureDiagnostic,
 			};
 			return this;
 		}
@@ -282,6 +292,7 @@ export class OutputMetaBuilder {
 			...(maxBytes !== undefined ? { maxBytes } : {}),
 			shownRange: { start: shownStart, end: shownEnd },
 			artifactId,
+			artifactFailureDiagnostic,
 			nextOffset: direction === "head" ? shownEnd + 1 : undefined,
 		};
 

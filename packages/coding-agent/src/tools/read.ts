@@ -1968,6 +1968,50 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		return resultBuilder.done();
 	}
 
+	#withUrlArtifactFailure(
+		result: AgentToolResult<ReadToolDetails>,
+		failure: string,
+	): AgentToolResult<ReadToolDetails> {
+		const notice = `Artifact storage failed: ${failure}`;
+		const content = result.content.map((block, index) =>
+			index === result.content.length - 1 && block.type === "text"
+				? { ...block, text: `${block.text}\n\n${notice}` }
+				: block,
+		);
+		const details: ReadToolDetails = { ...(result.details ?? {}) };
+		const finalText = content
+			.filter((block): block is Extract<typeof block, { type: "text" }> => block.type === "text")
+			.map(block => block.text)
+			.join("\n");
+		const meta: OutputMeta = { ...(details.meta ?? {}) };
+		const existing = meta.truncation;
+		if (existing) {
+			meta.truncation = {
+				...existing,
+				artifactFailureDiagnostic: failure,
+				artifactFailureNoticeOwner: "body",
+				artifactFailureNoticeText: notice,
+			};
+		} else {
+			const totalBytes = Buffer.byteLength(finalText, "utf-8");
+			const totalLines = finalText.split("\n").length;
+			meta.truncation = {
+				direction: "tail",
+				truncatedBy: "lines",
+				totalLines,
+				totalBytes,
+				outputLines: totalLines,
+				outputBytes: totalBytes,
+				artifactFailureDiagnostic: failure,
+				artifactFailureNoticeOwner: "body",
+				artifactFailureNoticeText: notice,
+				noticeOwner: "body",
+			};
+		}
+		details.meta = meta;
+		return { ...result, content, details };
+	}
+
 	/**
 	 * Render a multi-range read against in-memory text. Each range emits a
 	 * formatted block with its own anchors / line numbers, blocks are joined
@@ -3022,16 +3066,24 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					cached.wrappedPreambleChars,
 				);
 
-				return this.#buildInMemoryTextResult(selectorInput.text, parsedUrlTarget.offset, parsedUrlTarget.limit, {
-					details: { ...cached.details },
-					sourceUrl: cached.details.finalUrl,
-					entityLabel: "URL output",
-					immutable: true,
-					wrapUntrusted: true,
-					truncationDirection: direction,
-					protectedPrefixChars: selectorInput.preambleChars,
-					truncationMetadataBodyRelative: true,
-				});
+				const result = this.#buildInMemoryTextResult(
+					selectorInput.text,
+					parsedUrlTarget.offset,
+					parsedUrlTarget.limit,
+					{
+						details: { ...cached.details },
+						sourceUrl: cached.details.finalUrl,
+						entityLabel: "URL output",
+						immutable: true,
+						wrapUntrusted: true,
+						truncationDirection: direction,
+						protectedPrefixChars: selectorInput.preambleChars,
+						truncationMetadataBodyRelative: true,
+					},
+				);
+				return cached.artifactFailureDiagnostic
+					? this.#withUrlArtifactFailure(result, cached.artifactFailureDiagnostic)
+					: result;
 			}
 			return executeReadUrl(
 				this.session,
