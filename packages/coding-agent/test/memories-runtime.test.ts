@@ -513,6 +513,37 @@ describe("memories runtime", () => {
 		expect(usedModel.id).toBe("mru-model");
 	});
 
+	test("uses the session-effective default role before shared Settings and session.model", async () => {
+		const sharedDefault = createModel("shared-default");
+		const sessionDefault = createModel("session-default");
+		const fx = await createFixture(undefined, sharedDefault);
+		fx.settings.set("modelRoles", { default: "openai/shared-default" });
+		fx.session.model = sessionDefault;
+		fx.session.getEffectiveModelRole = (role: string) => (role === "default" ? "openai/session-default" : undefined);
+		const allModels = [sharedDefault, sessionDefault];
+		fx.modelRegistry.getAll = vi.fn(() => allModels);
+		fx.modelRegistry.find = vi.fn((provider: string, id: string) =>
+			allModels.find(model => model.provider === provider && model.id === id),
+		);
+		await writeRollout(fx, "thread-session-default");
+		const completeSpy = vi
+			.spyOn(ai, "completeSimple")
+			.mockResolvedValueOnce(stage1Response("session-default"))
+			.mockResolvedValueOnce(consolidatedResponse());
+
+		startMemoryStartupTask({
+			session: fx.session,
+			settings: fx.settings,
+			modelRegistry: fx.modelRegistry,
+			agentDir: fx.agentDir,
+			taskDepth: 0,
+		});
+
+		await waitFor(() => expect(completeSpy).toHaveBeenCalledTimes(2));
+		expect(completeSpy.mock.calls.map(call => (call[0] as Model).id)).toEqual(["session-default", "session-default"]);
+		expect(fx.settings.getModelRole("default")).toBe("openai/shared-default");
+	});
+
 	test("local backend enqueue starts maintenance immediately for the explicit local selector", async () => {
 		const fx = await createFixture({ "memory.backend": "local", "memories.enabled": false });
 		const rolloutPath = path.join(fx.sessionDir, "thread-local.jsonl");

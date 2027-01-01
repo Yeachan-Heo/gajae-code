@@ -81,6 +81,7 @@ import {
 	readConfiguredModelChainEntryId,
 	validateModelProfileOwnershipMarker,
 } from "../config/model-profile-ownership";
+import * as ps from "../config/model-profile-session-state";
 import { EDIT_SNAPSHOT_EXTERNALIZED_NOTICE, editSnapshotReceipt } from "../edit/renderer";
 import type { TtsrInjectionRecord } from "../export/ttsr";
 import {
@@ -1263,7 +1264,14 @@ export type ConfiguredModelChainEntry = SharedConfiguredModelChainEntry;
 
 export type ConfiguredModelChain = Pick<
 	ConfiguredModelChainEntry,
-	"role" | "entries" | "origin" | "identity" | "preserveGlobalProfile" | "explicitHead" | "cleared"
+	| "role"
+	| "entries"
+	| "origin"
+	| "identity"
+	| "preserveGlobalProfile"
+	| "explicitHead"
+	| "cleared"
+	| "sessionModelProfileState"
 >;
 
 export interface DefaultModelSelectionEntriesOptions {
@@ -1271,8 +1279,11 @@ export interface DefaultModelSelectionEntriesOptions {
 	readonly appendTemporaryModelChange?: boolean;
 	readonly configuredDefaultChain?: readonly string[];
 	readonly configuredDefaultChainIdentity?: string;
+	readonly configuredDefaultChainOrigin?: string;
 	readonly preserveGlobalProfile?: true;
 	readonly selectionRole?: string;
+	/** Resulting session profile state committed atomically with the default-chain entry. */
+	readonly sessionModelProfileState?: ps.SessionModelProfileState;
 }
 
 export interface ServiceTierChangeEntry extends SessionEntryBase {
@@ -1693,7 +1704,9 @@ function isValidPersistedReducerState(value: ReducerState): boolean {
 
 function isProviderStateEntry(entry: SessionEntry): boolean {
 	return (
-		(entry.type === "custom" && entry.customType === MODEL_PROFILE_OWNERSHIP_ENTRY) ||
+		(entry.type === "custom" &&
+			(entry.customType === MODEL_PROFILE_OWNERSHIP_ENTRY ||
+				entry.customType === ps.SESSION_MODEL_PROFILE_STATE_ENTRY)) ||
 		[
 			"thinking_level_change",
 			"model_change",
@@ -1709,7 +1722,10 @@ function isProviderStateEntry(entry: SessionEntry): boolean {
 
 function providerStateEntryKey(entry: SessionEntry): string | undefined {
 	if (!isProviderStateEntry(entry)) return undefined;
-	if (entry.type === "custom" && entry.customType === MODEL_PROFILE_OWNERSHIP_ENTRY)
+	if (
+		entry.type === "custom" &&
+		(entry.customType === MODEL_PROFILE_OWNERSHIP_ENTRY || entry.customType === ps.SESSION_MODEL_PROFILE_STATE_ENTRY)
+	)
 		return `${entry.type}:${entry.customType}`;
 	if (entry.type === "configured_model_chain") {
 		// A staged selection can carry its thinking change on the chain record. Keep
@@ -2826,6 +2842,7 @@ export interface SessionContext {
 	models: Record<string, string>;
 	/** Configured fallback chains for model roles on the active branch. */
 	configuredModelChains: Record<string, ConfiguredModelChain>;
+	sessionModelProfileState?: ps.SessionModelProfileState;
 	/** Effective-branch profile owner decision; absent means the legacy inherit marker. */
 	modelProfileOwnershipMarker?: ModelProfileOwnershipMarker;
 
@@ -4029,7 +4046,37 @@ function projectSessionContext(
 	let serviceTier: ServiceTier | undefined;
 	const models: Record<string, string> = {};
 	const configuredModelChains: Record<string, ConfiguredModelChain> = {};
+	let sessionModelProfileState: ps.SessionModelProfileState | undefined;
 	let modelProfileOwnershipMarker: ModelProfileOwnershipMarker | undefined;
+	const retireSavedSessionRoleOverride = (role: string): void => {
+		if (!sessionModelProfileState) return;
+		const overrides = sessionModelProfileState.roleOverrides;
+		if (Object.hasOwn(overrides.modelRoles, role)) delete overrides.modelRoles[role];
+		if (Object.hasOwn(overrides.agentModelOverrides, role)) delete overrides.agentModelOverrides[role];
+	};
+	const selectorMatchesModelChange = (value: unknown, model: string): boolean => {
+		const selectors = Array.isArray(value) ? value : [value];
+		return selectors.some(
+			selector => typeof selector === "string" && (selector === model || selector.startsWith(`${model}:`)),
+		);
+	};
+	const reconcileModelChangeRoleOverride = (role: string, model: string | undefined): void => {
+		if (!sessionModelProfileState) return;
+		const overrides = sessionModelProfileState.roleOverrides;
+		const hasModelRole = Object.hasOwn(overrides.modelRoles, role);
+		const hasAgentRole = Object.hasOwn(overrides.agentModelOverrides, role);
+		if (!hasModelRole && !hasAgentRole) return;
+		// A head-native role selection already committed in the same state payload as its
+		// model_change; an older saved override naming another model is a legacy selection.
+		if (
+			model &&
+			(selectorMatchesModelChange(overrides.modelRoles[role], model) ||
+				selectorMatchesModelChange(overrides.agentModelOverrides[role], model))
+		)
+			return;
+		if (hasModelRole) delete overrides.modelRoles[role];
+		if (hasAgentRole) delete overrides.agentModelOverrides[role];
+	};
 
 	let compaction: CompactionEntry | null = null;
 	const injectedTtsrRulesSet = new Set<string>();
@@ -4067,6 +4114,7 @@ function projectSessionContext(
 				models[role] = entry.model;
 				if (role === "default") hasExplicitDefaultModel = true;
 			}
+			if (role !== "default") reconcileModelChangeRoleOverride(role, entry.model);
 		} else if (entry.type === "configured_model_chain") {
 			const selectionThinkingLevel = configuredModelChainSelectionThinkingLevel(entry);
 			if (selectionThinkingLevel !== undefined) thinkingLevel = selectionThinkingLevel ?? "off";
@@ -4076,10 +4124,58 @@ function projectSessionContext(
 			} else if (configuredChain) {
 				configuredModelChains[configuredChain.role] = configuredChain;
 			}
+			if (configuredChain && "sessionModelProfileState" in configuredChain) {
+				if (configuredChain.sessionModelProfileState === null) sessionModelProfileState = undefined;
+				else {
+					const validated = ps.validateSessionModelProfileState(configuredChain.sessionModelProfileState);
+					if (validated) sessionModelProfileState = validated;
+					else {
+						logger.warn("Ignored unreadable embedded session_model_profile_state chain payload", {
+							entryId: entry.id,
+						});
+						// An unreadable payload cannot preserve earlier session-owned state either.
+						sessionModelProfileState = undefined;
+					}
+				}
+			} else if (
+				configuredChain &&
+				configuredChain.role === "default" &&
+				configuredChain.origin === "model_selection" &&
+				sessionModelProfileState !== undefined
+			) {
+				// A base-version default model selection cannot carry the session-state
+				// clear that head appends with its own selection. Retire earlier
+				// session-owned profile state so the later default selection wins on resume.
+				sessionModelProfileState = undefined;
+			} else if (
+				configuredChain &&
+				configuredChain.role === "default" &&
+				configuredChain.origin === "profile-activation" &&
+				configuredChain.identity !== undefined &&
+				sessionModelProfileState !== undefined
+			) {
+				// A legacy profile activation (no embedded state payload) on the same branch
+				// supersedes any earlier session-owned profile state, even when it names the
+				// same preset: the legacy activation could not carry refreshed session roles.
+				sessionModelProfileState = undefined;
+			} else if (
+				configuredChain &&
+				configuredChain.role !== "default" &&
+				configuredChain.origin === "model_selection" &&
+				sessionModelProfileState !== undefined
+			) {
+				// A later legacy non-default role selection supersedes only that role's saved
+				// session override; other session-owned role overrides remain intact.
+				retireSavedSessionRoleOverride(configuredChain.role);
+			}
 		} else if (entry.type === "custom" && entry.customType === MODEL_PROFILE_OWNERSHIP_ENTRY) {
 			const validated = validateModelProfileOwnershipMarker(entry.data);
 			if (!validated) throw new InvalidModelProfileOwnershipError();
 			modelProfileOwnershipMarker = validated;
+		} else if (entry.type === "custom" && entry.customType === ps.SESSION_MODEL_PROFILE_STATE_ENTRY) {
+			const validated = ps.validateSessionModelProfileState(entry.data);
+			if (validated) sessionModelProfileState = validated;
+			else logger.warn("Ignored unreadable session_model_profile_state entry", { entryId: entry.id });
 		} else if (entry.type === "service_tier_change") {
 			serviceTier = entry.serviceTier ?? undefined;
 		} else if (entry.type === "message" && entry.message.role === "assistant") {
@@ -4498,6 +4594,7 @@ function projectSessionContext(
 		serviceTier,
 		models,
 		configuredModelChains,
+		...(sessionModelProfileState ? { sessionModelProfileState } : {}),
 		...(modelProfileOwnershipMarker ? { modelProfileOwnershipMarker } : {}),
 
 		injectedTtsrRules,
@@ -4546,6 +4643,7 @@ function cloneSessionContext(context: SessionContext): SessionContext {
 			? { ...context.modelProfileOwnershipMarker }
 			: undefined,
 		configuredModelChains: cloneConfiguredModelChains(context.configuredModelChains),
+		sessionModelProfileState: structuredClone(context.sessionModelProfileState),
 
 		injectedTtsrRules: [...context.injectedTtsrRules],
 		injectedTtsrRuleRecords: cloneTtsrRuleRecords(context.injectedTtsrRuleRecords),
@@ -20610,7 +20708,12 @@ export class SessionManager {
 						try {
 							if (write) write.handedOff = true;
 							const replacement = this.#replaceSessionFileSync(tempPath, sessionFile);
-							if (replacement.kind === "restored_previous") throw replacement.error;
+							if (replacement.kind === "restored_previous") {
+								// The previous transcript is canonical again: this attempt definitely did not
+								// publish, so callers may roll back resident state.
+								if (write) write.handedOff = false;
+								throw replacement.error;
+							}
 							tempConsumed = true;
 						} finally {
 							publicationLock?.releaseSync();
@@ -21044,13 +21147,16 @@ export class SessionManager {
 				timestamp: new Date().toISOString(),
 				role: "default",
 				entries: [...options.configuredDefaultChain],
-				origin: "model_selection",
+				origin: options.configuredDefaultChainOrigin ?? "model_selection",
 				...(options.configuredDefaultChainIdentity ? { identity: options.configuredDefaultChainIdentity } : {}),
 				...(options.preserveGlobalProfile === true && options.configuredDefaultChain.length > 0
 					? { preserveGlobalProfile: true }
 					: {}),
 				explicitHead: true,
 				cleared: options.configuredDefaultChain.length === 0,
+				...(options.sessionModelProfileState !== undefined
+					? { sessionModelProfileState: options.sessionModelProfileState }
+					: {}),
 				...(thinkingLevel !== undefined ? { selectionThinkingLevel: thinkingLevel } : {}),
 			};
 			entryIds.set(chainEntry.id, chainEntry);
@@ -25038,6 +25144,9 @@ export class SessionManager {
 			origin: chain.origin,
 			identity: chain.identity,
 			...(preservesGlobalProfile(chain) ? { preserveGlobalProfile: true } : {}),
+			...(chain.sessionModelProfileState !== undefined
+				? { sessionModelProfileState: chain.sessionModelProfileState }
+				: {}),
 			explicitHead: chain.explicitHead,
 			cleared: chain.cleared,
 		};
@@ -25709,6 +25818,9 @@ export class SessionManager {
 		return this.appendCustomEntry(MODEL_PROFILE_OWNERSHIP_ENTRY, validated);
 	}
 
+	appendSessionModelProfileState(state: ps.SessionModelProfileState): string {
+		return this.appendCustomEntry(ps.SESSION_MODEL_PROFILE_STATE_ENTRY, state);
+	}
 	/**
 	 * Persist a model-generated recap as a `session_recap` custom entry on the active
 	 * branch. Commits only when `input.sourceEntryId` is still the last conversation
@@ -25845,9 +25957,143 @@ export class SessionManager {
 	 */
 	appendContextClearEntry(data?: Record<string, unknown>): string {
 		const ownershipMarker = this.getModelProfileOwnershipMarker();
-		const id = this.#appendContextClearRootWithId(data, this.#generateEntryId());
-		if (ownershipMarker) this.appendModelProfileOwnershipMarker(ownershipMarker);
+		const context = this.buildSessionContext();
+		const id = this.#generateEntryId();
+		const entries: SessionEntry[] = [
+			{
+				type: "custom",
+				customType: "context_clear",
+				data,
+				id,
+				parentId: null,
+				timestamp: new Date().toISOString(),
+			},
+		];
+		let parentId = id;
+		const appendChild = (entry: SessionEntry): void => {
+			entry.parentId = parentId;
+			entries.push(entry);
+			parentId = entry.id;
+		};
+		if (ownershipMarker) {
+			const validated = validateModelProfileOwnershipMarker(ownershipMarker);
+			if (!validated) throw new InvalidModelProfileOwnershipError();
+			appendChild({
+				type: "custom",
+				customType: MODEL_PROFILE_OWNERSHIP_ENTRY,
+				data: validated,
+				id: this.#generateEntryId(),
+				parentId,
+				timestamp: new Date().toISOString(),
+			});
+		}
+		for (const chain of Object.values(context.configuredModelChains)) {
+			if (chain.origin === "legacy_session") continue;
+			appendChild({
+				type: "configured_model_chain",
+				id: this.#generateEntryId(),
+				parentId,
+				timestamp: new Date().toISOString(),
+				role: chain.role,
+				entries: [...chain.entries],
+				origin: chain.origin,
+				identity: chain.identity,
+				...(preservesGlobalProfile(chain) ? { preserveGlobalProfile: true } : {}),
+				...(chain.sessionModelProfileState !== undefined
+					? { sessionModelProfileState: context.sessionModelProfileState ?? null }
+					: {}),
+				explicitHead: chain.explicitHead,
+				cleared: chain.cleared,
+			});
+		}
+		// Emit the effective state last: replayed chains must not retire or overwrite the
+		// state this clear carried forward.
+		if (context.sessionModelProfileState) {
+			appendChild({
+				type: "custom",
+				customType: ps.SESSION_MODEL_PROFILE_STATE_ENTRY,
+				data: context.sessionModelProfileState,
+				id: this.#generateEntryId(),
+				parentId,
+				timestamp: new Date().toISOString(),
+			});
+		}
+		if (entries.length === 1) return this.#appendContextClearRootWithId(data, id);
+		this.#branchGeneration++;
+		this.#appendEntriesAtomically(entries);
 		return id;
+	}
+
+	/**
+	 * Append a parent/child entry group as one durable operation. The resident
+	 * branch advances only after the complete group is published; a pre-publication
+	 * failure rolls the resident state back so callers never observe a partial branch.
+	 */
+	#appendEntriesAtomically(entries: readonly SessionEntry[]): void {
+		this.#withSessionPersistenceFenceSync(() => {
+			this.#assertRecoveryHydrationWritable();
+			if (this.#strictClosePending) throw new Error("Session manager is closing.");
+			if (this.#persistError) {
+				throw new SessionAppendPersistenceError("prior_failure", entries[0]!.id, this.#persistError);
+			}
+			this.#deactivateColdForBranchMutation();
+			const previousLeafId = this.#leafId;
+			const previousEntryRevision = this.#entryRevision;
+			const previousLeafRevision = this.#leafRevision;
+			const previousLabelRevision = this.#labelRevision;
+			const previousFileLength = this.#fileEntries.length;
+			const previousHasResidentSentinel = this.#hasResidentSentinel;
+			const residentEntries = entries.map(entry =>
+				this.#prepareEntryForCurrentResidentStore(normalizeSessionEntryForStorage(entry)),
+			) as SessionEntry[];
+			for (const residentEntry of residentEntries) {
+				this.#fileEntries.push(residentEntry);
+				this.#byId.set(residentEntry.id, residentEntry);
+				if (residentEntry.type === "configured_model_chain" && residentEntry.role === "default")
+					this.#invalidateModelProfileMaterializationHistory();
+				if (this.#hasResidentSentinel === false && containsResidentSentinel(residentEntry))
+					this.#hasResidentSentinel = true;
+				if (this.#accumulateEntryUsage(residentEntry))
+					logger.warn("Skipped malformed or overflowing usage on appended entry", {
+						sessionFile: this.#sessionFile,
+						entryId: residentEntry.id,
+					});
+			}
+			this.#leafId = residentEntries.at(-1)?.id ?? previousLeafId;
+			for (let i = 0; i < residentEntries.length; i++) this.#bumpEntryRevision();
+			this.#leafRevision += residentEntries.length;
+			this.#labelRevision += residentEntries.filter(entry => entry.type === "label").length;
+			const rollback = (): void => {
+				this.#fileEntries.length = previousFileLength;
+				for (const residentEntry of residentEntries) this.#byId.delete(residentEntry.id);
+				this.#leafId = previousLeafId;
+				this.#entryRevision = previousEntryRevision;
+				this.#leafRevision = previousLeafRevision;
+				this.#labelRevision = previousLabelRevision;
+				this.#hasResidentSentinel = previousHasResidentSentinel;
+				this.#needsFullRewriteOnNextPersist = true;
+				this.#flushed = false;
+				this.#resetMaterializedCaches();
+			};
+			if (!this.persist || !this.#sessionFile) return;
+			if (!this.#ensuredOnDisk && !this.#needsFullRewriteOnNextPersist) {
+				const hasAssistant = this.#fileEntries.some(
+					entry => entry.type === "message" && entry.message.role === "assistant",
+				);
+				if (!hasAssistant) {
+					this.#flushed = false;
+					this.#ensuredOnDisk = false;
+					return;
+				}
+			}
+			const write = { handedOff: false };
+			try {
+				this.#rewriteFileSync(write);
+			} catch (error) {
+				if (!write.handedOff) rollback();
+				throw this.#recordPersistError(error, write.handedOff);
+			}
+		});
 	}
 
 	#appendContextClearRootWithId(data: Record<string, unknown> | undefined, id: string): string {
