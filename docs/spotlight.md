@@ -167,8 +167,10 @@ truncation) and snapshots are redacted before storage or delivery; Monitor
 descriptions/commands and notifications reuse masked values, ACP cumulative
 polls are streamed through cross-poll masked batching, fallback foreground
 preview and awaiting-input frames use masked batchers, streamed background
-segments retain multiline-secret overlap and withhold oversized unterminated
-segments (including newline-prefixed tails and final flushes), and PTY owner
+segments derive multiline-secret carry and regex-hold rules from the same
+completion-time secret union used for masking (so mid-command additions are
+covered), retain that overlap, and withhold oversized unterminated segments
+(including newline-prefixed tails and final flushes), and PTY owner
 teardown publishes its masked failure synchronously before cancellation while
 preserving masked retained output even when the agent id is undefined. Direct
 unwrapped foreground PTY and master-spawn results use the same completion

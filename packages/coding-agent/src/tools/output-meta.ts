@@ -37,6 +37,7 @@ import {
 	truncateTail,
 } from "../session/streaming-output";
 import {
+	createOutboundRedactionPlan,
 	createOutboundRedactor,
 	createSpotlightScorerDetailed,
 	isJsonProtocolText,
@@ -1239,23 +1240,52 @@ function maskDisplayContentDetails(details: unknown, masker: ((text: string) => 
 
 export type CompletionTextRedaction = { ok: true; text: string } | { ok: false; message: string };
 
+export interface CompletionRedactionPlan {
+	readonly redact?: (text: string) => string;
+	readonly carryLines: number;
+	readonly holdAll: boolean;
+}
+
+export type CompletionRedactionResolution =
+	| { ok: true; plan: CompletionRedactionPlan }
+	| { ok: false; message: string };
+
+/** Resolve the same completion-time secret union and stream-hold policy used by streaming redaction. */
+export async function resolveCompletionRedaction(
+	settings: Settings | undefined,
+	options?: { snapshot?: OutboundSecretSnapshot; admissionFailed?: boolean },
+): Promise<CompletionRedactionResolution> {
+	const snapshot = mergeOutboundSecretSnapshots(options?.snapshot, activeOutputSecretSnapshot());
+	const admissionFailed = options?.admissionFailed === true || activeOutputRedactionFailed();
+	const secretsActive =
+		admissionFailed || settings?.get("secrets.enabled") === true || (snapshot?.entries.length ?? 0) > 0;
+	if (!secretsActive) return { ok: true, plan: { carryLines: 0, holdAll: false } };
+	if (admissionFailed || !settings) {
+		return { ok: false, message: "[output withheld: secret redaction failed]" };
+	}
+	try {
+		const plan = await createOutboundRedactionPlan(settings, snapshot);
+		return {
+			ok: true,
+			plan: plan
+				? { redact: plan.redact, carryLines: plan.carryLines, holdAll: plan.holdAll }
+				: { carryLines: 0, holdAll: false },
+		};
+	} catch {
+		return { ok: false, message: "[output withheld: secret redaction failed]" };
+	}
+}
+
 export async function redactCompletionText(
 	settings: Settings | undefined,
 	text: string,
 	options?: { snapshot?: OutboundSecretSnapshot; admissionFailed?: boolean },
 ): Promise<CompletionTextRedaction> {
-	const snapshot = mergeOutboundSecretSnapshots(options?.snapshot, activeOutputSecretSnapshot());
-	const admissionFailed = options?.admissionFailed === true || activeOutputRedactionFailed();
-	const secretsActive =
-		admissionFailed || settings?.get("secrets.enabled") === true || (snapshot?.entries.length ?? 0) > 0;
-	if (!secretsActive) return { ok: true, text };
-	if (admissionFailed || !settings) {
-		return { ok: false, message: "[output withheld: secret redaction failed]" };
-	}
+	const resolution = await resolveCompletionRedaction(settings, options);
+	if (!resolution.ok) return resolution;
+	if (!resolution.plan.redact) return { ok: true, text };
 	try {
-		const redactor = await createOutboundRedactor(settings, snapshot);
-		if (!redactor) return { ok: true, text };
-		const masked = redactor.redact(text);
+		const masked = resolution.plan.redact(text);
 		if (countNewlineCharacters(masked) !== countNewlineCharacters(text)) {
 			return { ok: false, message: "[output withheld: secret redaction changed line layout]" };
 		}

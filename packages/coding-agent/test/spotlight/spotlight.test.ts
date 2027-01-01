@@ -5954,6 +5954,69 @@ describe("Spotlight security and route regressions", () => {
 		}
 	}, 30_000);
 
+	test("masked stream batcher uses completion-time secret carry rules for mid-command additions", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-mid-secret-batcher-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const secretsPath = path.join(agentDir, "secrets.yml");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: false\n",
+			);
+			await Bun.write(secretsPath, "[]\n");
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			try {
+				const alpha = "mid-plain-alpha-717171";
+				const beta = "mid-plain-beta-727272";
+				const plainYaml = `- type: plain\n  content: ${JSON.stringify(`${alpha}\n${beta}`)}\n`;
+				const plainB64 = Buffer.from(plainYaml).toString("base64");
+				const plainChunks: string[] = [];
+				const plain = await executeBash(
+					`printf '%s' '${plainB64}' | base64 -d > '${secretsPath}'; printf '${alpha}\n'; sleep 0.25; printf '${beta}\n'; sleep 0.1`,
+					{
+						cwd: project,
+						settings,
+						onChunk: chunk => plainChunks.push(chunk),
+						oneShot: true,
+						disableShellSnapshot: true,
+						timeout: 10_000,
+					},
+				);
+				expect(plainChunks.join("")).not.toContain(alpha);
+				expect(plainChunks.join("")).not.toContain(beta);
+				expect(plain.output).not.toContain(alpha);
+				expect(plain.output).not.toContain(beta);
+				expect(plain.output).toContain("REDACTED");
+
+				await Bun.write(secretsPath, "[]\n");
+				const regexYaml = '- type: regex\n  content: "midtok_[a-z0-9]{8}"\n';
+				const regexB64 = Buffer.from(regexYaml).toString("base64");
+				const regexChunks: string[] = [];
+				const regex = await executeBash(
+					`printf '%s' '${regexB64}' | base64 -d > '${secretsPath}'; printf 'midtok_'; sleep 0.25; printf 'abc12345\n'; sleep 0.1`,
+					{
+						cwd: project,
+						settings,
+						onChunk: chunk => regexChunks.push(chunk),
+						oneShot: true,
+						disableShellSnapshot: true,
+						timeout: 10_000,
+					},
+				);
+				expect(regexChunks.join("")).not.toContain("midtok_");
+				expect(regex.output).not.toContain("midtok_");
+				expect(regex.output).toContain("REDACTED");
+			} finally {
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
 	test("ACP bridge masks multiline secrets split across cumulative polls", async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-acp-poll-secret-"));
 		const project = path.join(root, "project");

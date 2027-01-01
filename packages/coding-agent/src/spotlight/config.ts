@@ -179,6 +179,13 @@ export interface OutboundRedactor {
 	hasRegex: boolean;
 }
 
+export interface OutboundRedactionPlan extends OutboundRedactor {
+	/** Matching line-carry window for multiline plain secrets in the current union. */
+	readonly carryLines: number;
+	/** Whether pattern secrets require withholding the entire stream until flush. */
+	readonly holdAll: boolean;
+}
+
 /** Secrets captured before a tool runs so later file removal cannot drop redaction. */
 export interface OutboundSecretSnapshot {
 	readonly entries: readonly SecretEntry[];
@@ -218,15 +225,42 @@ export async function loadOutboundSecretSnapshot(settings: Settings): Promise<Ou
 	return { entries: mergeSecretEntries(loaded.entries, collectEnvSecrets()) };
 }
 
+function outboundRedactionPlanFromEntries(entries: readonly SecretEntry[]): OutboundRedactionPlan | undefined {
+	if (entries.length === 0) return undefined;
+	const redactor = createLinePreservingSecretRedactor(entries);
+	if (!redactor.hasSecrets()) return undefined;
+	let carryLines = 0;
+	let holdAll = false;
+	for (const entry of entries) {
+		if (entry.type === "regex") {
+			holdAll = true;
+			continue;
+		}
+		if (entry.type !== "plain") continue;
+		const lines = entry.content.split(/\r\n|\r|\n/).length - 1;
+		if (lines > carryLines) carryLines = lines;
+	}
+	return {
+		redact: (text: string) => redactor.redact(text),
+		hasRegex: redactor.hasRegex(),
+		carryLines,
+		holdAll,
+	};
+}
+
+/** Build the outgoing redaction plan from an already-captured snapshot. */
+export function createOutboundRedactionPlanFromSnapshot(
+	snapshot: OutboundSecretSnapshot | undefined,
+): OutboundRedactionPlan | undefined {
+	return snapshot ? outboundRedactionPlanFromEntries(snapshot.entries) : undefined;
+}
+
 /** Build the outgoing redactor from an already-captured snapshot. */
 export function createOutboundRedactorFromSnapshot(
 	snapshot: OutboundSecretSnapshot | undefined,
 ): OutboundRedactor | undefined {
-	if (!snapshot || snapshot.entries.length === 0) return undefined;
-	const redactor = createLinePreservingSecretRedactor(snapshot.entries);
-	return redactor.hasSecrets()
-		? { redact: (text: string) => redactor.redact(text), hasRegex: redactor.hasRegex() }
-		: undefined;
+	const plan = createOutboundRedactionPlanFromSnapshot(snapshot);
+	return plan ? { redact: plan.redact, hasRegex: plan.hasRegex } : undefined;
 }
 
 /**
@@ -236,21 +270,25 @@ export function createOutboundRedactorFromSnapshot(
  * A secrets-file read/parse/validation failure throws so the caller refuses the scorer request
  * instead of sending unredacted output. An absent file remains a valid empty configuration.
  */
-export async function createOutboundRedactor(
+export async function createOutboundRedactionPlan(
 	settings: Settings,
 	snapshot?: OutboundSecretSnapshot,
-): Promise<OutboundRedactor | undefined> {
+): Promise<OutboundRedactionPlan | undefined> {
 	if (settings.get("secrets.enabled") !== true) {
-		return createOutboundRedactorFromSnapshot(snapshot);
+		return createOutboundRedactionPlanFromSnapshot(snapshot);
 	}
 	const loaded = await loadSecretsWithStatus(settings.getCwd(), settings.getAgentDir());
 	if (loaded.failed) throw new Error("secrets load failed");
 	const entries = mergeSecretEntries(snapshot?.entries ?? [], loaded.entries, collectEnvSecrets());
-	if (entries.length === 0) return undefined;
-	const redactor = createLinePreservingSecretRedactor(entries);
-	return redactor.hasSecrets()
-		? { redact: (text: string) => redactor.redact(text), hasRegex: redactor.hasRegex() }
-		: undefined;
+	return outboundRedactionPlanFromEntries(entries);
+}
+
+export async function createOutboundRedactor(
+	settings: Settings,
+	snapshot?: OutboundSecretSnapshot,
+): Promise<OutboundRedactor | undefined> {
+	const plan = await createOutboundRedactionPlan(settings, snapshot);
+	return plan ? { redact: plan.redact, hasRegex: plan.hasRegex } : undefined;
 }
 
 /**
