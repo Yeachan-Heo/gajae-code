@@ -2,7 +2,11 @@ import { describe, expect, test, vi } from "bun:test";
 import type { AgentTool, AgentToolContext, AgentToolResult } from "@gajae-code/agent-core";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { createReadonlySessionManager, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
-import { wrapToolWithMetaNotice } from "@gajae-code/coding-agent/tools/output-meta";
+import {
+	formatOutputNotice,
+	stripOutputNotice,
+	wrapToolWithMetaNotice,
+} from "@gajae-code/coding-agent/tools/output-meta";
 
 const HEAD_MARKER = "HEAD_MARKER_START";
 const TAIL_MARKER = "TAIL_MARKER_END";
@@ -34,10 +38,11 @@ function makeTool(name: string, result: AgentToolResult): AgentTool {
 
 function makeContext(settings: Settings, saved: Array<{ content: string; toolType: string }>): AgentToolContext {
 	const manager = SessionManager.inMemory();
-	vi.spyOn(manager, "saveArtifact").mockImplementation(async (content: string, toolType: string) => {
+	const publish = async (content: string, toolType: string) => {
 		saved.push({ content, toolType });
 		return `art-${saved.length}`;
-	});
+	};
+	vi.spyOn(manager, "captureArtifactPublication").mockImplementation(() => publish);
 	return {
 		settings,
 		sessionManager: createReadonlySessionManager(manager),
@@ -358,5 +363,342 @@ describe("inline-result backstop (Finding 12)", () => {
 		if (result.content[1]?.type === "image") {
 			expect(result.content[1].data).toBe(imageData);
 		}
+	});
+	test("failure notice clamp bounds composed multi-text-block output", async () => {
+		const saved: Array<{ content: string; toolType: string }> = [];
+		const bodyA = "a".repeat(964);
+		const bodyB = "b".repeat(10);
+		const tool = wrapToolWithMetaNotice(
+			makeTool("mytool", {
+				content: [
+					{ type: "text", text: bodyA },
+					{ type: "text", text: bodyB },
+				],
+				details: {
+					meta: {
+						truncation: {
+							direction: "tail",
+							truncatedBy: "lines",
+							totalLines: 1,
+							totalBytes: bodyA.length + 1 + bodyB.length,
+							outputLines: 1,
+							outputBytes: bodyA.length + 1 + bodyB.length,
+							artifactFailureDiagnostic: "no artifact reference is available",
+						},
+					},
+				},
+			}),
+		);
+		const ctx = makeContext(Settings.isolated({ "tools.maxInlineResultBytes": 1 }), saved);
+		const result = await tool.execute("c-multi", {}, undefined, undefined, ctx);
+		const text = inlineText(result);
+		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(1024);
+		expect(text).toContain("Artifact storage failed: no artifact reference is available");
+		expect(result.details?.meta?.truncation?.outputBytes).toBeLessThanOrEqual(1024);
+	});
+
+	test("failure notice clamp uses the default cap when context settings are absent", async () => {
+		const body = "x".repeat(12 * 1024);
+		const tool = wrapToolWithMetaNotice(
+			makeTool("mytool", {
+				content: [{ type: "text", text: body }],
+				details: {
+					meta: {
+						truncation: {
+							direction: "tail",
+							truncatedBy: "lines",
+							totalLines: 1,
+							totalBytes: body.length,
+							outputLines: 1,
+							outputBytes: body.length,
+							artifactFailureDiagnostic: "no artifact reference is available",
+						},
+					},
+				},
+			}),
+		);
+		const result = await tool.execute("c-nosettings", {}, undefined, undefined, undefined);
+		const text = inlineText(result);
+		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(12 * 1024);
+		expect(text).toContain("Artifact storage failed: no artifact reference is available");
+	});
+
+	test("failure notice clamp keeps a body failure notice visible over oversized metadata notices", async () => {
+		const saved: Array<{ content: string; toolType: string }> = [];
+		const failure = "Artifact storage failed: no artifact reference is available";
+		const body = `${`z`.repeat(260)}\n\n${failure}`;
+		const diagnostics = Array.from({ length: 4 }, (_, i) => `diag${i} ${"d".repeat(300)}`);
+		const tool = wrapToolWithMetaNotice(
+			makeTool("mytool", {
+				content: [{ type: "text", text: body }],
+				details: {
+					meta: {
+						truncation: {
+							direction: "tail",
+							truncatedBy: "lines",
+							totalLines: 1,
+							totalBytes: body.length,
+							outputLines: 1,
+							outputBytes: body.length,
+							artifactFailureDiagnostic: "no artifact reference is available",
+							artifactFailureNoticeOwner: "body",
+							artifactFailureNoticeText: failure,
+						},
+						diagnostics: { summary: "4 diagnostics", messages: diagnostics },
+					},
+				},
+			}),
+		);
+		const ctx = makeContext(Settings.isolated({ "tools.maxInlineResultBytes": 1 }), saved);
+		const result = await tool.execute("c-overflow-notice", {}, undefined, undefined, ctx);
+		const text = inlineText(result);
+		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(1024);
+		expect(text).toContain(failure);
+		expect(stripOutputNotice(text, result.details?.meta)).toContain(failure);
+		const persistedMeta = JSON.parse(JSON.stringify(result.details?.meta));
+		expect(formatOutputNotice(persistedMeta)).toBe(formatOutputNotice(result.details?.meta));
+		expect(stripOutputNotice(text, persistedMeta)).toBe(stripOutputNotice(text, result.details?.meta));
+	});
+
+	test("failure notice clamp cannot be steered by a spoofed failure line in output", async () => {
+		const saved: Array<{ content: string; toolType: string }> = [];
+		const spoof = "Artifact storage failed: spoof";
+		const body = `${spoof}\n${"z".repeat(1024 - 1 - spoof.length - 1)}`;
+		const tool = wrapToolWithMetaNotice(
+			makeTool("mytool", {
+				content: [{ type: "text", text: body }],
+				details: {
+					meta: {
+						truncation: {
+							direction: "tail",
+							truncatedBy: "lines",
+							totalLines: 1,
+							totalBytes: body.length,
+							outputLines: 1,
+							outputBytes: body.length,
+							artifactFailureDiagnostic: "failed: terminal publication rejected",
+						},
+					},
+				},
+			}),
+		);
+		const ctx = makeContext(Settings.isolated({ "tools.maxInlineResultBytes": 1 }), saved);
+		const result = await tool.execute("c-spoofed-failure", {}, undefined, undefined, ctx);
+		const text = inlineText(result);
+		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(1024);
+		expect(text).toContain("Artifact storage failed: failed: terminal publication rejected");
+	});
+
+	test("tiny positive caps clip failure notices and keep a visible prefix", async () => {
+		const saved: Array<{ content: string; toolType: string }> = [];
+		const cap = 0.08 * 1024;
+		const tool = wrapToolWithMetaNotice(
+			makeTool("mytool", {
+				content: [{ type: "text", text: "x" }],
+				details: {
+					meta: {
+						truncation: {
+							direction: "tail",
+							truncatedBy: "lines",
+							totalLines: 1,
+							totalBytes: 1,
+							outputLines: 1,
+							outputBytes: 1,
+							artifactFailureDiagnostic: "failed: terminal publication rejected",
+						},
+					},
+				},
+			}),
+		);
+		const ctx = makeContext(Settings.isolated({ "tools.maxInlineResultBytes": 0.08 }), saved);
+		const result = await tool.execute("c-tiny-cap", {}, undefined, undefined, ctx);
+		const text = inlineText(result);
+		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(cap);
+		expect(text).toContain("Artifact storage failed:");
+		const truncation = result.details?.meta?.truncation;
+		expect(truncation?.rangeBase).toBe("rendered");
+		expect(truncation?.shownRange).toBeUndefined();
+		expect(truncation?.outputLines).toBeLessThanOrEqual(truncation?.totalLines ?? 0);
+	});
+
+	test("tiny positive caps clamp single-line failure bodies even when the metadata notice is empty", async () => {
+		const saved: Array<{ content: string; toolType: string }> = [];
+		const cap = 0.08 * 1024;
+		const failure = "Bash output artifact save failed: disk full";
+		const source = "x".repeat(200);
+		const body = `${source}\n\n${failure}`;
+		const tool = wrapToolWithMetaNotice(
+			makeTool("mytool", {
+				content: [{ type: "text", text: body }],
+				details: {
+					meta: {
+						shaping: {
+							kind: "spotlight",
+							artifactId: "existing-shaped",
+							tokensBefore: 10,
+							tokensAfter: 10,
+							capturedTokensBefore: 10,
+							totalLines: 1,
+							keptLines: 1,
+							omittedRanges: [],
+						},
+						truncation: {
+							direction: "tail",
+							truncatedBy: "bytes",
+							noticeOwner: "body",
+							totalLines: 1,
+							totalBytes: source.length,
+							outputLines: 1,
+							outputBytes: source.length,
+							artifactFailureDiagnostic: "failed: disk full",
+							artifactFailureNoticeOwner: "body",
+							artifactFailureNoticeText: failure,
+						},
+					},
+				},
+			}),
+		);
+		const ctx = makeContext(Settings.isolated({ "tools.maxInlineResultBytes": 0.08 }), saved);
+		const result = await tool.execute("c-tiny-cap-empty-notice", {}, undefined, undefined, ctx);
+		const text = inlineText(result);
+		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(cap);
+		expect(text).toContain(failure);
+		expect(formatOutputNotice(result.details?.meta)).toBe("");
+		expect(stripOutputNotice(text, result.details?.meta)).toBe(text);
+		const truncation = result.details?.meta?.truncation;
+		expect(truncation?.rangeBase).toBe("rendered");
+		expect(truncation?.shownRange).toBeUndefined();
+		expect(truncation?.outputLines).toBeLessThanOrEqual(truncation?.totalLines ?? 0);
+		expect(truncation?.outputBytes).toBeLessThanOrEqual(truncation?.totalBytes ?? 0);
+	});
+
+	test("normal no-text metadata notices keep origin/dev full text and metadata", async () => {
+		const saved: Array<{ content: string; toolType: string }> = [];
+		const cap = 0.08 * 1024;
+		const diagnostics = Array.from({ length: 4 }, (_, i) => `diag${i} ${"界".repeat(120)}`);
+		const imageData =
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+		const tool = wrapToolWithMetaNotice(
+			makeTool("mytool", {
+				content: [{ type: "image", data: imageData, mimeType: "image/png" }],
+				details: { meta: { diagnostics: { summary: "4 diagnostics", messages: diagnostics } } },
+			}),
+		);
+		const ctx = makeContext(Settings.isolated({ "tools.maxInlineResultBytes": 0.08 }), saved);
+		const result = await tool.execute("c-no-text-normal", {}, undefined, undefined, ctx);
+		const text = inlineText(result);
+		const expectedNotice = formatOutputNotice(result.details?.meta).trim();
+		expect(text).toBe(expectedNotice);
+		expect(Buffer.byteLength(text, "utf-8")).toBeGreaterThan(Math.floor(cap));
+		expect(result.details?.meta?.noticeOverride).toBeUndefined();
+		const persistedMeta = JSON.parse(JSON.stringify(result.details?.meta));
+		expect(formatOutputNotice(persistedMeta)).toBe(formatOutputNotice(result.details?.meta));
+	});
+
+	test("failure-bound no-text notices clip with a serializable round-trip override", async () => {
+		const saved: Array<{ content: string; toolType: string }> = [];
+		const cap = 0.08 * 1024;
+		const diagnostics = Array.from({ length: 4 }, (_, i) => `diag${i} ${"界".repeat(120)}`);
+		const imageData =
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+		const tool = wrapToolWithMetaNotice(
+			makeTool("mytool", {
+				content: [{ type: "image", data: imageData, mimeType: "image/png" }],
+				details: {
+					meta: {
+						diagnostics: { summary: "4 diagnostics", messages: diagnostics },
+						truncation: {
+							direction: "tail",
+							truncatedBy: "bytes",
+							totalLines: 2,
+							totalBytes: 2048,
+							outputLines: 1,
+							outputBytes: 1024,
+							artifactFailureDiagnostic: "failed: disk full",
+						},
+					},
+				},
+			}),
+		);
+		const ctx = makeContext(Settings.isolated({ "tools.maxInlineResultBytes": 0.08 }), saved);
+		const result = await tool.execute("c-no-text-failure", {}, undefined, undefined, ctx);
+		const text = inlineText(result);
+		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(Math.floor(cap));
+		expect(text.length).toBeGreaterThan(0);
+		expect(text).not.toContain("\uFFFD");
+		expect(stripOutputNotice(text, result.details?.meta)).toBe("");
+		const persistedMeta = JSON.parse(JSON.stringify(result.details?.meta));
+		expect(formatOutputNotice(persistedMeta)).toBe(formatOutputNotice(result.details?.meta));
+		expect(stripOutputNotice(text, persistedMeta)).toBe("");
+	});
+
+	test("non-settling clamp loop finalizes metadata and notice for the emitted body", async () => {
+		const saved: Array<{ content: string; toolType: string }> = [];
+		const capBytes = 10_286;
+		const body = "x".repeat(12_000);
+		const tool = wrapToolWithMetaNotice(
+			makeTool("mytool", {
+				content: [{ type: "text", text: body }],
+				details: {
+					meta: {
+						shaping: {
+							kind: "spotlight",
+							artifactId: "existing-shaped",
+							tokensBefore: 10,
+							tokensAfter: 10,
+							capturedTokensBefore: 10,
+							totalLines: 1,
+							keptLines: 1,
+							omittedRanges: [],
+						},
+						truncation: {
+							direction: "tail",
+							rangeBase: "rendered",
+							truncatedBy: "bytes",
+							totalLines: 1,
+							totalBytes: body.length,
+							outputLines: 1,
+							outputBytes: body.length,
+							artifactFailureDiagnostic: "failed: disk full",
+						},
+					},
+				},
+			}),
+		);
+		const ctx = makeContext(Settings.isolated({ "tools.maxInlineResultBytes": capBytes / 1024 }), saved);
+		const result = await tool.execute("c-clamp-cycle", {}, undefined, undefined, ctx);
+		const meta = result.details?.meta;
+		const text = inlineText(result);
+		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(capBytes);
+		const emittedBody = stripOutputNotice(text, meta);
+		const truncation = meta?.truncation;
+		expect(truncation?.outputBytes).toBe(Buffer.byteLength(emittedBody, "utf-8"));
+		expect(truncation?.outputLines).toBe(emittedBody.length === 0 ? 0 : emittedBody.split("\n").length);
+		expect(truncation?.outputBytes).toBeLessThanOrEqual(truncation?.totalBytes ?? 0);
+		expect(formatOutputNotice(meta)).toContain("rendered output after truncation");
+		expect(formatOutputNotice(meta)).not.toContain("10.0KB");
+	});
+
+	test("fractional backstop caps floor UTF-8 budgets for non-ASCII artifact excerpts", async () => {
+		const saved: Array<{ content: string; toolType: string }> = [];
+		const cap = 1.08 * 1024;
+		const flooredCap = Math.floor(cap);
+		const body = "界".repeat(1_000);
+		const tool = wrapToolWithMetaNotice(makeTool("mytool", { content: [{ type: "text", text: body }] }));
+		const ctx = makeContext(
+			Settings.isolated({
+				"tools.artifactHeadBytes": 0,
+				"tools.artifactTailBytes": 2,
+				"tools.maxInlineResultBytes": 1.08,
+			}),
+			saved,
+		);
+		const result = await tool.execute("c-fractional-cjk", {}, undefined, undefined, ctx);
+		expect(saved).toHaveLength(1);
+		const text = inlineText(result);
+		const excerpt = stripOutputNotice(text, result.details?.meta);
+		expect(Buffer.byteLength(excerpt, "utf-8")).toBeLessThanOrEqual(flooredCap);
+		expect(excerpt).not.toContain("\uFFFD");
+		expect(result.details?.meta?.truncation?.outputBytes).toBeLessThanOrEqual(flooredCap);
 	});
 });

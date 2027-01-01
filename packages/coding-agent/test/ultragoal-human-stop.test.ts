@@ -73,6 +73,7 @@ import { AgentSession } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { convertToLlm } from "../src/session/messages";
 import { SessionManager } from "../src/session/session-manager";
+import { DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS } from "../src/session/streaming-output";
 import {
 	lookupOwnedRegistration,
 	registerOwnedRegistration,
@@ -90,6 +91,24 @@ import { withTempHome } from "./helpers/temp-home";
 
 const compactionGateStoreKey = "__gjcHumanStopCompactionGate";
 type CompactionGate = { started: boolean; wait?: Promise<void>; onStarted?: () => void };
+/**
+ * The pre-admission spill timer is a real one-second product limit. Slow CI can
+ * trip it while the test deliberately holds the publisher, so give that specific
+ * timer a test-only margin without changing the product limit.
+ */
+function extendArtifactFinalizationTimerForTest(): void {
+	const realSetTimeout = globalThis.setTimeout;
+	const interceptTimer = (handler: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+		const stack = new Error().stack ?? "";
+		const effectiveDelay =
+			delay === DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS && stack.includes("runArtifactOperation")
+				? DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS * 30
+				: delay;
+		return realSetTimeout(handler, effectiveDelay, ...args);
+	};
+	vi.spyOn(globalThis, "setTimeout").mockImplementation(interceptTimer as typeof setTimeout);
+}
+
 function getCompactionGate(): CompactionGate {
 	const globalWithGate = globalThis as typeof globalThis & { [compactionGateStoreKey]?: CompactionGate };
 	let gate = globalWithGate[compactionGateStoreKey];
@@ -2428,6 +2447,7 @@ describe("human-authoritative Ultragoal stop", () => {
 	}, 15000);
 
 	test("a pre-stop user message waiting behind canonical admission does not clear the stopped-history fence", async () => {
+		extendArtifactFinalizationTimerForTest();
 		const h = await harness("steer", false, true, { goal: "user", preAdmissionArtifactSpill: true });
 		const cwd = h.root.path();
 		const sessionId = h.manager.getSessionId();

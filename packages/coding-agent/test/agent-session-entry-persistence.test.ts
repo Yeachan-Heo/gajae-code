@@ -353,6 +353,7 @@ describe("AgentSession entry persistence", () => {
 				...shellResult("filtered output"),
 				output: `filtered output\n${notice}\n`,
 				artifactFailureDiagnostic: "failed: artifact save rejected",
+				artifactFailureNoticeText: notice,
 			},
 			{ onPersisted: () => persisted.resolve() },
 		);
