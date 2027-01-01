@@ -1276,6 +1276,7 @@ export type ConfiguredModelChain = Pick<
 	| "cleared"
 	| "sessionModelProfileState"
 	| "roleSelectionCorrelationId"
+	| "roleSelectionProvenance"
 >;
 
 export interface DefaultModelSelectionEntriesOptions {
@@ -1676,10 +1677,15 @@ function countParentBucketRecords(bytes: Uint8Array, parentId: string): number {
 	return count;
 }
 
+/** Incremented whenever `providerStateEntryKey` changes which entries provider state retains. */
+const SESSION_MEMORY_PROVIDER_STATE_KEY_VERSION = 2;
+
 interface SessionMemoryCommitContents extends CommitMarkerContents {
 	retirementFirstKeptEntryId?: string;
 	leafId?: string;
 	reducer?: ReducerState;
+	/** Key-semantics version the committed provider state was produced under. */
+	providerStateKeyVersion?: number;
 	/** Resident inline provider-affecting entries only; oversized values live in `metadataDelta`. */
 	providerStateEntries?: SessionEntry[];
 	labels?: Array<[string, string]>;
@@ -4184,12 +4190,15 @@ function projectSessionContext(
 				if (role === "default") hasExplicitDefaultModel = true;
 			}
 			if (role !== "default") {
+				// Correlation ids prove the role write belongs to the staged chain even when
+				// bounded provider-state reduction replaced its paired default model_change
+				// with a later default-only write (dropping the adjacent default entry).
 				const pairedCorrelatedRoleSelection =
-					pendingRoleSelection?.sawDefaultModelChange === true &&
-					pendingRoleSelection.correlationId !== undefined &&
+					pendingRoleSelection?.correlationId !== undefined &&
 					entry.roleSelectionCorrelationId === pendingRoleSelection.correlationId &&
 					!entry.cleared &&
-					pendingRoleSelection.model === entry.model;
+					entry.model !== undefined &&
+					(pendingRoleSelection.model === undefined || pendingRoleSelection.model === entry.model);
 				const pairedBaseRoleSelection =
 					pendingRoleSelection?.sawDefaultModelChange === true &&
 					pendingRoleSelection.correlationId === undefined &&
@@ -4224,7 +4233,10 @@ function projectSessionContext(
 									sawDefaultModelChange: false,
 									correlationId: configuredChain.roleSelectionCorrelationId,
 								};
-							else if (configuredChain.sessionModelProfileState !== null)
+							else if (
+								configuredChain.sessionModelProfileState !== null &&
+								configuredChain.roleSelectionProvenance !== "default_only"
+							)
 								stagedRoleSelection = {
 									sawDefaultModelChange: false,
 									baseRoleSelection: { entries: configuredChain.entries, state: validated },
@@ -17165,6 +17177,7 @@ export class SessionManager {
 				retirementFirstKeptEntryId: runtime.retirementFirstKeptEntryId,
 				leafId: this.#leafId,
 				reducer: runtime.reducer,
+				providerStateKeyVersion: SESSION_MEMORY_PROVIDER_STATE_KEY_VERSION,
 				providerStateEntries: this.#markerProviderStateEntries(),
 				labels: [...runtime.labelsPins.labelsEntries()],
 				usageStatistics: this.#usageStatistics,
@@ -20297,6 +20310,7 @@ export class SessionManager {
 				retirementFirstKeptEntryId?: unknown;
 				leafId?: unknown;
 				reducer?: unknown;
+				providerStateKeyVersion?: unknown;
 				providerStateEntries?: unknown;
 				labels?: unknown;
 				usageStatistics?: unknown;
@@ -20326,6 +20340,10 @@ export class SessionManager {
 				return undefined;
 			if (Object.hasOwn(value, "metadataDelta") && !isValidMetadataDeltaCommit(value.metadataDelta))
 				return undefined;
+			// Older commits retain collapsed `model_change` provider state keyed by type
+			// only; adopting them cannot rebuild a staged role entry pair. Refuse the
+			// marker so startup rebuilds the transcript under current key semantics.
+			if (value.providerStateKeyVersion !== SESSION_MEMORY_PROVIDER_STATE_KEY_VERSION) return undefined;
 			return {
 				gen: value.gen,
 				descriptor: {
@@ -20345,6 +20363,7 @@ export class SessionManager {
 					: {}),
 				...(typeof value.leafId === "string" ? { leafId: value.leafId } : {}),
 				...(value.reducer && typeof value.reducer === "object" ? { reducer: value.reducer as ReducerState } : {}),
+				providerStateKeyVersion: SESSION_MEMORY_PROVIDER_STATE_KEY_VERSION,
 				...(Array.isArray(value.providerStateEntries)
 					? { providerStateEntries: value.providerStateEntries as SessionEntry[] }
 					: {}),
@@ -21240,8 +21259,8 @@ export class SessionManager {
 			entries.push(temporaryEntry);
 			parentId = temporaryEntry.id;
 		}
-		const roleSelectionCorrelationId =
-			options?.selectionRole && options.selectionRole !== "default" ? crypto.randomUUID() : undefined;
+		const hasRoleSelection = options?.selectionRole !== undefined && options.selectionRole !== "default";
+		const roleSelectionCorrelationId = hasRoleSelection ? crypto.randomUUID() : undefined;
 		if (options?.configuredDefaultChain) {
 			const chainEntry: ConfiguredModelChainEntry = {
 				type: "configured_model_chain",
@@ -21261,6 +21280,12 @@ export class SessionManager {
 					? { sessionModelProfileState: options.sessionModelProfileState }
 					: {}),
 				...(roleSelectionCorrelationId ? { roleSelectionCorrelationId } : {}),
+				...(options.configuredDefaultChainOrigin === "profile-activation" &&
+				options.configuredDefaultChain.length > 0 &&
+				!hasRoleSelection &&
+				options.sessionModelProfileState !== undefined
+					? { roleSelectionProvenance: "default_only" as const }
+					: {}),
 				...(thinkingLevel !== undefined ? { selectionThinkingLevel: thinkingLevel } : {}),
 			};
 			entryIds.set(chainEntry.id, chainEntry);
@@ -25251,6 +25276,9 @@ export class SessionManager {
 			...(preservesGlobalProfile(chain) ? { preserveGlobalProfile: true } : {}),
 			...(chain.sessionModelProfileState !== undefined
 				? { sessionModelProfileState: chain.sessionModelProfileState }
+				: {}),
+			...(chain.roleSelectionProvenance !== undefined
+				? { roleSelectionProvenance: chain.roleSelectionProvenance }
 				: {}),
 			explicitHead: chain.explicitHead,
 			cleared: chain.cleared,

@@ -33755,6 +33755,12 @@ export class AgentSession {
 			preserveGlobalProfile,
 			cleared: entries.length === 0,
 			...(embeddedProfileState !== undefined ? { sessionModelProfileState: embeddedProfileState } : {}),
+			...(role === "default" &&
+			origin === "profile-activation" &&
+			entries.length > 0 &&
+			embeddedProfileState !== undefined
+				? { roleSelectionProvenance: "default_only" as const }
+				: {}),
 		});
 		if (role === "default") {
 			this.#defaultFallbackController = undefined;

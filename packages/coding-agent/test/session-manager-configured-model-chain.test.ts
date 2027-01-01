@@ -39,6 +39,25 @@ function chain(entries: string[], origin = "model_selection"): ConfiguredModelCh
 	};
 }
 
+function findSidecarCommit(rootDir: string): string | undefined {
+	const stack = [rootDir];
+	while (stack.length > 0) {
+		const dir = stack.pop()!;
+		let entries: fs.Dirent[];
+		try {
+			entries = fs.readdirSync(dir, { withFileTypes: true });
+		} catch {
+			continue;
+		}
+		for (const entry of entries) {
+			const candidate = path.join(dir, entry.name);
+			if (entry.isDirectory()) stack.push(candidate);
+			else if (entry.isFile() && entry.name === ".session-memory.spill.commit") return candidate;
+		}
+	}
+	return undefined;
+}
+
 describe("SessionManager configured model chain persistence", () => {
 	it("normalizes signed Windows devices when promoting an explicit preserved selection", async () => {
 		const root = makeTempDir();
@@ -583,6 +602,210 @@ describe("SessionManager configured model chain persistence", () => {
 					sessionModelProfileState: profileState,
 				});
 				expect(initial.promoteDefaultModelSelection(stage)).toEqual({ kind: "promoted" });
+				const keptId = initial.appendMessage({
+					role: "user",
+					content: "kept after role selection",
+					timestamp: Date.now(),
+				});
+				initial.appendMessage({ role: "user", content: "kept tail", timestamp: Date.now() });
+				initial.appendCompaction("summary", undefined, keptId, 10_000);
+				initial.setSessionMemoryMode("enabled");
+				sessionFile = initial.getSessionFile() ?? "";
+				expect(sessionFile).not.toBe("");
+			} finally {
+				await initial.close();
+			}
+
+			const cold = await SessionManager.open(sessionFile, destination, storage, "copy-retain", "enabled");
+			let coldContext: SessionContext;
+			try {
+				expect(cold.getSessionMemoryStats().coldRetirementActive).toBe(true);
+				coldContext = cold.buildSessionContext();
+				expect(coldContext.sessionModelProfileState?.roleOverrides.modelRoles.image).toBe(imageSelector);
+			} finally {
+				await cold.close();
+			}
+
+			const eager = await SessionManager.open(sessionFile, destination, storage, "copy-retain", "off");
+			try {
+				expect(eager.buildSessionContext().sessionModelProfileState?.roleOverrides.modelRoles.image).toBe(
+					imageSelector,
+				);
+				expect(eager.buildSessionContext()).toEqual(coldContext);
+			} finally {
+				await eager.close();
+			}
+		},
+		60_000,
+	);
+
+	it("retires an equal-list saved override after a head default-only stage and an interrupted legacy role write", async () => {
+		const root = makeTempDir();
+		const session = SessionManager.create(root, path.join(root, "sessions"));
+		const imageSelector = "anthropic/claude-opus-5-6";
+		const profileState = {
+			version: 1 as const,
+			preset: "session-a",
+			sessionScoped: true,
+			presetRoles: { defaultSelector: "anthropic/claude-sonnet-4-5", modelRoles: {}, agentModelOverrides: {} },
+			roleOverrides: { modelRoles: { image: imageSelector }, agentModelOverrides: {} },
+		};
+		try {
+			session.appendMessage({ role: "user", content: "before selection", timestamp: Date.now() });
+			await session.ensureOnDisk();
+			await session.flush();
+			const stage = await session.stageDefaultModelSelection(imageSelector, "off", {
+				appendThinkingLevel: false,
+				appendTemporaryModelChange: false,
+				configuredDefaultChain: [imageSelector],
+				configuredDefaultChainOrigin: "profile-activation",
+				configuredDefaultChainIdentity: "session-a",
+				sessionModelProfileState: profileState,
+			});
+			expect(session.promoteDefaultModelSelection(stage)).toEqual({ kind: "promoted" });
+			// A downgraded base setModel(model, role) append interrupted before its role chain.
+			session.appendModelChange(imageSelector, "image");
+			const context = session.buildSessionContext();
+			expect(context.sessionModelProfileState?.roleOverrides.modelRoles.image).toBeUndefined();
+		} finally {
+			await session.close();
+		}
+	});
+
+	itPosix(
+		"rejects a legacy provider-state sidecar commit and rebuilds missing role model changes",
+		async () => {
+			const root = makeTempDir();
+			const cwd = path.join(root, "project");
+			const sessionDir = path.join(root, "sessions");
+			fs.mkdirSync(cwd, { recursive: true });
+			fs.mkdirSync(sessionDir, { recursive: true });
+			const storage = new FileSessionStorage();
+			const destination = SessionManager.explicitDestination(sessionDir);
+			const imageSelector = "anthropic/claude-opus-5-6";
+			const profileState = {
+				version: 1 as const,
+				preset: "session-a",
+				sessionScoped: true,
+				presetRoles: { defaultSelector: "anthropic/claude-sonnet-4-5", modelRoles: {}, agentModelOverrides: {} },
+				roleOverrides: { modelRoles: { image: imageSelector }, agentModelOverrides: {} },
+			};
+			const initial = SessionManager.create(cwd, destination, storage);
+			let sessionFile = "";
+			try {
+				initial.appendMessage({ role: "user", content: "before role selection", timestamp: Date.now() });
+				await initial.ensureOnDisk();
+				await initial.flush();
+				// Base-format completed staged role cycle without correlation metadata.
+				initial.appendConfiguredModelChain({
+					role: "default",
+					entries: [imageSelector],
+					origin: "profile-activation",
+					identity: "session-a",
+					explicitHead: true,
+					cleared: false,
+					sessionModelProfileState: profileState,
+				});
+				initial.appendThinkingLevelChange("off");
+				initial.appendModelChange(imageSelector, "default");
+				initial.appendModelChange(imageSelector, "image");
+				const keptId = initial.appendMessage({
+					role: "user",
+					content: "kept after role selection",
+					timestamp: Date.now(),
+				});
+				initial.appendMessage({ role: "user", content: "kept tail", timestamp: Date.now() });
+				initial.appendCompaction("summary", undefined, keptId, 10_000);
+				initial.setSessionMemoryMode("enabled");
+				sessionFile = initial.getSessionFile() ?? "";
+				expect(sessionFile).not.toBe("");
+			} finally {
+				await initial.close();
+			}
+
+			const markerPath = findSidecarCommit(root);
+			if (!markerPath) throw new Error("Expected a sidecar commit marker");
+			const marker = JSON.parse(fs.readFileSync(markerPath, "utf8"));
+			expect(marker.providerStateKeyVersion).toBe(2);
+			delete marker.providerStateKeyVersion;
+			const lastModelChange = [...marker.providerStateEntries]
+				.reverse()
+				.find((entry: { type?: string }) => entry.type === "model_change");
+			marker.providerStateEntries = marker.providerStateEntries.filter(
+				(entry: { type?: string; id?: string }) =>
+					entry.type !== "model_change" || entry.id === lastModelChange?.id,
+			);
+			fs.writeFileSync(markerPath, `${JSON.stringify(marker)}\n`);
+
+			const cold = await SessionManager.open(sessionFile, destination, storage, "copy-retain", "enabled");
+			let coldContext: SessionContext;
+			try {
+				expect(cold.getSessionMemoryStats().coldRetirementActive).toBe(true);
+				coldContext = cold.buildSessionContext();
+				expect(coldContext.sessionModelProfileState?.roleOverrides.modelRoles.image).toBe(imageSelector);
+			} finally {
+				await cold.close();
+			}
+
+			const eager = await SessionManager.open(sessionFile, destination, storage, "copy-retain", "off");
+			try {
+				expect(eager.buildSessionContext().sessionModelProfileState?.roleOverrides.modelRoles.image).toBe(
+					imageSelector,
+				);
+				expect(eager.buildSessionContext()).toEqual(coldContext);
+			} finally {
+				await eager.close();
+			}
+
+			const rebuilt = JSON.parse(fs.readFileSync(markerPath, "utf8"));
+			expect(rebuilt.providerStateKeyVersion).toBe(2);
+			expect(
+				rebuilt.providerStateEntries.filter((entry: { type?: string }) => entry.type === "model_change"),
+			).toHaveLength(2);
+		},
+		60_000,
+	);
+
+	itPosix(
+		"preserves correlated staged role-selection provenance after a later default-only model change",
+		async () => {
+			const root = makeTempDir();
+			const cwd = path.join(root, "project");
+			const agentDir = path.join(root, "agent");
+			fs.mkdirSync(cwd, { recursive: true });
+			const storage = new FileSessionStorage();
+			const destination = SessionManager.managedDestination(cwd, agentDir, storage);
+			const imageSelector = "anthropic/claude-opus-5-6";
+			const profileState = {
+				version: 1 as const,
+				preset: "session-a",
+				sessionScoped: true,
+				presetRoles: { defaultSelector: "anthropic/claude-sonnet-4-5", modelRoles: {}, agentModelOverrides: {} },
+				roleOverrides: {
+					modelRoles: { image: imageSelector },
+					agentModelOverrides: {},
+				},
+			};
+
+			const initial = SessionManager.create(cwd, destination, storage);
+			let sessionFile = "";
+			try {
+				initial.appendMessage({ role: "user", content: "before role selection", timestamp: Date.now() });
+				await initial.ensureOnDisk();
+				await initial.flush();
+				const stage = await initial.stageDefaultModelSelection(imageSelector, "off", {
+					appendThinkingLevel: true,
+					appendTemporaryModelChange: false,
+					configuredDefaultChain: [imageSelector],
+					configuredDefaultChainOrigin: "profile-activation",
+					configuredDefaultChainIdentity: "session-a",
+					selectionRole: "image",
+					sessionModelProfileState: profileState,
+				});
+				expect(initial.promoteDefaultModelSelection(stage)).toEqual({ kind: "promoted" });
+				// A later default-only write replaces the paired default model_change entry
+				// in bounded provider state, moving the role entry next to its staged chain.
+				initial.appendModelChange("anthropic/claude-sonnet-4-5", "default");
 				const keptId = initial.appendMessage({
 					role: "user",
 					content: "kept after role selection",

@@ -140,6 +140,8 @@ export interface ConfiguredModelChainEntry extends SessionEntryBase {
 	sessionModelProfileState?: unknown;
 	/** Correlates this staged chain with the role model_change written by the same operation. */
 	roleSelectionCorrelationId?: string;
+	/** Explicit head-written provenance for a staged profile activation that selected no role. */
+	roleSelectionProvenance?: "default_only";
 }
 
 export interface CustomCompactionSessionEntries {}
