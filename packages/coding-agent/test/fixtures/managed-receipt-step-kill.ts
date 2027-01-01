@@ -13,10 +13,11 @@ if (!root || !step) throw new Error("Invalid fixture arguments");
 const baseDir = path.join(root, "scope");
 fs.mkdirSync(baseDir, { recursive: true, mode: 0o700 });
 const destination = path.join(baseDir, "session.jsonl");
-fs.writeFileSync(destination, "predecessor\n", { mode: 0o600 });
+await Bun.write(destination, "predecessor\n", { mode: 0o600 });
 ManagedSessionStorageTestHooks.forcePathBacked = true;
 if (step === "old-writer-post-exchange" || step === "current-writer-post-exchange") {
 	const before = fs.lstatSync(destination, { bigint: true });
+	const destinationBytes = Buffer.from(await Bun.file(destination).arrayBuffer());
 	const expected = {
 		dev: before.dev,
 		ino: before.ino,
@@ -24,12 +25,13 @@ if (step === "old-writer-post-exchange" || step === "current-writer-post-exchang
 		size: Number(before.size),
 		mtimeNs: before.mtimeNs,
 		ctimeNs: before.ctimeNs,
-		sha256: createHash("sha256").update(fs.readFileSync(destination)).digest("hex"),
+		sha256: createHash("sha256").update(destinationBytes).digest("hex"),
 	};
 	let obstacle: string | undefined;
 
 	ManagedSessionStorageTestHooks.afterReplaceStep = (current, target) => {
 		if (current !== "cleanup-receipt" || target !== destination) return;
+		// This hook runs synchronously between native cleanup steps and cannot await Bun.file/Bun.write.
 		const receiptName = fs.readdirSync(baseDir).find(name => name.startsWith(".gjc-replace-cleanup-"));
 		if (!receiptName) throw new Error("Old writer cleanup receipt is missing");
 		const receipt = JSON.parse(fs.readFileSync(path.join(baseDir, receiptName), "utf8")) as { staging?: unknown };
@@ -39,6 +41,7 @@ if (step === "old-writer-post-exchange" || step === "current-writer-post-exchang
 			baseDir,
 			`.gjc-exact-replace-source-cleanup-${sourceIno.toString(16)}-${process.pid.toString(16)}`,
 		);
+		// Synchronous crash step: the native exchange must see the obstacle before returning.
 		fs.writeFileSync(obstacle, "obstacle\n", { mode: 0o600 });
 	};
 	try {
@@ -57,7 +60,7 @@ if (step === "old-writer-post-exchange" || step === "current-writer-post-exchang
 		if (error instanceof Error && error.message === "Old writer completed without interruption") throw error;
 		if (obstacle) {
 			try {
-				fs.unlinkSync(obstacle);
+				await fs.promises.unlink(obstacle);
 			} catch {}
 		}
 		process.kill(process.pid, "SIGKILL");

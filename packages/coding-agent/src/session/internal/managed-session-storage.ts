@@ -2409,7 +2409,7 @@ export function prepareManagedDirectoryRoot(
 			existing = parent;
 		}
 	}
-	let current = fs.realpathSync.native(existing);
+	let current = canonicalRealpathSync(existing);
 	for (const component of missing) {
 		current = path.join(current, component);
 		const created = ensureDirectoryComponent(current);
@@ -2419,7 +2419,7 @@ export function prepareManagedDirectoryRoot(
 	return managedDirectoryRoot(current);
 }
 export function managedDirectoryRoot(configuredRoot: string): ManagedDirectoryRoot {
-	const canonicalPath = fs.realpathSync.native(configuredRoot);
+	const canonicalPath = canonicalRealpathSync(configuredRoot);
 	const stat = fs.lstatSync(canonicalPath, { bigint: true });
 	if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`Unsafe managed root: ${configuredRoot}`);
 	return managedDirectoryRootFromStat(canonicalPath, stat);
@@ -2555,6 +2555,28 @@ function ensureManagedRoot(root: ManagedDirectoryRoot): void {
 }
 
 /** Resolve aliases above a managed root without following descendant symlinks. */
+function canonicalRealpathSync(pathname: string, depth = 0): string {
+	if (process.platform === "win32") return fs.realpathSync.native(pathname);
+	const resolved = path.resolve(pathname);
+	if (!resolved.includes("\\")) return fs.realpathSync.native(pathname);
+	if (depth > 40) throw new Error(`Managed path realpath depth exceeded: ${pathname}`);
+	// Older Bun releases normalize POSIX backslashes inside realpath even
+	// though lstat accepts them as literal filename bytes.
+	const parsed = path.parse(resolved);
+	let current = parsed.root;
+	for (const component of resolved.slice(parsed.root.length).split(path.sep).filter(Boolean)) {
+		const next = path.join(current, component);
+		const named = fs.lstatSync(next);
+		if (named.isSymbolicLink()) {
+			current = canonicalRealpathSync(path.resolve(current, fs.readlinkSync(next)), depth + 1);
+		} else {
+			current = next;
+		}
+	}
+	return current;
+}
+
+/** Resolve aliases above a managed root without following descendant symlinks. */
 function canonicalizeManagedPathWithinRoot(rootPath: string, pathname: string): string {
 	const canonicalRootPath = path.resolve(rootPath);
 	const namedRoot = fs.lstatSync(canonicalRootPath);
@@ -2571,9 +2593,14 @@ function canonicalizeManagedPathWithinRoot(rootPath: string, pathname: string): 
 		const component = components[index]!;
 		const nextPath = path.join(currentPath, component);
 		if (!reachedManagedRoot) {
+			if (nextPath === canonicalRootPath) {
+				reachedManagedRoot = true;
+				currentPath = canonicalRootPath;
+				continue;
+			}
 			let canonicalPrefix: string;
 			try {
-				canonicalPrefix = fs.realpathSync.native(nextPath);
+				canonicalPrefix = canonicalRealpathSync(nextPath);
 			} catch (error) {
 				const code = (error as NodeJS.ErrnoException).code;
 				if (code === "ENOENT" || code === "ENOTDIR")
