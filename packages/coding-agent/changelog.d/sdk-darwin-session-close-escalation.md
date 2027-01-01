@@ -1,3 +1,5 @@
 ### Fixed
 
 - On macOS, `session.close` again escalates to SIGTERM and SIGKILL for a durably identified slow or hung session host. Delivery rechecks the process incarnation immediately before the numeric kill; a small check-to-kill window remains because macOS has no atomic incarnation-pinned signal. Linux and Windows keep identity-bound native delivery.
+- A retained `terminal_uncertain` row left by a failed close no longer permanently blocks `session.close` and `session.delete` after an upgrade: a retry with one exact indexed identity and a successful launch in the lifecycle ledger stops a live matching host through verified escalation, cleans up an already-exited host without signalling, and records an ordinary terminal close only after exit and endpoint removal. Mismatched or missing incarnations, uncertain creates, forced stale releases, and idle-fenced closes keep their existing refusal.
+- `session.close` no longer reports that SIGTERM or SIGKILL was sent when the final incarnation recheck finds the host already gone and no signal was delivered.

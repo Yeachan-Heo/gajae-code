@@ -1428,6 +1428,62 @@ export class LifecycleLedger {
 		return this.#byIdentity.get(identity);
 	}
 
+	/**
+	 * Launch (create/fork/resume) ledger entries that name one exact indexed
+	 * lifecycle authority. A successful launch (`terminal_ok`) proves the later
+	 * terminal-uncertain index row came from a failed close of an established
+	 * host; an uncertain launch (`terminal_uncertain`) keeps that row with create
+	 * reconciliation. Missing or multiple matches prove neither and must be refused.
+	 */
+	findLaunchEntriesForSessionLifecycle(
+		sessionId: string,
+		stateRoot: string,
+		effectMarker: string,
+	): LifecycleLedgerEntry[] {
+		const expectedRoot = path.resolve(stateRoot);
+		const matches: LifecycleLedgerEntry[] = [];
+		for (const current of this.#byIdentity.values()) {
+			const operationKey = current.operationKey;
+			if (
+				operationKey === undefined ||
+				!(
+					operationKey.startsWith("session.create\u0000") ||
+					operationKey.startsWith("session.fork\u0000") ||
+					operationKey.startsWith("session.resume\u0000")
+				)
+			)
+				continue;
+			if (current.effectMarker !== effectMarker || current.intendedSessionId !== sessionId) continue;
+			const intent = current.effectIntent;
+			if (
+				intent?.sessionId !== sessionId ||
+				typeof intent.stateRoot !== "string" ||
+				path.resolve(intent.stateRoot) !== expectedRoot
+			)
+				continue;
+			matches.push(current);
+		}
+		return matches;
+	}
+
+	/** Identities of uncertain close rows that fence this session from deletion. */
+	uncertainCloseIdentitiesForSession(sessionId: string, excludingIdentity: string): string[] {
+		const identities: string[] = [];
+		for (const current of this.#byIdentity.values()) {
+			if (current.identity === excludingIdentity || current.state !== "terminal_uncertain") continue;
+			if (current.operationKey?.startsWith("session.close\u0000") !== true) continue;
+			const fencedSessions = [
+				current.uncertainCleanupSessionId,
+				current.intendedSessionId,
+				pendingCleanupSessionId(current.response),
+				pendingCleanupSessionId(current.unresolvedCleanupResponse),
+				...(current.uncertainCleanupSessionIds ?? []),
+			];
+			if (fencedSessions.includes(sessionId)) identities.push(current.identity);
+		}
+		return identities;
+	}
+
 	listUncertainCreatesBySessionId(
 		sessionId: string,
 		effectMarker?: string,

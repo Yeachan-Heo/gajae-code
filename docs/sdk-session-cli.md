@@ -389,8 +389,18 @@ most recent retained entries.
 indexed authority, asks the host to shut down gracefully, escalates to SIGTERM
 against the durably identified session process when graceful teardown exceeds
 the bounded deadline, and appends terminal `session_closed` evidence. A session
-whose ownership is `terminalUncertain` is refused rather than signalled — that
-is what `retire` is for.
+whose ownership is `terminalUncertain` is normally refused rather than
+signalled. A row left by a failed close can be closed again when it still names
+one exact identity — same session, generation, state root, pid, and recorded
+process incarnation, unambiguous, with no newer generation, and backed by a
+successful launch in the lifecycle ledger: a live host with that incarnation is
+stopped through the verified escalation, an already-exited host is cleaned up
+without any signal, and only after the exit is proven and the endpoint is gone
+an ordinary terminal close is recorded so `session.delete` can proceed. Rows
+from an uncertain create remain with `retire`; `forcedStaleRelease`, `--if-idle`,
+and mismatched, unreadable, or missing incarnations keep their existing refusal.
+A retry that fails again leaves the row uncertain. When the final recheck finds
+the host already gone, the response does not claim that a signal was sent.
 
 ```sh
 gjc sdk session close <sessionId> [--if-idle] [--agent-dir <agent-dir>] [--idempotency-key <key>]

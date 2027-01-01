@@ -14,7 +14,7 @@ import {
 	writeEffectMarker,
 } from "../src/sdk/broker/lifecycle";
 import * as processIncarnationModule from "../src/sdk/broker/process-incarnation";
-import { processIncarnation } from "../src/sdk/broker/process-incarnation";
+import { observeProcessIncarnation, processIncarnation } from "../src/sdk/broker/process-incarnation";
 import type { IndexedSession } from "../src/sdk/broker/session-index";
 import { SpawnAuthorityStore } from "../src/sdk/broker/spawn-authority";
 import { createSpawnSubstrateProvider } from "../src/sdk/broker/spawn-substrate";
@@ -354,6 +354,70 @@ function terminatingSignals(kill: { mock: { calls: unknown[][] } }): unknown[][]
 	return kill.mock.calls.filter(([, signal]) => signal === "SIGTERM" || signal === "SIGKILL");
 }
 
+async function waitForProcessAbsent(pid: number): Promise<void> {
+	const deadline = Date.now() + 5_000;
+	while (Date.now() < deadline) {
+		if (observeProcessIncarnation(pid).status === "absent") return;
+		await Bun.sleep(10);
+	}
+	throw new Error(`Timed out waiting for process ${pid} to exit`);
+}
+
+async function seedBaseFailedCloseRow(
+	host: Awaited<ReturnType<typeof fixture>>,
+	options: { omitIncarnation?: boolean; forcedStaleRelease?: boolean } = {},
+) {
+	await host.broker.index.refresh();
+	const registered = host.broker.index.listSessions().sessions.find(row => row.sessionId === host.sessionId);
+	if (!registered) throw new Error("Missing indexed row");
+	const includeIncarnation = options.omitIncarnation !== true;
+	await host.broker.index.append({
+		type: "lifecycle_terminal",
+		sessionId: registered.sessionId,
+		locator: registered.locator,
+		endpointGeneration: registered.endpointGeneration,
+		pid: registered.pid,
+		...(includeIncarnation && registered.processIncarnation !== undefined
+			? { processIncarnation: registered.processIncarnation }
+			: {}),
+		...(includeIncarnation && registered.hostIncarnation !== undefined
+			? { hostIncarnation: registered.hostIncarnation }
+			: {}),
+		...(registered.endpointMtimeMs === undefined ? {} : { endpointMtimeMs: registered.endpointMtimeMs }),
+		...(options.forcedStaleRelease === true && registered.endpointFileId !== undefined
+			? { endpointFileId: registered.endpointFileId }
+			: {}),
+		...(registered.lifecycleRequestId === undefined ? {} : { lifecycleRequestId: registered.lifecycleRequestId }),
+		terminalUncertain: true,
+		...(options.forcedStaleRelease === true ? { forcedStaleRelease: true } : {}),
+	});
+	await host.broker.index.refresh();
+	return registered;
+}
+
+async function seedBaseFailedCloseLedger(broker: Broker, sessionId: string, key: string): Promise<string> {
+	const identity = `base-failed-close-${key}`;
+	await broker.ledger.begin(identity, `base-close-request-${key}`, {
+		operationKey: `session.close\u0000${key}`,
+		fingerprint: `base-close-fingerprint-${key}`,
+		intendedSessionId: sessionId,
+	});
+	await broker.ledger.transition(identity, "effect_started", {
+		intendedSessionId: sessionId,
+		effectMarker: `base-close-marker-${key}`,
+	});
+	await broker.ledger.transition(identity, "terminal_uncertain", {
+		response: {
+			ok: false,
+			error: {
+				code: "terminal_uncertain",
+				message: "Session did not unregister, remove its endpoint, and exit after bounded shutdown escalation.",
+			},
+		},
+	});
+	return identity;
+}
+
 async function findSessionTranscript(dir: string, sessionId: string): Promise<string | undefined> {
 	let entries: string[];
 	try {
@@ -667,7 +731,7 @@ test("a Darwin close treats a host that exits before the final recheck as absent
 		expect(recheckReached).toBe(true);
 		expect(terminatingSignals(kill)).toEqual([]);
 		expect(signalRoot).not.toHaveBeenCalled();
-		expect(closed).toMatchObject({ ok: true, result: { sessionId: host.sessionId } });
+		expect(closed).toEqual({ ok: true, result: { sessionId: host.sessionId } });
 		setProcessIncarnationForTest(host.broker, undefined);
 		await host.broker.index.append({ type: "host_unregistered", ...fence });
 		await host.broker.index.refresh();
@@ -688,6 +752,351 @@ test("a Darwin close treats a host that exits before the final recheck as absent
 		await host.cleanup();
 	}
 }, 25_000);
+
+test("a base failed-close uncertain row recovers a live host on both signal paths and allows deletion", async () => {
+	for (const platform of ["darwin", "linux"] as const) {
+		const host = await fixture();
+		const realKill = process.kill;
+		const kill = spyOn(process, "kill");
+		const signalRoot = spyOn(native.Process.prototype, "signalRoot");
+		let hostPid = 0;
+		try {
+			await host.idle();
+			const row = await seedBaseFailedCloseRow(host);
+			hostPid = row.pid;
+			const locator = row.locator;
+			await seedBaseFailedCloseLedger(host.broker, host.sessionId, `live-${platform}`);
+			if (platform === "darwin") setLifecycleHostPlatformForTest("darwin");
+			await host.broker.stop();
+			await host.broker.start();
+			await host.broker.index.refresh();
+			expect(
+				host.broker.index.listSessions().sessions.find(session => session.sessionId === host.sessionId),
+			).toMatchObject({
+				terminalUncertain: true,
+			});
+			const closed = await host.broker.handleRequest(
+				"session.close",
+				{ sessionId: host.sessionId },
+				`recover-live-${platform}`,
+			);
+			expect(closed).toMatchObject({
+				ok: true,
+				result: { sessionId: host.sessionId, note: expect.stringContaining("sent SIGTERM") },
+			});
+			if (platform === "darwin") {
+				expect(terminatingSignals(kill)).toEqual([[hostPid, "SIGTERM"]]);
+				expect(signalRoot).not.toHaveBeenCalled();
+			} else {
+				expect(signalRoot).toHaveBeenCalled();
+				expect(terminatingSignals(kill)).toEqual([]);
+			}
+			const sessionPath = await findSessionTranscript(host.root, host.sessionId);
+			if (!sessionPath) throw new Error("Missing session transcript");
+			const deleted = await host.broker.handleRequest(
+				"session.delete",
+				{ sessionId: host.sessionId, sessionPath, cwd: locator.cwd },
+				`delete-recover-live-${platform}`,
+			);
+			expect(deleted).toEqual({ ok: true, result: { sessionId: host.sessionId } });
+		} finally {
+			setLifecycleHostPlatformForTest(undefined);
+			kill.mockRestore();
+			signalRoot.mockRestore();
+			if (hostPid) {
+				try {
+					realKill(hostPid, "SIGKILL");
+				} catch {}
+				await waitForProcessAbsent(hostPid).catch(() => undefined);
+			}
+			await host.cleanup();
+		}
+	}
+}, 45_000);
+
+test("a base failed-close uncertain row closes an already-exited host without a signal and allows deletion", async () => {
+	for (const platform of ["darwin", "linux"] as const) {
+		const host = await fixture();
+		const realKill = process.kill;
+		const kill = spyOn(process, "kill").mockImplementation((candidate, signal) => {
+			if (signal === "SIGTERM" || signal === "SIGKILL") {
+				throw new Error("An exited host must not be signalled");
+			}
+			return realKill(candidate, signal);
+		});
+		let signalRootCalls = 0;
+		const signalRoot = spyOn(native.Process.prototype, "signalRoot").mockImplementation(() => {
+			signalRootCalls += 1;
+			return true;
+		});
+		let hostPid = 0;
+		try {
+			await host.idle();
+			const row = await seedBaseFailedCloseRow(host);
+			hostPid = row.pid;
+			const locator = row.locator;
+			await seedBaseFailedCloseLedger(host.broker, host.sessionId, `exited-${platform}`);
+			realKill(hostPid, "SIGKILL");
+			await waitForProcessAbsent(hostPid);
+			if (platform === "darwin") setLifecycleHostPlatformForTest("darwin");
+			await host.broker.stop();
+			await host.broker.start();
+			const closed = await host.broker.handleRequest(
+				"session.close",
+				{ sessionId: host.sessionId },
+				`recover-exited-${platform}`,
+			);
+			expect(closed).toEqual({ ok: true, result: { sessionId: host.sessionId } });
+			expect(terminatingSignals(kill)).toEqual([]);
+			expect(signalRootCalls).toBe(0);
+			const sessionPath = await findSessionTranscript(host.root, host.sessionId);
+			if (!sessionPath) throw new Error("Missing session transcript");
+			const deleted = await host.broker.handleRequest(
+				"session.delete",
+				{ sessionId: host.sessionId, sessionPath, cwd: locator.cwd },
+				`delete-recover-exited-${platform}`,
+			);
+			expect(deleted).toEqual({ ok: true, result: { sessionId: host.sessionId } });
+		} finally {
+			setLifecycleHostPlatformForTest(undefined);
+			kill.mockRestore();
+			signalRoot.mockRestore();
+			if (hostPid) {
+				try {
+					realKill(hostPid, "SIGKILL");
+				} catch {}
+				await waitForProcessAbsent(hostPid).catch(() => undefined);
+			}
+			await host.cleanup();
+		}
+	}
+}, 45_000);
+
+test("a base failed-close uncertain row refuses reused, unreadable, and missing incarnations without signalling", async () => {
+	for (const variant of ["reused", "unreadable", "missing"] as const) {
+		const host = await fixture();
+		const realKill = process.kill;
+		const signals: unknown[] = [];
+		const kill = spyOn(process, "kill").mockImplementation((candidate, signal) => {
+			if (signal === "SIGTERM" || signal === "SIGKILL") {
+				signals.push([candidate, signal]);
+				return true;
+			}
+			return realKill(candidate, signal);
+		});
+		const signalRoot = spyOn(native.Process.prototype, "signalRoot").mockImplementation(() => {
+			signals.push("signalRoot");
+			return true;
+		});
+		let hostPid = 0;
+		try {
+			await host.idle();
+			const row = await seedBaseFailedCloseRow(host, { omitIncarnation: variant === "missing" });
+			hostPid = row.pid;
+			await seedBaseFailedCloseLedger(host.broker, host.sessionId, `mismatch-${variant}`);
+			await host.broker.stop();
+			await host.broker.start();
+			if (variant === "reused")
+				setProcessIncarnationForTest(host.broker, candidate =>
+					candidate === hostPid ? "linux:replacement-incarnation" : processIncarnation(candidate),
+				);
+			if (variant === "unreadable")
+				setProcessIncarnationForTest(host.broker, candidate =>
+					candidate === hostPid ? undefined : processIncarnation(candidate),
+				);
+			const response = await host.broker.handleRequest(
+				"session.close",
+				{ sessionId: host.sessionId },
+				`recover-mismatch-${variant}`,
+			);
+			expect(response).toMatchObject({
+				ok: false,
+				error: {
+					code: "terminal_uncertain",
+					message: "Session ownership is uncertain and cannot be closed safely.",
+				},
+			});
+			expect(signals).toEqual([]);
+			await host.broker.index.refresh();
+			expect(
+				host.broker.index.listSessions().sessions.find(session => session.sessionId === host.sessionId),
+			).toMatchObject({ terminalUncertain: true });
+			const sessionPath = await findSessionTranscript(host.root, host.sessionId);
+			if (!sessionPath) throw new Error("Missing session transcript");
+			const deleted = await host.broker.handleRequest(
+				"session.delete",
+				{ sessionId: host.sessionId, sessionPath, cwd: host.root },
+				`delete-recover-mismatch-${variant}`,
+			);
+			expect(deleted).toMatchObject({ ok: false, error: { code: "terminal_uncertain" } });
+		} finally {
+			setProcessIncarnationForTest(host.broker, undefined);
+			kill.mockRestore();
+			signalRoot.mockRestore();
+			if (hostPid) {
+				try {
+					realKill(hostPid, "SIGKILL");
+				} catch {}
+				await waitForProcessAbsent(hostPid).catch(() => undefined);
+			}
+			await host.cleanup();
+		}
+	}
+}, 45_000);
+
+test("a close retry preserves an uncertain create row and its refusal", async () => {
+	const root = await fs.mkdtemp(path.join(import.meta.dirname, ".tmp-uncertain-create-close-"));
+	const agentDir = path.join(root, "agent");
+	const cwd = path.join(root, "workspace");
+	const stateRoot = path.join(root, "state");
+	const sessionId = "uncertain-create-close";
+	const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], {
+		stdio: ["ignore", "ignore", "ignore"],
+	});
+	const broker = new Broker({ agentDir });
+	const realKill = process.kill;
+	const signals: unknown[] = [];
+	const kill = spyOn(process, "kill").mockImplementation((candidate, signal) => {
+		if (signal === "SIGTERM" || signal === "SIGKILL") {
+			signals.push([candidate, signal]);
+			return true;
+		}
+		return realKill(candidate, signal);
+	});
+	const signalRoot = spyOn(native.Process.prototype, "signalRoot").mockImplementation(() => {
+		signals.push("signalRoot");
+		return true;
+	});
+	try {
+		await fs.mkdir(cwd, { recursive: true });
+		await fs.mkdir(path.join(stateRoot, "sdk"), { recursive: true });
+		const pid = child.pid;
+		if (!pid) throw new Error("Missing child pid");
+		const incarnation = processIncarnation(pid);
+		if (!incarnation) throw new Error("Missing child incarnation");
+		await broker.start();
+		await broker.index.append({
+			type: "host_registered",
+			sessionId,
+			locator: { cwd, worktreeRoot: null, stateRoot },
+			endpointGeneration: 2,
+			pid,
+			hostIncarnation: incarnation,
+			endpointMtimeMs: 1_000_000,
+			lifecycleRequestId: "uncertain-create-effect",
+		});
+		await broker.index.append({
+			type: "lifecycle_terminal",
+			sessionId,
+			locator: { cwd, worktreeRoot: null, stateRoot },
+			endpointGeneration: 2,
+			pid,
+			hostIncarnation: incarnation,
+			endpointMtimeMs: 1_000_000,
+			lifecycleRequestId: "uncertain-create-effect",
+			terminalUncertain: true,
+		});
+		const createIdentity = "uncertain-create-identity";
+		await broker.ledger.begin(createIdentity, "uncertain-create-request", {
+			operationKey: "session.create\u0000uncertain-create-key",
+			fingerprint: "uncertain-create-fingerprint",
+		});
+		await broker.ledger.transition(createIdentity, "effect_started", {
+			intendedSessionId: sessionId,
+			effectMarker: "uncertain-create-effect",
+			effectIntent: { sessionId, stateRoot, childOwnershipEstablished: true },
+		});
+		await broker.ledger.transition(createIdentity, "terminal_uncertain", {
+			response: { ok: false, error: { code: "terminal_uncertain", message: "fixture" } },
+		});
+		await broker.stop();
+		await broker.start();
+		const response = await broker.handleRequest("session.close", { sessionId }, "retry-uncertain-create");
+		expect(response).toMatchObject({
+			ok: false,
+			error: { code: "terminal_uncertain", message: "Session ownership is uncertain and cannot be closed safely." },
+		});
+		expect(signals).toEqual([]);
+		await broker.index.refresh();
+		expect(broker.index.listSessions().sessions.find(session => session.sessionId === sessionId)).toMatchObject({
+			terminalUncertain: true,
+		});
+		const deleted = await broker.handleRequest("session.delete", { sessionId }, "delete-uncertain-create");
+		expect(deleted).toMatchObject({ ok: false, error: { code: "terminal_uncertain" } });
+	} finally {
+		kill.mockRestore();
+		signalRoot.mockRestore();
+		if (child.exitCode === null) child.kill("SIGKILL");
+		await child.exited;
+		await broker.stop().catch(() => undefined);
+		await fs.rm(root, { recursive: true, force: true });
+	}
+}, 20_000);
+
+test("an uncertain forced stale release or idle-fenced close keeps the existing refusal", async () => {
+	for (const scenario of ["forced-stale", "if-idle"] as const) {
+		const host = await fixture();
+		const realKill = process.kill;
+		const signals: unknown[] = [];
+		const kill = spyOn(process, "kill").mockImplementation((candidate, signal) => {
+			if (signal === "SIGTERM" || signal === "SIGKILL") {
+				signals.push([candidate, signal]);
+				return true;
+			}
+			return realKill(candidate, signal);
+		});
+		const signalRoot = spyOn(native.Process.prototype, "signalRoot").mockImplementation(() => {
+			signals.push("signalRoot");
+			return true;
+		});
+		let hostPid = 0;
+		try {
+			await host.idle();
+			const row = await seedBaseFailedCloseRow(host, { forcedStaleRelease: scenario === "forced-stale" });
+			hostPid = row.pid;
+			await seedBaseFailedCloseLedger(host.broker, host.sessionId, `unchanged-${scenario}`);
+			await host.broker.stop();
+			await host.broker.start();
+			const response = await host.broker.handleRequest(
+				"session.close",
+				{ sessionId: host.sessionId, ...(scenario === "if-idle" ? { ifIdle: true } : {}) },
+				`recover-unchanged-${scenario}`,
+			);
+			expect(response).toMatchObject({
+				ok: false,
+				error: {
+					code: "terminal_uncertain",
+					message: "Session ownership is uncertain and cannot be closed safely.",
+				},
+			});
+			expect(signals).toEqual([]);
+			await host.broker.index.refresh();
+			const current = host.broker.index
+				.listSessions()
+				.sessions.find(session => session.sessionId === host.sessionId);
+			expect(current).toMatchObject({ terminalUncertain: true });
+			if (scenario === "forced-stale") expect(current?.forcedStaleRelease).toBe(true);
+			const sessionPath = await findSessionTranscript(host.root, host.sessionId);
+			if (!sessionPath) throw new Error("Missing session transcript");
+			const deleted = await host.broker.handleRequest(
+				"session.delete",
+				{ sessionId: host.sessionId, sessionPath, cwd: host.root },
+				`delete-unchanged-${scenario}`,
+			);
+			expect(deleted).toMatchObject({ ok: false, error: { code: "terminal_uncertain" } });
+		} finally {
+			kill.mockRestore();
+			signalRoot.mockRestore();
+			if (hostPid) {
+				try {
+					realKill(hostPid, "SIGKILL");
+				} catch {}
+				await waitForProcessAbsent(hostPid).catch(() => undefined);
+			}
+			await host.cleanup();
+		}
+	}
+}, 45_000);
 
 test("a retired target with a reused pid never signals an unregistered successor marker", async () => {
 	const root = await fs.mkdtemp(path.join(import.meta.dirname, ".tmp-retired-pid-"));
