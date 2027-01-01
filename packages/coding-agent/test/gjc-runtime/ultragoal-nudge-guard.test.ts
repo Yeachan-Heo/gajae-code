@@ -374,6 +374,12 @@ describe("ultragoal nudge guard", () => {
 		await expect(assertUltragoalPauseAllowed(cwd)).rejects.toThrow(/try-harder nudge \(1\/2\)/);
 		await expect(assertUltragoalPauseAllowed(cwd)).rejects.toThrow(/try-harder nudge \(2\/2\)/);
 		await expect(assertUltragoalPauseAllowed(cwd)).rejects.toThrow(/guard refusal.*workable alternative/i);
+		await expect(assertUltragoalAskAllowed(cwd, { sessionId: TEST_SESSION_ID })).rejects.toThrow(
+			/Ultragoal ask guard blocked ask/,
+		);
+		await expect(
+			assertCanCompleteCurrentGoal({ cwd, currentGoal: DEFAULT_OBJECTIVE_GOAL, sessionId: TEST_SESSION_ID }),
+		).rejects.toThrow(/does not justify completion without verification/);
 
 		// The guard refusal cannot be classified as human_blocked or bound into a pause critic verdict.
 		await expect(
@@ -411,6 +417,43 @@ describe("ultragoal nudge guard", () => {
 			classificationEventId: classification.eventId,
 		});
 		await expect(assertUltragoalPauseAllowed(cwd)).resolves.toBeUndefined();
+	});
+
+	it("refuses an OKAY pause critic verdict while a guard refusal is unresolved", async () => {
+		const cwd = await tempDir();
+		process.env.GJC_SESSION_ID = TEST_SESSION_ID;
+		await setProjectBudget(cwd, 0);
+		await createUltragoalPlan({ cwd, brief: SINGLE_BRIEF });
+		const classification = await recordUltragoalBlockerClassification({
+			cwd,
+			classification: "human_blocked",
+			evidence: "User must supply production credentials",
+		});
+		await recordUltragoalCriticVerdict({
+			cwd,
+			terminus: "pause",
+			verdict: "OKAY",
+			evidence: "only the human-only credential blocker remains",
+			classificationEventId: classification.eventId,
+		});
+		await expect(
+			assertWorkflowMutationAllowed({
+				cwd,
+				sessionId: TEST_SESSION_ID,
+				tool: { name: "bash" } as never,
+				args: { command: "printf x > .gjc/state/test.json" },
+			}),
+		).rejects.toThrow(/workable alternative is resolvable/);
+		await expect(assertUltragoalPauseAllowed(cwd)).rejects.toThrow(/guard refusal.*workable alternative/i);
+		await expect(
+			recordUltragoalCriticVerdict({
+				cwd,
+				terminus: "pause",
+				verdict: "OKAY",
+				evidence: "retry while the refusal is unresolved",
+				classificationEventId: classification.eventId,
+			}),
+		).rejects.toThrow(/workable alternative.*cannot back an OKAY pause critic verdict/i);
 	});
 
 	// AC2: after the budget is spent, pause falls back to today's gate (blocked, no infinite loop).

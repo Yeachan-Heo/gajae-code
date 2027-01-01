@@ -46,7 +46,11 @@ import {
 	isUltragoalAskBlocked,
 	isUltragoalPauseBlocked,
 } from "../src/gjc-runtime/ultragoal-guard";
-import { cancelUltragoalRun, registerHumanGoalStopAbortHost } from "../src/gjc-runtime/ultragoal-human-stop-service";
+import {
+	cancelUltragoalRun,
+	clearStoppedHistoryFence,
+	registerHumanGoalStopAbortHost,
+} from "../src/gjc-runtime/ultragoal-human-stop-service";
 import * as ultragoalRuntime from "../src/gjc-runtime/ultragoal-runtime";
 import {
 	createUltragoalPlan,
@@ -4449,9 +4453,12 @@ describe("human-authoritative Ultragoal stop", () => {
 		});
 		expect(decision.blocked).toBe(false);
 
-		// Execute the deletion a script with that unresolved $VICTIM would perform.
-		await fs.rm(victimHold, { force: true });
-		await fs.rm(victimHistory, { force: true });
+		// Execute the deletion with that unresolved $VICTIM, as a sibling script would.
+		const deletion = Bun.spawnSync(["sh", "-c", command], {
+			cwd,
+			env: { ...process.env, VICTIM: victimDir },
+		});
+		expect(deletion.exitCode).toBe(0);
 		expect(fsSync.existsSync(victimDir)).toBe(true);
 
 		// The host-owned published receipts remain authoritative for B's stop markers.
@@ -4460,6 +4467,18 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(await readStoppedHistoryState(cwd, victimSessionId)).toBe("stopped");
 		expect(await stoppedHistoryFenceExists(cwd, victimSessionId)).toBe(true);
 		expect((await getUltragoalStatus(cwd, victimSessionId)).status).toBe("held");
+
+		// Overwriting the markers with unsigned/malformed values cannot clear the host record either.
+		await Bun.write(victimHold, JSON.stringify({ held: true, goalId: savedGoal.id }));
+		await Bun.write(victimHistory, JSON.stringify({ state: "resumed", stopGenerations: [] }));
+		expect(await isUltragoalRunHeld(cwd, victimSessionId)).toBe(true);
+		expect(await humanCancellationHoldsGoal(cwd, victimSessionId, savedGoal.id)).toBe(true);
+		expect(await readStoppedHistoryState(cwd, victimSessionId)).toBe("stopped");
+
+		// A real resume supersedes a stopped-history marker whose workspace file was deleted.
+		await fs.rm(victimHistory, { force: true });
+		await clearStoppedHistoryFence(cwd, victimSessionId);
+		expect(await readStoppedHistoryState(cwd, victimSessionId)).toBe("resumed");
 		h.session.setGoalModeState(undefined);
 	});
 

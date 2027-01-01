@@ -753,16 +753,11 @@ async function readAuthenticatedHumanMarker(
 	cwd: string,
 	sessionId: string,
 ): Promise<MarkerVerification<HumanCancellationMarker>> {
-	const markerPath = humanCancellationPath(cwd, sessionId);
 	const workspace = await readWorkspaceHumanMarker(cwd, sessionId);
 	if (workspace.state !== "absent") return workspace;
-	let missing = false;
-	try {
-		await fs.lstat(markerPath);
-	} catch (error) {
-		missing = (error as NodeJS.ErrnoException).code === "ENOENT";
-	}
-	if (!missing) return { state: "absent" };
+	// A published host receipt remains authoritative when the workspace marker is
+	// missing or has been overwritten/corrupted into an unauthenticated value. An
+	// unsigned marker with no published receipt still returns absent.
 	return await readHostRecoveredHumanMarker(cwd, sessionId);
 }
 
@@ -951,13 +946,6 @@ async function readAuthenticatedStoppedHistoryFence(
 ): Promise<MarkerVerification<StoppedHistoryMarker>> {
 	const workspace = await readWorkspaceStoppedHistoryFence(cwd, sessionId);
 	if (workspace.state !== "absent") return workspace;
-	let missing = false;
-	try {
-		await fs.lstat(stoppedHistoryFencePath(cwd, sessionId));
-	} catch (error) {
-		missing = (error as NodeJS.ErrnoException).code === "ENOENT";
-	}
-	if (!missing) return { state: "absent" };
 	return await readHostRecoveredStoppedHistoryFence(cwd, sessionId);
 }
 

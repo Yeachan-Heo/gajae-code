@@ -16,6 +16,7 @@ import {
 	assertWorkflowMutationAllowed,
 	assertWorkflowMutationRawPathsAllowed,
 	DEEP_INTERVIEW_MUTATION_BLOCK_MESSAGE,
+	GUARD_REFUSAL_RESOLVABLE_NOTE,
 	getWorkflowMutationDecision,
 	isWorkflowMutationTool,
 	RALPLAN_MUTATION_BLOCK_MESSAGE,
@@ -245,7 +246,7 @@ describe("workflow mutation guard", () => {
 			});
 			expect(decision.blocked).toBe(true);
 			expect(decision.reason).toBe("phase-boundary");
-			expect(decision.message).toBe(DEEP_INTERVIEW_MUTATION_BLOCK_MESSAGE);
+			expect(decision.message).toBe(`${DEEP_INTERVIEW_MUTATION_BLOCK_MESSAGE}\n${GUARD_REFUSAL_RESOLVABLE_NOTE}`);
 			expect(decision.message).toContain("handoff/spec before code edits");
 		}
 	});
@@ -324,7 +325,7 @@ describe("workflow mutation guard", () => {
 			if (decision.reason === "workflow-state-target" || decision.reason === "gjc-target") {
 				expect(decision.message).toContain("runtime-owned");
 			} else {
-				expect(decision.message).toBe(DEEP_INTERVIEW_MUTATION_BLOCK_MESSAGE);
+				expect(decision.message).toBe(`${DEEP_INTERVIEW_MUTATION_BLOCK_MESSAGE}\n${GUARD_REFUSAL_RESOLVABLE_NOTE}`);
 			}
 		}
 	});
@@ -354,7 +355,7 @@ describe("workflow mutation guard", () => {
 				args: { path: rawPath, content: "x" },
 			});
 			expect(decision.blocked).toBe(true);
-			expect(decision.message).toBe(DEEP_INTERVIEW_MUTATION_BLOCK_MESSAGE);
+			expect(decision.message).toBe(`${DEEP_INTERVIEW_MUTATION_BLOCK_MESSAGE}\n${GUARD_REFUSAL_RESOLVABLE_NOTE}`);
 		}
 
 		for (const rawPath of [".gjc/specs-evil/plan.md", ".gjc/stateful/data.json"]) {
@@ -876,7 +877,7 @@ describe("workflow mutation guard", () => {
 		});
 		expect(blocked.blocked).toBe(true);
 		expect(blocked.reason).toBe("phase-boundary");
-		expect(blocked.message).toBe(RALPLAN_MUTATION_BLOCK_MESSAGE);
+		expect(blocked.message).toBe(`${RALPLAN_MUTATION_BLOCK_MESSAGE}\n${GUARD_REFUSAL_RESOLVABLE_NOTE}`);
 
 		const temp = await getWorkflowMutationDecision({
 			cwd,
@@ -927,7 +928,9 @@ describe("workflow mutation guard", () => {
 		});
 		expect(planning.blocked).toBe(true);
 		expect(planning.reason).toBe("phase-boundary");
-		expect(planning.message).toBe(ULTRAGOAL_GOAL_PLANNING_MUTATION_BLOCK_MESSAGE);
+		expect(planning.message).toBe(
+			`${ULTRAGOAL_GOAL_PLANNING_MUTATION_BLOCK_MESSAGE}\n${GUARD_REFUSAL_RESOLVABLE_NOTE}`,
+		);
 
 		await writeActiveSkill(cwd, "ultragoal", "active");
 		const executing = await getWorkflowMutationDecision({
@@ -1026,7 +1029,7 @@ describe("workflow mutation guard", () => {
 				args: { path: "src/product.ts", content: "x" },
 			});
 			expect(decision.blocked).toBe(true);
-			expect(decision.message).toBe(RALPLAN_MUTATION_BLOCK_MESSAGE);
+			expect(decision.message).toBe(`${RALPLAN_MUTATION_BLOCK_MESSAGE}\n${GUARD_REFUSAL_RESOLVABLE_NOTE}`);
 		}
 	});
 
@@ -1072,7 +1075,7 @@ describe("workflow mutation guard", () => {
 			args: { path: "src/product.ts", content: "x" },
 		});
 		expect(afterReturn.blocked).toBe(true);
-		expect(afterReturn.message).toBe(RALPLAN_MUTATION_BLOCK_MESSAGE);
+		expect(afterReturn.message).toBe(`${RALPLAN_MUTATION_BLOCK_MESSAGE}\n${GUARD_REFUSAL_RESOLVABLE_NOTE}`);
 	});
 
 	it("follows the current skill after a handoff demotes the prior planning skill", async () => {
@@ -1566,6 +1569,150 @@ describe("workflow mutation guard", () => {
 		expect(failures).toEqual([]);
 	});
 
+	it("reads file-backed interpreter operands across options, nested scripts, and code tools", async () => {
+		const cwd = await makeTempRoot();
+		await Bun.write(path.join(cwd, "bad.py"), 'open(".gjc/x", "w").write("x")\n');
+		await Bun.write(path.join(cwd, "bad.js"), 'require("node:fs").writeFileSync(".gjc/x", "x");\n');
+		await Bun.write(path.join(cwd, "bad.sh"), "printf x > .gjc/x\n");
+		await Bun.write(path.join(cwd, "nested.sh"), "python3 bad.py\n");
+		await Bun.write(
+			path.join(cwd, "weird.py"),
+			'open(".gjc/[x]", "w").write("x")\nopen(".gjc/{y}", "w").write("y")\n',
+		);
+		await Bun.write(path.join(cwd, "ok.py"), 'print("ok")\n# .gjc/not-a-target\n');
+		await Bun.write(path.join(cwd, "ok.js"), 'console.log("ok"); // .gjc/not-a-target\n');
+		await Bun.write(path.join(cwd, "ok.sh"), "echo ok # .gjc/not-a-target\n");
+		await Bun.write(path.join(cwd, "loop.sh"), "sh loop.sh\n");
+		await Bun.write(path.join(cwd, "huge.py"), `# ${"x".repeat(64 * 1024)}\nopen(".gjc/x", "w").write("x")\n`);
+		const decideBash = (command: string) =>
+			getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("bash"),
+				args: { command },
+			});
+		for (const command of [
+			"python3 -W ignore bad.py",
+			"node --conditions production bad.js",
+			"bash -o pipefail bad.sh",
+			"sh nested.sh",
+			"python3 weird.py",
+		]) {
+			const decision = await decideBash(command);
+			expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
+				command,
+				blocked: true,
+				reason: "gjc-target",
+			});
+		}
+		for (const [name, args] of [
+			["python", { code: 'import os\nos.system("python3 bad.py")\n' }],
+			["eval", { cells: [{ language: "py", code: 'import os\nos.system("python3 bad.py")\n' }] }],
+		] as const) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool(name),
+				args,
+			});
+			expect({ name, blocked: decision.blocked, reason: decision.reason }).toEqual({
+				name,
+				blocked: true,
+				reason: "gjc-target",
+			});
+		}
+		for (const command of [
+			"python3 -W ignore ok.py",
+			"node --conditions production ok.js",
+			"bash -o pipefail ok.sh",
+			"python3 -m http.server 8080",
+			"sh loop.sh",
+			"python3 huge.py",
+		]) {
+			const decision = await decideBash(command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+	});
+
+	it("resolves cwd-rooted .gjc references without treating comments, docstrings, or temp .gjc text as protected", async () => {
+		const cwd = await makeTempRoot();
+		const decideBash = (command: string) =>
+			getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("bash"),
+				args: { command },
+			});
+		const cwdRooted = await decideBash('printf x > "$(pwd)/.gjc/x"');
+		expect({ blocked: cwdRooted.blocked, reason: cwdRooted.reason }).toEqual({
+			blocked: true,
+			reason: "gjc-target",
+		});
+		const inlinePython = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("python"),
+			args: { code: 'p = __file__ + "/.gjc/x"\nopen(p, "w").write("x")\n' },
+		});
+		expect({ blocked: inlinePython.blocked, reason: inlinePython.reason }).toEqual({
+			blocked: true,
+			reason: "gjc-target",
+		});
+		const inlineJs = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("eval"),
+			args: { cells: [{ language: "js", code: 'const p = __dirname + "/.gjc/x"; await write(p, "x");' }] },
+		});
+		expect({ blocked: inlineJs.blocked, reason: inlineJs.reason }).toEqual({
+			blocked: true,
+			reason: "gjc-target",
+		});
+		for (const command of [
+			'printf x > "$TMPDIR/.gjc/x"',
+			'printf x > "$OUT" # .gjc/comment',
+			"printf x > \"$OUT\"\ncat <<'EOF'\n.gjc/heredoc\nEOF",
+		]) {
+			const decision = await decideBash(command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+		for (const [name, args] of [
+			[
+				"python",
+				{
+					code: '"""doc .gjc/x"""\n# .gjc/y\np = __file__ + "/tmp/out"\nopen(p, "w").write("x")\n',
+				},
+			],
+			[
+				"eval",
+				{
+					cells: [
+						{
+							language: "js",
+							code: '// .gjc/x\n/* .gjc/y */\nconst p = __dirname + "/tmp/out"; await write(p, "x");',
+						},
+					],
+				},
+			],
+		] as const) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool(name),
+				args,
+			});
+			expect({ name, blocked: decision.blocked }).toEqual({ name, blocked: false });
+		}
+	});
+
+	it("adds resolvable guidance to raw-path planning refusals", async () => {
+		const cwd = await makeTempRoot();
+		await writeActiveSkill(cwd, "deep-interview", "interviewing");
+		await expect(
+			assertWorkflowMutationRawPathsAllowed({ cwd, sessionId: "session-a", rawPaths: ["src/product.ts"] }),
+		).rejects.toThrow(`${DEEP_INTERVIEW_MUTATION_BLOCK_MESSAGE}\n${GUARD_REFUSAL_RESOLVABLE_NOTE}`);
+	});
+
 	it("keeps protected, undetermined, and phase-boundary reasons and messages distinct", async () => {
 		const cwd = await makeTempRoot();
 		await writeActiveSkill(cwd, "ralplan", "planner");
@@ -1585,7 +1732,7 @@ describe("workflow mutation guard", () => {
 		expect(protectedDecision.reason).toBe("gjc-target");
 		expect(undeterminedDecision.reason).toBe("unknown-target");
 		expect(phaseDecision.reason).toBe("phase-boundary");
-		expect(phaseDecision.message).toBe(RALPLAN_MUTATION_BLOCK_MESSAGE);
+		expect(phaseDecision.message).toBe(`${RALPLAN_MUTATION_BLOCK_MESSAGE}\n${GUARD_REFUSAL_RESOLVABLE_NOTE}`);
 		expect(protectedDecision.message).toContain("runtime-owned");
 		expect(undeterminedDecision.message).toContain(RALPLAN_MUTATION_BLOCK_MESSAGE);
 		expect(undeterminedDecision.message).not.toContain("runtime-owned");
@@ -1894,7 +2041,9 @@ describe("workflow mutation guard", () => {
 					expectedTmpdir: projectTmp,
 				});
 				expect(decision.blocked, drop).toBe(true);
-				expect(decision.message, drop).toBe(DEEP_INTERVIEW_MUTATION_BLOCK_MESSAGE);
+				expect(decision.message, drop).toBe(
+					`${DEEP_INTERVIEW_MUTATION_BLOCK_MESSAGE}\n${GUARD_REFUSAL_RESOLVABLE_NOTE}`,
+				);
 				expect(await Bun.file(product).text(), drop).toBe("original\n");
 			} finally {
 				await removeDirLeafFirst(projectTmp);
@@ -1922,7 +2071,7 @@ describe("workflow mutation guard", () => {
 				expectedTmpdir: projectTmp,
 			});
 			expect(decision.blocked).toBe(true);
-			expect(decision.message).toBe(DEEP_INTERVIEW_MUTATION_BLOCK_MESSAGE);
+			expect(decision.message).toBe(`${DEEP_INTERVIEW_MUTATION_BLOCK_MESSAGE}\n${GUARD_REFUSAL_RESOLVABLE_NOTE}`);
 			expect(await Bun.file(product).text()).toBe("original\n");
 		} finally {
 			await removeDirLeafFirst(projectTmp);
@@ -1948,7 +2097,7 @@ describe("workflow mutation guard", () => {
 				tmpdir: projectTmp,
 			});
 			expect(decision.blocked).toBe(true);
-			expect(decision.message).toBe(DEEP_INTERVIEW_MUTATION_BLOCK_MESSAGE);
+			expect(decision.message).toBe(`${DEEP_INTERVIEW_MUTATION_BLOCK_MESSAGE}\n${GUARD_REFUSAL_RESOLVABLE_NOTE}`);
 			expect(await Bun.file(product).text()).toBe("original\n");
 		} finally {
 			await removeDirLeafFirst(projectTmp);
@@ -2117,6 +2266,7 @@ describe("workflow mutation guard", () => {
 		] as const) {
 			const cwd = await makeTempRoot();
 			await writeActiveSkill(cwd, skill, phase);
+			const expectedMessage = `${message}\n${GUARD_REFUSAL_RESOLVABLE_NOTE}`;
 			const decision = await getWorkflowMutationDecision({
 				cwd,
 				sessionId: "session-a",
@@ -2125,14 +2275,14 @@ describe("workflow mutation guard", () => {
 			});
 			expect(decision.blocked).toBe(true);
 			expect(decision.reason).toBe("phase-boundary");
-			expect(decision.message).toBe(message);
+			expect(decision.message).toBe(expectedMessage);
 			await expect(
 				assertWorkflowMutationRawPathsAllowed({
 					cwd,
 					sessionId: "session-a",
 					rawPaths: [".gjc/skills/foo/SKILL.md"],
 				}),
-			).rejects.toThrow(message);
+			).rejects.toThrow(expectedMessage);
 			// forceOverride lifts only the planning boundary; the skill path then follows the always-on rule.
 			const forced = await getWorkflowMutationDecision({
 				cwd,
@@ -2721,7 +2871,7 @@ describe("bash scanner quoting model", () => {
 			const decision = await getWorkflowMutationDecision(input);
 			expect(decision.blocked, name).toBe(true);
 			expect(decision.reason, `${name} ${JSON.stringify(args)}`).toBe("phase-boundary");
-			expect(decision.message).toBe(RALPLAN_MUTATION_BLOCK_MESSAGE);
+			expect(decision.message).toBe(`${RALPLAN_MUTATION_BLOCK_MESSAGE}\n${GUARD_REFUSAL_RESOLVABLE_NOTE}`);
 		}
 		for (const [name, args] of [
 			["python", { code: 'exec("open(\\"src/product.ts\\",\\"w\\").write(\\"x\\")")\n' }],

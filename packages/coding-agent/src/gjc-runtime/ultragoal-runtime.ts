@@ -5136,6 +5136,11 @@ export async function recordUltragoalCriticVerdict(input: {
 						"record-critic-verdict pause requires --classification-event-id to name the latest human_blocked classification",
 					);
 				}
+				if (input.verdict === "OKAY" && unresolvedUltragoalGuardRefusal(ledger)) {
+					throw new Error(
+						"A GJC guard refusal has a workable alternative and is resolvable; it cannot back an OKAY pause critic verdict. Resolve it with the alternative named in the refusal first.",
+					);
+				}
 			}
 			const planGeneration = computeCriticVerdictPlanGeneration(plan);
 			if (

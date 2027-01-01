@@ -821,6 +821,96 @@ function addPathReference(targets: ExtractedTargets, reference: string): void {
 	if (!targets.pathReferences.includes(reference)) targets.pathReferences.push(reference);
 }
 
+/** Remove shell comment text while preserving quoted literals that may name `.gjc`. */
+function stripShellCommentNoise(source: string): string {
+	let result = "";
+	let quote: "'" | '"' | "`" | null = null;
+	let escaped = false;
+	for (let index = 0; index < source.length; index++) {
+		const ch = source[index]!;
+		if (quote) {
+			result += ch;
+			if (escaped) escaped = false;
+			else if (ch === "\\" && quote !== "'") escaped = true;
+			else if (ch === quote) quote = null;
+			continue;
+		}
+		if (ch === "'" || ch === '"' || ch === "`") {
+			quote = ch;
+			result += ch;
+			continue;
+		}
+		if (ch === "#" && (index === 0 || /[\s;|&(]/.test(source[index - 1]!))) {
+			while (index + 1 < source.length && source[index + 1] !== "\n") index++;
+			if (index + 1 < source.length) {
+				result += "\n";
+				index++;
+			}
+			continue;
+		}
+		result += ch;
+	}
+	return result;
+}
+
+/** Remove interpreter comments/docstrings while preserving string literals that may name `.gjc`. */
+function stripInterpreterNoiseForReferences(code: string, language: "py" | "js"): string {
+	let result = "";
+	let index = 0;
+	while (index < code.length) {
+		const ch = code[index]!;
+		if (language === "py") {
+			if (ch === "#") {
+				while (index < code.length && code[index] !== "\n") index++;
+				continue;
+			}
+			const triple = code.startsWith('"""', index) ? '"""' : code.startsWith("'''", index) ? "'''" : null;
+			if (triple) {
+				index += 3;
+				while (index < code.length && !code.startsWith(triple, index)) {
+					index += code[index] === "\\" ? 2 : 1;
+				}
+				index += triple.length;
+				continue;
+			}
+		} else {
+			if (ch === "/" && code[index + 1] === "/") {
+				while (index < code.length && code[index] !== "\n") index++;
+				continue;
+			}
+			if (ch === "/" && code[index + 1] === "*") {
+				index += 2;
+				while (index < code.length && !(code[index] === "*" && code[index + 1] === "/")) index++;
+				index += 2;
+				result += " ";
+				continue;
+			}
+		}
+		if (ch === "'" || ch === '"' || (language === "js" && ch === "`")) {
+			const quote = ch;
+			result += ch;
+			index++;
+			while (index < code.length) {
+				const inner = code[index]!;
+				result += inner;
+				index++;
+				if (inner === "\\") {
+					if (index < code.length) {
+						result += code[index]!;
+						index++;
+					}
+					continue;
+				}
+				if (inner === quote) break;
+			}
+			continue;
+		}
+		result += ch;
+		index++;
+	}
+	return result;
+}
+
 /**
  * Collect path-like references to a `.gjc` component from source text. The
  * source may be a shell command or inline interpreter code; this is a fact for
@@ -3123,6 +3213,7 @@ function collectInterpreterOneLinerWrites(
 		// proof that option parsing ended.
 		let sawUnmodeledOption = false;
 		let sawCodeOption = false;
+		let moduleMode = false;
 		const positionals: string[] = [];
 		for (let index = 0; index < parts.length; index++) {
 			const part = parts[index] ?? "";
@@ -3135,6 +3226,13 @@ function collectInterpreterOneLinerWrites(
 				targets.explicitMutation = true;
 				targets.unknown = true;
 				return;
+			}
+			// Python `-m` runs a module and its remaining arguments are module argv,
+			// not a script operand to read as a file.
+			if (/^(?:python|pypy)/.test(binary) && (flagWord === "-m" || flagWord.startsWith("-m"))) {
+				moduleMode = true;
+				if (flagWord === "-m") index++;
+				continue;
 			}
 			// Node/Bun preload flags load a module the scanner never sees, so fail closed
 			// for every detached, attached, and equals-form spelling.
@@ -3229,18 +3327,22 @@ function collectInterpreterOneLinerWrites(
 				return;
 			}
 		}
-		if (sawCodeOption || positionals.length === 0) continue;
+		if (sawCodeOption || moduleMode || positionals.length === 0) continue;
 		const first = cleanShellWord(positionals[0] ?? "") ?? "";
-		if (binary === "bun") {
-			if (BUN_NON_SCRIPT_SUBCOMMANDS.has(first)) continue;
-			const operand = first === "run" || first === "exec" ? positionals[1] : positionals[0];
-			if (operand) addFileBackedInterpreter(targets, operand, "js");
-			continue;
-		}
-		if (binary === "deno") {
-			if (DENO_NON_SCRIPT_SUBCOMMANDS.has(first)) continue;
-			const operand = first === "run" ? positionals[1] : positionals[0];
-			if (operand) addFileBackedInterpreter(targets, operand, "js");
+		if (binary === "bun" || binary === "deno") {
+			const nonScriptSubcommands = binary === "bun" ? BUN_NON_SCRIPT_SUBCOMMANDS : DENO_NON_SCRIPT_SUBCOMMANDS;
+			if (!sawUnmodeledOption && nonScriptSubcommands.has(first)) continue;
+			const operands = sawUnmodeledOption
+				? positionals
+				: [first === "run" || first === "exec" ? positionals[1] : positionals[0]].filter(
+						(value): value is string => value !== undefined,
+					);
+			for (const rawOperand of operands) {
+				const operand = cleanShellWord(rawOperand);
+				if (!operand || operand === "run" || operand === "exec") continue;
+				if (sawUnmodeledOption && nonScriptSubcommands.has(operand)) continue;
+				addFileBackedInterpreter(targets, operand, "js");
+			}
 			continue;
 		}
 		const language: FileBackedInterpreterLanguage = /^(?:python|pypy)/.test(binary)
@@ -3250,6 +3352,16 @@ function collectInterpreterOneLinerWrites(
 				: /^(?:bash|ash|sh|zsh|dash|ksh|fish)$/.test(binary)
 					? "shell"
 					: "unknown";
+		if (sawUnmodeledOption) {
+			// Unknown options may consume the following word as their value. Treat
+			// every remaining non-flag word as a candidate script operand; unreadable
+			// candidates are ignored when the files are scanned.
+			for (const rawOperand of positionals) {
+				const operand = cleanShellWord(rawOperand);
+				if (operand && !operand.startsWith("-")) addFileBackedInterpreter(targets, operand, language);
+			}
+			continue;
+		}
 		const scriptOperand = positionals[0];
 		if (scriptOperand) addFileBackedInterpreter(targets, scriptOperand, language);
 	}
@@ -5071,9 +5183,9 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 		targets.unknown = true;
 		return targets;
 	}
-	collectGjcPathReferences(command, targets);
 	if (depth > 0) addNestedCommand(targets, command);
 	const heredoc = maskHeredocBodies(command);
+	collectGjcPathReferences(stripShellCommentNoise(heredoc.masked), targets);
 	const scanned = maskQuotedSpans(heredoc.masked);
 	perlStartupConfigured ||=
 		Boolean(env?.PERL5OPT || env?.PERL5DB || process.env.PERL5OPT || process.env.PERL5DB) ||
@@ -5319,7 +5431,9 @@ function simpleLiteral(raw: string): string | null {
 	const quote = trimmed[0];
 	if ((quote !== "'" && quote !== '"') || trimmed.length < 2 || trimmed[trimmed.length - 1] !== quote) return null;
 	const body = trimmed.slice(1, -1);
-	return /[\\\n${]/.test(body) || body.includes(quote) ? null : body;
+	// Single/double quoted interpreter strings treat `$`, `{`, `[`, and glob
+	// characters as literal filename bytes; only escapes/newlines are ambiguous.
+	return /[\\\n]/.test(body) || body.includes(quote) ? null : body;
 }
 
 function pythonFStringContainsDynamicExecution(code: string, start: number, end: number): boolean {
@@ -5787,7 +5901,7 @@ function extractCodeToolTargets(toolName: string, args: unknown): ExtractedTarge
 	if (toolName === "python") {
 		if ((safeString(record.action) || "execute") === "clear") return targets;
 		if (typeof record.code !== "string" || record.code.trim() === "") return targets;
-		collectGjcPathReferences(record.code, targets);
+		collectGjcPathReferences(stripInterpreterNoiseForReferences(record.code, "py"), targets);
 		scanInterpreterWrites(record.code, "py", targets);
 		collectPythonSystemWrites(record.code, targets, 0, false);
 		return targets;
@@ -5805,11 +5919,11 @@ function extractCodeToolTargets(toolName: string, args: unknown): ExtractedTarge
 			continue;
 		}
 		if (cellRecord.language === "py") {
-			collectGjcPathReferences(cellRecord.code, targets);
+			collectGjcPathReferences(stripInterpreterNoiseForReferences(cellRecord.code, "py"), targets);
 			scanInterpreterWrites(cellRecord.code, "py", targets);
 			collectPythonSystemWrites(cellRecord.code, targets, 0, false);
 		} else if (cellRecord.language === "js") {
-			collectGjcPathReferences(cellRecord.code, targets);
+			collectGjcPathReferences(stripInterpreterNoiseForReferences(cellRecord.code, "js"), targets);
 			scanInterpreterWrites(cellRecord.code, "js", targets);
 			if (interpreterCodeContainsWriteApi(cellRecord.code, "js")) {
 				targets.unknown = true;
@@ -6003,21 +6117,17 @@ async function blockedGjcTargetPaths(
 	return blocked;
 }
 
-async function hasBlockedGjcTarget(cwd: string, targets: ExtractedTargets): Promise<boolean> {
-	return (await blockedGjcTargetPaths(cwd, targets)).length > 0;
-}
-
-/** Strip a known/unknown shell variable prefix so a `.gjc` reference can be resolved. */
+/** Normalize known cwd-relative spellings so a `.gjc` reference can be resolved. */
 function normalizeGjcReferencePath(reference: string): string | undefined {
 	let value = reference.trim().replace(/\\/g, "/");
 	if (!value) return undefined;
 	if (value.startsWith("./")) value = value.slice(2);
-	if (value.startsWith("$PWD/")) value = value.slice(5);
-	else if (/^\$\{PWD\}\//.test(value)) value = value.replace(/^\$\{PWD\}\//, "");
-	else if (/^\$\{?[A-Za-z_]\w*\}?\//.test(value)) {
-		value = value.slice(value.indexOf("/") + 1);
-		if (!value) return undefined;
-	}
+	value = value.replace(/^\$PWD\//, "").replace(/^\$\{PWD\}\//, "");
+	value = value.replace(/^\$GJC_ROOT\//, "").replace(/^\$\{GJC_ROOT\}\//, "");
+	// `$(pwd)/.gjc/...`, `process.cwd() + "/.gjc/..."`, and similar cwd-rooted
+	// spellings capture a leading slash before `.gjc`. A real absolute path such
+	// as `/tmp/.gjc/...` keeps its broader prefix and is not rewritten.
+	if (value.startsWith("/.gjc/") || value === "/.gjc") value = value.slice(1);
 	if (value.startsWith("~")) return undefined;
 	return value;
 }
@@ -6087,10 +6197,13 @@ function scanFileBackedScriptTargets(script: string, language: "py" | "js" | "sh
 	const scanned: ExtractedTargets = { paths: [], unknown: false };
 	if (language === "shell") {
 		const nested = extractBashTargets({ command: script });
-		scanned.paths = nested.paths;
-		scanned.recursivePaths = nested.recursivePaths;
-		scanned.aliasSources = nested.aliasSources;
-		return scanned;
+		return {
+			paths: nested.paths,
+			unknown: false,
+			...(nested.recursivePaths ? { recursivePaths: nested.recursivePaths } : {}),
+			...(nested.aliasSources ? { aliasSources: nested.aliasSources } : {}),
+			...(nested.fileBackedInterpreters ? { fileBackedInterpreters: nested.fileBackedInterpreters } : {}),
+		};
 	}
 	scanInterpreterWrites(script, language, scanned);
 	return {
@@ -6105,13 +6218,21 @@ async function collectFileBackedInterpreterScriptTargets(
 	facts: readonly FileBackedInterpreterFact[],
 ): Promise<ExtractedTargets> {
 	const merged: ExtractedTargets = { paths: [], unknown: false };
-	for (const fact of facts) {
-		if (fact.language === "unknown") continue;
+	const visited = new Set<string>();
+	const visit = async (fact: FileBackedInterpreterFact): Promise<void> => {
+		if (fact.language === "unknown") return;
+		const cleanedOperand = cleanShellWord(fact.operand);
+		const resolved = resolveRawPath(cwd, cleanedOperand || fact.operand);
+		const key = resolved.absolutePath ?? `${cwd}\0${fact.operand}`;
+		if (visited.has(key)) return;
+		visited.add(key);
 		const script = await readFileBackedScript(cwd, fact.operand);
-		if (script === undefined) continue;
+		if (script === undefined) return;
 		const scanned = scanFileBackedScriptTargets(script, fact.language);
+		// Shell words can carry expansions/globs; Python/JS literal strings keep
+		// their exact filename characters (`[`, `$`, `{`, etc.).
 		const literalScriptPath = (rawPath: string): boolean =>
-			rawPath.trim().length > 0 && !hasUnresolvedShellExpansion(rawPath) && !hasUnquotedGlobCharacters(rawPath);
+			rawPath.trim().length > 0 && !(fact.language === "shell" && hasUnresolvedShellExpansion(rawPath));
 		for (const nestedPath of scanned.paths) {
 			if (literalScriptPath(nestedPath)) addPath(merged, nestedPath);
 		}
@@ -6121,7 +6242,11 @@ async function collectFileBackedInterpreterScriptTargets(
 		for (const aliasSource of scanned.aliasSources ?? []) {
 			if (literalScriptPath(aliasSource)) addAliasSource(merged, aliasSource);
 		}
-	}
+		for (const nestedFact of scanned.fileBackedInterpreters ?? []) {
+			await visit(nestedFact);
+		}
+	};
+	for (const fact of facts) await visit(fact);
 	return merged;
 }
 
@@ -6357,33 +6482,27 @@ export async function assertWorkflowMutationRawPathsAllowed(input: {
 	guardContext?: WorkflowGuardContext;
 }): Promise<void> {
 	const targets: ExtractedTargets = { paths: input.rawPaths, unknown: input.rawPaths.length === 0 };
-	// Always-on `.gjc/**` runtime-owned block (except `.gjc/skills/<name>/**`), ahead of forceOverride.
-	// A deferred ast_edit apply must not reach `.gjc/**` either.
-	if (await hasBlockedGjcTarget(input.cwd, targets)) {
-		const stateSkill = firstBlockedWorkflowStateSkill(input.cwd, targets);
-		const command = stateSkill ? sanctionedWorkflowStateCommand(stateSkill) : undefined;
-		const nextStep = command
-			? `Use: ${command}`
-			: "Use the sanctioned `gjc` CLI for runtime workflow state, or choose a path outside `.gjc/**`.";
-		await recordBlockedWorkflowMutation({
-			cwd: input.cwd,
-			sessionId: input.sessionId,
-			tool: "workflow-raw-paths",
-			reason: stateSkill ? "workflow-state-target" : "gjc-target",
-		});
-		throw new ToolError(`${WORKFLOW_STATE_MUTATION_BLOCK_MESSAGE}\n${nextStep}\n${GUARD_REFUSAL_RESOLVABLE_NOTE}`);
-	}
-	if (input.forceOverride) return;
 	const guardContext =
 		input.guardContext ??
 		(await readWorkflowGuardContext(input.cwd, { sessionId: input.sessionId, threadId: input.threadId }));
 	const planning = await getActivePlanningSkill(input.cwd, input.sessionId, input.threadId, guardContext);
-
-	if (!planning) return;
-	const message = planningPhaseBlockMessage(planning.skill);
-	if (input.rawPaths.length === 0) throw new ToolError(message);
-	const blocked = await planningBlockedTargets(input.cwd, targets, guardContext.sessionId);
-	if (blocked.length > 0) throw new ToolError(message);
+	const decision = await decideWorkflowMutationPolicy({
+		cwd: input.cwd,
+		toolName: "workflow-raw-paths",
+		targets,
+		planning,
+		guardContext,
+		forceOverride: input.forceOverride,
+		enforceWorkflowState: true,
+	});
+	if (!decision.blocked) return;
+	await recordBlockedWorkflowMutation({
+		cwd: input.cwd,
+		sessionId: input.sessionId,
+		tool: "workflow-raw-paths",
+		reason: decision.reason ?? "gjc-target",
+	});
+	throw new ToolError(decision.message ?? WORKFLOW_STATE_MUTATION_BLOCK_MESSAGE);
 }
 
 function isUndeterminedMutation(toolName: string, targets: ExtractedTargets): boolean {
@@ -6508,7 +6627,7 @@ async function decideWorkflowMutationPolicy(input: WorkflowMutationPolicyInput):
 	}
 	return {
 		blocked: true,
-		message,
+		message: `${message}\n${GUARD_REFUSAL_RESOLVABLE_NOTE}`,
 		targets: targets.paths,
 		reason: allTargetsAllowlisted(cwd, targets, guardContext.sessionId)
 			? "handoff-artifact-tool-target"
@@ -6560,15 +6679,12 @@ export async function getWorkflowMutationDecision(
 				);
 			}
 		}
-		if (targets.fileBackedInterpreters?.length) {
-			const scriptTargets = await collectFileBackedInterpreterScriptTargets(
-				input.cwd,
-				targets.fileBackedInterpreters,
-			);
-			for (const nestedPath of scriptTargets.paths) addPath(targets, nestedPath);
-			for (const recursivePath of scriptTargets.recursivePaths ?? []) addRecursivePath(targets, recursivePath);
-			for (const aliasSource of scriptTargets.aliasSources ?? []) addAliasSource(targets, aliasSource);
-		}
+	}
+	if (targets.fileBackedInterpreters?.length) {
+		const scriptTargets = await collectFileBackedInterpreterScriptTargets(input.cwd, targets.fileBackedInterpreters);
+		for (const nestedPath of scriptTargets.paths) addPath(targets, nestedPath);
+		for (const recursivePath of scriptTargets.recursivePaths ?? []) addRecursivePath(targets, recursivePath);
+		for (const aliasSource of scriptTargets.aliasSources ?? []) addAliasSource(targets, aliasSource);
 	}
 	const guardContext =
 		input.guardContext ??

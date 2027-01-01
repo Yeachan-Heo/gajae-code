@@ -18,6 +18,7 @@ import {
 	readAuthenticatedStopGenerations,
 	readHumanCancellationGoalId,
 	readStoppedHistoryMarker,
+	type SignedStoppedHistoryMarker,
 	stoppedHistoryFencePath,
 	ultragoalStopFenceLockPath,
 } from "./ultragoal-cancellation";
@@ -73,6 +74,18 @@ async function stoppedHistoryFenceCoversStop(cwd: string, sessionId: string, sto
 	return marker?.state === "stopped" && (marker.stopGenerations?.includes(stopGeneration) ?? false);
 }
 
+async function publishStoppedHistoryMarker(
+	cwd: string,
+	sessionId: string,
+	path: string,
+	marker: SignedStoppedHistoryMarker,
+): Promise<void> {
+	await writeJsonAtomic(path, marker, { cwd, durable: true, lockHeld: true });
+	if (!(await markStoppedHistoryMarkerPublished(cwd, sessionId, marker))) {
+		logger.warn("Failed to mark stopped-history recovery receipt published", { path });
+	}
+}
+
 async function writeStoppedHistoryFence(cwd: string, sessionId: string, stopGeneration: string): Promise<void> {
 	const path = stoppedHistoryFencePath(cwd, sessionId);
 	await withWorkflowStateLock(
@@ -81,14 +94,7 @@ async function writeStoppedHistoryFence(cwd: string, sessionId: string, stopGene
 			const current = await readAuthenticatedStopGenerations(cwd, sessionId);
 			const stopGenerations = [...current.generations, stopGeneration].sort();
 			const marker = await createStoppedHistoryMarker(cwd, sessionId, "stopped", stopGenerations);
-			await writeJsonAtomic(path, marker, {
-				cwd,
-				durable: true,
-				lockHeld: true,
-			});
-			if (!(await markStoppedHistoryMarkerPublished(cwd, sessionId, marker))) {
-				logger.warn("Failed to mark stopped-history recovery receipt published", { path });
-			}
+			await publishStoppedHistoryMarker(cwd, sessionId, path, marker);
 		},
 		{ cwd },
 	);
@@ -101,21 +107,22 @@ export async function clearStoppedHistoryFence(cwd: string, sessionId: string): 
 	// message reached the fence. A stop committed while marker signing or file
 	// publication awaits must leave its newer stopped marker authoritative.
 	const observed = stoppedHistoryFenceIdentity(path);
-	if (observed === undefined) return;
 	await withWorkflowStateLock(
 		path,
 		async () => {
-			if (stoppedHistoryFenceIdentity(path) !== observed) return;
+			if (observed === undefined) {
+				// A host-recovered stop marker remains resumable after the workspace file was deleted.
+				if (stoppedHistoryFenceIdentity(path) !== undefined) return;
+			} else if (stoppedHistoryFenceIdentity(path) !== observed) {
+				return;
+			}
 			const stopped = await readStoppedHistoryMarker(cwd, sessionId);
 			if (stopped?.state !== "stopped") return;
 			// Supersede only the stop generations recorded by the stopped marker
 			// being cleared. A newer stop that committed before rewriting its
 			// stopped marker keeps its own generation outside this list.
 			const marker = await createStoppedHistoryMarker(cwd, sessionId, "resumed", stopped.stopGenerations ?? []);
-			await writeJsonAtomic(path, marker, { cwd, durable: true, lockHeld: true });
-			if (!(await markStoppedHistoryMarkerPublished(cwd, sessionId, marker))) {
-				logger.warn("Failed to mark stopped-history recovery receipt published", { path });
-			}
+			await publishStoppedHistoryMarker(cwd, sessionId, path, marker);
 		},
 		{ cwd },
 	);
