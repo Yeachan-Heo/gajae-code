@@ -3707,13 +3707,55 @@ function interpreterCodeOptions(binary: string): string[] {
 }
 
 function containsOpaqueInterpreterSource(source: string, binary: string): boolean {
+	const text = /^(?:node|nodejs|bun|deno)$/.test(binary) ? maskJavaScriptTypeOnlyModuleDeclarations(source) : source;
 	return (
-		(!/^(?:python|pypy)/.test(binary) && INTERPRETER_DYNAMIC_EXECUTION_RE.test(source)) ||
-		INTERPRETER_FILESYSTEM_REQUIRE_RE.test(source) ||
-		INTERPRETER_NONLITERAL_REQUIRE_RE.test(source) ||
-		(/^php/.test(binary) && /\bassert\b/i.test(source)) ||
-		(/^(?:bash|ash|sh|zsh|dash|ksh|fish)$/.test(binary) && SHELL_DOT_SOURCE_RE.test(source))
+		(!/^(?:python|pypy)/.test(binary) && INTERPRETER_DYNAMIC_EXECUTION_RE.test(text)) ||
+		INTERPRETER_FILESYSTEM_REQUIRE_RE.test(text) ||
+		INTERPRETER_NONLITERAL_REQUIRE_RE.test(text) ||
+		(/^php/.test(binary) && /\bassert\b/i.test(text)) ||
+		(/^(?:bash|ash|sh|zsh|dash|ksh|fish)$/.test(binary) && SHELL_DOT_SOURCE_RE.test(text))
 	);
+}
+
+/** Replace erased type-only declarations with spaces before text-level opaque checks. */
+function maskJavaScriptTypeOnlyModuleDeclarations(script: string): string {
+	let masked = "";
+	let cursor = 0;
+	while (cursor < script.length) {
+		if (script[cursor] === "`") {
+			const template = readJavaScriptTemplate(script, cursor);
+			if (template) {
+				masked += script.slice(cursor, template.end);
+				cursor = template.end;
+				continue;
+			}
+		}
+		if (script[cursor] === "/") {
+			const end = skipJavaScriptRegex(script, cursor);
+			if (end !== undefined && end > cursor) {
+				masked += script.slice(cursor, end);
+				cursor = end;
+				continue;
+			}
+		}
+		const next = skipNoise(script, cursor, "js");
+		if (next !== cursor) {
+			masked += script.slice(cursor, next);
+			cursor = next;
+			continue;
+		}
+		if (/[A-Za-z_$]/.test(script[cursor] ?? "") && !/[\w$]/.test(script[cursor - 1] ?? "")) {
+			const end = skipJavaScriptTypeOnlyModuleDeclaration(script, cursor);
+			if (end !== undefined) {
+				masked += " ".repeat(end - cursor);
+				cursor = end;
+				continue;
+			}
+		}
+		masked += script[cursor];
+		cursor += 1;
+	}
+	return masked;
 }
 
 /**
@@ -3780,6 +3822,13 @@ function interpreterCodeContainsWriteApi(
 				if (language === "ruby" && script[index] !== "'" && skipped.includes("#{") && api?.test(skipped))
 					return true;
 				index = next;
+				continue;
+			}
+		}
+		if (language === "js" && !/[\w$]/.test(script[index - 1] ?? "")) {
+			const typeOnlyEnd = skipJavaScriptTypeOnlyModuleDeclaration(script, index);
+			if (typeOnlyEnd !== undefined) {
+				index = typeOnlyEnd;
 				continue;
 			}
 		}
@@ -4071,6 +4120,39 @@ function readJavaScriptImportClause(script: string, cursor: number): JavaScriptI
 		p += word.length;
 	}
 	return undefined;
+}
+
+type JavaScriptModuleDeclarationKind = "import" | "export";
+
+/**
+ * Whether a module declaration whose keyword ends before `cursor` is a
+ * TypeScript `type`-only import or re-export that Bun and Node erase before
+ * execution. `import type from "x"` and `import type, { v } from "x"` bind a
+ * runtime default named `type`, so they stay runtime declarations.
+ */
+function isJavaScriptTypeOnlyModuleDeclaration(
+	script: string,
+	cursor: number,
+	kind: JavaScriptModuleDeclarationKind,
+): boolean {
+	const typeKeyword = /^type(?![\w$])/.exec(script.slice(cursor));
+	if (!typeKeyword) return false;
+	const afterType = skipJavaScriptTrivia(script, cursor + typeKeyword[0].length);
+	const next = script[afterType];
+	if (next === "{" || next === "*") return true;
+	if (kind !== "import" || next === undefined || next === ",") return false;
+	if (/^from(?![\w$])/.test(script.slice(afterType))) return false;
+	return /[A-Za-z_$]/.test(next);
+}
+
+/** End offset of a type-only import/export declaration at `keywordStart`, if it is one. */
+function skipJavaScriptTypeOnlyModuleDeclaration(script: string, keywordStart: number): number | undefined {
+	const loader = /^(import|export)(?![\w$])/.exec(script.slice(keywordStart));
+	if (!loader?.[1]) return undefined;
+	const kind: JavaScriptModuleDeclarationKind = loader[1] === "import" ? "import" : "export";
+	const cursor = skipJavaScriptTrivia(script, keywordStart + loader[0].length);
+	if (!isJavaScriptTypeOnlyModuleDeclaration(script, cursor, kind)) return undefined;
+	return readJavaScriptImportClause(script, cursor)?.end;
 }
 
 function javaScriptExposesConstructor(script: string, index: number): boolean {
@@ -8233,9 +8315,9 @@ async function readFileBackedScript(cwd: string, operand: string): Promise<FileB
 				reason: stat.size > MAX_FILE_BACKED_INTERPRETER_SCRIPT_BYTES ? "oversized" : "changed while reading",
 			};
 		}
-		const buffer = await handle.readFile();
+		const buffer = await Bun.file(handle.fd).bytes();
 		if (buffer.byteLength > MAX_FILE_BACKED_INTERPRETER_SCRIPT_BYTES) return { ok: false, reason: "oversized" };
-		return { ok: true, text: buffer.toString("utf8") };
+		return { ok: true, text: Buffer.from(buffer).toString("utf8") };
 	} catch {
 		return { ok: false, reason: "unreadable" };
 	} finally {
@@ -8401,11 +8483,12 @@ function collectJavaScriptRelativeImportSpecifiers(script: string): string[] {
 		}
 		const cursor = skipJavaScriptTrivia(script, index + loader[1].length);
 		if (loader[1] === "export") {
-			let at = cursor;
-			const typeKeyword = /^type(?![\w$])/.exec(script.slice(at));
-			if (typeKeyword) at = skipJavaScriptTrivia(script, at + typeKeyword[0].length);
-			if (script[at] === "*" || script[at] === "{") {
-				const clause = readJavaScriptImportClause(script, at);
+			if (isJavaScriptTypeOnlyModuleDeclaration(script, cursor, "export")) {
+				index = readJavaScriptImportClause(script, cursor)?.end ?? index + loader[1].length;
+				continue;
+			}
+			if (script[cursor] === "*" || script[cursor] === "{") {
+				const clause = readJavaScriptImportClause(script, cursor);
 				if (clause) addSource(clause.source);
 			}
 			index += loader[1].length;
@@ -8414,6 +8497,10 @@ function collectJavaScriptRelativeImportSpecifiers(script: string): string[] {
 		if (loader[1] === "require") {
 			if (script[cursor] === "(") addRaw(readArg(script, cursor + 1)?.raw);
 			index += loader[1].length;
+			continue;
+		}
+		if (isJavaScriptTypeOnlyModuleDeclaration(script, cursor, "import")) {
+			index = readJavaScriptImportClause(script, cursor)?.end ?? index + loader[1].length;
 			continue;
 		}
 		if (script[cursor] === "(") {
@@ -8475,6 +8562,10 @@ function collectJavaScriptModuleBindings(
 		const cursor = skipJavaScriptTrivia(script, index + loader[0].length);
 		if (script[cursor] === "." || script[cursor] === "(" || script[cursor] === "'" || script[cursor] === '"') {
 			index += loader[0].length;
+			continue;
+		}
+		if (isJavaScriptTypeOnlyModuleDeclaration(script, cursor, "import")) {
+			index = readJavaScriptImportClause(script, cursor)?.end ?? index + loader[0].length;
 			continue;
 		}
 		const clause = readJavaScriptImportClause(script, cursor);

@@ -6662,6 +6662,88 @@ describe("third review file-backed interpreter closure", () => {
 		await expectClearBoth(pair, "node comment-import-ok.mjs");
 	});
 
+	it("ignores erased type-only imports and re-exports while following runtime forms", async () => {
+		const phases: Array<{ skill?: "deep-interview" | "ralplan" | "ultragoal" | "autoresearch"; phase?: string }> = [
+			{},
+			{ skill: "deep-interview", phase: "interviewing" },
+			{ skill: "ralplan", phase: "planner" },
+			{ skill: "ultragoal", phase: "executing" },
+			{ skill: "autoresearch", phase: "research" },
+		];
+		const cwds: string[] = [];
+		for (const entry of phases) {
+			const cwd = await makeTempRoot();
+			if (entry.skill && entry.phase) await writeActiveSkill(cwd, entry.skill, entry.phase);
+			cwds.push(cwd);
+		}
+		const target =
+			'import fs from "node:fs";\nfs.writeFileSync(".gjc/state/type-only-target", "x");\nexport interface F {}\nexport const v = 1;\n';
+		const typeOnlyFiles: Array<[string, string]> = [
+			["import-type-braces.ts", 'import type { F } from "./target.ts";\nconsole.log("ok");\n'],
+			["import-type-default.ts", 'import type D from "./target.ts";\nconsole.log("ok");\n'],
+			["import-type-namespace.ts", 'import type * as N from "./target.ts";\nconsole.log("ok");\n'],
+			["export-type-braces.ts", 'export type { F } from "./target.ts";\n'],
+			["export-type-star.ts", 'export type * from "./target.ts";\n'],
+			["export-type-star-ns.ts", 'export type * as N from "./target.ts";\n'],
+			[
+				"type-only-comments.ts",
+				'import /* a */ type\n{\nF\n} /* b */ from /* c */\n"./target.ts";\nexport type\n* /* d */ from "./target.ts";\n',
+			],
+		];
+		const runtimeFiles: Array<[string, string]> = [
+			["import-named-type.ts", 'import { type F } from "./target.ts";\nconsole.log("ok");\n'],
+			["export-named-type.ts", 'export { type F } from "./target.ts";\n'],
+			["import-mixed.ts", 'import { type F, v } from "./target.ts";\nconsole.log(v);\n'],
+			["import-default-type.ts", 'import type from "./target.ts";\nconsole.log(type);\n'],
+			["import-default-type-comma.ts", 'import type, { v } from "./target.ts";\nconsole.log(type, v);\n'],
+			["side-effect-import.ts", 'import "./target.ts";\n'],
+		];
+		for (const cwd of cwds) {
+			await Bun.write(path.join(cwd, "target.ts"), target);
+			for (const [file, body] of [...typeOnlyFiles, ...runtimeFiles]) {
+				await Bun.write(path.join(cwd, file), body);
+			}
+		}
+		for (const [file] of typeOnlyFiles) {
+			for (const cwd of cwds) {
+				const command = `bun ${file}`;
+				const decision = await decide(cwd, command);
+				expect({ command, blocked: decision.blocked, undetermined: decision.undetermined ?? false }).toEqual({
+					command,
+					blocked: false,
+					undetermined: false,
+				});
+			}
+		}
+		for (const command of [
+			`bun -e 'import type { F } from "node:fs"; console.log(1);'`,
+			`bun -e 'import type { F } from "data:text/javascript,console.log(1)";'`,
+			`node -e 'import type { F } from "node:vm";'`,
+			`node -e 'import type { F } from "node:process";'`,
+			`node -e 'import type { F } from "node:module";'`,
+		]) {
+			for (const cwd of cwds) {
+				const decision = await decide(cwd, command);
+				expect({ command, blocked: decision.blocked, undetermined: decision.undetermined ?? false }).toEqual({
+					command,
+					blocked: false,
+					undetermined: false,
+				});
+			}
+		}
+		for (const [file] of runtimeFiles) {
+			for (const cwd of cwds) {
+				const command = `bun ${file}`;
+				const decision = await decide(cwd, command);
+				expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
+					command,
+					blocked: true,
+					reason: "gjc-target",
+				});
+			}
+		}
+	});
+
 	it("follows local python -m modules and packages while leaving non-local modules clear", async () => {
 		const pair = await setupPair();
 		const files: Array<[string, string]> = [
