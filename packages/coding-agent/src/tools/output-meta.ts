@@ -59,6 +59,8 @@ export interface TruncationMeta {
 	/** Rendered excerpts include tool notices and cannot be mapped to original line numbers. */
 	rangeBase?: "file" | "window" | "rendered";
 	noticeOwner?: "body";
+	/** Multi-range result whose per-block disclosures are already rendered in the body. */
+	multiRange?: boolean;
 	truncatedBy: "lines" | "bytes" | "middle";
 	totalLines: number;
 	totalBytes: number;
@@ -831,8 +833,8 @@ export function formatStyledTruncationWarning(meta: OutputMeta | undefined, them
 export function formatTruncationFooter(truncation: TruncationMeta): string | null {
 	if (
 		truncation.noticeOwner === "body" &&
-		truncation.totalBytes === truncation.outputBytes &&
-		truncation.totalLines === truncation.outputLines
+		(truncation.multiRange ||
+			(truncation.totalBytes === truncation.outputBytes && truncation.totalLines === truncation.outputLines))
 	) {
 		return null;
 	}
