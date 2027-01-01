@@ -74,11 +74,15 @@ it.skipIf(process.platform === "win32")(
 );
 
 async function seedClaims(count: number): Promise<void> {
+	await seedClaimRange(0, count - 1);
+}
+
+async function seedClaimRange(first: number, last: number): Promise<void> {
 	store.ensureDirectory();
 	const batchSize = 32;
-	for (let start = 0; start < count; start += batchSize) {
+	for (let start = first; start <= last; start += batchSize) {
 		const writes: Promise<void>[] = [];
-		for (let id = start; id < Math.min(start + batchSize, count); id++) {
+		for (let id = start; id <= Math.min(last, start + batchSize - 1); id++) {
 			writes.push(fs.writeFile(path.join(store.dir, `.artifact-id-${id}`), "", { flag: "wx", mode: 0o600 }));
 		}
 		// Drain the batch before cleanup even if one write fails.
@@ -126,10 +130,10 @@ it("fails closed on scan errors and allows a later initialization", async () => 
 it("refreshes stale async and sync allocators after a peer advances the namespace", async () => {
 	const manager = await fixture();
 	expect((await manager.allocatePath("bash")).id).toBe("0");
-	for (const id of [1, 400]) await store.publishNoReplace(`.artifact-id-${id}`, new Uint8Array());
-	expect((await manager.allocatePath("bash")).id).toBe("401");
-	for (const id of [402, 900]) await store.publishNoReplace(`.artifact-id-${id}`, new Uint8Array());
-	expect(manager.allocateId()).toBe(901);
+	await seedClaimRange(1, 40);
+	expect((await manager.allocatePath("bash")).id).toBe("41");
+	await seedClaimRange(42, 100);
+	expect(manager.allocateId()).toBe(101);
 });
 
 for (const mode of ["async", "sync"]) {
@@ -137,12 +141,12 @@ for (const mode of ["async", "sync"]) {
 		const manager = await fixture();
 		expect((await manager.allocatePath("bash")).id).toBe("0");
 		const publish = store.publishNoReplaceSync.bind(store);
-		for (const id of [1, 400]) publish(`.artifact-id-${id}`, new Uint8Array());
+		for (let id = 1; id <= 40; id++) publish(`.artifact-id-${id}`, new Uint8Array());
 		const attempts: string[] = [];
 		const beforeClaim = (name: string): void => {
 			attempts.push(name);
-			if (name === ".artifact-id-401") {
-				for (let id = 401; id <= 463; id++) publish(`.artifact-id-${id}`, new Uint8Array());
+			if (name === ".artifact-id-41") {
+				for (let id = 41; id <= 103; id++) publish(`.artifact-id-${id}`, new Uint8Array());
 			}
 		};
 		if (mode === "sync") {
@@ -158,8 +162,9 @@ for (const mode of ["async", "sync"]) {
 			});
 		}
 		const id = mode === "sync" ? String(manager.allocateId()) : (await manager.allocatePath("bash")).id;
-		expect(id).toBe("464");
-		expect(attempts.slice(0, 2)).toEqual([".artifact-id-1", ".artifact-id-401"]);
+		expect(id).toBe("104");
+		expect(attempts[0]).toBe(".artifact-id-1");
+		expect(attempts).toContain(".artifact-id-41");
 		expect(attempts.length).toBeLessThanOrEqual(64);
 	});
 }

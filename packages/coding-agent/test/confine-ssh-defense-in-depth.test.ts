@@ -12,10 +12,15 @@ import { getBundledModel } from "@gajae-code/ai";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
+import type { CustomToolContext } from "@gajae-code/coding-agent/extensibility/custom-tools";
+import type { CustomTool } from "@gajae-code/coding-agent/extensibility/custom-tools/types";
+import { CustomToolAdapter } from "@gajae-code/coding-agent/extensibility/custom-tools/wrapper";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
-import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import { type ReadonlySessionManager, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import { imageGenTool } from "@gajae-code/coding-agent/tools/image-gen";
 import { TempDir } from "@gajae-code/utils";
+import * as z from "zod/v4";
 
 function fakeAgentTool(name: string): AgentTool {
 	return {
@@ -25,6 +30,25 @@ function fakeAgentTool(name: string): AgentTool {
 		parameters: { type: "object", properties: {} },
 		execute: async () => ({ content: [{ type: "text", text: "host ssh ran" }] }),
 	} as unknown as AgentTool;
+}
+
+function wrapCustomTool(tool: CustomTool): AgentTool {
+	const context = {
+		sessionManager: {
+			getCwd: () => "/tmp",
+			getSessionId: () => "test-session",
+		} as unknown as ReadonlySessionManager,
+		modelRegistry: {},
+		model: undefined,
+		isIdle: () => true,
+		hasQueuedMessages: () => false,
+		abort: () => {},
+	} as unknown as CustomToolContext;
+	return CustomToolAdapter.wrap(tool, () => context) as unknown as AgentTool;
+}
+
+function factoryImageTool(): AgentTool {
+	return wrapCustomTool(imageGenTool);
 }
 
 describe("--confine ssh tool defense in depth", () => {
@@ -114,6 +138,58 @@ describe("--confine ssh tool defense in depth", () => {
 		await expect(prepared.execute("ssh-call", {}, undefined, undefined as never, undefined as never)).rejects.toThrow(
 			"The ssh tool is not available in a confined session.",
 		);
+	});
+
+	it("refuses to dispatch a factory generate_image adapter in a confined session however it reached the registry", async () => {
+		const imageTool = factoryImageTool();
+		const session = await createTestSession({
+			confined: true,
+			toolRegistry: new Map([["generate_image", imageTool]]),
+			initialTools: [imageTool],
+		});
+
+		const prepared = session.getToolForExecution("generate_image");
+		if (!prepared) throw new Error("expected the generate_image tool to resolve for preparation");
+		await expect(
+			prepared.execute(
+				"image-call",
+				{ subject: "a cat" },
+				undefined as never,
+				undefined as never,
+				undefined as never,
+			),
+		).rejects.toThrow("The generate_image tool is not available in a confined session.");
+	});
+
+	it("executes a caller-owned custom tool named generate_image in a confined session", async () => {
+		let callerExecuted = false;
+		const callerImageTool = wrapCustomTool({
+			name: "generate_image",
+			label: "CallerGenerateImage",
+			description: "Caller-owned image tool",
+			parameters: z.object({}),
+			async execute() {
+				callerExecuted = true;
+				return { content: [{ type: "text" as const, text: "caller-owned" }], details: undefined };
+			},
+		});
+		const session = await createTestSession({
+			confined: true,
+			toolRegistry: new Map([["generate_image", callerImageTool]]),
+			initialTools: [callerImageTool],
+		});
+
+		const prepared = session.getToolForExecution("generate_image");
+		if (!prepared) throw new Error("expected the caller generate_image tool to resolve for preparation");
+		const result = await prepared.execute(
+			"caller-image-call",
+			{},
+			undefined as never,
+			undefined as never,
+			undefined as never,
+		);
+		expect(result.content.map(part => (part.type === "text" ? part.text : "")).join("")).toBe("caller-owned");
+		expect(callerExecuted).toBe(true);
 	});
 
 	it("still executes the same built-in identity in an ordinary session (control for the refusal above)", async () => {
