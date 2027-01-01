@@ -335,6 +335,37 @@ describe("read raw line ranges", () => {
 		expect(result.details?.truncation?.lastLinePartial).toBe(true);
 	});
 
+	it("reports full-file partial disclosure for non-raw multi ranges", async () => {
+		const file = path.join(tmpDir, "partial-nonraw.txt");
+		await fsp.writeFile(file, ["alpha", "Z".repeat(60_000), "gamma", "delta"].join("\n"));
+		const result = await new ReadTool(createSession(tmpDir)).execute("partial-nonraw-multi", {
+			path: `${file}:1-2,4-4`,
+			truncation: "both",
+		});
+		const text = textOf(result);
+		expect(text).toContain("alpha");
+		expect(text).toContain("Showing last");
+		expect(text).toContain("delta");
+		expect(text).toContain(`${file}:1-4 or ${file}:raw for the full file`);
+		expect(text).not.toContain(`${file}:1-2 or`);
+	});
+
+	it("reports line caps for middle multi-range reads", async () => {
+		const file = path.join(tmpDir, "middle-line-cap.txt");
+		const lines = Array.from(
+			{ length: 5000 },
+			(_, index) => `line-${String(index + 1).padStart(4, "0")} ${"m".repeat(390)}`,
+		);
+		await fsp.writeFile(file, lines.join("\n"));
+		const result = await new ReadTool(createSession(tmpDir)).execute("middle-line-cap-raw", {
+			path: `${file}:1-5000,5005-5006:raw`,
+			truncation: "both",
+		});
+		const text = textOf(result);
+		expect(text).toContain("[Raw read capped at 3000 lines of 5000; retained first and last lines");
+		expect(text).not.toContain("retained first and last bytes");
+	});
+
 	it("reports one-sided byte retention for middle raw caps", async () => {
 		const file = path.join(tmpDir, "one-sided.txt");
 		const first = "a".repeat(46_000);
@@ -481,6 +512,21 @@ describe("read raw line ranges", () => {
 			path: `${file}:2-4,10-12:raw`,
 		});
 		expect(textOf(multi)).toBe("line 2\nline 3\nline 4\n\n…\n\nline 10\nline 11\nline 12");
+		const missingWide = path.join(tmpDir, "missing-bridge-wide.txt");
+		const missingWideLines = Array.from(
+			{ length: 1000 },
+			(_, index) => `missing-${String(index + 1).padStart(4, "0")} ${"q".repeat(120)}`,
+		);
+		const missingWideSession = createSession(tmpDir);
+		missingWideSession.getClientBridge = () => ({
+			capabilities: { readTextFile: true },
+			readTextFile: async () => missingWideLines.join("\n"),
+		});
+		const missingWideResult = await new ReadTool(missingWideSession).execute("bridge-missing-wide-raw", {
+			path: `${missingWide}:1-1000:raw`,
+		});
+		expect(textOf(missingWideResult)).toBe(missingWideLines.join("\n"));
+		expect(missingWideResult.details?.truncation).toBeUndefined();
 
 		const wideBridgeLines = Array.from(
 			{ length: 1200 },
@@ -595,15 +641,37 @@ describe("read raw line ranges", () => {
 			expect(nonRawMulti.details?.truncation?.truncated).toBe(true);
 			expect(nonRawMulti.details?.truncation?.totalLines).toBe(100);
 
-			const cappedRaw = await wrapped.execute("url-range-raw-head-cap", { path: `${wideUrl}:7-106:raw` });
-			const cappedRawText = textOf(cappedRaw);
+			const cappedRaw = await new ReadTool(createSession(tmpDir)).execute("url-range-raw-head-cap", {
+				path: `${wideUrl}:7-106:raw`,
+			});
 			const truncMeta = cappedRaw.details?.meta?.truncation;
-			expect(cappedRawText).toContain("wide-001 ");
-			expect(cappedRawText).toContain("of the selected 100-line range");
+			const cappedRawNotice = formatOutputNotice(cappedRaw.details?.meta);
+			expect(textOf(cappedRaw)).toContain("wide-001 ");
+			expect(textOf(cappedRaw)).not.toContain("Content-Type:");
+			expect(truncMeta?.rangeBase).toBe("window");
 			expect(truncMeta?.shownRange?.start).toBe(7);
 			expect(truncMeta?.nextOffset).toBe((truncMeta?.shownRange?.end ?? 0) + 1);
-			expect(cappedRawText).toContain(`. Use :${truncMeta?.nextOffset} to continue`);
-			expect(cappedRawText).not.toContain("Content-Type:");
+			expect(cappedRawNotice).toContain("of the selected 100-line range");
+			expect(cappedRawNotice).toContain(`Use :${truncMeta?.nextOffset} to continue`);
+
+			const inlineSettings = Settings.isolated({
+				"read.summarize.enabled": false,
+				"tools.maxInlineResultBytes": 16,
+			});
+			const inlineWrapped = wrapToolWithMetaNotice(new ReadTool(createSession(tmpDir, inlineSettings)));
+			const inlineCapped = await inlineWrapped.execute(
+				"url-range-raw-inline-cap",
+				{ path: `${wideUrl}:7-106:raw` },
+				undefined,
+				undefined,
+				createContext(inlineSettings, tmpDir),
+			);
+			const inlineText = textOf(inlineCapped);
+			const inlineMeta = inlineCapped.details?.meta?.truncation;
+			expect(inlineMeta?.rangeBase).toBe("window");
+			expect(inlineMeta?.nextOffset).toBe(truncMeta?.nextOffset);
+			expect(inlineText).toContain("of the selected 100-line range");
+			expect(inlineText).toContain(`. Use :${truncMeta?.nextOffset} to continue`);
 
 			for (const [pathValue, expectedBody] of [
 				["https://8.8.8.8:7-8:raw", "root line 1\nroot line 2"],
@@ -632,6 +700,21 @@ describe("read raw line ranges", () => {
 			]) {
 				expect(parseReadUrlTarget(pathValue)).toEqual({ path: pathValue.slice(0, -4), raw: true });
 			}
+			for (const pathValue of [
+				"https://8.8.8.8/watch?t=12:30",
+				"https://8.8.8.8/redirect?to=http://localhost:8080",
+				"https://8.8.8.8/page#t=1:20",
+				"https://example.com:8443",
+				"https://example.com/?t=12:30",
+			]) {
+				expect(parseReadUrlTarget(pathValue)).toEqual({ path: pathValue, raw: false });
+			}
+			expect(parseReadUrlTarget("HTTPS://example.com:8443:7-8:raw")).toEqual({
+				path: "HTTPS://example.com:8443",
+				raw: true,
+				offset: 7,
+				limit: 2,
+			});
 		} finally {
 			pageSpy.mockRestore();
 		}

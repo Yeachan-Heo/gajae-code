@@ -483,12 +483,21 @@ function formatMultiRangeCapNotice(input: {
 	truncatedBy: "lines" | "bytes" | "middle" | undefined;
 	windowKind: ReadWindow["kind"];
 	direction: TruncationDirection;
+	retainedLines?: number;
+	retainedBytes?: number;
 	partialLine?: { line: number; bytes: number; sourceBytes: number };
 }): string {
 	const lineCapped = input.totalLines > input.maxLines;
 	const byteCapped = input.totalBytes > input.maxBytes;
-	const bytesCapped = byteCapped && (!lineCapped || input.truncatedBy === "bytes" || input.truncatedBy === "middle");
-	const unit = bytesCapped || !lineCapped ? "bytes" : "lines";
+	let bytesCapped = false;
+	if (byteCapped) {
+		if (!lineCapped) bytesCapped = true;
+		else if (input.truncatedBy === "bytes") bytesCapped = true;
+		else if (input.truncatedBy === "lines") bytesCapped = false;
+		else if (input.retainedLines !== undefined) bytesCapped = input.retainedLines < input.maxLines;
+		else if (input.retainedBytes !== undefined) bytesCapped = input.retainedBytes >= input.maxBytes;
+	}
+	const unit = bytesCapped ? "bytes" : "lines";
 	const capacity =
 		unit === "bytes"
 			? `${formatBytes(input.maxBytes)} of ${formatBytes(input.totalBytes)}`
@@ -2149,7 +2158,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			if (rendered.partialTail && !options.raw) {
 				const disclosurePath =
 					options.sourceInternal ?? options.sourceUrl ?? options.sourcePath ?? options.entityLabel;
-				blockOutput = `${blockOutput}\n\n${formatDirectionalFooter(disclosurePath, window)}`;
+				blockOutput = `${blockOutput}\n\n${formatDirectionalFooter(disclosurePath, { ...window, totalLines })}`;
 			} else if (isBlockTruncated) {
 				const blockBytes = Buffer.byteLength(blockText, "utf-8");
 				blockOutput = `${blockOutput}\n\n${formatMultiRangeCapNotice({
@@ -2162,6 +2171,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					truncatedBy: oversizedSnippet ? "bytes" : windowTruncatedBy(window),
 					windowKind: oversizedSnippet?.windowKind ?? window.kind,
 					direction,
+					retainedLines: oversizedSnippet
+						? oversizedSnippet.excerpt.length > 0
+							? 1
+							: 0
+						: windowSegments(relative).reduce((sum, segment) => sum + segment.lines, 0),
+					retainedBytes: oversizedSnippet
+						? oversizedSnippet.bytes
+						: windowSegments(relative).reduce((sum, segment) => sum + segment.bytes, 0),
 					partialLine: rendered.partialTail
 						? {
 								line: rendered.partialTail.origin.startLine,
@@ -2350,6 +2367,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					truncatedBy,
 					windowKind: "head-only",
 					direction,
+					retainedLines: firstLineExceedsLimit ? (snippet.text.length > 0 ? 1 : 0) : collectedLines.length,
+					retainedBytes: firstLineExceedsLimit ? snippet.bytes : streamResult.collectedBytes,
 				})}`;
 				if (!firstTruncation) {
 					firstTruncation = {
@@ -2673,6 +2692,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		if (!bridge?.capabilities.readTextFile || !bridge.readTextFile) return undefined;
 		return bridge.readTextFile({ path: absolutePath, ...options });
 	}
+	#rawReadByteCeiling(): number {
+		return Math.max(
+			RAW_COLLECTOR_MAX_BYTES,
+			this.session.settings.get("tools.readArtifactSpillThreshold") * 1024,
+		);
+	}
+
 	async #readMissingPathThroughBridge(
 		absolutePath: string,
 		parsed: ParsedSelector,
@@ -2705,11 +2731,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				});
 			}
 			const { offset, limit } = selToOffsetLimit(parsed);
+			const boundedRawRange = isRawSelector(parsed) && limit !== undefined;
 			return this.#buildInMemoryTextResult(bridgeText, offset, limit, {
 				details: { resolvedPath: absolutePath },
 				sourcePath: absolutePath,
 				entityLabel: "file",
 				raw: isRawSelector(parsed),
+				resultByteCeiling: boundedRawRange ? this.#rawReadByteCeiling() : undefined,
 				truncationDirection: direction,
 			});
 		} catch (error) {
@@ -3514,13 +3542,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				sourcePath: absolutePath,
 				entityLabel: "notebook",
 				spillEligible: parsed.kind !== "none",
-				resultByteCeiling:
-					parsed.kind !== "none"
-						? Math.max(
-								RAW_COLLECTOR_MAX_BYTES,
-								this.session.settings.get("tools.readArtifactSpillThreshold") * 1024,
-							)
-						: undefined,
+				resultByteCeiling: parsed.kind !== "none" ? this.#rawReadByteCeiling() : undefined,
 				receiptPath: parsed.kind === "none" ? localReadPath : undefined,
 				truncationDirection: direction,
 			});
@@ -3547,13 +3569,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					entityLabel: "converted document",
 					raw: isRawSelector(parsed),
 					spillEligible: parsed.kind !== "none",
-					resultByteCeiling:
-						parsed.kind !== "none"
-							? Math.max(
-									RAW_COLLECTOR_MAX_BYTES,
-									this.session.settings.get("tools.readArtifactSpillThreshold") * 1024,
-								)
-							: undefined,
+					resultByteCeiling: parsed.kind !== "none" ? this.#rawReadByteCeiling() : undefined,
 					receiptPath: parsed.kind === "none" ? localReadPath : undefined,
 					truncationDirection: direction,
 				});
@@ -3654,12 +3670,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 								sourcePath: absolutePath,
 								entityLabel: "file",
 								raw: isRawSelector(parsed),
-								resultByteCeiling: boundedRawRange
-									? Math.max(
-											RAW_COLLECTOR_MAX_BYTES,
-											this.session.settings.get("tools.readArtifactSpillThreshold") * 1024,
-										)
-									: undefined,
+								resultByteCeiling: boundedRawRange ? this.#rawReadByteCeiling() : undefined,
 								truncationDirection: localDirection,
 							});
 							if (suffixResolution) {
@@ -3704,10 +3715,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						? (boundedRawRange ? effectiveLimit : null)
 						: effectiveLimit + leadingContext + trailingContext;
 					const maxBytesForRead = rawSelector
-						? Math.max(
-								RAW_COLLECTOR_MAX_BYTES,
-								this.session.settings.get("tools.readArtifactSpillThreshold") * 1024,
-							)
+						? this.#rawReadByteCeiling()
 						: isBareReceipt
 							? receiptBudgetBytes
 							: Math.max(DEFAULT_MAX_BYTES, maxLinesToCollect * 512);

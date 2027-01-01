@@ -1381,6 +1381,9 @@ function inlineExcerpt(
 	// Detect tool-owned window metadata by checking for nextOffset (present in read windows).
 	// The read tool produces nextOffset for pagination, which must survive the backstop.
 	const isToolOwnedWindow = priorTruncation?.nextOffset !== undefined;
+	const rangeBaseProp = priorTruncation?.rangeBase ? { rangeBase: priorTruncation.rangeBase } : {};
+	const preservedShownRange =
+		isToolOwnedWindow && priorTruncation?.shownRange !== undefined ? priorTruncation.shownRange : undefined;
 	// Preserve prior totals when they exist (either from spill or tool-owned window).
 	// The backstop's truncated view has reduced totalLines/totalBytes that don't reflect
 	// the original full output or window.
@@ -1411,6 +1414,7 @@ function inlineExcerpt(
 					outputLines,
 					outputBytes,
 					maxBytes: maxInlineBytes,
+					...rangeBaseProp,
 					headRange: undefined,
 					tailRange: undefined,
 					elidedLines,
@@ -1427,7 +1431,8 @@ function inlineExcerpt(
 					outputLines,
 					outputBytes,
 					maxBytes: maxInlineBytes,
-					shownRange: { start: realTotalLines - outputLines + 1, end: realTotalLines },
+					...rangeBaseProp,
+					shownRange: preservedShownRange ?? { start: realTotalLines - outputLines + 1, end: realTotalLines },
 					artifactId,
 					...nextOffsetProp,
 					...artifactFailureNoticeOwnerProp,

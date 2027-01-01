@@ -173,7 +173,8 @@ export function isReadableUrlPath(value: string): boolean {
 // (e.g. `https://example.com/:80` to read line 80 of the document at `https://example.com/`).
 // A trailing `:range:raw` / `:raw:range` wins over a literal colon in the URL path; encode
 // literal colon path tails (for example `%3A1`) when the path itself ends in `:<number>`.
-// Colons in the authority, query, or fragment are part of the URL and never peeled.
+// A trailing `:raw` may follow a query or fragment, but numeric range suffixes are peeled only
+// from the pathname (or a scheme-less `www.` host); authority/query/fragment colons stay data.
 const URL_LINE_RANGE_CHUNK_RE = /^(\d+)(?:([-+])(\d+))?$/;
 
 export interface UrlLineRange {
@@ -294,14 +295,35 @@ function urlSelectorChunkKind(chunk: string): "raw" | "range" | null {
 function isReadableUrl(value: string): boolean {
 	if (!isReadableUrlPath(value)) return false;
 	try {
-		new URL(value.startsWith("http://") || value.startsWith("https://") ? value : `https://${value}`);
+		new URL(/^https?:\/\//i.test(value) ? value : `https://${value}`);
 		return true;
 	} catch {
 		return false;
 	}
 }
 
-/** Colons in the authority, query, or fragment are URL syntax, never selector boundaries. */
+/** True when a numeric range suffix lies after the URL query or fragment boundary. */
+function isAfterUrlQueryOrFragment(readPath: string, colonIndex: number): boolean {
+	const schemeEnd = readPath.indexOf("://");
+	const authorityStart = schemeEnd >= 0 ? schemeEnd + 3 : 0;
+	const queryIndex = readPath.indexOf("?", authorityStart);
+	const fragmentIndex = readPath.indexOf("#", authorityStart);
+	const boundary =
+		queryIndex === -1 ? fragmentIndex : fragmentIndex === -1 ? queryIndex : Math.min(queryIndex, fragmentIndex);
+	return boundary !== -1 && colonIndex > boundary;
+}
+
+/** True when a numeric range suffix lies inside an explicit scheme's host:port authority. */
+function isInUrlAuthorityWithScheme(readPath: string, colonIndex: number): boolean {
+	const schemeEnd = readPath.indexOf("://");
+	if (schemeEnd < 0) return false;
+	const authorityStart = schemeEnd + 3;
+	const terminator = readPath.slice(authorityStart).search(/[/?#]/);
+	const authorityEnd = terminator === -1 ? readPath.length : authorityStart + terminator;
+	return colonIndex > authorityStart && colonIndex < authorityEnd;
+}
+
+/** Only colons inside the URL pathname are eligible for inner compound-selector peeling. */
 function isInUrlPathname(readPath: string, colonIndex: number): boolean {
 	const schemeEnd = readPath.indexOf("://");
 	const authorityStart = schemeEnd >= 0 ? schemeEnd + 3 : 0;
@@ -325,10 +347,16 @@ function tryExtractEmbeddedUrlSelector(readPath: string): { path: string; sel?: 
 	if (candidateKind === null) {
 		return null;
 	}
-
 	let basePath = readPath.slice(0, lastColonIndex);
 	let selector = candidateSelector;
 	const baseValid = isReadableUrl(basePath);
+	if (
+		candidateKind === "range" &&
+		(isAfterUrlQueryOrFragment(readPath, lastColonIndex) ||
+			(baseValid && /^\d+$/.test(candidateSelector) && isInUrlAuthorityWithScheme(readPath, lastColonIndex)))
+	) {
+		return null;
+	}
 	const innerColonIndex = basePath.lastIndexOf(":");
 	if (innerColonIndex > 0) {
 		const innerSelector = basePath.slice(innerColonIndex + 1);
