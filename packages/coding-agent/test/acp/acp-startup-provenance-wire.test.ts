@@ -68,6 +68,9 @@ function subprocessInput(proc: AcpProc): WritableStream<Uint8Array> {
 
 /** SIGTERM, then SIGKILL if needed, and never remove an owned root before exit. */
 async function teardown(oracle: Oracle): Promise<void> {
+	// The broker-spawned session host outlives the ACP child; retire it before
+	// the owned root is removed so it cannot recreate files under it.
+	for (const sessionId of oracle.sessionIds.splice(0)) await oracle.connection.closeSession({ sessionId });
 	try {
 		oracle.proc.stdin.end();
 	} catch {
@@ -108,6 +111,7 @@ interface Oracle {
 	proc: AcpProc;
 	connection: AcpTestConnection;
 	workspace: string;
+	sessionIds: string[];
 	stderrTail: () => string;
 	drainStderr: () => Promise<void>;
 }
@@ -163,6 +167,7 @@ async function spawnOracle(): Promise<Oracle> {
 		proc,
 		connection: connectAcpClient(new OracleClient(), ndJsonStream(subprocessInput(proc), proc.stdout)),
 		workspace,
+		sessionIds: [],
 		stderrTail: () => stderr,
 		drainStderr: async () => {
 			await stderrDrain;
@@ -190,6 +195,7 @@ describe("ACP startup-control provenance wire oracle", () => {
 		try {
 			await oracle.connection.initialize({ protocolVersion: 1, clientCapabilities: {} });
 			const created = await oracle.connection.newSession({ cwd: oracle.workspace, mcpServers: [] });
+			oracle.sessionIds.push(created.sessionId);
 			expect(typeof created.sessionId).toBe("string");
 			expect(created.sessionId.length).toBeGreaterThan(0);
 			expect(oracle.stderrTail()).not.toContain("-32603");
