@@ -3598,6 +3598,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				: await convertFileWithMarkit(absolutePath, signal);
 			if (result.ok) {
 				const direction = resolveEffectiveDirection(params.truncation, "converted", this.session.settings);
+				if (isMultiRange(parsed) && parsed.kind === "lines") {
+					return this.#buildInMemoryMultiRangeResult(result.content, parsed.ranges, {
+						details: { resolvedPath: absolutePath },
+						sourcePath: absolutePath,
+						entityLabel: "converted document",
+						raw: isRawSelector(parsed),
+						truncationDirection: direction,
+					});
+				}
 				const { offset, limit } = selToOffsetLimit(parsed);
 				return this.#buildInMemoryTextResult(result.content, offset, limit, {
 					details: { resolvedPath: absolutePath },

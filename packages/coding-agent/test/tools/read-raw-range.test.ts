@@ -177,6 +177,21 @@ describe("read raw line ranges", () => {
 					lines.slice(2, 5).join("\n"),
 				);
 			}
+			const expectedMultiRaw = "line 1\nline 2\n\n…\n\nline 5\nline 6";
+			for (const suffix of [":1-2,5-6:raw", ":raw:1-2,5-6"]) {
+				expect(textOf(await tool.execute("document-multi-raw", { path: `${pdf}${suffix}` }))).toBe(
+					expectedMultiRaw,
+				);
+			}
+			const nonRaw = await tool.execute("document-multi", { path: `${pdf}:1-2,5-6` });
+			const nonRawText = textOf(nonRaw);
+			expect(nonRawText).toContain("line 1");
+			expect(nonRawText).toContain("line 2");
+			expect(nonRawText).toContain("line 5");
+			expect(nonRawText).toContain("line 6");
+			expect(nonRawText).not.toContain("line 3");
+			expect(nonRawText).not.toContain("Use :6 to continue");
+			expect(nonRawText).toContain("…");
 		} finally {
 			convertFileSpy.mockRestore();
 			convertBufferSpy.mockRestore();
