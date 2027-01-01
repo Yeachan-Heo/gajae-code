@@ -50,6 +50,7 @@ import {
 	wrapToolWithMetaNotice,
 } from "../../src/tools/output-meta";
 import { SearchTool } from "../../src/tools/search";
+import { ToolAbortError, ToolError } from "../../src/tools/tool-errors";
 
 interface WireBody {
 	model: string;
@@ -4175,6 +4176,312 @@ describe("Spotlight security and route regressions", () => {
 				expect(result.spotlight?.outcome).toBe("skipped");
 				expect(result.output).not.toContain(secret);
 				expect(result.output).toContain("REDACTED");
+			} finally {
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("ACP completion withholds output after admission secret load failure", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-acp-admission-fail-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const secret = "acp-admission-fail-secret-1020304050";
+		const secretsPath = path.join(agentDir, "secrets.yml");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: true\n  minBytes: 1000000\ntools:\n  bashOutputTailBytes: 1024\n",
+			);
+			await Bun.write(secretsPath, "broken: [yaml\n");
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			const manager = SessionManager.inMemory();
+			const handle: ClientBridgeTerminalHandle = {
+				terminalId: "term-acp-admission-fail",
+				waitForExit: async () => ({ exitCode: 0, signal: null }),
+				currentOutput: async () => {
+					await Bun.write(secretsPath, "[]\n");
+					return { output: `row ${secret} payload padding padding\n`, truncated: false };
+				},
+				kill: async () => {},
+				release: async () => {},
+			};
+			const bridge: ClientBridge = { capabilities: { terminal: true }, createTerminal: async () => handle };
+			const session = {
+				cwd: project,
+				hasUI: false,
+				skills: [],
+				getSessionFile: () => null,
+				settings,
+				getClientBridge: () => bridge,
+				getSessionSpawns: () => "*",
+				getSessionId: () => "acp-admission-fail",
+				getAgentId: () => "0-Main",
+				captureArtifactPublication: () => undefined,
+			} as unknown as ToolSession;
+			const context = {
+				settings,
+				sessionManager: createReadonlySessionManager(manager),
+			} as unknown as AgentToolContext;
+			try {
+				const result = await new BashTool(session).execute(
+					"acp-admission-fail",
+					{ command: "fixed-secrets" },
+					undefined,
+					undefined,
+					context,
+				);
+				const text = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+				expect(text).not.toContain(secret);
+				expect(text).toContain("withheld");
+			} finally {
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	test("executeBash retains admission snapshot masking when Spotlight is disabled", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-executor-admission-secret-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const secret = "executor-admission-secret-9090909090";
+		const secretsPath = path.join(agentDir, "secrets.yml");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		try {
+			await Bun.write(secretsPath, `- type: plain\n  content: ${secret}\n`);
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: false\n",
+			);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			try {
+				const command = `printf 'row ${secret} payload padding\\n'; rm -f '${secretsPath}'`;
+				const result = await runWithOutputRedaction(
+					[],
+					() =>
+						executeBash(command, {
+							cwd: project,
+							settings,
+							oneShot: true,
+							disableShellSnapshot: true,
+							timeout: 5_000,
+						}),
+					undefined,
+					false,
+					{ entries: [{ type: "plain", content: secret }] },
+				);
+				expect(result.output).not.toContain(secret);
+				expect(result.output).toContain("REDACTED");
+			} finally {
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("masks rotated secrets on ACP abort, timeout, wait, and read failures", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-acp-failure-secret-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const secret = "acp-failure-secret-4433221100";
+		const secretsPath = path.join(agentDir, "secrets.yml");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: false\ntools:\n  bashOutputTailBytes: 1024\n",
+			);
+			const runMode = async (mode: "wait-failed" | "abort" | "timeout" | "read-failed") => {
+				await Bun.write(secretsPath, "[]\n");
+				const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+				const manager = SessionManager.inMemory();
+				const controller = new AbortController();
+				const stubText = `row ${secret} payload padding padding\n`;
+				let reads = 0;
+				const handle: ClientBridgeTerminalHandle = {
+					terminalId: `term-failure-${mode}`,
+					waitForExit: async () => {
+						if (mode === "wait-failed") throw new Error(`wait failed ${secret}`);
+						if (mode === "abort") {
+							controller.abort();
+							return await new Promise<never>(() => {});
+						}
+						return await new Promise<never>(() => {});
+					},
+					currentOutput: async () => {
+						reads += 1;
+						if (mode === "read-failed" && reads > 1) throw new Error(`read failed ${secret}`);
+						await Bun.write(secretsPath, `- type: plain\n  content: ${secret}\n`);
+						return { output: stubText, truncated: false };
+					},
+					kill: async () => {},
+					release: async () => {},
+				};
+				const bridge: ClientBridge = { capabilities: { terminal: true }, createTerminal: async () => handle };
+				const session = {
+					cwd: project,
+					hasUI: false,
+					skills: [],
+					getSessionFile: () => null,
+					settings,
+					getClientBridge: () => bridge,
+					getSessionSpawns: () => "*",
+					getSessionId: () => `acp-failure-${mode}`,
+					getAgentId: () => "0-Main",
+					captureArtifactPublication: () => undefined,
+				} as unknown as ToolSession;
+				const context = {
+					settings,
+					sessionManager: createReadonlySessionManager(manager),
+				} as unknown as AgentToolContext;
+				let failure: unknown;
+				try {
+					await new BashTool(session).execute(
+						`acp-failure-${mode}`,
+						{
+							command: "failure",
+							...(mode === "timeout" ? { timeout: 1 } : mode === "read-failed" ? { timeout: 3 } : {}),
+						},
+						mode === "abort" ? controller.signal : undefined,
+						undefined,
+						context,
+					);
+				} catch (error) {
+					failure = error;
+				} finally {
+					await settings.close();
+				}
+				expect(failure).toBeTruthy();
+				const message = failure instanceof Error ? failure.message : String(failure);
+				expect(message).not.toContain(secret);
+				expect(message).toContain("REDACTED");
+				if (mode === "wait-failed") expect(message).toContain("Terminal wait failed");
+				if (mode === "abort") expect(message).toContain("Command aborted");
+				if (mode === "timeout") expect(message).toContain("Command timed out");
+				if (mode === "read-failed") expect(message).toContain("Terminal output read failed");
+			};
+			for (const mode of ["wait-failed", "abort", "timeout", "read-failed"] as const) {
+				await runMode(mode);
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("executeBash masks completion rotated secrets on timeout and abort", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-executor-failure-secret-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const secret = "executor-failure-secret-1122334455";
+		const secretsPath = path.join(agentDir, "secrets.yml");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: true\n  minBytes: 1000000\n",
+			);
+			const command = `printf '%s\\n' '- type: plain' '  content: ${secret}' > '${secretsPath}'; printf 'row ${secret} payload padding padding\\n'; sleep 5`;
+			const timeoutSettings = await Settings.loadReadonly({ cwd: project, agentDir });
+			try {
+				const result = await executeBash(command, {
+					cwd: project,
+					settings: timeoutSettings,
+					spotlightContext: baseContext,
+					oneShot: true,
+					disableShellSnapshot: true,
+					timeout: 1_000,
+				});
+				expect(result.cancelled).toBe(true);
+				expect(result.output).not.toContain(secret);
+				expect(result.output).toContain("REDACTED");
+			} finally {
+				await timeoutSettings.close();
+			}
+			await Bun.write(secretsPath, "[]\n");
+			const abortSettings = await Settings.loadReadonly({ cwd: project, agentDir });
+			try {
+				const controller = new AbortController();
+				let seen = "";
+				const result = await executeBash(command, {
+					cwd: project,
+					settings: abortSettings,
+					spotlightContext: baseContext,
+					oneShot: true,
+					disableShellSnapshot: true,
+					signal: controller.signal,
+					onRawChunk: chunk => {
+						seen += chunk;
+						if (seen.includes(secret)) controller.abort();
+					},
+					timeout: 10_000,
+				});
+				expect(result.cancelled).toBe(true);
+				expect(result.output).not.toContain(secret);
+				expect(result.output).toContain("REDACTED");
+			} finally {
+				await abortSettings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("wrapped tool errors redact completion rotated secrets", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-wrapper-error-secret-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const secret = "wrapper-error-secret-5544332211";
+		const secretsPath = path.join(agentDir, "secrets.yml");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		try {
+			await Bun.write(secretsPath, "[]\n");
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: false\n",
+			);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			const manager = SessionManager.inMemory();
+			try {
+				for (const failure of [
+					() => new ToolError(`tool failed ${secret}`),
+					() => new ToolAbortError(`aborted ${secret}`),
+					() => new Error(`plain failed ${secret}`),
+				]) {
+					await Bun.write(secretsPath, "[]\n");
+					const tool = {
+						name: "error_test",
+						description: "",
+						parameters: { type: "object", properties: {} },
+						execute: async () => {
+							await Bun.write(secretsPath, `- type: plain\n  content: ${secret}\n`);
+							throw failure();
+						},
+					} as unknown as AgentTool;
+					let caught: unknown;
+					try {
+						await wrapToolWithMetaNotice(tool).execute("wrapper-error", {}, undefined, undefined, {
+							settings,
+							sessionManager: createReadonlySessionManager(manager),
+						} as unknown as AgentToolContext);
+					} catch (error) {
+						caught = error;
+					}
+					expect(caught).toBeTruthy();
+					const message = caught instanceof Error ? caught.message : String(caught);
+					expect(message).not.toContain(secret);
+					expect(message).toContain("REDACTED");
+				}
 			} finally {
 				await settings.close();
 			}

@@ -57,6 +57,7 @@ import {
 	formatArtifactReference,
 	formatOutputNotice,
 	OutputMetaBuilder,
+	redactCompletionText,
 	resolveOutputMaxColumns,
 	resolveOutputSinkHeadBytes,
 	resolveSpotlightExhaustiveMaxInlineBytes,
@@ -817,7 +818,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		spotlightConfig !== undefined &&
 		(spotlightContextOption !== undefined || options?.spotlightContextFailureReason !== undefined);
 	let spotlightSecretSnapshot = options?.spotlightSecretSnapshot;
-	let spotlightSecretSnapshotFailed = false;
+	let spotlightSecretSnapshotFailed = options?.spotlightContextFailureReason === "redaction-failed";
 	if (spotlightRequested && settings.get("secrets.enabled") === true && spotlightSecretSnapshot === undefined) {
 		try {
 			spotlightSecretSnapshot = await loadOutboundSecretSnapshot(settings);
@@ -825,6 +826,35 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			spotlightSecretSnapshotFailed = true;
 		}
 	}
+
+	const maskExitResult = async (result: BashResult): Promise<BashResult> => {
+		const redacted = await redactCompletionText(settings, result.output, {
+			snapshot: spotlightSecretSnapshot,
+			admissionFailed: spotlightSecretSnapshotFailed,
+		});
+		if (redacted.ok) {
+			if (redacted.text === result.output) return result;
+			return {
+				...result,
+				output: redacted.text,
+				outputBytes: Buffer.byteLength(redacted.text, "utf-8"),
+			};
+		}
+		const {
+			shaping: _shaping,
+			artifactId: _artifactId,
+			artifactTruncatedBytes: _artifactTruncatedBytes,
+			artifactFailureDiagnostic: _artifactFailureDiagnostic,
+			...rest
+		} = result;
+		return {
+			...rest,
+			output: redacted.message,
+			truncated: false,
+			outputLines: 1,
+			outputBytes: Buffer.byteLength(redacted.message, "utf-8"),
+		};
+	};
 
 	const commandCwd = await resolveShellCwd(options?.cwd);
 
@@ -853,11 +883,11 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	};
 
 	if (options?.signal?.aborted) {
-		return {
+		return await maskExitResult({
 			exitCode: undefined,
 			cancelled: true,
 			...(await sink.dump("Command cancelled")),
-		};
+		});
 	}
 	const usePersistentShell = options?.oneShot !== true;
 	const sessionKey = buildSessionKey(shell, configuredPrefix, snapshotPath, shellEnv, options?.sessionKey, minimizer);
@@ -875,11 +905,11 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			: undefined;
 	} catch (error) {
 		if (error instanceof DOMException && error.name === "AbortError") {
-			return {
+			return await maskExitResult({
 				exitCode: undefined,
 				cancelled: true,
 				...(await sink.dump("Command cancelled")),
-			};
+			});
 		}
 		throw error;
 	}
@@ -901,11 +931,11 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	if (options?.signal?.aborted) {
 		if (shellSession && shellSessions.get(sessionKey) === shellSession) shellSessions.delete(sessionKey);
 		await activeShell?.close().catch(() => undefined);
-		return {
+		return await maskExitResult({
 			exitCode: undefined,
 			cancelled: true,
 			...(await sink.dump("Command cancelled")),
-		};
+		});
 	}
 	const userSignal = options?.signal;
 	const runAbortController = new AbortController();
@@ -1014,7 +1044,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				// admission, so it cannot execute. Do not make this caller wait for an
 				// unrelated active predecessor to finish.
 				void runPromise.catch(() => undefined);
-				return {
+				return await maskExitResult({
 					exitCode: undefined,
 					cancelled: true,
 					...(await sink.dump(
@@ -1022,7 +1052,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 							? `Command timed out after ${Math.round(baseTimeoutMs / 1000)} seconds`
 							: "Command cancelled",
 					)),
-				};
+				});
 			}
 			if (shellSession) {
 				const retiringShell = shellSession;
@@ -1064,7 +1094,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 					void runPromise.catch(() => undefined);
 				}
 			}
-			return {
+			return await maskExitResult({
 				exitCode: undefined,
 				cancelled: true,
 				...(await sink.dump(
@@ -1072,7 +1102,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 						? `Command timed out after ${Math.round(baseTimeoutMs / 1000)} seconds`
 						: "Command cancelled",
 				)),
-			};
+			});
 		}
 		if (timeoutTimer) {
 			clearTimeout(timeoutTimer);
@@ -1090,11 +1120,11 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				shellSessions.delete(sessionKey);
 			}
 			void activeShell?.close().catch(() => undefined);
-			return {
+			return await maskExitResult({
 				exitCode: undefined,
 				cancelled: true,
 				...(await sink.dump(annotation)),
-			};
+			});
 		}
 
 		// Handle cancellation
@@ -1105,11 +1135,11 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				shellSessions.delete(sessionKey);
 			}
 			void activeShell?.close().catch(() => undefined);
-			return {
+			return await maskExitResult({
 				exitCode: undefined,
 				cancelled: true,
 				...(await sink.dump("Command cancelled")),
-			};
+			});
 		}
 
 		// A self-signal terminates the isolated worker rather than the GJC host.
@@ -1477,34 +1507,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 					return rest;
 				})()
 			: summary;
-		let maskedFinalOutput: string | undefined;
-		if (
-			settings.get("secrets.enabled") === true ||
-			(spotlightSecretSnapshot?.entries.length ?? 0) > 0 ||
-			spotlightSecretSnapshotFailed
-		) {
-			let completionRedactor: ((text: string) => string) | undefined;
-			let completionRedactionFailed = spotlightSecretSnapshotFailed;
-			try {
-				completionRedactor = (await createOutboundRedactor(settings, spotlightSecretSnapshot))?.redact;
-			} catch {
-				completionRedactionFailed = true;
-			}
-			if (completionRedactionFailed) {
-				maskedFinalOutput = "[Output withheld because secret redaction failed.]";
-			} else if (completionRedactor) {
-				const finalOutput =
-					spotlightProjection?.text ??
-					spotlightShape?.text ??
-					(saveNotice ? appendModelNotice(summary.output, saveNotice) : summary.output);
-				const masked = completionRedactor(finalOutput);
-				maskedFinalOutput =
-					countSpotlightSourceNewlines(masked) === countSpotlightSourceNewlines(finalOutput)
-						? masked
-						: "[Output withheld because secret redaction changed line layout.]";
-			}
-		}
-		return {
+		const finalResult: BashResult = {
 			exitCode: winner.result.exitCode,
 			...(winner.result.signal ? { signal: winner.result.signal } : {}),
 			cancelled: false,
@@ -1532,9 +1535,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				: {}),
 			...(artifactFailureDiagnostic !== undefined ? { artifactFailureDiagnostic } : {}),
 			...(saveNotice ? { output: appendModelNotice(summary.output, saveNotice) } : {}),
-			...(maskedFinalOutput === undefined ? {} : { output: maskedFinalOutput }),
 			spotlight: finalSpotlightDecision,
 		};
+		return maskExitResult(finalResult);
 	} catch (err) {
 		resetSession = true;
 		if (shellSession && shellSessions.get(sessionKey) === shellSession) shellSessions.delete(sessionKey);

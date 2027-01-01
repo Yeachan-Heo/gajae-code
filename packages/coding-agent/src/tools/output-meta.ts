@@ -24,6 +24,8 @@ import {
 	sessionArtifactCapability,
 } from "../session/session-manager";
 import {
+	activeOutputRedactionFailed,
+	activeOutputSecretSnapshot,
 	DEFAULT_ARTIFACT_MAX_BYTES,
 	formatMiddleElisionMarker,
 	type OutputSummary,
@@ -52,7 +54,7 @@ import { shapeSpotlightResultDetailed } from "../spotlight/shape";
 import type { SpotlightDecisionMeta, SpotlightShapingMeta, SpotlightSkipReason } from "../spotlight/types";
 
 import { formatBytes, wrapBrackets } from "./render-utils";
-import { renderError, ToolError, throwIfAborted } from "./tool-errors";
+import { renderError, ToolAbortError, ToolError, throwIfAborted } from "./tool-errors";
 
 /**
  * Truncation metadata for the output notice.
@@ -1225,6 +1227,34 @@ function maskDisplayContentDetails(details: unknown, masker: ((text: string) => 
 	return stripDisplayContent(record);
 }
 
+export type CompletionTextRedaction = { ok: true; text: string } | { ok: false; message: string };
+
+export async function redactCompletionText(
+	settings: Settings | undefined,
+	text: string,
+	options?: { snapshot?: OutboundSecretSnapshot; admissionFailed?: boolean },
+): Promise<CompletionTextRedaction> {
+	const snapshot = options?.snapshot ?? activeOutputSecretSnapshot();
+	const admissionFailed = options?.admissionFailed === true || activeOutputRedactionFailed();
+	const secretsActive =
+		admissionFailed || settings?.get("secrets.enabled") === true || (snapshot?.entries.length ?? 0) > 0;
+	if (!secretsActive) return { ok: true, text };
+	if (admissionFailed || !settings) {
+		return { ok: false, message: "[Output withheld because secret redaction failed.]" };
+	}
+	try {
+		const redactor = await createOutboundRedactor(settings, snapshot);
+		if (!redactor) return { ok: true, text };
+		const masked = redactor.redact(text);
+		if (countNewlineCharacters(masked) !== countNewlineCharacters(text)) {
+			return { ok: false, message: "[Output withheld because secret redaction changed line layout.]" };
+		}
+		return { ok: true, text: masked };
+	} catch {
+		return { ok: false, message: "[Output withheld because secret redaction failed.]" };
+	}
+}
+
 function replaceResultText(result: AgentToolResult, text: string): AgentToolResult {
 	const content: (TextContent | ImageContent)[] = [];
 	let replaced = false;
@@ -2340,8 +2370,12 @@ async function wrappedExecute(
 		// be classified by the agent telemetry path and genuine failures retain the
 		// frame where they actually occurred. Non-Error throws still need a stable
 		// Error envelope for the agent loop.
+		const redactErrorText = async (text: string): Promise<string> => {
+			const redacted = await redactCompletionText(context?.settings, text);
+			return redacted.ok ? redacted.text : redacted.message;
+		};
 		if (e instanceof ToolError) {
-			const rendered = renderError(e);
+			const rendered = await redactErrorText(renderError(e));
 			if (rendered !== e.message) {
 				const renderedError = new ToolError(rendered, e.context);
 				if (e.stack) renderedError.stack = e.stack;
@@ -2349,8 +2383,23 @@ async function wrappedExecute(
 			}
 			throw e;
 		}
-		if (e instanceof Error) throw e;
-		throw new Error(renderError(e));
+		if (e instanceof ToolAbortError) {
+			const rendered = await redactErrorText(e.message);
+			if (rendered !== e.message) {
+				const renderedError = new ToolAbortError(rendered);
+				if (e.stack) renderedError.stack = e.stack;
+				throw renderedError;
+			}
+			throw e;
+		}
+		if (e instanceof Error) {
+			const rendered = await redactErrorText(e.message);
+			if (rendered !== e.message) {
+				e.message = rendered;
+			}
+			throw e;
+		}
+		throw new Error(await redactErrorText(renderError(e)));
 	}
 }
 
