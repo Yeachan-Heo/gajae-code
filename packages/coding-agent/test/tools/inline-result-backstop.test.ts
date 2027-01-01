@@ -515,6 +515,10 @@ describe("inline-result backstop (Finding 12)", () => {
 		const text = inlineText(result);
 		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(cap);
 		expect(text).toContain("Artifact storage failed:");
+		const truncation = result.details?.meta?.truncation;
+		expect(truncation?.rangeBase).toBe("rendered");
+		expect(truncation?.shownRange).toBeUndefined();
+		expect(truncation?.outputLines).toBeLessThanOrEqual(truncation?.totalLines ?? 0);
 	});
 
 	test("tiny positive caps clamp failure bodies even when the metadata notice is empty", async () => {
@@ -541,9 +545,9 @@ describe("inline-result backstop (Finding 12)", () => {
 							direction: "tail",
 							truncatedBy: "bytes",
 							noticeOwner: "body",
-							totalLines: 3,
+							totalLines: 4,
 							totalBytes: Buffer.byteLength(body),
-							outputLines: 3,
+							outputLines: 4,
 							outputBytes: Buffer.byteLength(body),
 							artifactFailureDiagnostic: "failed: disk full",
 							artifactFailureNoticeOwner: "body",
@@ -561,6 +565,10 @@ describe("inline-result backstop (Finding 12)", () => {
 		expect(text).toContain("Showing lines 1-3");
 		expect(formatOutputNotice(result.details?.meta)).toBe("");
 		expect(stripOutputNotice(text, result.details?.meta)).toBe(text);
+		const truncation = result.details?.meta?.truncation;
+		expect(truncation?.rangeBase).toBe("rendered");
+		expect(truncation?.shownRange).toBeUndefined();
+		expect(truncation?.outputLines).toBeLessThanOrEqual(truncation?.totalLines ?? 0);
 	});
 
 	test("clipping a no-text metadata notice keeps a serializable round-trip override", async () => {
@@ -585,5 +593,22 @@ describe("inline-result backstop (Finding 12)", () => {
 		const persistedMeta = JSON.parse(JSON.stringify(result.details?.meta));
 		expect(formatOutputNotice(persistedMeta)).toBe(formatOutputNotice(result.details?.meta));
 		expect(stripOutputNotice(text, persistedMeta)).toBe("");
+	});
+
+	test("fractional backstop caps floor UTF-8 budgets for non-ASCII artifact excerpts", async () => {
+		const saved: Array<{ content: string; toolType: string }> = [];
+		const cap = 1.08 * 1024;
+		const flooredCap = Math.floor(cap);
+		const body = "界".repeat(1_000);
+		const tool = wrapToolWithMetaNotice(makeTool("mytool", { content: [{ type: "text", text: body }] }));
+		const ctx = makeContext(Settings.isolated({ "tools.maxInlineResultBytes": 1.08 }), saved);
+		const result = await tool.execute("c-fractional-cjk", {}, undefined, undefined, ctx);
+		expect(saved).toHaveLength(1);
+		const text = inlineText(result);
+		const excerpt = stripOutputNotice(text, result.details?.meta);
+		expect(Buffer.byteLength(excerpt, "utf-8")).toBeLessThanOrEqual(flooredCap);
+		expect(excerpt).not.toContain("\uFFFD");
+		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(flooredCap);
+		expect(result.details?.meta?.truncation?.outputBytes).toBeLessThanOrEqual(flooredCap);
 	});
 });

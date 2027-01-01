@@ -963,18 +963,17 @@ function clampTruncationMeta(meta: OutputMeta, bodyText: string): OutputMeta {
 	const { noticeOverride: _noticeOverride, ...baseMeta } = meta;
 	const outputBytes = Buffer.byteLength(bodyText, "utf-8");
 	const outputLines = bodyText.length === 0 ? 0 : countNewlineCharacters(bodyText) + 1;
-	const rendered = truncation.rangeBase === "rendered";
 	const next: TruncationMeta = {
 		...truncation,
 		direction: "tail",
+		rangeBase: "rendered",
 		truncatedBy: "bytes",
 		totalLines: truncation.totalLines,
 		totalBytes: truncation.totalBytes,
 		outputLines,
 		outputBytes,
-		...(rendered
-			? {}
-			: { shownRange: { start: Math.max(1, truncation.totalLines - outputLines + 1), end: truncation.totalLines } }),
+		maxBytes: undefined,
+		shownRange: undefined,
 		headRange: undefined,
 		tailRange: undefined,
 		elidedBytes: undefined,
@@ -982,7 +981,7 @@ function clampTruncationMeta(meta: OutputMeta, bodyText: string): OutputMeta {
 		partialLine: undefined,
 		nextOffset: undefined,
 	};
-	if (rendered) delete next.shownRange;
+	delete next.shownRange;
 	return { ...baseMeta, truncation: next };
 }
 
@@ -1068,17 +1067,17 @@ function appendOutputNotice(
 		.join("\n");
 	const combinedBytes = Buffer.byteLength(composed, "utf-8") + Buffer.byteLength(notice, "utf-8");
 	const bodyOwnsFailure = meta.truncation?.artifactFailureNoticeOwner === "body";
-	const capBound =
-		cap > 0 &&
-		(meta.truncation?.artifactFailureDiagnostic !== undefined || bodyOwnsFailure || bodyFailureNotice !== undefined);
-	if (!capBound) {
+	const failureBound =
+		meta.truncation?.artifactFailureDiagnostic !== undefined || bodyOwnsFailure || bodyFailureNotice !== undefined;
+	if (!notice && !failureBound) return { content: result, meta };
+	if (cap <= 0 || combinedBytes <= cap) {
 		if (!notice) return { content: result, meta };
 		const last = result[lastTextIndex];
 		if (last?.type !== "text") return { content: result, meta };
 		result[lastTextIndex] = { ...last, text: last.text + notice };
 		return { content: result, meta };
 	}
-	if (combinedBytes <= cap) {
+	if (!failureBound) {
 		if (!notice) return { content: result, meta };
 		const last = result[lastTextIndex];
 		if (last?.type !== "text") return { content: result, meta };
@@ -1266,12 +1265,12 @@ function getSpillConfig(s: Settings | undefined) {
 		| "tools.readArtifactSpillThreshold";
 	const get = <P extends Path>(path: P) => s?.get(path) ?? getDefault(path);
 	return {
-		threshold: get("tools.artifactSpillThreshold") * 1024,
-		readThreshold: get("tools.readArtifactSpillThreshold") * 1024,
-		tailBytes: get("tools.artifactTailBytes") * 1024,
+		threshold: Math.floor(get("tools.artifactSpillThreshold") * 1024),
+		readThreshold: Math.floor(get("tools.readArtifactSpillThreshold") * 1024),
+		tailBytes: Math.floor(get("tools.artifactTailBytes") * 1024),
 		tailLines: get("tools.artifactTailLines"),
-		headBytes: get("tools.artifactHeadBytes") * 1024,
-		maxInlineBytes: get("tools.maxInlineResultBytes") * 1024,
+		headBytes: Math.floor(get("tools.artifactHeadBytes") * 1024),
+		maxInlineBytes: Math.floor(get("tools.maxInlineResultBytes") * 1024),
 	};
 }
 
@@ -1578,8 +1577,11 @@ function inlineExcerpt(
 	failure?: string,
 ): AgentToolResult {
 	const existingMeta: OutputMeta | undefined = result.details?.meta;
-	const { maxInlineBytes: cap, tailLines } = getSpillConfig(settings);
-	const { headBytes, tailBytes } = resolveInlineExcerptBudgets(result, settings);
+	const { maxInlineBytes: configuredCap, tailLines } = getSpillConfig(settings);
+	const cap = configuredCap > 0 ? Math.floor(configuredCap) : configuredCap;
+	const budgets = resolveInlineExcerptBudgets(result, settings);
+	const headBytes = Math.floor(budgets.headBytes);
+	const tailBytes = Math.floor(budgets.tailBytes);
 	// Mask before cutting so a partial secret cannot bypass downstream redaction.
 	const fullText = plainSecrets ? maskExcerptSecrets(text, plainSecrets) : text;
 	let maxInlineBytes = cap;
@@ -1906,22 +1908,34 @@ function spotlightFailureMeta(meta: OutputMeta | undefined, originalText: string
 	const outputLines = outputText.length === 0 ? 0 : countNewlineCharacters(outputText) + 1;
 	const { noticeOverride: _noticeOverride, ...baseMeta } = meta ?? {};
 	if (meta?.truncation) {
-		const {
-			shownRange: _shownRange,
-			headRange: _headRange,
-			tailRange: _tailRange,
-			partialLine: _partialLine,
-			...prior
-		} = meta.truncation;
+		const prior = meta.truncation;
 		return {
 			...baseMeta,
 			truncation: {
-				...prior,
 				direction: "tail",
 				rangeBase: "rendered",
 				truncatedBy: "bytes",
+				...(prior.noticeOwner !== undefined ? { noticeOwner: prior.noticeOwner } : {}),
+				totalLines: prior.totalLines,
+				totalBytes: prior.totalBytes,
 				outputLines,
 				outputBytes,
+				...(prior.artifactId !== undefined ? { artifactId: prior.artifactId } : {}),
+				...(prior.artifactTruncatedBytes !== undefined
+					? { artifactTruncatedBytes: prior.artifactTruncatedBytes }
+					: {}),
+				...(prior.artifactFailureDiagnostic !== undefined
+					? { artifactFailureDiagnostic: prior.artifactFailureDiagnostic }
+					: {}),
+				...(prior.artifactReferenceOwner !== undefined
+					? { artifactReferenceOwner: prior.artifactReferenceOwner }
+					: {}),
+				...(prior.artifactFailureNoticeOwner !== undefined
+					? { artifactFailureNoticeOwner: prior.artifactFailureNoticeOwner }
+					: {}),
+				...(prior.artifactFailureNoticeText !== undefined
+					? { artifactFailureNoticeText: prior.artifactFailureNoticeText }
+					: {}),
 			},
 		};
 	}

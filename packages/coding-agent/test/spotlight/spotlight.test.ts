@@ -786,6 +786,7 @@ describe("Spotlight tool-result integration", () => {
 				"spotlight.url": server.url,
 				"spotlight.timeoutMs": 1_000,
 				"spotlight.minBytes": 256,
+				"tools.maxInlineResultBytes": 100,
 			}),
 			sessionManager: createReadonlySessionManager(manager),
 		} as unknown as AgentToolContext;
@@ -1162,52 +1163,6 @@ describe("Spotlight tool-result integration", () => {
 		}
 	});
 
-	test("Spotlight failure notice clipping reports the rendered bytes at a tiny cap", async () => {
-		const server = scoringServer();
-		const capKb = 0.05;
-		const cap = capKb * 1024;
-		const input = spotlightExactPayload(2_700);
-		const manager = SessionManager.inMemory();
-		const publishArtifact = vi.fn(async () => {
-			throw new Error("/private/session artifact://bogus");
-		});
-		const capture = vi
-			.spyOn(manager, "captureArtifactPublication")
-			.mockImplementation(() => publishArtifact as unknown as SessionArtifactPublication);
-		const save = vi.spyOn(manager, "saveArtifact");
-		try {
-			const context = {
-				settings: Settings.isolated({
-					"spotlight.enabled": true,
-					"spotlight.url": server.url,
-					"spotlight.minBytes": 100,
-					"tools.artifactSpillThreshold": 100_000,
-					"tools.maxInlineResultBytes": capKb,
-				}),
-				sessionManager: createReadonlySessionManager(manager),
-			} as unknown as AgentToolContext;
-			const result = await wrapToolWithMetaNotice(
-				makeSearchTool("search", [{ type: "text", text: input }], {
-					__bodyTruncationFooter: input,
-				}),
-			).execute("tiny-spotlight-failure", {}, undefined, undefined, context);
-			const text = textOf(result);
-			expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(cap);
-			expect(text).toContain("Artifact storage failed:");
-			const truncation = result.details?.meta?.truncation;
-			expect(truncation?.outputBytes).toBe(Buffer.byteLength(text, "utf-8"));
-			expect(truncation?.outputLines).toBe(text.length === 0 ? 0 : text.split("\n").length);
-			expect(truncation?.totalBytes).toBeGreaterThan(truncation?.outputBytes ?? 0);
-			expect(truncation?.rangeBase).toBe("rendered");
-			expect(truncation?.shownRange).toBeUndefined();
-			expect(save).not.toHaveBeenCalled();
-		} finally {
-			save.mockRestore();
-			capture.mockRestore();
-			await manager.close();
-		}
-	});
-
 	test("Spotlight failure suffix refreshes existing truncation metadata without fabricating source ranges", async () => {
 		const server = scoringServer();
 		const capKb = 8;
@@ -1255,6 +1210,12 @@ describe("Spotlight tool-result integration", () => {
 			expect(body).toContain("Artifact storage failed: no artifact reference is available");
 			expect(truncation?.rangeBase).toBe("rendered");
 			expect(truncation?.shownRange).toBeUndefined();
+			expect(truncation?.headRange).toBeUndefined();
+			expect(truncation?.tailRange).toBeUndefined();
+			expect(truncation?.elidedLines).toBeUndefined();
+			expect(truncation?.elidedBytes).toBeUndefined();
+			expect(truncation?.nextOffset).toBeUndefined();
+			expect(truncation?.maxBytes).toBeUndefined();
 			expect(truncation?.outputBytes).toBe(Buffer.byteLength(body, "utf-8"));
 			expect(truncation?.outputLines).toBe(body.length === 0 ? 0 : body.split("\n").length);
 			expect(truncation?.totalBytes).toBe(Buffer.byteLength(input, "utf-8"));
@@ -2395,9 +2356,12 @@ describe("Spotlight security and route regressions", () => {
 						expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(cap);
 						expect(text).toContain(`Artifact storage failed: ${expectedFailure}`);
 						const truncation = result.details?.meta?.truncation;
-						if (truncation) {
-							expect(truncation.rangeBase).toBe("rendered");
-							expect(truncation.shownRange).toBeUndefined();
+						if (size === 3_000) {
+							expect(truncation).toBeUndefined();
+						} else {
+							expect(truncation).toBeDefined();
+							expect(truncation?.rangeBase).toBe("rendered");
+							expect(truncation?.shownRange).toBeUndefined();
 							expect(formatOutputNotice(result.details?.meta)).toContain("rendered output after truncation");
 						}
 						expect(text).not.toContain("artifact://");
