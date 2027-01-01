@@ -424,6 +424,275 @@ describe("pending-work receipt migration and crash recovery", () => {
 	});
 });
 
+describe("unindexed old-writer recovery and marker failures", () => {
+	async function interruptOldWriterAfterExchange(
+		step: "old-writer-post-exchange" | "current-writer-post-exchange" = "old-writer-post-exchange",
+	): Promise<void> {
+		const child = spawnKillFixture(step);
+		await child.exited;
+		if (child.exitCode !== null) {
+			throw new Error(
+				`Fixture exited ${child.exitCode} without killing after exchange: ${await new Response(child.stderr).text()}`,
+			);
+		}
+	}
+
+	it.skipIf(process.platform === "win32")(
+		"persists and recovers a POSIX parent component containing a literal backslash",
+		() => {
+			const scope = path.join(root, "scope with\\backslash");
+			fs.mkdirSync(scope, { recursive: true, mode: 0o700 });
+			const destination = path.join(scope, "session.jsonl");
+			fs.writeFileSync(destination, "predecessor\n", { mode: 0o600 });
+			const store = openStore(root, scope);
+			try {
+				ManagedSessionStorageTestHooks.afterReplaceStep = (step, target) => {
+					if (step === "pending-work" && target === destination) throw new Error("backslash stop");
+				};
+				expect(() => store.replaceSync("session.jsonl", Buffer.from("interrupted\n"))).toThrow("backslash stop");
+				delete ManagedSessionStorageTestHooks.afterReplaceStep;
+				const markers = markerFiles(root);
+				expect(markers).toHaveLength(1);
+				const record = JSON.parse(fs.readFileSync(markers[0]!, "utf8")) as Record<string, unknown>;
+				expect(record.parentComponents).toEqual(["scope with\\backslash"]);
+				const counter = installRootEntryCounter(scope);
+				try {
+					store.replaceSync("session.jsonl", Buffer.from("recovered\n"));
+					expect(counter.entries).toBe(0);
+				} finally {
+					counter.restore();
+				}
+				expect(fs.readFileSync(destination, "utf8")).toBe("recovered\n");
+				expect(markerFiles(root)).toEqual([]);
+			} finally {
+				store.close();
+			}
+		},
+	);
+
+	it("leaves a failed marker registration discoverable by the active store's next mutation", () => {
+		const scope = createScope(root);
+		const destination = path.join(scope, "session.jsonl");
+		fs.writeFileSync(destination, "predecessor\n", { mode: 0o600 });
+		const store = openStore(root, scope);
+		try {
+			store.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
+			ManagedSessionStorageTestHooks.afterReplaceStep = (step, target) => {
+				if (step === "staging" && target === destination)
+					fs.writeFileSync(path.join(root, ".gjc-pending-work"), "not a directory", { mode: 0o600 });
+			};
+			expect(() => store.replaceSync("session.jsonl", Buffer.from("blocked\n"))).toThrow(
+				"managed_replace_cleanup_receipt_invalid",
+			);
+			delete ManagedSessionStorageTestHooks.afterReplaceStep;
+			expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-receipt-pending-"))).toHaveLength(1);
+			fs.unlinkSync(path.join(root, ".gjc-pending-work"));
+			store.replaceSync("session.jsonl", Buffer.from("recovered\n"));
+			expect(fs.readFileSync(destination, "utf8")).toBe("recovered\n");
+			expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-"))).toEqual([]);
+			expect(
+				fs.readdirSync(scope).filter(name => name.startsWith(".session.jsonl.") && name.endsWith(".replacement")),
+			).toEqual([]);
+			expect(markerFiles(root)).toEqual([]);
+		} finally {
+			store.close();
+		}
+	});
+
+	it("repairs an old writer's interrupted exchange before active-store reads and retries once", async () => {
+		const scope = createScope(root);
+		const destination = path.join(scope, "session.jsonl");
+		fs.writeFileSync(destination, "predecessor\n", { mode: 0o600 });
+		const store = openStore(root, scope);
+		try {
+			store.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
+			await interruptOldWriterAfterExchange();
+			expect(fs.lstatSync(destination, { bigint: true }).nlink).toBe(2n);
+			expect(markerFiles(root)).toEqual([]);
+			expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-cleanup-"))).toHaveLength(1);
+			const counter = installRootEntryCounter(scope);
+			try {
+				const descriptor = store.descriptorExpected("session.jsonl");
+				expect(descriptor?.size).toBe(Buffer.byteLength("successor\n"));
+				expect(counter.entries).toBeGreaterThan(0);
+				expect(fs.lstatSync(destination, { bigint: true }).nlink).toBe(1n);
+				counter.reset();
+				const captured = store.readExpected("session.jsonl");
+				expect(captured?.bytes.toString("utf8")).toBe("successor\n");
+				expect(counter.entries).toBe(0);
+				counter.reset();
+				store.replaceSync("session.jsonl", Buffer.from("warm recovered\n"));
+				expect(counter.entries).toBe(0);
+			} finally {
+				counter.restore();
+			}
+			expect(fs.readFileSync(destination, "utf8")).toBe("warm recovered\n");
+			expect(fs.lstatSync(destination, { bigint: true }).nlink).toBe(1n);
+		} finally {
+			store.close();
+		}
+	});
+
+	it("repairs an old writer's interrupted exchange before an active-store replacement retries once", async () => {
+		const scope = createScope(root);
+		const destination = path.join(scope, "session.jsonl");
+		fs.writeFileSync(destination, "predecessor\n", { mode: 0o600 });
+		const store = openStore(root, scope);
+		try {
+			store.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
+			await interruptOldWriterAfterExchange();
+			expect(fs.lstatSync(destination, { bigint: true }).nlink).toBe(2n);
+			const counter = installRootEntryCounter(scope);
+			try {
+				store.replaceSync("session.jsonl", Buffer.from("mutated after old writer\n"));
+				expect(counter.entries).toBeGreaterThan(0);
+				counter.reset();
+				store.replaceSync("session.jsonl", Buffer.from("warm save\n"));
+				expect(counter.entries).toBe(0);
+			} finally {
+				counter.restore();
+			}
+			expect(fs.readFileSync(destination, "utf8")).toBe("warm save\n");
+			expect(fs.lstatSync(destination, { bigint: true }).nlink).toBe(1n);
+		} finally {
+			store.close();
+		}
+	});
+
+	it("repairs marker-explained post-exchange residue without walking the root", async () => {
+		const scope = createScope(root);
+		const destination = path.join(scope, "session.jsonl");
+		const store = openStore(root, scope);
+		try {
+			store.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
+			await interruptOldWriterAfterExchange("current-writer-post-exchange");
+			expect(markerFiles(root)).toHaveLength(1);
+			expect(fs.lstatSync(destination, { bigint: true }).nlink).toBe(2n);
+			expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-cleanup-"))).toHaveLength(1);
+			const counter = installRootEntryCounter(scope);
+			try {
+				const descriptor = store.descriptorExpected("session.jsonl");
+				expect(descriptor?.size).toBe(Buffer.byteLength("successor\n"));
+				expect(counter.entries).toBe(0);
+				expect(fs.lstatSync(destination, { bigint: true }).nlink).toBe(1n);
+				counter.reset();
+				expect(store.readExpected("session.jsonl")?.bytes.toString("utf8")).toBe("successor\n");
+				expect(counter.entries).toBe(0);
+			} finally {
+				counter.restore();
+			}
+			expect(markerFiles(root)).toEqual([]);
+		} finally {
+			store.close();
+		}
+	});
+
+	it("keeps read-only stores non-mutating when an old writer left an unexplained hard link", async () => {
+		const scope = createScope(root);
+		const destination = path.join(scope, "session.jsonl");
+		await interruptOldWriterAfterExchange("current-writer-post-exchange");
+		const before = fs.readdirSync(scope).sort();
+		const receipt = before.find(name => name.startsWith(".gjc-replace-cleanup-"));
+		expect(receipt).toBeDefined();
+		const receiptBefore = fs.readFileSync(path.join(scope, receipt!));
+		const scopeStat = fs.lstatSync(scope, { bigint: true });
+		const readOnly = new ManagedSessionDescendantStore(
+			managedDirectoryRoot(root),
+			scope,
+			undefined,
+			undefined,
+			undefined,
+			{ canonicalPath: scope, dev: scopeStat.dev, ino: scopeStat.ino },
+			"read-only",
+		);
+		const counter = installRootEntryCounter(scope);
+		try {
+			expect(() => readOnly.descriptorExpected("session.jsonl")).toThrow("source_changed");
+			expect(() => readOnly.readExpected("session.jsonl")).toThrow("source_changed");
+			expect(() => readOnly.replaceSync("session.jsonl", Buffer.from("blocked\n"))).toThrow(
+				"managed_store_read_only",
+			);
+			expect(counter.entries).toBe(0);
+		} finally {
+			counter.restore();
+			readOnly.close();
+		}
+		expect(fs.readdirSync(scope).sort()).toEqual(before);
+		expect(fs.readFileSync(path.join(scope, receipt!))).toEqual(receiptBefore);
+		expect(fs.lstatSync(destination, { bigint: true }).nlink).toBe(2n);
+		expect(markerFiles(root)).toHaveLength(1);
+	});
+
+	it("bounds repeated cold reconciliation when a file stays multiply linked", () => {
+		const scope = createScope(root);
+		const destination = path.join(scope, "session.jsonl");
+		fs.writeFileSync(destination, "linked\n", { mode: 0o600 });
+		const external = path.join(scope, "external-link");
+		fs.linkSync(destination, external);
+		const store = openStore(root, scope);
+		try {
+			store.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
+			const counter = installRootEntryCounter(scope);
+			try {
+				expect(() => store.readExpected("session.jsonl")).toThrow("source_changed");
+				expect(counter.entries).toBeGreaterThan(0);
+				counter.reset();
+				expect(() => store.readExpected("session.jsonl")).toThrow("source_changed");
+				expect(counter.entries).toBe(0);
+				counter.reset();
+				expect(() => store.descriptorExpected("session.jsonl")).toThrow("source_changed");
+				expect(counter.entries).toBe(0);
+			} finally {
+				counter.restore();
+			}
+			expect(fs.lstatSync(destination, { bigint: true }).nlink).toBe(2n);
+		} finally {
+			store.close();
+		}
+	});
+
+	it("rejects legacy or unsafe parent path encodings in pending-work markers", () => {
+		const cases: Array<[string, Record<string, unknown>]> = [
+			["missing components", {}],
+			["legacy parentRelative", { parentRelative: "scope" }],
+			["empty components", { parentComponents: [] }],
+			["empty component", { parentComponents: [""] }],
+			["dot component", { parentComponents: ["."] }],
+			["parent component", { parentComponents: [".."] }],
+			["separator component", { parentComponents: ["a/b"] }],
+			["nul component", { parentComponents: ["a\0b"] }],
+		];
+		for (const [index, [, replacement]] of cases.entries()) {
+			const caseRoot = path.join(root, `invalid-marker-${index}`);
+			fs.mkdirSync(caseRoot, { recursive: true, mode: 0o700 });
+			const scope = createScope(caseRoot);
+			const destination = path.join(scope, "session.jsonl");
+			fs.writeFileSync(destination, "predecessor\n", { mode: 0o600 });
+			const store = openStore(caseRoot, scope);
+			try {
+				store.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
+				ManagedSessionStorageTestHooks.afterReplaceStep = (step, target) => {
+					if (step === "pending-work" && target === destination) throw new Error("stop marker");
+				};
+				expect(() => store.replaceSync("session.jsonl", Buffer.from("blocked\n"))).toThrow("stop marker");
+				delete ManagedSessionStorageTestHooks.afterReplaceStep;
+				const markers = markerFiles(caseRoot);
+				expect(markers).toHaveLength(1);
+				const record = JSON.parse(fs.readFileSync(markers[0]!, "utf8")) as Record<string, unknown>;
+				delete record.parentComponents;
+				Object.assign(record, replacement);
+				fs.writeFileSync(markers[0]!, JSON.stringify(record), { mode: 0o600 });
+				expect(() => store.replaceSync("session.jsonl", Buffer.from("rejected\n"))).toThrow(
+					"managed_replace_cleanup_receipt_invalid",
+				);
+			} finally {
+				delete ManagedSessionStorageTestHooks.afterReplaceStep;
+				store.close();
+			}
+		}
+	});
+});
+
 describe("pending-work placement and orphan reclamation", () => {
 	it("shares the configured-root marker namespace with a nested destination store", () => {
 		const configuredRoot = path.join(root, "agent");

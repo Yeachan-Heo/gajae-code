@@ -1,9 +1,11 @@
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
 	ManagedSessionDescendantStore,
 	ManagedSessionStorageTestHooks,
 	managedDirectoryRoot,
+	replaceManagedFileSync,
 } from "../../src/session/internal/managed-session-storage";
 
 const [root, step] = process.argv.slice(2);
@@ -13,6 +15,55 @@ fs.mkdirSync(baseDir, { recursive: true, mode: 0o700 });
 const destination = path.join(baseDir, "session.jsonl");
 fs.writeFileSync(destination, "predecessor\n", { mode: 0o600 });
 ManagedSessionStorageTestHooks.forcePathBacked = true;
+if (step === "old-writer-post-exchange" || step === "current-writer-post-exchange") {
+	const before = fs.lstatSync(destination, { bigint: true });
+	const expected = {
+		dev: before.dev,
+		ino: before.ino,
+		nlink: before.nlink,
+		size: Number(before.size),
+		mtimeNs: before.mtimeNs,
+		ctimeNs: before.ctimeNs,
+		sha256: createHash("sha256").update(fs.readFileSync(destination)).digest("hex"),
+	};
+	let obstacle: string | undefined;
+
+	ManagedSessionStorageTestHooks.afterReplaceStep = (current, target) => {
+		if (current !== "cleanup-receipt" || target !== destination) return;
+		const receiptName = fs.readdirSync(baseDir).find(name => name.startsWith(".gjc-replace-cleanup-"));
+		if (!receiptName) throw new Error("Old writer cleanup receipt is missing");
+		const receipt = JSON.parse(fs.readFileSync(path.join(baseDir, receiptName), "utf8")) as { staging?: unknown };
+		if (typeof receipt.staging !== "string") throw new Error("Old writer receipt staging is missing");
+		const sourceIno = fs.lstatSync(receipt.staging, { bigint: true }).ino;
+		obstacle = path.join(
+			baseDir,
+			`.gjc-exact-replace-source-cleanup-${sourceIno.toString(16)}-${process.pid.toString(16)}`,
+		);
+		fs.writeFileSync(obstacle, "obstacle\n", { mode: 0o600 });
+	};
+	try {
+		replaceManagedFileSync(
+			destination,
+			Buffer.from("successor\n"),
+			managedDirectoryRoot(root),
+			"default",
+			undefined,
+			expected,
+			undefined,
+			step === "current-writer-post-exchange" ? { pendingWorkRoot: managedDirectoryRoot(root) } : {},
+		);
+		throw new Error("Old writer completed without interruption");
+	} catch (error) {
+		if (error instanceof Error && error.message === "Old writer completed without interruption") throw error;
+		if (obstacle) {
+			try {
+				fs.unlinkSync(obstacle);
+			} catch {}
+		}
+		process.kill(process.pid, "SIGKILL");
+	}
+	throw new Error("Old writer did not stop after exchange");
+}
 const store = new ManagedSessionDescendantStore(managedDirectoryRoot(root), baseDir);
 try {
 	ManagedSessionStorageTestHooks.afterReplaceStep = (current, target) => {
