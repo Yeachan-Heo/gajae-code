@@ -25,6 +25,24 @@ import {
 
 export { resolveModelProfileName } from "./model-profile-contract";
 
+/** A profile applied as the effective default from the project layer is project-sourced. */
+export function isProjectSourcedModelProfileDefault(
+	settings: Pick<Settings, "get" | "getGlobal"> & Partial<Pick<Settings, "getResolutionSnapshot">>,
+	profileName: string | undefined,
+	profiles: ReadonlyMap<string, unknown> = new Map(),
+): boolean {
+	if (profileName === undefined) return false;
+	const effectiveDefault = settings.get("modelProfile.default");
+	if (effectiveDefault === undefined) return false;
+	const resolvedProfile = resolveModelProfileName(profileName, profiles);
+	const matches = (candidate: string | undefined) =>
+		candidate !== undefined && resolveModelProfileName(candidate, profiles) === resolvedProfile;
+	if (!matches(effectiveDefault)) return false;
+	const resolution = settings.getResolutionSnapshot?.()["modelProfile.default"];
+	if (resolution) return resolution.origin === "project" && resolution.layers.includes("project");
+	return !matches(settings.getGlobal("modelProfile.default"));
+}
+
 import { modelProfileMaterializationTranscriptIdentity } from "./model-profile-materialization-evidence";
 import {
 	attachModelProfileActivationReceipt,
