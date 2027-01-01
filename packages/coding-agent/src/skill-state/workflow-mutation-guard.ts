@@ -7148,50 +7148,212 @@ function collectPythonSubprocessLiteralWrites(script: string, targets: Extracted
 	}
 }
 
-function shellSyntaxMask(script: string): string {
-	const masked: string[] = [];
-	let quote: "'" | '"' | "`" | null = null;
-	let escaped = false;
-	let comment = false;
-	for (let index = 0; index < script.length; index++) {
-		const character = script[index]!;
-		if (comment) {
-			if (character === "\n") {
-				comment = false;
-				masked.push(character);
-			} else {
-				masked.push(" ");
+interface ShellHeredocPending {
+	delimiter: string;
+	stripTabs: boolean;
+	quoted: boolean;
+}
+
+interface ShellSyntaxScan {
+	/** Length-preserving syntax mask: quoted, commented, escaped, and heredoc data becomes spaces. */
+	masked: string;
+	/** Per-character `1` where a `$` undergoes simple parameter expansion. */
+	expandable: string;
+}
+
+/**
+ * Scan shell quote/comment/heredoc structure once for both syntax masking and
+ * simple variable expansion eligibility. Quote state ignores comments and
+ * heredoc bodies; ANSI-C `$'…'` backslash escapes are honoured; only unquoted
+ * heredoc bodies (unquoted delimiters) allow parameter expansion.
+ */
+function scanShellSyntax(script: string): ShellSyntaxScan {
+	const lines = script.split("\n");
+	let masked = "";
+	let expandable = "";
+	let quote: "none" | "single" | "double" | "ansiC" = "none";
+	const parenStack: boolean[] = [];
+	let previous = "";
+	let continuedFromPreviousLine = false;
+	const pending: ShellHeredocPending[] = [];
+	let lineIndex = 0;
+	while (lineIndex < lines.length) {
+		if (pending.length > 0 && !continuedFromPreviousLine) {
+			const heredoc = pending[0]!;
+			let end = -1;
+			for (let scan = lineIndex; scan < lines.length; scan++) {
+				const candidate = heredoc.stripTabs ? (lines[scan] ?? "").replace(/^\t+/, "") : (lines[scan] ?? "");
+				if (candidate === heredoc.delimiter) {
+					end = scan;
+					break;
+				}
 			}
-			continue;
-		}
-		if (quote) {
-			if (escaped) {
-				escaped = false;
-				masked.push(" ");
+			const bodyEnd = end === -1 ? lines.length : end;
+			for (let body = lineIndex; body < bodyEnd; body++) {
+				const bodyLine = lines[body] ?? "";
+				masked += " ".repeat(bodyLine.length);
+				expandable += (heredoc.quoted ? "0" : "1").repeat(bodyLine.length);
+				if (body < lines.length - 1) {
+					masked += "\n";
+					expandable += "0";
+				}
+			}
+			if (end === -1) {
+				lineIndex = lines.length;
+				pending.length = 0;
+				previous = "";
 				continue;
 			}
-			if (character === "\\" && quote !== "'") {
-				escaped = true;
-				masked.push(" ");
+			const delimiterLine = lines[end] ?? "";
+			masked += " ".repeat(delimiterLine.length);
+			expandable += "0".repeat(delimiterLine.length);
+			if (end < lines.length - 1) {
+				masked += "\n";
+				expandable += "0";
+			}
+			pending.shift();
+			lineIndex = end + 1;
+			previous = "";
+			continue;
+		}
+		const line = lines[lineIndex]!;
+		const lineMasked: string[] = new Array(line.length).fill(" ");
+		const lineExpandable: string[] = new Array(line.length).fill("0");
+		let inComment = false;
+		let continued = false;
+		let column = 0;
+		while (column < line.length) {
+			const character = line[column]!;
+			if (inComment) {
+				column += 1;
 				continue;
 			}
-			if (character === quote) quote = null;
-			masked.push(" ");
-			continue;
+			if (quote === "single") {
+				if (character === "'") {
+					quote = "none";
+					previous = character;
+				}
+				column += 1;
+				continue;
+			}
+			if (quote === "ansiC") {
+				if (character === "\\") {
+					if (column + 1 < line.length) {
+						column += 2;
+						continue;
+					}
+					continued = true;
+					previous = "x";
+					column += 1;
+					continue;
+				}
+				if (character === "'") {
+					quote = "none";
+					previous = character;
+				}
+				column += 1;
+				continue;
+			}
+			if (quote === "double") {
+				if (character === "\\") {
+					if (column + 1 < line.length) {
+						column += 2;
+						continue;
+					}
+					continued = true;
+					previous = "x";
+					column += 1;
+					continue;
+				}
+				if (character === '"') {
+					quote = "none";
+					previous = character;
+					column += 1;
+					continue;
+				}
+				lineExpandable[column] = "1";
+				column += 1;
+				continue;
+			}
+			if (character === "\\") {
+				if (column + 1 < line.length) {
+					column += 2;
+					previous = "x";
+					continue;
+				}
+				continued = true;
+				previous = "x";
+				column += 1;
+				continue;
+			}
+			if (character === "'") {
+				quote = "single";
+				previous = character;
+				column += 1;
+				continue;
+			}
+			if (character === '"') {
+				quote = "double";
+				previous = character;
+				column += 1;
+				continue;
+			}
+			if (character === "$" && line[column + 1] === "'") {
+				quote = "ansiC";
+				previous = "'";
+				column += 2;
+				continue;
+			}
+			if (character === "(" && (previous === "$" || previous === "<" || previous === ">" || parenStack.length > 0)) {
+				parenStack.push(previous === "$" || previous === "<" || previous === ">");
+				lineMasked[column] = character;
+				lineExpandable[column] = "1";
+				previous = character;
+				column += 1;
+				continue;
+			}
+			if (character === ")" && parenStack.length > 0) {
+				const openedBySubstitution = parenStack.pop() === true;
+				lineMasked[column] = character;
+				lineExpandable[column] = "1";
+				previous = openedBySubstitution ? "x" : ")";
+				column += 1;
+				continue;
+			}
+			if (character === "#" && (previous === "" || /[\s;|&()<>]/.test(previous))) {
+				inComment = true;
+				column += 1;
+				continue;
+			}
+			lineMasked[column] = character;
+			lineExpandable[column] = "1";
+			previous = character;
+			column += 1;
 		}
-		if (character === "'" || character === '"' || character === "`") {
-			quote = character;
-			masked.push(" ");
-			continue;
+		const lineMask = lineMasked.join("");
+		for (const match of line.matchAll(BASH_HEREDOC_OPEN_RE)) {
+			const at = match.index ?? 0;
+			if (lineMask.slice(at, at + 2) !== "<<") continue;
+			const delimiter = match[2] ?? match[3] ?? match[5] ?? "";
+			if (!delimiter) continue;
+			const quoted = match[2] !== undefined || match[3] !== undefined || match[4] !== undefined;
+			pending.push({ delimiter, stripTabs: match[1] === "-", quoted });
 		}
-		if (character === "#" && (index === 0 || /[\s;|&(]/.test(script[index - 1]!))) {
-			comment = true;
-			masked.push(" ");
-			continue;
+		masked += lineMask;
+		expandable += lineExpandable.join("");
+		if (lineIndex < lines.length - 1) {
+			masked += inComment || (quote === "none" && !continued) ? "\n" : " ";
+			expandable += "0";
 		}
-		masked.push(character);
+		continuedFromPreviousLine = continued;
+		previous = continued ? "x" : "";
+		lineIndex += 1;
 	}
-	return masked.join("");
+	return { masked, expandable };
+}
+
+function shellSyntaxMask(script: string): string {
+	return scanShellSyntax(script).masked;
 }
 
 interface ShellVariableBlockFrame {
@@ -7432,8 +7594,8 @@ function resolveSimpleShellVariables(script: string, initialValues?: Readonly<Re
 		}
 		return Object.hasOwn(initial, name) ? initial[name] : undefined;
 	};
+	const { expandable } = scanShellSyntax(script);
 	let output = "";
-	let quote: "'" | '"' | null = null;
 	let literalEnd = -1;
 	let index = 0;
 	while (index < script.length) {
@@ -7443,36 +7605,7 @@ function resolveSimpleShellVariables(script: string, initialValues?: Readonly<Re
 		}
 		const literal = index < literalEnd;
 		const character = script[index]!;
-		if (quote === "'") {
-			output += character;
-			if (character === "'") quote = null;
-			index += 1;
-			continue;
-		}
-		if (character === "\\") {
-			output += character;
-			if (index + 1 < script.length) {
-				output += script[index + 1];
-				index += 2;
-			} else {
-				index += 1;
-			}
-			continue;
-		}
-		if (character === "'" && quote === null) {
-			quote = "'";
-			output += character;
-			index += 1;
-			continue;
-		}
-		if (character === '"') {
-			if (quote === '"') quote = null;
-			else if (quote === null) quote = '"';
-			output += character;
-			index += 1;
-			continue;
-		}
-		if (!literal && character === "$") {
+		if (!literal && character === "$" && expandable[index] === "1") {
 			const variable = /^\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/.exec(script.slice(index));
 			if (variable) {
 				const name = variable[1] ?? variable[2] ?? "";

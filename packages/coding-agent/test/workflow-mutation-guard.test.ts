@@ -2544,6 +2544,60 @@ describe("workflow mutation guard", () => {
 		expect({ blocked: envAllowed.blocked }).toEqual({ blocked: false });
 	});
 
+	it("keeps shell quote state across comments, heredoc bodies, and ANSI-C escapes", async () => {
+		const execCwd = await makeTempRoot();
+		await writeActiveSkill(execCwd, "ultragoal", "active");
+		const planCwd = await makeTempRoot();
+		await writeActiveSkill(planCwd, "ralplan", "planner");
+		const decide = (cwd: string, command: string, env?: Record<string, string>) =>
+			getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("bash"),
+				args: { command, ...(env ? { env } : {}) },
+			});
+		const gjcEnv = { OUT: ".gjc/state/x" };
+		for (const command of [
+			'# don\'t stop\nprintf x > "$OUT"',
+			"echo hi # it's\nprintf x > $OUT",
+			"cat <<EOF\nit's here\nEOF\nprintf x > $OUT",
+			"cat <<'EOF'\nit's here\nEOF\nprintf x > $OUT",
+			"echo $'it\\'s'; printf x > $OUT",
+			"echo a#b; printf x > $OUT",
+			"echo $" + "{x#y}; printf x > $OUT",
+			"echo $#; printf x > $OUT",
+		]) {
+			for (const cwd of [execCwd, planCwd]) {
+				const decision = await decide(cwd, command, gjcEnv);
+				expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
+					command,
+					blocked: true,
+					reason: "gjc-target",
+				});
+			}
+		}
+
+		for (const cwd of [execCwd, planCwd]) {
+			const neutral = await decide(cwd, '# don\'t stop\nprintf x > "$OUT"', { OUT: "/tmp/guard-out.txt" });
+			expect({ blocked: neutral.blocked, undetermined: neutral.undetermined ?? false }).toEqual({
+				blocked: false,
+				undetermined: false,
+			});
+		}
+
+		// Unquoted heredoc bodies expand parent variables; quoted delimiters stay literal.
+		const unquotedBody = await decide(execCwd, "bash <<EOF\nprintf x > $OUT\nEOF", gjcEnv);
+		expect({ blocked: unquotedBody.blocked, reason: unquotedBody.reason }).toEqual({
+			blocked: true,
+			reason: "gjc-target",
+		});
+		const quotedBody = await decide(execCwd, "bash <<'EOF'\nprintf x > $OUT\nEOF", gjcEnv);
+		expect({ blocked: quotedBody.blocked, undetermined: quotedBody.undetermined ?? false }).toEqual({
+			blocked: false,
+			undetermined: true,
+		});
+	});
+
 	it("blocks dynamically constructed python and eval writes outside planning", async () => {
 		const cwd = await makeTempRoot();
 		await writeActiveSkill(cwd, "ultragoal", "active");
