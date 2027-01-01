@@ -3250,6 +3250,7 @@ function collectInterpreterOneLinerWrites(
 	depth: number,
 	perlStartupConfigured: boolean,
 	cwdAt: (position: number) => string | null | undefined = () => undefined,
+	inheritedEnvForShellScript?: (script: string) => Readonly<Record<string, string>> | undefined,
 ): void {
 	const api = new RegExp(BASH_INTERPRETER_WRITE_API, "i");
 	const names = new RegExp(
@@ -3433,7 +3434,13 @@ function collectInterpreterOneLinerWrites(
 					targets.unknown = true;
 					return;
 				}
-				const nested = extractBashTargets({ command: script }, depth + 1, perlStartupConfigured, matchCwd);
+				const nested = extractBashTargets(
+					{ command: script },
+					depth + 1,
+					perlStartupConfigured,
+					matchCwd,
+					inheritedEnvForShellScript?.(script),
+				);
 				mergeExtractedTargets(targets, nested);
 				continue;
 			}
@@ -5388,6 +5395,7 @@ function extractBashTargets(
 	depth = 0,
 	perlStartupConfigured = false,
 	cwd?: string | null,
+	inheritedEnv?: Readonly<Record<string, string>>,
 ): ExtractedTargets {
 	const record = getRecord(args);
 	const rawCommand = safeString(record?.command);
@@ -5397,7 +5405,8 @@ function extractBashTargets(
 		targets.unknown = true;
 		return targets;
 	}
-	const command = resolveSimpleShellVariables(rawCommand, shellEnvLiterals(env));
+	const envLiterals = { ...(inheritedEnv ?? {}), ...shellEnvLiterals(env) };
+	const command = resolveSimpleShellVariables(rawCommand, envLiterals);
 	if (depth > 0) addNestedCommand(targets, command);
 	const heredoc = maskHeredocBodies(command);
 	const cwdForCommand = shellCwdResolver(command, cwd);
@@ -5410,17 +5419,22 @@ function extractBashTargets(
 	// A literal `sh|bash|zsh -c '<script>'` payload is a real command list. Its
 	// mutations never match the top-level patterns, so recurse into it; anything
 	// deeper than a bounded depth is not statically analyzable and fails closed.
+	const nestedShellEnvs = new Map<string, Readonly<Record<string, string>>>();
 	for (const match of command.matchAll(BASH_NESTED_SHELL_RE)) {
 		if (depth >= 2) {
 			targets.explicitMutation = true;
 			targets.unknown = true;
 			break;
 		}
+		const payload = match[2] ?? match[4] ?? "";
+		const nestedEnv = shellExportedValuesAt(command, match.index ?? 0, envLiterals);
+		nestedShellEnvs.set(payload, nestedEnv);
 		const nested = extractBashTargets(
-			{ command: match[2] ?? match[4] ?? "" },
+			{ command: payload },
 			depth + 1,
 			perlStartupConfigured,
 			cwdForCommand(match.index ?? 0),
+			nestedEnv,
 		);
 		mergeExtractedTargets(targets, nested);
 	}
@@ -5633,7 +5647,14 @@ function extractBashTargets(
 	collectDownloaderWrites(heredoc.masked, targets);
 	// `sed w file` and `s///w file` write without `-i`. `awk 'print > "file"'`
 	// writes inside the program, which is not a shell redirection.
-	collectInterpreterOneLinerWrites(heredoc.masked, targets, depth, perlStartupConfigured, cwdForMasked);
+	collectInterpreterOneLinerWrites(
+		heredoc.masked,
+		targets,
+		depth,
+		perlStartupConfigured,
+		cwdForMasked,
+		script => nestedShellEnvs.get(script) ?? shellExportedValuesAt(command, command.length, envLiterals),
+	);
 	collectSedScriptWrites(heredoc.masked, targets);
 	collectAwkProgramWrites(heredoc.masked, targets);
 	return targets;
@@ -7370,9 +7391,16 @@ function shellEnvLiterals(env: unknown): Record<string, string> {
 	return values;
 }
 
+function shellSimpleVariableAssignmentMatches(script: string): RegExpMatchArray[] {
+	return [
+		...script.matchAll(
+			/(?:^|[;&\n]\s*)(export\s+)?([A-Za-z_]\w*)=((?:"[^"\n]*"|'[^'\n]*'|[^\s;&|]*))(?=$|\s|[;&\n])/g,
+		),
+	];
+}
+
 function resolveSimpleShellVariables(script: string, initialValues?: Readonly<Record<string, string>>): string {
-	const pattern = /(?:^|[;&\n]\s*)(?:export\s+)?([A-Za-z_]\w*)=((?:"[^"\n]*"|'[^'\n]*'|[^\s;&|]*))(?=$|\s|[;&\n])/g;
-	const matches = [...script.matchAll(pattern)];
+	const matches = shellSimpleVariableAssignmentMatches(script);
 	const initial = initialValues ?? {};
 	if (matches.length === 0 && Object.keys(initial).length === 0) return script;
 	const frames = matches.length > 0 ? shellVariableBlockFrames(script) : [];
@@ -7383,12 +7411,14 @@ function resolveSimpleShellVariables(script: string, initialValues?: Readonly<Re
 		blockEnd: number;
 	}
 	const events: ShellVariableAssignment[] = [];
+	const literalEnds = new Map<number, number>();
 	for (const match of matches) {
-		const name = match[1];
+		const name = match[2];
 		if (!name) continue;
 		const start = match.index ?? 0;
+		literalEnds.set(start, start + match[0].length);
 		const namePosition = start + Math.max(0, match[0].lastIndexOf(name, match[0].indexOf("=")));
-		const raw = match[2] ?? "";
+		const raw = match[3] ?? "";
 		const literal = shellVariableLiteral(raw);
 		events.push({ name, position: namePosition, literal, blockEnd: shellBlockEndAt(frames, namePosition) });
 	}
@@ -7402,22 +7432,129 @@ function resolveSimpleShellVariables(script: string, initialValues?: Readonly<Re
 		}
 		return Object.hasOwn(initial, name) ? initial[name] : undefined;
 	};
-	const substitute = (startOffset: number, segment: string): string => {
-		return segment.replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g, (match, braced, plain, offset) => {
-			const name = braced ?? plain;
-			return resolve(name, startOffset + offset) ?? match;
-		});
-	};
 	let output = "";
-	let cursor = 0;
-	for (const match of matches) {
-		const start = match.index ?? 0;
-		output += substitute(cursor, script.slice(cursor, start));
-		output += match[0];
-		cursor = start + match[0].length;
+	let quote: "'" | '"' | null = null;
+	let literalEnd = -1;
+	let index = 0;
+	while (index < script.length) {
+		if (index >= literalEnd) {
+			const assignmentEnd = literalEnds.get(index);
+			if (assignmentEnd !== undefined) literalEnd = assignmentEnd;
+		}
+		const literal = index < literalEnd;
+		const character = script[index]!;
+		if (quote === "'") {
+			output += character;
+			if (character === "'") quote = null;
+			index += 1;
+			continue;
+		}
+		if (character === "\\") {
+			output += character;
+			if (index + 1 < script.length) {
+				output += script[index + 1];
+				index += 2;
+			} else {
+				index += 1;
+			}
+			continue;
+		}
+		if (character === "'" && quote === null) {
+			quote = "'";
+			output += character;
+			index += 1;
+			continue;
+		}
+		if (character === '"') {
+			if (quote === '"') quote = null;
+			else if (quote === null) quote = '"';
+			output += character;
+			index += 1;
+			continue;
+		}
+		if (!literal && character === "$") {
+			const variable = /^\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/.exec(script.slice(index));
+			if (variable) {
+				const name = variable[1] ?? variable[2] ?? "";
+				output += resolve(name, index) ?? variable[0];
+				index += variable[0].length;
+				continue;
+			}
+		}
+		output += character;
+		index += 1;
 	}
-	output += substitute(cursor, script.slice(cursor));
 	return output;
+}
+
+/** Literal exported variables visible to a child shell invoked at `position`. */
+function shellExportedValuesAt(
+	script: string,
+	position: number,
+	initialValues?: Readonly<Record<string, string>>,
+): Record<string, string> {
+	const initial = initialValues ?? {};
+	const matches = shellSimpleVariableAssignmentMatches(script);
+	if (matches.length === 0) return { ...initial };
+	const frames = shellVariableBlockFrames(script);
+	const commandStart =
+		Math.max(
+			script.lastIndexOf(";", position),
+			script.lastIndexOf("&", position),
+			script.lastIndexOf("|", position),
+			script.lastIndexOf("\n", position),
+		) + 1;
+	interface ShellAssignmentEvent {
+		name: string;
+		position: number;
+		literal: string | null;
+		blockEnd: number;
+		exported: boolean;
+		commandScoped: boolean;
+	}
+	const events: ShellAssignmentEvent[] = [];
+	for (const match of matches) {
+		const name = match[2];
+		if (!name) continue;
+		const start = match.index ?? 0;
+		const namePosition = start + Math.max(0, match[0].lastIndexOf(name, match[0].indexOf("=")));
+		const end = start + match[0].length;
+		const after = script.slice(end).replace(/^[ \t]*/, "");
+		const commandScoped = after.length > 0 && !/^[;&|()<>#\r\n]/.test(after);
+		events.push({
+			name,
+			position: namePosition,
+			literal: shellVariableLiteral(match[3] ?? ""),
+			blockEnd: shellBlockEndAt(frames, namePosition),
+			exported: match[1] !== undefined || commandScoped,
+			commandScoped,
+		});
+	}
+	const exportedNames = new Set<string>(Object.keys(initial));
+	for (const event of events) {
+		if (event.position > position) continue;
+		if (event.blockEnd <= position) continue;
+		if (!event.exported) continue;
+		if (event.commandScoped && event.position < commandStart) continue;
+		exportedNames.add(event.name);
+	}
+	const resolveValue = (name: string): string | null => {
+		for (let index = events.length - 1; index >= 0; index--) {
+			const event = events[index]!;
+			if (event.position > position) continue;
+			if (event.name !== name) continue;
+			if (position >= event.blockEnd) continue;
+			if (event.commandScoped && event.position < commandStart) continue;
+			return event.literal;
+		}
+		return Object.hasOwn(initial, name) ? initial[name]! : null;
+	};
+	const values: Record<string, string> = {};
+	for (const name of exportedNames) {
+		const value = resolveValue(name);
+		if (value !== null) values[name] = value;
+	}
+	return values;
 }
 
 interface ShellCwdUpdate {
@@ -7554,7 +7691,7 @@ function scanFileBackedScriptTargets(
 ): ExtractedTargets {
 	const scanned: ExtractedTargets = { paths: [], unknown: false };
 	if (language === "shell") {
-		const nested = extractBashTargets({ command: resolveSimpleShellVariables(script, initialEnv) }, 0, false, cwd);
+		const nested = extractBashTargets({ command: script }, 0, false, cwd, initialEnv);
 		return {
 			paths: nested.paths,
 			unknown: nested.unknown === true && nested.explicitMutation === true,

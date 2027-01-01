@@ -2477,6 +2477,73 @@ describe("workflow mutation guard", () => {
 		}
 	});
 
+	it("keeps simple shell variable substitution inside real shell expansions only", async () => {
+		const cwd = await makeTempRoot();
+		await writeActiveSkill(cwd, "ultragoal", "active");
+		const decide = (command: string, env?: Record<string, string>) =>
+			getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("bash"),
+				args: { command, ...(env ? { env } : {}) },
+			});
+
+		for (const command of [
+			"OUT=.gjc/example; printf hello > '$OUT'",
+			"OUT=.gjc/example; printf hello > \\$OUT",
+			'OUT=.gjc/example; printf hello > "\\$OUT"',
+			"OUT=.gjc/example; printf hello > '$" + "{OUT}'",
+			"OUT=.gjc/example; bash -c 'OUT=/tmp/example; printf hello > \"$OUT\"'",
+		]) {
+			const decision = await decide(command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+
+		// A plain assignment does not reach the child shell: the nested destination stays undetermined
+		// rather than resolving to the parent's `.gjc` value.
+		const unexportedNested = await decide("OUT=.gjc/example; bash -c 'printf hello > \"$OUT\"'");
+		expect({ blocked: unexportedNested.blocked, undetermined: unexportedNested.undetermined }).toEqual({
+			blocked: true,
+			undetermined: true,
+		});
+		const unexportedNeutral = await decide("OUT=/tmp/example; bash -c 'printf hello > \"$OUT\"'");
+		expect({ blocked: unexportedNeutral.blocked, undetermined: unexportedNeutral.undetermined }).toEqual({
+			blocked: false,
+			undetermined: true,
+		});
+
+		const exportedNested = await decide("export OUT=.gjc/example; bash -c 'printf hello > \"$OUT\"'");
+		expect({
+			blocked: exportedNested.blocked,
+			reason: exportedNested.reason,
+			undetermined: exportedNested.undetermined ?? false,
+		}).toEqual({ blocked: true, reason: "gjc-target", undetermined: false });
+
+		for (const command of [
+			"OUT=.gjc/example; printf hello > $OUT",
+			'OUT=.gjc/example; printf hello > "$OUT"',
+			"OUT=.gjc/example; printf hello > $" + "{OUT}",
+			'OUT=.gjc/example; printf hello > "$' + '{OUT}"',
+			"bash -c 'OUT=.gjc/example; printf hello > \"$OUT\"'",
+			"OUT=.gjc/example bash -c 'printf hello > \"$OUT\"'",
+		]) {
+			const decision = await decide(command);
+			expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
+				command,
+				blocked: true,
+				reason: "gjc-target",
+			});
+		}
+
+		const envRefused = await decide("bash -c 'printf x > \"$OUT\"'", { OUT: ".gjc/x" });
+		expect({ blocked: envRefused.blocked, reason: envRefused.reason }).toEqual({
+			blocked: true,
+			reason: "gjc-target",
+		});
+		const envAllowed = await decide("bash -c 'printf x > \"$OUT\"'", { OUT: "/tmp/guard-out.txt" });
+		expect({ blocked: envAllowed.blocked }).toEqual({ blocked: false });
+	});
+
 	it("blocks dynamically constructed python and eval writes outside planning", async () => {
 		const cwd = await makeTempRoot();
 		await writeActiveSkill(cwd, "ultragoal", "active");
