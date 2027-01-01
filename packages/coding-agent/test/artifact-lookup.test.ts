@@ -113,6 +113,89 @@ async function consumeStream(stream: ReadableStream<Uint8Array>): Promise<string
 	return await new Response(stream).text();
 }
 
+function mutateNextAsyncListing(dir: string, mutation: () => void): { readonly mutated: boolean; restore(): void } {
+	const target = path.resolve(dir);
+	let intercepted = false;
+	let mutated = false;
+	const original = fsp.opendir;
+	const spy = vi.spyOn(fsp, "opendir").mockImplementation(((...args: Parameters<typeof fsp.opendir>) => {
+		const pending = original(...args);
+		if (path.resolve(String(args[0])) !== target || intercepted) return pending;
+		intercepted = true;
+		return pending.then(directory => {
+			const wrapped = {
+				async *[Symbol.asyncIterator]() {
+					let first = true;
+					for await (const entry of directory) {
+						yield entry;
+						if (first) {
+							first = false;
+							mutated = true;
+							mutation();
+						}
+					}
+				},
+				close: () => directory.close(),
+			};
+			return wrapped as unknown as typeof directory;
+		});
+	}) as typeof fsp.opendir);
+	return {
+		get mutated() {
+			return mutated;
+		},
+		restore: () => spy.mockRestore(),
+	};
+}
+
+function mutateNextSyncListing(dir: string, mutation: () => void): { readonly mutated: boolean; restore(): void } {
+	const target = path.resolve(dir);
+	let intercepted = false;
+	let mutated = false;
+	const original = fsSync.opendirSync;
+	const spy = vi.spyOn(fsSync, "opendirSync").mockImplementation(((...args: Parameters<typeof fsSync.opendirSync>) => {
+		const directory = original(...args);
+		if (path.resolve(String(args[0])) !== target || intercepted) return directory;
+		intercepted = true;
+		let first = true;
+		return {
+			readSync: () => {
+				const entry = directory.readSync();
+				if (first) {
+					first = false;
+					mutated = true;
+					mutation();
+				}
+				return entry;
+			},
+			closeSync: () => directory.closeSync(),
+		} as unknown as typeof directory;
+	}) as typeof fsSync.opendirSync);
+	return {
+		get mutated() {
+			return mutated;
+		},
+		restore: () => spy.mockRestore(),
+	};
+}
+
+function mutateRoot(dir: string, kind: "file" | "claim"): void {
+	if (kind === "claim") {
+		fsSync.writeFileSync(path.join(dir, ".artifact-id-700"), "", { flag: "wx", mode: 0o600 });
+		fsSync.writeFileSync(path.join(dir, "700.read.log"), "new", { flag: "wx", mode: 0o600 });
+	} else {
+		fsSync.writeFileSync(path.join(dir, "foreign.lock"), "", { flag: "wx", mode: 0o600 });
+	}
+	const past = new Date(Date.now() - 1000);
+	fsSync.utimesSync(dir, past, past);
+}
+
+function seedConflictClaims(dir: string): void {
+	for (let id = 0; id < 16; id++) {
+		fsSync.writeFileSync(path.join(dir, `.artifact-id-${id}`), "", { flag: "wx", mode: 0o600 });
+	}
+}
+
 interface LookupWorkerEvent {
 	event: string;
 	op?: string;
@@ -122,7 +205,69 @@ interface LookupWorkerEvent {
 	listings?: number;
 	asyncListings?: number;
 	syncListings?: number;
+	value?: number;
 	message?: string;
+}
+
+function spawnBusyWriter(root: string, dir: string) {
+	const fixture = path.join(import.meta.dir, "fixtures/artifact-lookup-busy-writer.ts");
+	const events: LookupWorkerEvent[] = [];
+	let wake = Promise.withResolvers<void>();
+	const child = Bun.spawn([process.execPath, "--no-env-file", fixture, dir], {
+		cwd: dir,
+		env: {
+			PATH: process.env.PATH ?? "/usr/bin:/bin",
+			HOME: path.join(root, "home"),
+			TMPDIR: process.env.TMPDIR ?? os.tmpdir(),
+			NO_COLOR: "1",
+		},
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "pipe",
+		ipc(message) {
+			events.push(message as LookupWorkerEvent);
+			wake.resolve();
+			wake = Promise.withResolvers<void>();
+		},
+	});
+	const output = Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
+	async function waitFor(
+		predicate: (event: LookupWorkerEvent) => boolean,
+		timeoutMs = 30_000,
+	): Promise<LookupWorkerEvent> {
+		const started = Date.now();
+		for (;;) {
+			const found = events.find(predicate);
+			if (found) return found;
+			const error = events.find(event => event.event === "error");
+			if (error) throw new Error(`busy writer error: ${error.message}`);
+			if (Date.now() - started > timeoutMs) {
+				const [stdout, stderr] = await output;
+				throw new Error(`busy writer timeout: ${stdout}\n${stderr}`);
+			}
+			await Promise.race([wake.promise, Bun.sleep(10)]);
+		}
+	}
+	let sequence = 0;
+	return {
+		child,
+		async ready() {
+			return await waitFor(event => event.event === "ready");
+		},
+		async count() {
+			const id = `count-${++sequence}`;
+			child.send({ command: "count", id });
+			const event = await waitFor(candidate => candidate.event === "count" && candidate.id === id);
+			return event.value ?? 0;
+		},
+		async close() {
+			child.send({ command: "close" });
+			const closed = await waitFor(event => event.event === "closed");
+			await child.exited;
+			await output;
+			return closed;
+		},
+	};
 }
 
 function spawnLookupWorker(root: string, dir: string) {
@@ -276,6 +421,28 @@ describe("named-claim artifact lookup", () => {
 		const visitsAfterSave = counter.visits;
 		expect(await manager.readRange(nextId)).toBe("new");
 		expect(counter.visits).toBe(visitsAfterSave);
+		expect(counter.asyncListings).toBe(1);
+	});
+
+	it("shares one cold pass between concurrent misses", async () => {
+		const { store, dir } = await openRoot(8);
+		const manager = new ArtifactManager(store);
+		const counter = installRootCounter(dir);
+		expect(await Promise.all([manager.exists("999999"), manager.exists("888888")])).toEqual([false, false]);
+		expect(counter.asyncListings).toBe(1);
+	});
+
+	it("shares one refresh listing between concurrent misses after a foreign change", async () => {
+		const { store, dir } = await openRoot(8);
+		const manager = new ArtifactManager(store);
+		expect(await manager.exists("999999")).toBe(false);
+		fsSync.writeFileSync(path.join(dir, "foreign.lock"), "", { flag: "wx", mode: 0o600 });
+		const past = new Date(Date.now() - 1000);
+		fsSync.utimesSync(dir, past, past);
+		const counter = installRootCounter(dir);
+		expect(await Promise.all([manager.exists("111111"), manager.exists("222222")])).toEqual([false, false]);
+		expect(counter.asyncListings).toBe(1);
+		expect(await Promise.all([manager.exists("111111"), manager.exists("222222")])).toEqual([false, false]);
 		expect(counter.asyncListings).toBe(1);
 	});
 
@@ -549,94 +716,76 @@ describe("named-claim artifact lookup", () => {
 		expect(other.allocateId()).toBe(2);
 	});
 
-	it("fails closed when a conflict retry refresh is unstable", async () => {
-		const { store, dir } = await openRoot(1);
-		const manager = new ArtifactManager(store);
-		expect(await manager.exists("999999")).toBe(false);
-		for (let id = 0; id < 16; id++) {
-			fsSync.writeFileSync(path.join(dir, `.artifact-id-${id}`), "", { flag: "wx", mode: 0o600 });
-		}
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		let intercepted = false;
-		const original = fsp.opendir;
-		const spy = vi.spyOn(fsp, "opendir").mockImplementation(((...args: Parameters<typeof fsp.opendir>) => {
-			const pending = original(...args);
-			if (path.resolve(String(args[0])) !== path.resolve(dir) || intercepted) return pending;
-			intercepted = true;
-			return pending.then(directory => {
-				const wrapper = {
-					async *[Symbol.asyncIterator]() {
-						let first = true;
-						for await (const entry of directory) {
-							yield entry;
-							if (first) {
-								first = false;
-								entered.resolve();
-								await release.promise;
-							}
-						}
-					},
-					close: () => directory.close(),
-				};
-				return wrapper as unknown as typeof directory;
-			});
-		}) as typeof fsp.opendir);
-		restores.push(() => spy.mockRestore());
+	for (const kind of ["file", "claim"] as const) {
+		it(`keeps first save, reads, sync allocation, and misses succeeding when a foreign ${kind} appears mid-listing`, async () => {
+			const nextPayload = async (manager: ArtifactManager) => {
+				if (kind === "claim") expect(await manager.readRange("700")).toBe("new");
+			};
 
-		const saving = manager.save("next", "read").catch(error => error);
-		await entered.promise;
-		await store.publishNoReplace("1.old.log", Buffer.from("old"));
-		const past = new Date(Date.now() - 1000);
-		fsSync.utimesSync(dir, past, past);
-		release.resolve();
-		const failure = await saving;
-		expect(failure).toBeInstanceOf(Error);
-		expect((failure as Error).message).toBe("artifact_lookup_state_unstable");
-	});
+			{
+				const { store, dir } = await openRoot(1);
+				const manager = new ArtifactManager(store);
+				const paused = mutateNextAsyncListing(dir, () => mutateRoot(dir, kind));
+				const saved = await manager.save("first", "read");
+				paused.restore();
+				expect(paused.mutated).toBe(true);
+				expect(await manager.readRange(saved)).toBe("first");
+				await nextPayload(manager);
+			}
 
-	it("retries an unstable cold scan before allocating", async () => {
-		const { store, dir } = await openRoot(1);
-		const manager = new ArtifactManager(store);
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		let intercepted = false;
-		const original = fsp.opendir;
-		const spy = vi.spyOn(fsp, "opendir").mockImplementation(((...args: Parameters<typeof fsp.opendir>) => {
-			const pending = original(...args);
-			if (path.resolve(String(args[0])) !== path.resolve(dir) || intercepted) return pending;
-			intercepted = true;
-			return pending.then(directory => {
-				const wrapper = {
-					async *[Symbol.asyncIterator]() {
-						let first = true;
-						for await (const entry of directory) {
-							yield entry;
-							if (first) {
-								first = false;
-								entered.resolve();
-								await release.promise;
-							}
-						}
-					},
-					close: () => directory.close(),
-				};
-				return wrapper as unknown as typeof directory;
-			});
-		}) as typeof fsp.opendir);
-		restores.push(() => spy.mockRestore());
+			{
+				const { store, dir } = await openRoot(1);
+				const manager = new ArtifactManager(store);
+				expect(await manager.exists("999999")).toBe(false);
+				seedConflictClaims(dir);
+				const paused = mutateNextAsyncListing(dir, () => mutateRoot(dir, kind));
+				const saved = await manager.save("refreshed", "read");
+				paused.restore();
+				expect(paused.mutated).toBe(true);
+				expect(await manager.readRange(saved)).toBe("refreshed");
+				await nextPayload(manager);
+			}
 
-		const first = manager.exists("999999").catch(error => error);
-		await entered.promise;
-		await store.publishNoReplace("0.old.log", Buffer.from("old"));
-		const past = new Date(Date.now() - 1000);
-		fsSync.utimesSync(dir, past, past);
-		release.resolve();
-		const failure = await first;
-		expect(failure).toBeInstanceOf(Error);
-		expect((failure as Error).message).toBe("artifact_lookup_state_unstable");
-		expect(await manager.save("next", "read")).toBe("1");
-	});
+			{
+				const { store, dir } = await openRoot(1);
+				const manager = new ArtifactManager(store);
+				expect(await manager.exists("999999")).toBe(false);
+				seedConflictClaims(dir);
+				const paused = mutateNextSyncListing(dir, () => mutateRoot(dir, kind));
+				const id = manager.allocateId();
+				paused.restore();
+				expect(paused.mutated).toBe(true);
+				manager.publishAllocatedSync(String(id), "read", Buffer.from("sync"));
+				expect(await manager.readRange(String(id))).toBe("sync");
+				await nextPayload(manager);
+			}
+
+			{
+				const { store, dir } = await openRoot(1);
+				const manager = new ArtifactManager(store);
+				expect(await manager.exists("999999")).toBe(false);
+				fsSync.writeFileSync(path.join(dir, ".artifact-id-5"), "", { flag: "wx", mode: 0o600 });
+				fsSync.writeFileSync(path.join(dir, "5.read.log"), "old", { flag: "wx", mode: 0o600 });
+				const past = new Date(Date.now() - 1000);
+				fsSync.utimesSync(dir, past, past);
+				const paused = mutateNextAsyncListing(dir, () => mutateRoot(dir, kind));
+				expect(await manager.readRange("5")).toBe("old");
+				paused.restore();
+				expect(paused.mutated).toBe(true);
+				await nextPayload(manager);
+			}
+
+			{
+				const { store, dir } = await openRoot(1);
+				const manager = new ArtifactManager(store);
+				const paused = mutateNextAsyncListing(dir, () => mutateRoot(dir, kind));
+				expect(await manager.exists("999999")).toBe(false);
+				paused.restore();
+				expect(paused.mutated).toBe(true);
+				await nextPayload(manager);
+			}
+		});
+	}
 
 	it("refreshes before an own commit when beforePublish adds an external payload", async () => {
 		const { store } = await openRoot(4);
@@ -869,6 +1018,40 @@ describe("named-claim artifact lookup", () => {
 					b.child.kill();
 					throw error;
 				}
+			}
+		},
+		120_000,
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"keeps first saves and reads succeeding while another process adds files on a large root",
+		async () => {
+			const { root, dir } = await openRoot(50_001);
+			const writer = spawnBusyWriter(root, dir);
+			let worker: ReturnType<typeof spawnLookupWorker> | undefined;
+			try {
+				await writer.ready();
+				const before = await writer.count();
+				worker = spawnLookupWorker(root, dir);
+				const ready = await worker.ready();
+				const during = await writer.count();
+				expect(during).toBeGreaterThan(before);
+
+				const saved = await worker.request("save", { content: "during-busy" });
+				expect(saved.id).toBeDefined();
+				const read = await worker.request("read", { id: saved.id });
+				expect(read.text).toBe("during-busy");
+				const imported = await worker.request("read", { id: ready.id });
+				expect(imported.text).toBe("warm");
+
+				await worker.close();
+				worker = undefined;
+				const closed = await writer.close();
+				expect(closed.value).toBeGreaterThan(during);
+			} catch (error) {
+				worker?.child.kill();
+				writer.child.kill();
+				throw error;
 			}
 		},
 		120_000,

@@ -253,6 +253,7 @@ export class ArtifactManager {
 	#lookupRootStamp: LookupRootStamp | undefined;
 	#ownRootStamp: LookupRootStamp | undefined;
 	#lookupExternalRootChange = false;
+	#lookupExternalRootChangeRevision = 0;
 	#lookupRootStampTrusted = false;
 	#initializedComplete = false;
 	readonly #attemptId: string | undefined;
@@ -433,12 +434,8 @@ export class ArtifactManager {
 		// Memoized: concurrent first writers must not each rescan and restart the
 		// ID counter at the same value, which would collide on publish.
 		if (!this.#initializedComplete) {
-			for (let attempt = 0; attempt < 2; attempt++) {
-				await this.#refreshExistingIds();
-				this.#assertNamespace();
-				if (this.#initializedComplete) break;
-			}
-			if (!this.#initializedComplete) throw new Error("artifact_lookup_state_unstable");
+			await this.#refreshExistingIds();
+			this.#assertNamespace();
 		}
 	}
 
@@ -512,8 +509,6 @@ export class ArtifactManager {
 				if (++conflicts >= MAX_ID_CLAIM_ATTEMPTS / 4) {
 					conflicts = 0;
 					await this.#refreshExistingIds();
-					if (!this.#initializedComplete || !this.#legacyArtifacts || !this.#lookupRootStamp)
-						throw new Error("artifact_lookup_state_unstable");
 				}
 			}
 		}
@@ -916,15 +911,20 @@ export class ArtifactManager {
 		if (Number.isSafeInteger(numericId)) this.#nextId = Math.max(this.#nextId, numericId + 1);
 	}
 
+	#markLookupExternalRootChange(): void {
+		this.#lookupExternalRootChange = true;
+		this.#lookupExternalRootChangeRevision++;
+	}
+
 	#noteOwnRawPayload(filename: string): void {
 		if (!this.#legacyArtifacts || !this.#lookupRootStamp) return;
-		if (artifactFileId(filename) !== undefined) this.#lookupExternalRootChange = true;
+		if (artifactFileId(filename) !== undefined) this.#markLookupExternalRootChange();
 	}
 
 	async #ensureLegacyLookupState(refresh: boolean): Promise<boolean> {
-		if (!refresh && this.#legacyArtifacts !== undefined && this.#lookupRootStamp !== undefined) return true;
+		if (!refresh && this.#legacyArtifacts !== undefined) return false;
 		await this.#refreshExistingIds();
-		return this.#legacyArtifacts !== undefined && this.#lookupRootStamp !== undefined;
+		return true;
 	}
 
 	#lookupRootStampChanged(): boolean {
@@ -946,13 +946,29 @@ export class ArtifactManager {
 		const current = captureLookupRootStamp(this.#dir);
 		if (!current || sameLookupRootStamp(current, this.#lookupRootStamp)) return;
 		if (this.#ownRootStamp && sameLookupRootStamp(current, this.#ownRootStamp)) return;
-		this.#lookupExternalRootChange = true;
+		this.#markLookupExternalRootChange();
 	}
 
 	#noteOwnMutation(): void {
 		if (!this.#legacyArtifacts || !this.#lookupRootStamp) return;
 		const current = captureLookupRootStamp(this.#dir);
 		if (current) this.#ownRootStamp = current;
+	}
+
+	#installLegacyLookupState(
+		built: { maxId: number; map: LegacyArtifactMap },
+		rootBefore: LookupRootStamp | null,
+		listingStartedMs: number,
+		externalRevision: number,
+	): void {
+		this.#nextId = Math.max(this.#nextId, built.maxId + 1);
+		this.#legacyArtifacts = built.map;
+		this.#lookupRootStamp = rootBefore ?? undefined;
+		this.#lookupRootStampTrusted =
+			rootBefore !== null && lookupStampClearlyOlderThanListing(rootBefore, listingStartedMs);
+		this.#initializedComplete = true;
+		this.#ownRootStamp = undefined;
+		if (this.#lookupExternalRootChangeRevision === externalRevision) this.#lookupExternalRootChange = false;
 	}
 
 	/**
@@ -965,33 +981,20 @@ export class ArtifactManager {
 		// treating that failure as an empty directory replays every prior claim.
 		const listingStartedMs = Date.now();
 		const rootBefore = captureLookupRootStamp(this.#dir);
+		const externalRevision = this.#lookupExternalRootChangeRevision;
 		this.#store?.assertBound();
 		const names: string[] = [];
 		for await (const { name: file } of await fs.opendir(this.#dir)) names.push(file);
 		this.#store?.assertBound();
 		const built = this.#buildLegacyLookupState(names);
 		this.#store?.assertBound();
-		const rootAfter = captureLookupRootStamp(this.#dir);
-		const stable = rootBefore !== null && rootAfter !== null && sameLookupRootStamp(rootBefore, rootAfter);
-		this.#ownRootStamp = undefined;
-		this.#lookupExternalRootChange = false;
-		if (!stable) {
-			this.#legacyArtifacts = undefined;
-			this.#lookupRootStamp = undefined;
-			this.#lookupRootStampTrusted = false;
-			this.#initializedComplete = false;
-			return;
-		}
-		this.#nextId = Math.max(this.#nextId, built.maxId + 1);
-		this.#legacyArtifacts = built.map;
-		this.#lookupRootStamp = rootAfter;
-		this.#lookupRootStampTrusted = lookupStampClearlyOlderThanListing(rootAfter, listingStartedMs);
-		this.#initializedComplete = true;
+		this.#installLegacyLookupState(built, rootBefore, listingStartedMs, externalRevision);
 	}
 
 	#refreshExistingIdsSync(): void {
 		const listingStartedMs = Date.now();
 		const rootBefore = captureLookupRootStamp(this.#dir);
+		const externalRevision = this.#lookupExternalRootChangeRevision;
 		this.#store?.assertBound();
 		const names: string[] = [];
 		const directory = fsSync.opendirSync(this.#dir);
@@ -1003,21 +1006,7 @@ export class ArtifactManager {
 		this.#store?.assertBound();
 		const built = this.#buildLegacyLookupState(names);
 		this.#store?.assertBound();
-		const rootAfter = captureLookupRootStamp(this.#dir);
-		const stable = rootBefore !== null && rootAfter !== null && sameLookupRootStamp(rootBefore, rootAfter);
-		this.#ownRootStamp = undefined;
-		this.#lookupExternalRootChange = false;
-		if (!stable) {
-			this.#legacyArtifacts = undefined;
-			this.#lookupRootStamp = undefined;
-			this.#lookupRootStampTrusted = false;
-			this.#initializedComplete = false;
-			throw new Error("artifact_lookup_state_unstable");
-		}
-		this.#nextId = Math.max(this.#nextId, built.maxId + 1);
-		this.#legacyArtifacts = built.map;
-		this.#lookupRootStamp = rootAfter;
-		this.#lookupRootStampTrusted = lookupStampClearlyOlderThanListing(rootAfter, listingStartedMs);
+		this.#installLegacyLookupState(built, rootBefore, listingStartedMs, externalRevision);
 	}
 
 	/**
@@ -1483,7 +1472,7 @@ export class ArtifactManager {
 			this.#assertNamespace();
 			if (hasArtifacts && beforePublish) {
 				this.#notePreOwnMutation();
-				this.#lookupExternalRootChange = true;
+				this.#markLookupExternalRootChange();
 			}
 			for (const { source, name } of manifest) {
 				this.#assertNamespace();
@@ -1942,7 +1931,6 @@ export class ArtifactManager {
 			},
 			ensureLegacyState: refresh => this.#ensureLegacyLookupState(refresh),
 			legacyEntry: id => this.#lookupEntry(id),
-			hasLegacyState: () => this.#legacyArtifacts !== undefined && this.#lookupRootStamp !== undefined,
 			rootStampChanged: () => this.#lookupRootStampChanged(),
 			orphanStampChanged: () => this.#lookupOrphanStampChanged(),
 		};
@@ -1983,12 +1971,11 @@ export class ArtifactManager {
 				return filename ? verifyLeaf(filename) : null;
 			},
 			ensureLegacyState: async refresh => {
-				const ready = await this.#ensureLegacyLookupState(refresh);
+				const fresh = await this.#ensureLegacyLookupState(refresh);
 				assertManagedDirectoryRoot(root);
-				return ready;
+				return fresh;
 			},
 			legacyEntry: id => this.#lookupEntry(id),
-			hasLegacyState: () => this.#legacyArtifacts !== undefined && this.#lookupRootStamp !== undefined,
 			rootStampChanged: () => this.#lookupRootStampChanged(),
 			orphanStampChanged: () => this.#lookupOrphanStampChanged(),
 		};
