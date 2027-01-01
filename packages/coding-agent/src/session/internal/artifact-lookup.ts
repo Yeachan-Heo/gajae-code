@@ -115,6 +115,8 @@ export class LegacyArtifactMap {
 }
 
 export interface LookupRootStamp {
+	readonly dev: bigint;
+	readonly ino: bigint;
 	readonly mtimeNs: bigint;
 	readonly ctimeNs: bigint;
 }
@@ -122,11 +124,11 @@ export interface LookupRootStamp {
 export function captureLookupRootStamp(rootPath: string): LookupRootStamp | null {
 	const stat = fsSync.lstatSync(rootPath, { bigint: true, throwIfNoEntry: false });
 	if (!stat) return null;
-	return { mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs };
+	return { dev: stat.dev, ino: stat.ino, mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs };
 }
 
 export function sameLookupRootStamp(a: LookupRootStamp, b: LookupRootStamp): boolean {
-	return a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+	return a.dev === b.dev && a.ino === b.ino && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 }
 
 export type LookupClaimRead =

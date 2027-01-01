@@ -349,6 +349,41 @@ describe("named-claim artifact lookup", () => {
 		expect(counter.visits).toBe(0);
 	});
 
+	it("rejects a deleted managed artifact root instead of reporting not found", async () => {
+		const { store, dir } = await openRoot(0);
+		const manager = new ArtifactManager(store);
+		const id = await manager.save("value", "read");
+		const moved = `${dir}.moved`;
+		fsSync.renameSync(dir, moved);
+		try {
+			const failure = await manager.readRange(id).then(
+				() => null,
+				error => error,
+			);
+			expect(failure).toBeInstanceOf(Error);
+			expect((failure as Error).message).not.toBe(`artifact://${id} not found`);
+		} finally {
+			fsSync.renameSync(moved, dir);
+		}
+	});
+
+	it("drops a cached plain-root map when the artifact directory is replaced", async () => {
+		const root = await fsp.mkdtemp(path.join(fsSync.realpathSync(os.tmpdir()), "gjc-plain-replace-"));
+		directories.push(root);
+		const dir = path.join(root, "artifacts");
+		await fsp.mkdir(dir, { mode: 0o700 });
+		await fsp.writeFile(path.join(dir, ".artifact-id-5"), "", { flag: "wx", mode: 0o600 });
+		await fsp.writeFile(path.join(dir, "5.old.log"), "old", { flag: "wx", mode: 0o600 });
+		const manager = new ArtifactManager(dir);
+
+		expect(await manager.readRange("5")).toBe("old");
+		fsSync.renameSync(dir, path.join(root, "old-artifacts"));
+		await fsp.mkdir(dir, { mode: 0o700 });
+		await fsp.writeFile(path.join(dir, ".artifact-id-5"), "", { flag: "wx", mode: 0o600 });
+		await fsp.writeFile(path.join(dir, "5.new.log"), "new", { flag: "wx", mode: 0o600 });
+		expect(await manager.readRange("5")).toBe("new");
+	});
+
 	it("keeps sync allocateId claims empty and resolves their published payload", async () => {
 		const { store, dir } = await openRoot(0);
 		const manager = new ArtifactManager(store);

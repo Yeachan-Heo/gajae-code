@@ -1777,8 +1777,6 @@ export class ArtifactManager {
 
 	async #resolveOrdinaryStore(id: string): Promise<StoreArtifactCapture | null> {
 		const store = this.#store!;
-		const rootStat = fsSync.lstatSync(this.#dir, { bigint: true, throwIfNoEntry: false });
-		if (!rootStat) return null;
 		store.assertBound();
 		store.verifyRootSecurity();
 		const verifyLeaf = (filename: string): StoreArtifactCapture | null => {
@@ -1806,13 +1804,26 @@ export class ArtifactManager {
 			legacyEntry: id => this.#legacyArtifacts?.get(id),
 			rootStampChanged: () => this.#lookupRootStampChanged(),
 		};
-		return resolveArtifactById(id, access);
+		const resolved = await resolveArtifactById(id, access);
+		store.assertBound();
+		store.verifyRootSecurity();
+		return resolved;
 	}
 
 	async #resolveOrdinaryPlain(id: string): Promise<ExplicitArtifactRead | null> {
 		if (typeof id !== "string" || !/^\d+$/.test(id)) return null;
 		const root = bindArtifactRoot(this.#dir);
 		if (!root) return null;
+		const currentStamp = captureLookupRootStamp(root.canonicalPath);
+		if (
+			currentStamp &&
+			this.#lookupRootStamp &&
+			(currentStamp.dev !== this.#lookupRootStamp.dev || currentStamp.ino !== this.#lookupRootStamp.ino)
+		) {
+			this.#legacyArtifacts = undefined;
+			this.#lookupRootStamp = undefined;
+			this.#lookupRootStampTrusted = false;
+		}
 		const verifyLeaf = (filename: string): ExplicitArtifactRead | null => {
 			this.#assertNamespace();
 			try {
