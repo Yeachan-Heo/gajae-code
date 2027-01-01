@@ -806,7 +806,7 @@ describe("SessionManager configured model chain persistence", () => {
 	);
 
 	itPosix(
-		"preserves correlated staged role-selection provenance after a later default-",
+		"preserves correlated staged role-selection provenance after a later default-only model change",
 		async () => {
 			const root = makeTempDir();
 			const cwd = path.join(root, "project");
