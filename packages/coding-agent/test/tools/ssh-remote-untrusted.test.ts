@@ -779,6 +779,12 @@ describe("ssh remote output trust boundary", () => {
 					expect(text.startsWith("<untrusted-content>\n")).toBe(true);
 					expect(text).toContain("</untrusted-content>");
 					expect(text.match(/Artifact storage failed:/g) ?? []).toHaveLength(1);
+					if (size >= cap - 1) {
+						const body = stripOutputNotice(text, result.details?.meta);
+						const truncation = result.details?.meta?.truncation;
+						expect(truncation?.outputBytes).toBe(Buffer.byteLength(body, "utf-8"));
+						expect(truncation?.outputLines).toBe(body.split("\n").length);
+					}
 				} finally {
 					await manager.close();
 				}

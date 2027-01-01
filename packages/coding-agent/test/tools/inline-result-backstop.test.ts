@@ -360,4 +360,80 @@ describe("inline-result backstop (Finding 12)", () => {
 			expect(result.content[1].data).toBe(imageData);
 		}
 	});
+	test("failure notice clamp bounds composed multi-text-block output", async () => {
+		const saved: Array<{ content: string; toolType: string }> = [];
+		const bodyA = "a".repeat(964);
+		const bodyB = "b".repeat(10);
+		const tool = wrapToolWithMetaNotice(
+			makeTool("mytool", {
+				content: [
+					{ type: "text", text: bodyA },
+					{ type: "text", text: bodyB },
+				],
+				details: {
+					meta: {
+						truncation: {
+							direction: "tail",
+							truncatedBy: "lines",
+							totalLines: 1,
+							totalBytes: bodyA.length + 1 + bodyB.length,
+							outputLines: 1,
+							outputBytes: bodyA.length + 1 + bodyB.length,
+							artifactFailureDiagnostic: "no artifact reference is available",
+						},
+					},
+				},
+			}),
+		);
+		const ctx = makeContext(Settings.isolated({ "tools.maxInlineResultBytes": 1 }), saved);
+		const result = await tool.execute("c-multi", {}, undefined, undefined, ctx);
+		const text = inlineText(result);
+		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(1024);
+		expect(text).toContain("Artifact storage failed: no artifact reference is available");
+		expect(result.details?.meta?.truncation?.outputBytes).toBeLessThanOrEqual(1024);
+	});
+
+	test("failure notice clamp uses the default cap when context settings are absent", async () => {
+		const body = "x".repeat(12 * 1024);
+		const tool = wrapToolWithMetaNotice(
+			makeTool("mytool", {
+				content: [{ type: "text", text: body }],
+				details: {
+					meta: {
+						truncation: {
+							direction: "tail",
+							truncatedBy: "lines",
+							totalLines: 1,
+							totalBytes: body.length,
+							outputLines: 1,
+							outputBytes: body.length,
+							artifactFailureDiagnostic: "no artifact reference is available",
+						},
+					},
+				},
+			}),
+		);
+		const result = await tool.execute("c-nosettings", {}, undefined, undefined, undefined);
+		const text = inlineText(result);
+		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(12 * 1024);
+		expect(text).toContain("Artifact storage failed: no artifact reference is available");
+	});
+
+	test("failure notice clamp keeps a body failure notice visible over oversized metadata notices", async () => {
+		const saved: Array<{ content: string; toolType: string }> = [];
+		const failure = "Artifact storage failed: no artifact reference is available";
+		const body = `${"z".repeat(260)}\n\n${failure}`;
+		const diagnostics = Array.from({ length: 4 }, (_, i) => `diag${i} ${"d".repeat(300)}`);
+		const tool = wrapToolWithMetaNotice(
+			makeTool("mytool", {
+				content: [{ type: "text", text: body }],
+				details: { meta: { diagnostics: { summary: "4 diagnostics", messages: diagnostics } } },
+			}),
+		);
+		const ctx = makeContext(Settings.isolated({ "tools.maxInlineResultBytes": 1 }), saved);
+		const result = await tool.execute("c-overflow-notice", {}, undefined, undefined, ctx);
+		const text = inlineText(result);
+		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(1024);
+		expect(text).toContain(failure);
+	});
 });

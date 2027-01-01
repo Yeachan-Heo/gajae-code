@@ -856,17 +856,120 @@ export function stripOutputNotice(text: string, meta: OutputMeta | undefined): s
  * when possible. The suffix stays intact; only the body is tail-trimmed with
  * UTF-8-safe truncation and untrusted-fence repair.
  */
-function appendInlineSuffixWithinCap(text: string, suffix: string, cap: number, reservedSuffix = ""): string {
+function appendInlineSuffixWithinCap(text: string, suffix: string, cap: number): string {
 	if (cap <= 0) return `${text}${suffix}`;
-	const fixedBytes = Buffer.byteLength(suffix, "utf-8") + Buffer.byteLength(reservedSuffix, "utf-8");
-	if (Buffer.byteLength(text, "utf-8") + fixedBytes <= cap) return `${text}${suffix}`;
-	if (text.length === 0 || fixedBytes >= cap) return suffix.trimStart();
+	const suffixBytes = Buffer.byteLength(suffix, "utf-8");
+	if (Buffer.byteLength(text, "utf-8") + suffixBytes <= cap) return `${text}${suffix}`;
+	if (text.length === 0 || suffixBytes >= cap) return suffix.trimStart();
 	const trimmed = truncateTailKeepingUntrustedFence(text, {
-		maxBytes: cap - fixedBytes,
+		maxBytes: cap - suffixBytes,
 		maxLines: Number.MAX_SAFE_INTEGER,
 	});
 	if (trimmed.content.length === 0) return suffix.trimStart();
 	return `${trimmed.content}${suffix}`;
+}
+
+const FAILURE_NOTICE_PREFIXES = [
+	"Artifact storage failed:",
+	"SSH output artifact storage failed:",
+	"SSH streaming artifact storage failed:",
+	"Bash output artifact save failed:",
+	"Bash output artifact writer failed:",
+	"Bash output artifact unavailable:",
+] as const;
+
+function hasFailureNoticeText(text: string): boolean {
+	return FAILURE_NOTICE_PREFIXES.some(prefix => text.startsWith(prefix) || text.includes(`\n${prefix}`));
+}
+
+function trailingFailureNoticeStart(text: string): number {
+	let best = -1;
+	for (const prefix of FAILURE_NOTICE_PREFIXES) {
+		let from = 0;
+		while (from < text.length) {
+			const found = text.indexOf(prefix, from);
+			if (found < 0) break;
+			if (found === 0 || text[found - 1] === "\n") best = Math.max(best, found);
+			from = found + 1;
+		}
+	}
+	if (best < 0) return -1;
+	if (best >= 2 && text.slice(best - 2, best) === "\n\n") return best - 2;
+	if (best >= 1 && text[best - 1] === "\n") return best - 1;
+	return best;
+}
+
+/** Clamp policy for failure notices: keep the visible failure notice and obey the absolute cap. */
+function clampFailurePayload(composedBody: string, notice: string, cap: number): { body: string; text: string } {
+	const noticeBytes = Buffer.byteLength(notice, "utf-8");
+	const tailStart = trailingFailureNoticeStart(composedBody);
+	if (tailStart >= 0) {
+		const prefix = composedBody.slice(0, tailStart);
+		const rawTail = composedBody.slice(tailStart);
+		const tail = prefix.length === 0 ? rawTail.trimStart() : rawTail;
+		const tailBytes = Buffer.byteLength(tail, "utf-8");
+		if (tailBytes >= cap) return { body: tail, text: tail };
+		if (tailBytes + noticeBytes <= cap) {
+			const prefixBudget = cap - tailBytes - noticeBytes;
+			const trimmedPrefix =
+				prefix.length > 0 && prefixBudget > 0
+					? truncateTailKeepingUntrustedFence(prefix, {
+							maxBytes: prefixBudget,
+							maxLines: Number.MAX_SAFE_INTEGER,
+						}).content
+					: "";
+			const body = trimmedPrefix.length > 0 ? `${trimmedPrefix}${rawTail}` : tail;
+			return { body, text: `${body}${notice}` };
+		}
+		// The metadata notice does not fit beside the full failure notice; keep the failure notice.
+		const clippedNotice = truncateTail(notice, {
+			maxBytes: cap - tailBytes,
+			maxLines: Number.MAX_SAFE_INTEGER,
+		}).content;
+		return {
+			body: tail,
+			text: clippedNotice.length > 0 ? `${tail}${clippedNotice}` : tail,
+		};
+	}
+	if (noticeBytes >= cap) return { body: "", text: notice.trimStart() };
+	const trimmed = truncateTailKeepingUntrustedFence(composedBody, {
+		maxBytes: cap - noticeBytes,
+		maxLines: Number.MAX_SAFE_INTEGER,
+	}).content;
+	if (trimmed.length === 0) return { body: "", text: notice.trimStart() };
+	return { body: trimmed, text: `${trimmed}${notice}` };
+}
+
+/** Keep truncation metadata truthful after a failure-notice clamp trimmed the body tail. */
+function clampTruncationMeta(meta: OutputMeta, bodyText: string): OutputMeta {
+	const truncation = meta.truncation;
+	if (!truncation) return meta;
+	const outputBytes = Buffer.byteLength(bodyText, "utf-8");
+	const outputLines = bodyText.length === 0 ? 0 : countNewlineCharacters(bodyText) + 1;
+	const totalLines = Math.max(truncation.totalLines, outputLines);
+	const totalBytes = Math.max(truncation.totalBytes, outputBytes);
+	const next: TruncationMeta = {
+		...truncation,
+		direction: "tail",
+		truncatedBy: "bytes",
+		totalLines,
+		totalBytes,
+		outputLines,
+		outputBytes,
+		shownRange: { start: Math.max(1, totalLines - outputLines + 1), end: totalLines },
+		headRange: undefined,
+		tailRange: undefined,
+		elidedBytes: undefined,
+		elidedLines: undefined,
+		partialLine: undefined,
+		nextOffset: undefined,
+	};
+	return { ...meta, truncation: next };
+}
+
+interface AppendedOutputNotice {
+	content: (TextContent | ImageContent)[];
+	meta: OutputMeta | undefined;
 }
 
 /**
@@ -876,12 +979,12 @@ function appendOutputNotice(
 	content: (TextContent | ImageContent)[],
 	meta: OutputMeta | undefined,
 	settings?: Settings,
-): (TextContent | ImageContent)[] {
+): AppendedOutputNotice {
+	if (!meta) return { content, meta };
 	const notice = formatOutputNotice(meta);
-	if (!notice) return content;
+	if (!notice) return { content, meta };
 
-	const cap = settings ? getSpillConfig(settings).maxInlineBytes : 0;
-	const failureDiagnostic = meta?.truncation?.artifactFailureDiagnostic;
+	const cap = getSpillConfig(settings).maxInlineBytes;
 	const result = [...content];
 	let lastTextIndex = -1;
 	for (let i = result.length - 1; i >= 0; i--) {
@@ -892,28 +995,51 @@ function appendOutputNotice(
 	}
 	if (lastTextIndex < 0) {
 		result.push({ type: "text", text: notice.trim() });
-		return result;
+		return { content: result, meta };
 	}
 
-	const last = result[lastTextIndex];
-	if (last?.type !== "text") return result;
-	const otherText = result
-		.slice(0, lastTextIndex)
+	const composed = result
 		.filter((block): block is TextContent => block.type === "text")
 		.map(block => block.text)
 		.join("\n");
-	const otherBytes = otherText.length > 0 ? Buffer.byteLength(otherText, "utf-8") + 1 : 0;
-	const capBound = cap > 0 && failureDiagnostic !== undefined;
-	if (capBound) {
-		const lastCap = otherBytes > 0 ? Math.max(0, cap - otherBytes) : cap;
-		result[lastTextIndex] = {
-			...last,
-			text: lastCap > 0 ? appendInlineSuffixWithinCap(last.text, notice, lastCap) : notice.trim(),
-		};
-		return result;
+	const combinedBytes = Buffer.byteLength(composed, "utf-8") + Buffer.byteLength(notice, "utf-8");
+	const capBound =
+		cap > 0 && (meta.truncation?.artifactFailureDiagnostic !== undefined || hasFailureNoticeText(composed));
+	if (!capBound || combinedBytes <= cap) {
+		const last = result[lastTextIndex];
+		if (last?.type !== "text") return { content: result, meta };
+		result[lastTextIndex] = { ...last, text: last.text + notice };
+		return { content: result, meta };
 	}
-	result[lastTextIndex] = { ...last, text: last.text + notice };
-	return result;
+
+	let currentMeta = meta;
+	let currentNotice = notice;
+	let clamped = clampFailurePayload(composed, currentNotice, cap);
+	for (let pass = 0; pass < 4 && meta.truncation; pass++) {
+		const nextMeta = clampTruncationMeta(meta, clamped.body);
+		const nextNotice = formatOutputNotice(nextMeta);
+		const nextClamped = clampFailurePayload(composed, nextNotice, cap);
+		const stable = nextNotice === currentNotice && nextClamped.body === clamped.body;
+		currentMeta = nextMeta;
+		currentNotice = nextNotice;
+		clamped = nextClamped;
+		if (stable) break;
+	}
+
+	const nextContent: (TextContent | ImageContent)[] = [];
+	let placed = false;
+	for (const block of content) {
+		if (block.type === "text") {
+			if (!placed) {
+				nextContent.push({ type: "text", text: clamped.text });
+				placed = true;
+			}
+			continue;
+		}
+		nextContent.push(block);
+	}
+	if (!placed) nextContent.push({ type: "text", text: clamped.text });
+	return { content: nextContent, meta: currentMeta };
 }
 
 const kUnwrappedExecute = Symbol("OutputMeta.UnwrappedExecute");
@@ -1695,7 +1821,6 @@ function appendSpotlightArtifactFailure(
 	result: AgentToolResult,
 	failure: string,
 	settings: Settings | undefined,
-	reservedSuffix = "",
 ): AgentToolResult {
 	const notice = `Artifact storage failed: ${failure}`;
 	const suffix = `\n\n${notice}`;
@@ -1706,7 +1831,7 @@ function appendSpotlightArtifactFailure(
 		if (block?.type === "text") {
 			content[i] = {
 				...block,
-				text: appendInlineSuffixWithinCap(block.text, suffix, cap, reservedSuffix),
+				text: appendInlineSuffixWithinCap(block.text, suffix, cap),
 			};
 			return { ...result, content };
 		}
@@ -1817,9 +1942,7 @@ async function shapeSearchResultWithSpotlight(args: {
 		},
 	});
 	if (!shaped) {
-		return spotlightSaveFailure
-			? appendSpotlightArtifactFailure(result, spotlightSaveFailure, settings, formatOutputNotice(existingMeta))
-			: result;
+		return spotlightSaveFailure ? appendSpotlightArtifactFailure(result, spotlightSaveFailure, settings) : result;
 	}
 
 	const truncation = spotlightShapedTruncationMeta({
@@ -1936,9 +2059,11 @@ async function wrappedExecute(
 		// Append notices from meta
 		const meta: OutputMeta | undefined = result.details?.meta;
 		if (meta) {
+			const appended = appendOutputNotice(result.content, meta, settings);
 			return {
 				...result,
-				content: appendOutputNotice(result.content, meta, settings),
+				content: appended.content,
+				...(appended.meta !== meta ? { details: { ...(result.details ?? {}), meta: appended.meta } } : {}),
 			};
 		}
 		return result;
