@@ -427,6 +427,8 @@ interface FileBackedInterpreterFact {
 	earlierUnresolvedWrite?: boolean;
 	/** Earlier literal heredoc writes with their bodies, in command order. */
 	earlierHeredocs?: EarlierHeredocWriteFact[];
+	/** xargs stdin: the file's shell words are appended to this command. */
+	xargsCommand?: { interpreter: string; fixedArgs: string[] };
 }
 
 interface ModeState {
@@ -846,6 +848,14 @@ function addFileBackedInterpreter(
 		...(details?.earlierWrites?.length ? { earlierWrites: [...details.earlierWrites] } : {}),
 		...(details?.earlierUnresolvedWrite ? { earlierUnresolvedWrite: true } : {}),
 		...(details?.earlierHeredocs?.length ? { earlierHeredocs: details.earlierHeredocs } : {}),
+		...(details?.xargsCommand
+			? {
+					xargsCommand: {
+						interpreter: details.xargsCommand.interpreter,
+						fixedArgs: [...details.xargsCommand.fixedArgs],
+					},
+				}
+			: {}),
 	};
 	const signature = (value: FileBackedInterpreterFact): string => JSON.stringify(value);
 	if (!targets.fileBackedInterpreters.some(existing => signature(existing) === signature(entry))) {
@@ -4111,7 +4121,8 @@ function javaScriptLoadsOpaqueModule(script: string, index: number, allowLiteral
 	const end = skipNoise(script, cursor, "js");
 	const module = simpleLiteral(script.slice(cursor, end));
 	if (module === null || (parenthesized && script[skipJavaScriptTrivia(script, end)] !== ")")) return true;
-	if (/^(?:node:)?(?:process|module)$/.test(module)) return true;
+	if (/^(?:node:)?(?:process|module)$/i.test(module)) return true;
+	if (/^(?:node:)?vm$/i.test(module) || /^data:/i.test(module)) return true;
 	if (allowLiteralFilesystemModules && /^(?:node:)?fs(?:\/promises)?$/.test(module)) return false;
 	return INTERPRETER_FILESYSTEM_REQUIRE_RE.test(`require(${JSON.stringify(module)})`);
 }
@@ -5972,6 +5983,7 @@ function extractBashTargets(
 	collectDownloaderWrites(heredoc.masked, targets);
 	if (followShellLoads) {
 		collectFileBackedShellLoads(command, targets, depth, perlStartupConfigured, cwdForCommand, envLiterals);
+		collectFileBackedShellPrograms(heredoc.masked, targets, depth, perlStartupConfigured, cwdForMasked, envLiterals);
 	}
 	// `sed w file` and `s///w file` write without `-i`. `awk 'print > "file"'`
 	// writes inside the program, which is not a shell redirection.
@@ -6113,6 +6125,17 @@ const JS_FS_MUTATORS = new Set(
 const DENO_WRITE_APIS = new Set(["writeTextFile", "writeTextFileSync", "remove", "removeSync"]);
 const JS_CHILD_PROCESS_COMMANDS = new Set(["execSync", "exec", "execFileSync", "execFile", "spawnSync", "spawn"]);
 const JS_CHILD_PROCESS_ARGV_COMMANDS = new Set(["execFileSync", "execFile", "spawnSync", "spawn"]);
+
+function parseBunSpawnArgv(raw: string): string[] | null {
+	const trimmed = raw.trim();
+	if (trimmed.startsWith("[")) return parseLiteralStringArray(trimmed);
+	if (!trimmed.startsWith("{")) return null;
+	const cmdMatch = /(?:^|[{,\s])(?:cmd|"cmd"|'cmd')\s*:\s*/.exec(trimmed);
+	if (!cmdMatch) return null;
+	const body = trimmed.endsWith("}") ? trimmed.slice(0, -1) : trimmed;
+	const argument = readArg(body, (cmdMatch.index ?? 0) + cmdMatch[0].length);
+	return argument ? parseLiteralStringArray(argument.raw) : null;
+}
 
 function parseLiteralStringArray(raw: string): string[] | null {
 	const trimmed = raw.trim();
@@ -7729,6 +7752,7 @@ function scanInterpreterWrites(
 			/\bchild_process\b/.test(code) &&
 			((dotted === "" && JS_CHILD_PROCESS_COMMANDS.has(name)) || JS_CHILD_PROCESS_COMMANDS.has(dotted));
 		const jsDenoCall = language === "js" && name === "Deno" && DENO_WRITE_APIS.has(dotted);
+		const jsBunSpawnCall = language === "js" && name === "Bun" && (dotted === "spawn" || dotted === "spawnSync");
 		const jsCall =
 			language === "js" &&
 			((JS_FS_MUTATORS.has(name) && dotted === "") ||
@@ -7737,7 +7761,14 @@ function scanInterpreterWrites(
 				jsDenoCall);
 		if (
 			!paren ||
-			(!helper && !(open && dotted === "") && !jsOpenCall && !pathCtor && !osCall && !jsCall && !jsShellCall)
+			(!helper &&
+				!(open && dotted === "") &&
+				!jsOpenCall &&
+				!pathCtor &&
+				!osCall &&
+				!jsCall &&
+				!jsShellCall &&
+				!jsBunSpawnCall)
 		) {
 			index += name.length;
 			continue;
@@ -7795,6 +7826,16 @@ function scanInterpreterWrites(
 			}
 			literalWrite(targets, undefined, null, assignments, index, scriptDir);
 			index = Math.max(argAt, index + 1);
+			continue;
+		}
+		if (jsBunSpawnCall) {
+			const argv = parseBunSpawnArgv(first.raw);
+			if (argv && argv.length > 0) mergeArgvTargets(argv, targets);
+			else {
+				targets.explicitMutation = true;
+				targets.unknown = true;
+			}
+			index = Math.max(first.end, index + 1);
 			continue;
 		}
 		if (jsShellCall) {
@@ -9242,6 +9283,35 @@ function shellEnvLiterals(env: unknown): Record<string, string> {
 	return values;
 }
 
+/**
+ * True when the remainder of the current shell command after an assignment word
+ * starts an executable command. Additional assignments (`OUT=x OTHER=y`) still
+ * leave the prefix in assignment-only form; separators, newlines, comments, and
+ * redirections end it without a command.
+ */
+function shellAssignmentPrefixHasExecutable(script: string, start: number): boolean {
+	let index = start;
+	while (index < script.length) {
+		const character = script[index] ?? "";
+		if (character === " " || character === "\t") {
+			index += 1;
+			continue;
+		}
+		if (character === "\\" && script[index + 1] === "\n") {
+			index += 2;
+			continue;
+		}
+		if (";&|()<>#\r\n}".includes(character)) return false;
+		const assignment = /^[A-Za-z_]\w*=(?:"[^"\n]*"|'[^'\n]*'|[^\s;&|]*)/.exec(script.slice(index));
+		if (assignment) {
+			index += assignment[0].length;
+			continue;
+		}
+		return true;
+	}
+	return false;
+}
+
 function shellSimpleVariableAssignmentMatches(script: string): RegExpMatchArray[] {
 	const masked = shellSyntaxMask(script);
 	return [
@@ -9352,8 +9422,7 @@ function resolveSimpleShellVariables(
 		const namePosition = start + Math.max(0, match[0].lastIndexOf(name, match[0].indexOf("=")));
 		const raw = match[3] ?? "";
 		const end = start + match[0].length;
-		const after = script.slice(end).replace(/^[ \t]*/, "");
-		const commandScoped = match[1] === undefined && after.length > 0 && !/^[;&|()<>#\r\n]/.test(after);
+		const commandScoped = match[1] === undefined && shellAssignmentPrefixHasExecutable(script, end);
 		const literal = shellVariableLiteral(expandShellPwdInWord(raw, namePosition, shellState));
 		events.push({
 			name,
@@ -9454,8 +9523,7 @@ function shellExportedValuesAt(
 		const start = match.index ?? 0;
 		const namePosition = start + Math.max(0, match[0].lastIndexOf(name, match[0].indexOf("=")));
 		const end = start + match[0].length;
-		const after = script.slice(end).replace(/^[ \t]*/, "");
-		const commandScoped = after.length > 0 && !/^[;&|()<>#\r\n]/.test(after);
+		const commandScoped = shellAssignmentPrefixHasExecutable(script, end);
 		events.push({
 			name,
 			position: namePosition,
@@ -9850,6 +9918,543 @@ function collectFileBackedShellPathReferences(command: string, targets: Extracte
 	}
 }
 
+const SHELL_STDIN_INTERPRETERS = new Set(["bash", "ash", "sh", "zsh", "dash", "ksh", "fish"]);
+const SHELL_XARGS_INTERPRETERS_RE =
+	/^(?:bash|ash|sh|zsh|dash|ksh|fish|node|nodejs|bun)$|^(?:python|pypy)(?:\d+(?:\.\d+)*)?$/;
+const SHELL_XARGS_SAFE_OPTIONS = new Set([
+	"-r",
+	"--no-run-if-empty",
+	"-t",
+	"--verbose",
+	"-p",
+	"--interactive",
+	"-x",
+	"--exit",
+	"-o",
+	"--open-tty",
+]);
+const SHELL_XARGS_VALUE_OPTIONS = new Set([
+	"-a",
+	"--arg-file",
+	"-d",
+	"--delimiter",
+	"-E",
+	"--eof",
+	"-I",
+	"--replace",
+	"-L",
+	"--max-lines",
+	"-n",
+	"--max-args",
+	"-P",
+	"--max-procs",
+	"-s",
+	"--max-chars",
+	"--process-slot-var",
+]);
+
+/** Raw input (`< file`, `0<file`) operands of one shell segment. */
+function shellStdinRedirectOperands(rawSegment: string): string[] {
+	const tokens = shellWords(stripShellCommentNoise(rawSegment));
+	const operands: string[] = [];
+	for (let index = 0; index < tokens.length; index++) {
+		const raw = tokens[index] ?? "";
+		if (raw.startsWith("'") || raw.startsWith('"')) continue;
+		const match = /^\d*<(?![<&>])(.*)$/.exec(raw);
+		if (!match) continue;
+		const remainder = match[1] ?? "";
+		if (remainder.length > 0) {
+			operands.push(remainder);
+		} else if (tokens[index + 1] !== undefined) {
+			operands.push(tokens[index + 1]!);
+			index += 1;
+		}
+	}
+	return operands;
+}
+
+interface ShellPipelineStage {
+	start: number;
+	text: string;
+}
+
+/** Command-list segments grouped into `|` pipelines; each group is one pipeline. */
+function shellPipelineGroups(command: string): ShellPipelineStage[][] {
+	const segments = shellCommandSegments(command);
+	const groups: ShellPipelineStage[][] = [];
+	let current: ShellPipelineStage[] = [];
+	let previous: ShellPipelineStage | undefined;
+	for (const segment of segments) {
+		if (previous) {
+			const gap = command.slice(previous.start + previous.text.length, segment.start);
+			const piped = gap.includes("|") && !gap.includes("||");
+			if (!piped) {
+				groups.push(current);
+				current = [];
+			}
+		}
+		current.push(segment);
+		previous = segment;
+	}
+	if (current.length > 0) groups.push(current);
+	return groups;
+}
+
+function shellStdinProgramLanguage(command: string, args: string[]): FileBackedInterpreterLanguage | null {
+	let language: FileBackedInterpreterLanguage;
+	if (SHELL_STDIN_INTERPRETERS.has(command)) language = "shell";
+	else if (/^(?:python|pypy)(?:\d+(?:\.\d+)*)?$/.test(command)) language = "py";
+	else if (/^(?:node|nodejs|bun)$/.test(command)) language = "js";
+	else return null;
+	const valueOptions = interpreterValueOptions(command);
+	let forceStdin = false;
+	let optionTerminator = false;
+	for (let index = 0; index < args.length; index++) {
+		const raw = args[index] ?? "";
+		const cleaned = cleanShellWord(raw);
+		if (!cleaned) continue;
+		if (!optionTerminator && cleaned === "--") {
+			optionTerminator = true;
+			continue;
+		}
+		if (!optionTerminator && cleaned === "-") {
+			forceStdin = true;
+			continue;
+		}
+		if (!optionTerminator && (cleaned.startsWith("-") || cleaned.startsWith("+"))) {
+			const flag = cleaned.replace(/['"]/g, "");
+			if (language === "shell") {
+				if (/^-[A-Za-z]*c[A-Za-z]*$/.test(flag)) return null;
+				if (/^-[A-Za-z]*s[A-Za-z]*$/.test(flag)) forceStdin = true;
+			} else if (language === "py") {
+				if (flag === "-m" || flag.startsWith("-m") || /^-[A-Za-z]*c[A-Za-z]*$/.test(flag)) return null;
+			} else if (language === "js") {
+				if (
+					flag === "-e" ||
+					flag === "--eval" ||
+					flag.startsWith("--eval=") ||
+					flag === "-p" ||
+					flag === "--print" ||
+					flag.startsWith("--print=") ||
+					/^-[A-Za-z]*[ep][A-Za-z]*$/.test(flag)
+				)
+					return null;
+			}
+			if (valueOptions.has(flag)) {
+				index += 1;
+				continue;
+			}
+			if ([...valueOptions].some(candidate => candidate.startsWith("--") && flag.startsWith(`${candidate}=`))) {
+				continue;
+			}
+			continue;
+		}
+		if (forceStdin) continue;
+		return null;
+	}
+	return language;
+}
+
+type ShellPipelineInput = { kind: "files"; operands: string[] } | { kind: "text"; text: string } | { kind: "unknown" };
+
+function shellPipelineInputFromStage(stageText: string): ShellPipelineInput {
+	const invocation = shellLoadCommandInvocation(stageText);
+	if (!invocation) return { kind: "unknown" };
+	const literalPath = (raw: string): string | undefined => {
+		if (hasUnresolvedShellExpansion(raw) || hasUnquotedGlobCharacters(raw) || raw.trim().startsWith("~"))
+			return undefined;
+		const literal = shellLiteralArgument(raw);
+		const value = literal?.trim() ?? "";
+		return value.length > 0 ? value : undefined;
+	};
+	if (invocation.command === "cat") {
+		const operands: string[] = [];
+		let optionTerminator = false;
+		for (const raw of invocation.args) {
+			const cleaned = cleanShellWord(raw);
+			if (!optionTerminator && cleaned === "--") {
+				optionTerminator = true;
+				continue;
+			}
+			if (!optionTerminator && cleaned.startsWith("-") && cleaned !== "-") return { kind: "unknown" };
+			const operand = literalPath(raw);
+			if (!operand) return { kind: "unknown" };
+			operands.push(operand);
+		}
+		if (operands.length === 0) {
+			for (const raw of shellStdinRedirectOperands(stageText)) {
+				const operand = literalPath(raw);
+				if (!operand) return { kind: "unknown" };
+				operands.push(operand);
+			}
+		}
+		return operands.length > 0 ? { kind: "files", operands } : { kind: "unknown" };
+	}
+	if (invocation.command === "echo") {
+		const pieces: string[] = [];
+		let parseOptions = true;
+		for (const raw of invocation.args) {
+			const cleaned = cleanShellWord(raw);
+			if (parseOptions && /^-[neE]+$/.test(cleaned)) continue;
+			parseOptions = false;
+			const literal = shellLiteralArgument(raw);
+			if (literal === undefined) return { kind: "unknown" };
+			pieces.push(literal);
+		}
+		return { kind: "text", text: pieces.join(" ") };
+	}
+	if (invocation.command === "printf") {
+		if (invocation.args.length === 0) return { kind: "unknown" };
+		const literals: string[] = [];
+		for (const raw of invocation.args) {
+			const literal = shellLiteralArgument(raw);
+			if (literal === undefined) return { kind: "unknown" };
+			literals.push(literal);
+		}
+		const format = literals[0] ?? "";
+		const values = literals.slice(1);
+		let output = "";
+		let valueIndex = 0;
+		for (let index = 0; index < format.length; index++) {
+			const character = format[index] ?? "";
+			if (character === "\\") {
+				const next = format[index + 1];
+				if (next === undefined) {
+					output += "\\";
+					continue;
+				}
+				const escapes: Record<string, string> = {
+					n: "\n",
+					t: "\t",
+					r: "\r",
+					"\\": "\\",
+					"'": "'",
+					'"': '"',
+					a: "\x07",
+					b: "\b",
+					f: "\f",
+					v: "\v",
+				};
+				if (Object.hasOwn(escapes, next)) {
+					output += escapes[next]!;
+					index += 1;
+					continue;
+				}
+				return { kind: "unknown" };
+			}
+			if (character === "%") {
+				const next = format[index + 1];
+				if (next === "%") {
+					output += "%";
+					index += 1;
+					continue;
+				}
+				if (next === "s") {
+					if (valueIndex >= values.length) return { kind: "unknown" };
+					output += values[valueIndex++] ?? "";
+					index += 1;
+					continue;
+				}
+				return { kind: "unknown" };
+			}
+			output += character;
+		}
+		if (valueIndex < values.length) return { kind: "unknown" };
+		return { kind: "text", text: output };
+	}
+	return { kind: "unknown" };
+}
+
+interface ShellXargsPlan {
+	interpreter: string;
+	fixedArgs: string[];
+	undetermined: boolean;
+	argFile?: string;
+}
+
+function parseShellXargsInvocation(args: string[]): ShellXargsPlan | "unresolved" | undefined {
+	let index = 0;
+	let undetermined = false;
+	let argFile: string | undefined;
+	let optionTerminator = false;
+	while (index < args.length) {
+		const raw = args[index] ?? "";
+		const cleaned = cleanShellWord(raw);
+		if (!optionTerminator && cleaned === "--") {
+			optionTerminator = true;
+			index += 1;
+			continue;
+		}
+		if (!optionTerminator && cleaned.length > 1 && cleaned.startsWith("-")) {
+			const equalsAt = cleaned.indexOf("=");
+			const key = cleaned.startsWith("--")
+				? equalsAt >= 0
+					? cleaned.slice(0, equalsAt)
+					: cleaned
+				: cleaned.slice(0, 2);
+			if (key === "-a" || key === "--arg-file") {
+				let value: string | undefined;
+				if (equalsAt >= 0) value = cleaned.slice(equalsAt + 1);
+				else if (key === "-a" && cleaned.length > 2) value = cleaned.slice(2);
+				else {
+					value = args[index + 1];
+					index += 1;
+				}
+				if (value !== undefined) {
+					const literal = shellLiteralArgument(value);
+					if (literal === undefined || literal.trim().startsWith("~")) undetermined = true;
+					else argFile = literal.trim();
+				} else undetermined = true;
+				index += 1;
+				continue;
+			}
+			if (key === "-P" || key === "--max-procs") {
+				if (equalsAt < 0 && cleaned === key && index + 1 < args.length) index += 1;
+				index += 1;
+				continue;
+			}
+			if (SHELL_XARGS_SAFE_OPTIONS.has(cleaned) || SHELL_XARGS_SAFE_OPTIONS.has(key)) {
+				index += 1;
+				continue;
+			}
+			if (SHELL_XARGS_VALUE_OPTIONS.has(key)) {
+				undetermined = true;
+				if (equalsAt < 0 && cleaned === key && index + 1 < args.length) index += 1;
+			} else {
+				undetermined = true;
+			}
+			index += 1;
+			continue;
+		}
+		const literal = shellLiteralArgument(raw);
+		if (literal === undefined) return "unresolved";
+		const cleanedCommand = literal.trim();
+		const base = (cleanedCommand.split("/").pop() ?? "").toLowerCase();
+		if (!SHELL_XARGS_INTERPRETERS_RE.test(base)) return undefined;
+		const fixedArgs: string[] = [];
+		for (const fixedRaw of args.slice(index + 1)) {
+			const fixedLiteral = shellLiteralArgument(fixedRaw);
+			if (fixedLiteral === undefined) undetermined = true;
+			else fixedArgs.push(fixedLiteral);
+		}
+		return {
+			interpreter: cleanedCommand,
+			fixedArgs,
+			undetermined,
+			...(argFile ? { argFile } : {}),
+		};
+	}
+	return undefined;
+}
+
+function collectFileBackedShellPrograms(
+	command: string,
+	targets: ExtractedTargets,
+	depth: number,
+	perlStartupConfigured: boolean,
+	cwdAt: (position: number) => string | null | undefined,
+	envLiterals: Readonly<Record<string, string>>,
+): void {
+	const markUndetermined = (detail: string): void => {
+		targets.explicitMutation = true;
+		targets.unknown = true;
+		addUndeterminedDetail(targets, detail);
+	};
+	const addXargsFile = (
+		operand: string,
+		cwd: string | null | undefined,
+		plan: { interpreter: string; fixedArgs: string[] },
+	): void => {
+		addFileBackedInterpreter(targets, operand, "shell", cwd, { xargsCommand: plan });
+	};
+	const followRedirectFiles = (
+		redirects: string[],
+		language: FileBackedInterpreterLanguage,
+		cwd: string | null | undefined,
+		detail: string,
+		xargsPlan?: { interpreter: string; fixedArgs: string[] },
+	): void => {
+		for (const rawOperand of redirects) {
+			if (
+				hasUnresolvedShellExpansion(rawOperand) ||
+				hasUnquotedGlobCharacters(rawOperand) ||
+				rawOperand.trim().startsWith("~")
+			) {
+				markUndetermined(detail);
+				continue;
+			}
+			const literal = shellLiteralArgument(rawOperand);
+			const operand = literal?.trim() ?? "";
+			if (!operand) {
+				markUndetermined(detail);
+				continue;
+			}
+			if (xargsPlan) addXargsFile(operand, cwd, xargsPlan);
+			else addFileBackedInterpreter(targets, operand, language, cwd);
+		}
+	};
+	const scanTextProgram = (
+		text: string,
+		language: FileBackedInterpreterLanguage,
+		cwd: string | null | undefined,
+	): void => {
+		if (!text.trim()) return;
+		if (language === "shell") {
+			if (depth >= 2) {
+				markUndetermined("a file-backed shell script reaches the nested program scan depth bound");
+				return;
+			}
+			const nested = extractBashTargets(
+				{ command: text, env: envLiterals },
+				depth + 1,
+				perlStartupConfigured,
+				cwd,
+				undefined,
+				true,
+			);
+			mergeExtractedTargets(targets, nested);
+			return;
+		}
+		if (language === "unknown") {
+			markUndetermined("a file-backed shell script runs an interpreter whose language is unknown");
+			return;
+		}
+		if (language === "js" && (fileBackedJavaScriptIsOpaque(text) || javaScriptLoadsWorkerOrUndetermined(text))) {
+			markUndetermined(
+				"a file-backed shell script pipes opaque JavaScript into an interpreter; its writes could not be verified statically.",
+			);
+		}
+		const scanned = scanFileBackedScriptTargets(text, language, cwd, envLiterals, cwd ?? undefined);
+		if (scanned.unknown || scanned.unresolved) {
+			markUndetermined(
+				"a file-backed shell script pipes a program containing a write whose destination could not be resolved statically.",
+			);
+		}
+		mergeExtractedTargets(targets, scanned);
+	};
+	const consumeInput = (
+		input: ShellPipelineInput,
+		language: FileBackedInterpreterLanguage,
+		cwd: string | null | undefined,
+		detail: string,
+		xargsPlan?: { interpreter: string; fixedArgs: string[] },
+	): void => {
+		if (input.kind === "files") {
+			for (const operand of input.operands) {
+				if (xargsPlan) addXargsFile(operand, cwd, xargsPlan);
+				else addFileBackedInterpreter(targets, operand, language, cwd);
+			}
+			return;
+		}
+		if (input.kind === "text") {
+			if (xargsPlan) {
+				const words = shellWords(input.text)
+					.map(cleanShellWord)
+					.filter(word => word.length > 0);
+				if (words.length === 0) {
+					markUndetermined(detail);
+					return;
+				}
+				if (depth >= 2) {
+					markUndetermined("a file-backed shell script reaches the nested xargs program scan depth bound");
+					return;
+				}
+				const commandText = [xargsPlan.interpreter, ...xargsPlan.fixedArgs, ...words]
+					.map(quoteShellArgument)
+					.join(" ");
+				const nested = extractBashTargets(
+					{ command: commandText, env: envLiterals },
+					depth + 1,
+					perlStartupConfigured,
+					cwd,
+					undefined,
+					true,
+				);
+				mergeExtractedTargets(targets, nested);
+				return;
+			}
+			scanTextProgram(input.text, language, cwd);
+			return;
+		}
+		markUndetermined(detail);
+	};
+	for (const group of shellPipelineGroups(command)) {
+		for (let stageIndex = 0; stageIndex < group.length; stageIndex++) {
+			const stage = group[stageIndex]!;
+			const invocation = shellLoadCommandInvocation(stage.text);
+			if (!invocation) continue;
+			const cwd = cwdAt(stage.start);
+			if (invocation.command === "trap") {
+				const trapArgs = invocation.args;
+				if (trapArgs.length === 0) continue;
+				let actionRaw = trapArgs[0] ?? "";
+				if (cleanShellWord(actionRaw) === "--" && trapArgs.length > 1) actionRaw = trapArgs[1] ?? "";
+				const actionLiteral = shellLiteralArgument(actionRaw);
+				if (actionLiteral === undefined) {
+					markUndetermined("a file-backed shell script installs a trap whose action is not a literal command");
+					continue;
+				}
+				const action = actionLiteral.trim();
+				if (!action || action === "-") continue;
+				if (depth >= 2) {
+					markUndetermined("a file-backed shell script trap action exceeds the nested scan depth");
+					continue;
+				}
+				const nested = extractBashTargets(
+					{ command: action, env: envLiterals },
+					depth + 1,
+					perlStartupConfigured,
+					cwd,
+					undefined,
+					true,
+				);
+				mergeExtractedTargets(targets, nested);
+				continue;
+			}
+			if (invocation.command === "xargs") {
+				const parsed = parseShellXargsInvocation(invocation.args);
+				if (parsed === "unresolved") {
+					markUndetermined("a file-backed shell script runs xargs with an unresolved command");
+					continue;
+				}
+				if (!parsed) continue;
+				if (parsed.undetermined) {
+					markUndetermined("a file-backed shell script runs xargs with options whose input could not be verified");
+					continue;
+				}
+				const xargsPlan = { interpreter: parsed.interpreter, fixedArgs: parsed.fixedArgs };
+				const detail = "a file-backed shell script runs xargs with an unresolved input for an interpreter";
+				if (parsed.argFile) {
+					addXargsFile(parsed.argFile, cwd, xargsPlan);
+					continue;
+				}
+				const redirects = shellStdinRedirectOperands(stage.text);
+				if (redirects.length > 0) {
+					followRedirectFiles(redirects, "shell", cwd, detail, xargsPlan);
+					continue;
+				}
+				if (stageIndex > 0) {
+					consumeInput(shellPipelineInputFromStage(group[stageIndex - 1]!.text), "shell", cwd, detail, xargsPlan);
+					continue;
+				}
+				markUndetermined(detail);
+				continue;
+			}
+			const stdinLanguage = shellStdinProgramLanguage(invocation.command, invocation.args);
+			if (!stdinLanguage) continue;
+			const detail = "a file-backed shell script runs an interpreter from an unresolved stdin source";
+			const redirects = shellStdinRedirectOperands(stage.text);
+			if (redirects.length > 0) {
+				followRedirectFiles(redirects, stdinLanguage, cwd, detail);
+				continue;
+			}
+			if (stageIndex > 0) {
+				consumeInput(shellPipelineInputFromStage(group[stageIndex - 1]!.text), stdinLanguage, cwd, detail);
+			}
+		}
+	}
+}
+
 function collectFileBackedShellLoads(
 	command: string,
 	targets: ExtractedTargets,
@@ -10068,12 +10673,28 @@ async function collectFileBackedInterpreterScriptTargets(
 			}
 			sourceText = read.text;
 		}
-		if (fact.language === "js" && fileBackedJavaScriptIsOpaque(sourceText)) {
+		let scanSource = sourceText;
+		let scanLanguage = fact.language;
+		if (fact.xargsCommand) {
+			const words = shellWords(sourceText)
+				.map(cleanShellWord)
+				.filter(word => word.length > 0);
+			if (words.length === 0) {
+				markUndetermined(
+					`The file-backed script \`${fact.operand}\` supplied no xargs arguments; its command could not be verified statically.`,
+				);
+			}
+			scanSource = [fact.xargsCommand.interpreter, ...fact.xargsCommand.fixedArgs, ...words]
+				.map(quoteShellArgument)
+				.join(" ");
+			scanLanguage = "shell";
+		}
+		if (scanLanguage === "js" && fileBackedJavaScriptIsOpaque(scanSource)) {
 			markUndetermined(
 				`The file-backed script \`${fact.operand}\` uses opaque JavaScript execution (eval, Function, dynamic require/import, or reflective module loading); its writes could not be verified statically.`,
 			);
 		}
-		const scanned = scanFileBackedScriptTargets(sourceText, fact.language, effectiveCwd, initialEnv, scriptBaseDir);
+		const scanned = scanFileBackedScriptTargets(scanSource, scanLanguage, effectiveCwd, initialEnv, scriptBaseDir);
 		for (const detail of scanned.undeterminedDetails ?? []) addUndeterminedDetail(merged, detail);
 		if (scanned.unknown || scanned.unresolved) {
 			markUndetermined(

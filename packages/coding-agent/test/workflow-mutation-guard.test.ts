@@ -6685,4 +6685,129 @@ describe("third review file-backed interpreter closure", () => {
 		await expectClearBoth(pair, "python3 -m pytest");
 		await expectUndetermined(pair, 'python3 -m "$MODULE"');
 	});
+
+	it("marks node:vm imports as opaque file-backed JavaScript", async () => {
+		const pair = await setupPair();
+		const files: Array<[string, string]> = [
+			["vm-require.js", 'const vm = require("node:vm");\nconsole.log(typeof vm.runInThisContext);\n'],
+			["vm-import.mjs", 'import vm from "node:vm";\nconsole.log(typeof vm.Script);\n'],
+			["vm-alias.mjs", 'import { compileFunction as c } from "vm";\nconsole.log(c);\n'],
+			["vm-namespace.js", 'const v = require("vm");\nconsole.log(typeof v.SourceTextModule);\n'],
+			["vm-comment.js", '// node:vm and runInThisContext are mentioned here\nconsole.log("runs in a vm");\n'],
+			["vm-safe.mjs", 'const text = "require(\\"node:vm\\")";\nconsole.log(text);\n'],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) await Bun.write(path.join(cwd, file), body);
+		}
+		for (const command of ["node vm-require.js", "node vm-import.mjs", "node vm-alias.mjs", "node vm-namespace.js"]) {
+			await expectUndetermined(pair, command);
+		}
+		await expectClearBoth(pair, "node vm-comment.js");
+		await expectClearBoth(pair, "node vm-safe.mjs");
+	});
+
+	it("marks data: imports as opaque file-backed JavaScript", async () => {
+		const pair = await setupPair();
+		const files: Array<[string, string]> = [
+			["data-dynamic.mjs", 'await import("data:text/javascript,globalThis.n=1");\n'],
+			["data-static.mjs", 'import "data:text/javascript,globalThis.n=1";\n'],
+			["data-string.mjs", 'const url = "data:text/javascript,globalThis.n=1";\nconsole.log(url);\n'],
+			["data-comment.js", "// data:text/javascript,globalThis.n=1\nconsole.log(1);\n"],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) await Bun.write(path.join(cwd, file), body);
+		}
+		await expectUndetermined(pair, "node data-dynamic.mjs");
+		await expectUndetermined(pair, "node data-static.mjs");
+		await expectClearBoth(pair, "node data-string.mjs");
+		await expectClearBoth(pair, "node data-comment.js");
+	});
+
+	it("scans literal Bun.spawn argv and marks non-literal argv undetermined", async () => {
+		const pair = await setupPair();
+		const files: Array<[string, string]> = [
+			["spawn-payload.sh", "echo x > .gjc/state/spawn\n"],
+			["spawn-sync.ts", 'Bun.spawnSync(["bash", "spawn-payload.sh"]);\n'],
+			["spawn-async.ts", 'void Bun.spawn(["bash", "spawn-payload.sh"]);\n'],
+			["spawn-object.ts", 'void Bun.spawn({ cmd: ["bash", "spawn-payload.sh"] });\n'],
+			["spawn-safe.ts", 'Bun.spawnSync(["echo", "hello"]);\n'],
+			["spawn-dynamic.ts", 'const argv = ["bash", "spawn-payload.sh"];\nBun.spawnSync(argv);\n'],
+			["spawn-array-dynamic.ts", 'const target = "spawn-payload.sh";\nBun.spawnSync(["bash", target]);\n'],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) await Bun.write(path.join(cwd, file), body);
+		}
+		for (const command of ["bun spawn-sync.ts", "bun spawn-async.ts", "bun spawn-object.ts"]) {
+			await expectBlockedBoth(pair, command);
+		}
+		await expectClearBoth(pair, "bun spawn-safe.ts");
+		await expectUndetermined(pair, "bun spawn-dynamic.ts");
+		await expectUndetermined(pair, "bun spawn-array-dynamic.ts");
+	});
+
+	it("scans shell stdin programs, xargs interpreters, and trap actions", async () => {
+		const pair = await setupPair();
+		const files: Array<[string, string]> = [
+			["payload.sh", "echo x > .gjc/state/stdin\n"],
+			["ok.sh", "echo hello\n"],
+			["python-payload.py", 'open(".gjc/state/xargs-py", "w").write("x")\n'],
+			["stdin-redirect.sh", "bash < payload.sh\n"],
+			["stdin-redirect-ok.sh", "bash < ok.sh\n"],
+			["stdin-redirect-var.sh", 'bash < "$1"\n'],
+			["stdin-pipe.sh", "cat payload.sh | bash\n"],
+			["stdin-pipe-ok.sh", "cat ok.sh | bash\n"],
+			["stdin-pipe-var.sh", 'cat "$1" | bash\n'],
+			["stdin-echo.sh", "echo 'echo x > .gjc/state/echo' | bash\n"],
+			["stdin-echo-ok.sh", "echo 'echo hello' | bash\n"],
+			["xargs-bash.sh", "echo payload.sh | xargs bash\n"],
+			["xargs-bash-ok.sh", "echo ok.sh | xargs bash\n"],
+			["xargs-bash-var.sh", 'echo "$TARGET" | xargs bash\n'],
+			["xargs-python.sh", "echo python-payload.py | xargs python3\n"],
+			["trap-write.sh", "trap 'echo x > .gjc/state/trap' EXIT\n"],
+			["trap-ok.sh", "trap 'echo hello' EXIT\n"],
+			["trap-var.sh", 'trap "$ACTION" EXIT\n'],
+			["direct.sh", "./payload.sh\n"],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) await Bun.write(path.join(cwd, file), body);
+		}
+		for (const command of [
+			"bash stdin-redirect.sh",
+			"bash stdin-pipe.sh",
+			"bash stdin-echo.sh",
+			"bash xargs-bash.sh",
+			"bash xargs-python.sh",
+			"bash trap-write.sh",
+		]) {
+			await expectBlockedBoth(pair, command);
+		}
+		for (const command of [
+			"bash stdin-redirect-ok.sh",
+			"bash stdin-pipe-ok.sh",
+			"bash stdin-echo-ok.sh",
+			"bash xargs-bash-ok.sh",
+			"bash trap-ok.sh",
+			"bash direct.sh",
+		]) {
+			await expectClearBoth(pair, command);
+		}
+		for (const command of [
+			"bash stdin-redirect-var.sh x.sh",
+			"bash stdin-pipe-var.sh x.sh",
+			"bash xargs-bash-var.sh",
+			"bash trap-var.sh",
+		]) {
+			await expectUndetermined(pair, command);
+		}
+	});
+
+	it("treats assignment-only prefixes as persistent and command-scoped only before an executable", async () => {
+		const pair = await setupPair();
+		await expectClearBoth(pair, 'OUT=.gjc/example; OUT=/tmp/example OTHER=value; printf hello > "$OUT"');
+		await expectClearBoth(pair, 'OUT=.gjc/example; OUT=/tmp/example OTHER=value\nprintf hello > "$OUT"');
+		await expectBlockedBoth(pair, 'OUT=/tmp/y; OUT=.gjc/state/x OTHER=v; printf hello > "$OUT"');
+		await expectBlockedBoth(pair, 'OUT=/tmp/y; OUT=.gjc/state/x OTHER=v\nprintf hello > "$OUT"');
+		await expectBlockedBoth(pair, 'OUT=.gjc/state/x; OUT=/tmp/y OTHER=v true; printf hello > "$OUT"');
+		await expectClearBoth(pair, 'OUT=/tmp/y; OUT=.gjc/state/x OTHER=v true; printf hello > "$OUT"');
+	});
 });
