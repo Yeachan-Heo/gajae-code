@@ -2,6 +2,122 @@
 
 ## [Unreleased]
 
+## [0.24.4] - 2027-01-01
+
+### Added
+
+- `gjc setup provider --preset aiapi-network` (alias: `aiapi`): OpenAI-compatible custom provider for AI API (aiapi.network) (`AI_API_KEY`, live `/v1/models` discovery of tool-capable text models with their limits, image input and prices).
+
+- Added a per-call `output` option to the `bash` tool: `match` keeps lines matching a regex, `lines` keeps the last N lines, and `kib` sets the inline budget up to 10 KiB. A malformed `match` regex is resolved before the command runs and matched literally. Omitted output is still saved as an artifact when storage is available.
+
+- Embedded hosts can use `resumeMissingManagedSessionDeletion` to finish recorded cleanup without starting a new deletion if a managed transcript has reappeared.
+
+- SDK hosts can set `GJC_SESSION_STORAGE_MODULE` to an absolute path or `file:` URL naming a module that builds the `SessionStorage` used by broker-launched session hosts; a value supplied by a project `.env` is ignored.
+- With a host session storage module configured, non-empty per-session `env`/`unsetEnv` overrides are refused and broker-launched hosts must read a broker-issued store probe before opening a session, so the broker and session host instantiate the same store even when the target project's `.env` or a replaced module would select another backend; empty overlays are accepted as no-ops. Windows UNC module paths share one identity across server/share casing. Live host reuse and lifecycle replay also require the host's store-embedded effective-store identity marker to match the broker's configured store, including the provider-reported marker file identity so a cloned store cannot reproduce it, so a changed backend behind an unchanged module path fails closed instead of reusing the old host. Host-store delete replay rechecks current artifact paths instead of trusting older absence flags, and a host-store fork whose target project dotenv names a store module is refused before worktree preparation or rolls back a newly created worktree after a child pre-open refusal.
+
+- `gjc setup provider --preset nodecode` configures Cyber v1 using `NODECODE_API_KEY`.
+
+- `gjc setup provider --preset quicksilverpro` (alias: `quicksilver-pro`): OpenAI-compatible custom provider for QuickSilver Pro (`QUICKSILVERPRO_API_KEY`) with seeded chat models and their limits.
+
+- Add opt-in Spotlight tool-output shaping for large Bash and search-type results. When `spotlight.enabled` is on and a user-configured HTTP scorer returns line scores, lines are selected by rank inside fixed 3,000-byte Bash / 2,000-byte search windows capped by today's model-visible output bytes (triggers 3,900 / 2,600 bytes by default), with head/tail, bounded Bash error lines and one-line context, search structure, and `artifact://` markers whose line numbers match the saved artifact. Shaped output is never larger in bytes or estimated tokens than today's visible result: with the default 1 KB Bash tail, Bash gains relevance rather than size; fully visible results still require at least 100 saved tokens (mainly search). `tokensBefore` measures today's visible text and `capturedTokensBefore` records the full captured input separately. The scorer does not follow redirects and bounds reply size; outbound output and newly saved search artifacts are masked only when `secrets.enabled` is on; per-result token stats are recorded in `details.meta.shaping`. Spotlight is off by default, has no default endpoint, and falls back to unchanged baseline output on any scorer, timeout, redirect, cancellation, artifact, or savings failure. Settings are exposed in `/settings` under Tools.
+
+- `gjc attach <sessionId>` opens an observer-only live terminal view of a running hosted child from another terminal. It starts read-only, reuses the Agent Hub transcript/roster renderers, switches to explicit control mode with `c`, answers pending asks, permissions, and workflow gates exactly once through the existing SDK controls, keeps reconnect/unavailable/generation-replacement states explicit, and never takes or transfers the child's writer claim when closing or detaching.
+- Agent Hub hosted detail and `/tree` session graph rows show `gjc attach <sessionId>` hints and copy the command with `a`; the command also appears in root help and completion.
+
+- Print (`gjc -p`) and ACP parent sessions can now own hosted GJC children through the same authenticated Broker parent enrollment. Print keeps text/JSON stdout limited to assistant output and requires `--allow-persisted-children` consent for `--no-session`. ACP sessions remain live when the editor socket disconnects, and ACP tool updates publish namespaced child handles and `gjc attach <sessionId>` targets under `_meta.gjcSubsession` without mixing child deltas into parent responses.
+- Runtime-only API keys and credential selectors now travel from a parent to its hosted child as an AES-256-GCM sealed field inside the signed inherited context and are applied only after installation; child-only capabilities such as permission/fs/terminal bridges are reported instead of being silently delegated.
+
+- User messages with attached images now render those images inline below the message text in the transcript. Previews follow `terminal.showImages`, terminal graphics fallback scopes, and inline image size limits, and are reused across session resume and transcript rebuilds. Kitty terminals convert non-PNG attachments asynchronously and fall back to the existing text-only display when conversion fails.
+
+### Changed
+
+- ACP client-terminal output-view calls request a finite 10 MiB retention cap and report source truncation in the view and artifact semantics instead of asking the client for an unbounded stream.
+- The system prompt and `bash` tool description now tell the model to size its first `read` or `bash` call instead of re-reading truncated output, and the `bash` description shows the configured output budget.
+
+- Video attachments and workspace `read` now work on image-capable, tool-calling models (excluding Kiro and Devin ACP) through timestamped sampled frames instead of being limited to GPT-6.3 Astra. Kiro and Devin ACP remain excluded because their routes cannot reliably deliver sampled frames and local `video_read` follow-ups. `gpt-6.3-astra` keeps native `video_read` on the official OpenAI API and sampled frames with local `video_read` on Codex login.
+- Model switches between native, sampled-frame, and text-only models rebind the `video_read` tool and preserve compatible history. Text-only models receive a clear explanation, `images.blockImages` continues to suppress frames, and soundtracks remain limited to the existing Astra routes.
+- Updated `docs/models.md`, `docs/tools/read.md`, and the `read` / `video_read` tool prompts for generalized sampled video.
+
+- Video attachments and workspace `read` now send the file inline to Gemini models on verified official Google APIs, while switching to sampled-frame models and back keeps working through prepared previews. The `video_read` tool remains available for short intervals, `images.blockImages` suppresses inline video, and saved history, logs, and exports never contain the inline video bytes or local path.
+- Updated `docs/models.md`, `docs/tools/read.md`, and the `read` / `video_read` tool prompts for Google inline video.
+
+- Default agent guidance now prefers the `subsession` tool over shell-launched `gjc`/`gjc -p` for persistent or externally attachable delegated work, while keeping Task/subagent for lightweight in-process delegation. Updated the system prompt, bash/task/subsession tool prompts, master-mode guidance, `docs/extragoal-skill-template.md`, and the tool/attach documentation so there is one Agent Hub entry model and no stale parallel-UI instructions.
+
+- Nested hosted children inherit their root session id and depth through signed inherited context. All descendants count against the root's four-host budget, and descendants beyond the two-level depth cap receive a typed capacity refusal until confirmed release.
+
+### Fixed
+
+- Restrict `/goal drop --force` to human confirmation in a trusted local interactive session. It durably cancels Ultragoal, prevents continuation and requests termination of only the owned execution while preserving audit history without marking the goal complete. SDK clients cannot force a stop.
+- Keep the Ultragoal stop fence effective when a session reopens under another config root: host evidence carries a key identifier and unverifiable stop markers fail closed instead of being treated as absent.
+- Remove the public model-reachable Ultragoal cancellation helper and require a live human-stop session authority to publish a durable cancellation.
+- Preserve newer same-goal resume or pause transitions when stale goal restoration cleanup finishes, instead of disabling or clearing the live controller state.
+- Fence queued follow-up and queued-delivery turn admission behind the same human-stop publication and owned-work settlement check as direct prompts, so an unsettled force-drop cannot start another turn beside surviving goal-owned work.
+- Serialize stopped-history resumption with stop publication and bind it to the stopped marker it observed, so an older message-publication handler cannot overwrite a newer force-drop marker with resumed.
+- Authenticate every stop marker with one canonical workspace path so reopening the session through an equivalent symlink alias still honors the force-drop fence.
+- Reject cwd rescope while the previous workspace carries an authenticated stopped-history fence, and retire pending inline-stop markers only when a later committed publication generation proves they predate it.
+- Bind stopped-history resumption to the human-stop generation captured when a message is admitted, so a pre-stop message completing behind a contended canonical publication cannot clear a newer force-drop marker.
+- Recheck scheduled cancellation and prompt generation after awaited continuation predicates, so an ordinary abort during overflow-retry admission cannot start a new model request.
+
+- Interrupted path-backed staged transcript withdrawals are now journaled in the owner-only profile directory and finished on the next staged open. Unproven, replaced, or reused private generations and the public transcript are preserved instead of deleted (#8830).
+
+- File-lock operations in a writable project beneath a searchable but unreadable ancestor directory (including macOS privacy-restricted parents) no longer fail with `Failed to snapshot staged file lock: io_error`; staged snapshot I/O errors on macOS still suggest checking directory access (#9069).
+
+- Completed Main messages and tool results now refresh the open Agent Hub transcript preview promptly, including selected child previews, while keeping paged-up rows anchored and letting G follow the newly persisted tail.
+
+- Opening Agent Hub with Ctrl+S now shows the roster frame immediately while retained-child inventory and transcript previews load asynchronously, instead of blocking on transcript scans.
+- Retained-child reconciliation validates only bounded session headers, and large transcripts preview from a growing tail window that loads older history on upward scroll while focusing loads full history; appends and moving leaf ids preserve loaded history and the scrolled viewport, leaf changes recompute from cached entries without rereading unless the leaf is outside the loaded window, unstable or transient reads keep the last preview, and stale reads, session switches, repeated opens, and closing during loading no longer steal focus or leak late UI updates.
+
+- Retained-subsession inventory now applies the same supported session version and v6 filesystem-scope check as the transcript parser, so Agent Hub no longer lists children that cannot be opened.
+- Appending to an open Agent Hub preview after a full transcript reload with an unpaired tool result validates only the retained tail instead of rereading the whole transcript on each append.
+- Reopening Agent Hub while retained children are still loading no longer lets an older load overwrite newer retained entries and drop their transcript previews.
+
+- `read` and `search` now discard pending `artifact://` results when the session ID or transcript generation changes, even if the same artifact manager remains authorized.
+
+- `Ctrl+C` (`app.clear`) now clears a focused composer draft (text or pending images) without cancelling running work, queued steers/follow-ups, or retry state; with an empty composer it still aborts the running work, and idle double-press exit is unchanged. Clearing a draft also closes an open autocomplete popup and discards delayed completion results; Escape still cancels autocomplete. On legacy terminals without Kitty key-event metadata (including Windows Terminal), a held `Ctrl+C` after a draft-clearing press is treated as one press: the first follow-up within 700 ms and further repeats within 150 ms are swallowed, a longer gap starts a new press that aborts, and typing or another key ends the hold. Tradeoff: on legacy input a deliberate second `Ctrl+C` within 700 ms of the draft-clearing press is treated as key repeat and does not abort; Kitty-protocol terminals keep immediate second-press abort.
+
+- Customize doctor now reports installed marketplace skills against their exact startup identity and explains resolved collisions with informational severity and the effective winner.
+
+- Pressing Esc once during automatic retry now cancels instead of retrying immediately. The retry indicator shows the configured interrupt key and no longer counts down at zero while a request is in flight.
+
+- Exact file and directory-tree deletion recheck the inode link count after hashing and immediately before truncation, so a hard link created while the payload is being digested is refused instead of sharing the retained file's emptied bytes. NFS scrubbing also requires a fresh post-hash link count; Linux uses a forced-sync `statx` query and macOS fails closed on NFS where no equivalent forced attribute refresh exists. When a file-scrub refusal happens after the placeholder exchange, the native deletion fails closed, reports the detached original at its quarantine path, and leaves the empty control placeholder at the canonical name reported as retained instead of moving or unlinking a mutable pathname by name, so a concurrent same-parent mutator cannot substitute an unrelated inode at the canonical name. Append-lock reclaim cleanup follows the same fail-closed refusal.
+
+- Keep sessions and their artifacts during `gjc gc --disk --prune` when the artifact directory contains namespace issuance, counter or shard evidence, even if the transcript uses a supported legacy format. After interrupted cleanup, retain the transcript and task owner when an artifact quarantine cannot be ruled out.
+- Match disk GC previews to managed artifact pruning when a transcript is renamed, a profile parent is an alias, or the original workspace is missing. A missing workspace no longer blocks ordinary cleanup in unrelated verified scopes.
+
+- `Continue here` now completes when a broker-hosted session finishes disposing after its endpoint has already disappeared. The handover fence is no longer mistaken for a stale close target, so the terminal claims the session instead of stopping on the held-session warning.
+
+- Match the public `gjc.command-error` envelope's `error.code: "daemon_mixed"` (not `error.kind`) in the shell and PowerShell installers so pre-update daemon retirement accepts v0.24.1's all-unconfigured stop failures while still refusing configured, missing, or unknown failures. The legacy status, zero-exit stop, and unconfigured-failure paths also fail closed when daemon owner, lock, or state files under the resolved agent directory do not prove the daemon stopped; a cleanly stopped daemon's state file and an empty Telegram owner registry are accepted.
+- Legacy pre-update retirement fails closed before replacement unless no installed `gjc` runtime can be mid-startup: an existing destination or resolvable installed `gjc` is refused with a message pointing to the latest release supporting `--retire-only`, while a fresh host with no installed runtime still accepts cleanly stopped tombstones.
+- Recheck the pending notification-recovery intent under the Telegram daemon transition lock before provisional PID binding and ready ownership publication, and verify Telegram and chat daemon owners are absent under the shared startup lock before accepting `--retire-only` retirement; provably-gone owners may leave lock/state files, while live, ambiguous, or malformed owners are refused. Telegram retirement also judges every registered owner marker, so a stopped daemon no longer hides an older one that is still running.
+- `install.sh` resolves `GJC_CONFIG_DIR` and `PI_CONFIG_DIR` the same way as `gjc` when the value contains backslash-separated `..` segments, and rejects rooted values such as `/../name` that would leave the home directory.
+- Updates stop before replacing `gjc` when `GJC_CONFIG_DIR` or `PI_CONFIG_DIR` is a rooted value that older versions resolved outside the home directory, such as `/../name`, because a daemon may still run under that directory. The message says which `GJC_CODING_AGENT_DIR` to set to keep using it.
+- Startup warns when an update started by an older version left its recovery marker under a config directory outside the home directory, and says which `GJC_CODING_AGENT_DIR` to set to restore notifications.
+
+- `install.ps1` parses again under PowerShell; an unbraced `$Path:` in an error message stopped the whole script from loading.
+
+- With default retry settings, a turn no longer ends when an OpenAI-compatible server reports `invalid_tool_call` inside the stream before any text, reasoning or tool call arrived. The same request is sent again, up to `retry.maxRetries` times, and then the server's error is shown.
+
+- Windows managed session scopes revalidate a same-inode volume serial change against the stable Windows volume GUID instead of refusing deletion with `volume_identity_changed`; POSIX and volume-identity mismatches remain refused ([#6750](https://github.com/Yeachan-Heo/gajae-code/issues/6750))
+- Windows managed-scope identity checks capture, persist, and compare the full `FILE_ID_INFO.FileId`; ReFS fails closed when that full identifier is unavailable, including for legacy persisted identities
+- Task-artifact owner restoration accepts a legacy sign-extended Windows serial only when it decodes to the current volume serial, and rewrites the persisted locator canonically without weakening volume-GUID checks for real serial changes ([#6750](https://github.com/Yeachan-Heo/gajae-code/issues/6750))
+- Managed tombstone replay refuses Windows targets whose persisted volume GUID does not match the live scope or transcript directory, even when the numeric serial and file identity match ([#6750](https://github.com/Yeachan-Heo/gajae-code/issues/6750))
+- Legacy base-format task-artifact owner deletion evidence without a volume GUID reconciles with freshly captured same-volume evidence so prepared and artifacts-removed retirements can continue after restart ([#6750](https://github.com/Yeachan-Heo/gajae-code/issues/6750))
+
+- A multi-line composer draft is no longer treated as temporary bottom chrome, so streamed rows keep reaching native scrollback once and in order across resize and exit.
+
+- Keep `artifact://` reads and searches bound to an adopted namespace manager even when it hides its writable store. Path-only tools no longer consume an ID when that manager cannot provide a writable path.
+
+- With experimental pre-admission artifact spill enabled, a stalled save no longer blocks later messages indefinitely. The original tool result stays inline on timeout, saturation or when it exceeds the 10 MiB storage limit. Optional spills cannot occupy all terminal output storage slots, and a sink refused before publication retains its capped output for a later dump.
+- Capped output artifacts keep a contiguous UTF-8 prefix even when a later chunk would fit the space left by a split character.
+
+- Closing the model selector and other transient pickers or dialogs no longer leaves a blank gap in the transcript or commits temporary UI rows to native scrollback; `/model` and extension dialogs mark their temporary bottom chrome until close.
+
+- Count omitted bytes only once when SSH output reaches the artifact limit and the session publishes it without a writable path.
+
+- `gjc attach` accepts `--agent-dir <dir>` and generated `subsession` attach commands include the parent's agent-directory scope, so attaching from a separately launched terminal selects the child's broker under a custom `GJC_CODING_AGENT_DIR`.
+
+- Tasks now reject a namespace-backed artifact manager that withholds its writable store instead of writing child transcripts and output files directly into its payload directory.
+
 ## [0.24.3] - 2026-12-30
 
 ## [0.24.2] - 2026-12-30
