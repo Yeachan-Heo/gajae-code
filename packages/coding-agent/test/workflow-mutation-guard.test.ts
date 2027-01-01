@@ -4697,6 +4697,46 @@ describe("unresolved bash mutation guard", () => {
 		}
 	});
 
+	it("keeps wildcard imports usable when no stream write occurs", async () => {
+		const cwd = await makeTempRoot();
+		for (const command of [
+			`python3 -c 'from math import *; print(sqrt(4))'`,
+			`python3 -c 'from math import *\nprint(sqrt(4))'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+		const code = "from math import *\nprint(sqrt(4))\n";
+		const toolDecision = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("python"),
+			args: { code },
+		});
+		expect({ code, blocked: toolDecision.blocked }).toEqual({ code, blocked: false });
+
+		// A wildcard import may shadow `sys`, so an actual stdout write cannot use the
+		// read-only stream exemption.
+		const shadowedCommand = `python3 -c 'from math import *; sys.stdout.write("x")'`;
+		const shadowedBash = await decideBash(cwd, shadowedCommand);
+		expect({ command: shadowedCommand, blocked: shadowedBash.blocked }).toEqual({
+			command: shadowedCommand,
+			blocked: true,
+		});
+		expect(shadowedBash.reason).toBe("unknown-target");
+		const shadowedCode = "from math import *\nsys.stdout.write('x')\n";
+		const shadowedTool = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("python"),
+			args: { code: shadowedCode },
+		});
+		expect({ code: shadowedCode, blocked: shadowedTool.blocked }).toEqual({
+			code: shadowedCode,
+			blocked: true,
+		});
+	});
+
 	it("blocks parenthesized Python sys aliases and subprocess receivers piping to protected state", async () => {
 		const cwd = await makeTempRoot();
 		for (const command of [

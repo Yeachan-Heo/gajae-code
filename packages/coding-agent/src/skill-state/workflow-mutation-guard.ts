@@ -3321,6 +3321,8 @@ function collapsePythonReferenceParens(code: string): string {
 interface PythonOutputStreamProvenance {
 	compromised: boolean;
 	redirected: boolean;
+	sysShadowed: boolean;
+	outputWrite: boolean;
 }
 
 /**
@@ -3332,13 +3334,17 @@ interface PythonOutputStreamProvenance {
  * call replaces the stream as well. Strip strings/comments, preserve stream-key
  * literals, and fail closed on stream-targeted mutations or `sys` rebinding,
  * while leaving unrelated data assignments (mapping keys named stdout/stderr/
- * write) alone by constraining receivers to proven stream aliases.
+ * write) alone by constraining receivers to proven stream aliases. Possible
+ * `sys` shadowing (including wildcard imports) only disqualifies an actual
+ * stdout/stderr-write exemption; the import itself is not a mutation.
  */
 function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputStreamProvenance {
-	if (depth > 8) return { compromised: true, redirected: true };
+	if (depth > 8) return { compromised: true, redirected: true, sysShadowed: true, outputWrite: true };
 	let code = "";
 	let compromised = false;
 	let redirected = false;
+	let sysShadowed = false;
+	let outputWrite = false;
 	for (let index = 0; index < script.length; ) {
 		const isFString =
 			(script[index] === "'" || script[index] === '"') &&
@@ -3348,6 +3354,8 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 			const nested = pythonOutputStreamProvenance(fString.code, depth + 1);
 			compromised ||= nested.compromised;
 			redirected ||= nested.redirected;
+			sysShadowed ||= nested.sysShadowed;
+			outputWrite ||= nested.outputWrite;
 			code += ";";
 			index = fString.end;
 			continue;
@@ -3366,8 +3374,7 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 
 	if (
 		/(?:^|[^\w])(?:setattr|__setattr__|__delattr__)\s*\(/.test(code) ||
-		/(?:^|[^\w])del\s+[^;\n]*(?:\.\s*(?:stdout|stderr|write)\b|\bsys\b)/.test(code) ||
-		/\b(?:import|from)\s+[^\n]*\bas\s+sys\b/.test(code)
+		/(?:^|[^\w])del\s+[^;\n]*(?:\.\s*(?:stdout|stderr|write)\b|\bsys\b)/.test(code)
 	) {
 		compromised = true;
 	}
@@ -3388,7 +3395,6 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 		segments.push(params.slice(start));
 		return segments.some(segment => /^[*\s]*([A-Za-z_]\w*)/.exec(segment.trim())?.[1] === "sys");
 	};
-	let sysShadowed = false;
 	for (const match of code.matchAll(/\bdef\s+[A-Za-z_]\w*\s*\(/g)) {
 		const openAt = (match.index ?? 0) + match[0].length - 1;
 		const closeAt = pythonClosingParen(code, openAt);
@@ -3443,7 +3449,6 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 			if (sysShadowed) break;
 		}
 	}
-	if (sysShadowed) compromised = true;
 	if (
 		/(?:^|[;\n:])[ \t]*[A-Za-z_]\w*[ \t]*(?::[^=\n;]+?)?[ \t]*=(?![=>])[ \t]*\([^;\n]*\bsys\b/.test(code) ||
 		/\)\s*\.\s*(?:stdout|stderr|write)\b\s*(?:\|\|=|&&=|\?\?=|[+\-*/%&|^@]?=)(?!=|>)/.test(code)
@@ -3584,9 +3589,18 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 	) {
 		compromised = true;
 	}
+	const sysStreamWrite = new RegExp(
+		`(?<![\\w$])(?:${escapeList(sysAliases)})(?:\\s*\\.\\s*(?:stdout|stderr)|\\s*\\[\\s*["'](?:stdout|stderr)["']\\s*\\])${chain}\\s*(?:\\.\\s*write\\s*\\(|\\[\\s*["']write["']\\s*\\]\\s*\\()`,
+	);
+	const streamAliasWrite = streamRoots
+		? new RegExp(
+				`(?<![\\w$])(?:${streamRoots})${chain}\\s*(?:\\.\\s*write\\s*\\(|\\[\\s*["']write["']\\s*\\]\\s*\\()`,
+			)
+		: undefined;
+	outputWrite ||= sysStreamWrite.test(code) || (streamAliasWrite?.test(code) ?? false);
 	const redirectCall = new RegExp(`(?:^|[^\\w])(?:${escapeList(redirectAliases)})\\s*\\(`);
 	if (redirectCall.test(code)) redirected = true;
-	return { compromised, redirected };
+	return { compromised, redirected, sysShadowed, outputWrite };
 }
 
 function interpreterCodeContainsWriteApi(
@@ -3602,7 +3616,8 @@ function interpreterCodeContainsWriteApi(
 	const streamMutated =
 		INTERPRETER_OUTPUT_METHOD_ASSIGNMENT_RE.test(script) ||
 		INTERPRETER_OUTPUT_STREAM_MUTATION_RE.test(script) ||
-		(pythonProvenance !== undefined && (pythonProvenance.compromised || pythonProvenance.redirected));
+		(pythonProvenance !== undefined &&
+			(pythonProvenance.compromised || pythonProvenance.redirected || pythonProvenance.sysShadowed));
 	let index = 0;
 	while (index < script.length) {
 		if (language === "js" && script[index] === "`") {
@@ -6059,10 +6074,13 @@ function collectPythonFileImportAliases(code: string): PythonFileImportAliases {
 /** Calls inside strings or comments are skipped. A non-literal write path fails closed. */
 function scanInterpreterWrites(inputCode: string, language: "py" | "js", targets: ExtractedTargets): void {
 	const code = language === "py" ? collapsePythonReferenceParens(inputCode) : inputCode;
-	if (language === "py" && pythonOutputStreamProvenance(code).compromised) {
-		targets.explicitMutation = true;
-		targets.unknown = true;
-		return;
+	if (language === "py") {
+		const provenance = pythonOutputStreamProvenance(code);
+		if (provenance.compromised || (provenance.sysShadowed && provenance.outputWrite)) {
+			targets.explicitMutation = true;
+			targets.unknown = true;
+			return;
+		}
 	}
 	let index = 0;
 	const recognizedPathMethodIndexes = new Set<number>();
