@@ -412,7 +412,11 @@ describe("ultragoal nudge guard", () => {
 			}),
 		).rejects.toThrow(/does not justify human_blocked/);
 
-		// A durable goal checkpoint clears the guard refusal; a genuine human-only blocker keeps the audited exit.
+		// A durable goal checkpoint that names the refusal event id and the alternative used clears it.
+		const refusal = (await readUltragoalLedger(cwd, TEST_SESSION_ID)).findLast(
+			event => event.event === "guard_refusal",
+		);
+		expect(refusal?.eventId).toBeTruthy();
 		const checkpointed = await runNativeUltragoalCommand(
 			[
 				"checkpoint",
@@ -422,6 +426,10 @@ describe("ultragoal nudge guard", () => {
 				"active",
 				"--evidence",
 				"continued with the workable alternative after the guard refusal",
+				"--resolved-guard-refusal-id",
+				String(refusal?.eventId),
+				"--guard-refusal-alternative",
+				"used the sanctioned CLI instead of the refused write",
 			],
 			cwd,
 		);
@@ -926,5 +934,120 @@ describe("ultragoal nudge guard", () => {
 		await getUltragoalStatus(cwd, TEST_SESSION_ID);
 		const ledger = await readUltragoalLedger(cwd, TEST_SESSION_ID);
 		expect(ledger.some(event => event.event === "nudge")).toBe(false);
+	});
+
+	it("an active checkpoint clears a guard refusal only by naming its event id and alternative", async () => {
+		const cwd = await tempDir();
+		process.env.GJC_SESSION_ID = TEST_SESSION_ID;
+		await setProjectBudget(cwd, 1);
+		await createUltragoalPlan({ cwd, brief: SINGLE_BRIEF });
+
+		let refusalMessage = "";
+		try {
+			await assertWorkflowMutationAllowed({
+				cwd,
+				sessionId: TEST_SESSION_ID,
+				tool: { name: "bash" } as never,
+				args: { command: "printf x > .gjc/state/test.json" },
+			});
+		} catch (error) {
+			refusalMessage = error instanceof Error ? error.message : String(error);
+		}
+		const ledgerAfterRefusal = await readUltragoalLedger(cwd, TEST_SESSION_ID);
+		const refusal = ledgerAfterRefusal.findLast(event => event.event === "guard_refusal");
+		expect(refusal?.eventId).toBeTruthy();
+		const refusalId = String(refusal?.eventId);
+		expect(refusalMessage).toContain("gjc ultragoal checkpoint");
+		expect(refusalMessage).toContain(`--resolved-guard-refusal-id ${refusalId}`);
+
+		// The nudge must name the exact clearing command with the refusal event id.
+		await expect(assertUltragoalPauseAllowed(cwd)).rejects.toThrow(
+			new RegExp(`try-harder nudge[\\s\\S]*--resolved-guard-refusal-id ${refusalId}`),
+		);
+
+		// Narrative text on an active checkpoint is not a structured resolution.
+		const narrative = await runNativeUltragoalCommand(
+			["checkpoint", "--goal-id", "G001", "--status", "active", "--evidence", "worked around the guard refusal"],
+			cwd,
+		);
+		expect(narrative.status).toBe(0);
+		await expect(
+			recordUltragoalBlockerClassification({
+				cwd,
+				classification: "human_blocked",
+				evidence: "The guard refused the write",
+			}),
+		).rejects.toThrow(/does not justify human_blocked/);
+
+		// Unknown event ids are rejected.
+		const unknown = await runNativeUltragoalCommand(
+			[
+				"checkpoint",
+				"--goal-id",
+				"G001",
+				"--status",
+				"active",
+				"--evidence",
+				"continued with the alternative",
+				"--resolved-guard-refusal-id",
+				"00000000-0000-0000-0000-000000000000",
+				"--guard-refusal-alternative",
+				"used the sanctioned CLI",
+			],
+			cwd,
+		);
+		expect(unknown.status).not.toBe(0);
+
+		// Naming the refusal id together with the alternative clears it and is recorded structurally.
+		const resolved = await runNativeUltragoalCommand(
+			[
+				"checkpoint",
+				"--goal-id",
+				"G001",
+				"--status",
+				"active",
+				"--evidence",
+				"continued with the alternative",
+				"--resolved-guard-refusal-id",
+				refusalId,
+				"--guard-refusal-alternative",
+				"used the sanctioned CLI",
+			],
+			cwd,
+		);
+		expect(resolved.status).toBe(0);
+		const ledgerAfterResolution = await readUltragoalLedger(cwd, TEST_SESSION_ID);
+		const checkpoint = ledgerAfterResolution.findLast(
+			event => event.event === "goal_checkpointed" && event.status === "active",
+		);
+		expect(checkpoint?.resolvedGuardRefusals).toEqual([
+			{ eventId: refusalId, alternative: "used the sanctioned CLI" },
+		]);
+		await expect(
+			recordUltragoalBlockerClassification({
+				cwd,
+				classification: "human_blocked",
+				evidence: "User must supply production credentials",
+			}),
+		).resolves.toMatchObject({ eventId: expect.any(String) });
+
+		// Re-naming an already-resolved refusal is rejected.
+		const alreadyResolved = await runNativeUltragoalCommand(
+			[
+				"checkpoint",
+				"--goal-id",
+				"G001",
+				"--status",
+				"active",
+				"--evidence",
+				"replayed resolution",
+				"--resolved-guard-refusal-id",
+				refusalId,
+				"--guard-refusal-alternative",
+				"used the sanctioned CLI",
+			],
+			cwd,
+		);
+		expect(alreadyResolved.status).not.toBe(0);
 	});
 });

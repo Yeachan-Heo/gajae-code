@@ -632,24 +632,68 @@ export const HUMAN_BLOCKED_ASK_RELEASED_EVENT = "human_blocked_ask_released";
 export const HUMAN_BLOCKED_ASK_ANSWERED_EVENT = "human_blocked_ask_answered";
 export const ULTRAGOAL_GUARD_REFUSAL_EVENT = "guard_refusal";
 
+export interface UltragoalGuardRefusalResolution {
+	eventId: string;
+	alternative: string;
+}
+
+function guardRefusalResolutions(raw: unknown): UltragoalGuardRefusalResolution[] {
+	if (!Array.isArray(raw)) return [];
+	const resolutions: UltragoalGuardRefusalResolution[] = [];
+	for (const entry of raw) {
+		if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
+		const record = entry as Record<string, unknown>;
+		const eventId = typeof record.eventId === "string" ? record.eventId.trim() : "";
+		const alternative = typeof record.alternative === "string" ? record.alternative.trim() : "";
+		if (!eventId || !alternative) continue;
+		resolutions.push({ eventId, alternative });
+	}
+	return resolutions;
+}
+
 /**
  * A guard refusal is runtime-owned evidence that a command has a workable
- * alternative and is resolvable. Only later durable goal progress (a
- * checkpoint) clears it; annotations, classifications, nudges, and critic
- * verdicts are not proof that the refused action was worked around.
+ * alternative and is resolvable. A complete checkpoint clears earlier
+ * refusals; an active checkpoint clears only the refusals it names by ledger
+ * event id together with the alternative that was used. Annotations,
+ * classifications, nudges, and critic verdicts never clear a refusal.
  */
 export function unresolvedUltragoalGuardRefusal(
 	ledger: readonly UltragoalLedgerEvent[],
 ): UltragoalLedgerEvent | undefined {
-	for (let index = ledger.length - 1; index >= 0; index--) {
-		const event = ledger[index];
+	const unresolved: Array<{ event: UltragoalLedgerEvent; eventId?: string }> = [];
+	for (const event of ledger) {
 		if (!event?.event) continue;
-		if (event.event === ULTRAGOAL_GUARD_REFUSAL_EVENT) return event;
-		if (event.event === "goal_checkpointed" && (event.status === "active" || event.status === "complete")) {
-			return undefined;
+		if (event.event === ULTRAGOAL_GUARD_REFUSAL_EVENT) {
+			unresolved.push({
+				event,
+				eventId: typeof event.eventId === "string" && event.eventId.length > 0 ? event.eventId : undefined,
+			});
+			continue;
+		}
+		if (event.event !== "goal_checkpointed") continue;
+		if (event.status === "complete") {
+			unresolved.length = 0;
+			continue;
+		}
+		if (event.status !== "active") continue;
+		for (const resolution of guardRefusalResolutions(event.resolvedGuardRefusals)) {
+			const index = unresolved.findIndex(item => item.eventId === resolution.eventId);
+			if (index >= 0) unresolved.splice(index, 1);
 		}
 	}
-	return undefined;
+	return unresolved.at(-1)?.event;
+}
+
+export function ultragoalGuardRefusalResolutionCommand(
+	refusal: UltragoalLedgerEvent | undefined,
+	fallbackGoalId = "G001",
+): string {
+	const refusalGoalId =
+		typeof refusal?.goalId === "string" && refusal.goalId.trim() ? refusal.goalId.trim() : fallbackGoalId;
+	const refusalEventId =
+		typeof refusal?.eventId === "string" && refusal.eventId.trim() ? refusal.eventId.trim() : "<refusal-event-id>";
+	return `gjc ultragoal checkpoint --goal-id ${refusalGoalId} --status active --evidence "<progress after using the workable alternative>" --resolved-guard-refusal-id ${refusalEventId} --guard-refusal-alternative "<the workable alternative you used>"`;
 }
 
 export async function recordUltragoalGuardRefusal(input: {
@@ -657,20 +701,26 @@ export async function recordUltragoalGuardRefusal(input: {
 	sessionId?: string | null;
 	tool: string;
 	reason?: string;
-}): Promise<void> {
+}): Promise<UltragoalLedgerEvent | undefined> {
 	const sessionId = input.sessionId?.trim() || process.env.GJC_SESSION_ID?.trim();
-	if (!sessionId) return;
+	if (!sessionId) return undefined;
 	const plan = await readUltragoalPlan(input.cwd, sessionId);
-	if (!plan || plan.supersededPlanSha256) return;
+	if (!plan || plan.supersededPlanSha256) return undefined;
+	const goalId =
+		plan.goals.find(goal => goal.status === "active")?.id ??
+		plan.goals.find(goal => goal.status === "pending")?.id ??
+		plan.goals[0]?.id;
 	const paths = getUltragoalPaths(input.cwd, sessionId);
+	let recorded: UltragoalLedgerEvent | undefined;
 	await withWorkflowStateLock(
 		paths.ledgerPath,
 		async () => {
-			await appendLedger(
+			recorded = await appendLedger(
 				input.cwd,
 				{
 					event: ULTRAGOAL_GUARD_REFUSAL_EVENT,
 					tool: input.tool,
+					...(goalId ? { goalId } : {}),
 					...(input.reason ? { reason: input.reason } : {}),
 					workableAlternative: true,
 				},
@@ -679,6 +729,7 @@ export async function recordUltragoalGuardRefusal(input: {
 		},
 		{ cwd: input.cwd },
 	);
+	return recorded;
 }
 
 interface HumanBlockedAskReceipt {
@@ -4283,6 +4334,76 @@ export interface UltragoalCheckpointInput {
 	status: UltragoalGoalStatus;
 	evidence: string;
 	qualityGateJson?: string;
+	resolvedGuardRefusals?: UltragoalGuardRefusalResolution[];
+}
+
+function resolvedGuardRefusalIds(ledger: readonly UltragoalLedgerEvent[]): Set<string> {
+	const unresolved = new Set<string>();
+	const resolved = new Set<string>();
+	for (const event of ledger) {
+		if (!event?.event) continue;
+		if (event.event === ULTRAGOAL_GUARD_REFUSAL_EVENT) {
+			if (typeof event.eventId === "string" && event.eventId.length > 0) unresolved.add(event.eventId);
+			continue;
+		}
+		if (event.event !== "goal_checkpointed") continue;
+		if (event.status === "complete") {
+			for (const eventId of unresolved) resolved.add(eventId);
+			unresolved.clear();
+			continue;
+		}
+		if (event.status !== "active") continue;
+		for (const resolution of guardRefusalResolutions(event.resolvedGuardRefusals)) {
+			if (unresolved.delete(resolution.eventId)) resolved.add(resolution.eventId);
+		}
+	}
+	return resolved;
+}
+
+function validateGuardRefusalResolutions(
+	input: readonly UltragoalGuardRefusalResolution[] | undefined,
+	status: UltragoalGoalStatus,
+	ledger: readonly UltragoalLedgerEvent[],
+): UltragoalGuardRefusalResolution[] {
+	if (!input || input.length === 0) return [];
+	if (status !== "active") {
+		throw new Error("Guard refusal resolutions are only valid on active goal checkpoints.");
+	}
+	const refusalIds = new Set<string>();
+	for (const event of ledger) {
+		if (event.event !== ULTRAGOAL_GUARD_REFUSAL_EVENT) continue;
+		if (typeof event.eventId === "string" && event.eventId.length > 0) refusalIds.add(event.eventId);
+	}
+	const resolvedIds = resolvedGuardRefusalIds(ledger);
+	const seen = new Set<string>();
+	const normalized: UltragoalGuardRefusalResolution[] = [];
+	for (const entry of input) {
+		const eventId = typeof entry?.eventId === "string" ? entry.eventId.trim() : "";
+		const alternative = typeof entry?.alternative === "string" ? entry.alternative.trim() : "";
+		if (!eventId) throw new Error("Active checkpoint guard refusal resolution requires a refusal event id.");
+		if (!alternative) {
+			throw new Error(`Active checkpoint refusal ${eventId} requires the workable alternative that was used.`);
+		}
+		if (seen.has(eventId)) throw new Error(`Duplicate guard refusal event id ${eventId} in one checkpoint.`);
+		if (!refusalIds.has(eventId)) {
+			throw new Error(`Unknown guard refusal event id ${eventId}; name an existing guard_refusal ledger event id.`);
+		}
+		if (resolvedIds.has(eventId)) {
+			throw new Error(`Guard refusal event ${eventId} is already resolved; record the current work instead.`);
+		}
+		seen.add(eventId);
+		normalized.push({ eventId, alternative });
+	}
+	return normalized;
+}
+
+function sameGuardRefusalResolutions(left: unknown, right: readonly UltragoalGuardRefusalResolution[]): boolean {
+	const normalizedLeft = guardRefusalResolutions(left);
+	if (normalizedLeft.length !== right.length) return false;
+	return normalizedLeft.every((entry, index) => {
+		const other = right[index];
+		return entry.eventId === other?.eventId && entry.alternative === other.alternative;
+	});
 }
 
 /**
@@ -4318,6 +4439,11 @@ async function checkpointUltragoalGoalForSession(
 	const evidence = input.evidence.trim();
 	if (!evidence) throw new Error("checkpoint evidence is required");
 	const ledgerBefore = await readUltragoalLedger(input.cwd);
+	const guardRefusalResolutions = validateGuardRefusalResolutions(
+		input.resolvedGuardRefusals,
+		input.status,
+		ledgerBefore,
+	);
 	const matchingIdempotentEvents = ledgerBefore.filter(
 		event =>
 			event.event === "goal_checkpointed" &&
@@ -4333,6 +4459,10 @@ async function checkpointUltragoalGoalForSession(
 	const matchingIdempotentEvent =
 		matchingIdempotentEvents.find(event => event.eventId === goal.completionVerification?.checkpointLedgerEventId) ??
 		matchingIdempotentEvents.at(-1);
+	const idempotentResolutionsMatch = sameGuardRefusalResolutions(
+		matchingIdempotentEvent?.resolvedGuardRefusals,
+		guardRefusalResolutions,
+	);
 	const batchMetadata = input.status === "complete" ? requireFreshValidationBatchMetadata(goal) : undefined;
 	if (batchMetadata && goal.completionVerification?.validationBatch) {
 		const receiptBatch = goal.completionVerification.validationBatch;
@@ -4389,6 +4519,7 @@ async function checkpointUltragoalGoalForSession(
 		goal.status === input.status &&
 		goal.evidence === evidence &&
 		matchingIdempotentEvent &&
+		idempotentResolutionsMatch &&
 		!staleCompleteReceiptReplay
 	) {
 		if (batchMetadata) {
@@ -4524,6 +4655,7 @@ async function checkpointUltragoalGoalForSession(
 			evidence,
 			qualityGateJson,
 			completionVerification: goal.completionVerification,
+			...(guardRefusalResolutions.length > 0 ? { resolvedGuardRefusals: guardRefusalResolutions } : {}),
 		});
 	});
 	return plan;
@@ -4543,6 +4675,7 @@ export async function checkpointAndContinueUltragoalGoal(input: {
 	status: UltragoalGoalStatus;
 	evidence: string;
 	qualityGateJson?: string;
+	resolvedGuardRefusals?: UltragoalGuardRefusalResolution[];
 	advanceNext?: boolean;
 	retryFailed?: boolean;
 }): Promise<UltragoalCheckpointContinuation> {
@@ -5068,7 +5201,7 @@ export async function recordUltragoalBlockerClassification(input: {
 				const refusal = unresolvedUltragoalGuardRefusal(ledger);
 				if (refusal) {
 					throw new Error(
-						`Guard refusal (${String(refusal.reason ?? "guarded mutation")}) has a workable alternative and is resolvable; it does not justify human_blocked. Use the alternative named in the refusal, then record a later active/complete \`gjc ultragoal checkpoint\` to clear this refusal before classifying any blocker.`,
+						`Guard refusal (${String(refusal.reason ?? "guarded mutation")}) has a workable alternative and is resolvable; it does not justify human_blocked. Use the alternative named in the refusal, then clear refusal ${String(refusal.eventId ?? "<unknown>")} with a complete checkpoint that passes the quality gate or this active checkpoint: ${ultragoalGuardRefusalResolutionCommand(refusal)}`,
 					);
 				}
 			}
@@ -5133,9 +5266,10 @@ export async function recordUltragoalCriticVerdict(input: {
 						"record-critic-verdict pause requires --classification-event-id to name the latest human_blocked classification",
 					);
 				}
-				if (input.verdict === "OKAY" && unresolvedUltragoalGuardRefusal(ledger)) {
+				const guardRefusal = input.verdict === "OKAY" ? unresolvedUltragoalGuardRefusal(ledger) : undefined;
+				if (guardRefusal) {
 					throw new Error(
-						"A GJC guard refusal has a workable alternative and is resolvable; it cannot back an OKAY pause critic verdict. Use the alternative named in the refusal, then record a later active/complete `gjc ultragoal checkpoint` first.",
+						`A GJC guard refusal has a workable alternative and is resolvable; it cannot back an OKAY pause critic verdict. Use the alternative named in the refusal, then clear refusal ${String(guardRefusal.eventId ?? "<unknown>")} with a complete checkpoint that passes the quality gate or this active checkpoint: ${ultragoalGuardRefusalResolutionCommand(guardRefusal)}`,
 					);
 				}
 			}
@@ -5606,6 +5740,8 @@ const FLAGS_WITH_VALUES = new Set([
 	"--status",
 	"--evidence",
 	"--quality-gate-json",
+	"--resolved-guard-refusal-id",
+	"--guard-refusal-alternative",
 	"--executor-qa-json",
 	"--executor-qa",
 	"--pr",
@@ -5674,15 +5810,24 @@ function renderUltragoalHelp(args: readonly string[]): string | null {
 			"      --status=<value>             pending|active|complete|failed|blocked|review_blocked|superseded",
 			"      --evidence=<value>           Completion or checkpoint evidence text",
 			"      --quality-gate-json=<value>  JSON string or path for complete checkpoints",
+			"      --resolved-guard-refusal-id=<id>  Active checkpoint: guard_refusal event id to clear (repeatable)",
+			"      --guard-refusal-alternative=<text> Workable alternative used for the paired refusal id (repeatable)",
 			"      --json                       Output a machine-readable receipt",
 			"",
 			"COMPLETE CHECKPOINT RECEIPTS",
 			"  --quality-gate-json must be an object with architectReview, executorQa, and iteration.",
 			"  executorQa.contractCoverage[] rows require an obligation field; description is not a substitute.",
 			"  Complete checkpoints validate the target durable goals.json record before writing a receipt.",
+			"  A complete checkpoint that passes the quality gate clears earlier guard refusals.",
+			"",
+			"GUARD REFUSALS",
+			"  An active checkpoint clears only the guard refusals it names by event id together with the alternative",
+			"  that was used. Plain evidence text never clears a refusal; unknown, already-resolved, or later ids are",
+			"  rejected. Pair each --resolved-guard-refusal-id with one --guard-refusal-alternative.",
 			"",
 			"EXAMPLES",
 			'  $ gjc ultragoal checkpoint --goal-id G001 --status blocked --evidence "waiting on review"',
+			'  $ gjc ultragoal checkpoint --goal-id G001 --status active --evidence "continued after using the alternative" --resolved-guard-refusal-id <refusal-event-id> --guard-refusal-alternative "used the sanctioned CLI"',
 			'  $ gjc ultragoal checkpoint --goal-id G001 --status complete --evidence "tests passed" --quality-gate-json ./quality-gate.json --json',
 			"",
 		].join("\n");
@@ -5715,7 +5860,7 @@ function renderUltragoalHelp(args: readonly string[]): string | null {
 			"  $ gjc ultragoal classify-blocker --classification <human_blocked|resolvable> --evidence <text> [FLAGS]",
 			"",
 			"FLAGS",
-			"      --classification=<value>     Required. human_blocked must be the latest blocker_classified event; pause also requires a later bound clean pause terminal critic OKAY verdict; resolvable never authorizes pause. A GJC guard refusal with a workable alternative is resolvable, not human_blocked",
+			"      --classification=<value>     Required. human_blocked must be the latest blocker_classified event; pause also requires a later bound clean pause terminal critic OKAY verdict; resolvable never authorizes pause. A GJC guard refusal with a workable alternative is resolvable, not human_blocked; clear it with an active checkpoint naming the refusal id and alternative, or a complete checkpoint that passes the quality gate",
 			"      --evidence=<value>           Required. Specific blocker evidence; must name the human-only dependency for human_blocked",
 			"      --goal-id=<value>            Optional durable .gjc/ultragoal goal id, e.g. G001",
 			"      --json                       Output a machine-readable receipt",
@@ -6262,12 +6407,24 @@ async function dispatchResolvedUltragoalCommand(
 				const goalId = flagValue(args, "--goal-id") ?? "";
 				const status = parseGoalStatus(flagValue(args, "--status"));
 				const evidence = flagValue(args, "--evidence") ?? "";
+				const refusalIds = flagValues(args, "--resolved-guard-refusal-id");
+				const refusalAlternatives = flagValues(args, "--guard-refusal-alternative");
+				if (refusalIds.length !== refusalAlternatives.length) {
+					return {
+						status: 1,
+						stderr: "checkpoint requires one --guard-refusal-alternative for each --resolved-guard-refusal-id.\n",
+					};
+				}
 				const result = await checkpointAndContinueUltragoalGoal({
 					cwd,
 					goalId,
 					status,
 					evidence,
 					qualityGateJson: flagValue(args, "--quality-gate-json"),
+					resolvedGuardRefusals: refusalIds.map((eventId, index) => ({
+						eventId,
+						alternative: refusalAlternatives[index] ?? "",
+					})),
 					advanceNext: status === "complete",
 				});
 				return {
