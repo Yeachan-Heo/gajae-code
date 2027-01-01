@@ -3613,9 +3613,10 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 	);
 	const streamRoots = streamAliases.size > 0 ? escapeList(streamAliases) : undefined;
 	const streamAliasSource = streamRoots ? `${escapeList(sysAliases)}|${streamRoots}` : escapeList(sysAliases);
-	const delattrStreamTarget = new RegExp(
-		`(?:^|[^\\w])delattr\\s*\\(\\s*(?:(?:${streamAliasSource})\\b|[A-Za-z_]\\w*\\s*\\.\\s*(?:stdout|stderr|write)\\b)`,
-	);
+	// Reflectively deleting from a stream only compromises provenance when the
+	// receiver is a proven `sys` or stream alias; an unrelated object with an
+	// attribute named `stdout`/`stderr`/`write` must not trigger the guard.
+	const delattrStreamTarget = new RegExp(`(?:^|[^\\w])delattr\\s*\\(\\s*(?:${streamAliasSource})\\b`);
 	// A `del` statement only compromises stream provenance when a deletion target
 	// root is a proven `sys` or stream alias. Deleting an unrelated object's
 	// `stdout` attribute (for example a `SimpleNamespace`) or an in-memory mapping

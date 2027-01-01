@@ -5013,6 +5013,39 @@ print(config)'`,
 		}
 	});
 
+	it("ignores delattr on an unrelated object whose attribute is named stdout", async () => {
+		const cwd = await makeTempRoot();
+		const readOnlyCode = [
+			"from types import SimpleNamespace",
+			"result = SimpleNamespace(stdout=SimpleNamespace(label=1))",
+			'delattr(result.stdout, "label")',
+			"print(result)",
+		].join("\n");
+		const command = `python3 -c '${readOnlyCode}'`;
+		const bashDecision = await decideBash(cwd, command);
+		expect({ command, blocked: bashDecision.blocked }).toEqual({ command, blocked: false });
+		const toolDecision = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("python"),
+			args: { code: readOnlyCode },
+		});
+		expect({ code: readOnlyCode, blocked: toolDecision.blocked }).toEqual({
+			code: readOnlyCode,
+			blocked: false,
+		});
+
+		// Proven sys/stream receivers stay fail-closed even through aliases.
+		for (const risky of [
+			`python3 -c 'import sys; delattr(sys, "stdout"); sys.stdout.write("x")'`,
+			`python3 -c 'import sys as s; delattr(s.stdout, "write"); s.stdout.write("x")'`,
+			`python3 -c 'from sys import stdout; delattr(stdout, "write"); print(stdout)'`,
+		]) {
+			const decision = await decideBash(cwd, risky);
+			expect({ command: risky, blocked: decision.blocked }).toEqual({ command: risky, blocked: true });
+		}
+	});
+
 	it("restricts Python deletion checks to proven sys and stream aliases", async () => {
 		const cwd = await makeTempRoot();
 		const readOnlyCode = [
