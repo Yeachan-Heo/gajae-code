@@ -2,6 +2,29 @@
 
 ## [Unreleased]
 
+## [0.24.4] - 2027-01-01
+
+### Fixed
+
+- Cursor-position markers are ignored when measuring visible width and truncating terminal text, so focused input lines no longer gain a spurious trailing ellipsis inside composed hub/detail frames.
+
+- Growing the terminal height on hosts that cannot pull archived rows now fills the viewport with the correct transcript rows instead of clipping an overlapping archived range to blank rows.
+
+- Keep rows archived during a Herdr height shrink in native history instead of repainting them into the viewport on regrowth, preventing duplicate native-history lines.
+
+- Inline Kitty images keep their visible rows and native-scrollback placement when a live viewport repaint cuts through an image whose anchor has scrolled above the viewport.
+
+- Temporary bottom UI such as selectors, dialogs, and autocomplete popups stay viewport-only while open and restore transcript rows cleanly when they close, including while output is streaming and across resize, scroll, transcript replacement, suspend, and stop.
+
+- Skip height-growth viewport fill on tmux hosts whose resize already pulls history rows, preventing archived rows from being repainted as duplicates after width reflow.
+- Flush rows displaced by temporary bottom chrome when stopping after the chrome was closed before its queued render ran.
+
+- Tool cards no longer leave trailing plain padding that wraps into blank continuation rows when the terminal narrows, and restoring height after a shrink keeps every transcript row once without a blank gap.
+
+- When a `TUI` that was never disposed is garbage-collected, its default tab-width listener is now removed too. Previously the listener stayed registered until the next tab-width change.
+
+- A `TUI` that is stopped but never disposed can now be garbage-collected. The default tab-width listener was created in the constructor's scope, which also captures `this`, so the module-level listener set kept every such instance alive.
+
 ## [0.24.3] - 2026-12-30
 
 ## [0.24.2] - 2026-12-30
