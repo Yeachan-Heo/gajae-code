@@ -385,12 +385,7 @@ function tryExtractEmbeddedUrlSelector(readPath: string): { path: string; sel?: 
 		const innerKind = urlSelectorChunkKind(innerSelector);
 		if (innerKind !== null && innerKind !== candidateKind) {
 			const peeledBase = basePath.slice(0, innerColonIndex);
-			const allowSchemeLessAuthorityPeel =
-				!URL_SCHEME_PREFIX_RE.test(readPath) && !isAfterUrlQueryOrFragment(readPath, innerColonIndex);
-			if (
-				(!baseValid || isInUrlPathname(readPath, innerColonIndex) || allowSchemeLessAuthorityPeel) &&
-				isReadableUrl(peeledBase)
-			) {
+			if ((!baseValid || isInUrlPathname(readPath, innerColonIndex)) && isReadableUrl(peeledBase)) {
 				basePath = peeledBase;
 				selector = `${innerSelector}:${candidateSelector}`;
 			}

@@ -67,7 +67,7 @@ URL selectors are parsed separately in `packages/coding-agent/src/tools/fetch.ts
    - `gjc read <path> --truncation head|last|both` passes the explicit direction through to the same tool payload.
 2. It tries URL handling first via `parseReadUrlTarget()` from `packages/coding-agent/src/tools/fetch.ts`.
    - Plain URL reads call `executeReadUrl()`.
-   - URL reads with line selectors load or refresh the URL cache with `loadReadUrlCacheEntry()` and paginate the cached text locally with `#buildInMemoryTextResult()`.
+   - URL reads with line selectors load or refresh the URL cache with `loadReadUrlCacheEntry()` and paginate the cached text locally with `#buildInMemoryTextResult()` for a single range or `#buildInMemoryMultiRangeResult()` for multi-range selectors.
 3. If not a web URL, it checks `session.internalRouter.canHandle(...)`.
    - Internal URLs are resolved with `internalRouter.resolve()`.
    - `agent://` query extraction (`/path` or `?q=`) bypasses pagination and returns the extracted content directly.
@@ -246,7 +246,7 @@ Notes: ...
 
 ---
 ```
-- URL truncation keeps the `URL:`/`Content-Type:`/`Method:` (and `Notes:`) preamble intact. `head` retains the historical whole-output byte accounting; explicit `last`/`both` apply the 300-line / 50 KiB cap to the body only and then reattach the preamble.
+- URL truncation keeps the `URL:`/`Content-Type:`/`Method:` (and `Notes:`) preamble intact for plain URL reads and non-bounded single-range reads. `head` retains the historical whole-output byte accounting; explicit `last`/`both` apply the 300-line / 50 KiB cap to the body only and then reattach the preamble. Bounded raw single-range selectors return only their selected lines, and URL multi-range selectors return only their selected blocks, without the preamble.
 - URL truncation metadata (`totalLines` / `totalBytes` and shown counts) describes the body window, not the preamble. The preamble offset is recorded when the output is built; artifact rehydration stores a separate wrapped-coordinate offset so delimiter text is never rediscovered from content.
 
 - `method` records the winning path (`json`, `feed`, `text`, `alternate-markdown`, `md-suffix`, `content-negotiation`, `image`, `markit`, `llms.txt`, `raw`, `raw-html`, etc.).

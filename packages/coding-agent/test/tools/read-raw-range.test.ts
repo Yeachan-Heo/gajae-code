@@ -336,6 +336,16 @@ describe("read raw line ranges", () => {
 			path: "https://example.com:8080",
 			raw: false,
 		});
+		expect(parseReadUrlTarget("www.example.com:8080:raw")).toEqual({
+			path: "www.example.com:8080",
+			raw: true,
+		});
+		expect(parseReadUrlTarget("www.example.com:7-8:raw")).toEqual({
+			path: "www.example.com",
+			raw: true,
+			offset: 7,
+			limit: 2,
+		});
 	});
 
 	it("redacts secrets before excerpting bounded raw output", async () => {
