@@ -1865,7 +1865,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		const budgetLines = receipt
 			? this.#receiptLines()
 			: options.resultByteCeiling === undefined
-				? DEFAULT_MAX_LINES
+				? boundedRaw
+					? Math.min(limit!, DEFAULT_MAX_LINES)
+					: DEFAULT_MAX_LINES
 				: boundedRaw
 					? limit!
 					: Number.MAX_SAFE_INTEGER;

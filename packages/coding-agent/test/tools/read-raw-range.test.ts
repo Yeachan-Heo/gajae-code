@@ -376,6 +376,14 @@ describe("read raw line ranges", () => {
 			expect(textOf(archiveLast)).toContain("Showing last");
 			expect(archiveLast.details?.truncation?.lastLinePartial).toBe(true);
 			expect(archiveLast.details?.meta?.truncation?.partialLine?.line).toBe(2);
+			const archiveBoth = await wrapped.execute("archive-huge-both-raw", {
+				path: `${archive}:docs/huge.txt:2-2:raw`,
+				truncation: "both",
+			});
+			expect(textOf(archiveBoth)).toContain("h".repeat(100));
+			expect(archiveBoth.details?.truncation?.firstLineExceedsLimit).toBe(true);
+			expect(archiveBoth.details?.truncation?.lastLinePartial).toBe(false);
+			expect(archiveBoth.details?.spillEligible).toBe(false);
 			const archiveNonRaw = await wrapped.execute("archive-huge-nonraw-multi", {
 				path: `${archive}:docs/huge.txt:2-2,4-4`,
 			});
@@ -877,6 +885,28 @@ describe("read raw line ranges", () => {
 			const multiInlineMeta = multiInline.details?.meta?.truncation;
 			expect(multiInlineMeta?.outputLines).toBeLessThanOrEqual(multiInlineSourceLines);
 			expect(multiInlineMeta?.shownRange?.end).toBe(multiInlineSourceLines);
+			expect(multiInlineMeta?.outputBytes).toBeLessThan(multiInlineMeta?.totalBytes ?? 0);
+			expect((multiInlineMeta?.totalBytes ?? 0) - (multiInlineMeta?.outputBytes ?? 0)).toBeGreaterThan(0);
+			const urlLargeBase = await new ReadTool(createSession(tmpDir)).execute("url-large-base", {
+				path: wideUrl,
+			});
+			const urlLargeBaseMeta = urlLargeBase.details?.meta?.truncation;
+			const urlInlineSettings = Settings.isolated({
+				"read.summarize.enabled": false,
+				"tools.maxInlineResultBytes": 1,
+				"tools.artifactHeadBytes": 0,
+			});
+			const urlInlineWrapped = wrapToolWithMetaNotice(new ReadTool(createSession(tmpDir, urlInlineSettings)));
+			const urlInline = await urlInlineWrapped.execute(
+				"url-large-inline-cap",
+				{ path: wideUrl },
+				undefined,
+				undefined,
+				createContext(urlInlineSettings, tmpDir),
+			);
+			const urlInlineMeta = urlInline.details?.meta?.truncation;
+			expect(urlLargeBaseMeta?.totalLines).toBeGreaterThan(0);
+			expect(urlInlineMeta?.totalLines).toBe(urlLargeBaseMeta?.totalLines);
 			const nonRawMulti = await wrapped.execute("url-multi-nonraw-cap", {
 				path: `${wideUrl}:7-106,108-108`,
 			});

@@ -1387,7 +1387,7 @@ function inlineExcerpt(
 	const retainedSourceLines = retainedSourceContent.length === 0 ? 0 : retainedSourceContent.split("\n").length;
 	const retainedSourceBytes = Buffer.byteLength(retainedSourceContent, "utf-8");
 	const outputLines = fullTextIsFenced ? retainedSourceLines : (truncated.outputLines ?? truncated.totalLines);
-	const outputBytes = truncated.outputBytes ?? truncated.totalBytes;
+	const outputBytes = fullTextIsFenced ? retainedSourceBytes : (truncated.outputBytes ?? truncated.totalBytes);
 
 	// If a prior truncation exists from spillLargeResultToArtifact (not from tool-owned window
 	// metadata like read with explicit ranges), preserve its totals instead of using the
@@ -1418,16 +1418,12 @@ function inlineExcerpt(
 	// Preserve prior totals when they exist (either from spill or tool-owned window).
 	// The backstop's truncated view has reduced totalLines/totalBytes that don't reflect
 	// the original full output or window.
-	const priorTotalLines = priorTruncation?.totalLines;
-	const priorTotalIsFenceInclusive =
-		fullTextIsFenced && (priorTruncation?.rangeBase === undefined || priorTruncation?.rangeBase === "rendered");
 	const realTotalLines =
-		priorTotalLines !== undefined
-			? priorTotalIsFenceInclusive
-				? Math.max(0, priorTotalLines - fenceOverheadLines)
-				: priorTotalLines
-			: Math.max(0, truncated.totalLines - fenceOverheadLines);
-	const realTotalBytes = priorTruncation?.totalBytes ?? truncated.totalBytes;
+		priorTruncation?.totalLines ??
+		(fullTextIsFenced ? Math.max(0, truncated.totalLines - fenceOverheadLines) : truncated.totalLines);
+	const realTotalBytes =
+		priorTruncation?.totalBytes ??
+		(fullTextIsFenced ? Buffer.byteLength(fullTextSource, "utf-8") : truncated.totalBytes);
 	const tailShownRange =
 		priorEnd !== undefined
 			? { start: Math.max(priorStart ?? 1, priorEnd - retainedSourceLines + 1), end: priorEnd }
