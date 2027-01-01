@@ -1045,6 +1045,9 @@ function appendOutputNotice(
 	const notice = formatOutputNotice(meta);
 	const cap = getSpillConfig(settings).maxInlineBytes;
 	const result = [...content];
+	const bodyOwnsFailure = meta.truncation?.artifactFailureNoticeOwner === "body";
+	const failureBound =
+		meta.truncation?.artifactFailureDiagnostic !== undefined || bodyOwnsFailure || bodyFailureNotice !== undefined;
 	let lastTextIndex = -1;
 	for (let i = result.length - 1; i >= 0; i--) {
 		if (result[i]?.type === "text") {
@@ -1055,6 +1058,10 @@ function appendOutputNotice(
 	if (lastTextIndex < 0) {
 		if (!notice) return { content: result, meta };
 		const pushed = notice.trim();
+		if (!failureBound) {
+			result.push({ type: "text", text: pushed });
+			return { content: result, meta };
+		}
 		const clipped =
 			cap > 0 && Buffer.byteLength(pushed, "utf-8") > cap ? truncateHeadBytes(pushed, Math.floor(cap)).text : pushed;
 		result.push({ type: "text", text: clipped });
@@ -1066,9 +1073,6 @@ function appendOutputNotice(
 		.map(block => block.text)
 		.join("\n");
 	const combinedBytes = Buffer.byteLength(composed, "utf-8") + Buffer.byteLength(notice, "utf-8");
-	const bodyOwnsFailure = meta.truncation?.artifactFailureNoticeOwner === "body";
-	const failureBound =
-		meta.truncation?.artifactFailureDiagnostic !== undefined || bodyOwnsFailure || bodyFailureNotice !== undefined;
 	if (!notice && !failureBound) return { content: result, meta };
 	if (cap <= 0 || combinedBytes <= cap) {
 		if (!notice) return { content: result, meta };
@@ -1086,13 +1090,14 @@ function appendOutputNotice(
 	}
 
 	const trustedTail = trustedFailureTail(composed, bodyFailureNotice, meta);
+	const rebuildMeta = (body: string): OutputMeta =>
+		meta.truncation ? clampTruncationMeta(meta, body) : synthesizeClampedTruncationMeta(meta, composed, body);
 	let currentMeta = meta;
 	let currentNotice = notice;
 	let clamped = clampFailurePayload(composed, currentNotice, cap, trustedTail);
+	let settled = false;
 	for (let pass = 0; pass < 4; pass++) {
-		const nextMeta = meta.truncation
-			? clampTruncationMeta(meta, clamped.body)
-			: synthesizeClampedTruncationMeta(meta, composed, clamped.body);
+		const nextMeta = rebuildMeta(clamped.body);
 		const nextNotice = formatOutputNotice(nextMeta);
 		const nextClamped = clampFailurePayload(composed, nextNotice, cap, trustedTail);
 		const stable =
@@ -1102,7 +1107,34 @@ function appendOutputNotice(
 		currentMeta = nextMeta;
 		currentNotice = nextNotice;
 		clamped = nextClamped;
-		if (stable) break;
+		if (stable) {
+			settled = true;
+			break;
+		}
+	}
+	if (!settled) {
+		let finalBody = clamped.body;
+		let finalMeta = rebuildMeta(finalBody);
+		let finalNotice = formatOutputNotice(finalMeta);
+		for (let pass = 0; pass < 8; pass++) {
+			if (Buffer.byteLength(finalBody, "utf-8") + Buffer.byteLength(finalNotice, "utf-8") <= cap) break;
+			const shrunk = clampFailurePayload(composed, finalNotice, cap, trustedTail);
+			if (shrunk.body === finalBody) break;
+			finalBody = shrunk.body;
+			finalMeta = rebuildMeta(finalBody);
+			finalNotice = formatOutputNotice(finalMeta);
+		}
+		const fits = Buffer.byteLength(finalBody, "utf-8") + Buffer.byteLength(finalNotice, "utf-8") <= cap;
+		clamped = fits
+			? {
+					body: finalBody,
+					text: finalNotice.length > 0 ? `${finalBody}${finalNotice}` : finalBody,
+					renderedNotice: finalNotice,
+				}
+			: clampFailurePayload(composed, finalNotice, cap, trustedTail);
+		if (clamped.body !== finalBody) finalMeta = rebuildMeta(clamped.body);
+		currentMeta = finalMeta;
+		currentNotice = finalNotice;
 	}
 	const computedNotice = formatOutputNotice(currentMeta);
 	if (clamped.renderedNotice !== computedNotice) {
