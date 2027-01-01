@@ -43,7 +43,7 @@ Validation in `parseLineRangeChunk()`:
 
 Selector parsing intentionally falls through for unrecognized trailing `:...`; archive and SQLite paths consume their own colon syntax.
 
-URL selectors are parsed separately in `packages/coding-agent/src/tools/fetch.ts` and support `:raw`, `:N`, `:A-B`, `:A+C`, comma-separated multi-range selectors, and compound `:range:raw` / `:raw:range` — no optional `L` prefix there. Trailing selector components win over literal colon-bearing URL path tails; percent-encode a literal colon path tail (for example `%3A1`) when it would otherwise parse as a selector.
+URL selectors are parsed separately in `packages/coding-agent/src/tools/fetch.ts` and support `:raw`, `:N`, `:A-B`, `:A+C`, comma-separated multi-range selectors, and compound `:range:raw` / `:raw:range` — no optional `L` prefix there. Trailing selector components win over literal colons in the URL path; percent-encode a literal colon path tail (for example `%3A1`) when it would otherwise parse as a selector. Colons in the URL authority, query, or fragment remain part of the URL and are never peeled as selectors.
 
 ## Outputs
 - Single-shot `AgentToolResult` built through `toolResult()` in `packages/coding-agent/src/tools/tool-result.ts`.
@@ -298,7 +298,7 @@ Notes: ...
   - render width `120`, column width `40`
   - single-row record payload `50 KiB` (the truncation notice is appended after it)
   - busy timeout `3000` ms
-- URL output caps are 300 lines / 50 KiB. For URL `last` / `both`, those caps describe body bytes/lines only; the preamble is always reattached. URL `head` keeps the historical whole-output accounting for byte-identical compatibility. SQLite row/schema/query/raw reads ignore `truncation` and use their own query/sample limits.
+- URL single-range and plain output caps are 300 lines / 50 KiB. URL multi-range selectors apply per-block caps matching line-range multi reads: `max(50 KiB, min(requested lines, 3000) * 512)` bytes. For URL `last` / `both`, single-range caps describe body bytes/lines only; the preamble is reattached for non-bounded reads, while bounded raw ranges return only the selected lines. URL `head` keeps the historical whole-output accounting for byte-identical compatibility. SQLite row/schema/query/raw reads ignore `truncation` and use their own query/sample limits.
 - Inline fetched URL images:
   - source bytes cap `20 MiB`
   - post-resize inline output cap `300 KiB`
@@ -321,7 +321,7 @@ Notes: ...
 
 ## Notes
 - `readSchema` examples include `https://example.com:L1-L40`, but URL selector parsing in `packages/coding-agent/src/tools/fetch.ts` does not accept `L` prefixes.
-- Raw reads omit line anchors to preserve verbatim content. Bounded raw ranges (`:A-B:raw`, `:raw:A-B`, `:A+C:raw`) use the explicit end exactly and add no leading/trailing context or continuation footer; this applies across local files, ACP buffers, archives, converted documents, notebooks, internal URLs, and web URLs, including multi-range selectors. Plain `:raw` and open-ended `:A-:raw` keep existing behavior.
+- Raw reads omit line anchors to preserve verbatim content. Bounded raw ranges (`:A-B:raw`, `:raw:A-B`, `:A+C:raw`) use the explicit end exactly and add no leading/trailing context or continuation footer (genuine byte/line caps still add a cap notice); this applies across local files, ACP buffers, archives, converted documents, notebooks, internal URLs, and web URLs, including multi-range selectors. Plain `:raw` and open-ended `:A-:raw` keep existing behavior.
 - Lines are LF-delimited and preserve CR bytes verbatim from CRLF input; bounded raw ranges follow the same line splitting as other reads.
 - `splitPathAndSel()` intentionally treats unknown trailing `:...` as part of the path so `archive.zip:inner/file` and `db.sqlite:table:key` still work.
 - `resolveReadPath()` contains macOS-specific filename fallbacks for screenshot timestamps, NFD Unicode normalization, and curly apostrophes.

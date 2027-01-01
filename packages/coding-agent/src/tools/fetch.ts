@@ -171,8 +171,9 @@ export function isReadableUrlPath(value: string): boolean {
 // `:2-4,10-12`, `:raw`, and compound `:range:raw` / `:raw:range`.
 // If a URL would otherwise look like `host:port`, add a trailing slash before the selector
 // (e.g. `https://example.com/:80` to read line 80 of the document at `https://example.com/`).
-// A trailing `:range:raw` / `:raw:range` wins over a literal colon-bearing URL path; encode
+// A trailing `:range:raw` / `:raw:range` wins over a literal colon in the URL path; encode
 // literal colon path tails (for example `%3A1`) when the path itself ends in `:<number>`.
+// Colons in the authority, query, or fragment are part of the URL and never peeled.
 const URL_LINE_RANGE_CHUNK_RE = /^(\d+)(?:([-+])(\d+))?$/;
 
 export interface UrlLineRange {
@@ -300,13 +301,17 @@ function isReadableUrl(value: string): boolean {
 	}
 }
 
-/** Colons inside a URL authority are host/port syntax, never selector boundaries. */
-function isAfterUrlAuthority(readPath: string, colonIndex: number): boolean {
+/** Colons in the authority, query, or fragment are URL syntax, never selector boundaries. */
+function isInUrlPathname(readPath: string, colonIndex: number): boolean {
 	const schemeEnd = readPath.indexOf("://");
 	const authorityStart = schemeEnd >= 0 ? schemeEnd + 3 : 0;
-	const terminator = readPath.slice(authorityStart).search(/[/?#]/);
-	const authorityEnd = terminator === -1 ? readPath.length : authorityStart + terminator;
-	return colonIndex > authorityEnd;
+	const pathStart = readPath.slice(authorityStart).search(/[/?#]/);
+	if (pathStart === -1) return false;
+	const authorityEnd = authorityStart + pathStart;
+	if (readPath[authorityEnd] !== "/") return false;
+	const pathnameEndOffset = readPath.slice(authorityEnd).search(/[?#]/);
+	const pathnameEnd = pathnameEndOffset === -1 ? readPath.length : authorityEnd + pathnameEndOffset;
+	return colonIndex > authorityEnd && colonIndex < pathnameEnd;
 }
 
 function tryExtractEmbeddedUrlSelector(readPath: string): { path: string; sel?: string } | null {
@@ -330,7 +335,7 @@ function tryExtractEmbeddedUrlSelector(readPath: string): { path: string; sel?: 
 		const innerKind = urlSelectorChunkKind(innerSelector);
 		if (innerKind !== null && innerKind !== candidateKind) {
 			const peeledBase = basePath.slice(0, innerColonIndex);
-			if ((!baseValid || isAfterUrlAuthority(readPath, innerColonIndex)) && isReadableUrl(peeledBase)) {
+			if ((!baseValid || isInUrlPathname(readPath, innerColonIndex)) && isReadableUrl(peeledBase)) {
 				basePath = peeledBase;
 				selector = `${innerSelector}:${candidateSelector}`;
 			}
