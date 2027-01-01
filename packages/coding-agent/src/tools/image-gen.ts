@@ -1682,9 +1682,12 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 			if (!settings) {
 				throw new Error("Image generation requires session settings to resolve the image model role.");
 			}
-			if (params.input?.length && settings.get("images.blockImages")) {
-				throw new Error("Input image uploads are disabled by images.blockImages.");
-			}
+			const assertInputImagesAllowed = (inputImageCount: number): void => {
+				if (inputImageCount > 0 && settings.get("images.blockImages")) {
+					throw new Error("Input image uploads are disabled by images.blockImages.");
+				}
+			};
+			assertInputImagesAllowed(params.input?.length ?? 0);
 			const apiKey = await findImageApiKey(ctx.modelRegistry, settings, {
 				sessionId: canonicalSessionId,
 				credentialSessionId: ctx.credentialSessionId,
@@ -1695,6 +1698,9 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 					"No image model configured. Set an image-capable model via /model (image role) to enable image generation.",
 				);
 			}
+			// Re-check after the credential lookup yields: images.blockImages may have
+			// been enabled while the role was resolving.
+			assertInputImagesAllowed(params.input?.length ?? 0);
 
 			const provider = apiKey.provider;
 			const model = apiKey.model.id;
@@ -1721,10 +1727,14 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 					resolvedImages.push(await resolveInputImage(input, cwd));
 				}
 			}
+			// Re-check after input-image resolution yields as well, then immediately before
+			// each provider dispatch below with no intervening asynchronous gap.
+			assertInputImagesAllowed(resolvedImages.length);
 
 			const requestSignal = ptree.combineSignals(signal, IMAGE_TIMEOUT);
 
 			if (provider === "openai" || provider === "openai-codex") {
+				assertInputImagesAllowed(resolvedImages.length);
 				const parsed = await generateOpenAIHostedImage(
 					apiKey.apiKey,
 					apiKey.model,
@@ -1781,6 +1791,7 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 					messages: [{ role: "user" as const, content: contentParts }],
 				};
 
+				assertInputImagesAllowed(resolvedImages.length);
 				const response = await fetchImageProvider(
 					"https://openrouter.ai/api/v1/chat/completions",
 					{
@@ -1855,6 +1866,7 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 					params.image_size,
 				);
 
+				assertInputImagesAllowed(resolvedImages.length);
 				const response = await fetchImageProvider(
 					ALIBABA_IMAGE_GENERATION_URL,
 					{
@@ -1947,6 +1959,7 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 				generationConfig,
 			};
 
+			assertInputImagesAllowed(resolvedImages.length);
 			const response = await fetchImageProvider(
 				`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
 				{

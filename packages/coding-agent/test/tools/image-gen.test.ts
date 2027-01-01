@@ -1628,6 +1628,58 @@ describe("generate_image input paths", () => {
 		expect(fetchSpy).not.toHaveBeenCalled();
 	});
 
+	it("rejects input images when images.blockImages is enabled during credential lookup", async () => {
+		const settingsState = { blockImages: false };
+		const credentialLookupStarted = Promise.withResolvers<void>();
+		const credentialLookupReleased = Promise.withResolvers<string>();
+		const getApiKey = async () => {
+			credentialLookupStarted.resolve();
+			return credentialLookupReleased.promise;
+		};
+		const getApiKeyForProvider = async () => {
+			credentialLookupStarted.resolve();
+			return credentialLookupReleased.promise;
+		};
+		const fetchSpy = vi.fn();
+		global.fetch = fetchSpy as unknown as typeof fetch;
+		const ctx = makeOpenRouterCtx();
+		ctx.modelRegistry = makeMockRegistry({ getApiKey, getApiKeyForProvider }, [OPENROUTER_MODEL]);
+		ctx.settings = {
+			getModelRole: (role: string) =>
+				role === "image" ? "openrouter/google/gemini-3-pro-image-preview" : undefined,
+			get: (key: string) => (key === "images.blockImages" ? settingsState.blockImages : undefined),
+		} as unknown as Settings;
+
+		let executionError: unknown;
+		const execution = imageGenTool
+			.execute(
+				"call-late-block",
+				{
+					subject: "a cat",
+					input: [{ data: Buffer.from("inline-png").toString("base64"), mime_type: "image/png" }],
+				},
+				undefined,
+				ctx,
+			)
+			.then(
+				() => undefined,
+				error => {
+					executionError = error;
+					return undefined;
+				},
+			);
+		const lookupStarted = await Promise.race([
+			credentialLookupStarted.promise.then(() => true),
+			Bun.sleep(1_000).then(() => false),
+		]);
+		settingsState.blockImages = true;
+		credentialLookupReleased.resolve("test-image-key");
+		await execution;
+		expect(lookupStarted).toBe(true);
+		expect(String(executionError)).toMatch(/images\.blockImages/);
+		expect(fetchSpy).not.toHaveBeenCalled();
+	});
+
 	it("allows text-only generation when images.blockImages is enabled", async () => {
 		const encoded = Buffer.from("inline-png").toString("base64");
 		mockOpenRouterResponse(`data:image/png;base64,${encoded}`);
