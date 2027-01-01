@@ -9,7 +9,7 @@ import { loadCapability } from "../discovery";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import type { Theme } from "../modes/theme/theme";
 import sshDescriptionBase from "../prompts/tools/ssh.md" with { type: "text" };
-import { escapePromptMetadata } from "../session/messages";
+import { escapePromptMetadata, escapeUntrustedContent } from "../session/messages";
 import type { SessionArtifactPublication } from "../session/session-manager";
 import {
 	awaitBoundedArtifactOperation,
@@ -161,8 +161,12 @@ function frameRemoteOutputWithin(
 	cap: number,
 	settings: Settings | undefined,
 	reserveBytes: number,
+	preservedPrefix = "",
 ): RemoteFrame {
-	const escapedRoom = Math.max(1, cap - UNTRUSTED_FENCE_OVERHEAD - reserveBytes);
+	const prefix = preservedPrefix && output.startsWith(preservedPrefix) ? preservedPrefix : "";
+	const bodyOutput = prefix ? output.slice(prefix.length) : output;
+	const prefixFrameBytes = prefix ? Buffer.byteLength(escapeUntrustedContent(prefix), "utf-8") : 0;
+	const escapedRoom = Math.max(1, cap - UNTRUSTED_FENCE_OVERHEAD - reserveBytes - prefixFrameBytes);
 	// Budget in remote-output bytes so framing and closer escaping cannot distort
 	// the source coordinates reported by truncation metadata.
 	let budget = Math.max(1, Math.floor((escapedRoom * CLOSER_RAW_BYTES) / CLOSER_ESCAPED_BYTES));
@@ -181,26 +185,26 @@ function frameRemoteOutputWithin(
 				maxHeadLines: tailLines,
 			};
 			return {
-				truncation: truncateMiddle(output, options),
-				windows: truncateMiddleWindows(output, options),
+				truncation: truncateMiddle(bodyOutput, options),
+				windows: truncateMiddleWindows(bodyOutput, options),
 			};
 		}
 		const options = { maxBytes, maxLines: tailLines };
 		return {
-			truncation: truncateTail(output, options),
-			windows: truncateMiddleWindows(output, { ...options, maxHeadBytes: 0, maxHeadLines: 0 }),
+			truncation: truncateTail(bodyOutput, options),
+			windows: truncateMiddleWindows(bodyOutput, { ...options, maxHeadBytes: 0, maxHeadLines: 0 }),
 		};
 	};
 	let { truncation, windows } = cutRemoteOutput(budget);
-	let excerpt = truncation.truncated ? truncation.content : output;
-	let text = wrapUntrustedContent(excerpt);
+	let excerpt = truncation.truncated ? truncation.content : bodyOutput;
+	let text = wrapUntrustedContent(`${prefix}${excerpt}`);
 	let textBytes = Buffer.byteLength(text, "utf-8");
 	while (textBytes > cap && budget > 1) {
 		const scaledBudget = Math.floor((budget * cap) / textBytes);
 		budget = Math.max(1, Math.min(budget - 1, scaledBudget));
 		({ truncation, windows } = cutRemoteOutput(budget));
-		excerpt = truncation.truncated ? truncation.content : output;
-		text = wrapUntrustedContent(excerpt);
+		excerpt = truncation.truncated ? truncation.content : bodyOutput;
+		text = wrapUntrustedContent(`${prefix}${excerpt}`);
 		textBytes = Buffer.byteLength(text, "utf-8");
 	}
 	if (text === wrapUntrustedContent(output)) return frameFullRemoteOutput(output);
@@ -212,7 +216,7 @@ function frameRemoteOutputWithin(
 		direction,
 		shrunk: true,
 		visibleLines: (windows.head?.lines ?? 0) + (windows.tail?.lines ?? 0),
-		visibleBytes: (windows.head?.bytes ?? 0) + (windows.tail?.bytes ?? 0),
+		visibleBytes: Buffer.byteLength(prefix, "utf-8") + (windows.head?.bytes ?? 0) + (windows.tail?.bytes ?? 0),
 	};
 }
 
@@ -223,6 +227,17 @@ function frameRemoteOutputWithin(
  */
 function frameShrunkRemoteOutput(output: string, settings: Settings | undefined): RemoteFrame {
 	return frameRemoteOutputWithin(output, inlineCapBytes(settings), settings, INLINE_MARKER_RESERVE);
+}
+
+/** Executor-generated notice line that must survive truncation of a cancelled output. */
+function cancelledRemotePrefix(output: string): string {
+	if (!output.startsWith("[")) return "";
+	const newline = output.indexOf("\n");
+	if (newline <= 0) return "";
+	const line = output.slice(0, newline + 1);
+	const trimmed = line.endsWith("\r\n") ? line.slice(0, -2) : line.slice(0, -1);
+	if (!trimmed.endsWith("]") || !/^\[(?:SSH:|Command aborted\b)/u.test(trimmed)) return "";
+	return line;
 }
 
 const MIN_FRAMED_EXCERPT_BYTES = UNTRUSTED_FENCE_OVERHEAD + 1;
@@ -243,6 +258,8 @@ interface SshErrorTextInput {
 	remote: string;
 	settings: Settings | undefined;
 	excerptFallback: string;
+	preservedHeadPrefix?: string;
+	droppedExcerptCancelText?: string;
 	fixedParts: Array<string | undefined>;
 	hasSavedArtifact: boolean;
 }
@@ -275,7 +292,7 @@ function composeSshErrorText(input: SshErrorTextInput): string {
 	let previousBudget = Number.NaN;
 	while (budget >= MIN_FRAMED_EXCERPT_BYTES && budget !== previousBudget) {
 		previousBudget = budget;
-		const frame = frameRemoteOutputWithin(input.remote, budget, input.settings, 0);
+		const frame = frameRemoteOutputWithin(input.remote, budget, input.settings, 0, input.preservedHeadPrefix ?? "");
 		if (!frame.shrunk || frame.visibleBytes <= 0) break;
 		const shownBytes = Math.min(totalBytes, frame.visibleBytes);
 		const nextOmission = omissionFor(shownBytes);
@@ -287,10 +304,11 @@ function composeSshErrorText(input: SshErrorTextInput): string {
 		budget = Math.min(budget - 1, nextBudget, budget - overshoot);
 	}
 
-	const withoutExcerpt = omissionFor(0);
-	const withOmission = joinSshErrorParts([withoutExcerpt, ...fixed]);
-	if (Buffer.byteLength(withOmission, "utf-8") <= byteCap) return withOmission;
-	return joinSshErrorParts(fixed);
+	const cancelled = input.droppedExcerptCancelText ? [input.droppedExcerptCancelText] : [];
+	const withoutExcerpt = joinSshErrorParts([omissionFor(0), ...cancelled, ...fixed]);
+	if (Buffer.byteLength(withoutExcerpt, "utf-8") <= byteCap) return withoutExcerpt;
+	const fallback = joinSshErrorParts([...cancelled, ...fixed]);
+	return fallback.length > 0 ? fallback : input.excerptFallback;
 }
 
 interface StoredRemoteOutput {
@@ -521,6 +539,7 @@ export class SshTool implements AgentTool<typeof sshSchema, SSHToolDetails> {
 		});
 
 		const remote = result.output ?? "";
+		const cancelPrefix = result.cancelled ? cancelledRemotePrefix(remote) : "";
 		const ownerIsCurrent = (): boolean => {
 			try {
 				assertOwner();
@@ -546,8 +565,18 @@ export class SshTool implements AgentTool<typeof sshSchema, SSHToolDetails> {
 			framed = undefined;
 		} else if (!exceedsInlineCap(remote, outputSettings)) {
 			framed = frameFullRemoteOutput(remote);
+		} else if (storedArtifactId) {
+			framed = cancelPrefix
+				? frameRemoteOutputWithin(
+						remote,
+						inlineCapBytes(outputSettings),
+						outputSettings,
+						INLINE_MARKER_RESERVE,
+						cancelPrefix,
+					)
+				: frameShrunkRemoteOutput(remote, outputSettings);
 		} else {
-			framed = storedArtifactId ? frameShrunkRemoteOutput(remote, outputSettings) : frameFullRemoteOutput(remote);
+			framed = frameFullRemoteOutput(remote);
 		}
 		// The artifact id stays in truncation metadata. A line after the closing
 		// fence makes the inline backstop drop the opening fence.
@@ -569,6 +598,8 @@ export class SshTool implements AgentTool<typeof sshSchema, SSHToolDetails> {
 					remote,
 					settings: outputSettings,
 					excerptFallback: "Command aborted",
+					preservedHeadPrefix: cancelPrefix,
+					droppedExcerptCancelText: cancelPrefix.trimEnd() || "Command aborted",
 					fixedParts: [storedNote.trim() || undefined, incompleteNote, artifactFailureNote, storedFailureNote],
 					hasSavedArtifact: storedArtifactId !== undefined,
 				}),

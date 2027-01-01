@@ -1182,7 +1182,9 @@ describe("ssh remote output trust boundary", () => {
 		{ name: "cancellation", exitCode: undefined, cancelled: true },
 	]) {
 		it(`ssh execute preserves ${outcome.name} without a stale publication reference after an owner change`, async () => {
-			const remote = overlongRemote("HEADMARKER", "TAILMARKER");
+			const cancelText = "Command aborted: stream closed";
+			const base = overlongRemote("HEADMARKER", "TAILMARKER");
+			const remote = outcome.cancelled ? `[${cancelText}]\n${base}` : base;
 			const publishArtifact = vi.fn(async () => "ssh-streamed");
 			const allocateOutputArtifact = vi.fn(async () => ({
 				id: "ssh-path",
@@ -1219,6 +1221,7 @@ describe("ssh remote output trust boundary", () => {
 			expectBoundedSshError(message, {
 				remote,
 				...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}),
+				...(outcome.cancelled ? { cancelText } : {}),
 				tailOnly: true,
 			});
 			expect(message).not.toContain("ssh-streamed");
@@ -1349,7 +1352,7 @@ describe("ssh remote output trust boundary", () => {
 		it(`ssh error stays within the inline cap with no storage configured after ${outcome.name}`, async () => {
 			const cancelText = "Command aborted: stream closed";
 			const base = overlongRemote("HEADMARKER", "TAILMARKER");
-			const remote = outcome.cancelled ? `${base}\n${cancelText}` : base;
+			const remote = outcome.cancelled ? `[${cancelText}]\n${base}` : base;
 			const session = {
 				settings: Settings.isolated({ "tools.artifactHeadBytes": 0 }),
 			} as unknown as ToolSession;
@@ -1383,7 +1386,7 @@ describe("ssh remote output trust boundary", () => {
 			it(`ssh error stays within the inline cap when a fallback save is ${scenario} after ${outcome.name}`, async () => {
 				const cancelText = "Command aborted: stream closed";
 				const base = overlongRemote("HEADMARKER", "TAILMARKER");
-				const remote = outcome.cancelled ? `${base}\n${cancelText}` : base;
+				const remote = outcome.cancelled ? `[${cancelText}]\n${base}` : base;
 				const failure =
 					scenario === "timed-out"
 						? "save timed out after 1000ms; no artifact reference is available"
@@ -1455,7 +1458,7 @@ describe("ssh remote output trust boundary", () => {
 	}
 
 	it("ssh error cuts multi-byte remote output without splitting a character", async () => {
-		const remote = `${("界").repeat(5000)}😀\n終端マーカー`;
+		const remote = `${("界").repeat(5000)}😀終端マーカー`;
 		const session = {
 			settings: Settings.isolated({ "tools.artifactHeadBytes": 0 }),
 		} as unknown as ToolSession;
@@ -1481,6 +1484,66 @@ describe("ssh remote output trust boundary", () => {
 		expect(message).not.toContain("�");
 		expect(Buffer.from(message, "utf-8").toString("utf-8")).toBe(message);
 		expect(message.endsWith("\n\nCommand exited with code 7")).toBe(true);
+	});
+
+	it("ssh error preserves an executor SSH timeout prefix at the head of a cut excerpt", async () => {
+		const notice = "[SSH: Command timed out after 1000ms]";
+		const remote = `${notice}\n${overlongRemote("HEADMARKER", "TAILMARKER")}`;
+		const session = {
+			settings: Settings.isolated({ "tools.artifactHeadBytes": 0 }),
+		} as unknown as ToolSession;
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async () => sshResult(remote, undefined, true);
+		const wrapped = wrapToolWithMetaNotice(tool(session));
+		const error = await settle(
+			wrapped.execute("ssh-timeout-prefix", { host: "box", command: "cat", timeout: 1 }),
+		).then(
+			() => {
+				throw new Error("expected ToolError");
+			},
+			(error: unknown) => error,
+		);
+		expect(error).toBeInstanceOf(ToolError);
+		const message = error instanceof Error ? error.message : String(error);
+		expectBoundedSshError(message, {
+			remote,
+			cancelText: notice,
+			tailOnly: true,
+		});
+	});
+
+	it("ssh error keeps cancel text and failure notices when the cap cannot fit them", async () => {
+		const notice = "[Command aborted: stream closed]";
+		const remote = `${notice}\n${overlongRemote("HEADMARKER", "TAILMARKER")}`;
+		const diagnostic = "x".repeat(1200);
+		const result: SSHResult = {
+			...truncatedRemoteResult(remote, 0),
+			exitCode: undefined,
+			cancelled: true,
+			artifactFailureDiagnostic: diagnostic,
+		};
+		const session = {
+			settings: Settings.isolated({ "tools.artifactHeadBytes": 0, "tools.maxInlineResultBytes": 1 }),
+		} as unknown as ToolSession;
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async () => result;
+		const wrapped = wrapToolWithMetaNotice(tool(session));
+		const error = await settle(
+			wrapped.execute("ssh-cancel-tiny-cap", { host: "box", command: "cat", timeout: 1 }),
+		).then(
+			() => {
+				throw new Error("expected ToolError");
+			},
+			(error: unknown) => error,
+		);
+		expect(error).toBeInstanceOf(ToolError);
+		const message = error instanceof Error ? error.message : String(error);
+		const incomplete = `SSH output is incomplete: retained ${result.outputBytes} of ${result.totalBytes} bytes; no complete output artifact is available; Artifact storage failed: ${diagnostic}`;
+		expect(message).toBe(`${notice}\n\n${incomplete}`);
+		expect(Buffer.byteLength(message, "utf-8")).toBeGreaterThan(1024);
+		expect(message).not.toContain("<untrusted-content>");
+		expect(message).not.toContain("TAILMARKER");
+		expect(message).not.toContain("artifact://");
 	});
 
 	it("ssh execute keeps a nonzero-exit message at exactly the inline cap unchanged", async () => {
@@ -1603,6 +1666,56 @@ describe("ssh remote output trust boundary", () => {
 			expect(message).toContain("SSH output excerpt truncated: retained");
 			expect(message).not.toContain("no artifact is available");
 			expect(message.endsWith("\n\nCommand exited with code 7")).toBe(true);
+			expect(message).not.toContain("HEADMARKER");
+			expect(message).toContain("TAILMARKER");
+		} finally {
+			write.mockRestore();
+		}
+	});
+
+	it("ssh error with a saved artifact preserves an executor cancel prefix after tail truncation", async () => {
+		const capKb = 4;
+		const cap = capKb * 1024;
+		const cancelNotice = "[Command aborted: stream closed]";
+		const remote = `${cancelNotice}\n${overlongRemote("HEADMARKER", "TAILMARKER")}`;
+		let allocations = 0;
+		const allocateOutputArtifact = vi.fn(async () => {
+			allocations += 1;
+			return allocations === 1
+				? { id: "ssh-pre", path: "ssh-pre.log" }
+				: { id: "ssh-fallback-cancel", path: "ssh-fallback-cancel.log" };
+		});
+		const settings = Settings.isolated({
+			"tools.artifactHeadBytes": 0,
+			"tools.maxInlineResultBytes": capKb,
+		});
+		const session = { settings, allocateOutputArtifact } as unknown as ToolSession;
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async () => sshResult(remote, undefined, true);
+		const writes: string[] = [];
+		const write = vi.spyOn(Bun, "write").mockImplementation(async (_path, data) => {
+			writes.push(String(data));
+			return writes[writes.length - 1]?.length ?? 0;
+		});
+		try {
+			const wrapped = wrapToolWithMetaNotice(tool(session));
+			const error = await settle(
+				wrapped.execute("ssh-saved-cancel-prefix", { host: "box", command: "cat", timeout: 1 }),
+			).then(
+				() => {
+					throw new Error("expected ToolError");
+				},
+				(error: unknown) => error,
+			);
+			expect(error).toBeInstanceOf(ToolError);
+			const message = error instanceof Error ? error.message : String(error);
+			expect(writes).toEqual([remote]);
+			expect(Buffer.byteLength(message, "utf-8")).toBeLessThanOrEqual(cap);
+			expect(message.startsWith("<untrusted-content>\n")).toBe(true);
+			expect(message).toContain("\n</untrusted-content>");
+			expect(message.match(/<\/untrusted-content>/gi)).toHaveLength(1);
+			expect(message).toContain(cancelNotice);
+			expect(message).toContain("Read artifact://ssh-fallback-cancel for full output");
 			expect(message).not.toContain("HEADMARKER");
 			expect(message).toContain("TAILMARKER");
 		} finally {
