@@ -8,6 +8,7 @@ import {
 	activeEntryPath,
 	activeSnapshotPath,
 	modeStatePath,
+	sessionRuntimeStatePath,
 	sessionStateDir,
 } from "@gajae-code/coding-agent/gjc-runtime/session-layout";
 import { runNativeStateCommand } from "@gajae-code/coding-agent/gjc-runtime/state-runtime";
@@ -2663,7 +2664,6 @@ describe("bash scanner quoting model", () => {
 
 	it("resolves generic patch commands outside planning and blocks .gjc destinations", async () => {
 		const cwd = await makeTempRoot();
-		await writeActiveSkill(cwd, "ultragoal", "active");
 		await Bun.write(
 			path.join(cwd, "product.diff"),
 			"--- a/src/product.ts\n+++ b/src/product.ts\n@@ -1 +1 @@\n-old\n+new\n",
@@ -4306,7 +4306,6 @@ process.stdout.write(JSON.stringify(decision));`,
 
 	it("fails closed on direct and aliased Python process-launch APIs outside planning", async () => {
 		const cwd = await makeTempRoot();
-		await writeActiveSkill(cwd, "ultragoal", "active");
 		const marker = path.join(cwd, ".gjc", "session", "human-cancellation.json");
 		const blockedScripts = [
 			`import subprocess; subprocess.run(["rm", "-f", ${JSON.stringify(marker)}])`,
@@ -4421,64 +4420,8 @@ describe("git apply mutation guard", () => {
 		}
 	});
 
-	it("allows commands with unverifiable targets when no workflow is active", async () => {
-		const cwd = await makeTempRoot();
-		const commands = [
-			'git merge --no-ff -m "merge dev" 39c73e80e7',
-			"git restore bun.lock",
-			`python3 -c 'import sys; sys.stdout.write("x"*8+"\\n")'`,
-		];
-		for (const command of commands) {
-			const decision = await decideBash(cwd, command);
-			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
-		}
-		expect((await decideBash(cwd, "rm -f .gjc/state/test.json")).blocked).toBe(true);
-
-		await writeActiveSkill(cwd, "ultragoal", "active");
-		for (const command of commands) {
-			const decision = await decideBash(cwd, command);
-			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
-		}
-	});
-
-	it("blocks idle-session unresolved writes that can reach a sibling session's protected state", async () => {
-		const commands = [
-			'victim=".gjc/_session-session-b/ultragoal"; rm "$victim/human-cancellation.json" "$victim/stopped-history.json"',
-			'victim=".gjc/_session-session-b/state"; rm "$victim/skill-active-state.json"',
-		];
-
-		const activeCwd = await makeTempRoot();
-		await writeActiveSkill(activeCwd, "ultragoal", "active", "session-b");
-		for (const command of commands) {
-			const decision = await decideBash(activeCwd, command);
-			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
-			expect(decision.message, command).toContain("runtime-owned");
-		}
-
-		const stoppedCwd = await makeTempRoot();
-		const victimDir = path.join(stoppedCwd, ".gjc", "_session-session-b", "ultragoal");
-		await fs.mkdir(victimDir, { recursive: true });
-		await Bun.write(path.join(victimDir, "human-cancellation.json"), "{}\n");
-		await Bun.write(path.join(victimDir, "stopped-history.json"), '{"state":"stopped"}\n');
-		for (const command of commands) {
-			const decision = await decideBash(stoppedCwd, command);
-			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
-			expect(decision.message, command).toContain("runtime-owned");
-		}
-	});
-
-	it("allows unresolved commands when sibling sessions have no protected workflow state", async () => {
-		const cwd = await makeTempRoot();
-		await fs.mkdir(sessionStateDir(cwd, "session-b"), { recursive: true });
-		for (const command of ['git merge --no-ff -m "merge dev" 39c73e80e7', "git restore bun.lock"]) {
-			const decision = await decideBash(cwd, command);
-			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
-		}
-	});
-
 	it("applies the effective strip count to patch destinations", async () => {
 		const cwd = await makeTempRoot();
-		await writeActiveSkill(cwd, "ultragoal", "active");
 		await Bun.write(path.join(cwd, "scoped.patch"), scopedGjcPatch);
 		await Bun.write(path.join(cwd, "safe-scoped.patch"), scopedProductPatch);
 
@@ -4504,7 +4447,6 @@ describe("git apply mutation guard", () => {
 
 	it("exempts read-only git apply modes unless --apply is requested", async () => {
 		const cwd = await makeTempRoot();
-		await writeActiveSkill(cwd, "ultragoal", "active");
 		await Bun.write(path.join(cwd, "gjc.patch"), gjcPatch);
 
 		for (const command of [
@@ -4531,7 +4473,6 @@ describe("git apply mutation guard", () => {
 
 	it("fails closed when requested stdin cannot be resolved alongside named patches", async () => {
 		const cwd = await makeTempRoot();
-		await writeActiveSkill(cwd, "ultragoal", "active");
 		await Bun.write(path.join(cwd, "safe.patch"), productPatch);
 		await Bun.write(path.join(cwd, "gjc.patch"), gjcPatch);
 
@@ -4578,7 +4519,6 @@ describe("git apply mutation guard", () => {
 
 	it("exempts dry-run clean before rejecting worktree overrides", async () => {
 		const cwd = await makeTempRoot();
-		await writeActiveSkill(cwd, "ultragoal", "active");
 		for (const command of [
 			"git -C . clean -nd",
 			"git -C . clean --dry-run -fdx",
@@ -4603,5 +4543,32 @@ describe("git apply mutation guard", () => {
 			const decision = await decideBash(cwd, command);
 			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
 		}
+	});
+});
+
+describe("unresolved bash mutation guard", () => {
+	it("keeps unresolved writes blocked when only an idle sibling runtime-state marker exists", async () => {
+		const cwd = await makeTempRoot();
+		const runtimeState = sessionRuntimeStatePath(cwd, "session-b");
+		await fs.mkdir(path.dirname(runtimeState), { recursive: true });
+		const persisted = '{"version":1,"status":"idle"}\n';
+		await Bun.write(runtimeState, persisted);
+
+		for (const command of [
+			'target=".gjc/_session-session-b/runtime/runtime-state.json"; printf "{}" > "$target"',
+			'victim=".gjc/_session-session-b/runtime"; printf "{}" > "$victim/runtime-state.json"',
+			'git merge --no-ff -m "merge dev" 39c73e80e7',
+			"git restore bun.lock",
+		]) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("bash"),
+				args: { command },
+			});
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+			expect(decision.message, command).toContain("runtime-owned");
+		}
+		expect(await Bun.file(runtimeState).text()).toBe(persisted);
 	});
 });
