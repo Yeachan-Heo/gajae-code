@@ -1218,7 +1218,12 @@ describe("Spotlight tool-result integration", () => {
 			expect(truncation?.maxBytes).toBeUndefined();
 			expect(truncation?.outputBytes).toBe(Buffer.byteLength(body, "utf-8"));
 			expect(truncation?.outputLines).toBe(body.length === 0 ? 0 : body.split("\n").length);
-			expect(truncation?.totalBytes).toBe(Buffer.byteLength(input, "utf-8"));
+			expect(truncation?.outputLines).toBeLessThanOrEqual(truncation?.totalLines ?? 0);
+			expect(truncation?.outputBytes).toBeLessThanOrEqual(truncation?.totalBytes ?? 0);
+			expect(truncation?.totalBytes).toBe(
+				Buffer.byteLength(input, "utf-8") +
+					Buffer.byteLength("\n\nArtifact storage failed: no artifact reference is available", "utf-8"),
+			);
 			expect(formatOutputNotice(result.details?.meta)).toContain("rendered output after truncation");
 			expect(captureCalls).toBeGreaterThanOrEqual(2);
 			expect(save).not.toHaveBeenCalled();
@@ -2362,6 +2367,8 @@ describe("Spotlight security and route regressions", () => {
 							expect(truncation).toBeDefined();
 							expect(truncation?.rangeBase).toBe("rendered");
 							expect(truncation?.shownRange).toBeUndefined();
+							expect(truncation?.outputLines).toBeLessThanOrEqual(truncation?.totalLines ?? 0);
+							expect(truncation?.outputBytes).toBeLessThanOrEqual(truncation?.totalBytes ?? 0);
 							expect(formatOutputNotice(result.details?.meta)).toContain("rendered output after truncation");
 						}
 						expect(text).not.toContain("artifact://");

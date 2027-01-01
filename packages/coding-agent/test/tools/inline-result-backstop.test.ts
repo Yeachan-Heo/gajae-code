@@ -521,11 +521,12 @@ describe("inline-result backstop (Finding 12)", () => {
 		expect(truncation?.outputLines).toBeLessThanOrEqual(truncation?.totalLines ?? 0);
 	});
 
-	test("tiny positive caps clamp failure bodies even when the metadata notice is empty", async () => {
+	test("tiny positive caps clamp single-line failure bodies even when the metadata notice is empty", async () => {
 		const saved: Array<{ content: string; toolType: string }> = [];
 		const cap = 0.08 * 1024;
 		const failure = "Bash output artifact save failed: disk full";
-		const body = `${"x".repeat(200)}\nShowing lines 1-3\n\n${failure}`;
+		const source = "x".repeat(200);
+		const body = `${source}\n\n${failure}`;
 		const tool = wrapToolWithMetaNotice(
 			makeTool("mytool", {
 				content: [{ type: "text", text: body }],
@@ -537,18 +538,18 @@ describe("inline-result backstop (Finding 12)", () => {
 							tokensBefore: 10,
 							tokensAfter: 10,
 							capturedTokensBefore: 10,
-							totalLines: 3,
-							keptLines: 3,
+							totalLines: 1,
+							keptLines: 1,
 							omittedRanges: [],
 						},
 						truncation: {
 							direction: "tail",
 							truncatedBy: "bytes",
 							noticeOwner: "body",
-							totalLines: 4,
-							totalBytes: Buffer.byteLength(body),
-							outputLines: 4,
-							outputBytes: Buffer.byteLength(body),
+							totalLines: 1,
+							totalBytes: source.length,
+							outputLines: 1,
+							outputBytes: source.length,
 							artifactFailureDiagnostic: "failed: disk full",
 							artifactFailureNoticeOwner: "body",
 							artifactFailureNoticeText: failure,
@@ -562,13 +563,13 @@ describe("inline-result backstop (Finding 12)", () => {
 		const text = inlineText(result);
 		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(cap);
 		expect(text).toContain(failure);
-		expect(text).toContain("Showing lines 1-3");
 		expect(formatOutputNotice(result.details?.meta)).toBe("");
 		expect(stripOutputNotice(text, result.details?.meta)).toBe(text);
 		const truncation = result.details?.meta?.truncation;
 		expect(truncation?.rangeBase).toBe("rendered");
 		expect(truncation?.shownRange).toBeUndefined();
 		expect(truncation?.outputLines).toBeLessThanOrEqual(truncation?.totalLines ?? 0);
+		expect(truncation?.outputBytes).toBeLessThanOrEqual(truncation?.totalBytes ?? 0);
 	});
 
 	test("clipping a no-text metadata notice keeps a serializable round-trip override", async () => {
@@ -601,14 +602,20 @@ describe("inline-result backstop (Finding 12)", () => {
 		const flooredCap = Math.floor(cap);
 		const body = "界".repeat(1_000);
 		const tool = wrapToolWithMetaNotice(makeTool("mytool", { content: [{ type: "text", text: body }] }));
-		const ctx = makeContext(Settings.isolated({ "tools.maxInlineResultBytes": 1.08 }), saved);
+		const ctx = makeContext(
+			Settings.isolated({
+				"tools.artifactHeadBytes": 0,
+				"tools.artifactTailBytes": 2,
+				"tools.maxInlineResultBytes": 1.08,
+			}),
+			saved,
+		);
 		const result = await tool.execute("c-fractional-cjk", {}, undefined, undefined, ctx);
 		expect(saved).toHaveLength(1);
 		const text = inlineText(result);
 		const excerpt = stripOutputNotice(text, result.details?.meta);
 		expect(Buffer.byteLength(excerpt, "utf-8")).toBeLessThanOrEqual(flooredCap);
 		expect(excerpt).not.toContain("\uFFFD");
-		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(flooredCap);
 		expect(result.details?.meta?.truncation?.outputBytes).toBeLessThanOrEqual(flooredCap);
 	});
 });

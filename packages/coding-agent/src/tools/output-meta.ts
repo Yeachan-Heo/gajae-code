@@ -968,8 +968,8 @@ function clampTruncationMeta(meta: OutputMeta, bodyText: string): OutputMeta {
 		direction: "tail",
 		rangeBase: "rendered",
 		truncatedBy: "bytes",
-		totalLines: truncation.totalLines,
-		totalBytes: truncation.totalBytes,
+		totalLines: Math.max(truncation.totalLines, outputLines),
+		totalBytes: Math.max(truncation.totalBytes, outputBytes),
 		outputLines,
 		outputBytes,
 		maxBytes: undefined,
@@ -996,8 +996,8 @@ function synthesizeClampedTruncationMeta(meta: OutputMeta, originalBody: string,
 		direction: "tail",
 		rangeBase: "rendered",
 		truncatedBy: "bytes",
-		totalLines,
-		totalBytes,
+		totalLines: Math.max(totalLines, outputLines),
+		totalBytes: Math.max(totalBytes, outputBytes),
 		outputLines,
 		outputBytes,
 	};
@@ -1903,9 +1903,16 @@ async function publishMaskedSpotlightArtifact(
 	return { failure: "no artifact reference is available" };
 }
 
-function spotlightFailureMeta(meta: OutputMeta | undefined, originalText: string, outputText: string): OutputMeta {
+function spotlightFailureMeta(
+	meta: OutputMeta | undefined,
+	originalText: string,
+	outputText: string,
+	suffix: string,
+): OutputMeta {
 	const outputBytes = Buffer.byteLength(outputText, "utf-8");
 	const outputLines = outputText.length === 0 ? 0 : countNewlineCharacters(outputText) + 1;
+	const suffixBytes = Buffer.byteLength(suffix, "utf-8");
+	const suffixLines = suffix.length === 0 ? 0 : countNewlineCharacters(suffix) + (originalText.length === 0 ? 1 : 0);
 	const { noticeOverride: _noticeOverride, ...baseMeta } = meta ?? {};
 	if (meta?.truncation) {
 		const prior = meta.truncation;
@@ -1916,8 +1923,8 @@ function spotlightFailureMeta(meta: OutputMeta | undefined, originalText: string
 				rangeBase: "rendered",
 				truncatedBy: "bytes",
 				...(prior.noticeOwner !== undefined ? { noticeOwner: prior.noticeOwner } : {}),
-				totalLines: prior.totalLines,
-				totalBytes: prior.totalBytes,
+				totalLines: Math.max(prior.totalLines + suffixLines, outputLines),
+				totalBytes: Math.max(prior.totalBytes + suffixBytes, outputBytes),
 				outputLines,
 				outputBytes,
 				...(prior.artifactId !== undefined ? { artifactId: prior.artifactId } : {}),
@@ -1939,8 +1946,9 @@ function spotlightFailureMeta(meta: OutputMeta | undefined, originalText: string
 			},
 		};
 	}
-	const totalBytes = Buffer.byteLength(originalText, "utf-8");
-	const totalLines = originalText.length === 0 ? 0 : countNewlineCharacters(originalText) + 1;
+	const fullText = `${originalText}${suffix}`;
+	const totalBytes = Math.max(Buffer.byteLength(fullText, "utf-8"), outputBytes);
+	const totalLines = Math.max(fullText.length === 0 ? 0 : countNewlineCharacters(fullText) + 1, outputLines);
 	return {
 		...baseMeta,
 		truncation: {
@@ -1984,7 +1992,7 @@ function appendSpotlightArtifactFailure(
 				details?.meta && typeof details.meta === "object" ? (details.meta as OutputMeta) : undefined;
 			if (appended.body === block.text) {
 				if (existingMeta?.truncation !== undefined) {
-					const meta = spotlightFailureMeta(existingMeta, block.text, appended.text);
+					const meta = spotlightFailureMeta(existingMeta, block.text, appended.text, suffix);
 					return markNotice({ ...result, content, details: { ...(details ?? {}), meta } }, renderedNotice);
 				}
 				if (existingMeta?.noticeOverride !== undefined) {
@@ -1993,7 +2001,7 @@ function appendSpotlightArtifactFailure(
 				}
 				return markNotice({ ...result, content }, renderedNotice);
 			}
-			const meta = spotlightFailureMeta(existingMeta, block.text, appended.text);
+			const meta = spotlightFailureMeta(existingMeta, block.text, appended.text, suffix);
 			return markNotice({ ...result, content, details: { ...(details ?? {}), meta } }, renderedNotice);
 		}
 	}
