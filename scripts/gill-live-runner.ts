@@ -135,11 +135,25 @@ const ARM_SETTINGS = {
 		exhaustiveEnabled: true,
 		decisionEnabled: true,
 	},
+	"read-search-only": {
+		enabled: true,
+		previewEnabled: true,
+		exactPreviewNoticeEnabled: false,
+		firstRequestPreviewEnabled: false,
+		lossyPreviewEnabled: false,
+		guardsEnabled: true,
+		exhaustiveEnabled: true,
+		decisionEnabled: false,
+	},
 } as const satisfies Record<string, ArmSettings>;
 
 type Arm = keyof typeof ARM_SETTINGS;
 const DEFAULT_ARMS: readonly Arm[] = ["off", "on"];
 const ARM_NAMES = Object.keys(ARM_SETTINGS) as Arm[];
+// Comparison-only tool restriction: never part of the default arms or gate rows.
+const ARM_TOOL_FILTERS: Partial<Record<Arm, readonly string[]>> = {
+	"read-search-only": ["read", "search"],
+};
 
 interface RunnerOptions {
 	readonly model: string;
@@ -1263,6 +1277,7 @@ async function spawnGjcRun(args: {
 	sessionDir: string;
 }): Promise<RawRunResult> {
 	const { options, scenario, arm, agentDir, projectDir, sessionDir } = args;
+	const toolFilter = ARM_TOOL_FILTERS[arm];
 	const command = [
 		process.execPath,
 		CLI_ENTRY,
@@ -1274,6 +1289,7 @@ async function spawnGjcRun(args: {
 		"--no-mcp",
 		"--no-lsp",
 		"--no-title",
+		...(toolFilter ? ["--tools", toolFilter.join(",")] : []),
 		...scenario.prompts,
 	];
 	const env = {
@@ -1493,13 +1509,20 @@ export function buildMarkdown(state: ResultsState): string {
 	lines.push(`- Invalid attempts retried: ${state.invalidAttempts.length}`);
 	lines.push("");
 	lines.push("#### Arm settings");
-	lines.push("| Arm | gill.enabled | gill.preview.enabled | gill.preview.notice.enabled | gill.preview.firstRequest.enabled | gill.preview.lossy | gill.guards.enabled | gill.exhaustive.enabled | gill.decision.enabled |");
-	lines.push("| --- | --- | --- | --- | --- | --- | --- | --- | --- |");
+	lines.push("| Arm | Requested tools | gill.enabled | gill.preview.enabled | gill.preview.notice.enabled | gill.preview.firstRequest.enabled | gill.preview.lossy | gill.guards.enabled | gill.exhaustive.enabled | gill.decision.enabled |");
+	lines.push("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
 	for (const arm of state.arms) {
 		const settings: ArmSettings = ARM_SETTINGS[arm];
 		const show = (value: boolean | undefined) => (value === undefined ? "unchanged" : value ? "true" : "false");
+		const tools = ARM_TOOL_FILTERS[arm];
 		lines.push(
-			`| ${arm} | ${settings.enabled ? "true" : "false"} | ${show(settings.previewEnabled)} | ${show(settings.exactPreviewNoticeEnabled)} | ${show(settings.firstRequestPreviewEnabled)} | ${show(settings.lossyPreviewEnabled)} | ${show(settings.guardsEnabled)} | ${show(settings.exhaustiveEnabled)} | ${show(settings.decisionEnabled)} |`,
+			`| ${arm} | ${tools ? tools.join(", ") : "default"} | ${settings.enabled ? "true" : "false"} | ${show(settings.previewEnabled)} | ${show(settings.exactPreviewNoticeEnabled)} | ${show(settings.firstRequestPreviewEnabled)} | ${show(settings.lossyPreviewEnabled)} | ${show(settings.guardsEnabled)} | ${show(settings.exhaustiveEnabled)} | ${show(settings.decisionEnabled)} |`,
+		);
+	}
+	const toolRestrictedArms = state.arms.filter(arm => ARM_TOOL_FILTERS[arm] !== undefined);
+	if (toolRestrictedArms.length > 0) {
+		lines.push(
+			`- Comparison-only arm(s): ${toolRestrictedArms.map(arm => `\`${arm}\` (${ARM_TOOL_FILTERS[arm]!.join(", ")})`).join(", ")} pass --tools with only the listed built-in requests (the CLI may auto-add companion tools); not default and excluded from OFF/ON gates.`,
 		);
 	}
 	lines.push("");

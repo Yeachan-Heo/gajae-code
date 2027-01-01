@@ -390,7 +390,8 @@ the fixed scenarios (fresh temp projects/sessions, sequential alternating 3
 runs/arm, provider/login invalid retries, token cap, resume, ON-only ablation
 arm profiles through `--arms` including the preview-notice and first-request
 arms in both start orders, local `--records-out`, and paste-ready Markdown
-with gate statuses). A read/search-only arm is for comparison only. See
+with gate statuses). The explicit `read-search-only` comparison arm passes
+`--tools read,search` and is never default or part of OFF/ON gates. See
 `scripts/gill-scenarios/README.md` for exact arm settings, login methods, and
 local records export. `scripts/export-gill-records.ts` exports
 stage/reason/tokens-before-after/ordinary-follow-up-reads/artifact-reopen

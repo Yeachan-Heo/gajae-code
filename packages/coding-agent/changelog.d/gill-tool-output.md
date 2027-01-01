@@ -5,6 +5,7 @@
 - Return exact computed ordered rows and count from a bare `read` when the request names one source and explicitly asks to list all or count lines containing one literal; matching is plain substring, preserves duplicates/numeric fields/CRLF/UTF-8, rejects empty literals, and falls back on imprecise/multi-source/redaction failures.
 - Add an off-by-default `gill.preview.firstRequest.enabled` switch that attaches a versioned, masked, untrusted exact log preview before the first model request when a read-only question explicitly names exactly one authorized `.log` path; it uses the normal read permission/masking path, prefetches no unnamed path, skips multi-file/edit/enumerative/exhaustive/prior-turn/denied requests, and reuses cached previews only while file version, policy, and scope match without changing tool schemas. The next real bare read is deduplicated once while file version, policy, and scope still match; explicit ranges, full ranges, `:raw`, explicit truncation, changed files, policy/scope changes, and denied reads use the normal read path.
 - The live comparison runner now reports both per-task summed runs and per-task medians for total, cached, and uncached input tokens alongside every-run rows, without changing gate thresholds.
+- Add an explicit comparison-only `read-search-only` live-runner arm that passes `--tools read,search`; it is never in the default arms and does not satisfy OFF/ON gate rows.
 
 ### Fixed
 

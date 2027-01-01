@@ -174,6 +174,17 @@ config or turn it off in `/settings` → **Tools**.
 | `on-no-features` | same as `on`, except preview, guards and exhaustive are all `false` |
 | `on-lossy` | same as `on`, except `preview.lossy: true` |
 | `on-decision` | same as `on`, except `decision.enabled: true` (requires existing provider auth in the agent dir) |
+| `read-search-only` | comparison-only arm with the same `gill.*` settings as `on`; passes `--tools read,search` to request only read/search built-ins (the CLI may auto-add companion tools such as `ast_grep`). Never part of the default `off,on` arms or OFF/ON gate rows |
+
+The `read-search-only` arm is for comparison only; it is never selected by
+default and cannot satisfy OFF/ON gate rows because it is not `off` or `on`:
+
+```sh
+bun scripts/gill-live-runner.ts \
+  --model openai/<approved-model> --api-key-env OPENAI_API_KEY \
+  --arms on,read-search-only \
+  --results artifacts/gill-live/read-search.json
+```
 
 For an ON-only ablation, pass only ON profiles so every arm has Gill enabled
 and only the intended switch differs:

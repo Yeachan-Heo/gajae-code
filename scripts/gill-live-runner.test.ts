@@ -56,14 +56,23 @@ function sseAnswer(text: string): Response {
 
 function startFakeModelServer(
 	options: { failFirstAuth?: boolean } = {},
-): { url: string; count: () => number; requests: () => number } {
+): { url: string; count: () => number; requests: () => number; tools: () => string[] } {
 	let requests = 0;
+	let lastTools: string[] = [];
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
 		async fetch(request) {
 			if (new URL(request.url).pathname.endsWith("/chat/completions")) {
-				await request.text();
+				const body = await request.text();
+				try {
+					const parsed = JSON.parse(body) as { tools?: Array<{ name?: string; function?: { name?: string } }> };
+					lastTools = (parsed.tools ?? [])
+						.map(tool => tool.function?.name ?? tool.name)
+						.filter((name): name is string => typeof name === "string");
+				} catch {
+					lastTools = [];
+				}
 				requests++;
 				if (options.failFirstAuth && requests === 1) {
 					return new Response(
@@ -81,6 +90,7 @@ function startFakeModelServer(
 		url: `http://127.0.0.1:${server.port}`,
 		count: () => requests,
 		requests: () => requests,
+		tools: () => lastTools,
 	};
 }
 
@@ -174,6 +184,7 @@ describe("Gill live runner fake-server harness", () => {
 		expect(markdown).toContain("#### Per-task summed runs");
 		expect(markdown).toContain("| 12 | off | 1 (1) | 120 | 0 | 120 |");
 		expect(markdown).toContain("| 12 | on | 1 (1) | 120 | 0 | 120 |");
+		expect(markdown).not.toContain("read-search-only");
 		expect(markdown).toContain("*[repo owner's gaebal-gajae (clawdbot) 🦞]*");
 		expect(result.stdout).toContain("#### Every run");
 		expect(markdown).not.toContain(os.homedir());
@@ -228,6 +239,44 @@ describe("Gill live runner fake-server harness", () => {
 				expect(record).toHaveProperty("followUpReads");
 			}
 		}
+	}, 60_000);
+
+	test("read/search-only comparison arm is explicit, not default, and restricts advertised tools", async () => {
+		const server = startFakeModelServer();
+		const agent = await makeAgentDir(server.url);
+		const root = await tempRoot("gill-live-runner-read-search-");
+		const resultsPath = path.join(root, "results.json");
+		const result = await runRunner([
+			"--model",
+			"fake/test-model",
+			"--agent-dir",
+			agent.dir,
+			"--scenario",
+			"12",
+			"--smoke",
+			"--arms",
+			"read-search-only",
+			"--results",
+			resultsPath,
+		]);
+		expect({ exitCode: result.exitCode, stderr: result.stderr }).toMatchObject({ exitCode: 0 });
+		const state = JSON.parse(await Bun.file(resultsPath).text()) as {
+			arms: string[];
+			runs: Array<{ arm: string; passed: boolean }>;
+		};
+		expect(state.arms).toEqual(["read-search-only"]);
+		expect(state.runs).toHaveLength(1);
+		expect(state.runs[0]).toMatchObject({ arm: "read-search-only", passed: true });
+		const advertised = server.tools();
+		expect(advertised).toContain("read");
+		expect(advertised).toContain("search");
+		for (const forbidden of ["bash", "edit", "write", "python", "eval", "ast_edit"]) {
+			expect(advertised).not.toContain(forbidden);
+		}
+		expect(await Bun.file(agent.configPath).text()).toBe(agent.originalConfig);
+		const markdown = await Bun.file(resultsPath.replace(/\.json$/, ".md")).text();
+		expect(markdown).toContain("| read-search-only | read, search |");
+		expect(markdown).toContain("Comparison-only arm(s): `read-search-only` (read, search)");
 	}, 60_000);
 
 	test("resume keeps finished runs and retries only the missing slot", async () => {
