@@ -101,8 +101,6 @@ function isSafeFilename(filename: string): boolean {
 const ARTIFACT_CLAIM_PREFIX = ".artifact-id-";
 // publishManagedFileNoReplace stages a plain leaf as `.${basename}.${uuid}.staging`.
 const PLAIN_PUBLICATION_STAGING_FILENAME_EXTRA_BYTES = 1 + 1 + 36 + ".staging".length;
-// Managed store publication creates `.gjc-publish-${pid}-${uuid}` beside the leaf.
-const STORE_PUBLICATION_TEMPORARY_BASENAME_BYTES = ".gjc-publish-".length + String(process.pid).length + 1 + 36;
 const FILESYSTEM_PATH_MAX_BYTES = process.platform === "win32" ? 260 : process.platform === "darwin" ? 1024 : 4096;
 
 function claimFilenameTooLong(id: string): boolean {
