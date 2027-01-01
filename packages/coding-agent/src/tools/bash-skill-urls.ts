@@ -44,6 +44,8 @@ export interface InternalUrlExpansionOptions {
 	sessionAgentDir?: string;
 	/** Session settings that gate remote-backed internal URL schemes. */
 	settings?: Settings;
+	/** Re-checks the initiating call's owner before local:// side effects after async work. */
+	assertOwner?: () => void;
 	/**
 	 * Rules loaded for this session. `rule://` resolves only against this list;
 	 * an absent list resolves no rule rather than falling back to the
@@ -1209,6 +1211,7 @@ async function resolveInternalUrlToPath(
 	sessionRules?: readonly Rule[],
 	reparsedByShell = false,
 	settings?: Settings,
+	assertOwner?: () => void,
 ): Promise<string> {
 	const url = normalizeLocalScheme(rawUrl);
 	const scheme = extractScheme(url);
@@ -1253,9 +1256,12 @@ async function resolveInternalUrlToPath(
 				"Cannot resolve local:// URL in bash command: local protocol options are unavailable for this session.",
 			);
 		}
+		assertOwner?.();
 		await initializeLocalRoot(localOptions);
+		assertOwner?.();
 		const resolvedLocalPath = resolveLocalUrlToPath(url, localOptions);
 		const realTarget = await canonicalLocalPath(resolveLocalRoot(localOptions), resolvedLocalPath);
+		assertOwner?.();
 		if (ensureLocalParentDirs) {
 			await fs.mkdir(path.dirname(realTarget), { recursive: true });
 		}
@@ -1451,6 +1457,7 @@ export async function expandInternalUrls(command: string, options: InternalUrlEx
 			options.rules,
 			reparsedRuleContext,
 			options.settings,
+			options.assertOwner,
 		);
 		let replacement: string;
 		if (shellContext) {

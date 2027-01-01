@@ -158,4 +158,55 @@ describe("EvalTool language dispatch", () => {
 			}),
 		).rejects.toThrow(/eval\.js = false/);
 	});
+
+	it("does not reacquire revoked output authority for an unchanged transcript", async () => {
+		const session = makeSession();
+		const writes: string[] = [];
+		let generation = 0;
+		session.captureArtifactPublication = () => {
+			const captured = generation;
+			return async content => {
+				if (captured !== generation) throw new Error("publication revoked");
+				writes.push(content);
+				return "42";
+			};
+		};
+		vi.spyOn(evalIndex.jsBackend, "execute").mockImplementation(async (_, options) => {
+			options.onChunk("z".repeat(100_000));
+			generation++;
+			return mockResult;
+		});
+		const result = await new EvalTool(session).execute("revoked", { cells: [{ language: "js", code: "run()" }] });
+		expect(writes).toEqual([]);
+		expect(result.details).toMatchObject({ meta: { truncation: { artifactFailureDiagnostic: expect.any(String) } } });
+	});
+
+	it.each(["availability", "allocation", "execution"] as const)("rejects an owner change during %s", async phase => {
+		const session = makeSession(Settings.isolated({ "eval.py": true }));
+		let generation = 0;
+		let file = "original.jsonl";
+		session.getSessionFile = () => file;
+		session.getSessionIdentityGeneration = () => generation;
+		vi.spyOn(evalIndex.pythonBackend, "isAvailable").mockImplementation(async () => {
+			if (phase === "availability") file = "fork.jsonl";
+			return true;
+		});
+		const execute = vi.spyOn(evalIndex.pythonBackend, "execute").mockImplementation(async () => {
+			if (phase === "execution") generation++;
+			return mockResult;
+		});
+		const allocations: string[] = [];
+		session.allocateOutputArtifact = async () => {
+			allocations.push(file);
+			if (phase === "allocation") generation++;
+			return {};
+		};
+		await expect(
+			new EvalTool(session).execute("owner-change", {
+				cells: [{ language: "py", code: "print('test')" }],
+			}),
+		).rejects.toThrow(/session owner changed/i);
+		expect(allocations).toEqual(phase === "availability" ? [] : ["original.jsonl"]);
+		expect(execute).toHaveBeenCalledTimes(phase === "execution" ? 1 : 0);
+	});
 });
