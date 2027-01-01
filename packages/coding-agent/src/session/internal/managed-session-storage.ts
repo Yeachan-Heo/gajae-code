@@ -3672,23 +3672,34 @@ export class ManagedSessionDescendantStore {
 		this.#assertBound();
 	}
 
-	async replace(relativePath: string, bytes: Uint8Array): Promise<void> {
+	async replace(relativePath: string, bytes: Uint8Array, assertOwner?: () => void): Promise<void> {
 		this.#beforeMutation();
 		this.#assertBound();
 		const resolved = this.#resolve(relativePath);
 		if (!this.#authority) {
+			const assertBeforeCommit = () => {
+				assertOwner?.();
+				this.#assertBound();
+			};
 			try {
 				const expected = captureManagedFileNoFollow(resolved);
-				replaceManagedFileSync(resolved, bytes, this.#subtreeRoot, this.#policy, undefined, expected.identity);
+				replaceManagedFileSync(
+					resolved,
+					bytes,
+					this.#subtreeRoot,
+					this.#policy,
+					assertBeforeCommit,
+					expected.identity,
+				);
 			} catch (error) {
 				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-				await publishManagedFileNoReplace(resolved, bytes, undefined, this.#subtreeRoot, this.#policy);
+				await publishManagedFileNoReplace(resolved, bytes, assertBeforeCommit, this.#subtreeRoot, this.#policy);
 			}
 			this.#assertBound();
 			return;
 		}
 		const relative = this.#relative(resolved);
-		this.#replaceRetained(relative, bytes);
+		this.#replaceRetained(relative, bytes, assertOwner);
 		this.#assertBound();
 	}
 
@@ -4094,6 +4105,7 @@ export class ManagedSessionDescendantStore {
 		bytes: Uint8Array,
 		mode?: "capture" | "artifact-id-control",
 		onPublicationAttempt?: () => void,
+		assertBeforeCommit?: () => void,
 	): ManagedFileSnapshot["identity"] {
 		if (!this.#authority) throw new Error("Managed descendant authority is unavailable");
 		const capturePublished = mode === "capture";
@@ -4115,6 +4127,7 @@ export class ManagedSessionDescendantStore {
 		let captured: RecoveryFsResult | undefined;
 		let outcome: NativePublishOutcome | undefined;
 		let renameAttempted = false;
+		let commitFenceFailed = false;
 		try {
 			captured = this.#authority.readManaged(temporary);
 			if (!captured.ok || !captured.identity || !captured.data)
@@ -4141,6 +4154,12 @@ export class ManagedSessionDescendantStore {
 			);
 			if (!synced.ok) throw new Error(synced.code ?? "managed_publish_fsync_failed");
 			onPublicationAttempt?.();
+			try {
+				assertBeforeCommit?.();
+			} catch (error) {
+				commitFenceFailed = true;
+				throw error;
+			}
 			renameAttempted = true;
 			const published = rename.call(
 				this.#authority,
@@ -4168,7 +4187,12 @@ export class ManagedSessionDescendantStore {
 			// may clean this operation's still-named staging object.
 			if (capturePublished && renameAttempted && outcome?.mutationState !== "not_committed")
 				throw new UnreceiptedPublicationError(path.basename(relative), outcome?.mutationState ?? "unknown", error);
-			if (captured?.ok && captured.identity && captured.data && outcome && mayCleanCurrentStaging(outcome)) {
+			if (
+				captured?.ok &&
+				captured.identity &&
+				captured.data &&
+				(commitFenceFailed || (outcome && mayCleanCurrentStaging(outcome)))
+			) {
 				const original = captured.identity;
 				const removed = this.#authority.removeManaged(
 					temporary,
@@ -4189,16 +4213,17 @@ export class ManagedSessionDescendantStore {
 		}
 	}
 
-	#replaceRetained(relative: string, bytes: Uint8Array): void {
+	#replaceRetained(relative: string, bytes: Uint8Array, assertBeforeCommit?: () => void): void {
 		if (!this.#authority) throw new Error("Managed descendant authority is unavailable");
 		this.#assertBound();
 		const existing = this.#authority.readManaged(relative);
 		if (!existing.ok) {
 			if (existing.code !== "not_found") throw new Error(existing.code ?? "managed_replace_failed");
-			this.#publishRetainedNoReplace(relative, bytes);
+			this.#publishRetainedNoReplace(relative, bytes, undefined, undefined, assertBeforeCommit);
 			return;
 		}
 		if (!existing.identity || !existing.data) throw new Error("Managed descendant identity is unavailable");
+		assertBeforeCommit?.();
 		const replaced = (this.#authority as RecoveryFsRoot & RetainedManagedReplacer).replaceManaged(
 			relative,
 			bytes,

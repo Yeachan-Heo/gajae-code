@@ -151,6 +151,14 @@ const CURRENT_WRITERS: Record<string, Writer> = {
 	appendCompaction: (m, { first }) => m.appendCompaction("summary", undefined, first, 1),
 	appendCustomEntry: m => m.appendCustomEntry("inventory", { v: 1 }),
 	appendModelProfileOwnershipMarker: m => m.appendModelProfileOwnershipMarker({ kind: "cleared" }),
+	appendSessionModelProfileState: m =>
+		m.appendSessionModelProfileState({
+			version: 1,
+			preset: "inventory-profile",
+			sessionScoped: true,
+			presetRoles: { modelRoles: {}, agentModelOverrides: {} },
+			roleOverrides: { modelRoles: {}, agentModelOverrides: {} },
+		}),
 	appendRestartCleanupWarning: {
 		setup: async (m, { cwd, agentDir }) => {
 			const sourceSessionId = m.getSessionId();
@@ -342,6 +350,7 @@ const NOT_TRANSCRIPT_WRITERS: Record<string, Writer> = {
 	// Swaps the in-memory restart-seed receipts root and mask; the transcript is only re-projected.
 	setRestartSeedProjectionPolicy: (m, { file }) => m.setRestartSeedProjectionPolicy(path.dirname(file)),
 	stageAdoptedArtifactManagerForTransition: m => m.stageAdoptedArtifactManagerForTransition(),
+	stageEphemeralArtifactsForHandoff: m => m.stageEphemeralArtifactsForHandoff(),
 	ensureArtifactManager: m => m.ensureArtifactManager(),
 	sanitizeLoadedOpenAIResponsesReplayMetadata: m => m.sanitizeLoadedOpenAIResponsesReplayMetadata(),
 	branch: (m, { first }) => m.branch(first),

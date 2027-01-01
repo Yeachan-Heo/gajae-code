@@ -176,7 +176,10 @@ describe("AgentSession profile resume defaults", () => {
 		});
 		settings.overrideModelRoles({ default: `${base.provider}/${base.id}` });
 		session = makeSession(base, settings);
-		await activateModelProfile({ session, modelRegistry, settings, profileName: "claude-opus" });
+		await activateModelProfile(
+			{ session, modelRegistry, settings, profileName: "claude-opus" },
+			{ recordSessionScoped: false },
+		);
 		const activatedDefaultChain = session.getConfiguredModelChainState("default");
 		expect(activatedDefaultChain?.origin).toBe("profile-activation");
 		const installedProfileState = session.getProfileInstalledOverrideState();
@@ -216,7 +219,10 @@ describe("AgentSession profile resume defaults", () => {
 			"modelProfile.default": "codex-standard",
 		});
 		session = makeSession(base, settings);
-		await activateModelProfile({ session, modelRegistry, settings, profileName: "codex-standard" });
+		await activateModelProfile(
+			{ session, modelRegistry, settings, profileName: "codex-standard" },
+			{ recordSessionScoped: false },
+		);
 		const activeAgentOverrides = { ...settings.get("task.agentModelOverrides") };
 
 		expect(session.getActiveModelProfile()).toBe("codex-medium");

@@ -662,6 +662,7 @@ describe("fork context policy surface", () => {
 				capturedRun = run;
 				return "job-frozen-seed";
 			},
+			getJob: () => undefined,
 		} as unknown as AsyncJobManager);
 
 		const tool = await TaskTool.create(createSession({ "task.forkContext.enabled": true }, seedBuilder));

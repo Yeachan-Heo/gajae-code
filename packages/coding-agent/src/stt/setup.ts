@@ -1,8 +1,6 @@
-import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { macosOptionForwardingInstruction } from "../modes/utils/macos-option-forwarding";
-import { hostCommandCwd } from "../tools/workspace-confine";
 import { detectRecordingTools } from "./recorder";
-import { resolvePython } from "./transcriber";
+import { hasPythonWhisper, resolvePython } from "./transcriber";
 
 export function getRecorderInstallHint(platform: NodeJS.Platform = process.platform): string {
 	if (platform === "win32") return "PowerShell fallback available. For better quality: install SoX or FFmpeg.";
@@ -43,17 +41,7 @@ export async function checkDependencies(): Promise<STTDependencyStatus> {
 	const pythonCmd = resolvePython();
 	const pythonHint = "Install Python 3.8+ from https://python.org";
 
-	let whisperAvailable = false;
-	if (pythonCmd) {
-		const check = Bun.spawnSync([pythonCmd, "-c", "import whisper"], {
-			// `python -c` imports modules from its working directory first.
-			cwd: hostCommandCwd(),
-			env: projectSafeSpawnEnv(),
-			stdout: "pipe",
-			stderr: "pipe",
-		});
-		whisperAvailable = check.exitCode === 0;
-	}
+	const whisperAvailable = pythonCmd !== null && hasPythonWhisper(pythonCmd);
 	const whisperHint = "Run 'gjc setup stt' to auto-install, or: pip install openai-whisper";
 
 	return {

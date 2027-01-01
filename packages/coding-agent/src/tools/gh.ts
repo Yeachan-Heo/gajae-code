@@ -11,6 +11,7 @@ import githubDescription from "../prompts/tools/github.md" with { type: "text" }
 import { assertWorkflowMutationAllowed } from "../skill-state/workflow-mutation-guard";
 import * as git from "../utils/git";
 import type { ToolSession } from ".";
+import { captureToolArtifactOwner } from "./artifact-owner";
 import { publishExplicitArtifactText, wrapUntrustedContent } from "./fetch";
 import { formatShortSha } from "./gh-format";
 import { type CacheStatus, getOrFetchView, resolveGithubCacheAuthKey } from "./github-cache";
@@ -2537,13 +2538,21 @@ function formatSearchReposResults(query: string, items: GhSearchRepoResult[]): s
 	return lines.join("\n").trim();
 }
 
-async function saveArtifactText(session: ToolSession, toolType: string, text: string): Promise<string | undefined> {
+async function saveArtifactText(
+	session: ToolSession,
+	toolType: string,
+	text: string,
+	assertOwner: () => void,
+): Promise<string | undefined> {
+	assertOwner();
 	const { path: artifactPath, id: artifactId } = (await session.allocateOutputArtifact?.(toolType)) ?? {};
+	assertOwner();
 	if (!artifactPath || !artifactId) {
 		return undefined;
 	}
 
-	await publishExplicitArtifactText(artifactPath, text);
+	await publishExplicitArtifactText(artifactPath, text, assertOwner);
+	assertOwner();
 	return artifactId;
 }
 
@@ -3644,9 +3653,11 @@ async function executeRunWatch(
 	signal: AbortSignal | undefined,
 	onUpdate: AgentToolUpdateCallback<GhToolDetails> | undefined,
 ): Promise<AgentToolResult<GhToolDetails>> {
+	const assertOwner = captureToolArtifactOwner(session);
 	const branchInput = normalizeOptionalString(params.branch);
 	const runReference = parseRunReference(params.run);
 	const repo = await resolveGitHubRepo(session.cwd, undefined, runReference.repo, signal);
+	assertOwner();
 	const intervalSeconds = RUN_WATCH_INTERVAL_DEFAULT;
 	const graceSeconds = RUN_WATCH_GRACE_DEFAULT;
 	const tail = resolveTailLimit(params.tail);
@@ -3656,9 +3667,11 @@ async function executeRunWatch(
 
 		while (true) {
 			throwIfAborted(signal);
+			assertOwner();
 			pollCount += 1;
 
 			let run = await fetchRunSnapshot(session.cwd, repo, runId, signal);
+			assertOwner();
 			const details = buildRunWatchDetails(repo, run, {
 				state: "watching",
 				pollCount,
@@ -3689,6 +3702,7 @@ async function executeRunWatch(
 					});
 					await scheduler.wait(graceSeconds * 1000, { signal });
 					run = await fetchRunSnapshot(session.cwd, repo, runId, signal);
+					assertOwner();
 				}
 
 				const failedJobLogs = await fetchFailedJobLogs(
@@ -3706,7 +3720,9 @@ async function executeRunWatch(
 					session,
 					toolName,
 					wrapUntrustedContent(formatRunWatchResult(repo, run, failedJobLogs, tail, { mode: "full" })),
+					assertOwner,
 				);
+				assertOwner();
 				return buildTextResult(
 					formatRunWatchResult(repo, run, failedJobLogs, tail),
 					run.url,
@@ -3719,6 +3735,7 @@ async function executeRunWatch(
 				const finalDetails = buildRunWatchDetails(repo, run, {
 					state: "completed",
 				});
+				assertOwner();
 				return buildTextResult(formatRunWatchResult(repo, run, [], tail), run.url, finalDetails);
 			}
 
@@ -3735,9 +3752,11 @@ async function executeRunWatch(
 
 	while (true) {
 		throwIfAborted(signal);
+		assertOwner();
 		pollCount += 1;
 
 		let runs = await fetchRunsForCommit(session.cwd, repo, headSha, branch, signal);
+		assertOwner();
 		const details = buildCommitRunWatchDetails(repo, headSha, branch, runs, {
 			state: "watching",
 			pollCount,
@@ -3773,6 +3792,7 @@ async function executeRunWatch(
 				});
 				await scheduler.wait(graceSeconds * 1000, { signal });
 				runs = await fetchRunsForCommit(session.cwd, repo, headSha, branch, signal);
+				assertOwner();
 			}
 
 			const failedJobLogs = await fetchFailedJobLogs(
@@ -3792,7 +3812,9 @@ async function executeRunWatch(
 				wrapUntrustedContent(
 					formatCommitRunWatchResult(repo, headSha, branch, runs, failedJobLogs, tail, { mode: "full" }),
 				),
+				assertOwner,
 			);
+			assertOwner();
 			return buildTextResult(
 				formatCommitRunWatchResult(repo, headSha, branch, runs, failedJobLogs, tail),
 				undefined,
@@ -3807,6 +3829,7 @@ async function executeRunWatch(
 				const finalDetails = buildCommitRunWatchDetails(repo, headSha, branch, runs, {
 					state: "completed",
 				});
+				assertOwner();
 				return buildTextResult(
 					formatCommitRunWatchResult(repo, headSha, branch, runs, [], tail),
 					undefined,

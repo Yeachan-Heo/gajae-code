@@ -643,6 +643,8 @@ async function applyStartupModelProfilesWithPolicy(
 			runtimeBindingsOnly?: boolean;
 			userSelectionRevision?: number;
 			projectSourcedDefault?: boolean;
+			/** A startup default profile is inherited global state, not an explicit session choice. */
+			inheritedGlobalDefault?: boolean;
 		} = {},
 	): Promise<boolean> => {
 		const isCurrent =
@@ -674,6 +676,7 @@ async function applyStartupModelProfilesWithPolicy(
 					},
 					{
 						persistDefault,
+						...(options.inheritedGlobalDefault ? { recordSessionScoped: false } : {}),
 						thinkingLevelOverride: options.thinkingLevelOverride,
 						isCurrent,
 					},
@@ -725,6 +728,14 @@ async function applyStartupModelProfilesWithPolicy(
 	// deferred `--model <pattern>` path resolved inside createAgentSession.
 	const explicitModel = args.parsedArgs.model ? (args.startupModel ?? args.session.model) : undefined;
 	const defaultProfile = args.settings.get("modelProfile.default");
+	const restoredChain = args.session.getConfiguredModelChainState?.("default");
+	const restoredSessionProfile =
+		args.session.wasSessionProfileRestored?.() ||
+		(args.settings.get("session.resumeModelBehavior") !== "useCurrentDefault" &&
+			restoredChain !== undefined &&
+			!restoredChain.preserveGlobalProfile &&
+			!["legacy_session", "profile-activation"].includes(restoredChain.origin));
+	const skipDefaultProfile = restoredSessionProfile && args.parsedArgs.mpreset === undefined;
 	const defaultProfileResolution = args.settings.getResolutionSnapshot()["modelProfile.default"];
 	const defaultProfileProjectSourced =
 		defaultProfile !== undefined &&
@@ -742,7 +753,7 @@ async function applyStartupModelProfilesWithPolicy(
 		profilePassFailures = [];
 		unhandledProfileName = undefined;
 		let applied = true;
-		if (defaultProfile && (!profileNames || profileNames.has(defaultProfile))) {
+		if (defaultProfile && !skipDefaultProfile && (!profileNames || profileNames.has(defaultProfile))) {
 			applied =
 				(await applyProfile(defaultProfile, false, {
 					thinkingLevelOverride: args.settings.has("defaultThinkingLevel")
@@ -754,6 +765,7 @@ async function applyStartupModelProfilesWithPolicy(
 					runtimeBindingsOnly: args.session.hasRecoveredDefaultFallbackChain(),
 					userSelectionRevision,
 					projectSourcedDefault: defaultProfileProjectSourced,
+					inheritedGlobalDefault: true,
 				})) && applied;
 		}
 		if (args.parsedArgs.mpreset && (!profileNames || profileNames.has(args.parsedArgs.mpreset))) {
@@ -3611,10 +3623,8 @@ export async function runRootCommand(
 	// /new, /resume and forks replace the manager's session id in this same process.
 	// Follow it, or the broker index keeps listing the predecessor as live forever.
 	//
-	// The extension context is not a usable source here: `ExtensionRunner` is
-	// constructed with the startup manager and `createContext()` keeps handing that
-	// facade back, while a bounded cold-sidecar fork replaces only the session's own
-	// manager. Read the live session at dispatch time instead.
+	// Extension contexts capture a read-only facade per invocation. Registration
+	// needs the live manager itself, including after a bounded cold-sidecar fork.
 	let liveSession: AgentSession | undefined;
 	sessionOptions.extensions = [
 		...(sessionOptions.extensions ?? []),

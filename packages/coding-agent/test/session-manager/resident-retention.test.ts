@@ -4,7 +4,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { ImageContent, Message, ProviderPayload, TextContent } from "@gajae-code/ai";
 import { MemoryBlobStore } from "@gajae-code/coding-agent/session/blob-store";
-import { type PreparedNewSession, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import {
+	type PreparedNewSession,
+	SessionAppendPersistenceError,
+	SessionManager,
+} from "@gajae-code/coding-agent/session/session-manager";
 import {
 	MemorySessionStorage,
 	type SessionStorage,
@@ -223,6 +227,29 @@ class RenameEpermSyncStorage extends MemorySessionStorage {
 			this.backupCleanupPath = target;
 		}
 		return super.unlinkSync(target);
+	}
+}
+
+class RestoredPreviousEpermStorage extends MemorySessionStorage {
+	failNextSessionReplace = false;
+	failReplacement = false;
+
+	renameSync(source: string, target: string): void {
+		if (
+			this.failNextSessionReplace &&
+			source.includes(".tmp") &&
+			target.endsWith(".jsonl") &&
+			this.existsSync(target)
+		) {
+			this.failNextSessionReplace = false;
+			this.failReplacement = true;
+			throw new FsCodeError("EPERM", `EPERM: operation not permitted, rename '${source}' -> '${target}'`);
+		}
+		if (this.failReplacement && source.includes(".tmp") && target.endsWith(".jsonl")) {
+			this.failReplacement = false;
+			throw new FsCodeError("EIO", `retry failed: rename '${source}' -> '${target}'`);
+		}
+		return super.renameSync(source, target);
 	}
 }
 
@@ -603,6 +630,27 @@ describe("SessionManager resident retention boundaries", () => {
 		const backupPath = storage.backupCleanupPath;
 		if (!backupPath) throw new Error("Expected sync EPERM fallback to create a storage backup");
 		expect(storage.existsSync(backupPath)).toBe(false);
+	});
+
+	it("records a persistence failure when an atomic clear rewrite restores the previous transcript", async () => {
+		const storage = new RestoredPreviousEpermStorage();
+		const session = SessionManager.create("/cwd", "/sessions", storage);
+		session.appendMessage({ role: "user", content: "first", timestamp: 1 });
+		session.appendMessage(assistantMessage());
+		session.appendSessionModelProfileState({
+			version: 1,
+			preset: "saved-profile",
+			sessionScoped: true,
+			roleOverrides: { modelRoles: {}, agentModelOverrides: {} },
+		});
+		await session.flush();
+		const sessionFile = session.getSessionFile()!;
+		const before = storage.readTextSync(sessionFile);
+		storage.failNextSessionReplace = true;
+		expect(() => session.appendContextClearEntry()).toThrow("retry failed");
+		expect(storage.readTextSync(sessionFile)).toBe(before);
+		expect(() => session.appendMessage(assistantMessage())).toThrow(SessionAppendPersistenceError);
+		await expect(session.flush()).rejects.toThrow("retry failed");
 	});
 
 	it("preserves the previous JSONL after sync rewrite failure", () => {

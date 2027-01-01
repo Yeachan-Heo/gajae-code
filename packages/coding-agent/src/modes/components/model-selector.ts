@@ -526,6 +526,7 @@ export interface ModelRoleProfileChainChange {
 	chain: string[];
 	expectedChain: string[];
 	expectedGlobalChain: string[];
+	profileOwned: boolean;
 	profileIdentity?: string;
 }
 
@@ -656,6 +657,10 @@ export class ModelSelectorComponent extends Container {
 	#sessionDefaultChain?: readonly string[];
 	/** Effective-vs-saved default-role view computed by the session owner. */
 	#defaultRoleView?: DefaultModelRoleView;
+	/** Session-merged task role overrides; keeps restored roles out of shared Settings. */
+	#getAgentModelOverridesProvider?: () => Readonly<Record<string, ModelSelectorValue>> | undefined;
+	/** Session-effective model role resolver, including session-owned overlays. */
+	#getEffectiveModelRoleProvider?: (role: string) => ModelSelectorValue | undefined;
 	#isFastForProvider: (provider?: string, supportsServiceTier?: boolean) => boolean = () => false;
 	#isFastForSubagentProvider: (provider?: string, supportsServiceTier?: boolean) => boolean = () => false;
 	#isCurrentModelFastModeActive: () => boolean = () => false;
@@ -764,6 +769,10 @@ export class ModelSelectorComponent extends Container {
 			sessionDefaultChain?: readonly string[];
 			/** Effective-vs-saved default-role view; takes precedence over raw chains. */
 			defaultRoleView?: DefaultModelRoleView;
+			/** Session-merged task role overrides, including restored session-owned roles. */
+			getAgentModelOverrides?: () => Readonly<Record<string, ModelSelectorValue>> | undefined;
+			/** Session-effective model role resolver, including session-owned overlays. */
+			getModelRole?: (role: string) => ModelSelectorValue | undefined;
 			smartRoutingPreview?: (draft: AutoroutingSetup) => RoutingSettingsPreview;
 			smartRoutingDiscardPreview?: (preview: RoutingSettingsPreview) => void;
 			smartRoutingStateUnknown?: () => boolean;
@@ -777,7 +786,7 @@ export class ModelSelectorComponent extends Container {
 			roleRate?: (model: Model) => number | null;
 			/** Called after this component atomically commits a role default edit. */
 			onRoleDefaultsChanged?: (change: ModelRoleDefaultsChange) => void | Promise<void>;
-			/** Persist an edit to a role chain owned by the active profile. Return true when handled. */
+			/** Persist an edit to a role chain through the session or active profile. Return true when handled. */
 			onProfileRoleChainCommit?: (change: ModelRoleProfileChainChange) => boolean | Promise<boolean>;
 		},
 	) {
@@ -813,6 +822,8 @@ export class ModelSelectorComponent extends Container {
 		this.#configuredDefaultChain = options?.configuredDefaultChain;
 		this.#sessionDefaultChain = options?.sessionDefaultChain;
 		this.#defaultRoleView = options?.defaultRoleView;
+		this.#getAgentModelOverridesProvider = options?.getAgentModelOverrides;
+		this.#getEffectiveModelRoleProvider = options?.getModelRole;
 		this.#isFastForProvider = options?.isFastForProvider ?? (() => false);
 		this.#isFastForSubagentProvider = options?.isFastForSubagentProvider ?? (() => false);
 		this.#isUltrafastForProvider = options?.isUltrafastForProvider ?? (() => false);
@@ -1010,11 +1021,25 @@ export class ModelSelectorComponent extends Container {
 		return roles;
 	}
 
+	#taskAgentModelOverrides(): Readonly<Record<string, ModelSelectorValue>> {
+		return this.#getAgentModelOverridesProvider?.() ?? this.#settings.get("task.agentModelOverrides");
+	}
+
+	#readModelRole(role: string): ModelSelectorValue | undefined {
+		return this.#getEffectiveModelRoleProvider
+			? this.#getEffectiveModelRoleProvider(role)
+			: this.#settings.getModelRole(role);
+	}
+
+	#modelRoleSettings(): Pick<Settings, "getModelRole"> {
+		return { getModelRole: role => this.#readModelRole(role) };
+	}
+
 	#effectiveRoleValue(role: ModelRoleTarget): ModelSelectorValue | undefined {
 		if (this.#activeModelProfile) {
 			return role.path === "modelRoles"
-				? this.#settings.getModelRole(role.name)
-				: this.#settings.get("task.agentModelOverrides")[role.name];
+				? this.#readModelRole(role.name)
+				: this.#taskAgentModelOverrides()[role.name];
 		}
 		return role.path === "modelRoles"
 			? this.#settings.getGlobal("modelRoles")?.[role.name]
@@ -1027,7 +1052,7 @@ export class ModelSelectorComponent extends Container {
 		if (!this.#settings.hasProjectModelRole("default")) return false;
 		if (this.#activeModelProfile) {
 			if ((this.#configuredDefaultChain?.length ?? 0) > 0) return true;
-			return normalizeModelSelectorValue(this.#settings.getModelRole("default")).length > 0;
+			return normalizeModelSelectorValue(this.#readModelRole("default")).length > 0;
 		}
 		return true;
 	}
@@ -1072,6 +1097,7 @@ export class ModelSelectorComponent extends Container {
 		if (!view) return;
 		this.#defaultRoleView = resolveDefaultModelRoleView({
 			savedChain: view.savedChain,
+			savedCleared: view.relation === "cleared",
 			settings: this.#settings,
 			modelRegistry: this.#modelRegistry,
 			credentialSessionId: this.#authSessionId,
@@ -1146,7 +1172,7 @@ export class ModelSelectorComponent extends Container {
 		const roles: RoleAssignments = {};
 		const allModels = this.#modelRegistry.getAll(this.#authSessionId);
 		const matchPreferences = { usageOrder: this.#settings.getStorage()?.getModelUsageOrder() };
-		const agentModelOverrides = this.#settings.get("task.agentModelOverrides");
+		const agentModelOverrides = this.#taskAgentModelOverrides();
 		const savedDefault = this.#savedDefaultChain();
 		const activeProfile = this.#activeModelProfile
 			? this.#modelRegistry.getModelProfile(this.#activeModelProfile)
@@ -1158,7 +1184,7 @@ export class ModelSelectorComponent extends Container {
 				roleTarget.path === "modelRoles" && role === "default"
 					? (savedDefault?.[0] ?? this.#effectiveRoleValue(roleTarget))
 					: roleTarget.path === "modelRoles"
-						? this.#settings.getModelRole(role)
+						? this.#readModelRole(role)
 						: agentModelOverrides[role];
 			if (!roleValue) continue;
 			const profileOwnsRole =
@@ -1169,7 +1195,7 @@ export class ModelSelectorComponent extends Container {
 						: Object.hasOwn(activeProfileBindings?.agentModelOverrides ?? {}, role);
 
 			const resolved = resolveModelRoleValue(roleValue, allModels, {
-				settings: this.#settings,
+				settings: this.#modelRoleSettings(),
 				matchPreferences,
 				modelRegistry: this.#modelRegistry,
 				aliasIntent: profileOwnsRole ? "preset-equivalent" : undefined,
@@ -1217,6 +1243,8 @@ export class ModelSelectorComponent extends Container {
 			configuredDefaultChain?: readonly string[];
 			sessionDefaultChain?: readonly string[];
 			defaultRoleView?: DefaultModelRoleView;
+			getAgentModelOverrides?: () => Readonly<Record<string, ModelSelectorValue>> | undefined;
+			getModelRole?: (role: string) => ModelSelectorValue | undefined;
 		} = {},
 	): void {
 		if ("currentModel" in options) this.#currentModel = options.currentModel;
@@ -1225,6 +1253,8 @@ export class ModelSelectorComponent extends Container {
 		if ("configuredDefaultChain" in options) this.#configuredDefaultChain = options.configuredDefaultChain;
 		if ("sessionDefaultChain" in options) this.#sessionDefaultChain = options.sessionDefaultChain;
 		if ("defaultRoleView" in options) this.#defaultRoleView = options.defaultRoleView;
+		if ("getAgentModelOverrides" in options) this.#getAgentModelOverridesProvider = options.getAgentModelOverrides;
+		if ("getModelRole" in options) this.#getEffectiveModelRoleProvider = options.getModelRole;
 		this.#refreshCatalogView();
 	}
 
@@ -2307,21 +2337,21 @@ export class ModelSelectorComponent extends Container {
 			{ role: role.name, target: role.path, chain: [...chain] },
 			{ role: role.name, index: focusIndex },
 			{
-				prepare:
-					expectedOwned && this.#onProfileRoleChainCommit
-						? () => {
-								if (!profileStateMatches()) throw new Error("role ownership changed");
-								if (!effectiveChainMatches()) throw new Error("role chain changed");
-								return this.#onProfileRoleChainCommit!({
-									role: role.name,
-									target: role.path,
-									chain: [...chain],
-									expectedChain: [...expectedChain],
-									expectedGlobalChain: [...expectedGlobalChain],
-									profileIdentity: expectedIdentity,
-								});
-							}
-						: undefined,
+				prepare: this.#onProfileRoleChainCommit
+					? () => {
+							if (!profileStateMatches()) throw new Error("role ownership changed");
+							if (!effectiveChainMatches()) throw new Error("role chain changed");
+							return this.#onProfileRoleChainCommit!({
+								role: role.name,
+								target: role.path,
+								chain: [...chain],
+								expectedChain: [...expectedChain],
+								expectedGlobalChain: [...expectedGlobalChain],
+								profileOwned: expectedOwned,
+								profileIdentity: expectedIdentity,
+							});
+						}
+					: undefined,
 				afterCommit: () => this.#syncRoleRuntimeOverride(role, value),
 			},
 		);
@@ -2779,14 +2809,14 @@ export class ModelSelectorComponent extends Container {
 				modelMapping.default = currentModelSelector;
 			} else {
 				const defaultRole = this.#activeModelProfile
-					? this.#settings.getModelRole("default")
+					? this.#readModelRole("default")
 					: this.#settings.getGlobal("modelRoles")?.default;
 				const defaultSelector = this.#resolveProfileModelSelector(defaultRole, scopedCatalog);
 				if (defaultSelector) modelMapping.default = defaultSelector;
 			}
 		}
 
-		const agentOverrides = this.#settings.get("task.agentModelOverrides");
+		const agentOverrides = this.#taskAgentModelOverrides();
 		for (const role of GJC_MODEL_ASSIGNMENT_TARGET_IDS) {
 			if (role === "default") continue;
 			const selector = this.#resolveProfileModelSelector(agentOverrides[role], scopedCatalog);
@@ -3402,7 +3432,8 @@ export class ModelSelectorComponent extends Container {
 	#getActivePresetLabel(): string | undefined {
 		if (this.#activeModelProfile) {
 			const profile = this.#getProfileByName(this.#activeModelProfile);
-			return profile ? getModelProfilePresentation(profile).displayName : this.#activeModelProfile;
+			if (profile) return getModelProfilePresentation(profile).displayName;
+			return sanitizeDisplayLine(this.#activeModelProfile).replace(/\s+/g, " ").trim() || "Unnamed profile";
 		}
 		try {
 			if (readDurableModelProfileOwnership(this.#settings).marker.kind === "cleared") return "custom";
@@ -3433,10 +3464,14 @@ export class ModelSelectorComponent extends Container {
 			const label = GJC_MODEL_ASSIGNMENT_TARGETS[role].tag ?? role.toUpperCase();
 			if (role === "default") {
 				const view = this.#currentDefaultRoleView();
-				if (view.savedHead !== undefined) {
+				if (view.savedHead !== undefined || view.relation === "cleared") {
 					const formatted = this.#formatDefaultRoleLabel(view, 200);
 					if (formatted) {
 						lines.push(theme.fg("dim", `  ${label}: ${formatted}`));
+						continue;
+					}
+					if (view.relation === "cleared") {
+						lines.push(theme.fg("dim", `  ${label}: cleared`));
 						continue;
 					}
 				}
@@ -3507,7 +3542,7 @@ export class ModelSelectorComponent extends Container {
 		if (thinkingLevel && thinkingLevel !== ThinkingLevel.Inherit) {
 			details.push(getThinkingLevelMetadata(thinkingLevel, model).label);
 		}
-		if (view.relation === "fallback" || view.relation === "temporary") {
+		if (view.relation === "fallback" || view.relation === "temporary" || view.relation === "cleared") {
 			details.push(view.relation);
 		}
 		if (view.relation === "thinking" || view.relation === "fallback" || view.relation === "temporary") {
@@ -3808,7 +3843,7 @@ export class ModelSelectorComponent extends Container {
 			return `${prefix}${focusedSelected ? theme.fg("accent", label) : label}`;
 		}
 		if (row.kind === "imageRole") {
-			const imageRoleValue = this.#settings.getModelRole("image");
+			const imageRoleValue = this.#readModelRole("image");
 			const current = imageRoleValue
 				? Array.isArray(imageRoleValue)
 					? imageRoleValue[0]
@@ -4391,11 +4426,12 @@ export class ModelSelectorComponent extends Container {
 	#formatRoleBindingFor(role: ModelRoleTarget, maxWidth = ROLE_BINDING_MAX_WIDTH, color?: ThemeColor): string {
 		if (role.path === "modelRoles" && role.name === "default") {
 			const view = this.#currentDefaultRoleView();
-			if (this.#defaultRoleView !== undefined || view.savedHead !== undefined) {
+			if (this.#defaultRoleView !== undefined || view.savedHead !== undefined || view.relation === "cleared") {
 				if (view.displayModel !== undefined) {
 					const formatted = this.#formatDefaultRoleLabel(view, maxWidth, color);
 					if (formatted) return formatted;
 				}
+				if (view.relation === "cleared") return "cleared";
 				if (view.savedHead !== undefined) {
 					const displayed = truncateToWidth(cleanRoleText(view.savedHead).replace(/\s+/g, " ").trim(), maxWidth);
 					return `${displayed} (unavailable)`;
@@ -4409,8 +4445,8 @@ export class ModelSelectorComponent extends Container {
 			(role.path === "modelRoles" && role.name === "default" && !this.#activeModelProfile
 				? this.#settings.getGlobal("modelRoles")?.default
 				: role.path === "modelRoles"
-					? this.#settings.getModelRole(role.name)
-					: this.#settings.get("task.agentModelOverrides")[role.name]);
+					? this.#readModelRole(role.name)
+					: this.#taskAgentModelOverrides()[role.name]);
 		const selectors = normalizeModelSelectorValue(configured);
 		const head = selectors[0];
 		const assigned = this.#roles[role.name];
@@ -4441,7 +4477,7 @@ export class ModelSelectorComponent extends Container {
 		if (!raw) return role.name === "default" ? "unset" : "inherits default";
 		const allModels = this.#modelRegistry.getAll(this.#authSessionId);
 		const resolved = resolveModelRoleValue(raw, allModels, {
-			settings: this.#settings,
+			settings: this.#modelRoleSettings(),
 			matchPreferences: { usageOrder: this.#settings.getStorage()?.getModelUsageOrder() },
 			modelRegistry: this.#modelRegistry,
 			aliasIntent: this.#activeModelProfile ? "preset-equivalent" : undefined,

@@ -75,3 +75,64 @@ test("model status follows session task choices without changing settings or def
 		await fs.rm(root, { recursive: true, force: true });
 	}
 });
+
+test("model status follows session-owned model-role overrides and explicit clears", async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-role-status-model-"));
+	const auth = await AuthStorage.create(path.join(root, "auth.db"));
+	const registry = new ModelRegistry(auth, path.join(root, "models.yml"));
+	const available = vi.spyOn(registry, "getAvailable").mockReturnValue([first, second]);
+	const baselineImage = "test-provider/first";
+	const editedImage = "test-provider/second";
+	const settings = Settings.isolated({ modelRoles: { image: baselineImage } });
+	const sessionManager = SessionManager.inMemory(root);
+	sessionManager.appendSessionModelProfileState({
+		version: 1,
+		preset: "role-status-image-preset",
+		sessionScoped: true,
+		presetRoles: { defaultSelector: "test-provider/first", modelRoles: {}, agentModelOverrides: {} },
+		roleOverrides: { modelRoles: {}, agentModelOverrides: {} },
+	});
+	const session = new AgentSession({
+		agent: new Agent({ initialState: { model: first, systemPrompt: ["Test"], tools: [] } }),
+		sessionManager,
+		settings,
+		modelRegistry: registry,
+	});
+	const output: string[] = [];
+	const runtime = {
+		session,
+		sessionManager,
+		settings,
+		cwd: root,
+		output: (text: string) => {
+			output.push(text);
+		},
+		refreshCommands: () => {},
+		reloadPlugins: async () => {},
+	};
+	try {
+		expect((await session.restorePersistedSessionModelProfile()).restored).toBe(true);
+		expect(session.setSessionModelRoleAssignments(new Map([["image", editedImage]]))).toBe(true);
+		expect(settings.getModelRole("image")).toBe(baselineImage);
+		await executeAcpBuiltinSlashCommand("/model roles", runtime);
+		const editedRow = output
+			.pop()!
+			.split("\n")
+			.find(line => line.includes("IMAGE"));
+		expect(editedRow).toContain(editedImage);
+		expect(session.setSessionModelRoleAssignments(new Map([["image", null]]))).toBe(true);
+		await executeAcpBuiltinSlashCommand("/model roles", runtime);
+		const clearedRow = output
+			.pop()!
+			.split("\n")
+			.find(line => line.includes("IMAGE"));
+		expect(clearedRow).toContain("(unset)");
+		expect(clearedRow).not.toContain(baselineImage);
+		expect(settings.getModelRole("image")).toBe(baselineImage);
+	} finally {
+		await session.dispose();
+		available.mockRestore();
+		auth.close();
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});

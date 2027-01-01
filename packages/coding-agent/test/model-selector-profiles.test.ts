@@ -1522,6 +1522,24 @@ describe("model selector profiles", () => {
 		expect(lines.join("\n")).toContain("provider-a/alternate (low)");
 	});
 
+	test("controller feeds session-merged agent overrides into model selector role rows", async () => {
+		setThemeInstance(testTheme);
+		const { ctx, settings, session } = createControllerContext();
+		settings.set("task.agentModelOverrides", { executor: "provider-a/alternate" });
+		(session as unknown as { getAgentModelOverrides: () => Record<string, string> }).getAgentModelOverrides = () => ({
+			executor: "provider-a/default:low",
+		});
+		const controller = new SelectorController(ctx as never);
+		controller.showModelSelector();
+		const selector = ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent;
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		const lines = selector.render(220).map(line => normalizeRenderedText(line));
+		const executorRow = lines.find(line => line.includes("EXECUTOR"));
+		expect(executorRow).toContain("provider-a/default (low)");
+		expect(executorRow).not.toContain("provider-a/alternate");
+	});
+
 	test("legacy session chain keeps the configured fallback tail in /model roles", async () => {
 		setThemeInstance(testTheme);
 		const { ctx, settings, session } = createControllerContext();

@@ -13,13 +13,12 @@ import { parseInternalUrl } from "../internal-urls/parse";
 import { InternalUrlRouter } from "../internal-urls/router";
 import type { Theme } from "../modes/theme/theme";
 import { searchAcceptedArtifacts } from "../session/internal/accepted-artifact-search";
+import { retainDiscoverySecretPolicy, revokeArtifactDiscovery } from "../session/internal/artifact-discovery";
 import {
 	artifactDiscoveryFor,
 	guardDiscoveryDelivery,
-	retainDiscoverySecretPolicy,
-	revokeArtifactDiscovery,
 	takeDiscoveryDeliveryCheck,
-} from "../session/internal/artifact-discovery";
+} from "../session/internal/artifact-discovery-grants";
 import {
 	activeOutputRedactor,
 	DEFAULT_MAX_COLUMN,
@@ -36,6 +35,7 @@ import {
 	parseArchivePathCandidates,
 } from "./archive-reader";
 import { grepArtifactContent } from "./artifact-grep";
+import { captureArtifactUrlOwner, guardArtifactDirectories } from "./artifact-owner";
 import { artifactReadContext } from "./artifact-read-context";
 import { confinedGrep } from "./confine-walk";
 import { wrapUntrustedContent } from "./fetch";
@@ -396,6 +396,12 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 				"Use artifact discovery only in an approved session with a single selector, pattern and optional timeout",
 			);
 		}
+		const artifactOwner = discovery
+			? undefined
+			: captureArtifactUrlOwner(this.session, paths, {
+					denial: "Session artifact read is not authorized",
+				});
+		const assertArtifactOwner = artifactOwner?.assert;
 		const fetchEnabled = this.session.settings.get("fetch.enabled");
 		assertLocalOnlyReadPaths(paths, fetchEnabled);
 		await assertLocalOnlyReadPathsResolved(paths, this.session.cwd, fetchEnabled);
@@ -498,26 +504,35 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 					rawPaths: resolvedPaths,
 					cwd: this.session.cwd,
 					settings: this.session.settings,
-					getArtifactsDir: this.session.getArtifactsDir,
+					getArtifactsDir: artifactOwner?.getArtifactsDir ?? this.session.getArtifactsDir,
 					mcpManager: this.session.getMcpManager?.(),
-					getAuthorizedArtifactsDirs: this.session.getAuthorizedArtifactsDirs,
+					getAuthorizedArtifactsDirs:
+						artifactOwner?.getAuthorizedArtifactsDirs ?? this.session.getAuthorizedArtifactsDirs,
 					internalUrlAction: "search",
 					captureArtifactPath: async url => {
+						if (!assertArtifactOwner) throw new ToolError("Session artifact read is not authorized");
+						assertArtifactOwner();
 						const handler = InternalUrlRouter.instance().getHandler("artifact");
 						if (!(handler instanceof ArtifactProtocolHandler))
 							throw new ToolError("Artifact capture unavailable");
 						const authority = artifactReadContext(this.session);
-						const artifact = await handler.capture(parseInternalUrl(url), authority.context);
+						const artifact = await handler.capture(parseInternalUrl(url), {
+							...authority.context,
+							...guardArtifactDirectories(authority.context, assertArtifactOwner),
+						});
+						assertArtifactOwner();
 						const file = path.resolve(artifact.sourcePath);
 						authority.validate(file);
 						// Retain proofs, not all input bodies, across a multi-target search.
 						if (!artifacts.has(file))
 							artifacts.set(file, {
 								read() {
+									assertArtifactOwner();
 									authority.validate(file);
 									return artifact.readBytes(0, Math.min(ARTIFACT_GREP_BYTES, artifact.size));
 								},
 								validate() {
+									assertArtifactOwner();
 									authority.validate(file);
 									artifact.validate();
 								},
@@ -930,6 +945,7 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 				if (completedResult) {
 					throwIfSearchCancelled();
 					for (const artifact of artifacts.values()) artifact.validate();
+					assertArtifactOwner?.();
 					throwIfSearchCancelled();
 				}
 			}

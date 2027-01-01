@@ -6,6 +6,7 @@ import * as path from "node:path";
 import * as native from "@gajae-code/natives";
 import { ArtifactManager } from "../src/session/artifacts";
 import { ManagedSessionDescendantStore, managedDirectoryRoot } from "../src/session/internal/managed-session-storage";
+import type { SessionArtifactPublication } from "../src/session/session-manager";
 import { createManagedTaskPersistence } from "../src/task/executor";
 
 const temporaryDirectories: string[] = [];
@@ -40,7 +41,81 @@ describe("explicit artifact path allocation", () => {
 	});
 });
 
+function callableOnlyPublication(): SessionArtifactPublication {
+	return (async (_content: string, _toolType: string) => undefined) as SessionArtifactPublication;
+}
+
 describe.skipIf(process.platform !== "linux")("managed task descendant persistence", () => {
+	it("opens a staged session with a callable-only publication and managed artifacts", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-task-callable-staged-"));
+		temporaryDirectories.push(root);
+		const artifacts = new ArtifactManager(
+			new ManagedSessionDescendantStore(managedDirectoryRoot(root), path.join(root, "artifacts")),
+		);
+		const persistence = createManagedTaskPersistence(artifacts, "0-staged", undefined, () =>
+			callableOnlyPublication(),
+		);
+		const session = await persistence.openStagedSession(root);
+		try {
+			expect(session.getSessionFile()).toMatch(/\.staging[/\\].+\.jsonl$/);
+		} finally {
+			await session.discardStaged();
+		}
+	});
+
+	it("publishes output with a callable-only publication and managed artifacts", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-task-callable-output-"));
+		temporaryDirectories.push(root);
+		const artifactsDir = path.join(root, "artifacts");
+		const artifacts = new ArtifactManager(
+			new ManagedSessionDescendantStore(managedDirectoryRoot(root), artifactsDir),
+		);
+		const persistence = createManagedTaskPersistence(artifacts, "0-callable", undefined, () =>
+			callableOnlyPublication(),
+		);
+		await persistence.publishOutput("callable-only output", Buffer.from('{"kind":"callable-only"}', "utf8"));
+		expect(await readSelected(artifactsDir, "0-callable")).toEqual({
+			output: "callable-only output",
+			metadata: '{"kind":"callable-only"}',
+		});
+	});
+
+	it("publishes review findings with a callable-only publication and managed artifacts", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-task-callable-review-"));
+		temporaryDirectories.push(root);
+		const artifactsDir = path.join(root, "artifacts");
+		const artifacts = new ArtifactManager(
+			new ManagedSessionDescendantStore(managedDirectoryRoot(root), artifactsDir),
+		);
+		const persistence = createManagedTaskPersistence(artifacts, "0-review", undefined, () =>
+			callableOnlyPublication(),
+		);
+		const finding = {
+			title: "[P2] Callable-only publisher finding",
+			body: "callable-only-review-finding",
+			priority: "P2" as const,
+			confidence: 0.9,
+			file_path: "src/task/executor.ts",
+			line_start: 1,
+			line_end: 2,
+		};
+		const reference = await persistence.publishReviewFindings([finding]);
+		const files = await fs.readdir(artifactsDir);
+		const findingsFile = files.find(file => file.endsWith(".review-findings.log"));
+		if (!findingsFile) throw new Error("Expected review findings artifact");
+		expect(reference).toMatchObject({
+			uri: `artifact://${findingsFile.slice(0, -".review-findings.log".length)}`,
+			findingCount: 1,
+		});
+		expect(JSON.parse(await fs.readFile(path.join(artifactsDir, findingsFile), "utf8"))).toEqual({
+			version: 1,
+			kind: "review-findings",
+			taskId: "0-review",
+			findingCount: 1,
+			findings: [finding],
+		});
+	});
+
 	it("publishes output and metadata through one retained parent capability", async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-task-managed-descendants-"));
 		temporaryDirectories.push(root);
