@@ -1317,10 +1317,13 @@ export function hasBashArtifactFailureNotice(text: string, diagnostic: string | 
 function hasArtifactFailureNotice(text: string, diagnostic: string | undefined): boolean {
 	if (!diagnostic) return false;
 	const normalized = diagnostic.replace(/^(?:failed|unavailable):\s*/u, "");
-	return (
-		hasBashArtifactFailureNotice(text, diagnostic) ||
-		text.includes(`SSH output artifact storage failed: ${normalized}`) ||
-		text.includes(`Artifact storage failed: ${normalized}`)
+	if (hasBashArtifactFailureNotice(text, diagnostic)) return true;
+	const variants = diagnostic === normalized ? [diagnostic] : [diagnostic, normalized];
+	return variants.some(
+		variant =>
+			text.includes(`SSH output artifact storage failed: ${variant}`) ||
+			text.includes(`SSH streaming artifact storage failed: ${variant}`) ||
+			text.includes(`Artifact storage failed: ${variant}`),
 	);
 }
 

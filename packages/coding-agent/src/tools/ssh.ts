@@ -277,8 +277,8 @@ function createSshArtifactPublisher(
 			if (!artifactId) return { status: "unavailable" };
 			// OutputSink already counts source omissions; this adapter makes no further cut.
 			return { status: "published", artifactId };
-		} catch (error) {
-			return { status: "failed", diagnostic: error instanceof Error ? error.message : String(error) };
+		} catch {
+			return { status: "failed", diagnostic: "artifact save rejected" };
 		}
 	};
 }
@@ -294,8 +294,8 @@ function withSshArtifactOwner(
 			const published = await publisher(content, info);
 			assertOwner();
 			return published;
-		} catch (error) {
-			return { status: "failed", diagnostic: error instanceof Error ? error.message : String(error) };
+		} catch {
+			return { status: "failed", diagnostic: "artifact save rejected" };
 		}
 	};
 }

@@ -669,6 +669,51 @@ describe("ssh remote output trust boundary", () => {
 		}
 	});
 
+	it("ssh execute hides a rejected streaming publisher error and preserves the diagnostic", async () => {
+		const remote = overlongRemote("HEADMARKER", "TAILMARKER");
+		const privateMessage = "/private/session artifact://bogus";
+		const publishArtifact = vi.fn(async () => {
+			throw new Error(privateMessage);
+		});
+		const session = {
+			settings: Settings.isolated({ "tools.artifactHeadBytes": 0, "tools.maxInlineResultBytes": 12 }),
+			allocateOutputArtifact: vi.fn(async () => ({})),
+			captureArtifactPublication: () => publishArtifact,
+		} as unknown as ToolSession;
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async (_host, _command, options) => {
+			const sink = new OutputSink({
+				artifactPublisher: options?.artifactPublisher,
+				artifactMaxBytes: 1024,
+				spillThreshold: 128,
+			});
+			sink.push(remote);
+			return { exitCode: 0, cancelled: false, ...(await sink.dump()) };
+		};
+		const manager = SessionManager.inMemory();
+		const wrapped = wrapToolWithMetaNotice(tool(session));
+		const result = await settle(
+			wrapped.execute("ssh-stream-rejected", { host: "box", command: "cat", timeout: 1 }, undefined, undefined, {
+				settings: session.settings,
+				sessionManager: createReadonlySessionManager(manager),
+			} as AgentToolContext),
+		);
+		expect(publishArtifact).toHaveBeenCalledTimes(1);
+		const text = textOf(result);
+		expect(text).toContain("Artifact storage failed: failed: artifact save rejected");
+		expect(text).not.toContain(privateMessage);
+		expect(text).not.toContain("/private/session");
+		expect(JSON.stringify(result)).not.toContain(privateMessage);
+		expect(JSON.stringify(result)).not.toContain("/private/session");
+		expect(text).not.toContain("artifact://");
+		expect(text.match(/Artifact storage failed:/g) ?? []).toHaveLength(1);
+		expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
+		expect(result.details?.meta?.truncation?.artifactFailureDiagnostic).toBe("failed: artifact save rejected");
+		const snapshot = JSON.stringify(result);
+		await Bun.sleep(0);
+		expect(JSON.stringify(result)).toBe(snapshot);
+	});
+
 	it("ssh execute publishes an explicit SDK full-output fallback through the lifecycle publisher", async () => {
 		const remote = overlongRemote("HEADMARKER", "TAILMARKER");
 		const published: Array<{ content: string; toolType: string }> = [];

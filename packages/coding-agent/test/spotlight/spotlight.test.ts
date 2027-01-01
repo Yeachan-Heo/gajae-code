@@ -16,7 +16,11 @@ import { loadSecretsWithStatus } from "../../src/secrets";
 import { AgentSession } from "../../src/session/agent-session";
 import { AuthStorage } from "../../src/session/auth-storage";
 import type { ClientBridge, ClientBridgeTerminalHandle } from "../../src/session/client-bridge";
-import { createReadonlySessionManager, SessionManager } from "../../src/session/session-manager";
+import {
+	createReadonlySessionManager,
+	type SessionArtifactPublication,
+	SessionManager,
+} from "../../src/session/session-manager";
 import { HttpSpotlightScorer, MAX_SPOTLIGHT_RESPONSE_BYTES } from "../../src/spotlight/client";
 import {
 	createSpotlightScorer,
@@ -26,6 +30,7 @@ import {
 	SPOTLIGHT_TIMEOUT_MAX_MS,
 	spotlightTriggerBytes,
 } from "../../src/spotlight/config";
+import * as spotlightConfig from "../../src/spotlight/config";
 import { buildSpotlightCallContext } from "../../src/spotlight/context";
 import {
 	SPOTLIGHT_BASH_WINDOW_BUDGET,
@@ -1017,11 +1022,20 @@ describe("Spotlight tool-result integration", () => {
 		const input = Array.from({ length: 200 }, (_, i) => `needle row ${i} padding padding padding`).join("\n");
 		const manager = SessionManager.inMemory();
 		const stalled = Promise.withResolvers<string | undefined>();
+		const publishArtifact = vi.fn(() => stalled.promise);
 		const saveArtifact = vi.spyOn(manager, "saveArtifact").mockImplementation(() => stalled.promise);
-		let capturedBeforeScorerRequest = false;
-		const captureArtifactPublication = vi.spyOn(manager, "captureArtifactPublication").mockImplementation(() => {
-			capturedBeforeScorerRequest = server.requests.length === 0;
-			return () => stalled.promise;
+		const captureArtifactPublication = vi
+			.spyOn(manager, "captureArtifactPublication")
+			.mockImplementation(() => publishArtifact as unknown as SessionArtifactPublication);
+		const scorerGate = Promise.withResolvers<void>();
+		const scorerStarted = Promise.withResolvers<void>();
+		let capturesAtScorerStart = -1;
+		const originalCreateScorer = spotlightConfig.createSpotlightScorer;
+		const createScorerSpy = vi.spyOn(spotlightConfig, "createSpotlightScorer").mockImplementation(async (...args) => {
+			capturesAtScorerStart = captureArtifactPublication.mock.calls.length;
+			scorerStarted.resolve();
+			await scorerGate.promise;
+			return await originalCreateScorer(...args);
 		});
 		const started = Date.now();
 		try {
@@ -1035,29 +1049,36 @@ describe("Spotlight tool-result integration", () => {
 				}),
 				sessionManager: createReadonlySessionManager(manager),
 			} as unknown as AgentToolContext;
-			const result = await wrapToolWithMetaNotice(makeSearchTool("search", [{ type: "text", text: input }])).execute(
+			const execution = wrapToolWithMetaNotice(makeSearchTool("search", [{ type: "text", text: input }])).execute(
 				"stalled-spotlight-save",
 				{},
 				undefined,
 				undefined,
 				context,
 			);
+			await scorerStarted.promise;
+			expect(capturesAtScorerStart).toBe(1);
+			scorerGate.resolve();
+			const result = await execution;
 			const elapsed = Date.now() - started;
 			expect(elapsed).toBeGreaterThanOrEqual(900);
 			expect(elapsed).toBeLessThan(4_000);
-			expect(capturedBeforeScorerRequest).toBe(true);
 			expect(server.requests.length).toBeGreaterThan(0);
 			expect(textOf(result)).toBe(
 				`${input}\n\nArtifact storage failed: save timed out after 1000ms; no artifact reference is available`,
 			);
 			expect(textOf(result)).not.toContain("artifact://");
 			expect((result.details as { meta?: { shaping?: unknown } } | undefined)?.meta?.shaping).toBeUndefined();
+			expect(saveArtifact).not.toHaveBeenCalled();
+			expect(publishArtifact).toHaveBeenCalledTimes(1);
 			stalled.resolve("late-spotlight-artifact");
 			await Bun.sleep(0);
-			expect(saveArtifact.mock.calls.length + captureArtifactPublication.mock.calls.length).toBe(1);
+			expect(publishArtifact).toHaveBeenCalledTimes(1);
 			expect(textOf(result)).not.toContain("late-spotlight-artifact");
 		} finally {
+			scorerGate.resolve();
 			stalled.resolve(undefined);
+			createScorerSpy.mockRestore();
 			saveArtifact.mockRestore();
 			captureArtifactPublication.mockRestore();
 		}
