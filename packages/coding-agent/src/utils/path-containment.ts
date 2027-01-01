@@ -20,6 +20,8 @@ export interface PathContainmentOptions {
 	directoryCaseSensitive?: (directoryPath: string) => boolean | undefined;
 	/** Physical identity probe; undefined means the answer is not known. */
 	samePhysicalObject?: (left: string, right: string) => boolean | undefined;
+	/** Windows ordinal case-fold probe; defaults to the native Windows binding. */
+	caseFold?: (value: string) => string | undefined;
 }
 
 /** Test seam for hosts that cannot exercise Windows filesystem semantics directly. */
@@ -31,6 +33,7 @@ interface ResolvedPathContainmentOptions {
 	canonicalize: (target: string, pathApi: PathContainmentPathApi) => string;
 	directoryCaseSensitive: (directoryPath: string) => boolean | undefined;
 	samePhysicalObject: (left: string, right: string) => boolean | undefined;
+	caseFold: (value: string) => string | undefined;
 }
 
 function defaultCanonicalize(target: string, pathApi: PathContainmentPathApi): string {
@@ -72,6 +75,15 @@ function defaultSamePhysicalObject(left: string, right: string): boolean | undef
 	}
 }
 
+function defaultWindowsOrdinalCaseFold(value: string): string | undefined {
+	if (process.platform !== "win32") return undefined;
+	try {
+		return nativeBindings.windowsOrdinalCaseFold(value);
+	} catch {
+		return undefined;
+	}
+}
+
 function resolveOptions(options?: PathContainmentOptions): ResolvedPathContainmentOptions {
 	const merged = { ...(PathContainmentTestHooks.options ?? {}), ...(options ?? {}) };
 	const platform = merged.platform ?? process.platform;
@@ -82,6 +94,7 @@ function resolveOptions(options?: PathContainmentOptions): ResolvedPathContainme
 		canonicalize: merged.canonicalize ?? defaultCanonicalize,
 		directoryCaseSensitive: merged.directoryCaseSensitive ?? defaultDirectoryCaseSensitive,
 		samePhysicalObject: merged.samePhysicalObject ?? defaultSamePhysicalObject,
+		caseFold: merged.caseFold ?? defaultWindowsOrdinalCaseFold,
 	};
 }
 
@@ -100,14 +113,31 @@ function joinSegments(root: string, segments: readonly string[], pathApi: PathCo
 	return segments.length === 0 ? root : pathApi.join(root, ...segments);
 }
 
-function rootsMatch(leftRoot: string, rightRoot: string, platform: NodeJS.Platform): boolean {
-	if (platform === "win32") return leftRoot.toLowerCase() === rightRoot.toLowerCase();
-	return leftRoot === rightRoot;
+function rootsMatch(
+	leftRoot: string,
+	rightRoot: string,
+	platform: NodeJS.Platform,
+	caseFold: (value: string) => string | undefined,
+): boolean {
+	if (leftRoot === rightRoot) return true;
+	if (platform !== "win32") return false;
+	const leftFolded = caseFold(leftRoot);
+	const rightFolded = caseFold(rightRoot);
+	return leftFolded !== undefined && rightFolded !== undefined && leftFolded === rightFolded;
 }
 
-function caseOnlyWindowsDifference(left: string, right: string, platform: NodeJS.Platform): boolean {
+function caseOnlyWindowsDifference(
+	left: string,
+	right: string,
+	platform: NodeJS.Platform,
+	caseFold: (value: string) => string | undefined,
+): boolean | undefined {
 	if (left === right) return true;
-	return platform === "win32" && left.toLowerCase() === right.toLowerCase();
+	if (platform !== "win32") return false;
+	const leftFolded = caseFold(left);
+	const rightFolded = caseFold(right);
+	if (leftFolded === undefined || rightFolded === undefined) return undefined;
+	return leftFolded === rightFolded;
 }
 
 function relativeAfterContainedPrefix(
@@ -124,28 +154,32 @@ function caseExactContainmentRelative(
 	pathApi: PathContainmentPathApi,
 	platform: NodeJS.Platform,
 	allowCaseFold: boolean,
-	resolved: ResolvedPathContainmentOptions | undefined,
+	resolved: ResolvedPathContainmentOptions,
 ): string | null {
 	const rootInfo = splitPathSegments(root, pathApi);
 	const candidateInfo = splitPathSegments(candidate, pathApi);
-	if (!rootsMatch(rootInfo.root, candidateInfo.root, platform)) return null;
+	if (!rootsMatch(rootInfo.root, candidateInfo.root, platform, resolved.caseFold)) return null;
 	if (candidateInfo.segments.length < rootInfo.segments.length) return null;
 	for (let index = 0; index < rootInfo.segments.length; index += 1) {
 		const rootSegment = rootInfo.segments[index]!;
 		const candidateSegment = candidateInfo.segments[index]!;
 		if (rootSegment === candidateSegment) continue;
-		if (!allowCaseFold || !caseOnlyWindowsDifference(rootSegment, candidateSegment, platform)) return null;
-		// Only case differs. Proof of physical identity wins; otherwise ask the
-		// containing directory whether its names are case-sensitive. An unknown
-		// answer keeps containment (safe: a real inside store must not be called
-		// unrelated) rather than risking a missed relocation or fence.
+		const caseDifference = allowCaseFold
+			? caseOnlyWindowsDifference(rootSegment, candidateSegment, platform, resolved.caseFold)
+			: false;
+		if (caseDifference === false) return null;
+		// Only case differs (or the ordinal fold answer is unknown). Proof of
+		// physical identity wins; otherwise ask the containing directory whether
+		// its names are case-sensitive. An unknown answer keeps containment (safe:
+		// a real inside store must not be called unrelated) rather than risking a
+		// missed relocation or fence.
 		const rootEntry = joinSegments(rootInfo.root, rootInfo.segments.slice(0, index + 1), pathApi);
 		const candidateEntry = joinSegments(candidateInfo.root, candidateInfo.segments.slice(0, index + 1), pathApi);
-		const sameObject = resolved?.samePhysicalObject(rootEntry, candidateEntry);
+		const sameObject = resolved.samePhysicalObject(rootEntry, candidateEntry);
 		if (sameObject === true) continue;
 		if (sameObject === false) return null;
 		const parentDirectory = joinSegments(candidateInfo.root, candidateInfo.segments.slice(0, index), pathApi);
-		const caseSensitive = resolved?.directoryCaseSensitive(parentDirectory);
+		const caseSensitive = resolved.directoryCaseSensitive(parentDirectory);
 		if (caseSensitive === true) return null;
 	}
 	return relativeAfterContainedPrefix(rootInfo.segments, candidateInfo.segments, pathApi);
@@ -167,7 +201,7 @@ export function lexicalPathContainmentRelative(
 		resolved.pathApi,
 		resolved.platform,
 		false,
-		undefined,
+		resolved,
 	);
 }
 
@@ -242,14 +276,15 @@ export function lexicalPathLocationsEqual(left: string, right: string, options?:
 	if (resolvedLeft === resolvedRight) return true;
 	const leftInfo = splitPathSegments(resolvedLeft, resolved.pathApi);
 	const rightInfo = splitPathSegments(resolvedRight, resolved.pathApi);
-	if (!rootsMatch(leftInfo.root, rightInfo.root, resolved.platform)) return false;
+	if (!rootsMatch(leftInfo.root, rightInfo.root, resolved.platform, resolved.caseFold)) return false;
 	if (leftInfo.segments.length !== rightInfo.segments.length) return false;
 	for (let index = 0; index < leftInfo.segments.length; index += 1) {
 		const leftSegment = leftInfo.segments[index]!;
 		const rightSegment = rightInfo.segments[index]!;
 		if (leftSegment === rightSegment) continue;
 		if (resolved.platform !== "win32") return false;
-		if (!caseOnlyWindowsDifference(leftSegment, rightSegment, resolved.platform)) return false;
+		if (caseOnlyWindowsDifference(leftSegment, rightSegment, resolved.platform, resolved.caseFold) !== true)
+			return false;
 		const leftEntry = joinSegments(leftInfo.root, leftInfo.segments.slice(0, index + 1), resolved.pathApi);
 		const rightEntry = joinSegments(rightInfo.root, rightInfo.segments.slice(0, index + 1), resolved.pathApi);
 		if (isSymbolicLink(leftEntry) || isSymbolicLink(rightEntry)) return false;

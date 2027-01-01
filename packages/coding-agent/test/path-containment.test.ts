@@ -21,12 +21,30 @@ afterEach(() => {
 	}
 });
 
+function testWindowsOrdinalCaseFold(value: string): string {
+	let folded = "";
+	for (const character of value) {
+		if (character === "İ" || character === "ß") {
+			folded += character;
+			continue;
+		}
+		if (character === "σ" || character === "ς") {
+			folded += "Σ";
+			continue;
+		}
+		const upper = character.toUpperCase();
+		folded += upper.length === character.length ? upper : character;
+	}
+	return folded;
+}
+
 function windowsSeam(overrides: Partial<PathContainmentOptions> = {}): PathContainmentOptions {
 	return {
 		platform: "win32",
 		pathApi: path.win32,
 		canonicalize: (target, api) => api.resolve(target),
 		samePhysicalObject: () => undefined,
+		caseFold: testWindowsOrdinalCaseFold,
 		...overrides,
 	};
 }
@@ -112,9 +130,26 @@ describe("path containment", () => {
 	});
 
 	test("lexical containment stays case-exact on Windows volume roots", () => {
-		const seam: PathContainmentOptions = { platform: "win32", pathApi: path.win32 };
+		const seam = windowsSeam();
 		expect(lexicalPathContainmentRelative("c:\\work\\Store", "C:\\work\\Store\\child", seam)).toBe("child");
 		expect(lexicalPathContainmentRelative("C:\\work\\Store", "C:\\work\\store\\child", seam)).toBeNull();
+	});
+
+	test("Windows ordinal fold distinguishes Unicode expansions and admits final sigma aliases", () => {
+		const seam = windowsSeam({
+			directoryCaseSensitive: () => false,
+			samePhysicalObject: () => undefined,
+		});
+		expect(pathContainsPath("C:\\work\\İ", "C:\\work\\i\u0307\\child", seam)).toBe(false);
+		expect(pathLocationsEqual("C:\\work\\İ", "C:\\work\\i\u0307", seam)).toBe(false);
+		expect(pathContainsPath("C:\\work\\σ", "C:\\work\\ς\\child", seam)).toBe(true);
+		expect(lexicalPathLocationsEqual("C:\\work\\σ", "C:\\work\\ς", seam)).toBe(true);
+	});
+
+	test("Windows ordinal fold keeps UNC root aliases separate from Unicode expansions", () => {
+		const seam = windowsSeam({ directoryCaseSensitive: () => false });
+		expect(pathContainsPath("\\\\server\\Share\\dir", "\\\\server\\SHARE\\dir\\child", seam)).toBe(true);
+		expect(pathContainsPath("\\\\server\\İ\\dir", "\\\\server\\i\u0307\\dir\\child", seam)).toBe(false);
 	});
 
 	test("Task move scopes use injected Windows case semantics for sibling and alias stores", async () => {
