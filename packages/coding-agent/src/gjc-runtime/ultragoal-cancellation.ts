@@ -458,29 +458,12 @@ async function markStopRecoveryReceiptPublished(
 	return marked;
 }
 
-function readRegularUtf8FileSync(file: string): string | undefined {
-	try {
-		const before = fsSync.lstatSync(file);
-		if (!before.isFile() || before.isSymbolicLink()) return undefined;
-		const fd = fsSync.openSync(file, fsSync.constants.O_RDONLY | (fsSync.constants.O_NOFOLLOW ?? 0));
-		try {
-			const stat = fsSync.fstatSync(fd);
-			if (!stat.isFile() || stat.dev !== before.dev || stat.ino !== before.ino) return undefined;
-			return fsSync.readFileSync(fd, "utf8");
-		} finally {
-			fsSync.closeSync(fd);
-		}
-	} catch {
-		return undefined;
-	}
-}
-
-function stopRecoveryReceiptMigrationState(
+async function stopRecoveryReceiptMigrationState(
 	domain: string,
 	cwd: string,
 	sessionId: string,
 	digest: string,
-): "indexed" | "current" | "legacy" {
+): Promise<"indexed" | "current" | "legacy"> {
 	let foundBase = false;
 	let foundCurrent = false;
 	for (const directory of stopRecoveryDirectories()) {
@@ -497,7 +480,7 @@ function stopRecoveryReceiptMigrationState(
 		} catch {
 			continue;
 		}
-		const indexText = readRegularUtf8FileSync(stopRecoveryIndexPath(directory, domain, cwd, sessionId));
+		const indexText = await readRegularUtf8File(stopRecoveryIndexPath(directory, domain, cwd, sessionId));
 		if (indexText?.split(/\r?\n/).some(line => line.trim() === digest)) return "indexed";
 		const receiptPath = path.join(directory, `${digest}.json`);
 		let stat: fsSync.Stats;
@@ -515,7 +498,7 @@ function stopRecoveryReceiptMigrationState(
 			foundCurrent = true;
 			continue;
 		}
-		const raw = readRegularUtf8FileSync(receiptPath);
+		const raw = await readRegularUtf8File(receiptPath);
 		if (!raw) {
 			foundCurrent = true;
 			continue;
@@ -561,7 +544,7 @@ async function migrateStopRecoveryReceipt(
 ): Promise<void> {
 	try {
 		const digest = stopRecoveryDigest(domain, payload, hostAuth, keyId);
-		if (stopRecoveryReceiptMigrationState(domain, cwd, sessionId, digest) !== "legacy") return;
+		if ((await stopRecoveryReceiptMigrationState(domain, cwd, sessionId, digest)) !== "legacy") return;
 		if (!(await recordStopRecoveryReceipt(domain, payload, hostAuth, keyId))) return;
 		await markStopRecoveryReceiptPublished(domain, cwd, sessionId, payload, hostAuth, keyId);
 	} catch {
@@ -983,7 +966,7 @@ async function prepareLegacyStopLookupContext(): Promise<LegacyStopLookupContext
 	if (!installationSecret) return undefined;
 	const directories: Array<{ directory: string; usableKey?: string }> = [];
 	for (const directory of existingDirectories) {
-		const keyText = readRegularUtf8FileSync(path.join(directory, STOP_RECOVERY_KEY_FILENAME))?.trim();
+		const keyText = (await readRegularUtf8File(path.join(directory, STOP_RECOVERY_KEY_FILENAME)))?.trim();
 		directories.push({
 			directory,
 			...(keyText && STOP_RECOVERY_KEY_PATTERN.test(keyText) ? { usableKey: keyText } : {}),
