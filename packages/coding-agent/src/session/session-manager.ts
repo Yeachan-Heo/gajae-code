@@ -1255,6 +1255,12 @@ export interface ThinkingLevelChangeEntry extends SessionEntryBase {
 	 * never mints session scope without operator effort intent (issue #4695).
 	 */
 	operatorIntent?: boolean;
+	/**
+	 * Marker-only field on bounded provider-state clones: identifies a legacy staged
+	 * thinking_level_change that preceded a staged default model_change so bounded reduction
+	 * retains the intermediate staging link. Never written to the session transcript.
+	 */
+	providerStateLegacyStagingRole?: string;
 }
 
 export interface ModelChangeEntry extends SessionEntryBase {
@@ -1706,7 +1712,7 @@ function countParentBucketRecords(bytes: Uint8Array, parentId: string): number {
 }
 
 /** Incremented whenever `providerStateEntryKey` changes which entries provider state retains. */
-const SESSION_MEMORY_PROVIDER_STATE_KEY_VERSION = 4;
+const SESSION_MEMORY_PROVIDER_STATE_KEY_VERSION = 5;
 
 interface SessionMemoryCommitContents extends CommitMarkerContents {
 	retirementFirstKeptEntryId?: string;
@@ -1764,6 +1770,10 @@ function providerStateStagedDefaultKey(role: string): string {
 	return `model_change:default:staged:${role}`;
 }
 
+function providerStateStagedThinkingKey(role: string): string {
+	return `thinking_level_change:staged:${role}`;
+}
+
 function providerStateEntryKey(entry: SessionEntry): string | undefined {
 	if (!isProviderStateEntry(entry)) return undefined;
 	if (
@@ -1783,6 +1793,16 @@ function providerStateEntryKey(entry: SessionEntry): string | undefined {
 			return providerStateStagedDefaultKey(stagingRole);
 		}
 		return `${entry.type}:${entry.role ?? "default"}`;
+	}
+	if (entry.type === "thinking_level_change") {
+		// A legacy staged role selection can have an intermediate thinking change between
+		// its chain and default model_change. Retain that staging link under its own key
+		// so a later thinking change cannot evict it from bounded provider state.
+		const stagingRole = entry.providerStateLegacyStagingRole;
+		if (stagingRole !== undefined && stagingRole.length > 0) {
+			return providerStateStagedThinkingKey(stagingRole);
+		}
+		return entry.type;
 	}
 	if (entry.type === "configured_model_chain") {
 		// A staged selection can carry its thinking change on the chain record. Keep
@@ -1817,7 +1837,7 @@ function providerStatePreviousChainClone(entry: SessionEntry): ConfiguredModelCh
 function legacyStagedDefaultPromotion(
 	roleEntry: SessionEntry,
 	currentDefaultEntry: SessionEntry | undefined,
-): { defaultKey: string; stagingKey: string; annotated: ModelChangeEntry } | undefined {
+): { defaultKey: string; stagingKey: string; role: string; annotated: ModelChangeEntry } | undefined {
 	if (roleEntry.type !== "model_change") return undefined;
 	const role = roleEntry.role;
 	if (
@@ -1837,7 +1857,27 @@ function legacyStagedDefaultPromotion(
 	return {
 		defaultKey: PROVIDER_STATE_DEFAULT_MODEL_CHANGE_KEY,
 		stagingKey: providerStateStagedDefaultKey(role),
+		role,
 		annotated: { ...currentDefaultEntry, providerStateLegacyStagingRole: role },
+	};
+}
+
+/**
+ * Return a bounded provider-state clone of the intermediate thinking_level_change that
+ * immediately preceded a promoted legacy staged default model_change, so a later thinking
+ * change cannot evict the staging link from provider state.
+ */
+function legacyStagedThinkingPromotion(
+	thinkingEntry: SessionEntry | undefined,
+	defaultEntryId: string | undefined,
+	role: string,
+): { stagingKey: string; annotated: ThinkingLevelChangeEntry } | undefined {
+	if (thinkingEntry?.type !== "thinking_level_change") return undefined;
+	if (thinkingEntry.providerStateLegacyStagingRole !== undefined) return undefined;
+	if (defaultEntryId === undefined || thinkingEntry.id !== defaultEntryId) return undefined;
+	return {
+		stagingKey: providerStateStagedThinkingKey(role),
+		annotated: { ...thinkingEntry, providerStateLegacyStagingRole: role },
 	};
 }
 
@@ -12851,10 +12891,8 @@ export class SessionManager {
 							return fail("bounded_scan_unsupported");
 					}
 					const providerEntry = record as unknown as SessionEntry;
-					const promotion = legacyStagedDefaultPromotion(
-						providerEntry,
-						providerState.get(PROVIDER_STATE_DEFAULT_MODEL_CHANGE_KEY)?.entry,
-					);
+					const currentDefaultEntry = providerState.get(PROVIDER_STATE_DEFAULT_MODEL_CHANGE_KEY)?.entry;
+					const promotion = legacyStagedDefaultPromotion(providerEntry, currentDefaultEntry);
 					if (promotion) {
 						const defaultSlot = providerState.get(promotion.defaultKey)!;
 						providerState.delete(promotion.defaultKey);
@@ -12872,6 +12910,31 @@ export class SessionManager {
 							entry: promotion.annotated,
 							bytes: promotedBytes,
 						});
+						const thinkingSlot = providerState.get("thinking_level_change");
+						const thinkingPromotion = legacyStagedThinkingPromotion(
+							thinkingSlot?.entry,
+							currentDefaultEntry?.parentId ?? undefined,
+							promotion.role,
+						);
+						if (thinkingSlot && thinkingPromotion) {
+							const priorStagedThinking = providerState.get(thinkingPromotion.stagingKey);
+							providerState.delete("thinking_level_change");
+							providerStateBytes -= thinkingSlot.bytes;
+							if (priorStagedThinking) {
+								providerState.delete(thinkingPromotion.stagingKey);
+								providerStateBytes -= priorStagedThinking.bytes;
+							}
+							const promotedThinkingBytes =
+								Buffer.byteLength(JSON.stringify(thinkingPromotion.annotated), "utf8") + 64;
+							if (providerStateBytes + promotedThinkingBytes > REDUCER_BUDGET_BYTES)
+								return fail("bounded_scan_budget");
+							providerStateBytes += promotedThinkingBytes;
+							providerState.set(thinkingPromotion.stagingKey, {
+								ordinal: thinkingSlot.ordinal,
+								entry: thinkingPromotion.annotated,
+								bytes: promotedThinkingBytes,
+							});
+						}
 					}
 					const providerKey = providerStateEntryKey(providerEntry);
 					if (providerKey) {
@@ -18549,12 +18612,22 @@ export class SessionManager {
 		const providerState = new Map<string, { order: number; ordinal: number; entry: SessionEntry }>();
 		let providerStateBytes = 0;
 		let pendingLegacyStaging: { parentId: string; role: string } | undefined;
+		let pendingLegacyThinkingStaging: { parentId: string; role: string } | undefined;
 		while (active && activeSteps <= sessionEntries.length) {
 			const ordinal = sessionEntries.length - activeSteps - 1;
 			if (!activeCompaction && active.type === "compaction") activeCompaction = active;
 			const pendingStaging = pendingLegacyStaging;
+			const pendingThinkingStaging = pendingLegacyThinkingStaging;
 			pendingLegacyStaging = undefined;
+			pendingLegacyThinkingStaging = undefined;
 			let providerEntry: SessionEntry = active;
+			if (
+				pendingThinkingStaging &&
+				active.type === "thinking_level_change" &&
+				active.id === pendingThinkingStaging.parentId
+			) {
+				providerEntry = { ...active, providerStateLegacyStagingRole: pendingThinkingStaging.role };
+			}
 			if (
 				pendingStaging &&
 				active.type === "model_change" &&
@@ -18563,6 +18636,8 @@ export class SessionManager {
 				active.id === pendingStaging.parentId
 			) {
 				providerEntry = { ...active, providerStateLegacyStagingRole: pendingStaging.role };
+				if (active.parentId)
+					pendingLegacyThinkingStaging = { parentId: active.parentId, role: pendingStaging.role };
 			}
 			const providerKey = providerStateEntryKey(providerEntry);
 			if (providerKey && !providerState.has(providerKey)) {
@@ -20663,6 +20738,7 @@ export class SessionManager {
 		const providerState = new Map<string, { order: number; entry: SessionEntry }>();
 		let providerStateBytes = 0;
 		let pendingLegacyStaging: { parentId: string; role: string } | undefined;
+		let pendingLegacyThinkingStaging: { parentId: string; role: string } | undefined;
 		while (currentId !== null) {
 			const resolved: { entry: SessionEntry; index: ColdEntryIndex } | undefined =
 				prefetched?.get(currentId) ?? this.#readColdBranchEntry(currentId);
@@ -20671,8 +20747,17 @@ export class SessionManager {
 			const entry: SessionEntry = resolved.entry;
 			const index: ColdEntryIndex = resolved.index;
 			const pendingStaging = pendingLegacyStaging;
+			const pendingThinkingStaging = pendingLegacyThinkingStaging;
 			pendingLegacyStaging = undefined;
+			pendingLegacyThinkingStaging = undefined;
 			let providerEntry: SessionEntry = entry;
+			if (
+				pendingThinkingStaging &&
+				entry.type === "thinking_level_change" &&
+				entry.id === pendingThinkingStaging.parentId
+			) {
+				providerEntry = { ...entry, providerStateLegacyStagingRole: pendingThinkingStaging.role };
+			}
 			if (
 				pendingStaging &&
 				entry.type === "model_change" &&
@@ -20681,6 +20766,7 @@ export class SessionManager {
 				entry.id === pendingStaging.parentId
 			) {
 				providerEntry = { ...entry, providerStateLegacyStagingRole: pendingStaging.role };
+				if (entry.parentId) pendingLegacyThinkingStaging = { parentId: entry.parentId, role: pendingStaging.role };
 			}
 			const providerKey = providerStateEntryKey(providerEntry);
 			if (providerKey && !providerState.has(providerKey)) {
@@ -21091,6 +21177,31 @@ export class SessionManager {
 				baseProviderOrder = baseProviderOrder
 					.filter(key => key !== promotion.stagingKey)
 					.map(key => (key === promotion.defaultKey ? promotion.stagingKey : key));
+				const thinkingCandidate = currentDefaultEntry
+					? baseProviderEntries.find(
+							candidate =>
+								candidate.type === "thinking_level_change" && candidate.id === currentDefaultEntry.parentId,
+						)
+					: undefined;
+				const thinkingPromotion = legacyStagedThinkingPromotion(
+					thinkingCandidate,
+					currentDefaultEntry?.parentId ?? undefined,
+					promotion.role,
+				);
+				const thinkingSourceKey = thinkingCandidate ? providerStateEntryKey(thinkingCandidate) : undefined;
+				if (
+					thinkingCandidate &&
+					thinkingPromotion &&
+					thinkingSourceKey &&
+					baseProviderOrder.includes(thinkingSourceKey)
+				) {
+					baseProviderEntries = baseProviderEntries
+						.filter(candidate => providerStateEntryKey(candidate) !== thinkingPromotion.stagingKey)
+						.map(candidate => (candidate === thinkingCandidate ? thinkingPromotion.annotated : candidate));
+					baseProviderOrder = baseProviderOrder
+						.filter(key => key !== thinkingPromotion.stagingKey)
+						.map(key => (key === thinkingSourceKey ? thinkingPromotion.stagingKey : key));
+				}
 			}
 		}
 		const providerKey = providerStateEntryKey(entry);
