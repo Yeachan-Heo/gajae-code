@@ -8,7 +8,7 @@ import { InternalUrlRouter } from "@gajae-code/coding-agent/internal-urls";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
 import { parseReadUrlTarget } from "@gajae-code/coding-agent/tools/fetch";
-import { wrapToolWithMetaNotice } from "@gajae-code/coding-agent/tools/output-meta";
+import { formatOutputNotice, wrapToolWithMetaNotice } from "@gajae-code/coding-agent/tools/output-meta";
 import type { ReadToolDetails } from "@gajae-code/coding-agent/tools/read";
 import { ReadTool } from "@gajae-code/coding-agent/tools/read";
 import * as markit from "@gajae-code/coding-agent/utils/markit";
@@ -568,6 +568,66 @@ describe("read raw line ranges", () => {
 			expect(textOf(follow)).not.toContain("failed");
 		} finally {
 			pageSpy.mockRestore();
+		}
+	});
+
+	it("reports bounded raw head caps against the selected range", async () => {
+		const file = path.join(tmpDir, "bounded-head-cap.txt");
+		const line = (index: number): string => String(index + 1).padStart(4, "0") + "x".repeat(440);
+		await fsp.writeFile(file, Array.from({ length: 6000 }, (_, index) => line(index)).join("\n"));
+		const result = await new ReadTool(createSession(tmpDir)).execute("bounded-head-cap", {
+			path: `${file}:1-5000:raw`,
+		});
+		const meta = result.details?.meta?.truncation;
+		expect(meta?.totalLines).toBe(5000);
+		expect(meta?.rangeBase).toBe("window");
+		expect(meta?.maxBytes).toBe(2 * 1024 * 1024);
+		expect(meta?.truncatedBy).toBe("bytes");
+		expect(meta?.outputLines).toBeGreaterThan(0);
+		expect(meta?.outputLines).toBeLessThan(5000);
+		expect(meta?.nextOffset).toBe((meta?.outputLines ?? 0) + 1);
+		expect(formatOutputNotice(result.details?.meta)).toContain("selected 5000-line range");
+		expect(textOf(result)).toContain("selected range 1-5000");
+	});
+
+	it("reports retained preview metadata for an oversized bounded raw first line", async () => {
+		const file = path.join(tmpDir, "bounded-first-line.txt");
+		const source = `${"A".repeat(3 * 1024 * 1024)}\n${numbered(99).join("\n")}`;
+		await fsp.writeFile(file, source);
+		const local = await new ReadTool(createSession(tmpDir)).execute("bounded-first-line", {
+			path: `${file}:1-1:raw`,
+		});
+		for (const result of [local]) {
+			const meta = result.details?.meta?.truncation;
+			expect(meta?.totalLines).toBe(1);
+			expect(meta?.totalBytes).toBe(3 * 1024 * 1024);
+			expect(meta?.outputLines).toBe(1);
+			expect(meta?.outputBytes).toBe(2 * 1024 * 1024);
+			expect(meta?.maxBytes).toBe(2 * 1024 * 1024);
+			expect(meta?.rangeBase).toBe("window");
+			expect(meta?.nextOffset).toBeUndefined();
+			expect(formatOutputNotice(result.details?.meta)).not.toContain("Use :1 to continue");
+			expect(textOf(result)).toContain("selected range 1-1");
+		}
+
+		const pdf = path.join(tmpDir, "oversized-first-line.pdf");
+		await fsp.writeFile(pdf, "placeholder");
+		const convertSpy = vi.spyOn(markit, "convertFileWithMarkit").mockResolvedValue({ ok: true, content: source });
+		try {
+			const converted = await new ReadTool(createSession(tmpDir)).execute("bounded-first-line-doc", {
+				path: `${pdf}:1-1:raw`,
+			});
+			const meta = converted.details?.meta?.truncation;
+			expect(meta?.totalLines).toBe(1);
+			expect(meta?.totalBytes).toBe(3 * 1024 * 1024);
+			expect(meta?.outputLines).toBe(1);
+			expect(meta?.outputBytes).toBe(2 * 1024 * 1024);
+			expect(meta?.maxBytes).toBe(2 * 1024 * 1024);
+			expect(meta?.rangeBase).toBe("window");
+			expect(meta?.nextOffset).toBeUndefined();
+			expect(formatOutputNotice(converted.details?.meta)).not.toContain("Use :1 to continue");
+		} finally {
+			convertSpy.mockRestore();
 		}
 	});
 

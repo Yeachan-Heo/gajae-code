@@ -88,6 +88,8 @@ export interface TruncationMeta {
 	artifactFailureNoticeOwner?: "body";
 	/** Exact generated failure notice rendered in the body, used to preserve it without scanning output. */
 	artifactFailureNoticeText?: string;
+	/** Body-owned cap notices that must survive wrapper truncation. */
+	bodyNotice?: string;
 	/** Next offset for pagination (head truncation only) */
 	nextOffset?: number;
 }
@@ -1507,10 +1509,36 @@ async function spillLargeResultToArtifact(
 	}
 
 	const { noticeOverride: _noticeOverride, ...existingBaseMeta } = existingMeta ?? {};
-	const newMeta: OutputMeta = { ...existingBaseMeta, truncation: truncationMeta };
+	const carried = carryBodyCapNotice(truncationMeta, existingMeta?.truncation);
+	const newMeta: OutputMeta = {
+		...existingBaseMeta,
+		truncation: carried.truncation,
+		...(carried.noticeOverride !== undefined ? { noticeOverride: carried.noticeOverride } : {}),
+	};
 	const newDetails = { ...(result.details ?? {}), meta: newMeta };
 
 	return { ...result, content: newContent, details: newDetails };
+}
+
+function carryBodyCapNotice(
+	truncation: TruncationMeta,
+	prior: TruncationMeta | undefined,
+): { truncation: TruncationMeta; noticeOverride?: string } {
+	if (!prior?.bodyNotice) return { truncation };
+	const wrapperNotice = formatTruncationMetaNotice(truncation);
+	return {
+		truncation: {
+			...truncation,
+			noticeOwner: "body",
+			bodyNotice: prior.bodyNotice,
+			...(prior.maxBytes !== undefined ? { maxBytes: prior.maxBytes } : {}),
+			...(prior.partialLine !== undefined ? { partialLine: prior.partialLine } : {}),
+			...(prior.elidedLines !== undefined ? { elidedLines: prior.elidedLines } : {}),
+			...(prior.elidedBytes !== undefined ? { elidedBytes: prior.elidedBytes } : {}),
+			...(prior.rangeBase !== undefined ? { rangeBase: prior.rangeBase } : {}),
+		},
+		noticeOverride: `\n\n${prior.bodyNotice}\n\n[${wrapperNotice}]`,
+	};
 }
 
 const BODY_TRUNCATION_FOOTER_KEY = "__bodyTruncationFooter";
@@ -1784,7 +1812,12 @@ function inlineExcerpt(
 			: priorArtifactFailureDiagnostic;
 	if (artifactFailureDiagnostic !== undefined) truncationMeta.artifactFailureDiagnostic = artifactFailureDiagnostic;
 	const { noticeOverride: _noticeOverride, ...existingBaseMeta } = existingMeta ?? {};
-	const newMeta: OutputMeta = { ...existingBaseMeta, truncation: truncationMeta };
+	const carried = carryBodyCapNotice(truncationMeta, existingMeta?.truncation);
+	const newMeta: OutputMeta = {
+		...existingBaseMeta,
+		truncation: carried.truncation,
+		...(carried.noticeOverride !== undefined ? { noticeOverride: carried.noticeOverride } : {}),
+	};
 	const newDetails = { ...(result.details ?? {}), meta: newMeta };
 	return { ...result, content: newContent, details: newDetails };
 }

@@ -2,9 +2,10 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentToolResult } from "@gajae-code/agent-core";
+import type { AgentToolContext, AgentToolResult } from "@gajae-code/agent-core";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import type { ClientBridge } from "@gajae-code/coding-agent/session/client-bridge";
+import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
 import { wrapToolWithMetaNotice } from "@gajae-code/coding-agent/tools/output-meta";
 import type { ReadToolDetails } from "@gajae-code/coding-agent/tools/read";
@@ -15,6 +16,17 @@ function textOutput(result: AgentToolResult<ReadToolDetails>): string {
 		.filter(c => c.type === "text")
 		.map(c => c.text)
 		.join("\n");
+}
+
+function createContext(settings: Settings, cwd: string): AgentToolContext {
+	return {
+		sessionManager: SessionManager.create(cwd, path.join(cwd, "sessions")),
+		settings,
+		toolNames: ["read"],
+		isIdle: () => true,
+		hasQueuedMessages: () => false,
+		abort: () => {},
+	} as unknown as AgentToolContext;
 }
 
 function createSession(cwd: string, bridge?: ClientBridge): ToolSession {
@@ -458,15 +470,72 @@ describe("read tool multi-range selector", () => {
 		const filePath = path.join(tmpDir, "wrapped-cap.txt");
 		const lines = Array.from({ length: 6000 }, (_, index) => `line ${index + 1}`);
 		await fs.writeFile(filePath, lines.join("\n"));
-		const tool = wrapToolWithMetaNotice(new ReadTool(createSession(tmpDir)));
-		const result = await tool.execute("wrapped-cap", {
-			path: `${filePath}:1-4000,5000-5001`,
-			truncation: "head",
-		});
+		const session = createSession(tmpDir);
+		const tool = wrapToolWithMetaNotice(new ReadTool(session));
+		const result = await tool.execute(
+			"wrapped-cap",
+			{
+				path: `${filePath}:1-4000,5000-6000`,
+				truncation: "head",
+			},
+			undefined,
+			undefined,
+			createContext(session.settings, tmpDir),
+		);
 		const text = textOutput(result);
 		expect(text.match(/\[Range 1-4000 capped:/g)?.length).toBe(1);
-		expect(text).not.toContain("[Showing 3002 of 4002 lines]");
+		expect(text).toContain("omitted source lines 3001-4000");
+		expect(text).toContain("Read artifact://");
+		const meta = result.details?.meta?.truncation;
+		expect(meta?.noticeOwner).toBe("body");
+		expect(meta?.bodyNotice).toContain("omitted source lines 3001-4000");
+		expect(meta?.artifactId).toBeDefined();
+	});
+
+	it("preserves body-owned partial-line cap metadata through output-meta wrapping", async () => {
+		const filePath = path.join(tmpDir, "wrapped-partial.txt");
+		await fs.writeFile(filePath, ["alpha", "Z".repeat(60_000), "gamma", "delta"].join("\n"));
+		const session = createSession(tmpDir);
+		const tool = wrapToolWithMetaNotice(new ReadTool(session));
+		const result = await tool.execute(
+			"wrapped-partial",
+			{ path: `${filePath}:1-2,4-4`, truncation: "both" },
+			undefined,
+			undefined,
+			createContext(session.settings, tmpDir),
+		);
+		const text = textOutput(result);
+		expect(text.match(/\[Range 1-2 capped:/g)?.length).toBe(1);
+		expect(text).toContain("omitted leading bytes of source line 2");
+		const meta = result.details?.meta?.truncation;
+		expect(meta?.noticeOwner).toBe("body");
+		expect(meta?.maxBytes).toBe(50 * 1024);
+		expect(meta?.partialLine).toEqual({ line: 2, bytes: expect.any(Number), sourceBytes: 60_000 });
+		expect(meta?.bodyNotice).toContain("omitted leading bytes of source line 2");
+	});
+
+	it("preserves multi-range cap notices through threshold spill", async () => {
+		const filePath = path.join(tmpDir, "spilled-cap.txt");
+		const lines = Array.from({ length: 6000 }, (_, index) => `line ${index + 1}`);
+		await fs.writeFile(filePath, lines.join("\n"));
+		const session = createSession(tmpDir);
+		session.settings.set("tools.readArtifactSpillThreshold", 1);
+		const tool = wrapToolWithMetaNotice(new ReadTool(session));
+		const result = await tool.execute(
+			"spilled-cap",
+			{
+				path: `${filePath}:1-4000,5000-6000`,
+				truncation: "head",
+			},
+			undefined,
+			undefined,
+			createContext(session.settings, tmpDir),
+		);
+		const text = textOutput(result);
+		expect(text.match(/\[Range 1-4000 capped:/g)?.length).toBe(1);
+		expect(text).toContain("omitted source lines 3001-4000");
 		expect(result.details?.meta?.truncation?.noticeOwner).toBe("body");
+		expect(result.details?.meta?.truncation?.artifactId).toBeDefined();
 	});
 
 	it("applies the same directional windows to archive multi-range reads", async () => {

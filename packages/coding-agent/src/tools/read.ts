@@ -451,10 +451,19 @@ function formatListingTruncationNotice(
 	return `[Listing truncated at ${shownLines} lines / ${Math.ceil(shownBytes / 1024)} KiB${directionPart}; read a deeper subpath (e.g. ${absolutePath}/<subdir>) to narrow the view]`;
 }
 
-function formatRawReadCapNotice(maxBytes: number, fileSize: number, direction: TruncationDirection): string {
+function formatRawReadCapNotice(
+	maxBytes: number,
+	fileSize: number,
+	direction: TruncationDirection,
+	boundedRange?: { startLine: number; endLine: number; totalBytes: number },
+): string {
 	const retained = direction === "last" ? "last" : direction === "both" ? "first and last" : "first";
 	const directionPart = direction === "head" ? "" : `; retained ${retained} bytes`;
-	return `[Raw read capped at ${formatBytes(maxBytes)} of ${formatBytes(fileSize)}${directionPart}; re-read a line range to narrow the view]`;
+	const scope =
+		boundedRange !== undefined
+			? `selected range ${boundedRange.startLine}-${boundedRange.endLine} (${formatBytes(boundedRange.totalBytes)})`
+			: formatBytes(fileSize);
+	return `[Raw read capped at ${formatBytes(maxBytes)} of ${scope}${directionPart}; re-read a line range to narrow the view]`;
 }
 
 interface MultiRangeCapRecord {
@@ -540,6 +549,7 @@ class MultiRangeCapTracker {
 	#elidedLines = 0;
 	#elidedBytes = 0;
 	#partialLine: { line: number; bytes: number; sourceBytes: number } | undefined;
+	#notices: string[] = [];
 
 	constructor(direction: TruncationDirection, readPath: string, raw = false, selectorBeforeQueryFragment = false) {
 		this.#direction = direction;
@@ -564,7 +574,9 @@ class MultiRangeCapTracker {
 				this.#maxBytes = Math.max(this.#maxBytes ?? 0, record.maxBytes);
 			}
 		}
-		return formatMultiRangeCapNotice(this.#readPath, record, this.#raw, this.#selectorBeforeQueryFragment);
+		const notice = formatMultiRangeCapNotice(this.#readPath, record, this.#raw, this.#selectorBeforeQueryFragment);
+		this.#notices.push(notice);
+		return notice;
 	}
 
 	get meta(): TruncationMeta | undefined {
@@ -588,6 +600,7 @@ class MultiRangeCapTracker {
 			...(direction === "middle"
 				? { elidedLines: Math.max(0, this.#elidedLines), elidedBytes: Math.max(0, this.#elidedBytes) }
 				: {}),
+			...(this.#notices.length > 0 ? { bodyNotice: this.#notices.join("\n\n") } : {}),
 		};
 	}
 }
@@ -2025,10 +2038,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			truncationResult = legacy;
 			usedLegacyHeadTruncation = legacy.truncated === true;
 			details.truncation = legacy.truncated ? legacy : undefined;
+			let legacySnippet: { text: string; bytes: number } | undefined;
 			if (legacy.firstLineExceedsLimit) {
 				const firstLine = allLines[startLine] ?? "";
 				const firstLineBytes = Buffer.byteLength(firstLine, "utf-8");
 				const snippet = truncateHeadBytes(firstLine, legacyHeadByteCeiling);
+				legacySnippet = snippet;
 				outputText = formatTextWithMode(snippet.text, startLineDisplay, shouldAddLineNumbers);
 				if (snippet.text.length === 0) {
 					outputText = `[Line ${startLineDisplay} is ${formatBytes(firstLineBytes)}, exceeds ${formatBytes(legacyHeadByteCeiling)} limit. Unable to display a valid UTF-8 snippet.]`;
@@ -2038,6 +2053,23 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				outputText = formatTextWithMode(legacy.content, startLineDisplay, shouldAddLineNumbers);
 			} else {
 				outputText = formatTextWithMode(rangeText, startLineDisplay, shouldAddLineNumbers);
+			}
+			if (boundedRaw && legacy.truncated) {
+				const outputLines = legacy.firstLineExceedsLimit
+					? legacySnippet && legacySnippet.text.length > 0
+						? 1
+						: 0
+					: legacy.outputLines;
+				const outputBytes = legacy.firstLineExceedsLimit ? (legacySnippet?.bytes ?? 0) : legacy.outputBytes;
+				truncationResult = {
+					...legacy,
+					content: legacy.firstLineExceedsLimit ? (legacySnippet?.text ?? "") : legacy.content,
+					outputLines,
+					outputBytes,
+					totalLines: rangeLines.length,
+					totalBytes: Buffer.byteLength(rangeText, "utf-8"),
+				};
+				details.truncation = truncationResult;
 			}
 		}
 
@@ -2080,7 +2112,29 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		resultBuilder.text(options.wrapUntrusted ? wrapUntrustedContent(outputText) : outputText);
 		if (window.kind !== "full" && (!receipt || direction !== "head")) {
 			const receiptHead = receipt && direction === "head";
-			if (receiptHead && truncationResult?.truncated) {
+			if (boundedRaw && direction === "head" && truncationResult?.truncated) {
+				const selectedLines = rangeLines.length;
+				const selectedBytes = Buffer.byteLength(rangeText, "utf-8");
+				const outputLines = truncationResult.outputLines ?? 0;
+				const outputBytes = truncationResult.outputBytes ?? 0;
+				const isPartialFirstLine = truncationResult.firstLineExceedsLimit === true;
+				resultBuilder.truncationMeta({
+					direction: "head",
+					truncatedBy: truncationResult.truncatedBy ?? "lines",
+					totalLines: selectedLines,
+					totalBytes: selectedBytes,
+					outputLines,
+					outputBytes,
+					maxBytes: legacyHeadByteCeiling ?? budgetBytes,
+					rangeBase: "window",
+					...(outputLines > 0
+						? { shownRange: { start: startLineDisplay, end: startLineDisplay + outputLines - 1 } }
+						: {}),
+					...(outputLines > 0 && !isPartialFirstLine && outputLines < selectedLines
+						? { nextOffset: startLineDisplay + outputLines }
+						: {}),
+				});
+			} else if (receiptHead && truncationResult?.truncated) {
 				const diskLike = {
 					...truncationResult,
 					totalBytes: Buffer.byteLength(selectedContent, "utf-8"),
@@ -3515,6 +3569,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		let sourcePath: string | undefined;
 		let columnTruncated = 0;
 		let multiRangeTruncationMeta: TruncationMeta | undefined;
+		let boundedRawHeadMeta: TruncationMeta | undefined;
 		let truncationInfo:
 			| {
 					result: TruncationResult;
@@ -3798,6 +3853,22 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						firstLinePreview,
 						firstLineByteLength,
 					} = streamResult;
+					const boundedSelectedLines =
+						boundedRawRange && collectEndExclusive !== null
+							? Math.max(0, Math.min(collectEndExclusive, totalFileLines) - startLine)
+							: undefined;
+					const boundedSelectedBytes = boundedRawRange ? streamResult.selectedBytesTotal : undefined;
+					const boundedRangeNotice =
+						boundedRawRange &&
+						boundedSelectedLines !== undefined &&
+						boundedSelectedBytes !== undefined &&
+						boundedSelectedLines > 0
+							? {
+									startLine: startLineDisplay,
+									endLine: startLineDisplay + boundedSelectedLines - 1,
+									totalBytes: boundedSelectedBytes,
+								}
+							: undefined;
 
 					// Check if offset is out of bounds - return graceful message instead of throwing
 					if (requestedStart >= totalFileLines) {
@@ -3846,7 +3917,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 							}
 						}
 						if (rawSelector && window.kind !== "full") {
-							outputText += `\n\n${formatRawReadCapNotice(maxBytesForRead, fileSize, localDirection)}`;
+							outputText += `\n\n${formatRawReadCapNotice(
+								maxBytesForRead,
+								fileSize,
+								localDirection,
+								boundedRangeNotice,
+							)}`;
 						}
 						if (
 							!isBareReceipt &&
@@ -3924,14 +4000,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						const selectedContent = collectedLines.join("\n");
 						const userLimitedLines = collectedLines.length;
 
-						const totalSelectedLines =
-							boundedRawRange && collectEndExclusive !== null
-								? Math.max(0, Math.min(collectEndExclusive, totalFileLines) - startLine)
-								: totalFileLines - startLine;
-						const totalSelectedBytes = collectedBytes;
+						const totalSelectedLines = boundedSelectedLines ?? totalFileLines - startLine;
+						const totalSelectedBytes = boundedSelectedBytes ?? collectedBytes;
 						const wasTruncated = collectedLines.length < totalSelectedLines || stoppedByByteLimit;
 						const firstLineExceedsLimit =
 							firstLineByteLength !== undefined && firstLineByteLength > maxBytesForRead;
+						const boundedFirstLinePreview =
+							boundedRawRange && firstLineExceedsLimit && (firstLinePreview?.text ?? "").length > 0;
 
 						const truncation: TruncationResult = {
 							content: selectedContent,
@@ -3939,8 +4014,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 							truncatedBy: stoppedByByteLimit ? "bytes" : wasTruncated ? "lines" : undefined,
 							totalLines: totalSelectedLines,
 							totalBytes: totalSelectedBytes,
-							outputLines: collectedLines.length,
-							outputBytes: collectedBytes,
+							outputLines: boundedFirstLinePreview ? 1 : collectedLines.length,
+							outputBytes: boundedFirstLinePreview ? (firstLinePreview?.bytes ?? 0) : collectedBytes,
 							lastLinePartial: false,
 							firstLineExceedsLimit,
 						};
@@ -3967,22 +4042,63 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 							details = { truncation, spillEligible: !isBareReceipt && collectedLines.length > 0 };
 
 							sourcePath = absolutePath;
-							truncationInfo = {
-								result: truncation,
-								// Head receipts keep the wrapper notice: it carries the `:N to
-								// continue` hint, which the body footer does not duplicate.
-								// Only directional windows transfer notice ownership to the body.
-								options: { direction: "head", startLine: startLineDisplay, totalFileLines },
-							};
+							if (boundedRawRange) {
+								const previewLines = truncation.outputLines ?? 0;
+								boundedRawHeadMeta = {
+									direction: "head",
+									truncatedBy: "bytes",
+									totalLines: totalSelectedLines,
+									totalBytes: totalSelectedBytes,
+									outputLines: previewLines,
+									outputBytes: truncation.outputBytes ?? 0,
+									maxBytes: maxBytesForRead,
+									rangeBase: "window",
+									...(previewLines > 0
+										? { shownRange: { start: startLineDisplay, end: startLineDisplay } }
+										: {}),
+								};
+							} else {
+								truncationInfo = {
+									result: truncation,
+									// Head receipts keep the wrapper notice: it carries the `:N to
+									// continue` hint, which the body footer does not duplicate.
+									// Only directional windows transfer notice ownership to the body.
+									options: { direction: "head", startLine: startLineDisplay, totalFileLines },
+								};
+							}
 						} else if (truncation.truncated) {
 							outputText = formatText(truncation.content, startLineDisplay);
 							details = { truncation, spillEligible: !isBareReceipt && collectedLines.length > 0 };
 
 							sourcePath = absolutePath;
-							truncationInfo = {
-								result: truncation,
-								options: { direction: "head", startLine: startLineDisplay, totalFileLines },
-							};
+							if (boundedRawRange) {
+								boundedRawHeadMeta = {
+									direction: "head",
+									truncatedBy: truncation.truncatedBy ?? "lines",
+									totalLines: totalSelectedLines,
+									totalBytes: totalSelectedBytes,
+									outputLines: collectedLines.length,
+									outputBytes: collectedBytes,
+									maxBytes: maxBytesForRead,
+									rangeBase: "window",
+									...(collectedLines.length > 0
+										? {
+												shownRange: {
+													start: startLineDisplay,
+													end: startLineDisplay + collectedLines.length - 1,
+												},
+											}
+										: {}),
+									...(collectedLines.length > 0 && collectedLines.length < totalSelectedLines
+										? { nextOffset: startLineDisplay + collectedLines.length }
+										: {}),
+								};
+							} else {
+								truncationInfo = {
+									result: truncation,
+									options: { direction: "head", startLine: startLineDisplay, totalFileLines },
+								};
+							}
 						} else if (!boundedRawRange && startLine + userLimitedLines < totalFileLines) {
 							const remaining = totalFileLines - (startLine + userLimitedLines);
 							const nextOffset = startLine + userLimitedLines + 1;
@@ -4003,7 +4119,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 							outputText += `\n\n${formatReceiptFooter(localReadPath, collectedLines.length, totalFileLines, collectedBytes)}`;
 						}
 						if (rawSelector && truncation.truncated) {
-							outputText += `\n\n${formatRawReadCapNotice(maxBytesForRead, fileSize, localDirection)}`;
+							outputText += `\n\n${formatRawReadCapNotice(
+								maxBytesForRead,
+								fileSize,
+								localDirection,
+								boundedRangeNotice,
+							)}`;
 						}
 
 						if (capturedDisplayContent) {
@@ -4063,7 +4184,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		if (sourcePath) {
 			resultBuilder.sourcePath(sourcePath);
 		}
-		if (truncationInfo) {
+		if (boundedRawHeadMeta) {
+			resultBuilder.truncationMeta(boundedRawHeadMeta);
+		} else if (truncationInfo) {
 			resultBuilder.truncation(truncationInfo.result, truncationInfo.options);
 		}
 		if (directionalWindow) {
