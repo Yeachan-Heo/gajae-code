@@ -3,7 +3,10 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { CONFINED_SESSION_VERSION, CURRENT_SESSION_VERSION } from "../src/sdk/session-readonly/format";
-import { inventoryArtifactTranscript } from "../src/session/internal/artifact-transcript-inventory";
+import {
+	fingerprintArtifactTranscript,
+	inventoryArtifactTranscript,
+} from "../src/session/internal/artifact-transcript-inventory";
 import { BOUNDED_FIRST_OPEN_MAX_LINE_BYTES } from "../src/session/internal/bounded-transcript";
 import { ManagedSessionDescendantStore, managedDirectoryRoot } from "../src/session/internal/managed-session-storage";
 
@@ -88,6 +91,15 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
 				[65536, fs.statSync(path.join(store.dir, name)).size - 65536],
 				[0, 0],
 			]);
+		});
+
+		it("binds the raw bytes of all chunks without interpreting prose as issuance", async () => {
+			const text = `${"x".repeat(150000)} artifact://9007199254740992`;
+			const raw = lines(header, { ...message, message: { role: "user", text } }).replaceAll("\n", "  \r\n");
+			const store = fixture(raw);
+			const expected = store.readExpected(name)!.identity;
+			expect(await fingerprintArtifactTranscript(store, name, "s")).toEqual(expected);
+			await expect(fingerprintArtifactTranscript(fixture(raw.trimEnd()), name, "s")).rejects.toThrow("unterminated");
 		});
 
 		it("refuses partial or malformed history even after valid references", async () => {

@@ -403,7 +403,7 @@ describe("Built-in BM25 scorer without a URL", () => {
 			["ast_grep", new AstGrepTool(makeSession(disabled))],
 		] as const;
 		const expectedDisabledHashes: Record<string, string> = {
-			bash: "1ba1ee4088572bfb4252752fda2ed6bded981ec3d57d3d2129bc8d3ad02b786c",
+			bash: "948161bed9efaa813575325456f98eccf3844d596b6a23f0b77e559d2ffec274",
 			search: "f21c6e422670ded454c8a122b77a1294a6d8348bd7168c92d72afa2c3f17740e",
 			find: "5e3f0689fa5e166565b8b1ec31a8908dc3a4c04d60a24b009ba46af13d6c9a5b",
 			ast_grep: "b63b81a8438966632ad1046974f6539745aed02242ca3ce937b9facbf4cfb379",

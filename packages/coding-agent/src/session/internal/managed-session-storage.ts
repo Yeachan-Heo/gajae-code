@@ -53,6 +53,7 @@ type NativeManagedSessionStorage = Pick<
 	typeof import("@gajae-code/natives"),
 	| "applyOwnerOnlyFdSecurity"
 	| "applyOwnerOnlyPathSecurity"
+	| "createPinnedLockFile"
 	| "exactRemoveDirectoryTree"
 	| "exactReplaceOwnerOnlyPath"
 	| "exactReplacePath"
@@ -77,7 +78,7 @@ function nativeSessionStorage(): NativeManagedSessionStorage {
 	return require("@gajae-code/natives") as NativeManagedSessionStorage;
 }
 
-function managedStoragePlatform(): NodeJS.Platform {
+export function managedStoragePlatform(): NodeJS.Platform {
 	return ManagedSessionScopeTestHooks.platform ?? process.platform;
 }
 
@@ -651,6 +652,13 @@ export function isManagedLockQuarantineName(name: string): boolean {
 	);
 }
 
+const PINNED_LOCK_STAGING_NAME = /^\.gjc-pinned-lock-stage-[0-9a-f]{1,16}-[0-9a-f]{1,16}-[0-9a-f]{1,32}$/u;
+
+/** Private staging names used by native pinned-lock publication before its no-replace rename. */
+export function isPinnedLockStagingName(name: string): boolean {
+	return PINNED_LOCK_STAGING_NAME.test(name);
+}
+
 function replacementReceiptPublisher(bytes: Uint8Array): ReplacementReceiptPublisher | undefined {
 	let record: Record<string, unknown> | undefined;
 	try {
@@ -984,7 +992,7 @@ const REAPER_QUARANTINE_NAME =
 	/^\.gjc-remnant-reap-(?<destination>[0-9a-f]+)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** In-flight protocol steps complete in milliseconds; anything older is abandoned. */
-const SCRUBBED_REMNANT_MIN_AGE_MS = 15 * 60 * 1000;
+export const SCRUBBED_REMNANT_MIN_AGE_MS = 15 * 60 * 1000;
 
 /** Minimum interval between best-effort remnant reaps of one bound store directory. */
 const SCRUBBED_REMNANT_REAP_INTERVAL_MS = 60_000;
@@ -1229,6 +1237,7 @@ function exactReaperUnlinkSync(
 		sha256,
 		quarantineName,
 		...(allowHardLink ? { allowHardLink: true, requireHardLink: true } : {}),
+		directUnlinkFallback: true,
 	};
 	return nativeSessionStorage().exactUnlinkDirect(pathname, identity);
 }
@@ -1242,8 +1251,299 @@ function isBenignReaperRace(result: NativeExactUnlinkResult): boolean {
 	);
 }
 
+function readBoundedReaperFileSync(
+	pathname: string,
+	expected: fs.BigIntStats,
+	maxBytes: number,
+): { readonly bytes: Buffer; readonly sha256: string } | undefined {
+	let descriptor: number | undefined;
+	try {
+		descriptor = fs.openSync(
+			pathname,
+			fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0),
+		);
+		const opened = fs.fstatSync(descriptor, { bigint: true });
+		if (
+			!isRegularReaperFile(opened) ||
+			!sameReaperFileIdentity(opened, expected) ||
+			opened.size < 0n ||
+			opened.size > BigInt(maxBytes)
+		)
+			return undefined;
+		const bytes = Buffer.alloc(Number(opened.size));
+		let offset = 0;
+		while (offset < bytes.byteLength) {
+			const count = fs.readSync(descriptor, bytes, offset, bytes.byteLength - offset, offset);
+			if (count === 0) return undefined;
+			offset += count;
+		}
+		const after = fs.fstatSync(descriptor, { bigint: true });
+		if (!isRegularReaperFile(after) || !sameReaperFileIdentity(after, expected)) return undefined;
+		return { bytes, sha256: createHash("sha256").update(bytes).digest("hex") };
+	} catch (error) {
+		if (isEnoent(error) || (error as NodeJS.ErrnoException).code === "ELOOP") return undefined;
+		throw error;
+	} finally {
+		if (descriptor !== undefined) fs.closeSync(descriptor);
+	}
+}
+
+export interface PinnedLockStagingRepairResult {
+	readonly repaired: number;
+	readonly failures: number;
+}
+
 /**
- * Best-effort removal of scrubbed write-protocol remnants from one managed
+ * A filesystem without atomic no-replace rename can publish a pinned lock by
+ * hard-linking its private staging inode at the `.lock` name. A crash before
+ * the staging name is unlinked leaves two aliases (nlink 2). Reap only the
+ * surplus staging name (or the quarantine alias left by an interrupted earlier
+ * repair) after proving exactly one valid lock role aliases the same inode and
+ * the record is a complete managed lock record. Repair quarantines encode the
+ * published lock role name so any crash between native detach and unlink stays
+ * recoverable by the next repair pass.
+ */
+export interface PinnedLockStagingRepairOptions {
+	readonly names?: readonly string[];
+	readonly reserve?: (amount: number) => void;
+	readonly minAgeMs?: number;
+}
+
+export function repairPinnedLockStagingHardLinksSync(
+	directory: string,
+	isLockRoleName: (name: string) => boolean,
+	options: PinnedLockStagingRepairOptions = {},
+): PinnedLockStagingRepairResult {
+	const { reserve } = options;
+	const inertQuarantineCutoff = Date.now() - (options.minAgeMs ?? SCRUBBED_REMNANT_MIN_AGE_MS);
+	const stagingNames: string[] = [];
+	const quarantineCandidates: { readonly name: string; readonly destination: string }[] = [];
+	const inertQuarantineCandidates: { readonly name: string; readonly terminal: boolean }[] = [];
+	const lockRoleNames: string[] = [];
+	const classify = (name: string): void => {
+		if (isPinnedLockStagingName(name)) {
+			stagingNames.push(name);
+		} else if (isLockRoleName(name)) {
+			lockRoleNames.push(name);
+		} else {
+			const destination = remnantReapDestination(name);
+			if (!destination) return;
+			if (isLockRoleName(destination)) quarantineCandidates.push({ name, destination });
+			else if (isPinnedLockStagingName(destination)) inertQuarantineCandidates.push({ name, terminal: false });
+			else if (SCRUBBED_REMNANT_PREFIXES.some(prefix => destination.startsWith(prefix)))
+				inertQuarantineCandidates.push({ name, terminal: true });
+		}
+	};
+	if (options.names) {
+		for (const name of options.names) classify(name);
+	} else {
+		reserve?.(4);
+		let handle: fs.Dir;
+		try {
+			handle = fs.opendirSync(directory, { bufferSize: 1 });
+		} catch (error) {
+			if (isEnoent(error)) return { repaired: 0, failures: 0 };
+			throw error;
+		}
+		try {
+			for (;;) {
+				reserve?.(1);
+				const entry = handle.readSync();
+				if (!entry) break;
+				classify(entry.name);
+			}
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+		} finally {
+			handle.closeSync();
+		}
+	}
+	if (stagingNames.length === 0 && quarantineCandidates.length === 0 && inertQuarantineCandidates.length === 0)
+		return { repaired: 0, failures: 0 };
+
+	type RepairCandidate = {
+		readonly pathname: string;
+		readonly stat: fs.BigIntStats;
+		readonly destination?: string;
+	};
+	const candidates: RepairCandidate[] = [];
+	const observeCandidate = (name: string, destination?: string): void => {
+		reserve?.(1);
+		const pathname = path.join(directory, name);
+		let stat: fs.BigIntStats;
+		try {
+			stat = fs.lstatSync(pathname, { bigint: true });
+		} catch (error) {
+			if (isEnoent(error)) return;
+			throw error;
+		}
+		if (!isRegularReaperFile(stat) || stat.nlink !== 2n || stat.size > 4096n) return;
+		candidates.push({ pathname, stat, ...(destination ? { destination } : {}) });
+	};
+	for (const name of stagingNames) observeCandidate(name);
+	type InertLockQuarantineCandidate = {
+		readonly pathname: string;
+		readonly stat: fs.BigIntStats;
+		readonly destination: string;
+	};
+	const lockQuarantineInertCandidates: InertLockQuarantineCandidate[] = [];
+	for (const candidate of quarantineCandidates) {
+		reserve?.(1);
+		const pathname = path.join(directory, candidate.name);
+		let stat: fs.BigIntStats;
+		try {
+			stat = fs.lstatSync(pathname, { bigint: true });
+		} catch (error) {
+			if (isEnoent(error)) continue;
+			throw error;
+		}
+		if (!isRegularReaperFile(stat) || stat.size > 4096n) continue;
+		if (stat.nlink === 2n) candidates.push({ pathname, stat, destination: candidate.destination });
+		else if (stat.nlink === 1n)
+			lockQuarantineInertCandidates.push({ pathname, stat, destination: candidate.destination });
+	}
+	type InertQuarantineCandidate = {
+		readonly pathname: string;
+		readonly stat: fs.BigIntStats;
+		readonly terminal: boolean;
+	};
+	const inertCandidates: InertQuarantineCandidate[] = [];
+	for (const candidate of inertQuarantineCandidates) {
+		reserve?.(1);
+		const pathname = path.join(directory, candidate.name);
+		let stat: fs.BigIntStats;
+		try {
+			stat = fs.lstatSync(pathname, { bigint: true });
+		} catch (error) {
+			if (isEnoent(error)) continue;
+			throw error;
+		}
+		if (!isRegularReaperFile(stat) || stat.nlink !== 1n) continue;
+		if (stat.mtimeMs > inertQuarantineCutoff) continue;
+		if (candidate.terminal && stat.size !== 0n) continue;
+		if (!candidate.terminal && stat.size > 4096n) continue;
+		inertCandidates.push({ pathname, stat, terminal: candidate.terminal });
+	}
+	if (candidates.length === 0 && inertCandidates.length === 0 && lockQuarantineInertCandidates.length === 0)
+		return { repaired: 0, failures: 0 };
+
+	let repaired = 0;
+	let failures = 0;
+	let parentIdentity: ReaperParentIdentity | undefined;
+	const ensureParentIdentity = (): ReaperParentIdentity | undefined => {
+		if (parentIdentity) return parentIdentity;
+		reserve?.(1);
+		let parent: fs.BigIntStats;
+		try {
+			parent = fs.lstatSync(directory, { bigint: true });
+		} catch (error) {
+			if (isEnoent(error)) return undefined;
+			throw error;
+		}
+		if (!parent.isDirectory() || parent.isSymbolicLink()) {
+			failures += 1;
+			return undefined;
+		}
+		parentIdentity = { dev: parent.dev, ino: parent.ino };
+		return parentIdentity;
+	};
+
+	const lockAliases = new Map<string, { matches: number; name?: string; pathname?: string }>();
+	for (const name of candidates.length > 0 ? lockRoleNames : []) {
+		reserve?.(1);
+		const pathname = path.join(directory, name);
+		let named: fs.BigIntStats;
+		try {
+			named = fs.lstatSync(pathname, { bigint: true });
+		} catch (error) {
+			if (isEnoent(error)) continue;
+			throw error;
+		}
+		if (!isRegularReaperFile(named) || named.nlink !== 2n) continue;
+		const key = `${named.dev.toString()}:${named.ino.toString()}`;
+		const existing = lockAliases.get(key);
+		if (!existing) {
+			lockAliases.set(key, { matches: 1, name, pathname });
+		} else {
+			existing.matches += 1;
+			existing.name = undefined;
+			existing.pathname = undefined;
+		}
+	}
+
+	for (const candidate of candidates) {
+		reserve?.(1);
+		const key = `${candidate.stat.dev.toString()}:${candidate.stat.ino.toString()}`;
+		const alias = lockAliases.get(key);
+		if (!alias) continue;
+		const { matches, name: aliasName, pathname: aliasPathname } = alias;
+		if (matches !== 1) continue;
+		if (!aliasName || !aliasPathname) continue;
+		if (candidate.destination !== undefined && aliasName !== candidate.destination) continue;
+		const candidateRecord = readBoundedReaperFileSync(candidate.pathname, candidate.stat, 4096);
+		if (!candidateRecord || !parseManagedLockRecord(candidateRecord.bytes)) continue;
+		let published: fs.BigIntStats;
+		try {
+			published = fs.lstatSync(aliasPathname, { bigint: true });
+		} catch (error) {
+			if (isEnoent(error)) continue;
+			throw error;
+		}
+		if (
+			!isRegularReaperFile(published) ||
+			published.dev !== candidate.stat.dev ||
+			published.ino !== candidate.stat.ino ||
+			published.nlink !== 2n
+		)
+			continue;
+		const parent = ensureParentIdentity();
+		if (!parent) continue;
+		const removed = exactReaperUnlinkSync(
+			candidate.pathname,
+			candidate.stat,
+			candidateRecord.sha256,
+			true,
+			parent,
+			remnantReapQuarantineName(aliasPathname),
+		);
+		if (removed.ok) repaired += 1;
+		else if (!isBenignReaperRace(removed)) failures += 1;
+	}
+	for (const candidate of inertCandidates) {
+		reserve?.(1);
+		const parent = ensureParentIdentity();
+		if (!parent) continue;
+		const sha256 = candidate.terminal ? EMPTY_FILE_SHA256 : hashReaperFileSync(candidate.pathname, candidate.stat);
+		if (!sha256) continue;
+		const removed = exactReaperUnlinkSync(candidate.pathname, candidate.stat, sha256, false, parent);
+		if (removed.ok) repaired += 1;
+		else if (!isBenignReaperRace(removed)) failures += 1;
+	}
+	for (const candidate of lockQuarantineInertCandidates) {
+		reserve?.(1);
+		if (candidate.stat.mtimeMs > inertQuarantineCutoff) continue;
+		reserve?.(1);
+		const destinationPath = path.join(directory, candidate.destination);
+		let destinationStat: fs.BigIntStats | undefined;
+		try {
+			destinationStat = fs.lstatSync(destinationPath, { bigint: true });
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+		}
+		if (destinationStat && destinationStat.dev === candidate.stat.dev && destinationStat.ino === candidate.stat.ino)
+			continue;
+		const parent = ensureParentIdentity();
+		if (!parent) continue;
+		const sha256 = hashReaperFileSync(candidate.pathname, candidate.stat);
+		if (!sha256) continue;
+		const removed = exactReaperUnlinkSync(candidate.pathname, candidate.stat, sha256, false, parent);
+		if (removed.ok) repaired += 1;
+		else if (!isBenignReaperRace(removed)) failures += 1;
+	}
+	return { repaired, failures };
+}
+
+/**
  * directory. Only zero-length, single-link, non-symlink regular files whose
  * names carry a terminal remnant prefix and whose timestamps are older than
  * the age gate are removed: a zero-length single-link entry is exactly what
@@ -1260,39 +1560,86 @@ function isBenignReaperRace(result: NativeExactUnlinkResult): boolean {
 export function reapScrubbedProtocolRemnantsSync(
 	directory: string,
 	minAgeMs: number = SCRUBBED_REMNANT_MIN_AGE_MS,
+	lockRoleName?: (name: string) => boolean,
 ): ScrubbedProtocolRemnantReapResult {
+	let repairResult: PinnedLockStagingRepairResult = { repaired: 0, failures: 0 };
+	if (lockRoleName) {
+		try {
+			repairResult = repairPinnedLockStagingHardLinksSync(directory, lockRoleName, { minAgeMs });
+		} catch {
+			repairResult = { repaired: 0, failures: 1 };
+		}
+	}
 	let names: string[];
 	try {
 		names = fs.readdirSync(directory);
 	} catch (error) {
-		return reportScrubbedProtocolRemnantReap(0, isEnoent(error) ? 0 : 1);
+		return reportScrubbedProtocolRemnantReap(
+			repairResult.repaired,
+			repairResult.failures + (isEnoent(error) ? 0 : 1),
+		);
 	}
 	const protectedSlots = pendingReceiptSlots(names);
 	const cutoff = Date.now() - minAgeMs;
-	let reaped = 0;
-	let failures = 0;
+	let reaped = repairResult.repaired;
+	let failures = repairResult.failures;
 	// Immutable expected identity only; native reopens and revalidates the parent per unlink.
 	let parentIdentity: ReaperParentIdentity | undefined;
 	for (const name of names) {
 		const terminalRemnant = SCRUBBED_REMNANT_PREFIXES.some(prefix => name.startsWith(prefix));
-		const replacementCandidate = !terminalRemnant && REPLACEMENT_STAGING_NAME.test(name);
-		const quarantineCandidate = !terminalRemnant && REAPER_QUARANTINE_NAME.test(name);
-		if (!terminalRemnant && !replacementCandidate && !quarantineCandidate) continue;
+		const pinnedStagingCandidate = !terminalRemnant && lockRoleName !== undefined && isPinnedLockStagingName(name);
+		const replacementCandidate = !terminalRemnant && !pinnedStagingCandidate && REPLACEMENT_STAGING_NAME.test(name);
+		const quarantineCandidate = !terminalRemnant && !pinnedStagingCandidate && REAPER_QUARANTINE_NAME.test(name);
+		if (!terminalRemnant && !pinnedStagingCandidate && !replacementCandidate && !quarantineCandidate) continue;
 		const alias = terminalRemnant
 			? undefined
-			: replacementCandidate
-				? stagingAliasesPublishedDestinationSync(directory, name)
-				: remnantReapAliasesPublishedDestinationSync(directory, name);
-		if (!terminalRemnant && !alias) continue;
+			: pinnedStagingCandidate
+				? undefined
+				: replacementCandidate
+					? stagingAliasesPublishedDestinationSync(directory, name)
+					: remnantReapAliasesPublishedDestinationSync(directory, name);
+		const quarantineInertDestination = quarantineCandidate ? remnantReapDestination(name) : undefined;
+		const quarantineInertTerminal =
+			quarantineInertDestination !== undefined &&
+			SCRUBBED_REMNANT_PREFIXES.some(prefix => quarantineInertDestination.startsWith(prefix));
+		const quarantineInertPinned =
+			quarantineInertDestination !== undefined &&
+			lockRoleName !== undefined &&
+			isPinnedLockStagingName(quarantineInertDestination);
+		const quarantineInertLockRole =
+			quarantineInertDestination !== undefined && (lockRoleName?.(quarantineInertDestination) ?? false);
+		const singleLinkQuarantine =
+			!alias && (quarantineInertTerminal || quarantineInertPinned || quarantineInertLockRole);
+		if (!terminalRemnant && !pinnedStagingCandidate && !alias && !singleLinkQuarantine) continue;
 		const pathname = path.join(directory, name);
 		try {
 			// The alias probe already stat'ed the staging entry; reuse that exact
 			// observation rather than re-stating the pathname, which would only add
 			// another window. Identity is enforced at removal by the native
 			// primitive, not by how many times the name is looked up.
-			const named = terminalRemnant ? fs.lstatSync(pathname, { bigint: true }) : alias?.staging;
+			const named =
+				terminalRemnant || pinnedStagingCandidate || singleLinkQuarantine
+					? fs.lstatSync(pathname, { bigint: true })
+					: alias?.staging;
 			if (!named || !isRegularReaperFile(named)) continue;
 			if (terminalRemnant && (named.nlink !== 1n || named.size !== 0n)) continue;
+			if (pinnedStagingCandidate && (named.nlink !== 1n || named.size > 4096n)) continue;
+			if (singleLinkQuarantine && named.nlink !== 1n) continue;
+			if (singleLinkQuarantine && quarantineInertTerminal && named.size !== 0n) continue;
+			if (singleLinkQuarantine && quarantineInertPinned && named.size > 4096n) continue;
+			if (singleLinkQuarantine && quarantineInertLockRole) {
+				if (named.size > 4096n) continue;
+				const destination = quarantineInertDestination;
+				if (!destination) continue;
+				let destinationNamesInode = false;
+				try {
+					const destinationStat = fs.lstatSync(path.join(directory, destination), { bigint: true });
+					destinationNamesInode = destinationStat.dev === named.dev && destinationStat.ino === named.ino;
+				} catch (error) {
+					if (!isEnoent(error)) throw error;
+				}
+				if (destinationNamesInode) continue;
+			}
 			if (named.mtimeMs > cutoff) continue;
 			const bound = protectedSlots.get(name);
 			if (
@@ -1311,7 +1658,13 @@ export function reapScrubbedProtocolRemnantsSync(
 				}
 				parentIdentity = { dev: parent.dev, ino: parent.ino };
 			}
-			const removed = exactReaperUnlinkSync(pathname, named, sha256, !terminalRemnant, parentIdentity);
+			const removed = exactReaperUnlinkSync(
+				pathname,
+				named,
+				sha256,
+				!terminalRemnant && !pinnedStagingCandidate && !singleLinkQuarantine,
+				parentIdentity,
+			);
 			if (removed.ok) reaped += 1;
 			else {
 				let parentKindMismatch = false;
@@ -1349,38 +1702,85 @@ export async function reapScrubbedProtocolRemnants(
 	directory: string,
 	minAgeMs: number = SCRUBBED_REMNANT_MIN_AGE_MS,
 	expectedParent?: ReaperParentIdentity,
+	lockRoleName?: (name: string) => boolean,
 ): Promise<ScrubbedProtocolRemnantReapResult> {
+	let repairResult: PinnedLockStagingRepairResult = { repaired: 0, failures: 0 };
+	if (lockRoleName) {
+		try {
+			repairResult = repairPinnedLockStagingHardLinksSync(directory, lockRoleName, { minAgeMs });
+		} catch {
+			repairResult = { repaired: 0, failures: 1 };
+		}
+	}
 	let names: string[];
 	try {
 		names = await fsp.readdir(directory);
 	} catch (error) {
-		return reportScrubbedProtocolRemnantReap(0, isEnoent(error) ? 0 : 1);
+		return reportScrubbedProtocolRemnantReap(
+			repairResult.repaired,
+			repairResult.failures + (isEnoent(error) ? 0 : 1),
+		);
 	}
 	const protectedSlots = pendingReceiptSlots(names);
 	const cutoff = Date.now() - minAgeMs;
-	let reaped = 0;
-	let failures = 0;
+	let reaped = repairResult.repaired;
+	let failures = repairResult.failures;
 	let scanned = 0;
 	let parentIdentity: ReaperParentIdentity | undefined;
 	for (const name of names) {
 		const terminalRemnant = SCRUBBED_REMNANT_PREFIXES.some(prefix => name.startsWith(prefix));
-		const replacementCandidate = !terminalRemnant && REPLACEMENT_STAGING_NAME.test(name);
-		const quarantineCandidate = !terminalRemnant && REAPER_QUARANTINE_NAME.test(name);
-		if (!terminalRemnant && !replacementCandidate && !quarantineCandidate) continue;
+		const pinnedStagingCandidate = !terminalRemnant && lockRoleName !== undefined && isPinnedLockStagingName(name);
+		const replacementCandidate = !terminalRemnant && !pinnedStagingCandidate && REPLACEMENT_STAGING_NAME.test(name);
+		const quarantineCandidate = !terminalRemnant && !pinnedStagingCandidate && REAPER_QUARANTINE_NAME.test(name);
+		if (!terminalRemnant && !pinnedStagingCandidate && !replacementCandidate && !quarantineCandidate) continue;
 		if (++scanned % SCRUBBED_REMNANT_REAP_BATCH_SIZE === 0) await Bun.sleep(0);
 		const alias = terminalRemnant
 			? undefined
-			: replacementCandidate
-				? await stagingAliasesPublishedDestination(directory, name)
-				: await remnantReapAliasesPublishedDestination(directory, name);
-		if (!terminalRemnant && !alias) continue;
+			: pinnedStagingCandidate
+				? undefined
+				: replacementCandidate
+					? await stagingAliasesPublishedDestination(directory, name)
+					: await remnantReapAliasesPublishedDestination(directory, name);
+		const quarantineInertDestination = quarantineCandidate ? remnantReapDestination(name) : undefined;
+		const quarantineInertTerminal =
+			quarantineInertDestination !== undefined &&
+			SCRUBBED_REMNANT_PREFIXES.some(prefix => quarantineInertDestination.startsWith(prefix));
+		const quarantineInertPinned =
+			quarantineInertDestination !== undefined &&
+			lockRoleName !== undefined &&
+			isPinnedLockStagingName(quarantineInertDestination);
+		const quarantineInertLockRole =
+			quarantineInertDestination !== undefined && (lockRoleName?.(quarantineInertDestination) ?? false);
+		const singleLinkQuarantine =
+			!alias && (quarantineInertTerminal || quarantineInertPinned || quarantineInertLockRole);
+		if (!terminalRemnant && !pinnedStagingCandidate && !alias && !singleLinkQuarantine) continue;
 		const pathname = path.join(directory, name);
 		try {
 			// Same reuse as the sync twin: one probe observation, one identity-bound
 			// removal.
-			const named = terminalRemnant ? await fsp.lstat(pathname, { bigint: true }) : alias?.staging;
+			const named =
+				terminalRemnant || pinnedStagingCandidate || singleLinkQuarantine
+					? await fsp.lstat(pathname, { bigint: true })
+					: alias?.staging;
 			if (!named || !isRegularReaperFile(named)) continue;
 			if (terminalRemnant && (named.nlink !== 1n || named.size !== 0n)) continue;
+			if (pinnedStagingCandidate && (named.nlink !== 1n || named.size > 4096n)) continue;
+			if (singleLinkQuarantine && named.nlink !== 1n) continue;
+			if (singleLinkQuarantine && quarantineInertTerminal && named.size !== 0n) continue;
+			if (singleLinkQuarantine && quarantineInertPinned && named.size > 4096n) continue;
+			if (singleLinkQuarantine && quarantineInertLockRole) {
+				if (named.size > 4096n) continue;
+				const destination = quarantineInertDestination;
+				if (!destination) continue;
+				let destinationNamesInode = false;
+				try {
+					const destinationStat = await fsp.lstat(path.join(directory, destination), { bigint: true });
+					destinationNamesInode = destinationStat.dev === named.dev && destinationStat.ino === named.ino;
+				} catch (error) {
+					if (!isEnoent(error)) throw error;
+				}
+				if (destinationNamesInode) continue;
+			}
 			if (named.mtimeMs > cutoff) continue;
 			const bound = protectedSlots.get(name);
 			if (
@@ -1404,7 +1804,13 @@ export async function reapScrubbedProtocolRemnants(
 				}
 				parentIdentity = { dev: parentDev, ino: parentIno };
 			}
-			const removed = await exactReaperUnlinkSync(pathname, named, sha256, !terminalRemnant, parentIdentity);
+			const removed = await exactReaperUnlinkSync(
+				pathname,
+				named,
+				sha256,
+				!terminalRemnant && !pinnedStagingCandidate && !singleLinkQuarantine,
+				parentIdentity,
+			);
 			if (removed.ok) reaped += 1;
 			else {
 				let parentKindMismatch = false;
@@ -2108,7 +2514,7 @@ export class ManagedSessionDescendantStore {
 				return null;
 			}
 			if (named.isSymbolicLink()) throw new Error(`Managed path contains symlink: ${canonicalPath}`);
-			if (!named.isDirectory() || canonicalFileId(named.dev) !== this.#subtreeRoot.dev)
+			if (!named.isDirectory() || canonicalDeviceId(named.dev, managedStoragePlatform()) !== this.#subtreeRoot.dev)
 				throw new Error("unsafe_artifacts");
 			const fd = fs.openSync(
 				canonicalPath,
@@ -2124,7 +2530,11 @@ export class ManagedSessionDescendantStore {
 				);
 				if (!security.ok) throw securityError(canonicalPath, security);
 				assertManagedDirectoryRoot(current);
-				current = { canonicalPath, dev: canonicalFileId(named.dev), ino: canonicalFileId(named.ino) };
+				current = {
+					canonicalPath,
+					dev: canonicalDeviceId(named.dev, managedStoragePlatform()),
+					ino: canonicalFileId(named.ino),
+				};
 				assertManagedDirectoryRoot(current);
 			} finally {
 				fs.closeSync(fd);
@@ -3346,9 +3756,28 @@ export class ManagedSessionDescendantStore {
 		relativePath: string,
 		bytes: Uint8Array,
 		expected: ManagedFileSnapshot,
-		control?: "artifact-id-control",
+		control?: "artifact-id-control" | "witnessed-reservation",
 	): void {
-		if (
+		if (control === "witnessed-reservation") {
+			// The issuer validated both dedicated counters. Their exchanges stage
+			// in native recovery, never in path-backed cleanup receipts.
+			this.assertArtifactNamespaceOwner();
+			const prior = expected.bytes;
+			const role = prior.toString("latin1", 0, 4);
+			const next = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+			if (
+				relativePath !== "next-id" ||
+				prior.length !== 44 ||
+				expected.identity.size !== 44 ||
+				next.length !== 44 ||
+				(role !== "AID3" && role !== "AIW3") ||
+				next.toString("latin1", 0, 4) !== role ||
+				next.readBigUInt64BE(4) <= prior.readBigUInt64BE(4) ||
+				next.readBigUInt64BE(4) > BigInt(Number.MAX_SAFE_INTEGER) + 1n ||
+				createHash("sha256").update(prior).digest("hex") !== expected.identity.sha256
+			)
+				throw new Error("invalid_artifact_reservation_exchange");
+		} else if (
 			this.#namespaceCounter &&
 			this.#authority &&
 			control === "artifact-id-control" &&
@@ -3364,6 +3793,7 @@ export class ManagedSessionDescendantStore {
 		this.#assertBound();
 		const resolved = this.#resolve(relativePath);
 		if (!this.#authority) {
+			if (control === "witnessed-reservation") throw new Error("artifact_namespace_requires_retained_owner");
 			const current = control
 				? captureManagedFileNoFollowBounded(resolved, expected.identity.size)
 				: captureManagedFileNoFollow(resolved);
@@ -4981,7 +5411,10 @@ function openVerifiedLockReleaseDescriptor(pathname: string, expected: fs.BigInt
 	if (!namedBefore.isFile() || namedBefore.isSymbolicLink() || !sameFileIdentity(expected, namedBefore))
 		throw securityError(pathname, identityFailure);
 
-	const replacementFd = fs.openSync(pathname, fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW);
+	const replacementFd = fs.openSync(
+		pathname,
+		fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
+	);
 	try {
 		const openedBefore = fs.fstatSync(replacementFd, { bigint: true });
 		if (!sameFileIdentity(expected, openedBefore) || !sameFileIdentity(namedBefore, openedBefore))
@@ -5998,15 +6431,53 @@ export async function copyManagedFileNoReplace(
 	if (!destinationSnapshot.bytes.equals(snapshot.bytes)) throw new Error("durability_failed");
 }
 
+interface ManagedLockDirectoryPin {
+	readonly dev: string;
+	readonly ino: string;
+}
+
+function openPublishedLease(lockPath: string, pin: ManagedLockDirectoryPin, record: LockRecord): number {
+	const created = nativeSessionStorage().createPinnedLockFile(
+		lockPath,
+		pin.dev,
+		pin.ino,
+		Buffer.from(`${JSON.stringify(record)}\n`),
+	);
+	if (created === "exists") throw Object.assign(new Error("lock already exists"), { code: "EEXIST" });
+	const named = fs.lstatSync(lockPath, { bigint: true });
+	if (
+		`${canonicalDeviceId(named.dev, managedStoragePlatform())}:${canonicalFileId(named.ino)}` !== created ||
+		named.nlink !== 1n
+	)
+		throw new Error("managed_lock_identity_changed");
+	return openVerifiedLockReleaseDescriptor(lockPath, named);
+}
+
 /** Acquire a lease lock with bounded wait, heartbeats, conservative stale reclaim, and fencing. */
 export async function acquireManagedLock(
 	locksDirectory: string,
 	name: string,
 	root?: ManagedDirectoryRoot,
 	policy: ManagedSessionSecurityPolicy = "default",
-	options: { waitMs?: number } = {},
+	options: { waitMs?: number; ensureDirectory?: boolean; lockDirectoryPin?: ManagedLockDirectoryPin } = {},
 ): Promise<ManagedStorageLock> {
-	ensureManagedDirectory(locksDirectory, root, policy);
+	const pin = options.lockDirectoryPin;
+	const assertDirectory = () => {
+		if (!pin) return;
+		const named = fs.lstatSync(locksDirectory, { bigint: true });
+		if (
+			!named.isDirectory() ||
+			canonicalDeviceId(named.dev, managedStoragePlatform()).toString() !== pin.dev ||
+			canonicalFileId(named.ino).toString() !== pin.ino
+		)
+			throw new Error("managed_lock_directory_invalid");
+	};
+	if (options.ensureDirectory === false) {
+		if (!pin || path.basename(name) !== name) throw new Error("managed_lock_directory_invalid");
+		assertDirectory();
+	} else {
+		ensureManagedDirectory(locksDirectory, root, policy);
+	}
 	const lockPath = path.join(locksDirectory, `${name}.lock`);
 	const waitMs = options.waitMs ?? LOCK_WAIT_MS;
 	if (!Number.isFinite(waitMs) || waitMs < 0) throw new Error("invalid_lock_wait");
@@ -6026,14 +6497,19 @@ export async function acquireManagedLock(
 			leaseExpiresAt: now + LOCK_LEASE_MS,
 		};
 		try {
-			const fd = fs.openSync(
-				lockPath,
-				fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW,
-				0o600,
-			);
+			const fd = pin
+				? openPublishedLease(lockPath, pin, record)
+				: fs.openSync(
+						lockPath,
+						fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW,
+						0o600,
+					);
 			try {
-				secureFileDescriptor(lockPath, fd, "apply");
-				writeLockDescriptor(fd, record);
+				if (!pin) {
+					secureFileDescriptor(lockPath, fd, "apply");
+					writeLockDescriptor(fd, record);
+				}
+				assertDirectory();
 				fsyncDirectory(locksDirectory);
 			} catch (error) {
 				fs.closeSync(fd);
@@ -6054,6 +6530,7 @@ export async function acquireManagedLock(
 				}
 			};
 			const assertOwnedWithDescriptor = (ownedFd: number): void => {
+				assertDirectory();
 				const current = parseLock(lockPath);
 				let named: fs.BigIntStats;
 				let opened: fs.BigIntStats;
@@ -6167,6 +6644,12 @@ export async function acquireManagedLock(
 			};
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			const lockLeaf = path.basename(lockPath);
+			try {
+				repairPinnedLockStagingHardLinksSync(locksDirectory, name => name === lockLeaf);
+			} catch {
+				/* retry owner observation without repair */
+			}
 			const observed = captureLock(lockPath);
 			const owner = observed?.record;
 			const reclaimable =
@@ -6176,7 +6659,9 @@ export async function acquireManagedLock(
 			if (observed && owner && reclaimable) {
 				try {
 					ManagedLockTestHooks.beforeObservedRetirement?.({ path: lockPath, attemptId: owner.attemptId });
+					assertDirectory();
 					const removed = nativeSessionStorage().exactUnlink(lockPath, {
+						...(pin ? { parentDev: BigInt(pin.dev), parentIno: BigInt(pin.ino) } : {}),
 						dev: observed.snapshot.identity.dev,
 						ino: observed.snapshot.identity.ino,
 						size: BigInt(observed.snapshot.identity.size),

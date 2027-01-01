@@ -105,7 +105,7 @@ import {
 	resolveStartupModelRefreshSelectors,
 	type ScopedModelSelection,
 } from "../config/model-resolver";
-import { normalizeModelSelectorValue } from "../config/model-selector-value";
+import { type ModelSelectorValue, normalizeModelSelectorValue } from "../config/model-selector-value";
 import { loadPromptTemplates as loadPromptTemplatesInternal, type PromptTemplate } from "../config/prompt-templates";
 import { Settings, type SkillsSettings } from "../config/settings";
 import { resolveEagerTaskDelegation } from "../config/task-delegation";
@@ -205,6 +205,7 @@ import { createMCPFormInputHandler } from "../runtime-mcp/elicitation";
 import { type MCPLoadResult, omitUnapprovedProjectStdio } from "../runtime-mcp/manager";
 import { omitPluginMcpNameShadows, retainPluginMcpMandatoryNames } from "../runtime-mcp/plugin-mcp-name-filter";
 import { isIssuedSessionMcpControlGrant, type SessionMcpControlGrant } from "../runtime-mcp/session-controls-grant";
+import { resolveNativeProjectMcpAutoload } from "../runtime-mcp/startup-policy";
 import type { MCPServerConfig } from "../runtime-mcp/types";
 import {
 	getNotificationConfig,
@@ -1114,11 +1115,14 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 
 // Internal Helpers
 
-function createCustomToolContext(ctx: ExtensionContext): CustomToolContext {
+function createCustomToolContext(
+	ctx: ExtensionContext,
+	getModelRole?: (role: string) => ModelSelectorValue | undefined,
+): CustomToolContext {
 	return {
 		sessionManager: ctx.sessionManager,
 		modelRegistry: ctx.modelRegistry,
-		settings: ctx.settings ? createCustomToolSettings(ctx.settings) : undefined,
+		settings: ctx.settings ? createCustomToolSettings(ctx.settings, getModelRole) : undefined,
 		get credentialSessionId() {
 			return ctx.credentialSessionId;
 		},
@@ -1144,7 +1148,10 @@ const TOOL_DEFINITION_MARKER = Symbol("__isToolDefinition");
  */
 export { createAppendOnlyContextManager, providerSupportsAppendOnlyAuto, resolveAppendOnlyMode };
 
-function customToolToDefinition(tool: CustomTool): ToolDefinition {
+function customToolToDefinition(
+	tool: CustomTool,
+	getModelRole?: (role: string) => ModelSelectorValue | undefined,
+): ToolDefinition {
 	const definition: ToolDefinition & { [TOOL_DEFINITION_MARKER]: true } = {
 		name: tool.name,
 		label: tool.label,
@@ -1156,8 +1163,10 @@ function customToolToDefinition(tool: CustomTool): ToolDefinition {
 		mcpServerName: tool.mcpServerName,
 		mcpToolName: tool.mcpToolName,
 		execute: (toolCallId, params, signal, onUpdate, ctx) =>
-			tool.execute(toolCallId, params, onUpdate, createCustomToolContext(ctx), signal),
-		onSession: tool.onSession ? (event, ctx) => tool.onSession?.(event, createCustomToolContext(ctx)) : undefined,
+			tool.execute(toolCallId, params, onUpdate, createCustomToolContext(ctx, getModelRole), signal),
+		onSession: tool.onSession
+			? (event, ctx) => tool.onSession?.(event, createCustomToolContext(ctx, getModelRole))
+			: undefined,
 		renderCall: tool.renderCall,
 		renderResult: tool.renderResult
 			? (result, options, theme): Component => {
@@ -1175,17 +1184,20 @@ function customToolToDefinition(tool: CustomTool): ToolDefinition {
 	return definition;
 }
 
-function createCustomToolsExtension(tools: CustomTool[]): ExtensionFactory {
+function createCustomToolsExtension(
+	tools: CustomTool[],
+	getModelRole?: (role: string) => ModelSelectorValue | undefined,
+): ExtensionFactory {
 	return api => {
 		for (const tool of tools) {
-			api.registerTool(customToolToDefinition(tool));
+			api.registerTool(customToolToDefinition(tool, getModelRole));
 		}
 
 		const runOnSession = async (event: CustomToolSessionEvent, ctx: ExtensionContext) => {
 			for (const tool of tools) {
 				if (!tool.onSession) continue;
 				try {
-					await tool.onSession(event, createCustomToolContext(ctx));
+					await tool.onSession(event, createCustomToolContext(ctx, getModelRole));
 				} catch (err) {
 					logger.warn("Custom tool onSession error", { tool: tool.name, error: safeErrorForLog(err) });
 				}
@@ -1771,35 +1783,6 @@ function modelMatchesSavedSelector(
 	);
 }
 
-/** User/global `mcp.enableProjectConfig` only. A project file cannot set it.
- *  Unset keeps non-stdio project MCP and does not approve a project stdio spawn.
- *  A confined session gets neither: a project file is repository content, not an
- *  operator grant. Its callers also pass `confined: true` to `loadAllMCPConfigs`, which
- *  skips the user's own MCP file too, since no native file is a grant named for this
- *  launch and either server would run, and its tools be called, outside the sandbox.
- *  With no global value, a host can require opt-in for non-stdio transports too.
- *  A requiring host that is not opted in excludes the project scope strictly:
- *  project registrations cannot shadow user ones and project `disabledServers`
- *  is ignored.
- */
-function nativeProjectMcpAutoload(
-	settings: Settings,
-	confined: boolean,
-	requireOptIn = false,
-): {
-	enableProjectConfig: boolean;
-	excludeProjectScope: boolean;
-	allowProjectStdio: boolean;
-} {
-	if (confined) return { enableProjectConfig: false, excludeProjectScope: true, allowProjectStdio: false };
-	const configured = settings.getGlobal("mcp.enableProjectConfig");
-	if (configured === true) return { enableProjectConfig: true, excludeProjectScope: false, allowProjectStdio: true };
-	if (requireOptIn) return { enableProjectConfig: false, excludeProjectScope: true, allowProjectStdio: false };
-	if (configured === false)
-		return { enableProjectConfig: false, excludeProjectScope: false, allowProjectStdio: false };
-	return { enableProjectConfig: true, excludeProjectScope: false, allowProjectStdio: false };
-}
-
 function allowedModelChainRegistry(modelRegistry: ModelRegistry, allowedModels: Model<Api>[]): ChainResolutionRegistry {
 	return {
 		getAvailable: () => allowedModels,
@@ -2178,7 +2161,7 @@ async function createRegisteredSession(
 		// A snapshot of connected servers cannot cover a late registration or a child catalog update.
 		if (
 			requireProjectMcpOptIn &&
-			nativeProjectMcpAutoload(settings, suppliedSessionManager?.isFilesystemConfined() === true, true)
+			resolveNativeProjectMcpAutoload(settings, suppliedSessionManager?.isFilesystemConfined() === true, true)
 				.excludeProjectScope &&
 			[suppliedMcpManager, parentMcpManager].some(manager => manager && !manager.excludesProjectScope())
 		) {
@@ -2195,6 +2178,8 @@ async function createRegisteredSession(
 	let agent: Agent;
 	let sessionAgent: Agent | undefined;
 	let session!: AgentSession;
+	const resolveSessionModelRole = (role: string): ModelSelectorValue | undefined =>
+		session ? session.getEffectiveModelRole(role) : settings.getModelRole(role);
 	let sessionManager!: SessionManager;
 	let hasSession = false;
 	let parentCapabilityGrant: ParentCapabilityGrant | undefined;
@@ -3047,18 +3032,68 @@ async function createRegisteredSession(
 				return selectors;
 			return [...selectors, fallback];
 		};
+		// Persisted session profiles may have non-default role or override selectors on
+		// providers absent from the saved default chain. Discover those providers before the
+		// live profile restore preflights every role binding.
+		const persistedProfileDiscoverySelectors = (): string[] => {
+			const selectors = new Set<string>();
+			const add = (value: Parameters<typeof normalizeModelSelectorValue>[0] | null | undefined): void => {
+				if (value === null || value === undefined) return;
+				for (const selector of normalizeModelSelectorValue(value)) selectors.add(selector);
+			};
+			const state = existingSession.sessionModelProfileState;
+			if (state) {
+				add(state.presetRoles?.defaultSelector);
+				for (const value of Object.values(state.presetRoles?.modelRoles ?? {})) add(value);
+				for (const value of Object.values(state.presetRoles?.agentModelOverrides ?? {})) add(value);
+				for (const value of Object.values(state.roleOverrides.modelRoles)) add(value);
+				for (const value of Object.values(state.roleOverrides.agentModelOverrides)) add(value);
+			}
+			for (const chain of Object.values(existingSession.configuredModelChains)) add(chain.entries);
+			const profiles = modelRegistry.getModelProfiles();
+			const rawPreset =
+				state?.sessionScoped === true
+					? state.preset
+					: existingSession.configuredModelChains.default?.origin === "profile-activation"
+						? existingSession.configuredModelChains.default.identity
+						: undefined;
+			const resolvedPreset = rawPreset ? resolveModelProfileName(rawPreset, profiles) : undefined;
+			const definition = resolvedPreset ? profiles.get(resolvedPreset) : undefined;
+			if (definition) {
+				const bindings = resolveProfileBindings(definition);
+				add(bindings.defaultSelector);
+				for (const value of Object.values(bindings.modelRoles)) add(value);
+				for (const value of Object.values(bindings.agentModelOverrides)) add(value);
+			}
+			return [...selectors];
+		};
+		const profileDiscoverySelectors =
+			!interruptedMaterialization && resumeModelBehavior !== "useCurrentDefault"
+				? persistedProfileDiscoverySelectors()
+				: [];
+		const resumeDiscoverySelectors = restoreDiscoverySelectors([
+			...new Set([...defaultModelEntries, ...profileDiscoverySelectors]),
+		]);
+		const deferredDiscovery = deferredModelProviders;
+		const awaitedDiscoverySelectors = deferredDiscovery?.size
+			? resumeDiscoverySelectors.filter(selector => {
+					const provider = parseModelString(selector)?.provider;
+					return provider === undefined || !deferredDiscovery.has(provider.toLowerCase());
+				})
+			: resumeDiscoverySelectors;
 		if (
 			savedModelProviderMutationAllowed &&
 			(!options.credentialSelector || options.credentialSelector.provider) &&
 			!hasExplicitModel &&
 			hasExistingSession &&
-			defaultModelEntries.length > 0
+			awaitedDiscoverySelectors.length > 0
 		) {
 			// Discover after credential replay but before taking the default-role snapshot: the
 			// configured default may itself be the model this lookup makes available.
-			const discoverySelectors = restoreDiscoverySelectors(defaultModelEntries);
-			if (options.refreshSavedModelProviders === true) await beginSavedModelRestore(discoverySelectors, true, true);
-			else await refreshMissingQualifiedModelProviders(discoverySelectors, modelRegistry, credentialSessionId);
+			if (options.refreshSavedModelProviders === true)
+				await beginSavedModelRestore(awaitedDiscoverySelectors, true, true);
+			else
+				await refreshMissingQualifiedModelProviders(awaitedDiscoverySelectors, modelRegistry, credentialSessionId);
 		}
 		const modelMatchPreferences = {
 			usageOrder: settings.getStorage()?.getModelUsageOrder(),
@@ -3864,7 +3899,7 @@ async function createRegisteredSession(
 				publishOwnedMcpTools = false;
 				let nextManager: MCPManager | undefined;
 				const confinedMcp = session.sessionManager.isFilesystemConfined();
-				const projectMcp = nativeProjectMcpAutoload(settings, confinedMcp, requireProjectMcpOptIn);
+				const projectMcp = resolveNativeProjectMcpAutoload(settings, confinedMcp, requireProjectMcpOptIn);
 				try {
 					// `--no-mcp` covers the whole session: a rescope must not autoload the
 					// target's conventional configs after startup skipped them.
@@ -4674,6 +4709,7 @@ async function createRegisteredSession(
 		toolSession.getAgentModelOverrides = () =>
 			session?.getAgentModelOverrides() ?? settings.get("task.agentModelOverrides");
 		toolSession.hasSessionAgentModelOverride = role => session?.hasSessionAgentModelOverride(role) ?? false;
+		toolSession.getEffectiveModelRole = role => resolveSessionModelRole(role);
 		// Live parent profile accessor for task/subagent dispatch: profile-owned
 		// persisted model overrides may resolve through preset-equivalent aliases
 		// only while an active profile claims them (see task/executor.ts).
@@ -5038,7 +5074,7 @@ async function createRegisteredSession(
 		};
 		// Deferred discovery and the manager enforcing it must use the same consent snapshot.
 		const confinedMcp = sessionManager.isFilesystemConfined();
-		const projectMcp = nativeProjectMcpAutoload(settings, confinedMcp, requireProjectMcpOptIn);
+		const projectMcp = resolveNativeProjectMcpAutoload(settings, confinedMcp, requireProjectMcpOptIn);
 		const discoverHostedChildMcp = async (gate: InheritedContextGate) => {
 			const identities = gate.authorizedMcpToolIdentities();
 			if (!identities) throw new Error("Inherited MCP authority is not installed.");
@@ -5492,7 +5528,9 @@ async function createRegisteredSession(
 		const inlineExtensions: ExtensionFactory[] = [...(options.extensions ?? [])];
 		const discoveredHookExtensions: Array<{ factory: ExtensionFactory; name: string }> = [];
 		if (customTools.length > 0) {
-			inlineExtensions.push(createCustomToolsExtension(omitPluginMcpNameShadows(customTools)));
+			inlineExtensions.push(
+				createCustomToolsExtension(omitPluginMcpNameShadows(customTools), resolveSessionModelRole),
+			);
 		}
 		if (!options.disableExtensionDiscovery && !sessionManager.isFilesystemConfined()) {
 			try {
@@ -6719,7 +6757,7 @@ async function createRegisteredSession(
 			const allCustomTools = [
 				...registeredTools,
 				...(options.customTools?.map(tool => {
-					const definition = isCustomTool(tool) ? customToolToDefinition(tool) : tool;
+					const definition = isCustomTool(tool) ? customToolToDefinition(tool, resolveSessionModelRole) : tool;
 					return { definition, extensionPath: "<sdk>" };
 				}) ?? []),
 			];
@@ -6737,7 +6775,7 @@ async function createRegisteredSession(
 				isIdle: () => !session?.isStreaming,
 				hasQueuedMessages: () => (session?.queuedMessageCount ?? 0) > 0,
 				abort: () => session?.abort(),
-				settings: createCustomToolSettings(settings),
+				settings: createCustomToolSettings(settings, resolveSessionModelRole),
 			});
 			wrappedExtensionTools = (options.customTools ?? [])
 				.filter(isCustomTool)
@@ -6914,10 +6952,16 @@ async function createRegisteredSession(
 		const resolveEagerTasks = (): boolean => {
 			const profileName = startupActiveModelProfile ?? settings.get("modelProfile.default");
 			const resolvedProfileName = profileName ? resolveModelProfileName(profileName, persistedProfiles) : undefined;
+			const effectiveDefaultRole = session?.getEffectiveModelRole("default");
 			return resolveEagerTaskDelegation({
 				settings,
 				profile: resolvedProfileName ? persistedProfiles.get(resolvedProfileName) : undefined,
 				agentModelOverrides: session?.getAgentModelOverrides(),
+				...(session && effectiveDefaultRole === undefined && settings.getModelRole("default") !== undefined
+					? { sessionDefaultRole: null }
+					: effectiveDefaultRole !== undefined
+						? { sessionDefaultRole: effectiveDefaultRole }
+						: {}),
 			}).eagerTasks;
 		};
 		const eagerTasks = resolveEagerTasks();
@@ -8266,7 +8310,7 @@ async function createRegisteredSession(
 		const listDeclaredSessionMcpServers = async (): Promise<SessionMcpDeclaredServer[]> => {
 			const currentSessionManager = session?.sessionManager ?? sessionManager;
 			const currentConfinedMcp = currentSessionManager.isFilesystemConfined();
-			const projectMcp = nativeProjectMcpAutoload(settings, currentConfinedMcp, requireProjectMcpOptIn);
+			const projectMcp = resolveNativeProjectMcpAutoload(settings, currentConfinedMcp, requireProjectMcpOptIn);
 			const loaded = await loadAllMCPConfigs(currentSessionManager.getCwd(), {
 				agentDir,
 				enableProjectConfig: projectMcp.enableProjectConfig,
@@ -8463,6 +8507,7 @@ async function createRegisteredSession(
 			skillsSettings: settings.getGroup("skills"),
 			modelRegistry,
 			deferredModelProviders,
+			providerDiscoveryDeferred: !savedModelProviderMutationAllowed && !options.embeddedModelSelectors,
 			taskDepth,
 			taskPool,
 			workflowGatePublication: isCanonicalSubSession ? "local" : "endpoint",
@@ -8594,7 +8639,21 @@ async function createRegisteredSession(
 		}
 		// Defer profile activation until explicit model pin validation occurs (#5919).
 		if (!options.deferModelProfileActivation) {
-			session.setActiveModelProfile(startupActiveModelProfile);
+			const canRestorePersistedProfile =
+				!interruptedMaterialization &&
+				!hasExplicitModel &&
+				(!acceptedInheritedProfileName || acceptedInheritedProfileName === acceptedPersistedProfileName);
+			const restored = canRestorePersistedProfile && (await session.restorePersistedSessionModelProfile()).restored;
+			const persistedGlobalOnlyWithoutDefault =
+				existingSession.sessionModelProfileState !== undefined &&
+				existingSession.sessionModelProfileState.sessionScoped !== true &&
+				settings.get("modelProfile.default") === undefined;
+			if (
+				!restored &&
+				startupActiveModelProfile &&
+				!(!acceptedInheritedProfileName && persistedGlobalOnlyWithoutDefault)
+			)
+				session.setActiveModelProfile(startupActiveModelProfile);
 		}
 		// Materialization committed the new default chain before the interrupted session append.
 		// Make that chain effective for the first turn; read-only snapshots keep it in memory only.

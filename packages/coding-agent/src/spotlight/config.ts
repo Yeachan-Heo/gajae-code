@@ -8,6 +8,7 @@ import {
 	createLinePreservingSecretRedactor,
 	loadSecretsWithStatus,
 	type SecretEntry,
+	secretEntryKey,
 } from "../secrets";
 import { Bm25SpotlightScorer } from "./bm25";
 import { HttpSpotlightScorer } from "./client";
@@ -196,7 +197,7 @@ function mergeSecretEntries(...groups: readonly (readonly SecretEntry[])[]): Sec
 	const merged: SecretEntry[] = [];
 	for (const group of groups) {
 		for (const entry of group) {
-			const key = `${entry.type}\0${entry.content}\0${entry.flags ?? ""}`;
+			const key = secretEntryKey(entry);
 			if (seen.has(key)) continue;
 			seen.add(key);
 			merged.push(entry);

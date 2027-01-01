@@ -472,8 +472,8 @@ describe("AgentSession configuration reload", () => {
 		expect(session!.settings.getOverride("task.agentModelOverrides")?.planner).toBeUndefined();
 
 		await session!.setDefaultModelSelection(session!.model!, undefined);
-		expect(session!.getActiveModelProfile()).toBeUndefined();
-		expect(session!.settings.getOverride("task.agentModelOverrides")?.planner).toBe(configuredAfter);
+		expect(session!.getActiveModelProfile()).toBe("no-planner-profile");
+		expect(session!.settings.getOverride("task.agentModelOverrides")?.planner).toBeUndefined();
 	});
 
 	it("does not restore a removed configured agent binding from an active profile baseline", async () => {

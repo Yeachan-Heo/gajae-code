@@ -4227,8 +4227,9 @@ describe("Spotlight security and route regressions", () => {
 						expect(savedId).toBeUndefined();
 					},
 					undefined,
+					false,
+					false,
 					true,
-					undefined,
 				);
 				expect(captured?.status).toBe("failed");
 				expect(captured?.diagnostic).toContain("secret redaction failed");
@@ -4860,6 +4861,8 @@ describe("Spotlight security and route regressions", () => {
 						snapshot: { entries: [] },
 					}),
 				undefined,
+				false,
+				false,
 				false,
 				{ entries: [{ type: "plain", content: "snapshot-secret-778899" }] },
 			);

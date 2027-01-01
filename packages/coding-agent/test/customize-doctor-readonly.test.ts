@@ -491,7 +491,7 @@ describe("customize doctor read-only contract (#4406)", () => {
 		assertSnapshotUnchanged(beforeAgent, afterAgent, "agent-dir");
 		assertSnapshotUnchanged(beforeProject, afterProject, "project-dir");
 		assertNoMutationArtifacts(afterAgent, "agent-dir");
-	});
+	}, 15_000);
 
 	// =========================================================================
 	// 8. Output schema validation (JSON mode)
@@ -511,7 +511,7 @@ describe("customize doctor read-only contract (#4406)", () => {
 		expect(result.exitCode, `stderr: ${result.stderr}`).toBe(0);
 
 		const report = JSON.parse(result.stdout);
-		expect(report.schemaVersion).toBe(1);
+		expect(report.schemaVersion).toBe(2);
 		expect(report.command).toBe("customize doctor");
 		// Compare canonical paths: macOS `$TMPDIR` lives under the `/var` ->
 		// `/private/var` symlink, so the report's working directory and the

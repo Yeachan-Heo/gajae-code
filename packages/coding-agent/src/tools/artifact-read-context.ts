@@ -6,12 +6,16 @@ import { ToolError } from "./tool-errors";
 
 /** Hand the protocol only read authority. Check session ownership again at the actual delivery boundary. */
 export function artifactReadContext(session: ToolSession) {
+	// An adopted manager can outlive a transcript switch, even one back to the same ID.
+	const generation = session.getSessionIdentityGeneration?.();
+	const sessionId = session.getSessionId?.();
 	const manager = session.getArtifactManager?.();
 	const snapshotRoot = session.getArtifactManager && !manager ? session.getSnapshotArtifactsDir?.() : undefined;
 	const denied = () => new ToolError("Session artifact read is not authorized");
 	if (session.getArtifactManager && !manager && (!snapshotRoot || session.getArtifactsDir?.() !== snapshotRoot))
 		throw denied();
-	const managed = manager && (manager.getManagedStore() || manager.getAttemptId() !== undefined);
+	// Namespace managers retain read authority but deliberately hide their writable store.
+	const managed = manager && (manager.getManagedRootAuthority() || manager.getAttemptId() !== undefined);
 	function assertManager() {
 		if (session.getArtifactManager?.() !== manager) throw denied();
 		if (manager) {
@@ -23,6 +27,8 @@ export function artifactReadContext(session: ToolSession) {
 		) {
 			throw denied();
 		}
+		if (session.getSessionId?.() !== sessionId || session.getSessionIdentityGeneration?.() !== generation)
+			throw denied();
 	}
 	if (manager && !managed) assertManager();
 	let checkDelivery: (() => void) | undefined;

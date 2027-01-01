@@ -155,6 +155,9 @@ export interface LoadSkillsOptions extends SkillsSettings {
  * sources into `.gjc` (see skill-management.ts) and are never loaded directly.
  */
 const LOADABLE_SKILL_PROVIDERS = new Set(["native", "claude-plugins"]);
+export function isLoadableSkillProvider(provider: string): boolean {
+	return LOADABLE_SKILL_PROVIDERS.has(provider);
+}
 /** Maximum number of unique configured custom skill roots scanned per load. */
 export const SKILL_CUSTOM_DIRECTORY_LIMIT = 32;
 

@@ -1068,9 +1068,23 @@ describe("bounded provider context traversal", () => {
 				role: "default",
 			},
 			{
+				type: "custom",
+				id: "profile-state",
+				parentId: "model",
+				timestamp: "0",
+				customType: "session_model_profile_state",
+				data: {
+					version: 1,
+					preset: "test-profile",
+					sessionScoped: true,
+					presetRoles: { modelRoles: {}, agentModelOverrides: {} },
+					roleOverrides: { modelRoles: {}, agentModelOverrides: { executor: "test/executor" } },
+				},
+			},
+			{
 				type: "configured_model_chain",
 				id: "chain",
-				parentId: "model",
+				parentId: "profile-state",
 				timestamp: "0",
 				role: "reviewer",
 				entries: ["test/reviewer"],
@@ -1113,6 +1127,10 @@ describe("bounded provider context traversal", () => {
 		storage.writeTextSync(sessionFile, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
 		const manager = await SessionManager.open(sessionFile, SessionManager.explicitDestination("/sessions"), storage);
 		const eager = manager.buildSessionContext();
+		expect(eager.sessionModelProfileState).toMatchObject({
+			preset: "test-profile",
+			roleOverrides: { agentModelOverrides: { executor: "test/executor" } },
+		});
 		manager.setSessionMemoryMode("enabled");
 		expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(true);
 		const counters = manager.getSessionMemoryStats();

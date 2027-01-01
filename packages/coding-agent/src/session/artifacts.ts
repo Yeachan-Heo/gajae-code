@@ -25,6 +25,9 @@ import { findArtifactFilename, observedArtifactId } from "./artifact-filename";
 import {
 	type ArtifactNamespaceBinding,
 	type ArtifactNamespaceManagerLease,
+	assertNoArtifactIssuance,
+	checkLegacyArtifactWriter,
+	checkLegacyArtifactWriterSync,
 	openArtifactNamespaceManagerLease,
 } from "./internal/artifact-namespace";
 import { openVerifiedArtifactById } from "./internal/artifact-reader";
@@ -61,6 +64,7 @@ function sha256(bytes: Uint8Array): string {
 // A displaced writer can still be between creating its private file and
 // checking the final publication fence. Such files are never attempt payloads.
 function assertAttemptFilename(name: string): void {
+	assertNoArtifactIssuance(name);
 	if (/^\..+\.[0-9a-f-]{36}\.(?:replacement|staging)$/.test(name) || /^\.gjc-publish-\d+-[0-9a-f-]{36}$/.test(name))
 		throw new Error("unsafe_staged_artifact");
 }
@@ -71,6 +75,15 @@ function assertNoPendingAttemptWrites(tree: NativeDirectoryTreeSnapshot): void {
 
 function isSafeFilename(filename: string): boolean {
 	return typeof filename === "string" && /^[a-zA-Z0-9_.-]+$/.test(filename);
+}
+
+// An ordinary directory can contain a link to an issued marker or payload.
+// In-place replacement must not truncate the target of either kind of link.
+async function checkExplicitReplacement(filename: string): Promise<void> {
+	const entry = await fs.lstat(filename).catch((error: NodeJS.ErrnoException) => {
+		if (error.code !== "ENOENT") throw error;
+	});
+	if (entry && (!entry.isFile() || entry.nlink !== 1)) throw new Error("unsafe_artifact_link");
 }
 
 function isNamespaceReservedFilename(filename: string): boolean {
@@ -367,12 +380,13 @@ export class ArtifactManager {
 		this.#namespaceToolTypes.set(id, toolType);
 	}
 
-	async #ensureDir(): Promise<void> {
+	async #ensureDir(names?: readonly string[]): Promise<void> {
 		if (this.#retirement) throw new Error("artifact_attempt_retired");
 		this.#assertNamespace();
 		if (this.#namespaceReservation) {
 			return;
 		}
+		if (!this.#isNamespaceScoped()) await checkLegacyArtifactWriter(this.#dir, !!this.#store, names);
 		if (!this.#dirCreated) {
 			if (this.#store) this.#store.ensureDirectory();
 			else ensureManagedDirectory(this.#dir);
@@ -500,11 +514,15 @@ export class ArtifactManager {
 			assertNamespaceNamedArtifactAllowed(filename);
 		}
 		using _write = this.#beginWrite();
-		await this.#ensureDir();
+		await this.#ensureDir([filename]);
 		this.#assertNamespace();
 		if (this.#store) await this.#store.replace(filename, Buffer.from(content, "utf8"));
 		else if (this.#issuedPathRoot) this.#replaceAttemptBytes(filename, Buffer.from(content, "utf8"));
-		else writeExplicitOwnerOnlyTextSync(path.join(this.#dir, filename), content);
+		else {
+			const destination = path.join(this.#dir, filename);
+			if (process.platform === "linux") await checkExplicitReplacement(destination);
+			writeExplicitOwnerOnlyTextSync(destination, content);
+		}
 	}
 
 	async replaceNamedBytes(filename: string, input: Uint8Array): Promise<void> {
@@ -516,11 +534,30 @@ export class ArtifactManager {
 			assertNamespaceNamedArtifactAllowed(filename);
 		}
 		using _write = this.#beginWrite();
-		await this.#ensureDir();
+		await this.#ensureDir([filename]);
 		this.#assertNamespace();
 		if (this.#store) await this.#store.replace(filename, bytes);
 		else if (this.#issuedPathRoot) this.#replaceAttemptBytes(filename, bytes);
-		else await Bun.write(path.join(this.#dir, filename), bytes);
+		else {
+			const destination = path.join(this.#dir, filename);
+			if (process.platform !== "linux") {
+				await Bun.write(destination, bytes);
+				return;
+			}
+			const { O_WRONLY, O_CREAT, O_NOFOLLOW, O_NONBLOCK } = fsSync.constants;
+			const file = await fs.open(destination, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0o600).catch(error => {
+				if (error.code === "ELOOP") throw new Error("unsafe_artifact_link");
+				throw error;
+			});
+			try {
+				const entry = await file.stat();
+				if (!entry.isFile() || entry.nlink !== 1) throw new Error("unsafe_artifact_link");
+				await file.truncate(0);
+				await file.writeFile(bytes);
+			} finally {
+				await file.close();
+			}
+		}
 	}
 
 	async publishManagedOutputGeneration(
@@ -541,7 +578,7 @@ export class ArtifactManager {
 			assertNamespaceNamedArtifactAllowed(outputFilenamePrefix);
 		}
 		using _write = this.#beginWrite();
-		await this.#ensureDir();
+		await this.#ensureDir([selectorFilename]);
 		this.#assertNamespace();
 		if (!this.#store) throw new Error("Managed output generation requires retained authority");
 
@@ -620,7 +657,7 @@ export class ArtifactManager {
 			assertNamespaceNamedArtifactAllowed(filename);
 		}
 		using _write = this.#beginWrite();
-		await this.#ensureDir();
+		await this.#ensureDir([filename]);
 		this.#assertNamespace();
 		const id = /^(\d+)\.[a-zA-Z0-9_-]+\.log$/.exec(filename)?.[1];
 		const proof =
@@ -660,6 +697,7 @@ export class ArtifactManager {
 	async #removeNamed(filename: string, expected?: ManagedFileSnapshot["identity"]): Promise<boolean> {
 		try {
 			using _write = this.#beginWrite();
+			if (!this.#isNamespaceScoped()) await checkLegacyArtifactWriter(this.#dir, !!this.#store);
 			this.#assertNamespace();
 			const proof = this.#savedFiles.get(filename);
 			if (this.#store) {
@@ -723,6 +761,7 @@ export class ArtifactManager {
 	 */
 	allocateId(): number {
 		using _write = this.#beginWrite();
+		if (!this.#isNamespaceScoped()) checkLegacyArtifactWriterSync(this.#dir, !!this.#store);
 		const id = this.#namespaceReservation ? this.#namespaceReservation.reserve(1) : this.#claimNextIdSync();
 		this.#assertNamespace();
 		const allotment = String(id);
@@ -757,6 +796,7 @@ export class ArtifactManager {
 		const bytes = this.#publicationBytes(input);
 		using _write = this.#beginWrite();
 		this.#assertNamespace();
+		if (!this.#isNamespaceScoped()) checkLegacyArtifactWriterSync(this.#dir, !!this.#store);
 		if (!this.#allocatedIds.has(id)) throw new Error("unmapped_staged_artifact");
 		const filename = this.#filename(id, toolType);
 		this.#trackNamespaceToolType(id, toolType, true);
@@ -910,6 +950,11 @@ export class ArtifactManager {
 		assertSafeAttemptId(attemptId);
 		const stagingRelativePath = path.posix.join(".staging", attemptId);
 		const attemptDir = path.join(this.#dir, stagingRelativePath);
+		if (!this.#isNamespaceScoped()) {
+			assertNoArtifactIssuance(attemptId);
+			await checkLegacyArtifactWriter(this.#dir, !!this.#store);
+			await checkLegacyArtifactWriter(path.dirname(attemptDir), !!this.#store);
+		}
 		this.assertManagedBinding();
 		const existing = fsSync.lstatSync(attemptDir, { throwIfNoEntry: false });
 		if (existing) throw new Error(existing.isDirectory() ? "unmapped_staged_artifact" : "unsafe_staged_artifact");
@@ -1076,6 +1121,7 @@ export class ArtifactManager {
 		staging: ArtifactManager,
 		beforePublish?: (mapping: ReadonlyMap<string, string>) => Promise<void> | void,
 	): Promise<ReadonlyMap<string, string>> {
+		if (!staging.#isNamespaceScoped()) await checkLegacyArtifactWriter(staging.#dir, !!staging.#store);
 		const files = this.#isNamespaceScoped() ? await staging.#listAttemptFiles() : await staging.listFiles();
 		this.#assertNamespace();
 		const inventory = staging.#inventory();
@@ -1113,7 +1159,7 @@ export class ArtifactManager {
 				throw new Error("unmapped_staged_artifact");
 		}
 		const hasArtifacts = manifest.length > 0 || ids.length > 0;
-		if (hasArtifacts) await this.#ensureDir();
+		if (hasArtifacts) await this.#ensureDir(files);
 		this.#assertNamespace();
 		const start = ids.length > 0 ? await this.#claimIdBlock(ids.length) : 0;
 		this.#assertNamespace();
@@ -1134,6 +1180,10 @@ export class ArtifactManager {
 			if (hasArtifacts) await beforePublish?.(snapshotArtifactMapping(mapping));
 			// Even a mapping-only commit (no manifest body) must not return after a
 			// beforePublish callback replaced the namespace generation.
+			if (!this.#isNamespaceScoped() && beforePublish) {
+				await checkLegacyArtifactWriter(this.#dir, !!this.#store, files);
+				await checkLegacyArtifactWriter(staging.#dir, !!staging.#store);
+			}
 			this.#assertNamespace();
 			for (const { source, name } of manifest) {
 				this.#assertNamespace();
@@ -1235,6 +1285,7 @@ export class ArtifactManager {
 			if (!this.#stagingParentStore || !this.#stagingRelativePath) return;
 			const cleanupStore = this.#stagingParentStore;
 			try {
+				if (!this.#isNamespaceScoped()) await checkLegacyArtifactWriter(this.#dir, true);
 				this.#assertNamespace();
 				const snapshot = cleanupStore.captureTree(this.#stagingRelativePath);
 				assertNoPendingAttemptWrites(snapshot);
@@ -1263,6 +1314,7 @@ export class ArtifactManager {
 				this.#store.close();
 			}
 		} else {
+			await checkLegacyArtifactWriter(this.#dir, false);
 			const expected = this.#inventory();
 			assertNoPendingAttemptWrites(expected);
 			if (inventory && !isDeepStrictEqual(expected, inventory))

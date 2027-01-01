@@ -18,6 +18,11 @@ export {
 	type LinePreservingSecretRedactor,
 } from "./redact";
 
+/** Unambiguous, length-safe identity for deduplication and policy pinning. */
+export function secretEntryKey(entry: Pick<SecretEntry, "type" | "content" | "flags">): string {
+	return JSON.stringify([entry.type, entry.content, entry.flags ?? ""]);
+}
+
 type SecretsFileScope = "global" | "project";
 
 export interface LoadSecretsResult {

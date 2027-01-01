@@ -1756,8 +1756,13 @@ export class SelectorController {
 			fallbackIndex !== undefined &&
 			fallbackIndex > 0 &&
 			fallbackIndex < fallbackEntries.length;
+		const defaultRoleOverride = session.getSessionModelProfileState?.()?.roleOverrides.modelRoles.default;
+		const savedCleared =
+			savedChain === undefined &&
+			(defaultRoleOverride === null || (Array.isArray(defaultRoleOverride) && defaultRoleOverride.length === 0));
 		return resolveDefaultModelRoleView({
 			savedChain,
+			savedCleared,
 			settings: this.ctx.settings,
 			modelRegistry: session.modelRegistry,
 			credentialSessionId: session.credentialSessionId,
@@ -1779,6 +1784,9 @@ export class SelectorController {
 			configuredDefaultChain: activeModelProfile ? session.getConfiguredModelChain?.("default") : undefined,
 			sessionDefaultChain: defaultRoleView.savedChain.length > 0 ? defaultRoleView.savedChain : undefined,
 			defaultRoleView,
+			getAgentModelOverrides: () => session.getAgentModelOverrides?.(),
+			getModelRole: (role: string) =>
+				session.getEffectiveModelRole ? session.getEffectiveModelRole(role) : this.ctx.settings.getModelRole(role),
 		};
 	}
 
@@ -2192,6 +2200,12 @@ export class SelectorController {
 						const role = change.role as GjcModelAssignmentTargetId;
 						const target = GJC_MODEL_ASSIGNMENT_TARGETS[role];
 						if (!target || target.settingsPath !== change.target) return false;
+						if (
+							this.ctx.session.isSessionScopedModelProfileSelection?.() &&
+							this.ctx.session.setSessionModelRoleAssignments?.(new Map([[role, change.chain]])) === true
+						)
+							return true;
+						if (!change.profileOwned) return false;
 						const observedOwnership = readDurableModelProfileOwnership(this.ctx.settings);
 						const validateCurrent = (current?: Readonly<Record<string, unknown>>) => {
 							if (this.ctx.session.getActiveModelProfile?.() !== change.profileIdentity) {

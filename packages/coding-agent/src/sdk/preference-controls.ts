@@ -516,7 +516,8 @@ export class SdkPreferenceControls {
 				target === "task.agentModelOverrides"
 					? installed.agentModelOverrides.has(role) && !installed.manualAgentModelOverrides.has(role)
 					: installed.modelRoles.has(role) && !installed.manualModelRoles.has(role);
-			const configured = target === "task.agentModelOverrides" ? overrides[role] : this.#settings.getModelRole(role);
+			const configured =
+				target === "task.agentModelOverrides" ? overrides[role] : this.#session.getEffectiveModelRole(role);
 			const resolved = this.#session.resolveRoleModelWithThinking(role, allowedModels);
 			roles.push({
 				role,
@@ -616,6 +617,7 @@ export class SdkPreferenceControls {
 			try {
 				if (scope === "global") {
 					await this.#session.setDefaultModelSelection(model, undefined, {
+						scope: "global",
 						onBeforeMutation: () => this.#assertIdentity(),
 					});
 				} else {
@@ -689,7 +691,10 @@ export class SdkPreferenceControls {
 		return undefined;
 	}
 
-	async selectProfile(input: SdkSelectProfileInput): Promise<SdkSelectProfileResult> {
+	async selectProfile(
+		input: SdkSelectProfileInput,
+		options?: { recordSessionScoped?: boolean },
+	): Promise<SdkSelectProfileResult> {
 		const value = record(input);
 		exactKeys(value, ["name", "scope"]);
 		const name = identity(value.name);
@@ -718,6 +723,9 @@ export class SdkPreferenceControls {
 				// The native transaction reserves intent synchronously and owns credentials, CAS and lifecycle fencing.
 				const result = await this.#session.setDefaultModelProfileForControl(canonical, {
 					persistDefault: scope === "global",
+					...(options?.recordSessionScoped === undefined
+						? {}
+						: { recordSessionScoped: options.recordSessionScoped }),
 					onBeforeActivation: () => this.#assertIdentity(),
 				});
 				const applied = this.#sameIdentity() && this.#session.getActiveModelProfile() === result.id;

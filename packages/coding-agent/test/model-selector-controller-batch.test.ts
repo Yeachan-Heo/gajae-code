@@ -1756,4 +1756,78 @@ describe("SelectorController model batch assignments", () => {
 			dir.removeSync();
 		}
 	});
+
+	test("session-scoped edits of an unmapped role avoid global persistence", async () => {
+		const { ctx, settings, session } = createControllerContext();
+		const imageSelector = "provider-a/image-model";
+		settings.set("modelRoles", { default: "provider-a/original-default:medium", image: imageSelector });
+		const profile: ModelProfileDefinition = {
+			name: "profile-a",
+			displayName: "Profile Alpha",
+			requiredProviders: ["provider-a"],
+			modelMapping: { default: "provider-a/original-default:medium" },
+			source: "user",
+		};
+		(session.modelRegistry as unknown as { getModelProfile: () => ModelProfileDefinition }).getModelProfile = () =>
+			profile;
+		(
+			session.modelRegistry as unknown as { getModelProfiles: () => Map<string, ModelProfileDefinition> }
+		).getModelProfiles = () => new Map([[profile.name, profile]]);
+		session.setActiveModelProfile("profile-a");
+		const scopedAssignments: Array<Map<string, unknown>> = [];
+		(
+			session as unknown as {
+				isSessionScopedModelProfileSelection: () => boolean;
+				setSessionModelRoleAssignments: (assignments: Map<string, unknown>) => boolean;
+			}
+		).isSessionScopedModelProfileSelection = () => true;
+		(
+			session as unknown as {
+				setSessionModelRoleAssignments: (assignments: Map<string, unknown>) => boolean;
+			}
+		).setSessionModelRoleAssignments = assignments => {
+			scopedAssignments.push(assignments);
+			return true;
+		};
+		const selector = await openReadySelector(ctx);
+		for (let i = 0; i < 5; i++) selector.handleInput("\x1b[B");
+		selector.handleInput("x");
+		await settleSelectorInput();
+		await settleSelectorInput();
+		expect(scopedAssignments.length).toBeGreaterThan(0);
+		expect(scopedAssignments[0]?.has("image")).toBe(true);
+		expect(settings.getGlobal("modelRoles")?.image).toBe(imageSelector);
+		expect(settings.get("modelRoles")?.image).toBe(imageSelector);
+	});
+
+	test("session-scoped edits avoid global persistence after the preset definition disappears", async () => {
+		const { ctx, settings, session } = createControllerContext();
+		const executorSelector = "provider-a/original-executor:low";
+		settings.set("task.agentModelOverrides", { executor: executorSelector });
+		session.setActiveModelProfile("missing-profile");
+		const scopedAssignments: Array<Map<string, unknown>> = [];
+		(
+			session as unknown as {
+				isSessionScopedModelProfileSelection: () => boolean;
+				setSessionModelRoleAssignments: (assignments: Map<string, unknown>) => boolean;
+			}
+		).isSessionScopedModelProfileSelection = () => true;
+		(
+			session as unknown as {
+				setSessionModelRoleAssignments: (assignments: Map<string, unknown>) => boolean;
+			}
+		).setSessionModelRoleAssignments = assignments => {
+			scopedAssignments.push(assignments);
+			return true;
+		};
+		const selector = await openReadySelector(ctx);
+		selector.handleInput("\x1b[B");
+		selector.handleInput("x");
+		await settleSelectorInput();
+		await settleSelectorInput();
+		expect(scopedAssignments.length).toBeGreaterThan(0);
+		expect(scopedAssignments[0]?.has("executor")).toBe(true);
+		expect(settings.getGlobal("task.agentModelOverrides")?.executor).toBe(executorSelector);
+		expect(settings.get("task.agentModelOverrides")?.executor).toBe(executorSelector);
+	});
 });

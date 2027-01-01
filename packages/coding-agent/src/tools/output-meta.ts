@@ -17,6 +17,7 @@ import { sanitizeText } from "@gajae-code/utils";
 import { getDefault, type Settings } from "../config/settings";
 import { formatGroupedDiagnosticMessages } from "../lsp/utils";
 import type { Theme } from "../modes/theme/theme";
+import { takeDiscoveryDeliveryCheck } from "../session/internal/artifact-discovery-grants";
 import { maskExcerptSecrets } from "../session/internal/mask-excerpt-secrets";
 import {
 	type SessionArtifactCapability,
@@ -157,6 +158,8 @@ export interface OutputMeta {
 	 * budgets; absent means the shared `tools.artifact*Bytes` budgets.
 	 */
 	retention?: "bash";
+	/** Tail budget this call requested; replaces the settings budgets for its excerpt. */
+	retentionBytes?: number;
 }
 
 // =============================================================================
@@ -501,11 +504,13 @@ export class OutputMetaBuilder {
 		const truncatedBy: "lines" | "bytes" =
 			options.truncatedBy === "lines" || options.truncatedBy === "bytes"
 				? options.truncatedBy
-				: summary.outputBytes < summary.totalBytes
-					? "bytes"
-					: summary.outputLines < summary.totalLines
-						? "lines"
-						: "bytes";
+				: summary.viewCutByLines
+					? "lines"
+					: summary.outputBytes < summary.totalBytes
+						? "bytes"
+						: summary.outputLines < summary.totalLines
+							? "lines"
+							: "bytes";
 
 		let shownStart: number;
 		let shownEnd: number;
@@ -530,11 +535,13 @@ export class OutputMetaBuilder {
 			direction,
 			truncatedBy,
 			...owner,
+			// Filtered lines are not contiguous, so a source line range would be false.
+			...(summary.viewFiltered ? { rangeBase: "rendered" as const } : {}),
 			totalLines,
 			totalBytes: summary.totalBytes,
 			outputLines: summary.outputLines,
 			outputBytes: summary.outputBytes,
-			...(resolvedShownRange === undefined ? {} : { shownRange: resolvedShownRange }),
+			...(summary.viewFiltered ? {} : resolvedShownRange === undefined ? {} : { shownRange: resolvedShownRange }),
 			artifactId: summary.artifactId,
 			artifactTruncatedBytes,
 			artifactFailureDiagnostic,
@@ -663,8 +670,9 @@ export class OutputMetaBuilder {
 	}
 
 	/** Declare which settings budget this output's inline excerpt. */
-	retention(policy: "bash"): this {
+	retention(policy: "bash", bytes?: number): this {
 		this.#meta.retention = policy;
+		if (bytes !== undefined) this.#meta.retentionBytes = bytes;
 		return this;
 	}
 
@@ -1112,6 +1120,7 @@ function resolveInlineExcerptBudgets(
 	s: Settings | undefined,
 ): { headBytes: number; tailBytes: number } {
 	const meta: OutputMeta | undefined = result.details?.meta;
+	if (meta?.retentionBytes !== undefined) return { headBytes: 0, tailBytes: meta.retentionBytes };
 	if (meta?.retention === "bash") {
 		return { headBytes: resolveBashOutputSinkHeadBytes(s), tailBytes: resolveBashOutputSinkTailBytes(s) };
 	}
@@ -1241,18 +1250,18 @@ export async function redactCompletionText(
 		admissionFailed || settings?.get("secrets.enabled") === true || (snapshot?.entries.length ?? 0) > 0;
 	if (!secretsActive) return { ok: true, text };
 	if (admissionFailed || !settings) {
-		return { ok: false, message: "[Output withheld because secret redaction failed.]" };
+		return { ok: false, message: "[output withheld: secret redaction failed]" };
 	}
 	try {
 		const redactor = await createOutboundRedactor(settings, snapshot);
 		if (!redactor) return { ok: true, text };
 		const masked = redactor.redact(text);
 		if (countNewlineCharacters(masked) !== countNewlineCharacters(text)) {
-			return { ok: false, message: "[Output withheld because secret redaction changed line layout.]" };
+			return { ok: false, message: "[output withheld: secret redaction changed line layout]" };
 		}
 		return { ok: true, text: masked };
 	} catch {
-		return { ok: false, message: "[Output withheld because secret redaction failed.]" };
+		return { ok: false, message: "[output withheld: secret redaction failed]" };
 	}
 }
 
@@ -1309,10 +1318,10 @@ function withheldSecretResult(
 ): AgentToolResult {
 	const message =
 		reason === "layout-change"
-			? "[Output withheld because secret redaction changed line layout.]"
+			? "[output withheld: secret redaction changed line layout]"
 			: reason === "too-large"
-				? "[Output withheld because secret-redacted output exceeds the artifact size limit.]"
-				: "[Output withheld because secret redaction failed.]";
+				? "[output withheld: secret-redacted output exceeds the artifact size limit]"
+				: "[output withheld: secret redaction failed]";
 	const base = replaceResultText(result, message);
 	const details = result.details as { meta?: OutputMeta } | undefined;
 	if (!details?.meta) return base;
@@ -1786,6 +1795,10 @@ export interface OutputRedaction {
 	plainSecrets: readonly string[] | undefined;
 	/** Masks every configured secret type (plain and regex) while preserving line mapping. */
 	artifactMasker: ((text: string) => string) | undefined;
+	/** Whether any configured secret regex can span line or window boundaries. */
+	hasRegex: boolean;
+	/** True when secret loading failed or produced entries without a full-source masker. */
+	redactionIncomplete: boolean;
 	/** Stable tool-start secrets for the Spotlight scorer and call context. */
 	spotlightSecretSnapshot: OutboundSecretSnapshot | undefined;
 	/** True when secrets are enabled and loading/parsing failed; Spotlight must fail closed. */
@@ -1808,18 +1821,25 @@ export async function outputRedactionFor(settings: Settings): Promise<OutputReda
 	}
 	let artifactMasker: ((text: string) => string) | undefined;
 	let secretsLoadFailed = loaded.failed;
+	let hasRegex = false;
 	if (!loaded.failed && entries.length > 0) {
 		try {
 			const redactor = createLinePreservingSecretRedactor(entries);
-			if (redactor.hasSecrets()) artifactMasker = (text: string) => redactor.redact(text);
+			if (redactor.hasSecrets()) {
+				artifactMasker = (text: string) => redactor.redact(text);
+				hasRegex = redactor.hasRegex();
+			}
 		} catch {
 			artifactMasker = undefined;
 			secretsLoadFailed = true;
+			hasRegex = false;
 		}
 	}
 	return {
 		plainSecrets: plain.length > 0 ? plain : undefined,
 		artifactMasker,
+		hasRegex,
+		redactionIncomplete: secretsLoadFailed || (entries.length > 0 && artifactMasker === undefined),
 		spotlightSecretSnapshot: secretsLoadFailed ? undefined : { entries: [...entries] },
 		secretsLoadFailed,
 	};
@@ -2167,6 +2187,8 @@ async function wrappedExecute(
 	const settings = context?.settings;
 	let plainSecrets: readonly string[] | undefined;
 	let artifactMasker: ((text: string) => string) | undefined;
+	let hasRegex = false;
+	let redactionIncomplete = false;
 	let spotlightSecretSnapshot: OutboundSecretSnapshot | undefined;
 	let secretsLoadFailed = false;
 
@@ -2175,21 +2197,26 @@ async function wrappedExecute(
 			const outputRedaction = await outputRedactionFor(settings);
 			plainSecrets = outputRedaction.plainSecrets;
 			artifactMasker = outputRedaction.artifactMasker;
+			hasRegex = outputRedaction.hasRegex;
+			redactionIncomplete = outputRedaction.redactionIncomplete;
 			spotlightSecretSnapshot = outputRedaction.spotlightSecretSnapshot;
 			secretsLoadFailed = outputRedaction.secretsLoadFailed;
 			throwIfAborted(signal);
 		}
 		const run = () => originalExecute.call(this, toolCallId, params, signal, onUpdate, context);
 		let result =
-			plainSecrets || artifactMasker || secretsLoadFailed
+			plainSecrets || artifactMasker || secretsLoadFailed || redactionIncomplete
 				? await runWithOutputRedaction(
 						plainSecrets ?? [],
 						run,
 						artifactMasker,
+						hasRegex,
+						redactionIncomplete,
 						secretsLoadFailed,
 						spotlightSecretSnapshot,
 					)
 				: await run();
+		const checkDiscovery = this.name === "search" ? takeDiscoveryDeliveryCheck(result) : undefined;
 
 		const spotlightConfig = settings ? resolveSpotlightConfig(settings) : undefined;
 		let spotlightSource: string | undefined;
@@ -2356,6 +2383,11 @@ async function wrappedExecute(
 			}
 		}
 		if (spotlightDecision) result = attachSpotlightDecision(result, spotlightDecision);
+
+		if (checkDiscovery) {
+			if (!checkDiscovery()) throw new ToolError("Approved artifact discovery is no longer available");
+			throwIfAborted(signal);
+		}
 
 		// Append notices from meta
 		const meta: OutputMeta | undefined = result.details?.meta;

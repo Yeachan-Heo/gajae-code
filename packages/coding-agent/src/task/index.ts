@@ -76,6 +76,7 @@ import * as git from "../utils/git";
 import { loadBundledAgents } from "./agents";
 import { discoverAgents, filterVisibleAgents, getAgent } from "./discovery";
 import {
+	assertTaskArtifactAuthority,
 	buildBoundedRoutingSkips,
 	createManagedTaskPersistence,
 	renderSubagentUserPrompt,
@@ -219,6 +220,20 @@ function captureTaskExecutionScope(session: ToolSession): {
 			Object.entries(overrides).map(([role, value]) => [role, Array.isArray(value) ? [...value] : value]),
 		);
 		snapshot.set("getAgentModelOverrides", () => copy);
+	}
+	if (session.getEffectiveModelRole) {
+		const readEffectiveRole = session.getEffectiveModelRole.bind(session);
+		const roles = new Set([
+			"default",
+			"executor",
+			"planner",
+			"critic",
+			"architect",
+			"image",
+			...Object.keys(session.settings.getModelRoles()),
+		]);
+		const effectiveRoles = new Map([...roles].map(role => [role, readEffectiveRole(role)] as const));
+		snapshot.set("getEffectiveModelRole", (role: string) => effectiveRoles.get(role));
 	}
 	if (session.hasSessionAgentModelOverride) {
 		const ownedRoles = new Set(
@@ -802,6 +817,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	 */
 	#sharedArtifactStore(): { dir: string; manager: ArtifactManager } | null {
 		const manager = this.session.getArtifactManager?.() ?? null;
+		assertTaskArtifactAuthority(manager);
 		if (!manager || this.session.isArtifactManagerAuthorized?.(manager) !== true) return null;
 		return { dir: path.resolve(manager.dir), manager };
 	}
@@ -816,6 +832,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		if (state.authorized && state.dir && state.manager) return { dir: state.dir, manager: state.manager };
 		if (this.session.ensureArtifactManager) {
 			const manager = await this.session.ensureArtifactManager();
+			assertTaskArtifactAuthority(manager);
 			if (manager && this.session.isArtifactManagerAuthorized?.(manager) === true) {
 				const dir = path.resolve(manager.dir);
 				state.dir = dir;
@@ -1013,6 +1030,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	}
 
 	#resolveAdmittedArtifactPersistence(admitted: TaskArtifactPersistence): TaskArtifactPersistence {
+		assertTaskArtifactAuthority(admitted.parentArtifactManager);
 		if (!admitted.parentArtifactManager?.getManagedStore()) return admitted;
 		const admittedOwnerId = this.session.getSessionId?.();
 		const currentOwnerId = this.#ownerSession.getSessionId?.();
@@ -2020,12 +2038,15 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			effectiveChain.every((selector, index) => selector === profileChain[index])
 				? parentActiveModelProfile
 				: undefined;
+		const modelRoleSettings = session.getEffectiveModelRole
+			? { getModelRole: (role: string) => session.getEffectiveModelRole?.(role) }
+			: session.settings;
 		const modelOverride = resolveAgentModelPatterns({
 			// Standalone sessions may expose profile bindings only through their
 			// registry. A session reader, including an empty map, is authoritative.
 			settingsOverride: effectiveRoleBinding,
 			agentModel: effectiveAgent.model,
-			settings: session.settings,
+			settings: modelRoleSettings,
 			activeModelPattern: parentActiveModelPattern,
 			fallbackModelPattern: session.getModelString?.(),
 		});
