@@ -13,6 +13,8 @@ export const GILL_LOG_PREVIEW_MAX_LINES = 10_000;
 export const GILL_LOG_PREVIEW_MAX_RECORDS = 120;
 export const GILL_LOG_PREVIEW_MIN_RUN = 8;
 export const GILL_LOSSY_PREVIEW_MAX_SELECTED_LINES = 48;
+export const GILL_EXACT_PREVIEW_NOTICE =
+	"[Gill exact preview] All source lines are represented. Exception rows are verbatim. Use a range only for evidence not recoverable here.";
 
 const UTF8 = new TextDecoder("utf-8", { fatal: true });
 

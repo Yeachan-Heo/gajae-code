@@ -2471,8 +2471,19 @@
 					"properties": {
 						"enabled": {
 							"type": "boolean",
-							"description": "When Gill is enabled, a plain bare read of a .log file may collapse runs of 8+ identical or line-numbered lines into an exact reversible preview (limited to 512 KiB, 10,000 lines and 120 records). The preview is used only after it decodes back byte-for-byte shorter than today's read output; explicit line ranges and :raw reads are unchanged. Separate switch for ON-only ablation. Off disables only the exact preview; the experimental lossy preview remains controlled separately by gill.preview.lossy.",
+							"description": "When GJC Gill is enabled, a plain bare read of a .log file may collapse runs of 8+ identical or line-numbered lines into an exact reversible preview (limited to 512 KiB, 10,000 lines and 120 records). The preview is used only after it decodes back byte-for-byte shorter than today's read output; explicit line ranges and :raw reads are unchanged. Separate switch for ON-only ablation. Off disables only the exact preview; the experimental lossy preview remains controlled separately by gill.preview.lossy.",
 							"default": true
+						},
+						"notice": {
+							"type": "object",
+							"properties": {
+								"enabled": {
+									"type": "boolean",
+									"description": "Add a local completeness notice to successful exact log previews; only when the preview plus notice stays shorter than today's output. Off by default until live comparison.",
+									"default": false
+								}
+							},
+							"additionalProperties": false
 						},
 						"lossy": {
 							"type": "boolean",

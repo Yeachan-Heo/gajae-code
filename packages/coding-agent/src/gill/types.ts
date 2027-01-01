@@ -113,6 +113,7 @@ export interface GillPreviewMeta {
 	readonly inputLines: number;
 	readonly outputRecords: number;
 	readonly collapsedRuns: number;
+	readonly notice?: boolean;
 	readonly pageableOriginal?: boolean;
 }
 

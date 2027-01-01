@@ -604,6 +604,7 @@ const GLOBAL_ONLY_SETTINGS = new Set<SettingPath>([
 	"gill.timeoutMs",
 	"gill.minBytes",
 	"gill.preview.enabled",
+	"gill.preview.notice.enabled",
 	"gill.preview.lossy",
 	"gill.guards.enabled",
 	"gill.exhaustive.enabled",

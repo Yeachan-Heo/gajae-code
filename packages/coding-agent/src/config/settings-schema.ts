@@ -3021,9 +3021,19 @@ export const SETTINGS_SCHEMA = {
 		default: true,
 		ui: {
 			tab: "tools",
-			label: "Gill exact log read preview",
+			label: "GJC Gill exact log read preview",
 			description:
-				"When Gill is enabled, a plain bare read of a .log file may collapse runs of 8+ identical or line-numbered lines into an exact reversible preview (limited to 512 KiB, 10,000 lines and 120 records). The preview is used only after it decodes back byte-for-byte shorter than today's read output; explicit line ranges and :raw reads are unchanged. Separate switch for ON-only ablation. Off disables only the exact preview; the experimental lossy preview remains controlled separately by gill.preview.lossy.",
+				"When GJC Gill is enabled, a plain bare read of a .log file may collapse runs of 8+ identical or line-numbered lines into an exact reversible preview (limited to 512 KiB, 10,000 lines and 120 records). The preview is used only after it decodes back byte-for-byte shorter than today's read output; explicit line ranges and :raw reads are unchanged. Separate switch for ON-only ablation. Off disables only the exact preview; the experimental lossy preview remains controlled separately by gill.preview.lossy.",
+		},
+	},
+	"gill.preview.notice.enabled": {
+		type: "boolean",
+		default: false,
+		ui: {
+			tab: "tools",
+			label: "GJC Gill exact preview notice",
+			description:
+				"Add a local completeness notice to successful exact log previews; only when the preview plus notice stays shorter than today's output. Off by default until live comparison.",
 		},
 	},
 	"gill.preview.lossy": {

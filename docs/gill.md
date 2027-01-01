@@ -28,6 +28,7 @@ and runtime overrides cannot turn it on or off for a project.
 | `gill.decision.baseUrl` | unset | Optional decision endpoint base URL override; unset uses existing provider resolution. |
 | `gill.decision.timeoutMs` | `10000` | Time cap for the fallback decision request (maximum `30000`). |
 | `gill.preview.enabled` | `true` | Exact reversible log preview on the first plain bare `.log` read when Gill is enabled (512 KiB, 10,000 lines and 120-record bounds). |
+| `gill.preview.notice.enabled` | `false` | Add a one-line completeness notice to successful exact previews when preview plus notice remains shorter than today's output. |
 | `gill.preview.lossy` | `false` | Experimental lossy high-variation log preview; never used for full, explicit-range or count requests. |
 | `gill.guards.enabled` | `true` | Narrowed Bash status guard; `false` restores the prior blanket status-line protection for ON-only ablation. Error/failure lines stay protected either way. |
 | `gill.exhaustive.enabled` | `true` | Exhaustive count/list requests bypass shaping and return an exact count plus a complete list or pageable original. `false` restores normal shaping for ablation. |
@@ -419,7 +420,7 @@ a local skip reason. Cancellation aborts the read before preview instead of
 returning a fallback receipt.
 
 Only the first plain read of a given log per ReadTool instance takes the
-preview path; later plain reads use normal read behavior. `gill.preview.lossy` is a separate setting, off by default and experimental.
+preview path; later plain reads use normal read behavior. `gill.preview.notice.enabled` is a separate switch, off by default: when on, a successful exact preview appends `All source lines are represented. Exception rows are verbatim. Use a range only for evidence not recoverable here.` only if the combined text is still shorter than today's output. The notice is omitted on lossy previews, full reads, exhaustive/enumerative requests, verification requests, and when the combined text would not be shorter. `gill.preview.lossy` is a separate setting, off by default and experimental.
 It prioritizes first/last lines and latency extremes, then warning/error lines
 with neighbours and rare templates as original lines, marks omitted ranges, and
 points to `<path>:1-<total>` and `<path>:raw` for the exact original. It is never used for

@@ -1,5 +1,11 @@
 import type { GillCallContext } from "./types";
 
+const VERIFICATION_REQUEST_PATTERNS: readonly RegExp[] = [
+	/\b(?:verify|verification|validate|confirm|double[- ]?check|re-?check|check\s+(?:again|it|this))\b/i,
+	/(?:확인|검증|재확인|다시\s*확인)/u,
+	/(?:確認|検証|再確認|確かめ)/u,
+];
+
 const ENUMERATIVE_REQUEST_PATTERNS: readonly RegExp[] = [
 	/\b(?:count|counts|counting)\s+(?:the\s+)?(?:all|every|each|matches|match|lines?|results?|entries|items?|occurrences?)\b/i,
 	/\b(?:count|counts|counting)\s+of\s+(?:the\s+)?(?:matches|lines?|results?|entries|items?|occurrences?)\b/i,
@@ -26,6 +32,15 @@ const EXHAUSTIVE_REQUEST_PATTERNS: readonly RegExp[] = [
 	/(?:몇\s*개|개수|총\s*개수|전부|모두|모든|나열|목록|세어|카운트)/u,
 	/(?:いくつ|件数|すべて|全て|全部|列挙|一覧|数えて)/u,
 ];
+
+/** True when the request explicitly asks to verify or re-check the evidence. */
+export function isVerificationRequest(context: GillCallContext): boolean {
+	const currentRequest = context.recentTask.trim() || context.task.trim();
+	const text = [currentRequest, context.intent]
+		.filter((part): part is string => typeof part === "string" && part.trim().length > 0)
+		.join("\n");
+	return text.length > 0 && VERIFICATION_REQUEST_PATTERNS.some(pattern => pattern.test(text));
+}
 
 /** True when the request asks for every match or an exact count, where dropping lines is harmful. */
 export function isEnumerativeRequest(context: GillCallContext): boolean {

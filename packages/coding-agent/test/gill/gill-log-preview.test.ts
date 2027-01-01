@@ -626,6 +626,140 @@ describe("read tool log preview integration", () => {
 		}
 	});
 
+	test("exact preview notice is off by default and only appears when enabled and still shorter", async () => {
+		const root = await makeTemp("gill-read-notice-");
+		const logPath = path.join(root, "server.log");
+		await fs.writeFile(logPath, lineNumberedLog(220));
+		const off = Settings.isolated({ "gill.enabled": false });
+		const on = Settings.isolated({ "gill.enabled": true, "gill.preview.notice.enabled": true });
+		try {
+			const baselineResult = await wrappedRead(root, off).execute(
+				"notice-baseline",
+				{ path: logPath },
+				undefined,
+				undefined,
+				{ settings: off } as AgentToolContext,
+			);
+			const onResult = await wrappedRead(root, on).execute("notice-on", { path: logPath }, undefined, undefined, {
+				settings: on,
+			} as AgentToolContext);
+			expect(logDecision(onResult)?.outcome).toBe("previewed");
+			expect(logDecision(onResult)?.preview?.notice).toBe(true);
+			expect(textOf(onResult)).toContain("All source lines are represented. Exception rows are verbatim.");
+			expect(Buffer.byteLength(textOf(onResult), "utf-8")).toBeLessThan(
+				Buffer.byteLength(textOf(baselineResult), "utf-8"),
+			);
+
+			const exactDefault = Settings.isolated({ "gill.enabled": true });
+			try {
+				const defaultResult = await wrappedRead(root, exactDefault).execute(
+					"notice-default",
+					{ path: logPath },
+					undefined,
+					undefined,
+					{ settings: exactDefault } as AgentToolContext,
+				);
+				expect(logDecision(defaultResult)?.outcome).toBe("previewed");
+				expect(textOf(defaultResult)).not.toContain("All source lines are represented");
+				expect(logDecision(defaultResult)?.preview?.notice).toBeUndefined();
+			} finally {
+				await exactDefault.close();
+			}
+		} finally {
+			await off.close();
+			await on.close();
+		}
+	});
+
+	test("exact preview notice skips lossy previews, full reads, exhaustive and verification requests", async () => {
+		const root = await makeTemp("gill-read-notice-skip-");
+		const exactPath = path.join(root, "exact.log");
+		await fs.writeFile(exactPath, lineNumberedLog(220));
+		const variedPath = path.join(root, "varied.log");
+		const lines = Array.from(
+			{ length: 240 },
+			(_, i) =>
+				`2026-07-01T00:00:00Z trace=${i.toString(16).padStart(12, "0")} latency=${(i % 47) + 1}ms INFO request done`,
+		);
+		await fs.writeFile(variedPath, `${lines.join("\n")}\n`);
+		const settings = Settings.isolated({
+			"gill.enabled": true,
+			"gill.preview.notice.enabled": true,
+			"gill.preview.lossy": true,
+		});
+		try {
+			const range = await wrappedRead(root, settings).execute(
+				"notice-range",
+				{ path: `${exactPath}:1-30` },
+				undefined,
+				undefined,
+				{ settings } as AgentToolContext,
+			);
+			expect(textOf(range)).not.toContain("All source lines are represented");
+
+			const lossy = await wrappedRead(root, settings).execute(
+				"notice-lossy",
+				{ path: variedPath },
+				undefined,
+				undefined,
+				{ settings } as AgentToolContext,
+			);
+			expect(logDecision(lossy)?.preview?.kind).toBe("lossy");
+			expect(textOf(lossy)).not.toContain("All source lines are represented");
+
+			for (const request of ["List every line and count them", "Verify the log output"]) {
+				const manager = SessionManager.inMemory();
+				manager.appendMessage({
+					role: "user",
+					content: [{ type: "text", text: request }],
+					timestamp: Date.now(),
+				});
+				const result = await wrappedRead(root, settings).execute(
+					"notice-request",
+					{ path: exactPath },
+					undefined,
+					undefined,
+					{ settings, sessionManager: createReadonlySessionManager(manager) } as unknown as AgentToolContext,
+				);
+				expect(logDecision(result)?.reason).toBe("exact-reversible");
+				expect(textOf(result)).not.toContain("All source lines are represented");
+			}
+		} finally {
+			await settings.close();
+		}
+	});
+
+	test("exact preview notice is refused when preview plus notice is not shorter than baseline", async () => {
+		const settings = Settings.isolated({ "gill.enabled": true, "gill.preview.notice.enabled": true });
+		try {
+			const content = Buffer.from(lineNumberedLog(100), "utf8");
+			const preview = buildExactLogPreview(content);
+			expect(preview.ok).toBe(true);
+			if (!preview.ok) return;
+			const applied = await tryLogReadPreview({
+				readPath: "logs/app.log",
+				fileSize: content.byteLength,
+				totalFileLines: 100,
+				rawCapture: {
+					maxBytes: 4096,
+					chunks: [content],
+					totalBytes: content.byteLength,
+					overflow: false,
+				},
+				baselineOutputText: "x".repeat(preview.preview.outputBytes + 1),
+				lineNumbers: false,
+				config: resolveGillConfig(settings)!,
+				settings,
+				callContext: { task: "", recentTask: "", said: "", intent: "", searchTerms: "", commands: [], source: "" },
+				columnTruncated: 0,
+			});
+			expect(applied?.decision.outcome).toBe("skipped");
+			expect(applied?.decision.reason).toBe("not-shorter");
+		} finally {
+			await settings.close();
+		}
+	});
+
 	test("lossy preview allows a later non-enumerative task after an earlier list-all request", async () => {
 		const root = await makeTemp("gill-read-lossy-task-switch-");
 		const logPath = path.join(root, "high-variation.log");

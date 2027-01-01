@@ -37,6 +37,8 @@ export interface GillConfig {
 	readonly minBytes: number;
 	/** Exact reversible bare-`.log` read preview switch. */
 	readonly previewEnabled: boolean;
+	/** Add the exact-preview completeness notice (off by default). */
+	readonly exactPreviewNoticeEnabled: boolean;
 	/** Experimental lossy high-variation log preview switch (off by default). */
 	readonly lossyPreviewEnabled: boolean;
 	/** Narrowed HTTP/exit status guard switch (ablation switch; error lines stay protected). */
@@ -123,7 +125,12 @@ export function gillTriggerBytes(config: Pick<GillConfig, "minBytes">, kind: Gil
  */
 function strictBooleanSetting(
 	settings: Settings,
-	key: "gill.preview.enabled" | "gill.preview.lossy" | "gill.guards.enabled" | "gill.exhaustive.enabled",
+	key:
+		| "gill.preview.enabled"
+		| "gill.preview.notice.enabled"
+		| "gill.preview.lossy"
+		| "gill.guards.enabled"
+		| "gill.exhaustive.enabled",
 	defaultValue: boolean,
 ): boolean {
 	const raw = settings.get(key);
@@ -164,6 +171,7 @@ export function resolveGillConfig(settings: Settings | undefined): GillConfig | 
 		timeoutMs,
 		minBytes,
 		previewEnabled: strictBooleanSetting(settings, "gill.preview.enabled", true),
+		exactPreviewNoticeEnabled: strictBooleanSetting(settings, "gill.preview.notice.enabled", false),
 		lossyPreviewEnabled: strictBooleanSetting(settings, "gill.preview.lossy", false),
 		guardsEnabled: strictBooleanSetting(settings, "gill.guards.enabled", true),
 		exhaustiveEnabled: strictBooleanSetting(settings, "gill.exhaustive.enabled", true),

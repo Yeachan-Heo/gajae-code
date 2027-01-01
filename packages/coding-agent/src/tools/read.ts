@@ -24,10 +24,11 @@ import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import { getActiveSkills } from "../extensibility/skills";
 import { gillConfigProof, resolveGillConfig, resolveGillDecisionConfig } from "../gill/config";
 import { buildGillCallContext } from "../gill/context";
-import { isEnumerativeRequest } from "../gill/intent";
+import { isEnumerativeRequest, isExhaustiveRequest, isVerificationRequest } from "../gill/intent";
 import {
 	buildExactLogPreview,
 	buildLossyLogPreview,
+	GILL_EXACT_PREVIEW_NOTICE,
 	GILL_LOG_PREVIEW_MAX_BYTES,
 	GILL_LOG_PREVIEW_MAX_LINES,
 } from "../gill/log-preview";
@@ -584,27 +585,50 @@ export async function tryLogReadPreview(args: {
 		});
 		if (exact.ok) {
 			const preview = exact.preview;
-			const decision = stamp({
-				version: 1,
-				enabled: true,
-				stage: "preview",
-				outcome: "previewed",
-				reason: "exact-reversible",
-				sourceBytes,
-				tokensBefore,
-				tokensAfter: estimateTextTokensHeuristic(preview.text),
-				preview: {
-					kind: "exact",
-					inputBytes: raw.byteLength,
-					outputBytes: preview.outputBytes,
-					inputLines: preview.inputLines,
-					outputRecords: preview.outputRecords,
-					collapsedRuns: preview.collapsedRuns,
-				},
-			});
-			return { text: preview.text, decision };
+			let text = preview.text;
+			let outputBytes = preview.outputBytes;
+			let noticeIncluded = false;
+			const noticeAllowed =
+				config.exactPreviewNoticeEnabled &&
+				!isVerificationRequest(args.callContext) &&
+				!isExhaustiveRequest(args.callContext) &&
+				!isEnumerativeRequest(args.callContext);
+			if (noticeAllowed) {
+				const withNotice = `${preview.text}\n${GILL_EXACT_PREVIEW_NOTICE}`;
+				const withNoticeBytes = Buffer.byteLength(withNotice, "utf-8");
+				if (withNoticeBytes < baselineBytes) {
+					text = withNotice;
+					outputBytes = withNoticeBytes;
+					noticeIncluded = true;
+				} else {
+					exactReason = "not-shorter";
+				}
+			}
+			if (!noticeAllowed || noticeIncluded) {
+				const decision = stamp({
+					version: 1,
+					enabled: true,
+					stage: "preview",
+					outcome: "previewed",
+					reason: "exact-reversible",
+					sourceBytes,
+					tokensBefore,
+					tokensAfter: estimateTextTokensHeuristic(text),
+					preview: {
+						kind: "exact",
+						inputBytes: raw.byteLength,
+						outputBytes,
+						inputLines: preview.inputLines,
+						outputRecords: preview.outputRecords,
+						collapsedRuns: preview.collapsedRuns,
+						...(noticeIncluded ? { notice: true } : {}),
+					},
+				});
+				return { text, decision };
+			}
+		} else {
+			exactReason = exact.reason;
 		}
-		exactReason = exact.reason;
 	}
 
 	if (config.lossyPreviewEnabled) {
