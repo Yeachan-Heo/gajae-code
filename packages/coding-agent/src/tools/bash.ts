@@ -82,7 +82,7 @@ import {
 	createOutboundRedactorFromSnapshot,
 	isJsonProtocolText,
 	loadOutboundSecretSnapshot,
-	type OutboundRedactor,
+	mergeOutboundSecretSnapshots,
 	type OutboundSecretSnapshot,
 	resolveSpotlightConfig,
 	resolveSpotlightDecisionConfig,
@@ -134,7 +134,7 @@ import { formatToolWorkingDirectory, replaceTabs } from "./render-utils";
 import { assertCwdInsideWorkspace } from "./restricted-cwd";
 import { steerFoldReasonLine, watchSteerForFold } from "./steer-fold";
 import { checkTmuxSelfInjection } from "./tmux-self-injection-guard";
-import { ToolAbortError, ToolError, throwIfAborted } from "./tool-errors";
+import { renderError, ToolAbortError, ToolError, throwIfAborted } from "./tool-errors";
 import { toolResult } from "./tool-result";
 import { directoryEscapesWorkspace, WorkspaceConfinement } from "./workspace-confine";
 
@@ -574,7 +574,7 @@ async function maskArtifactForRedaction(
 	if (activeOutputRedactionFailed() || redaction?.admissionFailed === true) {
 		return { ok: false, diagnostic: "failed: secret redaction failed" };
 	}
-	const snapshot = redaction?.snapshot ?? activeOutputSecretSnapshot();
+	const snapshot = mergeOutboundSecretSnapshots(redaction?.snapshot, activeOutputSecretSnapshot());
 	if (settings && (settings.get("secrets.enabled") === true || (snapshot?.entries.length ?? 0) > 0)) {
 		try {
 			const redactor = await createOutboundRedactor(settings, snapshot);
@@ -1390,15 +1390,24 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		  }
 		| undefined
 	> {
-		if (this.session.settings.get("spotlight.enabled") !== true || !ctx?.sessionManager) return undefined;
-		const sessionManager = ctx.sessionManager;
 		const settings = this.session.settings;
+		const spotlightContextEnabled = settings.get("spotlight.enabled") === true && ctx?.sessionManager !== undefined;
+		const sessionManager = spotlightContextEnabled ? ctx?.sessionManager : undefined;
 		// Pin the branch and secrets at tool admission so a long/background command cannot
 		// pick up later branch text or lose redaction when its secrets file disappears.
-		const branch = [...sessionManager.getBranch()];
-		let secretSnapshot: OutboundSecretSnapshot | undefined;
-		let admissionRedactor: OutboundRedactor | undefined;
-		if (settings.get("secrets.enabled") === true) {
+		const branch = sessionManager ? [...sessionManager.getBranch()] : [];
+		let secretSnapshot = activeOutputSecretSnapshot();
+		let admissionRedactor = createOutboundRedactorFromSnapshot(secretSnapshot);
+		if (activeOutputRedactionFailed()) {
+			return {
+				secretSnapshot: undefined,
+				authStorage: ctx?.modelRegistry?.authStorage as DecisionCredentialStore | undefined,
+				credentialSessionId: ctx?.credentialSessionId,
+				context: async () => undefined,
+				contextFailureReason: "redaction-failed",
+			};
+		}
+		if (secretSnapshot === undefined && settings.get("secrets.enabled") === true) {
 			try {
 				secretSnapshot = await loadOutboundSecretSnapshot(settings);
 				admissionRedactor = createOutboundRedactorFromSnapshot(secretSnapshot);
@@ -1417,6 +1426,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			authStorage: ctx?.modelRegistry?.authStorage as DecisionCredentialStore | undefined,
 			credentialSessionId: ctx?.credentialSessionId,
 			context: async () => {
+				if (!spotlightContextEnabled || !sessionManager) return undefined;
 				let redact = admissionRedactor?.redact;
 				if (settings.get("secrets.enabled") === true) {
 					try {
@@ -2186,7 +2196,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			 */
 			shouldAcknowledgeCompletion?: () => boolean;
 		} = {},
-	): Promise<{ jobId: string; label: string; commandCwd: string }> {
+	): Promise<{
+		jobId: string;
+		label: string;
+		commandCwd: string;
+	}> {
 		const manager = this.#resolveOwnedJobManager();
 		if (!manager) {
 			throw new ToolError("Async job manager unavailable for this session.");
@@ -2613,6 +2627,35 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				});
 				return redacted.ok ? redacted.text : redacted.message;
 			};
+			const redactAcpError = async (error: unknown): Promise<Error> => {
+				if (error instanceof ToolError) {
+					const rendered = await redactAcpFailure(renderError(error));
+					if (rendered === error.message) {
+						if (error.stack) error.stack = await redactAcpFailure(error.stack);
+						return error;
+					}
+					const next = new ToolError(rendered, error.context);
+					if (error.stack) next.stack = await redactAcpFailure(error.stack);
+					return next;
+				}
+				if (error instanceof ToolAbortError) {
+					const rendered = await redactAcpFailure(error.message);
+					if (rendered === error.message) {
+						if (error.stack) error.stack = await redactAcpFailure(error.stack);
+						return error;
+					}
+					const next = new ToolAbortError(rendered);
+					if (error.stack) next.stack = await redactAcpFailure(error.stack);
+					return next;
+				}
+				if (error instanceof Error) {
+					const rendered = await redactAcpFailure(error.message);
+					if (rendered !== error.message) error.message = rendered;
+					if (error.stack) error.stack = await redactAcpFailure(error.stack);
+					return error;
+				}
+				return new Error(await redactAcpFailure(String(error)));
+			};
 			const clientHeadBytes = resolveBashOutputSinkHeadBytes(this.session.settings);
 			const clientTailBytes = resolveBashOutputSinkTailBytes(this.session.settings);
 			const runBoundedCleanup = async (
@@ -2799,7 +2842,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							current = (await readOutput(1_000, false)) ?? retainedAcpOutput();
 						} catch (error) {
 							current = retainedAcpOutput();
-							readDiagnostic = boundArtifactSaveDiagnostic(error);
+							readDiagnostic = await redactAcpFailure(boundArtifactSaveDiagnostic(error));
 							logger.warn("ACP terminal aborted output read failed", {
 								terminalId: handle.terminalId,
 								error,
@@ -2833,7 +2876,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								current = (await readOutput(1_000, false)) ?? retainedAcpOutput();
 							} catch (error) {
 								current = retainedAcpOutput();
-								readDiagnostic = boundArtifactSaveDiagnostic(error);
+								readDiagnostic = await redactAcpFailure(boundArtifactSaveDiagnostic(error));
 								logger.warn("ACP terminal aborted output read failed", {
 									terminalId: handle.terminalId,
 									error,
@@ -2856,7 +2899,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								current = (await readOutput(1_000, false)) ?? retainedAcpOutput();
 							} catch (error) {
 								current = retainedAcpOutput();
-								readDiagnostic = boundArtifactSaveDiagnostic(error);
+								readDiagnostic = await redactAcpFailure(boundArtifactSaveDiagnostic(error));
 								logger.warn("ACP terminal output recovery after wait failure failed", {
 									terminalId: handle.terminalId,
 									error,
@@ -2888,7 +2931,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								current = (await readOutput(1_000, false)) ?? retainedAcpOutput();
 							} catch (error) {
 								current = retainedAcpOutput();
-								readDiagnostic = boundArtifactSaveDiagnostic(error);
+								readDiagnostic = await redactAcpFailure(boundArtifactSaveDiagnostic(error));
 								logger.warn("ACP terminal final output read failed", {
 									terminalId: handle.terminalId,
 									error,
@@ -2896,12 +2939,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							}
 							appendAcpSnapshot(current.output, current.truncated);
 							const prepared = await prepareAcpTerminalOutput(current, artifactPublication);
-							const timeoutNotices = [
-								...pendingNotices,
+							const timeoutNotices = await Promise.all([
+								...pendingNotices.map(notice => redactAcpFailure(notice)),
 								...(current.truncated || prepared.locallyTruncated ? ["(output truncated)"] : []),
-								...(prepared.artifactSaveNotice ? [prepared.artifactSaveNotice] : []),
+								...(prepared.artifactSaveNotice ? [await redactAcpFailure(prepared.artifactSaveNotice)] : []),
 								...(readDiagnostic ? [`Terminal output recovery failed: ${readDiagnostic}`] : []),
-							];
+							]);
 							const timedOutResult: BashInteractiveResult = {
 								...prepared.summary,
 								exitCode: undefined,
@@ -2993,7 +3036,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						current = (await readOutput(1_000, false)) ?? retainedAcpOutput();
 					} catch (error) {
 						current = retainedAcpOutput();
-						readDiagnostic = boundArtifactSaveDiagnostic(error);
+						readDiagnostic = await redactAcpFailure(boundArtifactSaveDiagnostic(error));
 						logger.warn("ACP terminal aborted output read failed", {
 							terminalId: handle.terminalId,
 							error,
@@ -3019,7 +3062,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					}
 				} catch (error) {
 					finalOutput = retainedAcpOutput();
-					finalReadDiagnostic = boundArtifactSaveDiagnostic(error);
+					finalReadDiagnostic = await redactAcpFailure(boundArtifactSaveDiagnostic(error));
 					logger.warn("ACP terminal final output read failed", {
 						terminalId: handle.terminalId,
 						error,
@@ -3070,10 +3113,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					baselineMeta.truncationFromSummary(prepared.summary, { direction: "tail" });
 					const baselineText = `${prepared.summary.output}${formatOutputNotice(baselineMeta.get())}`;
 					const bridgeShapeNotices: string[] = [];
-					for (const notice of pendingNotices) bridgeShapeNotices.push(notice);
-					if (prepared.artifactSaveNotice) bridgeShapeNotices.push(prepared.artifactSaveNotice);
+					for (const notice of pendingNotices) bridgeShapeNotices.push(await redactAcpFailure(notice));
+					if (prepared.artifactSaveNotice)
+						bridgeShapeNotices.push(await redactAcpFailure(prepared.artifactSaveNotice));
 					if (finalReadDiagnostic)
-						bridgeShapeNotices.push(`Terminal output recovery failed: ${finalReadDiagnostic}`);
+						bridgeShapeNotices.push(
+							await redactAcpFailure(`Terminal output recovery failed: ${finalReadDiagnostic}`),
+						);
 					const bridgeBaselineNotices: string[] = [];
 					if (finalOutput.truncated || prepared.locallyTruncated) bridgeBaselineNotices.push("(output truncated)");
 					bridgeBaselineNotices.push(...bridgeShapeNotices);
@@ -3141,9 +3187,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							!isJsonProtocolText(acpProjectionSource)
 						) {
 							const reservedAcpNotices: string[] = [];
-							for (const notice of pendingNotices) reservedAcpNotices.push(notice);
+							for (const notice of pendingNotices) reservedAcpNotices.push(await redactAcpFailure(notice));
 							if (finalReadDiagnostic)
-								reservedAcpNotices.push(`Terminal output recovery failed: ${finalReadDiagnostic}`);
+								reservedAcpNotices.push(
+									await redactAcpFailure(`Terminal output recovery failed: ${finalReadDiagnostic}`),
+								);
 							const reservedNoticeText = formatBashNoticeReserve(reservedAcpNotices);
 							const projectionResult = await buildExhaustiveProjection({
 								sourceText: acpProjectionSource,
@@ -3354,10 +3402,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				) {
 					bridgeNotices.push("(output truncated)");
 				}
-				for (const notice of pendingNotices) bridgeNotices.push(notice);
+				for (const notice of pendingNotices) bridgeNotices.push(await redactAcpFailure(notice));
 				if (prepared.artifactSaveNotice && !bridgeExhaustiveProjection)
-					bridgeNotices.push(prepared.artifactSaveNotice);
-				if (finalReadDiagnostic) bridgeNotices.push(`Terminal output recovery failed: ${finalReadDiagnostic}`);
+					bridgeNotices.push(await redactAcpFailure(prepared.artifactSaveNotice));
+				if (finalReadDiagnostic)
+					bridgeNotices.push(await redactAcpFailure(`Terminal output recovery failed: ${finalReadDiagnostic}`));
 
 				return this.#buildCompletedResult(bridgeResult, timeoutSec, {
 					requestedTimeoutSec,
@@ -3394,10 +3443,22 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					async ({ jobId, signal: runSignal, reportProgress }) => {
 						try {
 							const result = await runToCompletion(runSignal);
-							const finalText = this.#extractTextResult(result);
+							const rawFinalText = this.#extractTextResult(result);
+							const finalText = await redactAcpFailure(rawFinalText);
+							const finalResult =
+								finalText === rawFinalText
+									? result
+									: {
+											...result,
+											content: result.content.map(block =>
+												block.type === "text" && block.text === rawFinalText
+													? { ...block, text: finalText }
+													: block,
+											),
+										};
 							latestText = finalText;
 							bridgeForeground.settle({ kind: "terminal" });
-							bridgeCompletion.resolve({ kind: "completed", result });
+							bridgeCompletion.resolve({ kind: "completed", result: finalResult });
 							await reportProgress(
 								finalText,
 								bridgeBackgrounded
@@ -3409,10 +3470,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							);
 							return finalText;
 						} catch (error) {
-							const message = error instanceof Error ? error.message : String(error);
+							const redactedError = await redactAcpError(error);
+							const message = redactedError.message;
 							latestText = message;
 							bridgeForeground.settle({ kind: "terminal" });
-							bridgeCompletion.resolve({ kind: "failed", error });
+							bridgeCompletion.resolve({ kind: "failed", error: redactedError });
 							await reportProgress(
 								message,
 								bridgeBackgrounded
@@ -3422,7 +3484,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 										}
 									: undefined,
 							);
-							throw error;
+							throw redactedError;
 						} finally {
 							await releaseTerminalOnce();
 						}

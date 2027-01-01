@@ -39,6 +39,7 @@ import {
 	createOutboundRedactor,
 	createSpotlightScorerDetailed,
 	isJsonProtocolText,
+	mergeOutboundSecretSnapshots,
 	type OutboundSecretSnapshot,
 	resolveSpotlightConfig,
 	resolveSpotlightDecisionConfig,
@@ -1234,7 +1235,7 @@ export async function redactCompletionText(
 	text: string,
 	options?: { snapshot?: OutboundSecretSnapshot; admissionFailed?: boolean },
 ): Promise<CompletionTextRedaction> {
-	const snapshot = options?.snapshot ?? activeOutputSecretSnapshot();
+	const snapshot = mergeOutboundSecretSnapshots(options?.snapshot, activeOutputSecretSnapshot());
 	const admissionFailed = options?.admissionFailed === true || activeOutputRedactionFailed();
 	const secretsActive =
 		admissionFailed || settings?.get("secrets.enabled") === true || (snapshot?.entries.length ?? 0) > 0;
@@ -2163,13 +2164,13 @@ async function wrappedExecute(
 	context?: AgentToolContext,
 ): Promise<AgentToolResult> {
 	const originalExecute = this[kUnwrappedExecute];
+	const settings = context?.settings;
+	let plainSecrets: readonly string[] | undefined;
+	let artifactMasker: ((text: string) => string) | undefined;
+	let spotlightSecretSnapshot: OutboundSecretSnapshot | undefined;
+	let secretsLoadFailed = false;
 
 	try {
-		const settings = context?.settings;
-		let plainSecrets: readonly string[] | undefined;
-		let artifactMasker: ((text: string) => string) | undefined;
-		let spotlightSecretSnapshot: OutboundSecretSnapshot | undefined;
-		let secretsLoadFailed = false;
 		if (settings?.get("secrets.enabled") === true) {
 			const outputRedaction = await outputRedactionFor(settings);
 			plainSecrets = outputRedaction.plainSecrets;
@@ -2371,25 +2372,30 @@ async function wrappedExecute(
 		// frame where they actually occurred. Non-Error throws still need a stable
 		// Error envelope for the agent loop.
 		const redactErrorText = async (text: string): Promise<string> => {
-			const redacted = await redactCompletionText(context?.settings, text);
+			const redacted = await redactCompletionText(settings, text, {
+				snapshot: spotlightSecretSnapshot,
+				admissionFailed: secretsLoadFailed,
+			});
 			return redacted.ok ? redacted.text : redacted.message;
 		};
 		if (e instanceof ToolError) {
 			const rendered = await redactErrorText(renderError(e));
 			if (rendered !== e.message) {
 				const renderedError = new ToolError(rendered, e.context);
-				if (e.stack) renderedError.stack = e.stack;
+				if (e.stack) renderedError.stack = await redactErrorText(e.stack);
 				throw renderedError;
 			}
+			if (e.stack) e.stack = await redactErrorText(e.stack);
 			throw e;
 		}
 		if (e instanceof ToolAbortError) {
 			const rendered = await redactErrorText(e.message);
 			if (rendered !== e.message) {
 				const renderedError = new ToolAbortError(rendered);
-				if (e.stack) renderedError.stack = e.stack;
+				if (e.stack) renderedError.stack = await redactErrorText(e.stack);
 				throw renderedError;
 			}
+			if (e.stack) e.stack = await redactErrorText(e.stack);
 			throw e;
 		}
 		if (e instanceof Error) {
@@ -2397,6 +2403,7 @@ async function wrappedExecute(
 			if (rendered !== e.message) {
 				e.message = rendered;
 			}
+			if (e.stack) e.stack = await redactErrorText(e.stack);
 			throw e;
 		}
 		throw new Error(await redactErrorText(renderError(e)));

@@ -183,6 +183,14 @@ export interface OutboundSecretSnapshot {
 	readonly entries: readonly SecretEntry[];
 }
 
+export function mergeOutboundSecretSnapshots(
+	...snapshots: readonly (OutboundSecretSnapshot | undefined)[]
+): OutboundSecretSnapshot | undefined {
+	const present = snapshots.filter((snapshot): snapshot is OutboundSecretSnapshot => snapshot !== undefined);
+	if (present.length === 0) return undefined;
+	return { entries: mergeSecretEntries(...present.map(snapshot => snapshot.entries)) };
+}
+
 function mergeSecretEntries(...groups: readonly (readonly SecretEntry[])[]): SecretEntry[] {
 	const seen = new Set<string>();
 	const merged: SecretEntry[] = [];

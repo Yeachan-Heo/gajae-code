@@ -18,6 +18,8 @@ import { projectDeclaredSpawnHookNames, stripProjectSpawnHooks } from "@gajae-co
 import { Settings, type ShellMinimizerSettings } from "../config/settings";
 import { formatCrashDiagnosticNotice, writeCrashReport } from "../debug/crash-diagnostics";
 import {
+	activeOutputRedactionFailed,
+	activeOutputSecretSnapshot,
 	awaitBoundedArtifactOperation,
 	boundArtifactSaveDiagnostic,
 	DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS,
@@ -33,6 +35,7 @@ import {
 	createSpotlightScorerDetailed,
 	isJsonProtocolText,
 	loadOutboundSecretSnapshot,
+	mergeOutboundSecretSnapshots,
 	type OutboundSecretSnapshot,
 	resolveSpotlightConfig,
 	resolveSpotlightDecisionConfig,
@@ -817,9 +820,17 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	const spotlightRequested =
 		spotlightConfig !== undefined &&
 		(spotlightContextOption !== undefined || options?.spotlightContextFailureReason !== undefined);
-	let spotlightSecretSnapshot = options?.spotlightSecretSnapshot;
-	let spotlightSecretSnapshotFailed = options?.spotlightContextFailureReason === "redaction-failed";
-	if (spotlightRequested && settings.get("secrets.enabled") === true && spotlightSecretSnapshot === undefined) {
+	let spotlightSecretSnapshot = mergeOutboundSecretSnapshots(
+		options?.spotlightSecretSnapshot,
+		activeOutputSecretSnapshot(),
+	);
+	let spotlightSecretSnapshotFailed =
+		options?.spotlightContextFailureReason === "redaction-failed" || activeOutputRedactionFailed();
+	if (
+		settings.get("secrets.enabled") === true &&
+		!spotlightSecretSnapshotFailed &&
+		spotlightSecretSnapshot === undefined
+	) {
 		try {
 			spotlightSecretSnapshot = await loadOutboundSecretSnapshot(settings);
 		} catch {

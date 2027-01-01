@@ -44,6 +44,7 @@ import { BashTool, saveBashOriginalArtifactForTests } from "../../src/tools/bash
 import {
 	formatOutputNotice,
 	OutputMetaBuilder,
+	redactCompletionText,
 	resolveBashOutputSinkHeadBytes,
 	resolveBashOutputSinkTailBytes,
 	saveMaskedSpotlightArtifact,
@@ -4263,20 +4264,13 @@ describe("Spotlight security and route regressions", () => {
 			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
 			try {
 				const command = `printf 'row ${secret} payload padding\\n'; rm -f '${secretsPath}'`;
-				const result = await runWithOutputRedaction(
-					[],
-					() =>
-						executeBash(command, {
-							cwd: project,
-							settings,
-							oneShot: true,
-							disableShellSnapshot: true,
-							timeout: 5_000,
-						}),
-					undefined,
-					false,
-					{ entries: [{ type: "plain", content: secret }] },
-				);
+				const result = await executeBash(command, {
+					cwd: project,
+					settings,
+					oneShot: true,
+					disableShellSnapshot: true,
+					timeout: 5_000,
+				});
 				expect(result.output).not.toContain(secret);
 				expect(result.output).toContain("REDACTED");
 			} finally {
@@ -4300,17 +4294,22 @@ describe("Spotlight security and route regressions", () => {
 				path.join(agentDir, "config.yml"),
 				"secrets:\n  enabled: true\nspotlight:\n  enabled: false\ntools:\n  bashOutputTailBytes: 1024\n",
 			);
-			const runMode = async (mode: "wait-failed" | "abort" | "timeout" | "read-failed") => {
-				await Bun.write(secretsPath, "[]\n");
+			const runMode = async (
+				mode: "wait-failed" | "abort" | "timeout" | "read-failed" | "timeout-read-failed" | "final-read-failed",
+			) => {
+				const diagnosticMode = mode === "timeout-read-failed" || mode === "final-read-failed";
+				await Bun.write(secretsPath, diagnosticMode ? `- type: plain\n  content: ${secret}\n` : "[]\n");
 				const settings = await Settings.loadReadonly({ cwd: project, agentDir });
 				const manager = SessionManager.inMemory();
 				const controller = new AbortController();
 				const stubText = `row ${secret} payload padding padding\n`;
 				let reads = 0;
+				let startedAt = 0;
 				const handle: ClientBridgeTerminalHandle = {
 					terminalId: `term-failure-${mode}`,
 					waitForExit: async () => {
 						if (mode === "wait-failed") throw new Error(`wait failed ${secret}`);
+						if (mode === "final-read-failed") return { exitCode: 0, signal: null };
 						if (mode === "abort") {
 							controller.abort();
 							return await new Promise<never>(() => {});
@@ -4319,6 +4318,10 @@ describe("Spotlight security and route regressions", () => {
 					},
 					currentOutput: async () => {
 						reads += 1;
+						if (mode === "final-read-failed") throw new Error(`read failed ${secret}`);
+						if (mode === "timeout-read-failed" && Date.now() - startedAt > 850) {
+							throw new Error(`read failed ${secret}`);
+						}
 						if (mode === "read-failed" && reads > 1) throw new Error(`read failed ${secret}`);
 						await Bun.write(secretsPath, `- type: plain\n  content: ${secret}\n`);
 						return { output: stubText, truncated: false };
@@ -4344,12 +4347,18 @@ describe("Spotlight security and route regressions", () => {
 					sessionManager: createReadonlySessionManager(manager),
 				} as unknown as AgentToolContext;
 				let failure: unknown;
+				let result: AgentToolResult | undefined;
+				startedAt = Date.now();
 				try {
-					await new BashTool(session).execute(
+					result = await new BashTool(session).execute(
 						`acp-failure-${mode}`,
 						{
 							command: "failure",
-							...(mode === "timeout" ? { timeout: 1 } : mode === "read-failed" ? { timeout: 3 } : {}),
+							...(mode === "timeout" || mode === "timeout-read-failed"
+								? { timeout: 1 }
+								: mode === "read-failed"
+									? { timeout: 3 }
+									: {}),
 						},
 						mode === "abort" ? controller.signal : undefined,
 						undefined,
@@ -4360,16 +4369,32 @@ describe("Spotlight security and route regressions", () => {
 				} finally {
 					await settings.close();
 				}
+				if (mode === "final-read-failed") {
+					expect(failure).toBeUndefined();
+					expect(result).toBeTruthy();
+					const text = result!.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+					expect(text).not.toContain(secret);
+					expect(text).toContain("REDACTED");
+					expect(text).toContain("Terminal output recovery failed");
+					return;
+				}
 				expect(failure).toBeTruthy();
 				const message = failure instanceof Error ? failure.message : String(failure);
 				expect(message).not.toContain(secret);
 				expect(message).toContain("REDACTED");
 				if (mode === "wait-failed") expect(message).toContain("Terminal wait failed");
 				if (mode === "abort") expect(message).toContain("Command aborted");
-				if (mode === "timeout") expect(message).toContain("Command timed out");
+				if (mode === "timeout" || mode === "timeout-read-failed") expect(message).toContain("Command timed out");
 				if (mode === "read-failed") expect(message).toContain("Terminal output read failed");
 			};
-			for (const mode of ["wait-failed", "abort", "timeout", "read-failed"] as const) {
+			for (const mode of [
+				"wait-failed",
+				"abort",
+				"timeout",
+				"read-failed",
+				"timeout-read-failed",
+				"final-read-failed",
+			] as const) {
 				await runMode(mode);
 			}
 		} finally {
@@ -4479,8 +4504,11 @@ describe("Spotlight security and route regressions", () => {
 					}
 					expect(caught).toBeTruthy();
 					const message = caught instanceof Error ? caught.message : String(caught);
+					const stack = caught instanceof Error ? (caught.stack ?? "") : String(caught);
 					expect(message).not.toContain(secret);
 					expect(message).toContain("REDACTED");
+					expect(stack).not.toContain(secret);
+					expect(stack).toContain("REDACTED");
 				}
 			} finally {
 				await settings.close();
@@ -4489,6 +4517,91 @@ describe("Spotlight security and route regressions", () => {
 			await fs.rm(root, { recursive: true, force: true });
 		}
 	}, 30_000);
+
+	test("wrapped errors retain admission snapshot after secrets removal and admission failure", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-wrapper-admission-error-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const secret = "wrapper-admission-secret-3213213210";
+		const secretsPath = path.join(agentDir, "secrets.yml");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: false\n",
+			);
+			await Bun.write(secretsPath, `- type: plain\n  content: ${secret}\n`);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			const manager = SessionManager.inMemory();
+			try {
+				const runWrapped = async (beforeThrow: () => Promise<void>) => {
+					const tool = {
+						name: "admission_error_test",
+						description: "",
+						parameters: { type: "object", properties: {} },
+						execute: async () => {
+							await beforeThrow();
+							throw new ToolError(`failed ${secret}`);
+						},
+					} as unknown as AgentTool;
+					let caught: unknown;
+					try {
+						await wrapToolWithMetaNotice(tool).execute("admission-error", {}, undefined, undefined, {
+							settings,
+							sessionManager: createReadonlySessionManager(manager),
+						} as unknown as AgentToolContext);
+					} catch (error) {
+						caught = error;
+					}
+					return caught;
+				};
+				const removed = await runWrapped(async () => {
+					await fs.rm(secretsPath, { force: true });
+				});
+				expect(removed).toBeInstanceOf(ToolError);
+				const removedMessage = removed instanceof Error ? removed.message : String(removed);
+				const removedStack = removed instanceof Error ? (removed.stack ?? "") : String(removed);
+				expect(removedMessage).not.toContain(secret);
+				expect(removedMessage).toContain("REDACTED");
+				expect(removedStack).not.toContain(secret);
+
+				await Bun.write(secretsPath, "broken: [yaml\n");
+				const repaired = await runWrapped(async () => {
+					await Bun.write(secretsPath, "[]\n");
+				});
+				expect(repaired).toBeInstanceOf(ToolError);
+				const repairedMessage = repaired instanceof Error ? repaired.message : String(repaired);
+				const repairedStack = repaired instanceof Error ? (repaired.stack ?? "") : String(repaired);
+				expect(repairedMessage).not.toContain(secret);
+				expect(repairedMessage).toContain("withheld");
+				expect(repairedStack).not.toContain(secret);
+			} finally {
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	test("empty explicit secret snapshot does not shadow active admission snapshot", async () => {
+		const settings = Settings.isolated({ "secrets.enabled": false });
+		try {
+			const result = await runWithOutputRedaction(
+				[],
+				() =>
+					redactCompletionText(settings, "value snapshot-secret-778899 end", {
+						snapshot: { entries: [] },
+					}),
+				undefined,
+				false,
+				{ entries: [{ type: "plain", content: "snapshot-secret-778899" }] },
+			);
+			expect(result).toEqual({ ok: true, text: "value [REDACTED] end" });
+		} finally {
+			await settings.close();
+		}
+	});
 
 	test("captures coalesced Bash output before taking the Spotlight snapshot", async () => {
 		const previous = process.env.PI_OUTPUT_SANITIZE_COALESCE;
