@@ -3616,18 +3616,62 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 	const delattrStreamTarget = new RegExp(
 		`(?:^|[^\\w])delattr\\s*\\(\\s*(?:(?:${streamAliasSource})\\b|[A-Za-z_]\\w*\\s*\\.\\s*(?:stdout|stderr|write)\\b)`,
 	);
-	// A `del` statement only compromises stream provenance when a target root is a
-	// proven `sys` or stream alias. Deleting an unrelated object's `stdout` attribute
-	// (for example a `SimpleNamespace`) is ordinary in-memory work and must stay usable.
-	const deletionAliasRegex = new RegExp(`(?<![\\w$])(?:${streamAliasSource})(?![\\w$])`, "g");
+	// A `del` statement only compromises stream provenance when a deletion target
+	// root is a proven `sys` or stream alias. Deleting an unrelated object's
+	// `stdout` attribute (for example a `SimpleNamespace`) or an in-memory mapping
+	// keyed by a sys value (`del data[sys.platform]`) is ordinary in-memory work
+	// and must stay usable; index expressions are reads, not deleted receivers.
+	const matchingClose = (source: string, openAt: number): number => {
+		const stack: string[] = [];
+		for (let index = openAt; index < source.length; index++) {
+			const character = source[index];
+			if (character === "(" || character === "[" || character === "{") {
+				stack.push(character === "(" ? ")" : character === "[" ? "]" : "}");
+			} else if (character === ")" || character === "]" || character === "}") {
+				if (stack.pop() !== character) return -1;
+				if (stack.length === 0) return index;
+			}
+		}
+		return -1;
+	};
+	const deletionTargetRoots = (statement: string): string[] => {
+		const roots: string[] = [];
+		const visitTargetList = (source: string): void => {
+			let depth = 0;
+			let start = 0;
+			for (let index = 0; index < source.length; index++) {
+				const character = source[index];
+				if (character === "(" || character === "[" || character === "{") depth += 1;
+				else if (character === ")" || character === "]" || character === "}") depth = Math.max(0, depth - 1);
+				else if (character === "," && depth === 0) {
+					visitTarget(source.slice(start, index));
+					start = index + 1;
+				}
+			}
+			visitTarget(source.slice(start));
+		};
+		const visitTarget = (raw: string): void => {
+			const value = raw.trim();
+			if (value.length >= 2 && (value[0] === "(" || value[0] === "[")) {
+				const close = matchingClose(value, 0);
+				if (close >= 0) {
+					visitTargetList(value.slice(1, close));
+					return;
+				}
+			}
+			const root = /^([A-Za-z_]\w*)/.exec(value);
+			if (root) roots.push(root[1]!);
+		};
+		visitTargetList(statement);
+		return roots;
+	};
 	for (const statement of code.matchAll(/(?:^|[^\w$])del\s+([^;\n]*)/g)) {
 		const targets = (statement[1] ?? "").replace(/(["'])[^"']*\1/g, " ");
-		for (const match of targets.matchAll(deletionAliasRegex)) {
-			let before = (match.index ?? 0) - 1;
-			while (before >= 0 && /\s/.test(targets[before] ?? "")) before -= 1;
-			if (before >= 0 && targets[before] === ".") continue;
-			compromised = true;
-			break;
+		for (const root of deletionTargetRoots(targets)) {
+			if (sysAliases.has(root) || streamAliases.has(root)) {
+				compromised = true;
+				break;
+			}
 		}
 		if (compromised) break;
 	}

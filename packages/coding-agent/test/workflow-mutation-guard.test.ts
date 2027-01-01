@@ -5021,27 +5021,37 @@ print(config)'`,
 			"del result.stdout",
 			"print(result)",
 		].join("\n");
+		const indexedReadOnlyCode = [
+			"import sys",
+			"data = {sys.platform: 1}",
+			"del data[sys.platform]",
+			"print(data)",
+		].join("\n");
 		for (const command of [
 			`python3 -c '${readOnlyCode}'`,
 			`python3 -c 'import sys; from types import SimpleNamespace; result = SimpleNamespace(stdout="captured"); del result.stdout; print(result); sys.stdout.write("ok")'`,
 			`python3 -c 'from sys import stdout; from types import SimpleNamespace; result = SimpleNamespace(); result.stdout = "captured"; del result.stdout; print(result)'`,
+			`python3 -c '${indexedReadOnlyCode}'`,
 		]) {
 			const decision = await decideBash(cwd, command);
 			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
 		}
-		const toolDecision = await getWorkflowMutationDecision({
-			cwd,
-			sessionId: "session-a",
-			tool: tool("python"),
-			args: { code: readOnlyCode },
-		});
-		expect({ readOnlyCode, blocked: toolDecision.blocked }).toEqual({ readOnlyCode, blocked: false });
+		for (const code of [readOnlyCode, indexedReadOnlyCode]) {
+			const toolDecision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("python"),
+				args: { code },
+			});
+			expect({ code, blocked: toolDecision.blocked }).toEqual({ code, blocked: false });
+		}
 
 		for (const command of [
 			`python3 -c 'import sys; del sys.stdout; sys.stdout.write("x")'`,
 			`python3 -c 'import sys as s; del s.stdout; s.stdout.write("x")'`,
 			`python3 -c 'import sys; alias = sys; del alias.stdout; sys.stdout.write("x")'`,
 			`python3 -c 'from sys import stdout; del stdout; print(stdout)'`,
+			`python3 -c 'import sys; data = {sys.platform: 1}; del data[sys.platform], sys.stdout; print(data)'`,
 		]) {
 			const decision = await decideBash(cwd, command);
 			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
