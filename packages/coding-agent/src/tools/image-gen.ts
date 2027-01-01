@@ -1682,6 +1682,9 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 			if (!settings) {
 				throw new Error("Image generation requires session settings to resolve the image model role.");
 			}
+			if (params.input?.length && settings.get("images.blockImages")) {
+				throw new Error("Input image uploads are disabled by images.blockImages.");
+			}
 			const apiKey = await findImageApiKey(ctx.modelRegistry, settings, {
 				sessionId: canonicalSessionId,
 				credentialSessionId: ctx.credentialSessionId,

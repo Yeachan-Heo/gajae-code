@@ -73,10 +73,14 @@ afterEach(async () => {
 const MAX_IMAGE_BYTES = 35 * 1024 * 1024;
 
 /** Create a mock Settings that returns the given selector for modelRoles.image */
-function makeMockSettings(imageRoleSelector: string | string[] | undefined): Settings {
+function makeMockSettings(
+	imageRoleSelector: string | string[] | undefined,
+	options?: { blockImages?: boolean },
+): Settings {
 	return {
 		getModelRole: (role: string) => (role === "image" ? imageRoleSelector : undefined),
-		get: (() => undefined) as unknown as Settings["get"],
+		get: ((key: string) =>
+			key === "images.blockImages" ? options?.blockImages : undefined) as unknown as Settings["get"],
 	} as unknown as Settings;
 }
 
@@ -1602,6 +1606,39 @@ describe("imageGenTool persisted-auth tool boundary", () => {
 });
 
 describe("generate_image input paths", () => {
+	it("rejects input images before resolving them when images.blockImages is enabled", async () => {
+		const getApiKey = vi.fn(async () => "test-image-key");
+		const getApiKeyForProvider = vi.fn(async () => "test-image-key");
+		const fetchSpy = vi.fn();
+		global.fetch = fetchSpy as unknown as typeof fetch;
+		const ctx = makeOpenRouterCtx();
+		ctx.modelRegistry = makeMockRegistry({ getApiKey, getApiKeyForProvider }, [OPENROUTER_MODEL]);
+		ctx.settings = makeMockSettings("openrouter/google/gemini-3-pro-image-preview", { blockImages: true });
+
+		await expect(
+			imageGenTool.execute(
+				"call-blocked-input",
+				{ subject: "a cat", input: [{ path: "/definitely/does-not-exist.png" }] },
+				undefined,
+				ctx,
+			),
+		).rejects.toThrow(/images\.blockImages/);
+		expect(getApiKey).not.toHaveBeenCalled();
+		expect(getApiKeyForProvider).not.toHaveBeenCalled();
+		expect(fetchSpy).not.toHaveBeenCalled();
+	});
+
+	it("allows text-only generation when images.blockImages is enabled", async () => {
+		const encoded = Buffer.from("inline-png").toString("base64");
+		mockOpenRouterResponse(`data:image/png;base64,${encoded}`);
+		const ctx = makeOpenRouterCtx();
+		ctx.settings = makeMockSettings("openrouter/google/gemini-3-pro-image-preview", { blockImages: true });
+
+		const result = await imageGenTool.execute("call-text-only", { subject: "a cat" }, undefined, ctx);
+		generatedImagePaths.push(...(result.details?.imagePaths ?? []));
+		expect(result.details?.provider).toBe("openrouter");
+	});
+
 	it.skipIf(process.platform === "win32")("refuses a FIFO input path instead of blocking", async () => {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "image-gen-special-"));
 		const fifo = path.join(dir, "input.png");

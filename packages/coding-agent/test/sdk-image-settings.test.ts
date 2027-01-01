@@ -94,4 +94,43 @@ describe("direct SDK image tool settings", () => {
 		expect(credentialScopes.length).toBeGreaterThan(0);
 		expect(credentialScopes.every(scope => scope === credentialSessionId)).toBe(true);
 	}, 30_000);
+
+	it("does not register generate_image in a confined SDK session", async () => {
+		const imageModel = getBundledModel("openai", "gpt-image-2");
+		if (!imageModel) throw new Error("Expected bundled OpenAI image model");
+
+		tempDir = TempDir.createSync("@sdk-image-confined-");
+		const base = tempDir.path();
+		const cwd = path.join(base, "root");
+		const agentDir = path.join(base, "agent");
+		await fs.mkdir(cwd);
+		await fs.mkdir(agentDir);
+		authStorage = await AuthStorage.create(path.join(agentDir, "auth.db"));
+		const modelRegistry = new ModelRegistry(authStorage);
+		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([imageModel]);
+		const sessionManager = SessionManager.inMemory(cwd);
+		sessionManager.confineToCwd();
+
+		const created = await createAgentSession({
+			cwd,
+			agentDir,
+			authStorage,
+			modelRegistry,
+			settings: Settings.isolated({ modelRoles: { image: `${imageModel.provider}/${imageModel.id}` } }),
+			model: imageModel,
+			sessionManager,
+			disableExtensionDiscovery: true,
+			extensions: [],
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			enableMCP: false,
+			enableLsp: false,
+		});
+		session = created.session;
+
+		expect(session.getAllToolNames()).not.toContain("generate_image");
+		expect(session.getActiveToolNames()).not.toContain("generate_image");
+	}, 30_000);
 });

@@ -19573,14 +19573,17 @@ export class AgentSession {
 
 	/**
 	 * Run each tool call of a confined session with its WorkspaceConfinement
-	 * active, so path helpers and file I/O enforce the session root. A built-in
-	 * outside CONFINED_SESSION_TOOL_NAMES is refused here, however it reached the
-	 * registry: registration filters built-ins once, and later reloads must not
-	 * be the only line of defense.
+	 * active, so path helpers and file I/O enforce the session root. A tool
+	 * outside CONFINED_SESSION_TOOL_NAMES is refused here when it is a built-in
+	 * or a session-only custom tool (such as the image adapter), however it
+	 * reached the registry: registration filters once, and later reloads must
+	 * not be the only line of defense.
 	 */
-	#wrapToolForWorkspaceConfine<T extends AgentTool>(tool: T, builtin: boolean): T {
+	#wrapToolForWorkspaceConfine<T extends AgentTool>(tool: T, builtin: boolean, sessionOnlyCustom = false): T {
 		if (!this.sessionManager.isFilesystemConfined()) return tool;
-		const withheld = builtin && !CONFINED_SESSION_TOOL_NAMES.has(tool.name);
+		const withheld =
+			!CONFINED_SESSION_TOOL_NAMES.has(tool.name) &&
+			(builtin || sessionOnlyCustom || tool.name.toLowerCase() === "generate_image");
 		return new Proxy(tool, {
 			get: (target, prop) => {
 				if (prop !== "execute") return Reflect.get(target, prop, target);
@@ -19699,6 +19702,7 @@ export class AgentSession {
 		wrappersByVersion?.clear();
 		const innerTool = tool instanceof ExtensionToolWrapper ? tool.getInnerTool() : tool;
 		const builtinProvenance = this.#builtinToolIdentities.has(tool);
+		const sessionOnlyCustom = !builtinProvenance && this.#isFactoryImageGenTool(innerTool);
 		const guarded = this.#wrapToolForWorkspaceConfine(
 			this.#wrapToolForCwdTransitionFence(
 				this.#wrapToolForWorkflowMutationGuard(
@@ -19716,6 +19720,7 @@ export class AgentSession {
 				),
 			),
 			builtinProvenance,
+			sessionOnlyCustom,
 		);
 		const extensionWrapped = (
 			this.#extensionRunner ? new ExtensionToolWrapper(guarded, this.#extensionRunner) : guarded
@@ -33877,12 +33882,15 @@ export class AgentSession {
 			this.#promptGeneration === startPromptGeneration &&
 			this.#explicitActiveToolSelectionGeneration === explicitActiveToolSelectionGeneration;
 		if (!isCurrent()) return;
-		const tools = await getImageGenToolsWithRegistry(this.#modelRegistry, this.#effectiveModelRoleSettings(), {
-			sessionId: this.sessionId,
-			credentialSessionId: this.credentialSessionId,
-		});
+		const confined = this.sessionManager.isFilesystemConfined();
+		const tools = confined
+			? []
+			: await getImageGenToolsWithRegistry(this.#modelRegistry, this.#effectiveModelRoleSettings(), {
+					sessionId: this.sessionId,
+					credentialSessionId: this.credentialSessionId,
+				});
 		if (!isCurrent()) return;
-		const resolvable = tools.length > 0;
+		const resolvable = !confined && tools.length > 0;
 		const shouldActivate = resolvable && !this.#explicitEmptyToolSelection;
 		const existingImageTool = this.#toolRegistry.get("generate_image");
 		if (
@@ -33911,8 +33919,9 @@ export class AgentSession {
 		}
 		const fence: SessionViewRestoreFence = { isCurrent, onApplied: () => {} };
 		const rollbackInsertedTools = (): void => {
+			const activeToolNames = new Set(this.getActiveToolNames());
 			for (const [name, tool] of insertedTools) {
-				if (this.#toolRegistry.get(name) === tool) {
+				if (!activeToolNames.has(name) && this.#toolRegistry.get(name) === tool) {
 					this.#toolRegistry.delete(name);
 					if (this.#ownedImageGenTool === tool) this.#ownedImageGenTool = undefined;
 				}
@@ -33969,7 +33978,7 @@ export class AgentSession {
 				// Rebase the image-tool delta against the current active set and retry.
 			}
 		} catch (error) {
-			if (!this.getActiveToolNames().some(name => insertedTools.has(name))) rollbackInsertedTools();
+			rollbackInsertedTools();
 			throw error;
 		}
 		if (superseded) {

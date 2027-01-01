@@ -4853,9 +4853,12 @@ async function createRegisteredSession(
 			  }
 			| undefined;
 
-		// Add image tools when an image role model is configured.
+		// Add image tools when an image role model is configured. A confined session
+		// does not receive this unaudited external-provider tool.
 		const { getImageGenTools } = await import("../tools/image-gen");
-		const imageGenTools = await logger.time("getImageGenTools", () => getImageGenTools(modelRegistry, settings));
+		const imageGenTools = sessionManager.isFilesystemConfined()
+			? []
+			: await logger.time("getImageGenTools", () => getImageGenTools(modelRegistry, settings));
 		if (imageGenTools.length > 0) {
 			customTools.push(...(imageGenTools as unknown as CustomTool[]));
 		}

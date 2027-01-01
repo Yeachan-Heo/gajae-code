@@ -4207,6 +4207,51 @@ describe("session-owned model profile state", () => {
 		}
 	});
 
+	it("does not register generate_image after restoring a session-only IMAGE role in a confined session", async () => {
+		const settings = isolatedSettings();
+		const manager = SessionManager.inMemory(tempDir.path());
+		manager.confineToCwd();
+		const imageSelector = "anthropic/claude-opus-5-6";
+		const profileState = {
+			version: 1 as const,
+			preset: "session-a",
+			sessionScoped: true,
+			presetRoles: { defaultSelector: "anthropic/claude-sonnet-4-5", modelRoles: {}, agentModelOverrides: {} },
+			roleOverrides: { modelRoles: { image: imageSelector }, agentModelOverrides: {} },
+		};
+		manager.appendSessionModelProfileState(profileState);
+		manager.appendConfiguredModelChain({
+			role: "default",
+			entries: ["anthropic/claude-sonnet-4-5"],
+			origin: "profile-activation",
+			identity: "session-a",
+			explicitHead: true,
+			sessionModelProfileState: profileState,
+		});
+		const session = new AgentSession({
+			agent: new Agent({
+				initialState: { model: resolveModel("claude-sonnet-4-5"), systemPrompt: ["Test"], tools: [], messages: [] },
+			}),
+			sessionManager: manager,
+			settings,
+			modelRegistry,
+			rebuildSystemPrompt: async toolNames => ({ systemPrompt: [`tools:${toolNames.join(",")}`] }),
+		});
+		try {
+			const restored = await session.restorePersistedSessionModelProfile();
+			expect(restored.restored).toBe(true);
+			expect(session.sessionManager.isFilesystemConfined()).toBe(true);
+			expect(session.getEffectiveModelRole("image")).toBe(imageSelector);
+			// Role-specific available models are advertised without activating the external image tool.
+			expect(session.resolveRoleModel("image")?.id).toBe("claude-opus-5-6");
+			expect(session.getActiveToolNames()).not.toContain("generate_image");
+			expect(session.getAllToolNames()).not.toContain("generate_image");
+		} finally {
+			await session.dispose();
+			await settings.close();
+		}
+	});
+
 	it("rolls back a failed image tool publication and retries synchronization", async () => {
 		const settings = isolatedSettings();
 		const manager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "image-sync-retry-source"));
@@ -4301,6 +4346,57 @@ describe("session-owned model profile state", () => {
 			expect(await reconciliation).toBeInstanceOf(Error);
 			expect(session.getActiveToolNames()).toEqual(["read"]);
 			expect(session.getAllToolNames()).not.toContain("generate_image");
+		} finally {
+			await session.dispose();
+			await settings.close();
+		}
+	});
+
+	it("preserves generate_image explicitly selected while reconciliation is superseded", async () => {
+		const settings = isolatedSettings();
+		settings.setModelRole("image", "anthropic/claude-opus-5-6");
+		const readTool: AgentTool = {
+			name: "read",
+			label: "Read",
+			description: "Read tool",
+			parameters: z.object({ value: z.string() }),
+			strict: true,
+			async execute() {
+				return { content: [{ type: "text", text: "read executed" }] };
+			},
+		};
+		const toolRegistry = new Map<string, AgentTool>([["read", readTool]]);
+		const manager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "image-reconcile-selected-race"));
+		const reconcileRebuildStarted = Promise.withResolvers<void>();
+		const reconcileRebuildReleased = Promise.withResolvers<void>();
+		let imageRebuilds = 0;
+		const session = new AgentSession({
+			agent: new Agent({
+				initialState: { model: resolveModel("claude-sonnet-4-5"), systemPrompt: ["Test"], tools: [], messages: [] },
+			}),
+			sessionManager: manager,
+			settings,
+			modelRegistry,
+			toolRegistry,
+			rebuildSystemPrompt: async toolNames => {
+				if (toolNames.includes("generate_image") && ++imageRebuilds === 1) {
+					reconcileRebuildStarted.resolve();
+					await reconcileRebuildReleased.promise;
+				}
+				return { systemPrompt: [`tools:${toolNames.join(",")}`] };
+			},
+		});
+		try {
+			const reconciliation = session.syncEagerDelegation().catch(error => error);
+			await reconcileRebuildStarted.promise;
+			await session.setActiveToolsByName(["read", "generate_image"], { persistMCPSelection: false });
+			expect(session.getActiveToolNames()).toEqual(["read", "generate_image"]);
+			reconcileRebuildReleased.resolve();
+			expect(await reconciliation).toBeInstanceOf(Error);
+			expect(session.getActiveToolNames()).toEqual(["read", "generate_image"]);
+			expect(session.getAllToolNames()).toContain("generate_image");
+			await session.setActiveToolsByName(["generate_image"], { persistMCPSelection: false });
+			expect(session.getActiveToolNames()).toEqual(["generate_image"]);
 		} finally {
 			await session.dispose();
 			await settings.close();
