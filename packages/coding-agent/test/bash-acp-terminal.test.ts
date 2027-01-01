@@ -1,8 +1,16 @@
 import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { AgentToolContext } from "@gajae-code/agent-core";
+import { withTimeout } from "@gajae-code/utils";
+import { AsyncJobManager } from "../src/async";
+import { prepareAsyncDeliveryText, withoutOutputNotice } from "../src/async/result-formatting";
 import { Settings } from "../src/config/settings";
+import * as gillConfig from "../src/gill/config";
+import { ArtifactManager } from "../src/session/artifacts";
 import type { ClientBridge, ClientBridgeTerminalHandle } from "../src/session/client-bridge";
-import { SessionManager } from "../src/session/session-manager";
+import { createReadonlySessionManager, SessionManager } from "../src/session/session-manager";
 import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes, truncateTailBytes } from "../src/session/streaming-output";
 import type { ToolSession } from "../src/tools";
 import { BashTool } from "../src/tools/bash";
@@ -52,6 +60,118 @@ afterEach(() => {
 });
 
 describe("BashTool ACP terminal routing", () => {
+	it("lease boundary removes ACP Gill job and delivery links after store replacement", async () => {
+		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "bash-acp-gill-lease-"));
+		const settings = Settings.isolated({
+			"async.enabled": false,
+			"bash.autoBackground.enabled": false,
+			"gill.enabled": true,
+			"gill.url": "http://127.0.0.1:1",
+			"gill.timeoutMs": 1_000,
+			"gill.minBytes": 100,
+			"tools.bashOutputHeadBytes": 0,
+			"tools.bashOutputTailBytes": 1024,
+		});
+		const manager = SessionManager.inMemory();
+		manager.adoptArtifactManager(new ArtifactManager(path.join(tempDir, "first")));
+		const ownerToken = manager.getArtifactOwnerToken();
+		const jobs = new AsyncJobManager({
+			captureArtifactOwner: () => () => manager.getArtifactOwnerToken() === ownerToken,
+			onJobComplete: async () => {},
+		});
+		const lines = Array.from({ length: 250 }, (_, i) =>
+			i === 120
+				? "row 0121 needle https://example.invalid/needle artifact://99999 payload padding padding"
+				: i === 249
+					? "printed artifact://99999 https://example.invalid/tail payload padding padding"
+					: `row ${String(i + 1).padStart(4, "0")} payload padding padding padding padding`,
+		);
+		const stubText = `${lines.join("\n")}\n`;
+		const handle: ClientBridgeTerminalHandle = {
+			terminalId: "term-gill-lease",
+			waitForExit: async () => ({ exitCode: 0, signal: null }),
+			currentOutput: async () => ({ output: stubText, truncated: false }),
+			kill: async () => {},
+			release: async () => {},
+		};
+		const bridge: ClientBridge = { capabilities: { terminal: true }, createTerminal: async () => handle };
+		const session = {
+			cwd: process.cwd(),
+			hasUI: false,
+			skills: [],
+			getSessionFile: () => manager.getSessionFile(),
+			settings,
+			getClientBridge: () => bridge,
+			getSessionId: () => "acp-gill-lease",
+			getAgentId: () => "0-Main",
+			getArtifactOwnerToken: () => manager.getArtifactOwnerToken(),
+			getSessionIdentityGeneration: () => manager.getSessionIdentityGeneration(),
+			getAsyncJobManager: () => jobs,
+			getAsyncEndpointId: () => "acp-gill-lease",
+			captureArtifactPublication: () => manager.captureArtifactPublication(),
+		} as unknown as ToolSession;
+		try {
+			spyOn(gillConfig, "createGillScorerDetailed").mockResolvedValue({
+				scorer: {
+					score: async (items: readonly string[]) => items.map(item => (item.includes("needle") ? 1 : 0)),
+					usesRegexRedaction: () => false,
+				},
+			});
+			const context = {
+				settings,
+				sessionManager: createReadonlySessionManager(manager),
+			} as unknown as AgentToolContext;
+			const result = await new BashTool(session).execute(
+				"acp-gill-lease",
+				{ command: "wide-output" },
+				undefined,
+				undefined,
+				context,
+			);
+			const resultText = result.content.find(block => block.type === "text")?.text ?? "";
+			const markers = resultText
+				.split("\n")
+				.filter(line => line.startsWith("… [") && line.includes("full output: artifact://"));
+			expect(markers.length).toBeGreaterThan(0);
+			const artifactId = markers[0]!.match(/artifact:\/\/(\d+)/u)?.[1] ?? "";
+			if (!artifactId) throw new Error(`Missing ACP Gill artifact reference: ${resultText}`);
+			expect(resultText).toContain("printed artifact://99999 https://example.invalid/tail");
+			expect(resultText).toContain("needle https://example.invalid/needle artifact://99999");
+			expect(await manager.getArtifactManager()?.readRange(artifactId)).toContain(
+				"needle https://example.invalid/needle",
+			);
+			const [jobEntry] = jobs.getJobsSnapshot().jobs;
+			if (!jobEntry) throw new Error("Expected ACP Gill job");
+			const job = jobs.getJob(jobEntry.id);
+			if (!job) throw new Error("Expected ACP Gill job record");
+			await withTimeout(job.promise, 5_000, "Missing ACP Gill job completion");
+			const jobResult = job.resultText ?? "";
+			expect(jobResult).toContain(`artifact://${artifactId}`);
+			expect(jobs.isCurrentEndpointJob(job, manager)).toBe(true);
+			manager.adoptArtifactManager(new ArtifactManager(path.join(tempDir, "second")));
+			await expect(manager.getArtifactManager()!.readRange(artifactId)).rejects.toThrow();
+			expect(jobs.isCurrentEndpointJob(job, manager)).toBe(false);
+			const jobView = withoutOutputNotice(job, jobResult);
+			expect(jobView).not.toContain(`artifact://${artifactId}`);
+			expect(jobView).not.toContain("full output: artifact://");
+			expect(jobView).toContain("[Output saved in the previous session.]");
+			expect(jobView).toContain("printed artifact://99999 https://example.invalid/tail");
+			expect(jobView).toContain("needle https://example.invalid/needle artifact://99999");
+			const delivery = (await prepareAsyncDeliveryText(manager, jobs, job, jobResult, true))();
+			expect(delivery.preview).toBeUndefined();
+			expect(delivery.result).not.toContain(`artifact://${artifactId}`);
+			expect(delivery.result).not.toContain("full output: artifact://");
+			expect(delivery.result).toContain("[Output saved in the previous session.]");
+			expect(delivery.result).toContain("printed artifact://99999 https://example.invalid/tail");
+			expect(delivery.result).toContain("needle https://example.invalid/needle artifact://99999");
+		} finally {
+			await jobs.dispose();
+			await settings.close();
+			await manager.close();
+			fs.rmSync(tempDir, { recursive: true, force: true });
+		}
+	}, 20_000);
+
 	it("routes through bridge, emits terminalId update, and releases the handle", async () => {
 		const stubText = "hello from terminal\n";
 

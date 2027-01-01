@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentToolContext, AgentToolResult } from "@gajae-code/agent-core";
@@ -13,8 +13,10 @@ import {
 	bindToolLineage,
 	lookupOwnedRegistration,
 	registerTerminalTurnScope,
+	relocateOwnedEndpoint,
 	resetTerminalAbortRegistriesForTests,
 } from "../src/session/terminal-abort";
+import { BashTool } from "../src/tools/bash";
 import {
 	CRON_RECURRING_MAX_AGE_MS,
 	type CronListJobDetails,
@@ -898,15 +900,17 @@ describe("MonitorTool", () => {
 			// A session switch adopts the successor id (or, for a copied session, only a new transcript, which bumps the
 			// identity generation) before it cancels the predecessor's jobs. A monitor that exits after that must not
 			// send its own exit report (a retry would land in the successor); the job's async-result stays.
-			for (const change of ["id", "generation"] as const) {
+			for (const change of ["id", "generation", "ownerToken"] as const) {
 				completions.length = 0;
 				const state = { busy: false, refusals: 0 };
 				let sessionId = "test-session";
 				let identityGeneration = 1;
+				let ownerToken = Symbol("origin-owner");
 				const sent: Steered[] = [];
 				const session = busySession(state, sent);
 				session.getSessionId = () => sessionId;
 				session.getSessionIdentityGeneration = () => identityGeneration;
+				session.getArtifactOwnerToken = () => ownerToken;
 				const tool = MonitorTool.createIf(session)!;
 				const result = expectText(
 					await tool.execute("call", {
@@ -920,7 +924,8 @@ describe("MonitorTool", () => {
 				// The identity changes and ingress is refused while the monitor still runs.
 				state.busy = true;
 				if (change === "id") sessionId = "successor-session";
-				else identityGeneration += 1;
+				else if (change === "generation") identityGeneration += 1;
+				else ownerToken = Symbol("successor-owner");
 				await waitUntil(() => manager.getJob(result.details.taskId)?.status === "completed");
 				await settle();
 				// Ingress reopens; no exit report may arrive, and no retry may be pending.
@@ -933,15 +938,43 @@ describe("MonitorTool", () => {
 			}
 		}, 20_000);
 
+		it("refuses a monitor whose artifact owner token changes during the mutation guard", async () => {
+			let ownerToken = Symbol("origin-owner");
+			const session = createSession(settings);
+			session.getAsyncJobManager = () => manager;
+			session.getArtifactOwnerToken = () => ownerToken;
+			session.getSessionIdentityGeneration = () => 1;
+			session.getSessionId = () => "test-session";
+			queueMicrotask(() => {
+				ownerToken = Symbol("successor-owner");
+			});
+			const startMonitorJob = spyOn(BashTool.prototype, "startMonitorJob");
+			try {
+				await expect(
+					new MonitorTool(session).execute("call", {
+						command: "true",
+						kind: "other",
+						description: "owner changed during guard",
+					}),
+				).rejects.toThrow("Tool session owner changed");
+				expect(startMonitorJob).not.toHaveBeenCalled();
+				expect(manager.getAllJobs()).toHaveLength(0);
+			} finally {
+				startMonitorJob.mockRestore();
+			}
+		});
+
 		it("keeps retrying an acknowledged exit report across a cwd move of the same session", async () => {
 			// A cwd move relocates the transcript and keeps the session id and identity generation. The async-result is
 			// already acknowledged, so the exit report is the only completion report and must survive the move.
 			const state = { busy: false, refusals: 0 };
 			let sessionFile = "/sessions/old-cwd/session.jsonl";
+			const ownerToken = Symbol("moved-session-owner");
 			const sent: Steered[] = [];
 			const session = busySession(state, sent);
 			session.getSessionFile = () => sessionFile;
 			session.getSessionIdentityGeneration = () => 1;
+			session.getArtifactOwnerToken = () => ownerToken;
 			const tool = MonitorTool.createIf(session)!;
 			const result = expectText(
 				await tool.execute("call", {
@@ -962,6 +995,74 @@ describe("MonitorTool", () => {
 			expect(sent.at(-1)!.options).toEqual(SILENT);
 			expect(completions).toEqual([]);
 			expect(manager.getJob(result.details.taskId)?.status).toBe("completed");
+		}, 15_000);
+
+		it("keeps monitor output and exit ownership across a provider session move and turn abort", async () => {
+			const oldEndpoint = "provider-old";
+			const newEndpoint = "provider-new";
+			expect(AsyncJobManager.registerForEndpoint(oldEndpoint, manager)).toBe(true);
+			bindToolLineage("call-moved-provider", {
+				lineageIdHash: "lineage-moved-provider",
+				promptAttemptEpoch: 5,
+				endpointGeneration: 1,
+				endpointId: oldEndpoint,
+			});
+			const held: Steered[] = [];
+			const session = createSession(settings);
+			session.getAsyncJobManager = () => manager;
+			session.getAsyncEndpointId = () => AsyncJobManager.endpointIdOf(manager) ?? oldEndpoint;
+			session.sendCustomMessage = (async (msg: Steered) => {
+				held.push(msg);
+			}) as typeof session.sendCustomMessage;
+			session.purgeQueuedCustomMessages = (predicate => {
+				held.splice(0, held.length, ...held.filter(message => !predicate(message as never)));
+				return {
+					agentSteering: 0,
+					agentFollowUp: 0,
+					pendingNextTurn: 0,
+					displaySteering: 0,
+					displayFollowUp: 0,
+					totalExecutable: 0,
+				};
+			}) as typeof session.purgeQueuedCustomMessages;
+			const tool = MonitorTool.createIf(session)!;
+			try {
+				const result = expectText(
+					await tool.execute("call-moved-provider", {
+						command: "sleep 0.4; printf 'ALIVE\\n'; sleep 1.2",
+						kind: "poll",
+						description: "moved provider monitor",
+						persistent: true,
+					}),
+				);
+				// Provider-keyed cwd move after the monitor started but before its first
+				// output: the manager and its registration move to the successor key.
+				AsyncJobManager.unregisterForEndpoint(oldEndpoint, manager);
+				expect(AsyncJobManager.registerForEndpoint(newEndpoint, manager)).toBe(true);
+				relocateOwnedEndpoint(oldEndpoint, newEndpoint);
+				await waitUntil(() => held.length === 1);
+				const job = manager.getJob(result.details.taskId);
+				if (!job) throw new Error("Missing monitor job");
+				const line = held[0]!;
+				expect((line.details as { ownedCompletions?: unknown[] }).ownedCompletions).toHaveLength(1);
+				expect(lookupOwnedRegistration(job.id, job.generation, newEndpoint)).toBeDefined();
+				expect(lookupOwnedRegistration(job.id, job.generation, oldEndpoint)).toBeUndefined();
+
+				// A scope:"turn" abort while the monitor runs resumes it as a fresh turn,
+				// and the exit report taking over the queued line keeps the same envelope.
+				registerTerminalTurnScope({ lineageIdHash: "lineage-moved-provider", promptAttemptEpoch: 5 });
+				await settle();
+
+				expect(completions).toEqual([]);
+				expect(held).toHaveLength(1);
+				expect(held[0]!.content).toContain("ALIVE");
+				expect(held[0]!.content).toContain(EXIT_MARKER);
+				expect((held[0]!.details as { ownedCompletions?: unknown[] }).ownedCompletions).toHaveLength(1);
+				expect(ownedCompletionResumeAction(held[0] as never)).toBe("fresh");
+			} finally {
+				AsyncJobManager.unregisterForEndpoint(oldEndpoint, manager);
+				AsyncJobManager.unregisterForEndpoint(newEndpoint, manager);
+			}
 		}, 15_000);
 
 		it("takes over older queued lines when the newest line is still pending at exit", async () => {

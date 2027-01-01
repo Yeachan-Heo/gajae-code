@@ -8,6 +8,7 @@
  * This enables reliable agent:// URL resolution and prevents artifact collisions.
  */
 import * as fs from "node:fs/promises";
+import { isEnoent } from "@gajae-code/utils";
 import { validateAllocatedTaskId, validateTaskId } from "./id";
 
 function escapeRegExp(value: string): string {
@@ -26,38 +27,38 @@ const RESERVED_OUTPUT_EXTENSIONS_PATTERN = "(?:md|jsonl|patch)";
  */
 export class AgentOutputManager {
 	#nextId = 0;
-	#initPromise: Promise<void> | undefined;
+	#syncedKey: string | undefined;
+	#syncedOwnerToken: symbol | undefined;
+	#syncedSessionIdentityGeneration: number | undefined;
+	#inFlightScan?: {
+		key: string;
+		ownerToken: symbol | undefined;
+		sessionIdentityGeneration: number | undefined;
+		next: Promise<number>;
+	};
 	readonly #getArtifactsDir: () => string | null;
 	readonly #parentPrefix: string | undefined;
 	readonly #getAuthorizedArtifactsDirs: (() => readonly string[]) | undefined;
+	readonly #getArtifactOwnerToken: (() => symbol) | undefined;
+	readonly #getSessionIdentityGeneration: (() => number) | undefined;
 
 	constructor(
 		getArtifactsDir: () => string | null,
-		options?: { parentPrefix?: string; getAuthorizedArtifactsDirs?: () => readonly string[] },
+		options?: {
+			parentPrefix?: string;
+			getAuthorizedArtifactsDirs?: () => readonly string[];
+			getArtifactOwnerToken?: () => symbol;
+			getSessionIdentityGeneration?: () => number;
+		},
 	) {
 		this.#getArtifactsDir = getArtifactsDir;
 		this.#parentPrefix = options?.parentPrefix;
 		this.#getAuthorizedArtifactsDirs = options?.getAuthorizedArtifactsDirs;
+		this.#getArtifactOwnerToken = options?.getArtifactOwnerToken;
+		this.#getSessionIdentityGeneration = options?.getSessionIdentityGeneration;
 	}
 
-	/**
-	 * Memoize the in-flight scan so concurrent `allocate*`/`peekNextIndex`
-	 * calls await the SAME `readdir` before `#nextId` is derived. Assigning the
-	 * promise synchronously (before any `await`) closes the TOCTOU window where a
-	 * boolean "initialized" flag, flipped ahead of the awaited scan, let a second
-	 * caller allocate at `#nextId === 0` while the first was still scanning —
-	 * producing duplicate indices that overwrite prior outputs on resume.
-	 */
-	#ensureInitialized(): Promise<void> {
-		this.#initPromise ??= this.#scanExistingOutputs();
-		return this.#initPromise;
-	}
-
-	/**
-	 * Scan existing agent output files to find the next available ID.
-	 * This ensures we don't overwrite outputs when resuming a session.
-	 */
-	async #scanExistingOutputs(): Promise<void> {
+	#currentDirs(): string[] {
 		const dirs: string[] = [];
 		const add = (dir: string | null | undefined) => {
 			if (!dir || dirs.includes(dir)) return;
@@ -65,8 +66,61 @@ export class AgentOutputManager {
 		};
 		add(this.#getArtifactsDir());
 		for (const dir of this.#getAuthorizedArtifactsDirs?.() ?? []) add(dir);
-		if (dirs.length === 0) return;
+		return dirs;
+	}
 
+	// Share one scan per active artifact authority (roots, owner token, and
+	// transcript generation). Re-read them after every await, then reserve
+	// synchronously. A move must never lower the in-memory cursor.
+	async #withSynced<T>(reserve: () => T): Promise<T> {
+		for (;;) {
+			const dirs = this.#currentDirs();
+			const key = JSON.stringify(dirs);
+			const ownerToken = this.#getArtifactOwnerToken?.();
+			const sessionIdentityGeneration = this.#getSessionIdentityGeneration?.();
+			if (
+				this.#syncedKey === key &&
+				this.#syncedOwnerToken === ownerToken &&
+				this.#syncedSessionIdentityGeneration === sessionIdentityGeneration
+			)
+				return reserve();
+			this.#syncedKey = undefined;
+			this.#syncedOwnerToken = undefined;
+			this.#syncedSessionIdentityGeneration = undefined;
+			if (
+				this.#inFlightScan?.key !== key ||
+				this.#inFlightScan.ownerToken !== ownerToken ||
+				this.#inFlightScan.sessionIdentityGeneration !== sessionIdentityGeneration
+			) {
+				this.#inFlightScan = {
+					key,
+					ownerToken,
+					sessionIdentityGeneration,
+					next: this.#scanExistingOutputs(dirs),
+				};
+			}
+			const scan = this.#inFlightScan;
+			try {
+				const next = await scan.next;
+				if (this.#inFlightScan === scan) {
+					this.#nextId = Math.max(this.#nextId, next);
+					this.#syncedKey = key;
+					this.#syncedOwnerToken = ownerToken;
+					this.#syncedSessionIdentityGeneration = sessionIdentityGeneration;
+				}
+			} finally {
+				if (this.#inFlightScan === scan) this.#inFlightScan = undefined;
+			}
+		}
+	}
+
+	/**
+	 * Scan existing agent output files to find the next available ID.
+	 * This ensures we don't overwrite outputs when resuming a session.
+	 * Missing roots are empty; other scan failures propagate so a partial or
+	 * failed scan can never lower the cursor or reuse existing outputs.
+	 */
+	async #scanExistingOutputs(dirs: readonly string[]): Promise<number> {
 		const pattern = this.#parentPrefix
 			? new RegExp(`^${escapeRegExp(this.#parentPrefix)}\\.(\\d+)-.*\\.${RESERVED_OUTPUT_EXTENSIONS_PATTERN}$`)
 			: new RegExp(`^(\\d+)-.*\\.${RESERVED_OUTPUT_EXTENSIONS_PATTERN}$`);
@@ -75,8 +129,9 @@ export class AgentOutputManager {
 			let files: string[];
 			try {
 				files = await fs.readdir(dir);
-			} catch {
-				continue;
+			} catch (error) {
+				if (isEnoent(error)) continue;
+				throw error;
 			}
 			for (const file of files) {
 				const match = file.match(pattern);
@@ -85,7 +140,11 @@ export class AgentOutputManager {
 				if (id > maxId) maxId = id;
 			}
 		}
-		this.#nextId = maxId + 1;
+		return maxId + 1;
+	}
+
+	#prefix(): string {
+		return this.#parentPrefix ? `${validateAllocatedTaskId(this.#parentPrefix)}.` : "";
 	}
 
 	/**
@@ -95,9 +154,7 @@ export class AgentOutputManager {
 	 * @returns Unique ID with prefix (e.g., "0-AuthProvider")
 	 */
 	async allocate(id: string): Promise<string> {
-		await this.#ensureInitialized();
-		const prefix = this.#parentPrefix ? `${validateAllocatedTaskId(this.#parentPrefix)}.` : "";
-		return `${prefix}${this.#nextId++}-${validateTaskId(id)}`;
+		return this.#withSynced(() => `${this.#prefix()}${this.#nextId++}-${validateTaskId(id)}`);
 	}
 
 	/**
@@ -107,17 +164,17 @@ export class AgentOutputManager {
 	 * @returns Array of unique IDs in same order
 	 */
 	async allocateBatch(ids: string[]): Promise<string[]> {
-		await this.#ensureInitialized();
-		const prefix = this.#parentPrefix ? `${validateAllocatedTaskId(this.#parentPrefix)}.` : "";
-		return ids.map(id => `${prefix}${this.#nextId++}-${validateTaskId(id)}`);
+		return this.#withSynced(() => {
+			const prefix = this.#prefix();
+			return ids.map(id => `${prefix}${this.#nextId++}-${validateTaskId(id)}`);
+		});
 	}
 
 	/**
 	 * Get the next ID that would be allocated (without allocating).
 	 */
 	async peekNextIndex(): Promise<number> {
-		await this.#ensureInitialized();
-		return this.#nextId;
+		return this.#withSynced(() => this.#nextId);
 	}
 
 	/**
@@ -125,6 +182,9 @@ export class AgentOutputManager {
 	 */
 	reset(): void {
 		this.#nextId = 0;
-		this.#initPromise = undefined;
+		this.#syncedKey = undefined;
+		this.#syncedOwnerToken = undefined;
+		this.#syncedSessionIdentityGeneration = undefined;
+		this.#inFlightScan = undefined;
 	}
 }

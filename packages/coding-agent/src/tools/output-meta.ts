@@ -471,10 +471,12 @@ export class OutputMetaBuilder {
 			(artifactTruncatedBytes === undefined ||
 				(summary.artifactId !== undefined &&
 					summary.output.includes(formatArtifactReference(summary.artifactId, artifactTruncatedBytes))));
+		const renderedRedaction = summary.viewFiltered === true && bodyOwnsArtifact;
 		const owner =
-			noticeOwner === "body" || bodyOwnsArtifact || (!summary.truncated && bodyOwnsFailure)
+			noticeOwner === "body" || (!renderedRedaction && bodyOwnsArtifact) || (!summary.truncated && bodyOwnsFailure)
 				? { noticeOwner: "body" as const }
 				: {};
+		const renderedArtifactOwner = renderedRedaction ? { artifactReferenceOwner: "body" as const } : {};
 
 		// Middle elision: the sink retained head + tail with an elision marker.
 		if (summary.elidedBytes != null && summary.elidedBytes > 0) {
@@ -498,6 +500,7 @@ export class OutputMetaBuilder {
 				artifactTruncatedBytes,
 				artifactFailureDiagnostic,
 				...failureOwner,
+				...renderedArtifactOwner,
 			};
 			return this;
 		}
@@ -547,6 +550,7 @@ export class OutputMetaBuilder {
 			artifactTruncatedBytes,
 			artifactFailureDiagnostic,
 			...failureOwner,
+			...renderedArtifactOwner,
 			...(resolvedNextOffset === undefined ? {} : { nextOffset: resolvedNextOffset }),
 		};
 

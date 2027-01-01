@@ -20,6 +20,7 @@ import findDescription from "../prompts/tools/find.md" with { type: "text" };
 import { type TruncationResult, truncateHead } from "../session/streaming-output";
 import { Ellipsis, fileHyperlink, renderFileList, renderStatusLine, renderTreeList, truncateToWidth } from "../tui";
 import type { ToolSession } from ".";
+import { captureArtifactUrlOwner } from "./artifact-owner";
 import { confinedGlob } from "./confine-walk";
 import { type FindToolSchema, type findSchemaWithGill, findToolSchemaForSession } from "./gill-tool-schemas";
 import { applyListLimit } from "./list-limit";
@@ -191,6 +192,9 @@ export class FindTool implements AgentTool<FindToolSchema, FindToolDetails> {
 			validateFindPathInputs(paths);
 			const rawPatterns = paths.map(normalizeFindPathInput);
 			assertLocalOnlyReadPaths(rawPatterns, fetchEnabled);
+			const ownerGuard = captureArtifactUrlOwner(this.session, rawPatterns, {
+				denial: "Session artifact read is not authorized",
+			});
 			const internalRouter = InternalUrlRouter.instance();
 			const normalizedPatterns: string[] = [];
 			for (const rawPattern of rawPatterns) {
@@ -204,10 +208,12 @@ export class FindTool implements AgentTool<FindToolSchema, FindToolDetails> {
 				const resource = await internalRouter.resolve(rawPattern, {
 					cwd: this.session.cwd,
 					settings: this.session.settings,
-					getArtifactsDir: this.session.getArtifactsDir,
+					getArtifactsDir: ownerGuard?.getArtifactsDir ?? this.session.getArtifactsDir,
 					mcpManager: this.session.getMcpManager?.(),
-					getAuthorizedArtifactsDirs: this.session.getAuthorizedArtifactsDirs,
+					getAuthorizedArtifactsDirs:
+						ownerGuard?.getAuthorizedArtifactsDirs ?? this.session.getAuthorizedArtifactsDirs,
 				});
+				ownerGuard?.assert();
 				if (!resource.sourcePath) {
 					throw new ToolError(`Cannot find internal URL without a backing file: ${rawPattern}`);
 				}
@@ -273,6 +279,7 @@ export class FindTool implements AgentTool<FindToolSchema, FindToolDetails> {
 				files: string[],
 				opts?: { notice?: string; forceTruncated?: boolean },
 			): AgentToolResult<FindToolDetails> => {
+				ownerGuard?.assert();
 				const notice = opts?.notice;
 				const forceTruncated = opts?.forceTruncated ?? false;
 				if (files.length === 0) {
@@ -384,7 +391,9 @@ export class FindTool implements AgentTool<FindToolSchema, FindToolDetails> {
 			let lastUpdate = 0;
 			let terminal = false;
 			const emitUpdate = () => {
-				if (!onUpdate) return;
+				// Native callbacks cannot reject the call. Only publish URL-backed
+				// paths through the final, owner-checked result.
+				if (!onUpdate || ownerGuard) return;
 				const now = Date.now();
 				if (now - lastUpdate < updateIntervalMs) return;
 				lastUpdate = now;

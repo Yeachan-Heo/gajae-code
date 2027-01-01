@@ -667,6 +667,38 @@ describe("authenticated generic rollback", () => {
 		}
 	});
 
+	it("builds a bounded first-open marker while switching to a transcript without sidecars", async () => {
+		using root = TempDir.createSync("gjc-fresh-adoption-");
+		const destination = SessionManager.explicitDestination(root.path());
+		const source = SessionManager.create(root.path(), destination);
+		const target = SessionManager.create(root.path(), destination);
+		try {
+			source.appendMessage({ role: "user", content: "prior", timestamp: 1 });
+			await source.ensureOnDisk();
+			source.setSessionMemoryMode("enabled");
+			target.appendMessage({ role: "user", content: "old", timestamp: 2 });
+			const kept = target.appendMessage({ role: "user", content: "retained", timestamp: 3 });
+			target.appendCompaction("prior summary", undefined, kept, 1);
+			await target.ensureOnDisk();
+			await target.flush();
+			const file = target.getSessionFile();
+			if (!file) throw new Error("Missing test transcript");
+			await target.close();
+			const copy = path.resolve(root.path(), "fresh.jsonl");
+			await fs.copyFile(file, copy);
+			SessionManagerTestHooks.eagerHydrationMaxBytesOverride = 1;
+			await source.setSessionFile(copy);
+			expect(source.getSessionFile()).toBe(copy);
+			expect(source.getSessionMemoryStats().firstOpen.succeeded).toBe(true);
+			expect(source.getSessionMemoryStats().coldRetirementActive).toBe(true);
+			expect(await Bun.file(copy).text()).toBe(await Bun.file(file).text());
+		} finally {
+			SessionManagerTestHooks.eagerHydrationMaxBytesOverride = undefined;
+			await source.close();
+			await target.close();
+		}
+	});
+
 	it("authenticates real cold rollback snapshots and restores them after bounded adoption", async () => {
 		using root = TempDir.createSync("gjc-cold-generic-rollback-");
 		const destination = SessionManager.managedDestination(root.path(), root.path());

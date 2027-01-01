@@ -26,6 +26,26 @@ import type {
 
 const FENCE_OPEN = "<untrusted-content>\n";
 const FENCE_CLOSE = "\n</untrusted-content>";
+
+export interface GillGeneratedOutputNotice {
+	readonly text: string;
+	readonly occurrence: number;
+}
+
+const generatedOutputNotices = new WeakMap<GillShapingMeta, readonly GillGeneratedOutputNotice[]>();
+
+/** Generated marker notices that carry the final artifact link for this shaping result. */
+export function gillGeneratedOutputNotices(meta: GillShapingMeta | undefined): readonly string[] {
+	return meta ? (generatedOutputNotices.get(meta)?.map(notice => notice.text) ?? []) : [];
+}
+
+/** Generated marker notices with their exact ordinal among identical text occurrences. */
+export function gillGeneratedOutputNoticeDetails(
+	meta: GillShapingMeta | undefined,
+): readonly GillGeneratedOutputNotice[] {
+	return meta ? (generatedOutputNotices.get(meta) ?? []) : [];
+}
+
 const FORCED_HEAD_LINES = 3;
 const FORCED_TAIL_LINES = 3;
 const CONTEXT_RADIUS = 1;
@@ -174,9 +194,10 @@ function render(
 	fenced: boolean,
 	toolKind: "bash" | "search",
 	prefixes: FlagPrefixes,
-): { text: string; omittedRanges: GillOmittedRange[] } {
+): { text: string; omittedRanges: GillOmittedRange[]; markers: GillGeneratedOutputNotice[] } {
 	const pieces: string[] = [];
 	const omittedRanges: GillOmittedRange[] = [];
+	const markerPieces: { text: string; pieceIndex: number }[] = [];
 	let i = 0;
 	while (i < lines.length) {
 		if (kept.has(i)) {
@@ -191,12 +212,33 @@ function render(
 			start: markerLineNumber(start, fenced),
 			end: markerLineNumber(end, fenced),
 		});
-		pieces.push(markerText(start, end, artifactId, { fenced, toolKind, prefixes }));
+		const marker = markerText(start, end, artifactId, { fenced, toolKind, prefixes });
+		markerPieces.push({ text: marker, pieceIndex: pieces.length });
+		pieces.push(marker);
+	}
+	const pieceOffsets: number[] = [];
+	let offset = 0;
+	for (const piece of pieces) {
+		pieceOffsets.push(offset);
+		offset += piece.length + 1;
 	}
 	let body = pieces.join("\n");
 	if (trailingNewline) body += "\n";
+	const fenceOffset = fenced ? FENCE_OPEN.length : 0;
 	if (fenced) body = `${FENCE_OPEN}${body}${FENCE_CLOSE}`;
-	return { text: body, omittedRanges };
+	const markers = markerPieces.map(entry => {
+		const generatedAt = fenceOffset + pieceOffsets[entry.pieceIndex]!;
+		let occurrence = 0;
+		let cursor = 0;
+		while (true) {
+			const found = body.indexOf(entry.text, cursor);
+			if (found < 0 || found >= generatedAt) break;
+			occurrence++;
+			cursor = found + entry.text.length;
+		}
+		return { text: entry.text, occurrence };
+	});
+	return { text: body, omittedRanges, markers };
 }
 
 function lowerBound(sorted: readonly number[], value: number): number {
@@ -268,6 +310,7 @@ interface SelectionInput {
 interface SelectionOutcome {
 	readonly text: string;
 	readonly omittedRanges: readonly GillOmittedRange[];
+	readonly markers: readonly GillGeneratedOutputNotice[];
 	readonly keptLines: number;
 	readonly kept: Set<number>;
 	readonly removable: readonly number[];
@@ -497,6 +540,7 @@ function selectWithinBudget(input: SelectionInput): SelectionOutcome | null {
 	return {
 		text: final.text,
 		omittedRanges: final.omittedRanges,
+		markers: final.markers,
 		keptLines: kept.size,
 		kept,
 		removable,
@@ -689,6 +733,7 @@ export async function shapeGillResultDetailed(input: ShapeGillInput): Promise<Sh
 		): {
 			text: string;
 			omittedRanges: readonly GillOmittedRange[];
+			markers: readonly GillGeneratedOutputNotice[];
 			keptLines: number;
 			tokensAfter: number;
 		} | null => {
@@ -707,6 +752,7 @@ export async function shapeGillResultDetailed(input: ShapeGillInput): Promise<Sh
 					return {
 						text: final.text,
 						omittedRanges: final.omittedRanges,
+						markers: final.markers,
 						keptLines: kept.size,
 						tokensAfter,
 					};
@@ -777,6 +823,7 @@ export async function shapeGillResultDetailed(input: ShapeGillInput): Promise<Sh
 				omittedRanges: finalized.omittedRanges,
 			},
 		};
+		generatedOutputNotices.set(shaped.meta, finalized.markers);
 		return {
 			shaped,
 			decision: {

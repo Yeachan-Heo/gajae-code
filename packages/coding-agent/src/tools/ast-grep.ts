@@ -16,6 +16,7 @@ import {
 } from "../session/streaming-output";
 import { Ellipsis, renderStatusLine, truncateToWidth } from "../tui";
 import type { ToolSession } from ".";
+import { captureArtifactUrlOwner } from "./artifact-owner";
 import { confinedAstGrep } from "./confine-walk";
 import { wrapUntrustedContent } from "./fetch";
 import { createFileRecorder, formatResultPath } from "./file-recorder";
@@ -220,15 +221,20 @@ export class AstGrepTool implements AgentTool<AstGrepToolSchema, AstGrepToolDeta
 			if (!Number.isFinite(skip) || skip < 0) {
 				throw new ToolError("skip must be a non-negative number");
 			}
+			const ownerGuard = captureArtifactUrlOwner(this.session, params.paths, {
+				denial: "Session artifact read is not authorized",
+			});
 			const scope = await resolveToolSearchScope({
 				rawPaths: params.paths,
 				cwd: this.session.cwd,
 				settings: this.session.settings,
-				getArtifactsDir: this.session.getArtifactsDir,
+				getArtifactsDir: ownerGuard?.getArtifactsDir ?? this.session.getArtifactsDir,
 				mcpManager: this.session.getMcpManager?.(),
-				getAuthorizedArtifactsDirs: this.session.getAuthorizedArtifactsDirs,
+				getAuthorizedArtifactsDirs:
+					ownerGuard?.getAuthorizedArtifactsDirs ?? this.session.getAuthorizedArtifactsDirs,
 				internalUrlAction: "search",
 			});
+			ownerGuard?.assert();
 			const { searchPath: resolvedSearchPath, scopePath, isDirectory, multiTargets, globFilter } = scope;
 
 			const DEFAULT_AST_LIMIT = 50;
@@ -311,6 +317,7 @@ export class AstGrepTool implements AgentTool<AstGrepToolSchema, AstGrepToolDeta
 				const parseMessage = cappedParseErrors.length
 					? `\n${formatParseErrors(cappedParseErrors, parseErrorsTotal).join("\n")}`
 					: "";
+				ownerGuard?.assert();
 				return toolResult(baseDetails)
 					.text(wrapUntrustedContent(`${noMatchMessage}${parseMessage}`))
 					.done();
@@ -414,6 +421,7 @@ export class AstGrepTool implements AgentTool<AstGrepToolSchema, AstGrepToolDeta
 				outputLines.push("", ...formatParseErrors(cappedParseErrors, parseErrorsTotal));
 			}
 
+			ownerGuard?.assert();
 			return toolResult(details)
 				.text(wrapUntrustedContent(outputLines.join("\n")))
 				.done();
