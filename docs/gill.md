@@ -479,9 +479,11 @@ literal, with nothing left over. The result header shows both `source=` and
 UTF-8 text, and reports zero matches explicitly. Anything else returns no
 shortcut and takes the normal read path: second introducers, `or`/`and`
 alternatives, comma/semicolon-separated literals, negation, topic quotes,
-conditions, extra clauses, unbalanced quotes, empty literals, source paths as
-literals, multi-word unquoted literals, and requests with more than one named
-source. The source goes through the normal read authorization, masking, layout
+conditions, extra clauses, unbalanced quotes, empty or placeholder/article
+literals, source paths as literals, multi-word unquoted literals, and requests
+with more than one named source. Unquoted literals must end in a letter, digit,
+or underscore; a single final period is treated as sentence punctuation, while
+other or repeated trailing punctuation requires quoting the literal. The source goes through the normal read authorization, masking, layout
 check and column-cap checks; sources over 4 MiB or 100,000 lines and results
 over the exhaustive inline budget fall back to the normal bounded read path. Any
 failure or redaction uncertainty also falls back to the normal read path. Local

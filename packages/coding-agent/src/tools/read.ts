@@ -3588,7 +3588,31 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			content = [{ type: "text", text: `[Cannot read ${ext} file: ${result.error || "conversion failed"}]` }];
 			details = { spillEligible: false };
 		} else {
+			const deterministicReadCandidate = (() => {
+				if (parsed.kind !== "none" || params.truncation !== undefined) return undefined;
+				const gillConfig = resolveGillConfig(this.session.settings);
+				if (!gillConfig?.exhaustiveEnabled) return undefined;
+				const requestBranch = gillBranchForCall(_toolContext);
+				const requestContext = buildGillCallContext({
+					branch: requestBranch,
+					toolName: "read",
+					toolCallId: _toolCallId,
+					params,
+				});
+				const requestText = requestContext.recentTask.trim() || requestContext.task.trim();
+				const request = extractDeterministicLiteralRequest(requestText);
+				if (!request || request.literal.length === 0) return undefined;
+				const namedPaths = extractDeterministicSourcePaths(requestText);
+				if (namedPaths.length !== 1) return undefined;
+				try {
+					if (resolveReadPath(namedPaths[0]!, this.session.cwd) !== absolutePath) return undefined;
+				} catch {
+					return undefined;
+				}
+				return { requestText, request };
+			})();
 			if (
+				!deterministicReadCandidate &&
 				parsed.kind === "none" &&
 				this.session.settings.get("read.summarize.enabled") &&
 				(this.session.settings.get("read.summarize.prose") || !PROSE_SUMMARY_EXTENSIONS.has(ext))

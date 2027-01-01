@@ -114,9 +114,41 @@ describe("deterministic literal list-all/count requests", () => {
 				request: "List all lines in events.log containing 'single quoted' and report the exact count",
 				expected: { literal: "single quoted", wantsList: true, wantsCount: true },
 			},
+			{
+				request: "Count lines in data/events.log containing ERROR.",
+				expected: { literal: "ERROR", wantsList: false, wantsCount: true },
+			},
+			{
+				request: 'List all lines in data/events.log containing "ERROR!"',
+				expected: { literal: "ERROR!", wantsList: true, wantsCount: false },
+			},
+			{
+				request: 'List all lines in data/events.log containing "error."',
+				expected: { literal: "error.", wantsList: true, wantsCount: false },
+			},
+			{
+				request: "List all lines in data/events.log containing error.",
+				expected: { literal: "error", wantsList: true, wantsCount: false },
+			},
 		];
 		const rejected: readonly string[] = [
 			"List all lines in data/events.log containing it",
+			"List all lines in data/events.log containing it.",
+			"List all lines in data/events.log containing it..",
+			"List all lines in data/events.log containing it:",
+			"List all lines in data/events.log containing the literal",
+			"List all lines in data/events.log containing literal",
+			"List all lines in data/events.log containing the phrase",
+			"List all lines in data/events.log containing the",
+			"List all lines in data/events.log containing a",
+			"List all lines in data/events.log containing an",
+			"List all lines in data/events.log containing error!",
+			"List all lines in data/events.log containing error?",
+			"List all lines in data/events.log containing error..",
+			"List all lines in data/events.log containing error...",
+			"List all lines in data/events.log containing error?!",
+			"List all lines in data/events.log containing error…",
+			"List all lines in data/events.log containing error:",
 			'List all lines in data/events.log containing ""',
 			'List all lines in data/events.log containing "   "',
 			"List every line in data/events.log containing error code 500 and report the exact count",
@@ -253,6 +285,22 @@ describe("deterministic literal list-all/count requests", () => {
 		expect(formatted.split("\n")[0]).toContain("source=x.log");
 		expect(formatted.split("\n")[0]).toContain('literal="missing"');
 		expect(formatted).toContain("count=0");
+		expect(computeDeterministicLiteralMatches("one\ntwo\n", "one", { maxLines: 2 })).toMatchObject({
+			ok: true,
+			totalLines: 2,
+			matchCount: 1,
+		});
+		expect(computeDeterministicLiteralMatches("one\ntwo", "one", { maxLines: 2 })).toMatchObject({
+			ok: true,
+			totalLines: 2,
+			matchCount: 1,
+		});
+		expect(computeDeterministicLiteralMatches("", "one")).toMatchObject({
+			ok: true,
+			totalLines: 0,
+			matchCount: 0,
+			matchedLines: [],
+		});
 		expect(computeDeterministicLiteralMatches("one\ntwo\n", "")).toEqual({
 			ok: false,
 			reason: "empty-literal",
@@ -327,6 +375,50 @@ describe("read tool deterministic literal route", () => {
 			expect(decision?.sourceBytes).toBeGreaterThan(0);
 			expect(decision?.tokensBefore).toBeGreaterThan(0);
 			expect(decision?.tokensAfter).toBeGreaterThan(0);
+		} finally {
+			await settings.close();
+		}
+	});
+
+	test("returns the exact literal result for a supported code extension instead of a summary", async () => {
+		const root = await makeTemp("gill-read-deterministic-summary-");
+		const lines = [
+			"export function sample() {",
+			"  const alpha = 1;",
+			"  const one = 2;",
+			"  const two = 3;",
+			"  const three = 4;",
+			"  const four = 5;",
+			"  const five = 6;",
+			"  return alpha;",
+			"}",
+		];
+		await fs.writeFile(path.join(root, "fixture.ts"), `${lines.join("\n")}\n`);
+		const settings = Settings.isolated({ "gill.enabled": true });
+		try {
+			expect(settings.get("read.summarize.enabled")).toBe(true);
+			const baseline = await wrappedRead(root, settings).execute(
+				"summary-baseline",
+				{ path: "fixture.ts" },
+				undefined,
+				undefined,
+				requestContext(settings, "Read fixture.ts"),
+			);
+			expect((baseline.details as ReadToolDetails | undefined)?.summary?.elidedLines ?? 0).toBeGreaterThan(0);
+			const request = "Inspect fixture.ts, count lines containing alpha.";
+			const result = await wrappedRead(root, settings).execute(
+				"deterministic-summary",
+				{ path: "fixture.ts" },
+				undefined,
+				undefined,
+				requestContext(settings, request),
+			);
+			const text = textOf(result);
+			expect(text).toContain("[Gill exact literal result]");
+			expect(text).toContain('literal="alpha"');
+			expect(text).toContain("count=2");
+			expect(text).toContain("total_lines=9");
+			expect((result.details as ReadToolDetails | undefined)?.summary).toBeUndefined();
 		} finally {
 			await settings.close();
 		}

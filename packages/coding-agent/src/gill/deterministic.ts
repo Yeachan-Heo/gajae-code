@@ -43,7 +43,8 @@ export type DeterministicLiteralFailure = {
 const SOURCE_SLOT = "(?:`([^`\\r\\n]+)`|\"([^\"\\r\\n]+)\"|'([^'\\r\\n]+)'|([A-Za-z0-9_.@~/-]+))";
 const INTRO_SLOT =
 	"(?:containing|contains|matching|matches?(?:\\s+for)?|occurrences?\\s+of|instances?\\s+of|with)\\s+(?:the\\s+)?(?:(?:literal|word|string|text|token|phrase|keyword|term)\\s+)?";
-const LITERAL_SLOT = "(?:`([^`\\r\\n]+)`|\"((?:[^\"\\\\\\r\\n]|\\\\.)+)\"|'([^'\\r\\n]+)'|([^\\s,;'\"`()\\[\\]{}]+?))";
+const LITERAL_SLOT =
+	"(?:`([^`\\r\\n]+)`|\"((?:[^\"\\\\\\r\\n]|\\\\.)+)\"|'([^'\\r\\n]+)'|([\\p{L}\\p{N}_](?:[\\p{L}\\p{N}_.@~/:+=-]*[\\p{L}\\p{N}_])?))";
 const COUNT_SUFFIX = "(?:,\\s*|\\s+)and\\s+(?:report(?:\\s+the)?(?:\\s+exact)?\\s+count|count\\s+them)";
 const LIST_ACTION_PREFIX =
 	"(?:list|enumerate|show|give|report|return|print|output)\\s+(?:all|every|each)\\s+(?:matching\\s+)?(?:lines?|rows?|matches?|occurrences?|entries|items?)\\s+";
@@ -57,6 +58,15 @@ const STOPWORD_LITERALS = new Set([
 	"entry",
 	"everything",
 	"every",
+	"literal",
+	"literals",
+	"phrase",
+	"phrases",
+	"substring",
+	"substrings",
+	"a",
+	"an",
+	"the",
 	"it",
 	"item",
 	"items",
@@ -173,7 +183,7 @@ interface DeterministicRequestForm {
 }
 
 const OPTIONAL_COUNT_CAPTURE = `(?:(${COUNT_SUFFIX}))?`;
-const TRAILING_SENTENCE_PUNCTUATION = "[.!?]?";
+const TRAILING_SENTENCE_PUNCTUATION = "\\.?";
 const REQUEST_FORMS: readonly DeterministicRequestForm[] = [
 	{
 		pattern: new RegExp(
@@ -281,6 +291,7 @@ export function extractDeterministicLiteralRequest(requestText: string): Determi
 }
 
 function splitSourceLines(source: string): string[] {
+	if (source.length === 0) return [];
 	const lines = source.split(/\r\n|\n|\r/);
 	if (lines.length > 0 && lines[lines.length - 1] === "" && /(?:\r\n|\n|\r)$/u.test(source)) {
 		lines.pop();
@@ -309,11 +320,17 @@ export function computeDeterministicLiteralMatches(
 		}
 	}
 	const maxLines = limits?.maxLines ?? GILL_DETERMINISTIC_MAX_SOURCE_LINES;
-	let roughLines = 1;
+	let logicalLines = 0;
 	for (let i = 0; i < text.length; i++) {
-		if (text.charCodeAt(i) === 10) roughLines++;
-		if (roughLines > maxLines) return { ok: false, reason: "too-large" };
+		const code = text.charCodeAt(i);
+		if (code !== 10 && code !== 13) continue;
+		logicalLines++;
+		if (code === 13 && text.charCodeAt(i + 1) === 10) i++;
+		if (logicalLines > maxLines) return { ok: false, reason: "too-large" };
 	}
+	const lastCode = text.length > 0 ? text.charCodeAt(text.length - 1) : -1;
+	if (text.length > 0 && lastCode !== 10 && lastCode !== 13) logicalLines++;
+	if (logicalLines > maxLines) return { ok: false, reason: "too-large" };
 	const lines = splitSourceLines(text);
 	if (lines.length > maxLines) return { ok: false, reason: "too-large" };
 	const matchedLines: DeterministicLiteralMatch[] = [];
