@@ -992,7 +992,7 @@ for (const mode of publicationModes) {
 								"warm seed",
 							);
 							const retryId = await manager.save("retry body", "task");
-							expect(fs.readFileSync(path.join(artifactsDir, `${retryId}.task.log`), "utf8")).toBe("retry body");
+							expect(await Bun.file(path.join(artifactsDir, `${retryId}.task.log`)).text()).toBe("retry body");
 							const beforeReopen = fs.readdirSync(artifactsDir).sort();
 							expect(beforeReopen).toContain(malformed.name);
 
