@@ -2433,11 +2433,14 @@ describe("human-authoritative Ultragoal stop", () => {
 		const sessionId = h.manager.getSessionId();
 		const spillEntered = Promise.withResolvers<void>();
 		const spillGate = Promise.withResolvers<void>();
-		const saveArtifact = h.manager.saveArtifact.bind(h.manager);
-		vi.spyOn(h.manager, "saveArtifact").mockImplementation(async (...args) => {
-			spillEntered.resolve();
-			await spillGate.promise;
-			return saveArtifact(...args);
+		const captureArtifactPublication = h.manager.captureArtifactPublication.bind(h.manager);
+		vi.spyOn(h.manager, "captureArtifactPublication").mockImplementation(() => {
+			const publication = captureArtifactPublication();
+			return async (content: string, toolType: string) => {
+				spillEntered.resolve();
+				await spillGate.promise;
+				return publication(content, toolType);
+			};
 		});
 		const toolResult: ToolResultMessage = {
 			role: "toolResult",

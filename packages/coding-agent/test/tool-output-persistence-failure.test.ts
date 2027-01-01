@@ -25,7 +25,10 @@ test("failed spill masks dense nested secrets, suffixes and bridged overlaps bef
 	const project = vi.spyOn(settings, "getCwd").mockReturnValue(cwd);
 	const agent = vi.spyOn(settings, "getAgentDir").mockReturnValue(path.join(cwd, "agent"));
 	const manager = SessionManager.inMemory();
-	const save = vi.spyOn(manager, "saveArtifact").mockRejectedValue(new Error("offline"));
+	const publish = vi.fn(async (_content: string, _toolType: string) => {
+		throw new Error("offline");
+	});
+	const save = vi.spyOn(manager, "captureArtifactPublication").mockImplementation(() => publish);
 	try {
 		const secrets = Array.from({ length: 600 }, (_, i) => "a".repeat(i + 1));
 		// xy is inherited at the nonterminal zxy; bcdef bridges bc and de.
@@ -45,7 +48,7 @@ test("failed spill masks dense nested secrets, suffixes and bridged overlaps bef
 			settings,
 			sessionManager: createReadonlySessionManager(manager),
 		} as AgentToolContext);
-		expect(save.mock.calls).toEqual([[text, "probe"]]);
+		expect(publish.mock.calls).toEqual([[text, "probe"]]);
 		const block = result.content[0];
 		if (block.type !== "text") throw new Error("Missing text excerpt");
 		expect(block.text).toStartWith("[REDACTED]|z[REDACTED]|[REDACTED]|[REDACTED][REDACTED]|[REDACTED]");
@@ -89,7 +92,7 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 			await fs.chmod(dir, 0o000);
 			try {
 				await expect(fs.writeFile(path.join(root, "probe"), "denied")).rejects.toMatchObject({ code: "EACCES" });
-				const save = vi.spyOn(manager, "saveArtifact");
+				const save = vi.spyOn(manager, "captureArtifactPublication");
 				try {
 					const result = await tool.execute("call", {}, abort.signal, undefined, {
 						settings: Settings.isolated({ "tools.artifactSpillThreshold": 1, "tools.maxInlineResultBytes": 1 }),
@@ -148,13 +151,14 @@ for (const [path, name, cap] of [
 					execute,
 				} as unknown as AgentTool);
 				const manager = SessionManager.inMemory();
-				const save = vi.spyOn(manager, "saveArtifact").mockImplementation(() => {
+				const publish = vi.fn((_content: string, _toolType: string) => {
 					if (pending) return deferred.promise;
 					const error = new Error("/private/session artifact://bogus");
 					if (outcome === "throw") throw error;
 					if (outcome === "reject") return Promise.reject(error);
 					return Promise.resolve(outcome === "saved" ? "real-id" : undefined);
 				});
+				const save = vi.spyOn(manager, "captureArtifactPublication").mockImplementation(() => publish);
 				const previous = process.env.GJC_PERSISTENCE_TEST_SECRET;
 				const previousLong = process.env.GJC_PERSISTENCE_LONG_SECRET;
 				const previousCross = process.env.GJC_PERSISTENCE_CROSS_SECRET;
@@ -181,12 +185,12 @@ for (const [path, name, cap] of [
 					if (block.type !== "text") throw new Error("Missing text excerpt");
 					if (outcome === "standalone" || outcome === "undefined") {
 						expect(result).toEqual(original);
-						expect(save.mock.calls.length).toBe(
+						expect(publish.mock.calls.length).toBe(
 							outcome === "standalone" ? 0 : path === "threshold and backstop" ? 2 : 1,
 						);
 						return;
 					}
-					expect(save.mock.calls).toEqual([[full, name]]);
+					expect(publish.mock.calls).toEqual([[full, name]]);
 					expect(block.text).toStartWith("<untrusted-content>\n");
 					expect(block.text).toContain("TAIL\n</untrusted-content>");
 					if (outcome === "saved") {
@@ -210,7 +214,7 @@ for (const [path, name, cap] of [
 							if (outcome === "pending-reject") deferred.reject(new Error("late artifact save rejection"));
 							else deferred.resolve("late-artifact-id");
 							await Bun.sleep(0);
-							expect(save).toHaveBeenCalledTimes(1);
+							expect(publish).toHaveBeenCalledTimes(1);
 							expect(result).toEqual(snapshot);
 							expect(result.details?.meta.truncation.artifactId).toBeUndefined();
 							expect(JSON.stringify(result)).not.toContain("late-artifact-id");
@@ -392,7 +396,8 @@ test("six of eight pending artifact saves time out, two exhaust capacity, and te
 	} as unknown as AgentTool);
 	const manager = SessionManager.inMemory();
 	const slots = Promise.withResolvers<string | undefined>();
-	const save = vi.spyOn(manager, "saveArtifact").mockImplementation(() => slots.promise);
+	const publish = vi.fn(() => slots.promise);
+	vi.spyOn(manager, "captureArtifactPublication").mockImplementation(() => publish);
 	const context = {
 		settings: Settings.isolated({
 			"tools.artifactSpillThreshold": 1,
@@ -417,7 +422,7 @@ test("six of eight pending artifact saves time out, two exhaust capacity, and te
 		expect(
 			diagnostics.filter(diagnostic => diagnostic === "save capacity exhausted; no artifact reference is available"),
 		).toHaveLength(2);
-		expect(save).toHaveBeenCalledTimes(6);
+		expect(publish).toHaveBeenCalledTimes(6);
 
 		await expectTwoTerminalPublicationsAccepted();
 
@@ -426,7 +431,7 @@ test("six of eight pending artifact saves time out, two exhaust capacity, and te
 			3_000,
 			"busy artifact caller",
 		);
-		expect(save).toHaveBeenCalledTimes(6);
+		expect(publish).toHaveBeenCalledTimes(6);
 		expect(busy.details).toMatchObject(original.details);
 		expect(busy.content[0]).toEqual(image);
 		const block = busy.content[1];
@@ -440,14 +445,14 @@ test("six of eight pending artifact saves time out, two exhaust capacity, and te
 
 		slots.resolve("late-artifact-id");
 		await Bun.sleep(0);
-		expect(save).toHaveBeenCalledTimes(6);
-		save.mockResolvedValue("recovered-id");
+		expect(publish).toHaveBeenCalledTimes(6);
+		publish.mockImplementation(async () => "recovered-id");
 		const recovered = await withTimeout(
 			tool.execute("call", {}, undefined, undefined, context),
 			3_000,
 			"recovered artifact caller",
 		);
-		expect(save.mock.calls.length).toBe(7);
+		expect(publish.mock.calls.length).toBe(7);
 		expect(recovered.details?.meta.truncation.artifactId).toBe("recovered-id");
 		const recoveredBlock = recovered.content[1];
 		if (recoveredBlock.type !== "text") throw new Error("Missing recovered excerpt");
@@ -456,7 +461,7 @@ test("six of eight pending artifact saves time out, two exhaust capacity, and te
 		slots.resolve("late-artifact-id");
 		await Bun.sleep(0);
 		await Promise.allSettled(attempts);
-		save.mockRestore();
+		vi.restoreAllMocks();
 		await manager.close();
 	}
 });
@@ -464,12 +469,13 @@ test("six of eight pending artifact saves time out, two exhaust capacity, and te
 test("eight pending async follow-up saves keep six actual saves and accept reserved terminal publication", async () => {
 	const manager = SessionManager.inMemory();
 	const slots = Promise.withResolvers<string | undefined>();
-	const save = vi.spyOn(manager, "saveArtifact").mockImplementation(() => slots.promise);
+	const publish = vi.fn(() => slots.promise);
+	vi.spyOn(manager, "captureArtifactPublication").mockImplementation(() => publish);
 	const text = "async-output ".repeat(1000);
 	const attempts = Array.from({ length: 8 }, () => formatAsyncResultForFollowUp(manager, text));
 	try {
 		await Bun.sleep(0);
-		expect(save).toHaveBeenCalledTimes(6);
+		expect(publish).toHaveBeenCalledTimes(6);
 
 		await expectTwoTerminalPublicationsAccepted();
 
@@ -479,24 +485,24 @@ test("eight pending async follow-up saves keep six actual saves and accept reser
 			expect(result).toContain("[Completion output storage unavailable; only the preview is available here.]");
 			expect(result).not.toContain("artifact://");
 		}
-		expect(save).toHaveBeenCalledTimes(6);
+		expect(publish).toHaveBeenCalledTimes(6);
 
 		slots.resolve("late-async-artifact-id");
 		await Bun.sleep(0);
-		expect(save).toHaveBeenCalledTimes(6);
-		save.mockResolvedValue("async-recovered-id");
+		expect(publish).toHaveBeenCalledTimes(6);
+		publish.mockImplementation(async () => "async-recovered-id");
 		const recovered = await withTimeout(
 			formatAsyncResultForFollowUp(manager, text),
 			3_000,
 			"recovered async follow-up formatter",
 		);
-		expect(save.mock.calls.length).toBe(7);
+		expect(publish.mock.calls.length).toBe(7);
 		expect(recovered).toContain("Saved completion output: artifact://async-recovered-id");
 	} finally {
 		slots.resolve("late-async-artifact-id");
 		await Bun.sleep(0);
 		await Promise.allSettled(attempts);
-		save.mockRestore();
+		vi.restoreAllMocks();
 		await manager.close();
 	}
 });

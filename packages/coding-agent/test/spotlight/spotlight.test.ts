@@ -904,7 +904,7 @@ describe("Spotlight tool-result integration", () => {
 		const input = Array.from({ length: 260 }, (_, i) => `row ${i} padding padding padding`).join("\n");
 		const tool = makeSearchTool("search", [{ type: "text", text: input }]);
 		const manager = SessionManager.inMemory();
-		const save = vi.spyOn(manager, "saveArtifact").mockResolvedValue("art-fixed");
+		const capture = vi.spyOn(manager, "captureArtifactPublication").mockImplementation(() => async () => "art-fixed");
 		try {
 			const defaultContext = {
 				settings: Settings.isolated(),
@@ -949,7 +949,7 @@ describe("Spotlight tool-result integration", () => {
 			expect(truncatingDisabled).not.toContain("omitted · full output");
 			expect(server.requests).toHaveLength(0);
 		} finally {
-			save.mockRestore();
+			capture.mockRestore();
 		}
 	});
 
@@ -1012,11 +1012,58 @@ describe("Spotlight tool-result integration", () => {
 		expect(server.requests).toHaveLength(0);
 	});
 
+	test("bounds a stalled Spotlight search artifact save and reports the failure", async () => {
+		const server = scoringServer();
+		const input = Array.from({ length: 200 }, (_, i) => `needle row ${i} padding padding padding`).join("\n");
+		const manager = SessionManager.inMemory();
+		const stalled = Promise.withResolvers<string | undefined>();
+		const saveArtifact = vi.spyOn(manager, "saveArtifact").mockImplementation(() => stalled.promise);
+		const captureArtifactPublication = vi
+			.spyOn(manager, "captureArtifactPublication")
+			.mockImplementation(() => () => stalled.promise);
+		const started = Date.now();
+		try {
+			const context = {
+				settings: Settings.isolated({
+					"spotlight.enabled": true,
+					"spotlight.url": server.url,
+					"spotlight.minBytes": 100,
+					"tools.artifactSpillThreshold": 100_000,
+					"tools.maxInlineResultBytes": 100_000,
+				}),
+				sessionManager: createReadonlySessionManager(manager),
+			} as unknown as AgentToolContext;
+			const result = await wrapToolWithMetaNotice(makeSearchTool("search", [{ type: "text", text: input }])).execute(
+				"stalled-spotlight-save",
+				{},
+				undefined,
+				undefined,
+				context,
+			);
+			const elapsed = Date.now() - started;
+			expect(elapsed).toBeGreaterThanOrEqual(900);
+			expect(elapsed).toBeLessThan(4_000);
+			expect(textOf(result)).toBe(
+				`${input}\n\nArtifact storage failed: save timed out after 1000ms; no artifact reference is available`,
+			);
+			expect(textOf(result)).not.toContain("artifact://");
+			expect((result.details as { meta?: { shaping?: unknown } } | undefined)?.meta?.shaping).toBeUndefined();
+			stalled.resolve("late-spotlight-artifact");
+			await Bun.sleep(0);
+			expect(saveArtifact.mock.calls.length + captureArtifactPublication.mock.calls.length).toBe(1);
+			expect(textOf(result)).not.toContain("late-spotlight-artifact");
+		} finally {
+			stalled.resolve(undefined);
+			saveArtifact.mockRestore();
+			captureArtifactPublication.mockRestore();
+		}
+	}, 10_000);
+
 	test("does not cut when the artifact cannot be saved", async () => {
 		const server = scoringServer();
 		const input = Array.from({ length: 200 }, (_, i) => `needle row ${i} padding padding padding`).join("\n");
 		const manager = SessionManager.inMemory();
-		const save = vi.spyOn(manager, "saveArtifact").mockResolvedValue(undefined);
+		const capture = vi.spyOn(manager, "captureArtifactPublication").mockImplementation(() => async () => undefined);
 		try {
 			const context = {
 				settings: Settings.isolated({
@@ -1038,7 +1085,7 @@ describe("Spotlight tool-result integration", () => {
 			expect(textOf(result)).toBe(input);
 			expect((result.details as { meta?: { shaping?: unknown } } | undefined)?.meta?.shaping).toBeUndefined();
 		} finally {
-			save.mockRestore();
+			capture.mockRestore();
 		}
 	});
 
@@ -2037,18 +2084,16 @@ describe("Spotlight security and route regressions", () => {
 	test("rejects a masked Spotlight artifact that exceeds the artifact byte cap", async () => {
 		let saveCalled = false;
 		const result = await saveMaskedSpotlightArtifact(
-			{
-				saveArtifact: async () => {
-					saveCalled = true;
-					return "saved-id";
-				},
+			async () => {
+				saveCalled = true;
+				return "saved-id";
 			},
 			"line-one\nline-two",
 			text => text.replace("line-one", "[REDACTED-EXPANDED-MARKER]"),
 			"search",
 			20,
 		);
-		expect(result).toBeUndefined();
+		expect(result).toEqual({});
 		expect(saveCalled).toBe(false);
 	});
 

@@ -12,6 +12,9 @@ import sshDescriptionBase from "../prompts/tools/ssh.md" with { type: "text" };
 import { escapePromptMetadata } from "../session/messages";
 import type { SessionArtifactPublication } from "../session/session-manager";
 import {
+	awaitBoundedArtifactOperation,
+	boundArtifactSaveDiagnostic,
+	DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS,
 	DEFAULT_MAX_BYTES,
 	streamTailUpdates,
 	TailBuffer,
@@ -210,6 +213,11 @@ function frameShrunkRemoteOutput(output: string, settings: Settings | undefined)
 	};
 }
 
+interface StoredRemoteOutput {
+	artifactId?: string;
+	failure?: string;
+}
+
 /** Store the full remote text. Never write an already-shortened excerpt.
  * The command has already finished, so a rejected reservation must not discard it.
  * Session-owned publication takes precedence over a preallocated path.
@@ -219,15 +227,26 @@ async function storeFullRemoteOutput(
 	output: string,
 	artifactPublication: SessionArtifactPublication | undefined,
 	assertOwner: () => void,
-): Promise<string | undefined> {
+): Promise<StoredRemoteOutput> {
 	if (artifactPublication) {
 		try {
 			assertOwner();
-			const artifactId = await artifactPublication(output, "ssh");
+			const timeoutMs = DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS;
+			const outcome = await awaitBoundedArtifactOperation(() => artifactPublication(output, "ssh"), "publication");
+			if (outcome.status === "timed-out") {
+				return { failure: `artifact save timed out after ${timeoutMs}ms` };
+			}
+			if (outcome.status === "busy") {
+				return { failure: "artifact save skipped: pending artifact operation limit reached" };
+			}
+			if (outcome.status === "failed") {
+				return { failure: boundArtifactSaveDiagnostic(outcome.error) };
+			}
+			if (!outcome.value) return {};
 			assertOwner();
-			return artifactId;
+			return { artifactId: outcome.value };
 		} catch {
-			return undefined;
+			return {};
 		}
 	}
 	let allocated: { id?: string; path?: string } | undefined;
@@ -241,12 +260,12 @@ async function storeFullRemoteOutput(
 	if (allocated?.path && allocated.id) {
 		try {
 			await Bun.write(allocated.path, output);
-			return allocated.id;
+			return { artifactId: allocated.id };
 		} catch {
 			// Writable-path callers keep their path-backed fallback.
 		}
 	}
-	return undefined;
+	return {};
 }
 
 function createSshArtifactPublisher(
@@ -422,11 +441,13 @@ export class SshTool implements AgentTool<typeof sshSchema, SSHToolDetails> {
 		};
 		let ownerCurrent = ownerIsCurrent();
 		let storedArtifactId = ownerCurrent ? result.artifactId : undefined;
+		let storedFailure: string | undefined;
 		if (remote && exceedsInlineCap(remote, outputSettings) && !storedArtifactId && ownerCurrent) {
 			if (hasCompleteRemoteOutput(result, remote)) {
-				storedArtifactId = await storeFullRemoteOutput(this.session, remote, artifactPublication, assertOwner);
+				const stored = await storeFullRemoteOutput(this.session, remote, artifactPublication, assertOwner);
 				ownerCurrent = ownerIsCurrent();
-				if (!ownerCurrent) storedArtifactId = undefined;
+				storedArtifactId = ownerCurrent ? stored.artifactId : undefined;
+				if (ownerCurrent) storedFailure = stored.failure;
 			}
 		}
 		const deliveredResult = ownerCurrent ? result : { ...result, artifactId: undefined };
@@ -450,19 +471,23 @@ export class SshTool implements AgentTool<typeof sshSchema, SSHToolDetails> {
 			result.artifactFailureDiagnostic && !incompleteNote
 				? `SSH streaming artifact storage failed: ${result.artifactFailureDiagnostic}`
 				: undefined;
+		const storedFailureNote = storedFailure ? `SSH output artifact storage failed: ${storedFailure}` : undefined;
 		if (result.cancelled) {
 			const message = [
 				modelText || "Command aborted",
 				storedNote.trim() || undefined,
 				incompleteNote,
 				artifactFailureNote,
+				storedFailureNote,
 			]
 				.filter((part): part is string => part !== undefined)
 				.join("\n\n");
 			throw new ToolError(message);
 		}
 
-		const outputText = modelText ?? "(no output)";
+		const outputText =
+			[modelText, storedFailureNote].filter((part): part is string => part !== undefined).join("\n\n") ||
+			"(no output)";
 		const details: SSHToolDetails = {};
 		const resultBuilder = toolResult(details).text(outputText);
 		if (framed?.shrunk && framed.truncation && storedArtifactId) {

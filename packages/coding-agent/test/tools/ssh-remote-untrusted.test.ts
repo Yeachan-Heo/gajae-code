@@ -510,6 +510,42 @@ describe("ssh remote output trust boundary", () => {
 		expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
 	});
 
+	it("ssh execute bounds a stalled pathless publisher and reports the failure", async () => {
+		const remote = overlongRemote("HEADMARKER", "TAILMARKER");
+		const started = Promise.withResolvers<void>();
+		const stalled = Promise.withResolvers<string | undefined>();
+		const publishArtifact = vi.fn(async (content: string, toolType: string) => {
+			expect(content).toBe(remote);
+			expect(toolType).toBe("ssh");
+			started.resolve();
+			return stalled.promise;
+		});
+		const allocateOutputArtifact = vi.fn(async () => ({
+			id: "ssh-path",
+			path: "/tmp/ssh-path.log",
+		}));
+		const { session } = ownerBoundSession(publishArtifact, { allocateOutputArtifact });
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async () => sshResult(remote, 0);
+		const begin = Date.now();
+		const result = await settle(
+			tool(session).execute("ssh-stalled-publisher", { host: "box", command: "cat", timeout: 1 }),
+		);
+		expect(Date.now() - begin).toBeGreaterThanOrEqual(900);
+		expect(allocateOutputArtifact).not.toHaveBeenCalled();
+		expect(publishArtifact).toHaveBeenCalledTimes(1);
+		await started.promise;
+		const text = textOf(result);
+		expect(text).toContain("SSH output artifact storage failed: artifact save timed out after 1000ms");
+		expect(text).toContain("TAILMARKER");
+		expect(text).not.toContain("artifact://");
+		expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
+		stalled.resolve("late-ssh-artifact");
+		await Bun.sleep(0);
+		expect(publishArtifact).toHaveBeenCalledTimes(1);
+		expect(textOf(result)).not.toContain("late-ssh-artifact");
+	});
+
 	it("ssh execute publishes an explicit SDK full-output fallback through the lifecycle publisher", async () => {
 		const remote = overlongRemote("HEADMARKER", "TAILMARKER");
 		const published: Array<{ content: string; toolType: string }> = [];

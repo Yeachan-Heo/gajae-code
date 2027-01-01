@@ -19,6 +19,7 @@ import { takeDiscoveryDeliveryCheck } from "../session/internal/artifact-discove
 import { maskExcerptSecrets } from "../session/internal/mask-excerpt-secrets";
 import {
 	type SessionArtifactCapability,
+	type SessionArtifactPublication,
 	type SessionEntry,
 	sessionArtifactCapability,
 } from "../session/session-manager";
@@ -1577,24 +1578,51 @@ export function spotlightShapedTruncationMeta(input: {
 	};
 }
 
+export interface SpotlightArtifactSaveResult {
+	artifactId?: string;
+	failure?: string;
+}
+
 export async function saveMaskedSpotlightArtifact(
-	capability: Pick<SessionArtifactCapability, "saveArtifact">,
+	publication: SessionArtifactPublication | undefined,
 	original: string,
 	artifactMasker: ((text: string) => string) | undefined,
 	toolName: string,
 	maxBytes = DEFAULT_ARTIFACT_MAX_BYTES,
-): Promise<string | undefined> {
+): Promise<SpotlightArtifactSaveResult> {
 	try {
 		const savedText = artifactMasker ? artifactMasker(original) : original;
 		if (artifactMasker && countNewlineCharacters(savedText) !== countNewlineCharacters(original)) {
-			return undefined;
+			return {};
 		}
 		// Never let saveArtifact truncate a masked copy while markers claim it is complete.
-		if (Buffer.byteLength(savedText, "utf-8") > maxBytes) return undefined;
-		return await capability.saveArtifact(savedText, toolName);
+		if (Buffer.byteLength(savedText, "utf-8") > maxBytes) return {};
+		if (!publication) return { failure: "no artifact reference is available" };
+		const outcome = await awaitBoundedArtifactOperation(() => publication(savedText, toolName), "tool-result");
+		if (outcome.status === "settled") return outcome.value ? { artifactId: outcome.value } : {};
+		if (outcome.status === "timed-out")
+			return {
+				failure: `save timed out after ${DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS}ms; no artifact reference is available`,
+			};
+		if (outcome.status === "busy") return { failure: "save capacity exhausted; no artifact reference is available" };
 	} catch {
-		return undefined;
+		// Do not expose private paths or other publisher errors in the result.
 	}
+	return { failure: "no artifact reference is available" };
+}
+
+function appendSpotlightArtifactFailure(result: AgentToolResult, failure: string): AgentToolResult {
+	const notice = `Artifact storage failed: ${failure}`;
+	const content = [...result.content];
+	for (let i = content.length - 1; i >= 0; i--) {
+		const block = content[i];
+		if (block?.type === "text") {
+			content[i] = { ...block, text: `${block.text}\n\n${notice}` };
+			return { ...result, content };
+		}
+	}
+	content.push({ type: "text", text: notice });
+	return { ...result, content };
 }
 
 async function shapeSearchResultWithSpotlight(args: {
@@ -1642,6 +1670,15 @@ async function shapeSearchResultWithSpotlight(args: {
 
 	const config = resolveSpotlightConfig(settings);
 	if (!config) return result;
+	const capability = sessionArtifactCapability(context?.sessionManager);
+	let spotlightPublication: SessionArtifactPublication | undefined;
+	if (capability) {
+		try {
+			spotlightPublication = capability.captureArtifactPublication();
+		} catch {
+			spotlightPublication = undefined;
+		}
+	}
 	const scorer = await createSpotlightScorer(settings, config, args.secretSnapshot);
 	if (!scorer) return result;
 
@@ -1659,8 +1696,8 @@ async function shapeSearchResultWithSpotlight(args: {
 		redact: artifactMasker,
 	});
 
-	const capability = sessionArtifactCapability(context?.sessionManager);
 	const existingArtifactId = existingMeta?.truncation?.artifactId;
+	let spotlightSaveFailure: string | undefined;
 	const shaped = await shapeSpotlightResult({
 		text: sourceText,
 		baselineText: baselineVisibleText,
@@ -1676,11 +1713,22 @@ async function shapeSearchResultWithSpotlight(args: {
 			// publish a fresh masked copy and name that artifact in the markers.
 			existingId: artifactMasker ? undefined : existingArtifactId,
 			save: capability
-				? original => saveMaskedSpotlightArtifact(capability, original, artifactMasker, toolName)
+				? async original => {
+						const saved = await saveMaskedSpotlightArtifact(
+							spotlightPublication,
+							original,
+							artifactMasker,
+							toolName,
+						);
+						if (saved.failure) spotlightSaveFailure = saved.failure;
+						return saved.artifactId;
+					}
 				: undefined,
 		},
 	});
-	if (!shaped) return result;
+	if (!shaped) {
+		return spotlightSaveFailure ? appendSpotlightArtifactFailure(result, spotlightSaveFailure) : result;
+	}
 
 	const truncation = spotlightShapedTruncationMeta({
 		artifactId: shaped.meta.artifactId,

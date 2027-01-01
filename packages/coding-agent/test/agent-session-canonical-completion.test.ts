@@ -295,10 +295,10 @@ describe("AgentSession canonical completion", () => {
 		const { agent, manager, session } = await setup({ spill: true, onAuthRemoval: () => removed.push("removed") });
 		const spillGate = Promise.withResolvers<void>();
 		const spillEntered = Promise.withResolvers<void>();
-		vi.spyOn(manager, "saveArtifact").mockImplementation(async () => {
+		vi.spyOn(manager, "captureArtifactPublication").mockImplementation(() => async () => {
 			spillEntered.resolve();
 			await spillGate.promise;
-			return { uri: "artifact://1", bytes: 4, sha256: "0".repeat(64) } as never;
+			return "artifact-1";
 		});
 		const toolResult: ToolResultMessage = {
 			role: "toolResult",
@@ -475,10 +475,10 @@ describe("AgentSession canonical completion", () => {
 		const { agent, manager, session } = await setup({ spill: true, streamFn: mock.stream, tools: [tool] });
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		vi.spyOn(manager, "saveArtifact").mockImplementation(async () => {
+		vi.spyOn(manager, "captureArtifactPublication").mockImplementation(() => async () => {
 			entered.resolve();
 			await release.promise;
-			return { uri: "artifact://1", bytes: 4, sha256: "0".repeat(64) } as never;
+			return "artifact-1";
 		});
 		let injected = false;
 		agent.subscribe(event => {

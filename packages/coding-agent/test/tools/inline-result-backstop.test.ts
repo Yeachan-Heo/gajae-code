@@ -34,10 +34,11 @@ function makeTool(name: string, result: AgentToolResult): AgentTool {
 
 function makeContext(settings: Settings, saved: Array<{ content: string; toolType: string }>): AgentToolContext {
 	const manager = SessionManager.inMemory();
-	vi.spyOn(manager, "saveArtifact").mockImplementation(async (content: string, toolType: string) => {
+	const publish = async (content: string, toolType: string) => {
 		saved.push({ content, toolType });
 		return `art-${saved.length}`;
-	});
+	};
+	vi.spyOn(manager, "captureArtifactPublication").mockImplementation(() => publish);
 	return {
 		settings,
 		sessionManager: createReadonlySessionManager(manager),

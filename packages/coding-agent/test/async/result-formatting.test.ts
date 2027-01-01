@@ -32,25 +32,29 @@ describe("async completion result formatting", () => {
 
 	test("keeps the inline boundary and denied previews free of storage calls", async () => {
 		const sessionManager = createManager();
-		const save = vi.spyOn(sessionManager, "saveArtifact");
+		const capture = vi.spyOn(sessionManager, "captureArtifactPublication");
 		const inline = "i".repeat(12_000);
 		expect(await formatAsyncResultForFollowUp(sessionManager, inline)).toBe(inline);
 		const denied = await formatAsyncResultForFollowUp(sessionManager, "d".repeat(12_001), false);
 		expect(denied).toBe(
 			`${"d".repeat(4_000)}\n\n[Output truncated. Showing first ${(4_000).toLocaleString()} characters.]`,
 		);
-		expect(save).not.toHaveBeenCalled();
+		expect(capture).not.toHaveBeenCalled();
 	});
 
 	for (const refusal of ["unavailable", "refused"] as const) {
 		test(`preserves a bounded truthful preview when storage is ${refusal}`, async () => {
 			const sessionManager = createManager();
-			const save = vi.spyOn(sessionManager, "saveArtifact");
-			if (refusal === "unavailable") save.mockResolvedValue(undefined);
-			else save.mockRejectedValue(new Error("private storage failure /secret/path"));
+			const publish =
+				refusal === "unavailable"
+					? vi.fn(async (_content: string, _toolType: string) => undefined)
+					: vi.fn(async (_content: string, _toolType: string) => {
+							throw new Error("private storage failure /secret/path");
+						});
+			vi.spyOn(sessionManager, "captureArtifactPublication").mockImplementation(() => publish);
 			const result = "p".repeat(12_001);
 			const formatted = await formatAsyncResultForFollowUp(sessionManager, result);
-			expect(save).toHaveBeenCalledWith(result, "async");
+			expect(publish).toHaveBeenCalledWith(result, "async");
 			expect(formatted).toStartWith("p".repeat(4_000));
 			expect(formatted).toContain("storage unavailable");
 			expect(formatted.length).toBeLessThan(4_300);
@@ -62,7 +66,9 @@ describe("async completion result formatting", () => {
 
 	test("keeps the completion preview when storage diagnostics also fail", async () => {
 		const sessionManager = createManager();
-		vi.spyOn(sessionManager, "saveArtifact").mockRejectedValue(new Error("storage refusal"));
+		vi.spyOn(sessionManager, "captureArtifactPublication").mockImplementation(() => async () => {
+			throw new Error("storage refusal");
+		});
 		vi.spyOn(logger, "warn").mockImplementation(() => {
 			throw new Error("diagnostic failure");
 		});
@@ -105,10 +111,11 @@ describe("async completion result formatting", () => {
 		const saveStarted = Promise.withResolvers<void>();
 		const saveGate = Promise.withResolvers<string | undefined>();
 		const secretError = "private delayed storage refusal /secret/path";
-		const save = vi.spyOn(sessionManager, "saveArtifact").mockImplementation(() => {
+		const publish = vi.fn((_content: string, _toolType: string) => {
 			saveStarted.resolve();
 			return saveGate.promise;
 		});
+		vi.spyOn(sessionManager, "captureArtifactPublication").mockImplementation(() => publish);
 		const callbackOrder: string[] = [];
 		const delivered: { jobId: string; formatted: string }[] = [];
 		const longResult = "L".repeat(12_001);
@@ -122,7 +129,7 @@ describe("async completion result formatting", () => {
 		try {
 			const longJobId = jobManager.register("bash", "long output", async () => longResult);
 			await saveStarted.promise;
-			expect(save).toHaveBeenCalledWith(longResult, "async");
+			expect(publish).toHaveBeenCalledWith(longResult, "async");
 			expect(callbackOrder).toEqual([longJobId]);
 			expect(delivered).toEqual([]);
 
@@ -151,14 +158,14 @@ describe("async completion result formatting", () => {
 			expect(longDelivery.formatted).not.toContain(secretError);
 			expect(longDelivery.formatted).not.toContain("/secret/path");
 			expect(shortDelivery).toEqual({ jobId: shortJobId, formatted: shortResult });
-			expect(save.mock.calls).toEqual([[longResult, "async"]]);
+			expect(publish.mock.calls).toEqual([[longResult, "async"]]);
 
 			// Reject only after both deliveries settled: no stale reference or retry may appear.
 			saveGate.reject(new Error(secretError));
 			await Bun.sleep(0);
 			expect(callbackOrder).toEqual([longJobId, shortJobId]);
 			expect(delivered).toEqual([longDelivery, shortDelivery]);
-			expect(save.mock.calls).toEqual([[longResult, "async"]]);
+			expect(publish.mock.calls).toEqual([[longResult, "async"]]);
 			expect(jobManager.getDeliveryState()).toMatchObject({ queued: 0, deadLettered: 0 });
 		} finally {
 			saveGate.resolve(undefined);
