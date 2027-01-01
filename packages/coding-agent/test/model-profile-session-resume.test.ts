@@ -4307,6 +4307,55 @@ describe("session-owned model profile state", () => {
 		}
 	});
 
+	it("rebases image tool reconciliation after an internal active-set change during prompt rebuild", async () => {
+		const settings = isolatedSettings();
+		settings.setModelRole("image", "anthropic/claude-opus-5-6");
+		const readTool: AgentTool = {
+			name: "read",
+			label: "Read",
+			description: "Read tool",
+			parameters: z.object({ value: z.string() }),
+			strict: true,
+			async execute() {
+				return { content: [{ type: "text", text: "read executed" }] };
+			},
+		};
+		const toolRegistry = new Map<string, AgentTool>([["read", readTool]]);
+		const manager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "image-reconcile-rebase"));
+		const reconcileRebuildStarted = Promise.withResolvers<void>();
+		const reconcileRebuildReleased = Promise.withResolvers<void>();
+		let imageRebuilds = 0;
+		const session = new AgentSession({
+			agent: new Agent({
+				initialState: { model: resolveModel("claude-sonnet-4-5"), systemPrompt: ["Test"], tools: [], messages: [] },
+			}),
+			sessionManager: manager,
+			settings,
+			modelRegistry,
+			toolRegistry,
+			rebuildSystemPrompt: async toolNames => {
+				if (toolNames.includes("generate_image") && ++imageRebuilds === 1) {
+					reconcileRebuildStarted.resolve();
+					await reconcileRebuildReleased.promise;
+				}
+				return { systemPrompt: [`tools:${toolNames.join(",")}`] };
+			},
+		});
+		try {
+			const reconciliation = session.syncEagerDelegation();
+			await reconcileRebuildStarted.promise;
+			await session.setActiveToolsByName(["read"], { explicit: false, persistMCPSelection: false });
+			expect(session.getActiveToolNames()).toEqual(["read"]);
+			reconcileRebuildReleased.resolve();
+			await reconciliation;
+			expect(session.getActiveToolNames()).toEqual(["read", "generate_image"]);
+			expect(session.getAllToolNames()).toContain("generate_image");
+		} finally {
+			await session.dispose();
+			await settings.close();
+		}
+	});
+
 	it("forwards session-owned IMAGE role overrides to custom tool consumers and the selector baseline", async () => {
 		const profileName = "image-probe-session";
 		const modelsFile = path.join(tempDir.path(), "models-image-probe.yml");

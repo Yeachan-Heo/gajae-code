@@ -33929,7 +33929,8 @@ export class AgentSession {
 		try {
 			while (true) {
 				const ownedRegisteredImageTool =
-					this.#ownedImageGenTool && this.#toolRegistry.get(this.#ownedImageGenTool.name) === this.#ownedImageGenTool
+					this.#ownedImageGenTool &&
+					this.#toolRegistry.get(this.#ownedImageGenTool.name) === this.#ownedImageGenTool
 						? this.#ownedImageGenTool
 						: undefined;
 				const activeToolNames = this.getActiveToolNames();

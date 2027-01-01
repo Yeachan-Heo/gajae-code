@@ -82,7 +82,7 @@ import {
 	validateModelProfileOwnershipMarker,
 } from "../config/model-profile-ownership";
 import * as ps from "../config/model-profile-session-state";
-import { normalizeModelSelectorValue } from "../config/model-selector-value";
+import { type ModelSelectorValue, normalizeModelSelectorValue } from "../config/model-selector-value";
 import { EDIT_SNAPSHOT_EXTERNALIZED_NOTICE, editSnapshotReceipt } from "../edit/renderer";
 import type { TtsrInjectionRecord } from "../export/ttsr";
 import {
@@ -4145,10 +4145,16 @@ function projectSessionContext(
 		if (stagedEntries.length === 0) return false;
 		const overrides = staged.state.roleOverrides;
 		const previousOverrides = staged.previousState.roleOverrides;
-		const candidates = [
-			{ path: "modelRoles" as const, value: overrides.modelRoles[role] },
-			{ path: "agentModelOverrides" as const, value: overrides.agentModelOverrides[role] },
-		].filter(candidate => candidate.value !== undefined && candidate.value !== null);
+		const candidates: Array<{
+			path: "modelRoles" | "agentModelOverrides";
+			value: ModelSelectorValue;
+		}> = [];
+		const modelRoleValue = overrides.modelRoles[role];
+		if (modelRoleValue !== undefined && modelRoleValue !== null)
+			candidates.push({ path: "modelRoles", value: modelRoleValue });
+		const agentRoleValue = overrides.agentModelOverrides[role];
+		if (agentRoleValue !== undefined && agentRoleValue !== null)
+			candidates.push({ path: "agentModelOverrides", value: agentRoleValue });
 		if (candidates.length === 0) return false;
 		return candidates.every(
 			candidate =>
