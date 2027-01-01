@@ -13,7 +13,6 @@ import { escapePromptMetadata } from "../session/messages";
 import type { SessionArtifactPublication } from "../session/session-manager";
 import {
 	awaitBoundedArtifactOperation,
-	boundArtifactSaveDiagnostic,
 	DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS,
 	DEFAULT_MAX_BYTES,
 	streamTailUpdates,
@@ -234,19 +233,19 @@ async function storeFullRemoteOutput(
 			const timeoutMs = DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS;
 			const outcome = await awaitBoundedArtifactOperation(() => artifactPublication(output, "ssh"), "publication");
 			if (outcome.status === "timed-out") {
-				return { failure: `artifact save timed out after ${timeoutMs}ms` };
+				return { failure: `save timed out after ${timeoutMs}ms; no artifact reference is available` };
 			}
 			if (outcome.status === "busy") {
-				return { failure: "artifact save skipped: pending artifact operation limit reached" };
+				return { failure: "save capacity exhausted; no artifact reference is available" };
 			}
 			if (outcome.status === "failed") {
-				return { failure: boundArtifactSaveDiagnostic(outcome.error) };
+				return { failure: "no artifact reference is available" };
 			}
 			if (!outcome.value) return {};
 			assertOwner();
 			return { artifactId: outcome.value };
 		} catch {
-			return {};
+			return { failure: "no artifact reference is available" };
 		}
 	}
 	let allocated: { id?: string; path?: string } | undefined;
@@ -496,7 +495,14 @@ export class SshTool implements AgentTool<typeof sshSchema, SSHToolDetails> {
 				artifactId: storedArtifactId,
 			});
 		} else {
-			resultBuilder.truncationFromSummary(deliveredResult, { direction: "tail" });
+			const metadataSummary =
+				storedFailure && !deliveredResult.artifactFailureDiagnostic
+					? { ...deliveredResult, artifactFailureDiagnostic: storedFailure }
+					: deliveredResult;
+			resultBuilder.truncationFromSummary(metadataSummary, {
+				direction: "tail",
+				...(storedFailure ? { artifactFailureNoticeOwner: "body" as const } : {}),
+			});
 		}
 
 		if (result.exitCode !== 0 && result.exitCode !== undefined) {

@@ -1018,9 +1018,11 @@ describe("Spotlight tool-result integration", () => {
 		const manager = SessionManager.inMemory();
 		const stalled = Promise.withResolvers<string | undefined>();
 		const saveArtifact = vi.spyOn(manager, "saveArtifact").mockImplementation(() => stalled.promise);
-		const captureArtifactPublication = vi
-			.spyOn(manager, "captureArtifactPublication")
-			.mockImplementation(() => () => stalled.promise);
+		let capturedBeforeScorerRequest = false;
+		const captureArtifactPublication = vi.spyOn(manager, "captureArtifactPublication").mockImplementation(() => {
+			capturedBeforeScorerRequest = server.requests.length === 0;
+			return () => stalled.promise;
+		});
 		const started = Date.now();
 		try {
 			const context = {
@@ -1043,6 +1045,8 @@ describe("Spotlight tool-result integration", () => {
 			const elapsed = Date.now() - started;
 			expect(elapsed).toBeGreaterThanOrEqual(900);
 			expect(elapsed).toBeLessThan(4_000);
+			expect(capturedBeforeScorerRequest).toBe(true);
+			expect(server.requests.length).toBeGreaterThan(0);
 			expect(textOf(result)).toBe(
 				`${input}\n\nArtifact storage failed: save timed out after 1000ms; no artifact reference is available`,
 			);

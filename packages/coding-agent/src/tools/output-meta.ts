@@ -412,8 +412,7 @@ export class OutputMetaBuilder {
 		// can also supply ownership for notices added after the sink dump.
 		const bodyOwnsFailure =
 			artifactFailureDiagnostic !== undefined &&
-			(artifactFailureNoticeOwner === "body" ||
-				hasBashArtifactFailureNotice(summary.output, artifactFailureDiagnostic));
+			(artifactFailureNoticeOwner === "body" || hasArtifactFailureNotice(summary.output, artifactFailureDiagnostic));
 		const failureOwner = bodyOwnsFailure ? { artifactFailureNoticeOwner: "body" as const } : {};
 		const bodyHasArtifact =
 			summary.artifactId !== undefined && summary.output.includes(`artifact://${summary.artifactId}`);
@@ -1315,6 +1314,16 @@ export function hasBashArtifactFailureNotice(text: string, diagnostic: string | 
 	);
 }
 
+function hasArtifactFailureNotice(text: string, diagnostic: string | undefined): boolean {
+	if (!diagnostic) return false;
+	const normalized = diagnostic.replace(/^(?:failed|unavailable):\s*/u, "");
+	return (
+		hasBashArtifactFailureNotice(text, diagnostic) ||
+		text.includes(`SSH output artifact storage failed: ${normalized}`) ||
+		text.includes(`Artifact storage failed: ${normalized}`)
+	);
+}
+
 // Without an ID, preserve the storage failure and mask secrets before truncating.
 function inlineExcerpt(
 	result: AgentToolResult,
@@ -1408,7 +1417,7 @@ function inlineExcerpt(
 	// A second truncation can drop a notice that was originally in the body.
 	const artifactFailureNoticeOwnerProp =
 		priorTruncation?.artifactFailureNoticeOwner === "body" &&
-		hasBashArtifactFailureNotice(truncated.content, priorArtifactFailureDiagnostic)
+		hasArtifactFailureNotice(truncated.content, priorArtifactFailureDiagnostic)
 			? { artifactFailureNoticeOwner: "body" as const }
 			: {};
 

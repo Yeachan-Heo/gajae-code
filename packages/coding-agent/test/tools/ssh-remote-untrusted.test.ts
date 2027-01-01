@@ -4,8 +4,16 @@ import fc from "fast-check";
 import type { SSHHost } from "../../src/capability/ssh";
 import { Settings } from "../../src/config/settings";
 import type { ToolSession } from "../../src/sdk";
-import { createReadonlySessionManager, SessionManager } from "../../src/session/session-manager";
-import { OutputSink } from "../../src/session/streaming-output";
+import {
+	createReadonlySessionManager,
+	type SessionArtifactPublication,
+	SessionManager,
+} from "../../src/session/session-manager";
+import {
+	awaitBoundedArtifactOperation,
+	MAX_PENDING_ARTIFACT_OPERATIONS,
+	OutputSink,
+} from "../../src/session/streaming-output";
 import * as connectionManager from "../../src/ssh/connection-manager";
 import type { SSHResult } from "../../src/ssh/ssh-executor";
 import * as sshExecutor from "../../src/ssh/ssh-executor";
@@ -271,7 +279,9 @@ describe("ssh remote output trust boundary", () => {
 			stubRemote(output, 0);
 		}
 		const manager = SessionManager.inMemory();
-		const saveArtifact = vi.spyOn(manager, "saveArtifact").mockImplementation(async () => "art-ssh");
+		const capturePublication = vi
+			.spyOn(manager, "captureArtifactPublication")
+			.mockImplementation(() => (async () => "art-ssh") as SessionArtifactPublication);
 		const context = {
 			settings: Settings.isolated(overrides),
 			sessionManager: createReadonlySessionManager(manager),
@@ -282,7 +292,7 @@ describe("ssh remote output trust boundary", () => {
 				wrapped.execute("ssh-trunc", { host: "box", command: "cat", timeout: 1 }, undefined, undefined, context),
 			);
 		} finally {
-			saveArtifact.mockRestore();
+			capturePublication.mockRestore();
 		}
 	}
 
@@ -536,14 +546,122 @@ describe("ssh remote output trust boundary", () => {
 		expect(publishArtifact).toHaveBeenCalledTimes(1);
 		await started.promise;
 		const text = textOf(result);
-		expect(text).toContain("SSH output artifact storage failed: artifact save timed out after 1000ms");
+		expect(text).toContain(
+			"SSH output artifact storage failed: save timed out after 1000ms; no artifact reference is available",
+		);
 		expect(text).toContain("TAILMARKER");
 		expect(text).not.toContain("artifact://");
 		expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
-		stalled.resolve("late-ssh-artifact");
-		await Bun.sleep(0);
-		expect(publishArtifact).toHaveBeenCalledTimes(1);
-		expect(textOf(result)).not.toContain("late-ssh-artifact");
+		expect(result.details?.meta?.truncation?.artifactFailureDiagnostic).toBe(
+			"save timed out after 1000ms; no artifact reference is available",
+		);
+		try {
+			stalled.resolve("late-ssh-artifact");
+			await Bun.sleep(0);
+			expect(publishArtifact).toHaveBeenCalledTimes(1);
+			expect(textOf(result)).not.toContain("late-ssh-artifact");
+		} finally {
+			stalled.resolve("late-ssh-artifact");
+		}
+	});
+
+	it("wrapped ssh execute does not retry a failed pathless publication", async () => {
+		const remote = overlongRemote("HEADMARKER", "TAILMARKER");
+		const settings = Settings.isolated({ "tools.artifactHeadBytes": 0 });
+		const cases = [
+			{
+				name: "stalled",
+				expected:
+					"SSH output artifact storage failed: save timed out after 1000ms; no artifact reference is available",
+				diagnostic: "save timed out after 1000ms; no artifact reference is available",
+				calls: 1,
+				minimumMs: 900,
+			},
+			{
+				name: "busy",
+				expected: "SSH output artifact storage failed: save capacity exhausted; no artifact reference is available",
+				diagnostic: "save capacity exhausted; no artifact reference is available",
+				calls: 0,
+				minimumMs: 0,
+			},
+			{
+				name: "rejected",
+				expected: "SSH output artifact storage failed: no artifact reference is available",
+				diagnostic: "no artifact reference is available",
+				calls: 1,
+				minimumMs: 0,
+			},
+		] as const;
+
+		for (const scenario of cases) {
+			const started = Promise.withResolvers<void>();
+			const stalled = Promise.withResolvers<string | undefined>();
+			const publishArtifact = vi.fn(async (content: string, toolType: string) => {
+				expect(content).toBe(remote);
+				expect(toolType).toBe("ssh");
+				started.resolve();
+				if (scenario.name === "stalled") return stalled.promise;
+				if (scenario.name === "rejected") throw new Error("/private/session artifact://bogus");
+				return "unexpected-busy-publication";
+			});
+			const { session } = ownerBoundSession(publishArtifact, { settings });
+			ensureHostInfoImpl = async () => linuxHostInfo();
+			executeSSHImpl = async () => sshResult(remote, 0);
+			const manager = SessionManager.inMemory();
+			const managerPublish = vi.fn(async () => "wrapper-retry-artifact");
+			const managerCapture = vi
+				.spyOn(manager, "captureArtifactPublication")
+				.mockImplementation(() => managerPublish as unknown as SessionArtifactPublication);
+			const releases: Array<() => void> = [];
+			try {
+				if (scenario.name === "busy") {
+					for (let index = 0; index < MAX_PENDING_ARTIFACT_OPERATIONS; index++) {
+						const gate = Promise.withResolvers<string>();
+						releases.push(() => gate.resolve("held-publication"));
+						void awaitBoundedArtifactOperation(() => gate.promise, "publication");
+					}
+				}
+				const wrapped = wrapToolWithMetaNotice(tool(session));
+				const begin = Date.now();
+				const result = await settle(
+					wrapped.execute(
+						`ssh-wrap-${scenario.name}`,
+						{ host: "box", command: "cat", timeout: 1 },
+						undefined,
+						undefined,
+						{ settings, sessionManager: createReadonlySessionManager(manager) } as AgentToolContext,
+					),
+				);
+				const elapsed = Date.now() - begin;
+				expect(elapsed).toBeGreaterThanOrEqual(scenario.minimumMs);
+				expect(publishArtifact).toHaveBeenCalledTimes(scenario.calls);
+				if (scenario.calls > 0) await started.promise;
+				expect(managerCapture).not.toHaveBeenCalled();
+				expect(managerPublish).not.toHaveBeenCalled();
+				const text = textOf(result);
+				expect(text).toContain(scenario.expected);
+				expect(text).toContain("TAILMARKER");
+				expect(text).not.toContain("artifact://");
+				expect(text).not.toContain("wrapper-retry-artifact");
+				expect(text).not.toContain("/private/session");
+				expect(text.match(/SSH output artifact storage failed:/g) ?? []).toHaveLength(1);
+				expect(text).not.toContain(`Artifact storage failed: ${scenario.diagnostic}`);
+				expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
+				expect(result.details?.meta?.truncation?.artifactFailureDiagnostic).toBe(scenario.diagnostic);
+				if (scenario.name === "stalled") {
+					stalled.resolve("late-ssh-artifact");
+					await Bun.sleep(0);
+					expect(publishArtifact).toHaveBeenCalledTimes(1);
+					expect(textOf(result)).not.toContain("late-ssh-artifact");
+				}
+			} finally {
+				stalled.resolve("late-ssh-artifact");
+				for (const release of releases) release();
+				await Bun.sleep(1);
+				managerCapture.mockRestore();
+				await manager.close();
+			}
+		}
 	});
 
 	it("ssh execute publishes an explicit SDK full-output fallback through the lifecycle publisher", async () => {
@@ -694,7 +812,7 @@ describe("ssh remote output trust boundary", () => {
 		};
 
 		const manager = SessionManager.inMemory();
-		const saveArtifact = vi.spyOn(manager, "saveArtifact");
+		const capturePublication = vi.spyOn(manager, "captureArtifactPublication");
 		const wrapped = wrapToolWithMetaNotice(tool(session));
 		try {
 			const result = await settle(
@@ -705,11 +823,11 @@ describe("ssh remote output trust boundary", () => {
 			);
 			expect(published).toEqual([{ content: remote, toolType: "ssh" }]);
 			expect(result.details?.meta?.truncation?.artifactId).toBe("ssh-raw");
-			expect(saveArtifact).not.toHaveBeenCalled();
+			expect(capturePublication).not.toHaveBeenCalled();
 			expect(textOf(result)).toContain("TAILMARKER");
 			expect(textOf(result)).not.toContain("HEADMARKER");
 		} finally {
-			saveArtifact.mockRestore();
+			capturePublication.mockRestore();
 		}
 	});
 
