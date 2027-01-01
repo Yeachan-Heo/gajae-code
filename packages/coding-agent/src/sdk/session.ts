@@ -132,7 +132,12 @@ import { initializeWithSettings, releaseSettingsScope } from "../discovery";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../discovery/helpers";
 import { TtsrManager } from "../export/ttsr";
 import type { CustomCommandsLoadResult, LoadedCustomCommand } from "../extensibility/custom-commands";
-import type { CustomTool, CustomToolContext, CustomToolSessionEvent } from "../extensibility/custom-tools/types";
+import {
+	CUSTOM_TOOL_SOURCE,
+	type CustomTool,
+	type CustomToolContext,
+	type CustomToolSessionEvent,
+} from "../extensibility/custom-tools/types";
 import { CustomToolAdapter } from "../extensibility/custom-tools/wrapper";
 import {
 	createCustomToolSettings,
@@ -1134,6 +1139,9 @@ function createCustomToolContext(
 		get credentialSessionId() {
 			return ctx.credentialSessionId;
 		},
+		get canonicalSessionId() {
+			return ctx.canonicalSessionId ?? ctx.sessionManager.getSessionId();
+		},
 		model: ctx.model,
 		isIdle: ctx.isIdle,
 		hasQueuedMessages: ctx.hasPendingMessages,
@@ -1160,7 +1168,10 @@ function customToolToDefinition(
 	tool: CustomTool,
 	getModelRole?: (role: string) => ModelSelectorValue | undefined,
 ): ToolDefinition {
-	const definition: ToolDefinition & { [TOOL_DEFINITION_MARKER]: true } = {
+	const definition: ToolDefinition & {
+		[TOOL_DEFINITION_MARKER]: true;
+		[CUSTOM_TOOL_SOURCE]: CustomTool;
+	} = {
 		name: tool.name,
 		label: tool.label,
 		description: tool.description,
@@ -1188,6 +1199,7 @@ function customToolToDefinition(
 				}
 			: undefined,
 		[TOOL_DEFINITION_MARKER]: true,
+		[CUSTOM_TOOL_SOURCE]: tool,
 	};
 	return definition;
 }
@@ -4841,9 +4853,12 @@ async function createRegisteredSession(
 			  }
 			| undefined;
 
-		// Add image tools when an image role model is configured.
+		// Add image tools when an image role model is configured. A confined session
+		// does not receive this unaudited external-provider tool.
 		const { getImageGenTools } = await import("../tools/image-gen");
-		const imageGenTools = await logger.time("getImageGenTools", () => getImageGenTools(modelRegistry, settings));
+		const imageGenTools = sessionManager.isFilesystemConfined()
+			? []
+			: await logger.time("getImageGenTools", () => getImageGenTools(modelRegistry, settings));
 		if (imageGenTools.length > 0) {
 			customTools.push(...(imageGenTools as unknown as CustomTool[]));
 		}
@@ -6792,6 +6807,7 @@ async function createRegisteredSession(
 				},
 				settings,
 				() => session?.credentialSessionId ?? credentialSessionId,
+				() => session?.sessionId ?? sessionManager.getSessionId(),
 			);
 		}
 
@@ -6813,6 +6829,9 @@ async function createRegisteredSession(
 			modelRegistry,
 			get credentialSessionId() {
 				return session.credentialSessionId;
+			},
+			get canonicalSessionId() {
+				return session?.sessionId ?? sessionManager.getSessionId();
 			},
 			model: agent.state.model,
 			isIdle: () => !session.isStreaming,
@@ -6844,6 +6863,9 @@ async function createRegisteredSession(
 				modelRegistry,
 				get credentialSessionId() {
 					return session?.credentialSessionId ?? credentialSessionId;
+				},
+				get canonicalSessionId() {
+					return session?.sessionId ?? sessionManager.getSessionId();
 				},
 				model: agent?.state.model,
 				isIdle: () => !session?.isStreaming,

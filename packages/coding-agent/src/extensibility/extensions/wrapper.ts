@@ -74,6 +74,10 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 	) {
 		return this.registeredTool.definition.execute(toolCallId, params, signal, onUpdate, this.runner.createContext());
 	}
+
+	getDefinition() {
+		return this.registeredTool.definition;
+	}
 }
 
 /**

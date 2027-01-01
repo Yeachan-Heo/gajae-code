@@ -448,7 +448,7 @@ import type { PythonResult } from "../eval/py/executor";
 import { type BashArtifactSaveResult, type BashResult, executeBash as executeBashCommand } from "../exec/bash-executor";
 import type { TtsrInjectionRecord, TtsrManager, TtsrMatchContext } from "../export/ttsr";
 import type { LoadedCustomCommand } from "../extensibility/custom-commands";
-import type { CustomTool, CustomToolContext } from "../extensibility/custom-tools/types";
+import { CUSTOM_TOOL_SOURCE, type CustomTool, type CustomToolContext } from "../extensibility/custom-tools/types";
 import { CustomToolAdapter } from "../extensibility/custom-tools/wrapper";
 import type {
 	ExtensionCommandContext,
@@ -476,8 +476,9 @@ import {
 	type ContextUsage,
 	createCustomToolSettings,
 	type ExtensionTranscriptEntry,
+	type ToolDefinition,
 } from "../extensibility/extensions/types";
-import { ExtensionToolWrapper } from "../extensibility/extensions/wrapper";
+import { ExtensionToolWrapper, RegisteredToolAdapter } from "../extensibility/extensions/wrapper";
 import {
 	type LoadedSubskillActivation,
 	resolveSubskillActivationForSkillInvocation,
@@ -721,6 +722,7 @@ import type { CheckpointState } from "../tools/checkpoint";
 import type { ConfineNetworkMode } from "../tools/confine-sandbox";
 import { type CredentialBoundary, createHostedChildCredentialBoundary } from "../tools/credential-boundary";
 import { githubPermissionIntent } from "../tools/github-side-effect";
+import { getImageGenToolsWithRegistry, imageGenTool } from "../tools/image-gen";
 import { outputMeta, spotlightShapedTruncationMeta, wrapToolWithMetaNotice } from "../tools/output-meta";
 import {
 	normalizeLocalScheme,
@@ -6028,6 +6030,8 @@ export class AgentSession {
 	#constructorMCPToolSelection: string[] | undefined;
 	#constructorDiscoveredBuiltinToolSelection: string[] | undefined;
 	#explicitEmptyToolSelection = false;
+	/** Identity of the built-in image adapter this session registered; caller tools can share its name. */
+	#ownedImageGenTool: AgentTool | undefined;
 	#recoveryHydrationContext: RecoveryHydrationContext | undefined;
 	#memoryGuardClaimsLease: MemoryGuardClaimsLease | undefined;
 
@@ -19571,14 +19575,15 @@ export class AgentSession {
 
 	/**
 	 * Run each tool call of a confined session with its WorkspaceConfinement
-	 * active, so path helpers and file I/O enforce the session root. A built-in
-	 * outside CONFINED_SESSION_TOOL_NAMES is refused here, however it reached the
-	 * registry: registration filters built-ins once, and later reloads must not
-	 * be the only line of defense.
+	 * active, so path helpers and file I/O enforce the session root. A tool
+	 * outside CONFINED_SESSION_TOOL_NAMES is refused here when it is a built-in
+	 * or a session-only custom tool (such as the image adapter), however it
+	 * reached the registry: registration filters once, and later reloads must
+	 * not be the only line of defense.
 	 */
-	#wrapToolForWorkspaceConfine<T extends AgentTool>(tool: T, builtin: boolean): T {
+	#wrapToolForWorkspaceConfine<T extends AgentTool>(tool: T, builtin: boolean, sessionOnlyCustom = false): T {
 		if (!this.sessionManager.isFilesystemConfined()) return tool;
-		const withheld = builtin && !CONFINED_SESSION_TOOL_NAMES.has(tool.name);
+		const withheld = !CONFINED_SESSION_TOOL_NAMES.has(tool.name) && (builtin || sessionOnlyCustom);
 		return new Proxy(tool, {
 			get: (target, prop) => {
 				if (prop !== "execute") return Reflect.get(target, prop, target);
@@ -19697,6 +19702,7 @@ export class AgentSession {
 		wrappersByVersion?.clear();
 		const innerTool = tool instanceof ExtensionToolWrapper ? tool.getInnerTool() : tool;
 		const builtinProvenance = this.#builtinToolIdentities.has(tool);
+		const sessionOnlyCustom = !builtinProvenance && this.#isFactoryImageGenTool(innerTool);
 		const guarded = this.#wrapToolForWorkspaceConfine(
 			this.#wrapToolForCwdTransitionFence(
 				this.#wrapToolForWorkflowMutationGuard(
@@ -19714,6 +19720,7 @@ export class AgentSession {
 				),
 			),
 			builtinProvenance,
+			sessionOnlyCustom,
 		);
 		const extensionWrapped = (
 			this.#extensionRunner ? new ExtensionToolWrapper(guarded, this.#extensionRunner) : guarded
@@ -20301,6 +20308,7 @@ export class AgentSession {
 			modelRegistry: this.#modelRegistry,
 			settings: createCustomToolSettings(this.settings, role => this.#effectiveModelRoleValue(role)),
 			credentialSessionId: this.credentialSessionId,
+			canonicalSessionId: this.sessionId,
 			model: this.model,
 			isIdle: () => !this.isStreaming,
 			hasQueuedMessages: () => this.queuedMessageCount > 0,
@@ -20600,6 +20608,7 @@ export class AgentSession {
 			modelRegistry: this.#modelRegistry,
 			settings: createCustomToolSettings(this.settings, role => this.#effectiveModelRoleValue(role)),
 			credentialSessionId: this.credentialSessionId,
+			canonicalSessionId: this.sessionId,
 			model: this.model,
 			isIdle: () => !this.isStreaming,
 			hasQueuedMessages: () => this.queuedMessageCount > 0,
@@ -32270,6 +32279,7 @@ export class AgentSession {
 				await this.activateDiscoveredTools(["task"]);
 			}
 		}
+		await this.#reconcileImageGenTool();
 		await this.refreshBaseSystemPrompt();
 		if (this.#eagerDelegationDirty === dirty && this.#isCurrentEagerDelegation(dirty)) {
 			this.#eagerDelegationDirty = undefined;
@@ -33831,6 +33841,165 @@ export class AgentSession {
 		this.#restoredPersistentSessionProfileName = resolved;
 		return { restored: true, profileName: rawPreset };
 	}
+
+	/**
+	 * A factory-created image adapter is owned by this session even when the SDK
+	 * registered it before persisted session role overrides were restored. Only
+	 * adapters built from the bundled imageGenTool qualify; caller-owned tools
+	 * that share the name are left untouched.
+	 */
+	#isFactoryImageGenTool(tool: AgentTool | undefined): boolean {
+		if (!tool) return false;
+		let current: AgentTool = tool;
+		while (current instanceof ExtensionToolWrapper) current = current.getInnerTool();
+		if (current instanceof RegisteredToolAdapter) {
+			const definition = current.getDefinition() as ToolDefinition & { [CUSTOM_TOOL_SOURCE]?: CustomTool };
+			if (definition[CUSTOM_TOOL_SOURCE] === imageGenTool) return true;
+		}
+		if (current instanceof CustomToolAdapter) return current.getCustomTool() === imageGenTool;
+		return false;
+	}
+
+	/**
+	 * Keep the image-generation tool registry and active set in sync with the
+	 * effective IMAGE role. Registration is retried independently of active
+	 * publication, and an adapter inserted by a failed or superseded publication
+	 * is removed so a later sync can recover.
+	 */
+	async #reconcileImageGenTool(): Promise<void> {
+		if (this.#trustedPromptOnly || this.#isDisposed) return;
+		if (!this.#isStrictToolNameAllowed("generate_image")) return;
+		const manager = this.sessionManager;
+		const startSessionId = manager.getSessionId();
+		const startIdentityGeneration = manager.getSessionIdentityGeneration();
+		const startPromptGeneration = this.#promptGeneration;
+		const explicitActiveToolSelectionGeneration = this.#explicitActiveToolSelectionGeneration;
+		const isCurrent = () =>
+			!this.#isDisposed &&
+			!this.#sessionAdmissionClosing &&
+			!this.#sessionAdmissionClosed &&
+			this.sessionManager === manager &&
+			manager.getSessionId() === startSessionId &&
+			manager.getSessionIdentityGeneration() === startIdentityGeneration &&
+			this.#promptGeneration === startPromptGeneration &&
+			this.#explicitActiveToolSelectionGeneration === explicitActiveToolSelectionGeneration;
+		if (!isCurrent()) return;
+		const confined = this.sessionManager.isFilesystemConfined();
+		const tools = confined
+			? []
+			: await getImageGenToolsWithRegistry(this.#modelRegistry, this.#effectiveModelRoleSettings(), {
+					sessionId: this.sessionId,
+					credentialSessionId: this.credentialSessionId,
+				});
+		if (!isCurrent()) return;
+		const resolvable = !confined && tools.length > 0;
+		// A caller-authored active selection owns the active set for this session context.
+		// The constructor's initial empty selection only suppresses automatic activation; it
+		// must not deactivate an adapter the caller later selected explicitly.
+		const callerAuthoredSelection = this.#hasExplicitActiveToolSelectionForContext;
+		const existingImageTool = this.#toolRegistry.get("generate_image");
+		if (
+			existingImageTool &&
+			existingImageTool !== this.#ownedImageGenTool &&
+			this.#isFactoryImageGenTool(existingImageTool)
+		) {
+			// The SDK may register generate_image from global settings before the
+			// restored session overrides make the effective IMAGE role unresolvable.
+			// Adopt that factory adapter so deactivation can retire it as owned state.
+			this.#ownedImageGenTool = existingImageTool;
+		}
+		const insertedTools = new Map<string, AgentTool>();
+		if (resolvable) {
+			const getCustomToolContext = () => this.#getCustomToolContext();
+			for (const customTool of tools) {
+				if (!this.#isStrictToolNameAllowed(customTool.name) || this.#toolRegistry.has(customTool.name)) continue;
+				const wrapped = CustomToolAdapter.wrap(customTool, getCustomToolContext) as AgentTool;
+				const finalTool = (
+					this.#extensionRunner ? new ExtensionToolWrapper(wrapped, this.#extensionRunner) : wrapped
+				) as AgentTool;
+				this.#toolRegistry.set(finalTool.name, finalTool);
+				this.#ownedImageGenTool = finalTool;
+				insertedTools.set(finalTool.name, finalTool);
+			}
+		}
+		const fence: SessionViewRestoreFence = { isCurrent, onApplied: () => {} };
+		const rollbackInsertedTools = (): void => {
+			const activeToolNames = new Set(this.getActiveToolNames());
+			for (const [name, tool] of insertedTools) {
+				if (!activeToolNames.has(name) && this.#toolRegistry.get(name) === tool) {
+					this.#toolRegistry.delete(name);
+					if (this.#ownedImageGenTool === tool) this.#ownedImageGenTool = undefined;
+				}
+			}
+		};
+		const removeOwnedRegisteredImageTool = (): void => {
+			const owned = this.#ownedImageGenTool;
+			if (!owned) return;
+			if (this.#toolRegistry.get(owned.name) === owned) this.#toolRegistry.delete(owned.name);
+			if (this.#ownedImageGenTool === owned) this.#ownedImageGenTool = undefined;
+		};
+		let applied: number | undefined;
+		let superseded = false;
+		try {
+			while (true) {
+				const ownedRegisteredImageTool =
+					this.#ownedImageGenTool &&
+					this.#toolRegistry.get(this.#ownedImageGenTool.name) === this.#ownedImageGenTool
+						? this.#ownedImageGenTool
+						: undefined;
+				const activeToolNames = this.getActiveToolNames();
+				const ownedImageActivated =
+					ownedRegisteredImageTool !== undefined && activeToolNames.includes(ownedRegisteredImageTool.name);
+				// Automatic activation is suppressed by the constructor's initial empty
+				// selection and by any caller-authored active selection. Once the caller
+				// selected the image adapter, keep it active while the role is resolvable;
+				// when the role is unavailable, reconciliation still deactivates it.
+				const shouldActivate =
+					resolvable && (callerAuthoredSelection ? ownedImageActivated : !this.#explicitEmptyToolSelection);
+				const nextActiveToolNames = shouldActivate
+					? [
+							...activeToolNames,
+							...(ownedRegisteredImageTool && !ownedImageActivated ? [ownedRegisteredImageTool.name] : []),
+						]
+					: activeToolNames.filter(
+							name =>
+								!ownedRegisteredImageTool || name.toLowerCase() !== ownedRegisteredImageTool.name.toLowerCase(),
+						);
+				const desiredChanged =
+					nextActiveToolNames.length !== activeToolNames.length ||
+					nextActiveToolNames.some((name, index) => name !== activeToolNames[index]);
+				if (!desiredChanged) break;
+				const expectedActiveToolSelectionRevision = this.#activeToolSelectionRevision;
+				applied = await this.#applyActiveToolsByName(nextActiveToolNames, {
+					fence,
+					persistMCPSelection: false,
+					explicitActiveToolSelectionGeneration,
+					expectedActiveToolSelectionRevision,
+				});
+				if (applied !== undefined) break;
+				if (
+					!isCurrent() ||
+					this.#explicitActiveToolSelectionGeneration !== explicitActiveToolSelectionGeneration ||
+					this.#activeToolSelectionRevision === expectedActiveToolSelectionRevision
+				) {
+					superseded = true;
+					break;
+				}
+				// An internal active-set change committed while the prompt rebuild yielded.
+				// Rebase the image-tool delta against the current active set and retry.
+			}
+		} catch (error) {
+			rollbackInsertedTools();
+			throw error;
+		}
+		if (superseded) {
+			rollbackInsertedTools();
+			throw new Error("Image-generation tool availability sync was superseded");
+		}
+		// A resolvable role keeps its adapter registered even when an explicit empty
+		// tool selection leaves it inactive, so a later explicit selection can adopt it.
+		if (!resolvable) removeOwnedRegisteredImageTool();
+	}
 	async #applySwitchedGlobalProfile(
 		profileName: string | undefined,
 		definitions: ReadonlyMap<string, unknown>,
@@ -33956,6 +34125,12 @@ export class AgentSession {
 			preserveGlobalProfile,
 			cleared: entries.length === 0,
 			...(embeddedProfileState !== undefined ? { sessionModelProfileState: embeddedProfileState } : {}),
+			...(role === "default" &&
+			origin === "profile-activation" &&
+			entries.length > 0 &&
+			embeddedProfileState !== undefined
+				? { roleSelectionProvenance: "default_only" as const }
+				: {}),
 		});
 		if (role === "default") {
 			this.#defaultFallbackController = undefined;

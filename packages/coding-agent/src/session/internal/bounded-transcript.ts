@@ -115,6 +115,12 @@ export function normalizeConfiguredModelChainEntry(entry: unknown): ConfiguredMo
 		...("sessionModelProfileState" in candidate && candidate.sessionModelProfileState !== undefined
 			? { sessionModelProfileState: candidate.sessionModelProfileState }
 			: {}),
+		...(typeof candidate.roleSelectionCorrelationId === "string" && candidate.roleSelectionCorrelationId.length > 0
+			? { roleSelectionCorrelationId: candidate.roleSelectionCorrelationId }
+			: {}),
+		...(candidate.roleSelectionProvenance === "default_only"
+			? { roleSelectionProvenance: "default_only" as const }
+			: {}),
 		explicitHead: candidate.explicitHead === true,
 	};
 }
@@ -158,6 +164,11 @@ export function inspectSessionSchema(entries: readonly FileEntry[]): "known" | "
 			case "configured_model_chain": {
 				const chain = normalizeConfiguredModelChainEntry(value);
 				if (!chain || value.preserveGlobalProfile !== chain.preserveGlobalProfile) return false;
+				if (
+					value.roleSelectionProvenance !== undefined &&
+					value.roleSelectionProvenance !== chain.roleSelectionProvenance
+				)
+					return false;
 				if (
 					value.selectionThinkingLevel !== undefined &&
 					value.selectionThinkingLevel !== null &&
