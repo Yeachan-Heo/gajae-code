@@ -3617,11 +3617,31 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 				`(?<![\\w$])(?:${streamRoots})(?:\\s*\\.\\s*write(?![\\w$])|\\s*\\[\\s*["']write["']\\s*\\])${chain}${annotation}\\s*${assignment}`,
 			)
 		: undefined;
-	const sysRebinding = new RegExp(`(?:^|[^\\w.$])sys(?:\\s*:\\s*[^=\\n;]+?)?\\s*${assignment}`);
+	const sysRebinding = new RegExp(`(?:^|[^\\w.$])sys(?:\\s*:\\s*[^=\\n;]+?)?\\s*(${assignment})`, "g");
+	const delimiterDepthAt: number[] = [];
+	let delimiterDepth = 0;
+	for (let index = 0; index < code.length; index++) {
+		delimiterDepthAt[index] = delimiterDepth;
+		const character = code[index];
+		if (character === "(" || character === "[" || character === "{") delimiterDepth += 1;
+		else if (character === ")" || character === "]" || character === "}")
+			delimiterDepth = Math.max(0, delimiterDepth - 1);
+	}
+	const sysIsRebound = (): boolean => {
+		for (const match of code.matchAll(sysRebinding)) {
+			const operator = match[1];
+			// `:=` always binds a name. Plain assignment inside delimiters is a
+			// call keyword argument (`dict(sys="linux")`), not a module rebinding.
+			if (operator === ":=") return true;
+			const tokenAt = (match.index ?? 0) + match[0].indexOf("sys");
+			if ((delimiterDepthAt[tokenAt] ?? 0) === 0) return true;
+		}
+		return false;
+	};
 	if (
 		sysStreamMutation.test(code) ||
 		(streamObjectMutation?.test(code) ?? false) ||
-		sysRebinding.test(code) ||
+		sysIsRebound() ||
 		delattrStreamTarget.test(code)
 	) {
 		compromised = true;
@@ -6070,7 +6090,7 @@ function collectPythonFileImportAliases(code: string): PythonFileImportAliases {
 	while (changed) {
 		changed = false;
 		for (const statement of sanitized.matchAll(
-			/(?:^|[;\n:])[ \t]*([A-Za-z_]\w*)[ \t]*(?::[^=\n;]+?)?[ \t]*=(?![=>])[ \t]*([A-Za-z_]\w*)(?:[ \t]*\.[ \t]*([A-Za-z_]\w*))?/g,
+			/(?:^|[;\n:])[ \t]*([A-Za-z_]\w*)[ \t]*(?::[^=\n;]+?)?[ \t]*=(?![=>])[ \t]*([A-Za-z_]\w*)(?:[ \t]*\.[ \t]*([A-Za-z_]\w*))?[ \t]*(?=[;\n\r]|$)/g,
 		)) {
 			const target = statement[1]!;
 			const sourceRoot = statement[2]!;

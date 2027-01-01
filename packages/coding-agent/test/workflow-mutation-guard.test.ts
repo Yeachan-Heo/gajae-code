@@ -4922,6 +4922,57 @@ describe("unresolved bash mutation guard", () => {
 		expect(await Bun.file(runtimeState).text()).toBe(persisted);
 	});
 
+	it("does not treat bound Python read methods as file constructor aliases", async () => {
+		const cwd = await makeTempRoot();
+		for (const command of [
+			`python3 -c 'reader = open("README.md").read; print(reader())'`,
+			`python3 -c 'import io; read_text = io.open("README.md").read; print(read_text())'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+		const code = 'reader = open("README.md").read\nprint(reader())\n';
+		const toolDecision = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("python"),
+			args: { code },
+		});
+		expect({ code, blocked: toolDecision.blocked }).toEqual({ code, blocked: false });
+	});
+
+	it("ignores Python keyword arguments named sys while still blocking module rebinding", async () => {
+		const cwd = await makeTempRoot();
+		for (const command of [
+			`python3 -c 'config = dict(sys="linux"); print(config)'`,
+			`python3 -c 'config = dict(platform="linux", sys="linux"); print(config)'`,
+			`python3 -c 'config = dict(
+    platform="linux",
+    sys="linux",
+)
+print(config)'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+		const code = 'config = dict(\n    platform="linux",\n    sys="linux",\n)\nprint(config)\n';
+		const toolDecision = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("python"),
+			args: { code },
+		});
+		expect({ code, blocked: toolDecision.blocked }).toEqual({ code, blocked: false });
+
+		for (const command of [
+			`python3 -c 'import sys; sys = None; sys.stdout.write("x")'`,
+			`python3 -c 'import sys; config = dict(); sys = config; sys.stdout.write("x")'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+		}
+	});
+
 	it("ignores unrelated delattr calls but still blocks stream-targeted ones", async () => {
 		const cwd = await makeTempRoot();
 		const allowed = await decideBash(
