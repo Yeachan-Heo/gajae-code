@@ -87,18 +87,26 @@ function usableUrl(value: unknown): string | null {
 	return parsed.href;
 }
 
+/** Replace every exact occurrence of the API key in provider-controlled text. */
+function redactApiKey(text: string, apiKey: string): string {
+	return text.split(apiKey).join("[redacted]");
+}
+
 /** Map one result row to a source, or null when the row has no http(s) URL to cite. */
-function toSource(row: unknown): SearchSource | null {
+function toSource(row: unknown, apiKey: string): SearchSource | null {
 	const result = asRecord(row) as OlostepSearchResult | null;
 	if (!result) return null;
-	const url = usableUrl(result.url);
+	const rawUrl = typeof result.url === "string" ? redactApiKey(result.url, apiKey) : result.url;
+	const url = usableUrl(rawUrl);
 	if (!url) return null;
 	const publishedDate = cleanText(result.published_at);
 	const ageSeconds = dateToAgeSeconds(publishedDate);
+	const title = redactApiKey(cleanText(result.title), apiKey);
+	const description = redactApiKey(cleanText(result.description), apiKey);
 	return {
-		title: cleanText(result.title) || url,
+		title: title || url,
 		url,
-		snippet: truncateText(cleanText(result.description), MAX_SNIPPET_CHARS) || undefined,
+		snippet: truncateText(description, MAX_SNIPPET_CHARS) || undefined,
 		publishedDate: ageSeconds === undefined ? undefined : publishedDate,
 		ageSeconds,
 	};
@@ -222,7 +230,7 @@ export async function searchOlostep(params: SearchParams): Promise<SearchRespons
 	const response = await callOlostepSearch(apiKey, olostepParams);
 	const sources: SearchSource[] = [];
 	for (const row of response.links) {
-		const source = toSource(row);
+		const source = toSource(row, apiKey);
 		if (source) sources.push(source);
 	}
 	// A nonempty array with nothing citable is as broken as a missing one: throw so

@@ -449,6 +449,38 @@ describe("Olostep web search provider", () => {
 		expect(error.message).not.toMatch(/[\n\u001b]/);
 	});
 
+	it("redacts the API key reflected in successful titles, URLs, and descriptions", async () => {
+		using _hook = hookFetch(() =>
+			Response.json({
+				result: {
+					links: [
+						{
+							title: "Leak olostep_test_key title",
+							url: "https://example.com/?key=olostep_test_key",
+							description: "desc olostep_test_key here",
+						},
+						{ url: "https://example.com/olostep_test_key", description: null },
+					],
+				},
+			}),
+		);
+
+		const response = await searchOlostep(makeParams("reflected key"));
+		expect(response.sources).toEqual([
+			{
+				title: "Leak [redacted] title",
+				url: "https://example.com/?key=[redacted]",
+				snippet: "desc [redacted] here",
+			},
+			{
+				title: "https://example.com/[redacted]",
+				url: "https://example.com/[redacted]",
+				snippet: undefined,
+			},
+		]);
+		expect(JSON.stringify(response)).not.toContain("olostep_test_key");
+	});
+
 	it("redacts a key reflected in plain-text and JSON error bodies", async () => {
 		const bodies = [
 			new Response("bad token olostep_test_key rejected", { status: 500 }),
