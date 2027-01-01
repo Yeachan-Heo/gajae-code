@@ -24,6 +24,9 @@ const MAX_ERROR_MESSAGE_CHARS = 200;
 /** Whitespace, control, and format characters that remote text must not carry through. */
 const UNSAFE_TEXT_RUN = /[\s\p{Cc}\p{Cf}]+/gu;
 const UNSAFE_URL_CHAR = /[\s\p{Cc}\p{Cf}]/u;
+const REDACTED_KEY = "[redacted]";
+/** Bound percent-decoding passes used to detect encoded key reflections. */
+const MAX_KEY_DECODE_DEPTH = 8;
 
 export interface OlostepSearchParams {
 	query: string;
@@ -87,9 +90,61 @@ function usableUrl(value: unknown): string | null {
 	return parsed.href;
 }
 
-/** Replace every exact occurrence of the API key in provider-controlled text. */
+function escapeRegExp(value: string): string {
+	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Match one UTF-8 percent-encoded byte with either hex digit case. */
+function percentBytePattern(byte: number): string {
+	const hex = byte.toString(16).padStart(2, "0");
+	const digits = Array.from(hex, digit => (/[a-f]/.test(digit) ? `[${digit}${digit.toUpperCase()}]` : digit));
+	return `%${digits.join("")}`;
+}
+
+/** Match one API key character either literally or percent-encoded as UTF-8 bytes. */
+function encodedKeyCharPattern(char: string): string {
+	const literal = escapeRegExp(char);
+	const encoded = Array.from(new TextEncoder().encode(char), percentBytePattern).join("");
+	const alternatives = [literal, encoded];
+	if (char === " ") alternatives.push("\\+");
+	return `(?:${alternatives.join("|")})`;
+}
+
+function encodedApiKeyPattern(apiKey: string): RegExp {
+	return new RegExp(Array.from(apiKey, encodedKeyCharPattern).join(""), "g");
+}
+
+/** Decode one pass of valid percent escapes without throwing on malformed input. */
+function decodePercentEscapes(text: string): string {
+	return text.replace(/(?:%[0-9a-fA-F]{2})+/g, sequence => {
+		try {
+			return decodeURIComponent(sequence);
+		} catch {
+			return sequence;
+		}
+	});
+}
+
+/** True when the text, or any percent-decoded form, contains the API key. */
+function containsEncodedApiKey(text: string, apiKey: string): boolean {
+	let current = text;
+	for (let pass = 0; pass < MAX_KEY_DECODE_DEPTH; pass++) {
+		if (current.includes(apiKey)) return true;
+		const decoded = decodePercentEscapes(current);
+		if (decoded === current) return false;
+		current = decoded;
+	}
+	// Fail closed if the decoding budget is exhausted with percent escapes remaining.
+	return current.includes(apiKey) || current.includes("%");
+}
+
+/** Replace exact and percent-encoded occurrences of the API key in provider-controlled text. */
 function redactApiKey(text: string, apiKey: string): string {
-	return text.split(apiKey).join("[redacted]");
+	let redacted = text.split(apiKey).join(REDACTED_KEY);
+	redacted = redacted.replace(encodedApiKeyPattern(apiKey), REDACTED_KEY);
+	// Fail closed on deeper or partial encodings the per-character matcher misses.
+	if (containsEncodedApiKey(redacted, apiKey)) return REDACTED_KEY;
+	return redacted;
 }
 
 /** Map one result row to a source, or null when the row has no http(s) URL to cite. */
@@ -197,7 +252,7 @@ async function callOlostepSearch(apiKey: string, params: OlostepSearchParams): P
 			}
 		}
 		// The body is remote text that ends up in model-facing output; a key reflected in it must not.
-		const redacted = message.split(apiKey).join("[redacted]");
+		const redacted = redactApiKey(message, apiKey);
 		throw new SearchProviderError(
 			"olostep",
 			`Olostep API error (${response.status}): ${truncateText(cleanText(redacted), MAX_ERROR_MESSAGE_CHARS)}`,

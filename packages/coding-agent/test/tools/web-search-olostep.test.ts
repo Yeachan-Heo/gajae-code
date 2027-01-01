@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AuthStorage } from "@gajae-code/ai";
 import { hookFetch } from "@gajae-code/utils";
+import { formatSearchResponseForLlm } from "../../src/web/search";
 import { buildRequestBody, OlostepProvider, searchOlostep } from "../../src/web/search/providers/olostep";
 import { SearchProviderError } from "../../src/web/search/types";
 
@@ -479,6 +480,60 @@ describe("Olostep web search provider", () => {
 			},
 		]);
 		expect(JSON.stringify(response)).not.toContain("olostep_test_key");
+	});
+
+	it("redacts percent-encoded API key reflections in successful URLs, text, and model output", async () => {
+		process.env.OLOSTEP_API_KEY = "abc/";
+		using _hook = hookFetch(() =>
+			Response.json({
+				result: {
+					links: [
+						{
+							title: "Encoded abc%2F title",
+							url: "https://example.invalid/path/abc%2F",
+							description: "Encoded desc abc%2f here",
+						},
+						{
+							title: "Mixed a%62c%2f title",
+							url: "https://example.invalid/mixed/a%62c%2f",
+							description: "Mixed abc%2F desc",
+						},
+					],
+				},
+			}),
+		);
+
+		const response = await searchOlostep(makeParams("encoded key"));
+		expect(response.sources).toEqual([
+			{
+				title: "Encoded [redacted] title",
+				url: "https://example.invalid/path/[redacted]",
+				snippet: "Encoded desc [redacted] here",
+			},
+			{
+				title: "Mixed [redacted] title",
+				url: "https://example.invalid/mixed/[redacted]",
+				snippet: "Mixed [redacted] desc",
+			},
+		]);
+		const serialized = JSON.stringify(response);
+		const modelFacing = formatSearchResponseForLlm(response);
+		for (const output of [serialized, modelFacing]) {
+			expect(output).not.toContain("abc/");
+			expect(output).not.toContain("abc%2F");
+			expect(output).not.toContain("abc%2f");
+			expect(output).not.toContain("a%62c");
+		}
+	});
+
+	it("redacts a percent-encoded key reflected in error bodies", async () => {
+		process.env.OLOSTEP_API_KEY = "abc/";
+		using _hook = hookFetch(() => new Response("bad token abc%2F rejected", { status: 500 }));
+
+		const error = (await searchOlostep(makeParams("encoded key")).catch(err => err)) as SearchProviderError;
+		expect(error.message).toContain("[redacted]");
+		expect(error.message).not.toContain("abc%2F");
+		expect(error.message).not.toContain("abc%2f");
 	});
 
 	it("redacts a key reflected in plain-text and JSON error bodies", async () => {
