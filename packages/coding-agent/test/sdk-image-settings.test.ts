@@ -164,6 +164,7 @@ describe("direct SDK image tool settings", () => {
 		});
 		session = created.session;
 
+		await session.syncEagerDelegation();
 		expect(session.getActiveToolNames()).not.toContain("generate_image");
 		expect(session.getAllToolNames()).toContain("generate_image");
 		await session.setActiveToolsByName(["generate_image"], { persistMCPSelection: false });
