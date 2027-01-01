@@ -34,7 +34,7 @@ For normal file-like reads, `splitPathAndSel()` in `packages/coding-agent/src/to
 | `:N` / `:LN` | Start at 1-indexed line `N`, open-ended. |
 | `:A-B` / `:LA-LB` | Inclusive 1-indexed line range. |
 | `:A+C` / `:LA+LC` | `C` lines starting at `A`; tool converts this to end line `A + C - 1`. |
-| `:range:raw` or `:raw:range` | Same line selection, but raw output. |
+| `:range:raw` or `:raw:range` | Same line selection, but raw output. Bounded ranges apply the explicit end exactly with no leading/trailing context; open-ended ranges keep existing behavior. |
 
 Validation in `parseLineRangeChunk()`:
 - line numbers are 1-indexed; `:0` throws.
@@ -283,7 +283,7 @@ Notes: ...
   - `DEFAULT_MAX_BYTES = 50 * 1024`
 - Local bare text uses `read.receiptBudgetLines` / `read.receiptBudgetBytes` (factory defaults: 50 lines / 10 KiB); `read.defaultLimit` defaults to 300 but is not the receipt window size.
 - Bare archive members use `DEFAULT_MAX_LINES = 3000` and `DEFAULT_MAX_BYTES = 50 KiB`; converted documents, notebooks, URLs, and directories default to head.
-- Explicit line ranges add `1` leading and `3` trailing context lines on the constrained sides (`RANGE_LEADING_CONTEXT_LINES` / `RANGE_TRAILING_CONTEXT_LINES`).
+- Non-raw explicit line ranges add `1` leading and `3` trailing context lines on the constrained sides (`RANGE_LEADING_CONTEXT_LINES` / `RANGE_TRAILING_CONTEXT_LINES`). Bounded raw ranges (`:A-B:raw`, `:raw:A-B`, `:A+C:raw`) add no context and honor the explicit end exactly; plain `:raw` and open-ended `:A-:raw` keep their existing behavior.
 - File streaming chunk size: `8 * 1024` bytes (`READ_CHUNK_SIZE`).
 - Local streamed byte budget for line reads: `max(DEFAULT_MAX_BYTES, maxLinesToCollect * 512)`.
 - Structural summaries only run when file size `<= 2 MiB` and line count `<= 20_000`.
@@ -321,7 +321,7 @@ Notes: ...
 
 ## Notes
 - `readSchema` examples include `https://example.com:L1-L40`, but URL selector parsing in `packages/coding-agent/src/tools/fetch.ts` does not accept `L` prefixes.
-- Raw reads omit line anchors to preserve verbatim content.
+- Raw reads omit line anchors to preserve verbatim content. Bounded raw ranges apply only formatting differences and never expand the requested end line; this applies across local files, ACP buffers, archives, converted documents, and internal URLs.
 - `splitPathAndSel()` intentionally treats unknown trailing `:...` as part of the path so `archive.zip:inner/file` and `db.sqlite:table:key` still work.
 - `resolveReadPath()` contains macOS-specific filename fallbacks for screenshot timestamps, NFD Unicode normalization, and curly apostrophes.
 - A bare `/` resolves to the session cwd, not the filesystem root.

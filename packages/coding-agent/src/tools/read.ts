@@ -1758,13 +1758,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		const totalLines = allLines.length;
 		const requestedStart = offset ? Math.max(0, offset - 1) : 0;
 		const ignoreResultLimits = options.ignoreResultLimits ?? false;
+		const boundedRaw = options.raw === true && limit !== undefined;
 		const requestedEnd = limit !== undefined ? Math.min(requestedStart + limit, allLines.length) : allLines.length;
 		const expanded = expandRangeWithContext(
 			requestedStart,
 			requestedEnd,
 			allLines.length,
-			offset !== undefined && offset > 1,
-			limit !== undefined,
+			offset !== undefined && offset > 1 && !boundedRaw,
+			limit !== undefined && !boundedRaw,
 		);
 		const startLine = expanded.startLine;
 		const endLine = expanded.endLine;
@@ -1919,6 +1920,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			!receipt &&
 			window.kind === "full" &&
 			userLimitedLines !== undefined &&
+			!boundedRaw &&
 			startLine + userLimitedLines < allLines.length
 		) {
 			const remaining = allLines.length - (startLine + userLimitedLines);
@@ -3314,6 +3316,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				: await convertFileWithMarkit(absolutePath, signal);
 			if (result.ok) {
 				const direction = resolveEffectiveDirection(params.truncation, "converted", this.session.settings);
+				if (isMultiRange(parsed) && parsed.kind === "lines") {
+					return this.#buildInMemoryMultiRangeResult(result.content, parsed.ranges, {
+						details: { resolvedPath: absolutePath },
+						sourcePath: absolutePath,
+						entityLabel: "converted document",
+						raw: isRawSelector(parsed),
+						truncationDirection: direction,
+					});
+				}
 				const { offset, limit } = selToOffsetLimit(parsed);
 				return this.#buildInMemoryTextResult(result.content, offset, limit, {
 					details: { resolvedPath: absolutePath },
@@ -3406,10 +3417,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				} else {
 					// Raw text or line-range mode
 					const { offset, limit } = selToOffsetLimit(parsed);
+					const rawSelector = isRawSelector(parsed);
+					const boundedRawRange = rawSelector && limit !== undefined;
 					const bareEligible = parsed.kind === "none";
 					const localDirection = resolveEffectiveDirection(
 						params.truncation,
-						bareEligible ? "local-bare-stream" : isRawSelector(parsed) ? "local-raw" : "local-range",
+						bareEligible ? "local-bare-stream" : rawSelector ? "local-raw" : "local-range",
 						this.session.settings,
 					);
 					// Try ACP bridge first — editor's in-memory buffer is source of truth.
@@ -3438,26 +3451,34 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					}
 
 					// User-requested 0-indexed range start. Lines BEFORE this become
-					// leading context (added below if offset is explicit).
+					// leading context for ordinary/open-ended reads; bounded raw
+					// ranges are exact and receive neither leading nor trailing context.
 					const requestedStart = offset ? Math.max(0, offset - 1) : 0;
-					const expandStart = offset !== undefined && offset > 1;
-					const expandEnd = limit !== undefined;
+					const expandStart = offset !== undefined && offset > 1 && !boundedRawRange;
+					const expandEnd = limit !== undefined && !boundedRawRange;
 					const leadingContext = expandStart ? Math.min(requestedStart, RANGE_LEADING_CONTEXT_LINES) : 0;
 					const trailingContext = expandEnd ? RANGE_TRAILING_CONTEXT_LINES : 0;
 					const startLine = requestedStart - leadingContext;
 					const startLineDisplay = startLine + 1;
 
 					const isBareReceipt = parsed.kind === "none" && !content;
-					const rawSelector = isRawSelector(parsed);
 					const DEFAULT_LIMIT = this.#defaultLimit;
-					const effectiveLimit = rawSelector ? Number.MAX_SAFE_INTEGER : (limit ?? DEFAULT_LIMIT);
+					const effectiveLimit = rawSelector
+						? boundedRawRange
+							? limit!
+							: Number.MAX_SAFE_INTEGER
+						: (limit ?? DEFAULT_LIMIT);
 					const receiptBudgetBytes = this.#receiptKib() * 1024;
-					const maxLinesToCollect = rawSelector
-						? Number.MAX_SAFE_INTEGER
-						: isBareReceipt
-							? this.#receiptLines()
-							: Math.min(effectiveLimit + leadingContext + trailingContext, DEFAULT_MAX_LINES);
-					const selectedLineLimit = rawSelector ? null : effectiveLimit + leadingContext + trailingContext;
+					const maxLinesToCollect = boundedRawRange
+						? effectiveLimit
+						: rawSelector
+							? Number.MAX_SAFE_INTEGER
+							: isBareReceipt
+								? this.#receiptLines()
+								: Math.min(effectiveLimit + leadingContext + trailingContext, DEFAULT_MAX_LINES);
+					const selectedLineLimit = rawSelector
+						? (boundedRawRange ? effectiveLimit : null)
+						: effectiveLimit + leadingContext + trailingContext;
 					const maxBytesForRead = rawSelector
 						? Math.max(
 								RAW_COLLECTOR_MAX_BYTES,
@@ -3468,7 +3489,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 							: Math.max(DEFAULT_MAX_BYTES, maxLinesToCollect * 512);
 					const collectMode = localDirection === "head" ? "head" : localDirection === "last" ? "tail" : "both";
 					const collectEndExclusive =
-						rawSelector || isBareReceipt ? null : startLine + effectiveLimit + leadingContext + trailingContext;
+						isBareReceipt || (rawSelector && !boundedRawRange)
+							? null
+							: startLine + effectiveLimit + leadingContext + trailingContext;
 
 					const streamResult = await streamLinesFromFile(
 						absolutePath,
@@ -3541,6 +3564,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						}
 						if (
 							!isBareReceipt &&
+							!rawSelector &&
 							window.kind === "full" &&
 							limit !== undefined &&
 							startLine < windowEnd &&
@@ -3614,7 +3638,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						const selectedContent = collectedLines.join("\n");
 						const userLimitedLines = collectedLines.length;
 
-						const totalSelectedLines = totalFileLines - startLine;
+						const selectedEndLine =
+							collectEndExclusive === null ? totalFileLines : Math.min(collectEndExclusive, totalFileLines);
+						const totalSelectedLines = boundedRawRange
+							? Math.max(0, selectedEndLine - startLine)
+							: totalFileLines - startLine;
 						const totalSelectedBytes = collectedBytes;
 						const wasTruncated = collectedLines.length < totalSelectedLines || stoppedByByteLimit;
 						const firstLineExceedsLimit =
@@ -3670,7 +3698,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 								result: truncation,
 								options: { direction: "head", startLine: startLineDisplay, totalFileLines },
 							};
-						} else if (startLine + userLimitedLines < totalFileLines) {
+						} else if (!rawSelector && startLine + userLimitedLines < totalFileLines) {
 							const remaining = totalFileLines - (startLine + userLimitedLines);
 							const nextOffset = startLine + userLimitedLines + 1;
 
