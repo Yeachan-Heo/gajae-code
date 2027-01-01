@@ -1374,6 +1374,23 @@ describe("truncateMiddleWindows", () => {
 		expect(overlap.overlap).toBe("adjacent");
 	});
 
+	test("preserves a zero total line budget while a one-line budget keeps a partial tail", () => {
+		const source = "x".repeat(200);
+		const zeroBudget = truncateMiddleWindows(source, { maxLines: 0, maxBytes: 40 });
+		expect(zeroBudget.kind).toBe("head-only");
+		expect(zeroBudget.head).toBeUndefined();
+		expect(zeroBudget.tail).toBeUndefined();
+
+		const oneLineBudget = truncateMiddleWindows(source, { maxLines: 1, maxBytes: 40 });
+		expect(oneLineBudget.kind).toBe("tail-only");
+		expect(oneLineBudget.tail).toMatchObject({
+			kind: "partial-line",
+			bytes: 20,
+			sourceLineBytes: 200,
+			lastLinePartial: true,
+		});
+	});
+
 	test("classifies disjoint and overlapping retained candidates", () => {
 		const disjoint = truncateMiddleWindows("a\nb\nc\nd\ne\nf", { maxLines: 4, maxBytes: 100 });
 		expect(disjoint.kind).toBe("middle");

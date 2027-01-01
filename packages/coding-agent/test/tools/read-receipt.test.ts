@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolContext } from "@gajae-code/agent-core";
@@ -490,16 +491,16 @@ describe("read receipt by default", () => {
 
 	it("does not leak a configured plain-secret prefix through the oversized bare receipt preview", async () => {
 		const file = path.join(testDir, "secret-document.pdf");
-		fs.writeFileSync(file, "not a real pdf");
+		await Bun.write(file, "not a real pdf");
 		const secret = "SECRET-CANARY-ALPHA-0123456789-OVERSIZED-PREVIEW";
 		const prefix = secret.slice(0, 24);
 		markitContent = `${`a`.repeat(10_240 - 24)}${secret}tail`;
 
 		const agentDir = path.join(testDir, "agent");
-		fs.mkdirSync(agentDir, { recursive: true });
-		fs.mkdirSync(path.join(testDir, ".gjc"), { recursive: true });
-		fs.writeFileSync(path.join(agentDir, "config.yml"), "secrets:\n  enabled: true\n");
-		fs.writeFileSync(path.join(testDir, ".gjc", "secrets.yml"), JSON.stringify([{ type: "plain", content: secret }]));
+		await fsPromises.mkdir(agentDir, { recursive: true });
+		await fsPromises.mkdir(path.join(testDir, ".gjc"), { recursive: true });
+		await Bun.write(path.join(agentDir, "config.yml"), "secrets:\n  enabled: true\n");
+		await Bun.write(path.join(testDir, ".gjc", "secrets.yml"), JSON.stringify([{ type: "plain", content: secret }]));
 		const settings = await Settings.loadForScope({ cwd: testDir, agentDir });
 		try {
 			const result = await read(file, settings);
@@ -522,7 +523,7 @@ describe("read receipt by default", () => {
 
 	it("does not apply the oversized head fallback when the receipt line budget is zero", async () => {
 		const file = path.join(testDir, "zero-line-budget.pdf");
-		fs.writeFileSync(file, "not a real pdf");
+		await Bun.write(file, "not a real pdf");
 		const payload = "zero-line-budget-content-must-not-leak";
 		markitContent = payload;
 
@@ -551,7 +552,7 @@ describe("read receipt by default", () => {
 	});
 	it("keeps partial previews for an LF-terminated oversized converted document", async () => {
 		const file = path.join(testDir, "oversized-lf.pdf");
-		fs.writeFileSync(file, "not a real pdf");
+		await Bun.write(file, "not a real pdf");
 		markitContent = `${`x`.repeat(60_000)}\n`;
 		const settings = receiptSettings({ "read.receiptBudgetLines": 1 });
 

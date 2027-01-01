@@ -142,6 +142,26 @@ describe("read oversized line handling (#9159)", () => {
 		});
 	});
 
+	test("local single oversized line with truncation both and a zero-line receipt budget keeps an empty body", async () => {
+		const file = path.join(tempDir, "one-line-zero-budget.txt");
+		await fs.writeFile(file, OVERSIZED);
+		const settings = baseSettings({ "read.receiptBudgetLines": 0 });
+		const tool = wrapToolWithMetaNotice(new ReadTool(createSession(tempDir, settings)));
+
+		const result = await tool.execute(
+			"local-both-zero",
+			{ path: file, truncation: "both" },
+			undefined,
+			undefined,
+			createContext(settings, tempDir),
+		);
+		const text = textOf(result);
+
+		expect(text).not.toContain(OVERSIZED.slice(0, 64));
+		expect(result.details?.displayContent?.text ?? "").toBe("");
+		expect(result.details?.truncation?.outputBytes ?? 0).toBe(0);
+	});
+
 	test("ACP bridge reads keep oversized-line previews and metadata for head, last, and both", async () => {
 		const file = path.join(tempDir, "acp.txt");
 		await fs.writeFile(file, "disk");

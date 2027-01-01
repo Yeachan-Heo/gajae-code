@@ -839,10 +839,13 @@ export async function streamLinesFromFile(
 	// required, these predicates dispatch the effective one-sided window kind.
 	const degenerateHeadBudget = collect === "both" && (headBudgetBytes <= 0 || headBudgetLines <= 0);
 	const degenerateTailBudget = collect === "both" && (ringBudgetBytes <= 0 || nominalRingBudgetLines <= 0);
-	// A degenerate tail budget (for example one configured line) still allows one
-	// partial line as the fallback when the head line exceeds the byte budget.
+	// A degenerate tail allocation from a non-zero total line budget (for example
+	// one configured line) still allows one partial line as the fallback when the
+	// head line exceeds the byte budget. A zero total line budget stays empty.
 	const ringBudgetLines =
-		degenerateTailBudget && ringBudgetBytes > 0 ? Math.max(1, nominalRingBudgetLines) : nominalRingBudgetLines;
+		degenerateTailBudget && ringBudgetBytes > 0 && maxLinesToCollect > 0
+			? Math.max(1, nominalRingBudgetLines)
+			: nominalRingBudgetLines;
 	type BothState = "full-fit" | "split";
 	let oneSidedDispatch: "head" | "tail" | undefined;
 	let state: BothState = collect === "both" ? "full-fit" : "split";
@@ -1363,7 +1366,11 @@ export function streamResultWindow(
 	}
 
 	if (collect === "both" && result.degenerateHeadBudget) return makeTailOnly();
-	if (collect === "both" && result.degenerateTailBudget) return headCount > 0 ? makeHeadOnly() : makeTailOnly();
+	if (collect === "both" && result.degenerateTailBudget) {
+		// Only fall back to a partial tail when the total line budget was
+		// non-zero; a zero line budget keeps its empty head window.
+		return headCount > 0 || result.ringBudgetLines <= 0 ? makeHeadOnly() : makeTailOnly();
+	}
 	if (headCount === 0) return makeTailOnly();
 	if (ringLines.length === 0 && !partial) return makeHeadOnly();
 	if (!tail) return makeHeadOnly();

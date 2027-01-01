@@ -1134,9 +1134,10 @@ export function truncateMiddleWindows(content: string, options: TruncationOption
 	};
 	if (tailBytes <= 0 || tailLines <= 0) {
 		const head = truncateHead(content, { maxBytes: headBytes, maxLines: headLines });
-		if (head.firstLineExceedsLimit) {
-			// A degenerate tail line budget still allows one partial line; fall back
-			// to the tail preview rather than rendering an empty head window.
+		// A degenerate tail line allocation from a non-zero total line budget (for
+		// example maxLines=1) still allows one partial line; a zero total line
+		// budget must keep its empty head window.
+		if (head.firstLineExceedsLimit && maxLines > 0) {
 			const tail = truncateTail(content, { maxBytes: tailBytes || maxBytes, maxLines: Math.max(1, tailLines) });
 			return oneSided("tail-only", tail, tailStartLine(tail));
 		}
