@@ -251,6 +251,7 @@ export class ArtifactManager {
 	#scan: Promise<void> | undefined;
 	#legacyArtifacts: LegacyArtifactMap | undefined;
 	#lookupRootStamp: LookupRootStamp | undefined;
+	#ownRootStamp: LookupRootStamp | undefined;
 	#lookupRootStampTrusted = false;
 	#initializedComplete = false;
 	readonly #attemptId: string | undefined;
@@ -592,6 +593,7 @@ export class ArtifactManager {
 		using _write = this.#beginWrite();
 		await this.#ensureDir([filename]);
 		this.#assertNamespace();
+		await this.#prepareOwnMutation();
 		if (this.#store) await this.#store.replace(filename, Buffer.from(content, "utf8"));
 		else if (this.#issuedPathRoot) this.#replaceAttemptBytes(filename, Buffer.from(content, "utf8"));
 		else {
@@ -599,6 +601,7 @@ export class ArtifactManager {
 			if (process.platform === "linux") await checkExplicitReplacement(destination);
 			writeExplicitOwnerOnlyTextSync(destination, content);
 		}
+		this.#noteOwnMutation();
 	}
 
 	async replaceNamedBytes(filename: string, input: Uint8Array): Promise<void> {
@@ -612,12 +615,14 @@ export class ArtifactManager {
 		using _write = this.#beginWrite();
 		await this.#ensureDir([filename]);
 		this.#assertNamespace();
+		await this.#prepareOwnMutation();
 		if (this.#store) await this.#store.replace(filename, bytes);
 		else if (this.#issuedPathRoot) this.#replaceAttemptBytes(filename, bytes);
 		else {
 			const destination = path.join(this.#dir, filename);
 			if (process.platform !== "linux") {
 				await Bun.write(destination, bytes);
+				this.#noteOwnMutation();
 				return;
 			}
 			const { O_WRONLY, O_CREAT, O_NOFOLLOW, O_NONBLOCK } = fsSync.constants;
@@ -634,6 +639,7 @@ export class ArtifactManager {
 				await file.close();
 			}
 		}
+		this.#noteOwnMutation();
 	}
 
 	async publishManagedOutputGeneration(
@@ -661,6 +667,7 @@ export class ArtifactManager {
 		// no new generation files and never publishes this selector.
 		assertPublicationOwner?.();
 		this.#assertNamespace();
+		await this.#prepareOwnMutation();
 		if (!this.#store) throw new Error("Managed output generation requires retained authority");
 
 		const priorSelector = this.#store.readExpected(selectorFilename);
@@ -726,6 +733,7 @@ export class ArtifactManager {
 		if (!publishedGeneration || !sameGeneration(publishedGeneration, generation)) {
 			throw new Error("managed_output_selector_verification_failed");
 		}
+		this.#noteOwnMutation();
 
 		// Cleanup cannot affect the selected generation or publication outcome.
 		if (priorGeneration && !sameGeneration(priorGeneration, generation)) {
@@ -754,6 +762,7 @@ export class ArtifactManager {
 		using _write = this.#beginWrite();
 		await this.#ensureDir([filename]);
 		this.#assertNamespace();
+		await this.#prepareOwnMutation();
 		const id = /^(\d+)\.[a-zA-Z0-9_-]+\.log$/.exec(filename)?.[1];
 		const proof =
 			id && this.#stagingParent && this.#allocatedIds.has(id)
@@ -765,6 +774,7 @@ export class ArtifactManager {
 		this.#assertNamespace();
 		await this.#publishBytes(bytes, filename);
 		this.#assertNamespace();
+		this.#noteOwnMutation();
 		// A late unlink of the prior generation must not retire this publication.
 		if (proof) this.#savedFiles.set(filename, proof);
 	}
@@ -794,6 +804,7 @@ export class ArtifactManager {
 			using _write = this.#beginWrite();
 			if (!this.#isNamespaceScoped()) await checkLegacyArtifactWriter(this.#dir, !!this.#store);
 			this.#assertNamespace();
+			await this.#prepareOwnMutation();
 			const proof = this.#savedFiles.get(filename);
 			if (this.#store) {
 				const staged = expected
@@ -811,6 +822,7 @@ export class ArtifactManager {
 			}
 			// Only a confirmed explicit rollback retires the body proof. Keep the ID reserved.
 			if (proof && this.#savedFiles.get(filename) === proof) this.#savedFiles.delete(filename);
+			this.#noteOwnMutation();
 			return true;
 		} catch {
 			return false;
@@ -875,11 +887,47 @@ export class ArtifactManager {
 	#lookupRootStampChanged(): boolean {
 		if (!this.#lookupRootStamp) return true;
 		const current = captureLookupRootStamp(this.#dir);
-		return current === null || !sameLookupRootStamp(current, this.#lookupRootStamp);
+		if (!current) return true;
+		if (sameLookupRootStamp(current, this.#lookupRootStamp)) return false;
+		return !(this.#ownRootStamp && sameLookupRootStamp(current, this.#ownRootStamp));
 	}
 
 	#lookupOrphanStampChanged(): boolean {
-		return !this.#lookupRootStampTrusted || this.#lookupRootStampChanged();
+		if (!this.#lookupRootStampTrusted || !this.#lookupRootStamp) return true;
+		const current = captureLookupRootStamp(this.#dir);
+		return current === null || !sameLookupRootStamp(current, this.#lookupRootStamp);
+	}
+
+	async #prepareOwnMutation(): Promise<void> {
+		if (!this.#legacyArtifacts || !this.#lookupRootStamp) return;
+		const current = captureLookupRootStamp(this.#dir);
+		if (!current) return;
+		if (sameLookupRootStamp(current, this.#lookupRootStamp)) return;
+		if (this.#ownRootStamp && sameLookupRootStamp(current, this.#ownRootStamp)) return;
+		const nextId = this.#nextId;
+		await this.#refreshExistingIds();
+		// Preserve the allocator's pending conflict/retry state; this refresh only
+		// refreshes lookup evidence before the mutation.
+		this.#nextId = nextId;
+		this.#ownRootStamp = undefined;
+	}
+
+	#prepareOwnMutationSync(): void {
+		if (!this.#legacyArtifacts || !this.#lookupRootStamp) return;
+		const current = captureLookupRootStamp(this.#dir);
+		if (!current) return;
+		if (sameLookupRootStamp(current, this.#lookupRootStamp)) return;
+		if (this.#ownRootStamp && sameLookupRootStamp(current, this.#ownRootStamp)) return;
+		const nextId = this.#nextId;
+		this.#refreshExistingIdsSync();
+		this.#nextId = nextId;
+		this.#ownRootStamp = undefined;
+	}
+
+	#noteOwnMutation(): void {
+		if (!this.#legacyArtifacts || !this.#lookupRootStamp) return;
+		const current = captureLookupRootStamp(this.#dir);
+		if (current) this.#ownRootStamp = current;
 	}
 
 	/**
@@ -903,6 +951,7 @@ export class ArtifactManager {
 		this.#nextId = Math.max(this.#nextId, built.maxId + 1);
 		this.#legacyArtifacts = stable ? built.map : undefined;
 		this.#lookupRootStamp = stable ? rootAfter : undefined;
+		this.#ownRootStamp = undefined;
 		this.#lookupRootStampTrusted = stable ? lookupStampClearlyOlderThanListing(rootAfter, listingStartedMs) : false;
 		this.#initializedComplete = true;
 	}
@@ -926,6 +975,7 @@ export class ArtifactManager {
 		this.#nextId = Math.max(this.#nextId, built.maxId + 1);
 		this.#legacyArtifacts = stable ? built.map : undefined;
 		this.#lookupRootStamp = stable ? rootAfter : undefined;
+		this.#ownRootStamp = undefined;
 		this.#lookupRootStampTrusted = stable ? lookupStampClearlyOlderThanListing(rootAfter, listingStartedMs) : false;
 	}
 
@@ -936,11 +986,13 @@ export class ArtifactManager {
 	allocateId(): number {
 		using _write = this.#beginWrite();
 		if (!this.#isNamespaceScoped()) checkLegacyArtifactWriterSync(this.#dir, !!this.#store);
+		this.#prepareOwnMutationSync();
 		const id = this.#namespaceReservation ? this.#namespaceReservation.reserve(1) : this.#claimNextIdSync();
 		this.#assertNamespace();
 		const allotment = String(id);
 		this.#allocatedIds.add(allotment);
 		this.#grantNamespacePublishRight(allotment);
+		this.#noteOwnMutation();
 		return id;
 	}
 
@@ -956,8 +1008,10 @@ export class ArtifactManager {
 		using _write = this.#beginWrite();
 		await this.#ensureDir();
 		this.#assertNamespace();
+		await this.#prepareOwnMutation();
 		const id = String(await this.#claimIdBlock(1, candidate => this.#claimFilenameForToolType(candidate, toolType)));
 		this.#assertNamespace();
+		this.#noteOwnMutation();
 		this.#allocatedIds.add(id);
 		this.#trackNamespaceToolType(id, toolType);
 		this.#grantNamespacePublishRight(id);
@@ -974,7 +1028,9 @@ export class ArtifactManager {
 		if (!this.#allocatedIds.has(id)) throw new Error("unmapped_staged_artifact");
 		const filename = this.#filename(id, toolType);
 		this.#trackNamespaceToolType(id, toolType, true);
+		this.#prepareOwnMutationSync();
 		this.#publishBytesSync(bytes, filename);
+		this.#noteOwnMutation();
 		if (this.#stagingParent) this.#savedFiles.set(filename, { size: bytes.byteLength, digest: sha256(bytes) });
 	}
 
@@ -990,6 +1046,7 @@ export class ArtifactManager {
 		await this.#ensureDir();
 		assertOwner?.();
 		this.#assertNamespace();
+		await this.#prepareOwnMutation();
 		const id = String(
 			await this.#claimIdBlock(1, candidate => this.#claimFilenameForToolType(candidate, toolType), assertOwner),
 		);
@@ -1013,6 +1070,7 @@ export class ArtifactManager {
 		await this.#publishBytes(bytes, filename, undefined, assertOwner);
 		assertOwner?.();
 		this.#assertNamespace();
+		this.#noteOwnMutation();
 		if (this.#stagingParent) this.#savedFiles.set(filename, { size: bytes.byteLength, digest: sha256(bytes) });
 		return id;
 	}
@@ -1347,6 +1405,7 @@ export class ArtifactManager {
 		const hasArtifacts = manifest.length > 0 || ids.length > 0;
 		if (hasArtifacts) await this.#ensureDir(files);
 		this.#assertNamespace();
+		if (hasArtifacts) await this.#prepareOwnMutation();
 		const start =
 			ids.length > 0
 				? await this.#claimIdBlock(ids.length, (candidateId, offset) => {
@@ -1393,6 +1452,7 @@ export class ArtifactManager {
 					);
 			}
 			this.#assertNamespace();
+			if (hasArtifacts) this.#noteOwnMutation();
 			try {
 				await staging.#retireAttempt(inventory);
 			} catch (error) {
@@ -1680,18 +1740,22 @@ export class ArtifactManager {
 			if (this.#isNamespaceScoped()) {
 				await this.#ensureDir();
 				this.#assertNamespace();
+				await this.#prepareOwnMutation();
 				id = String(await this.#claimIdBlock(1, candidate => this.#claimFilenameForToolType(candidate, toolType)));
 				this.#assertNamespace();
+				this.#noteOwnMutation();
 				this.#trackNamespaceToolType(id, toolType);
 				this.#allocatedIds.add(id);
 			} else {
 				id = (await this.allocatePath(toolType)).id;
 			}
 			const filename = this.#filename(id, toolType);
+			await this.#prepareOwnMutation();
 			await this.#publishBytes(bytes, filename, identity => {
 				published = { filename, identity };
 			});
 			this.#assertNamespace();
+			this.#noteOwnMutation();
 			if (!published) throw new Error("managed_publish_identity_unavailable");
 			const written = this.#store
 				? this.#store.readExpected(filename)?.bytes
@@ -1827,6 +1891,7 @@ export class ArtifactManager {
 			},
 			ensureLegacyState: refresh => this.#ensureLegacyLookupState(refresh),
 			legacyEntry: id => this.#legacyArtifacts?.get(id),
+			hasLegacyState: () => this.#legacyArtifacts !== undefined && this.#lookupRootStamp !== undefined,
 			rootStampChanged: () => this.#lookupRootStampChanged(),
 			orphanStampChanged: () => this.#lookupOrphanStampChanged(),
 			discard: () => {},
@@ -1841,15 +1906,6 @@ export class ArtifactManager {
 		if (typeof id !== "string" || !/^\d+$/.test(id)) return null;
 		const root = bindArtifactRoot(this.#dir);
 		if (!root) return null;
-		const currentStamp = captureLookupRootStamp(root.canonicalPath);
-		if (
-			this.#legacyArtifacts !== undefined &&
-			(!currentStamp || !this.#lookupRootStamp || !sameLookupRootStamp(currentStamp, this.#lookupRootStamp))
-		) {
-			this.#legacyArtifacts = undefined;
-			this.#lookupRootStamp = undefined;
-			this.#lookupRootStampTrusted = false;
-		}
 		const verifyLeaf = (filename: string): ExplicitArtifactRead | null => {
 			this.#assertNamespace();
 			try {
@@ -1882,6 +1938,7 @@ export class ArtifactManager {
 				return ready;
 			},
 			legacyEntry: id => this.#legacyArtifacts?.get(id),
+			hasLegacyState: () => this.#legacyArtifacts !== undefined && this.#lookupRootStamp !== undefined,
 			rootStampChanged: () => this.#lookupRootStampChanged(),
 			orphanStampChanged: () => this.#lookupOrphanStampChanged(),
 			discard: result => {

@@ -167,6 +167,7 @@ export interface ArtifactLookupAccess<T> {
 	listDirect(id: string): Promise<T | null>;
 	ensureLegacyState(refresh: boolean): Promise<boolean>;
 	legacyEntry(id: string): LegacyArtifactEntry | undefined;
+	hasLegacyState(): boolean;
 	rootStampChanged(): boolean;
 	orphanStampChanged(): boolean;
 	discard(result: T): void;
@@ -181,6 +182,10 @@ const AMBIGUOUS = (id: string) => new Error(`artifact://${id} ambiguous id`);
 export async function resolveArtifactById<T>(id: string, access: ArtifactLookupAccess<T>): Promise<T | null> {
 	const claim = access.readClaim(id);
 	if (claim.kind === "named") {
+		if (!access.hasLegacyState() || access.rootStampChanged()) {
+			const refreshed = await access.ensureLegacyState(true);
+			if (!refreshed) return access.listDirect(id);
+		}
 		if (access.legacyEntry(id)?.kind === "ambiguous") return access.listDirect(id);
 		const verified = access.verifyLeaf(claim.filename);
 		const legacy = access.legacyEntry(id);
@@ -248,6 +253,12 @@ export async function resolveArtifactById<T>(id: string, access: ArtifactLookupA
 				const refreshed = await access.ensureLegacyState(true);
 				if (!refreshed) return access.listDirect(id);
 				if (access.legacyEntry(id)?.kind === "claimOnly") return null;
+				continue;
+			}
+			if (entry === undefined) {
+				if (!access.rootStampChanged()) return null;
+				const refreshed = await access.ensureLegacyState(true);
+				if (!refreshed) return access.listDirect(id);
 				continue;
 			}
 			return null;

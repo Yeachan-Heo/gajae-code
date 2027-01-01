@@ -403,6 +403,35 @@ describe("named-claim artifact lookup", () => {
 		await expect(manager.readRange("5")).rejects.toThrow("ambiguous id");
 	});
 
+	it("keeps a plain named claim ambiguous with a surviving legacy payload", async () => {
+		const root = await fsp.mkdtemp(path.join(fsSync.realpathSync(os.tmpdir()), "gjc-plain-named-"));
+		directories.push(root);
+		const dir = path.join(root, "artifacts");
+		await fsp.mkdir(dir, { mode: 0o700 });
+		await fsp.writeFile(path.join(dir, ".artifact-id-0"), "", { flag: "wx", mode: 0o600 });
+		await fsp.writeFile(path.join(dir, "0.read.log"), "old", { flag: "wx", mode: 0o600 });
+		const manager = new ArtifactManager(dir);
+		expect(await manager.readRange("0")).toBe("old");
+
+		fsSync.unlinkSync(path.join(dir, ".artifact-id-0"));
+		await fsp.writeFile(path.join(dir, ".artifact-id-0"), "0.bash.log", { flag: "wx", mode: 0o600 });
+		await fsp.writeFile(path.join(dir, "0.bash.log"), "reused", { flag: "wx", mode: 0o600 });
+		const past = new Date(Date.now() - 1000);
+		fsSync.utimesSync(dir, past, past);
+		await expect(manager.readRange("0")).rejects.toThrow("ambiguous id");
+		await expect(new ArtifactManager(dir).readRange("0")).rejects.toThrow("ambiguous id");
+	});
+
+	it("does not reuse an absent-claim miss after the root changes", async () => {
+		const { store, dir } = await openRoot(4);
+		const manager = new ArtifactManager(store);
+		expect(await manager.exists("999999")).toBe(false);
+		await store.publishNoReplace("0.read.log", Buffer.from("raw"));
+		const past = new Date(Date.now() - 1000);
+		fsSync.utimesSync(dir, past, past);
+		expect(await manager.readRange("0")).toBe("raw");
+	});
+
 	it("drops a plain cold scan when the directory is replaced during listing", async () => {
 		const root = await fsp.mkdtemp(path.join(fsSync.realpathSync(os.tmpdir()), "gjc-plain-scan-"));
 		directories.push(root);
