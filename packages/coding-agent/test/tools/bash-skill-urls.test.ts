@@ -14,6 +14,7 @@ import type { Skill } from "../../src/extensibility/skills";
 import { InternalUrlRouter, resolveLocalUrlToPath } from "../../src/internal-urls";
 import type { ToolSession } from "../../src/tools";
 import { BashTool } from "../../src/tools/bash";
+import * as bashSkillUrls from "../../src/tools/bash-skill-urls";
 import {
 	expandInternalUrls,
 	expandSkillUrls,
@@ -3184,5 +3185,197 @@ describe("rule:// session-scoped rule lookup", () => {
 			resetActiveRulesForTests();
 			await rm(parent, { recursive: true, force: true });
 		}
+	});
+});
+
+/**
+ * Bash prepares command and env URLs from one call's session authority. A cold
+ * fork while command expansion is pending must not let env local:// resolution
+ * read the successor session's root or create directories there.
+ */
+function createOwnedBashTool(options: {
+	cwd: string;
+	agentDir: string;
+	ownerToken: () => symbol;
+	identityGeneration: () => number;
+	sessionId: () => string;
+	localOptions: () => {
+		getAgentDir: () => string;
+		getArtifactsDir: () => string | null;
+		isManagedDestination: () => boolean;
+		getSessionId: () => string;
+	};
+}): BashTool {
+	const session = {
+		cwd: options.cwd,
+		getSessionFile: () => null,
+		getSessionId: options.sessionId,
+		getSessionAgentDir: () => options.agentDir,
+		getArtifactOwnerToken: options.ownerToken,
+		getSessionIdentityGeneration: options.identityGeneration,
+		getLocalProtocolOptions: options.localOptions,
+		skills: [],
+		rules: [],
+		settings: {
+			has(key: string) {
+				return this.get(key) !== undefined;
+			},
+			get(key: string) {
+				if (key === "bashInterceptor.enabled") return false;
+				if (key === "async.enabled") return false;
+				if (key === "bash.autoBackground.enabled") return false;
+				if (key === "bash.autoBackground.thresholdMs") return 60_000;
+				if (key === "bash.stripTrailingHeadTail") return false;
+				return undefined;
+			},
+			getBashInterceptorRules() {
+				return [];
+			},
+			getAgentDir: () => options.agentDir,
+			...stubBashExecutorSettings,
+		},
+	} as unknown as ToolSession;
+	return new BashTool(session);
+}
+
+describe("bash local:// expansion ownership", () => {
+	const ownedRoots: string[] = [];
+
+	async function pathExists(target: string): Promise<boolean> {
+		try {
+			await lstat(target);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	async function makeRoot(label: string): Promise<string> {
+		const root = await mkdtemp(path.join(tmpdir(), `bash-local-owner-${label}-`));
+		ownedRoots.push(root);
+		return root;
+	}
+
+	afterEach(async () => {
+		resetActiveRulesForTests();
+		await disposeAllShellSessions();
+		for (const root of ownedRoots.splice(0)) await rm(root, { recursive: true, force: true });
+	});
+
+	it("rejects env local:// after a cold fork during command URL expansion", async () => {
+		const root = await makeRoot("command");
+		const agentDir = path.join(root, "agent");
+		const originalArtifacts = path.join(root, "original-artifacts");
+		const successorArtifacts = path.join(root, "successor-artifacts");
+		let ownerToken = Symbol("origin-owner");
+		let artifactsDir = originalArtifacts;
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const tool = createOwnedBashTool({
+			cwd: root,
+			agentDir,
+			ownerToken: () => ownerToken,
+			identityGeneration: () => 1,
+			sessionId: () => "owned-session",
+			localOptions: () => ({
+				getAgentDir: () => agentDir,
+				getArtifactsDir: () => artifactsDir,
+				isManagedDestination: () => false,
+				getSessionId: () => "owned-session",
+			}),
+		});
+		const expand = spyOn(bashSkillUrls, "expandInternalUrls").mockImplementationOnce(async command => {
+			started.resolve();
+			await release.promise;
+			return command;
+		});
+		try {
+			const pending = tool.execute("fork-during-command-expansion", {
+				command: "printf test",
+				env: { PAYLOAD: "local://handoffs/result.txt" },
+			});
+			await started.promise;
+			ownerToken = Symbol("successor-owner");
+			artifactsDir = successorArtifacts;
+			release.resolve();
+			await expect(pending).rejects.toThrow("Tool session owner changed");
+			expect(await pathExists(successorArtifacts)).toBe(false);
+		} finally {
+			release.resolve();
+			expand.mockRestore();
+		}
+	});
+
+	it("rejects env local:// after a microtask cold fork between command and env expansion", async () => {
+		const root = await makeRoot("microtask");
+		const agentDir = path.join(root, "agent");
+		const originalArtifacts = path.join(root, "original-artifacts");
+		const successorArtifacts = path.join(root, "successor-artifacts");
+		let ownerToken = Symbol("origin-owner");
+		let artifactsDir = originalArtifacts;
+		const tool = createOwnedBashTool({
+			cwd: root,
+			agentDir,
+			ownerToken: () => ownerToken,
+			identityGeneration: () => 1,
+			sessionId: () => "owned-session",
+			localOptions: () => ({
+				getAgentDir: () => agentDir,
+				getArtifactsDir: () => artifactsDir,
+				isManagedDestination: () => false,
+				getSessionId: () => "owned-session",
+			}),
+		});
+		queueMicrotask(() => {
+			ownerToken = Symbol("successor-owner");
+			artifactsDir = successorArtifacts;
+		});
+		await expect(
+			tool.execute("fork-between-expansions", {
+				command: "true",
+				env: { PAYLOAD: "local://handoffs/result.txt" },
+			}),
+		).rejects.toThrow("Tool session owner changed");
+		expect(await pathExists(successorArtifacts)).toBe(false);
+	});
+
+	it("rechecks ownership before creating env local:// directories after an async fork", async () => {
+		const root = await makeRoot("dirent");
+		const agentDir = path.join(root, "agent");
+		const originalArtifacts = path.join(root, "original-artifacts");
+		const successorArtifacts = path.join(root, "successor-artifacts");
+		let ownerToken = Symbol("origin-owner");
+		let artifactsDir = originalArtifacts;
+		let artifactsDirCalls = 0;
+		const tool = createOwnedBashTool({
+			cwd: root,
+			agentDir,
+			ownerToken: () => ownerToken,
+			identityGeneration: () => 1,
+			sessionId: () => "owned-session",
+			localOptions: () => ({
+				getAgentDir: () => agentDir,
+				getArtifactsDir: () => {
+					artifactsDirCalls += 1;
+					if (artifactsDirCalls === 2) {
+						queueMicrotask(() => {
+							ownerToken = Symbol("successor-owner");
+							artifactsDir = successorArtifacts;
+						});
+					}
+					return artifactsDir;
+				},
+				isManagedDestination: () => false,
+				getSessionId: () => "owned-session",
+			}),
+		});
+		await expect(
+			tool.execute("fork-before-local-mkdir", {
+				command: "true",
+				env: { PAYLOAD: "local://handoffs/result.txt" },
+			}),
+		).rejects.toThrow("Tool session owner changed");
+		expect(await pathExists(path.join(originalArtifacts, "local", "handoffs"))).toBe(false);
+		expect(await pathExists(successorArtifacts)).toBe(false);
 	});
 });

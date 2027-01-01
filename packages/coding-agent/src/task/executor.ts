@@ -66,7 +66,7 @@ import type { AuthStorage } from "../session/auth-storage";
 import type { ClientBridge } from "../session/client-bridge";
 import { type HostSessionStorage, resolveConfiguredHostSessionStorageModule } from "../session/host-session-storage";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "../session/messages";
-import { SessionManager, type SessionMemoryMode } from "../session/session-manager";
+import { type SessionArtifactPublication, SessionManager, type SessionMemoryMode } from "../session/session-manager";
 import { FileSessionStorage, type SessionStorage } from "../session/session-storage";
 import { truncateTail } from "../session/streaming-output";
 import { isCanonicalGjcWorkflowSkillFilesystemAlias } from "../skill-state/canonical-skills";
@@ -379,6 +379,12 @@ export interface ExecutorOptions {
 	sessionFile?: string | null;
 	persistArtifacts?: boolean;
 	artifactsDir?: string;
+	/**
+	 * Re-proves the launching owner before publishing direct output files.
+	 * Explicit paths bypass managed binding, so a path retired during execution
+	 * must fail before its body or metadata sidecar is written.
+	 */
+	assertOwner?: () => void;
 	/** Path to parent conversation context file */
 	contextFile?: string;
 	/** Whether the parent runtime actually exposes IRC coordination. */
@@ -499,14 +505,19 @@ export function assertTaskArtifactAuthority(manager: ArtifactManager | null | un
 }
 
 export class ManagedTaskPersistence {
-	readonly #artifacts: ArtifactManager;
 	readonly #taskId: string;
 	readonly #getArtifacts: () => ArtifactManager;
+	readonly #publication?: () => SessionArtifactPublication | undefined;
 
-	constructor(artifacts: ArtifactManager, taskId: string, getArtifacts: () => ArtifactManager = () => artifacts) {
-		this.#artifacts = artifacts;
+	constructor(
+		artifacts: ArtifactManager,
+		taskId: string,
+		getArtifacts: () => ArtifactManager = () => artifacts,
+		publication?: () => SessionArtifactPublication | undefined,
+	) {
 		this.#taskId = validateAllocatedTaskId(taskId);
 		this.#getArtifacts = getArtifacts;
+		this.#publication = publication;
 		requireManagedTaskStore(artifacts);
 	}
 
@@ -533,35 +544,72 @@ export class ManagedTaskPersistence {
 		return session;
 	}
 	async openStagedSession(cwd: string, attemptId?: string, filesystemScope?: "cwd"): Promise<SessionManager> {
-		const store = requireManagedTaskStore(this.#artifacts);
-		this.#artifacts.assertManagedBinding();
-		const sessionFile = path.join(this.#artifacts.dir, `${this.#taskId}.jsonl`);
-		const session = await SessionManager.stagedNestedManaged(
-			sessionFile,
-			SessionManager.nestedManagedDestination(store, this.#artifacts.dir),
-			store,
-			undefined,
-			attemptId,
-			filesystemScope,
-			cwd,
-			this.#artifacts,
-		);
-		this.#artifacts.assertManagedBinding();
-		return session;
+		const open = async (parentPublicationHeld: boolean) => {
+			const artifacts = this.#getArtifacts();
+			const store = requireManagedTaskStore(artifacts);
+			artifacts.assertManagedBinding();
+			const sessionFile = path.join(artifacts.dir, `${this.#taskId}.jsonl`);
+			const session = await SessionManager.stagedNestedManaged(
+				sessionFile,
+				SessionManager.nestedManagedDestination(store, artifacts.dir),
+				store,
+				undefined,
+				attemptId,
+				filesystemScope,
+				cwd,
+				artifacts,
+				this.#getArtifacts,
+				parentPublicationHeld,
+			);
+			artifacts.assertManagedBinding();
+			return session;
+		};
+		const publication = this.#publication?.();
+		if (!publication?.withPublication) return open(false);
+		return publication.withPublication(() => open(true));
 	}
 
 	async publishOutput(rawOutput: string, metadata: Uint8Array): Promise<void> {
-		const artifacts = this.#getArtifacts();
-		requireManagedTaskStore(artifacts);
-		artifacts.assertManagedBinding();
-		await withArtifactManagerFinalizationTurn(artifacts, () =>
-			artifacts.publishManagedOutputGeneration(
-				`${this.#taskId}.md.selector.json`,
-				`${this.#taskId}.md`,
-				Buffer.from(rawOutput, "utf8"),
-				metadata,
-			),
-		);
+		const publish = async () => {
+			const artifacts = this.#getArtifacts();
+			requireManagedTaskStore(artifacts);
+			artifacts.assertManagedBinding();
+			const assertPublicationOwner = () => {
+				const current = this.#getArtifacts();
+				if (current !== artifacts) throw new Error("Managed Task publication owner changed");
+				current.assertManagedBinding();
+			};
+			await withArtifactManagerFinalizationTurn(artifacts, () => {
+				assertPublicationOwner();
+				return artifacts.publishManagedOutputGeneration(
+					`${this.#taskId}.md.selector.json`,
+					`${this.#taskId}.md`,
+					Buffer.from(rawOutput, "utf8"),
+					metadata,
+					{ assertPublicationOwner },
+				);
+			});
+		};
+		const publication = this.#publication?.();
+		if (!publication?.withPublication) return publish();
+		return publication.withPublication(publish);
+	}
+
+	async publishReviewFindings(findings: ReportFindingDetails[]): Promise<ReviewFindingsArtifactRef> {
+		const publish = async () => {
+			const artifacts = this.#getArtifacts();
+			requireManagedTaskStore(artifacts);
+			artifacts.assertManagedBinding();
+			const assertPublicationOwner = () => {
+				const current = this.#getArtifacts();
+				if (current !== artifacts) throw new Error("Managed Task publication owner changed");
+				current.assertManagedBinding();
+			};
+			return publishReviewFindingsArtifact(artifacts, this.#taskId, findings, assertPublicationOwner);
+		};
+		const publication = this.#publication?.();
+		if (!publication?.withPublication) return publish();
+		return publication.withPublication(publish);
 	}
 }
 
@@ -569,8 +617,9 @@ export function createManagedTaskPersistence(
 	artifacts: ArtifactManager,
 	taskId: string,
 	getArtifacts?: () => ArtifactManager,
+	publication?: () => SessionArtifactPublication | undefined,
 ): ManagedTaskPersistence {
-	return new ManagedTaskPersistence(artifacts, taskId, getArtifacts);
+	return new ManagedTaskPersistence(artifacts, taskId, getArtifacts, publication);
 }
 
 const MAX_REVIEW_FINDINGS_ARTIFACT_BYTES = 16 * 1024 * 1024;
@@ -608,6 +657,7 @@ async function publishReviewFindingsArtifact(
 	manager: ArtifactManager,
 	taskId: string,
 	findings: ReportFindingDetails[],
+	assertOwner?: () => void,
 ): Promise<ReviewFindingsArtifactRef> {
 	const payload: ReviewFindingsArtifactPayload = {
 		version: 1,
@@ -620,9 +670,10 @@ async function publishReviewFindingsArtifact(
 	const sizeBytes = Buffer.byteLength(serialized, "utf8");
 	if (sizeBytes > MAX_REVIEW_FINDINGS_ARTIFACT_BYTES) throw new Error("review findings artifact exceeds limit");
 	const sha256 = createHash("sha256").update(serialized).digest("hex");
-	const artifactId = await withArtifactManagerFinalizationTurn(manager, () =>
-		manager.save(serialized, "review-findings", { maxBytes: sizeBytes }),
-	);
+	const artifactId = await withArtifactManagerFinalizationTurn(manager, () => {
+		assertOwner?.();
+		return manager.save(serialized, "review-findings", { maxBytes: sizeBytes, assertOwner });
+	});
 	return { uri: `artifact://${artifactId}`, sizeBytes, sha256, findingCount: findings.length };
 }
 
@@ -2822,11 +2873,14 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 						});
 						await openedSessionManager.refreshStagedCommitSnapshot();
 						checkAbort();
+						openedSessionManager.assertStagedCommitAuthority();
+						openedSessionManager.finalizeStagedCommit();
+						// Visibility is irreversible after promotion authority and finalization, including when a lifecycle listener cancels synchronously.
+						preflightFenceCrossed = true;
+						// Both callbacks are synchronous external surfaces: registration invokes change listeners and start emission invokes lifecycle listeners.
+						// Publish only after finalization and the fence, so listener authority changes or registration failures cannot roll back a visible start.
 						registerLiveHandle();
 						emitLifecycleStart();
-						// Visibility is irreversible, including when a lifecycle listener cancels synchronously.
-						preflightFenceCrossed = true;
-						openedSessionManager.finalizeStagedCommit();
 						finishPublicationCleanup?.();
 						finishPublicationCleanup = undefined;
 					} catch (error) {
@@ -2992,15 +3046,20 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 				error = undefined;
 			} else if (!abortSignal.aborted) {
 				error = formatExecutionError(err);
+				const postFenceBeforeRequest = options.preflightDurable && preflightFenceCrossed && !llmRequestStarted;
 				if (options.preflightDurable && preflightFenceCrossed) {
-					const facts = transportFactsFromError(err) ?? transportFailureFacts(err);
-					preflightFailure = facts
-						? { kind: "transport", class: classifyFallbackTrigger(facts).class }
-						: { kind: "transport", class: "other" };
+					// A callback failure after finalized publication does not describe a
+					// transport failure; the transcript and artifacts are already visible.
+					if (!postFenceBeforeRequest) {
+						const facts = transportFactsFromError(err) ?? transportFailureFacts(err);
+						preflightFailure = facts
+							? { kind: "transport", class: classifyFallbackTrigger(facts).class }
+							: { kind: "transport", class: "other" };
+					}
 				} else if (options.preflightProbe || options.preflightDurable) {
 					preflightFailure = classifyAutoroutingPreflightFailure(err, preflightOperation);
 				}
-				if (!llmRequestStarted)
+				if (!llmRequestStarted && !postFenceBeforeRequest)
 					setupFailure = createSetupFailureSummary(err instanceof AggregateError ? error : err);
 			}
 		} finally {
@@ -3138,9 +3197,18 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 	let reviewFindingsPublicationFailed = false;
 	if (reportFindingDetails && reportFindingDetails.length > 0) {
 		try {
-			const manager = options.parentArtifactManager;
-			if (!manager) throw new Error("review findings artifact authority unavailable");
-			reviewFindingsRef = await publishReviewFindingsArtifact(manager, id, reportFindingDetails);
+			if (options.managedPersistence) {
+				reviewFindingsRef = await options.managedPersistence.publishReviewFindings(reportFindingDetails);
+			} else {
+				const manager = options.parentArtifactManager;
+				if (!manager) throw new Error("review findings artifact authority unavailable");
+				reviewFindingsRef = await publishReviewFindingsArtifact(
+					manager,
+					id,
+					reportFindingDetails,
+					options.assertOwner,
+				);
+			}
 		} catch {
 			reviewFindingsPublicationFailed = true;
 			exitCode = 1;
@@ -3168,13 +3236,17 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 			const lineCount = rawOutput.split("\n").length;
 			const sha256 = createHash("sha256").update(rawOutput).digest("hex");
 			const createdAt = new Date().toISOString();
-			if (!managedPersistence) await Bun.write(path.join(options.artifactsDir, `${id}.md`), rawOutput);
 			const metadataBytes = Buffer.from(
 				JSON.stringify({ id, kind: "agent-output", sizeBytes: byteSize, lineCount, sha256, createdAt }, null, 2),
 				"utf8",
 			);
 			if (managedPersistence) await managedPersistence.publishOutput(rawOutput, metadataBytes);
-			else await Bun.write(path.join(options.artifactsDir, `${id}.md.meta.json`), metadataBytes);
+			else {
+				options.assertOwner?.();
+				await Bun.write(path.join(options.artifactsDir, `${id}.md`), rawOutput);
+				options.assertOwner?.();
+				await Bun.write(path.join(options.artifactsDir, `${id}.md.meta.json`), metadataBytes);
+			}
 			outputMeta = {
 				lineCount,
 				charCount: rawOutput.length,
