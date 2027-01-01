@@ -597,6 +597,41 @@ export function truncateHeadBytes(data: string | Uint8Array, maxBytes: number): 
 	return truncateBytesWindowed(data, maxBytes, "head");
 }
 
+/**
+ * Truncate a string/buffer to fit within a byte limit while keeping the head,
+ * pulling the cut back before any configured plain secret that the preview
+ * cutoff would partially expose. The returned byte count matches the adjusted
+ * text so truncation metadata stays accurate after masking.
+ */
+export function truncateHeadBytesWithSecretAwareness(
+	data: string | Uint8Array,
+	maxBytes: number,
+	secrets?: readonly string[],
+): ByteTruncationResult {
+	const head = truncateHeadBytes(data, maxBytes);
+	const activeSecrets = secrets ?? activePlainSecrets();
+	if (head.bytes === 0 || !activeSecrets?.some(secret => secret.length > 0)) return head;
+	const source = typeof data === "string" ? data : asBuffer(data).toString("utf-8");
+	let cut = head.text.length;
+	while (cut > 0) {
+		const next = Math.min(
+			columnHeadEndOutsideSecrets(source, cut, activeSecrets),
+			columnHeadEndBeforeOpenPrefix(source, cut, activeSecrets),
+		);
+		if (next >= cut) break;
+		cut = next;
+	}
+	while (cut > 0 && cut < source.length) {
+		const prev = source.charCodeAt(cut - 1);
+		const curr = source.charCodeAt(cut);
+		if (prev >= 0xd800 && prev <= 0xdbff && curr >= 0xdc00 && curr <= 0xdfff) cut--;
+		else break;
+	}
+	if (cut >= head.text.length) return head;
+	const text = source.slice(0, cut);
+	return { text, bytes: Buffer.byteLength(text, "utf-8") };
+}
+
 // =============================================================================
 // Line-level utilities
 // =============================================================================
@@ -820,6 +855,20 @@ export function truncateTail(content: string, options: TruncationOptions = {}): 
 	let truncatedBy: "lines" | "bytes" = "lines";
 
 	while (includedLines < maxLines) {
+		// A terminal LF is a line terminator, not a content line. When the preceding
+		// content line cannot fit the byte budget, keep that oversized line as the
+		// tail candidate instead of returning only the synthetic empty EOF record.
+		if (includedLines === 0 && end === content.length && content.length > 1 && content.charCodeAt(end - 1) === 0x0a) {
+			const prevNl = content.lastIndexOf(NL, end - 2);
+			const prevStart = prevNl === -1 ? 0 : prevNl + 1;
+			const prevEnd = end - 1;
+			const prevCodeUnits = prevEnd - prevStart;
+			if (prevCodeUnits > 0) {
+				const prevBytes =
+					prevCodeUnits > maxBytes ? prevCodeUnits : Buffer.byteLength(content.slice(prevStart, prevEnd), "utf-8");
+				if (prevBytes > maxBytes) end = prevEnd;
+			}
+		}
 		const nl = content.lastIndexOf(NL, end - 1);
 		const lineStart = nl === -1 ? 0 : nl + 1;
 
@@ -966,8 +1015,11 @@ function outputByteCount(result: TruncationResult): number {
 }
 
 function lastSourceLineBytes(content: string): number {
-	const lineStart = content.lastIndexOf(NL) + 1;
-	return Buffer.byteLength(content.slice(lineStart), "utf-8");
+	// A trailing LF terminates the last content line instead of adding another line.
+	let end = content.length;
+	if (end > 0 && content.charCodeAt(end - 1) === 0x0a) end -= 1;
+	const lineStart = content.lastIndexOf(NL, end - 1) + 1;
+	return Buffer.byteLength(content.slice(lineStart, end), "utf-8");
 }
 
 function makeReadSegment(
@@ -1074,13 +1126,19 @@ export function truncateMiddleWindows(content: string, options: TruncationOption
 		const tail = truncateTail(content, { maxBytes: tailBytes || maxBytes, maxLines: tailLines || maxLines });
 		return oneSided("tail-only", tail, totalLines - outputLineCount(tail) + 1);
 	}
+	const tailStartLine = (tail: TruncationResult): number => {
+		const kept = outputLineCount(tail);
+		const skippedTrailingEmpty =
+			tail.lastLinePartial === true && content.length > 0 && content.charCodeAt(content.length - 1) === 0x0a;
+		return totalLines - kept + (skippedTrailingEmpty ? 0 : 1);
+	};
 	if (tailBytes <= 0 || tailLines <= 0) {
 		const head = truncateHead(content, { maxBytes: headBytes, maxLines: headLines });
 		if (head.firstLineExceedsLimit) {
 			// A degenerate tail line budget still allows one partial line; fall back
 			// to the tail preview rather than rendering an empty head window.
 			const tail = truncateTail(content, { maxBytes: tailBytes || maxBytes, maxLines: Math.max(1, tailLines) });
-			return oneSided("tail-only", tail, totalLines - outputLineCount(tail) + 1);
+			return oneSided("tail-only", tail, tailStartLine(tail));
 		}
 		return oneSided("head-only", head, 1);
 	}
@@ -1094,13 +1152,13 @@ export function truncateMiddleWindows(content: string, options: TruncationOption
 
 	// Head unusable (first line exceeds budget) → tail-only.
 	if (headLinesKept === 0 || head.firstLineExceedsLimit) {
-		return oneSided("tail-only", tail, totalLines - tailLinesKept + 1);
+		return oneSided("tail-only", tail, tailStartLine(tail));
 	}
 	// Tail unusable → head-only.
 	if (tailLinesKept === 0) return oneSided("head-only", head, 1);
 
 	const headEnd = headLinesKept;
-	const tailStart = totalLines - tailLinesKept + 1;
+	const tailStart = tailStartLine(tail);
 	const overlap: ReadWindow["overlap"] =
 		headEnd + 1 < tailStart ? "disjoint" : headEnd + 1 === tailStart ? "adjacent" : "overlapping";
 	const tailPartial = tail.lastLinePartial === true;

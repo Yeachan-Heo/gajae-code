@@ -33,6 +33,7 @@ import {
 	formatMiddleElisionMarker,
 	truncateHead,
 	truncateHeadBytes,
+	truncateHeadBytesWithSecretAwareness,
 	truncateMiddleWindows,
 	truncateTailBytes,
 	truncateTextWithSecretAwareness,
@@ -350,16 +351,29 @@ function selectReceiptWindow(
 	const totalLines = allLines.length;
 	const fullContent = allLines.join("\n");
 	const totalBytes = Buffer.byteLength(fullContent, "utf-8");
+	// A terminal LF is a line terminator. If the preceding content line is
+	// oversized, select from that line instead of the synthetic empty EOF record.
+	let candidateLines = allLines;
+	if (
+		direction === "tail" &&
+		allLines.length > 1 &&
+		allLines[allLines.length - 1] === "" &&
+		budgetLines >= 1 &&
+		budgetBytes > 0 &&
+		Buffer.byteLength(allLines[allLines.length - 2] ?? "", "utf-8") > budgetBytes
+	) {
+		candidateLines = allLines.slice(0, -1);
+	}
 	const take = (from: number, step: 1 | -1): { picked: string[]; bytes: number; truncatedBy?: "lines" | "bytes" } => {
 		const picked: string[] = [];
 		let bytes = 0;
 		let truncatedBy: "lines" | "bytes" | undefined;
-		for (let i = from; i >= 0 && i < allLines.length; i += step) {
+		for (let i = from; i >= 0 && i < candidateLines.length; i += step) {
 			if (picked.length >= budgetLines) {
 				truncatedBy = "lines";
 				break;
 			}
-			const lineBytes = Buffer.byteLength(allLines[i] ?? "", "utf-8") + (picked.length > 0 ? 1 : 0);
+			const lineBytes = Buffer.byteLength(candidateLines[i] ?? "", "utf-8") + (picked.length > 0 ? 1 : 0);
 			if (bytes + lineBytes > budgetBytes) {
 				// Report the constraint that actually bound the window. When the
 				// line budget was already full, the byte overflow is incidental and
@@ -368,16 +382,17 @@ function selectReceiptWindow(
 				truncatedBy = picked.length >= budgetLines ? "lines" : "bytes";
 				break;
 			}
-			picked.push(allLines[i] ?? "");
+			picked.push(candidateLines[i] ?? "");
 			bytes += lineBytes;
 		}
 		return { picked, bytes, truncatedBy };
 	};
-	const taken = direction === "head" ? take(0, 1) : take(allLines.length - 1, -1);
+	const taken = direction === "head" ? take(0, 1) : take(candidateLines.length - 1, -1);
 	if (direction === "tail" && taken.picked.length === 0 && totalLines > 0 && budgetLines >= 1 && budgetBytes > 0) {
 		// The edge line is larger than the whole byte budget. Keep its UTF-8
 		// suffix as a partial line instead of returning an empty window.
-		const line = allLines[totalLines - 1] ?? "";
+		const lineIndex = candidateLines.length - 1;
+		const line = candidateLines[lineIndex] ?? "";
 		const lineBytes = Buffer.byteLength(line, "utf-8");
 		const preview = truncateTailBytes(line, budgetBytes);
 		if (preview.text.length > 0) {
@@ -386,7 +401,7 @@ function selectReceiptWindow(
 				content: preview.text,
 				lines: 1,
 				bytes: preview.bytes,
-				origin: { startLine: totalLines, endLine: totalLines },
+				origin: { startLine: lineIndex + 1, endLine: lineIndex + 1 },
 				sourceLineBytes: lineBytes,
 				lastLinePartial: true,
 			};
@@ -1013,7 +1028,7 @@ export async function streamLinesFromFile(
 		trimCurrentLineBuffer(ringBudgetBytes);
 	};
 
-	const finalizeLine = () => {
+	const finalizeLine = (isSyntheticEof = false) => {
 		if (lineIndex >= startLine && (selectedLineLimit === null || selectedLinesSeen < selectedLineLimit)) {
 			selectedBytesTotal += currentLineLength + (selectedLinesSeen > 0 ? 1 : 0);
 			selectedLinesSeen++;
@@ -1051,6 +1066,17 @@ export async function streamLinesFromFile(
 				firstLineByteLength = currentLineLength;
 			}
 		} else if (inWindow()) {
+			// A terminal LF does not replace an oversized pending line with an empty
+			// synthetic EOF record; preserve the partial-tail candidate instead.
+			if (isSyntheticEof && oversizedPending !== undefined) {
+				lineIndex++;
+				currentLineLength = 0;
+				currentLineKept = 0;
+				currentLineChunks = [];
+				currentLineDropped = false;
+				setupLineState();
+				return;
+			}
 			const lineText = decodeLine();
 			if (collect === "both" && state === "full-fit") {
 				const separatorBytes = fitLines.length > 0 ? 1 : 0;
@@ -1120,11 +1146,14 @@ export async function streamLinesFromFile(
 		if (fileHandle) await fileHandle.close();
 	}
 
-	if (endedWithNewline || currentLineLength > 0 || !sawAnyByte) finalizeLine();
+	if (endedWithNewline || currentLineLength > 0 || !sawAnyByte) finalizeLine(endedWithNewline);
 
 	let firstLinePreview: { text: string; bytes: number } | undefined;
 	if (firstLinePreviewBytes > 0) {
-		const { text, bytes } = truncateHeadBytes(Buffer.concat(firstLinePreviewChunks, firstLinePreviewBytes), maxBytes);
+		const { text, bytes } = truncateHeadBytesWithSecretAwareness(
+			Buffer.concat(firstLinePreviewChunks, firstLinePreviewBytes),
+			maxBytes,
+		);
 		firstLinePreview = { text, bytes };
 	}
 
@@ -2069,7 +2098,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			direction === "head" &&
 			options.resultByteCeiling === undefined &&
 			relativeWindow.kind === "head-only" &&
-			relativeWindow.head === undefined;
+			relativeWindow.head === undefined &&
+			(!receipt || (budgetLines > 0 && budgetBytes > 0));
 		const legacyHeadByteCeiling = options.resultByteCeiling ?? (oversizedHeadWindow ? budgetBytes : undefined);
 		const window = rebaseWindow(relativeWindow, receipt ? 0 : rangeStart);
 		// Keep explicit ranges in the selected-window coordinate system for truncation metadata.
@@ -2127,7 +2157,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			if (legacy.firstLineExceedsLimit) {
 				const firstLine = allLines[startLine] ?? "";
 				const firstLineBytes = Buffer.byteLength(firstLine, "utf-8");
-				const snippet = truncateHeadBytes(firstLine, legacyHeadByteCeiling);
+				const snippet = options.raw
+					? truncateHeadBytes(firstLine, legacyHeadByteCeiling)
+					: truncateHeadBytesWithSecretAwareness(firstLine, legacyHeadByteCeiling);
 				legacyHeadPreview = { bytes: snippet.bytes, sourceBytes: firstLineBytes };
 				const previewResult = snippet.bytes > 0 ? { ...legacy, outputBytes: snippet.bytes } : legacy;
 				truncationResult = previewResult;

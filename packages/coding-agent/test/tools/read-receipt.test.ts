@@ -488,6 +488,49 @@ describe("read receipt by default", () => {
 		expect(textOf(completeBare)).not.toContain("re-read");
 	});
 
+	it("does not leak a configured plain-secret prefix through the oversized bare receipt preview", async () => {
+		const file = path.join(testDir, "secret-document.pdf");
+		fs.writeFileSync(file, "not a real pdf");
+		const secret = "SECRET-CANARY-ALPHA-0123456789-OVERSIZED-PREVIEW";
+		const prefix = secret.slice(0, 24);
+		markitContent = `${`a`.repeat(10_240 - 24)}${secret}tail`;
+
+		const agentDir = path.join(testDir, "agent");
+		fs.mkdirSync(agentDir, { recursive: true });
+		fs.mkdirSync(path.join(testDir, ".gjc"), { recursive: true });
+		fs.writeFileSync(path.join(agentDir, "config.yml"), "secrets:\n  enabled: true\n");
+		fs.writeFileSync(path.join(testDir, ".gjc", "secrets.yml"), JSON.stringify([{ type: "plain", content: secret }]));
+		const settings = await Settings.loadForScope({ cwd: testDir, agentDir });
+		try {
+			const result = await read(file, settings);
+			const body = bodyOf(result);
+			const text = textOf(result);
+			const bodyBytes = Buffer.byteLength(body, "utf8");
+
+			expect(body.length).toBeGreaterThan(0);
+			expect(bodyBytes).toBeLessThanOrEqual(10 * 1024);
+			expect(body.length).toBeLessThan(markitContent.length);
+			expect(body).not.toContain(secret);
+			expect(body).not.toContain(prefix);
+			expect(text).not.toContain(prefix);
+			expect(result.details?.truncation?.outputBytes).toBe(bodyBytes);
+			expect(result.details?.meta?.truncation?.outputBytes).toBe(bodyBytes);
+		} finally {
+			await settings.close();
+		}
+	});
+
+	it("does not apply the oversized head fallback when the receipt line budget is zero", async () => {
+		const file = path.join(testDir, "zero-line-budget.pdf");
+		fs.writeFileSync(file, "not a real pdf");
+		const payload = "zero-line-budget-content-must-not-leak";
+		markitContent = payload;
+
+		const result = await read(file, receiptSettings({ "read.receiptBudgetLines": 0 }));
+		expect(bodyOf(result)).toBe("");
+		expect(textOf(result)).not.toContain(payload);
+	});
+
 	it("spills complete converted raw content instead of its 50 KiB preview", async () => {
 		const file = path.join(testDir, "large-document.pdf");
 		fs.writeFileSync(file, "not a real pdf");
@@ -506,6 +549,31 @@ describe("read receipt by default", () => {
 		expect(artifactPath).not.toBeNull();
 		expect(await Bun.file(artifactPath ?? "").text()).toBe(markitContent);
 	});
+	it("keeps partial previews for an LF-terminated oversized converted document", async () => {
+		const file = path.join(testDir, "oversized-lf.pdf");
+		fs.writeFileSync(file, "not a real pdf");
+		markitContent = `${`x`.repeat(60_000)}\n`;
+		const settings = receiptSettings({ "read.receiptBudgetLines": 1 });
+
+		for (const truncation of ["last", "both"] as const) {
+			const result = await read(file, settings, { truncation });
+			const text = textOf(result);
+			const meta = result.details?.meta?.truncation;
+
+			expect(text).toContain("x");
+			expect(text).toContain("Showing last");
+			expect(text).toContain("of line 1");
+			expect(result.details?.truncation?.lastLinePartial).toBe(true);
+			expect(meta?.direction).toBe("tail");
+			expect(meta?.truncatedBy).toBe("bytes");
+			expect(meta?.partialLine).toEqual({
+				line: 1,
+				bytes: truncation === "last" ? 10_240 : 5_120,
+				sourceBytes: 60_000,
+			});
+		}
+	});
+
 	it("keeps an oversized multibyte first bare line within the receipt byte budget", async () => {
 		const file = path.join(testDir, "oversized-first-line.txt");
 		fs.writeFileSync(file, "😀".repeat(6_000));

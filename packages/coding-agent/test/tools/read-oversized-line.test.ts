@@ -282,6 +282,85 @@ describe("read oversized line handling (#9159)", () => {
 		}
 	});
 
+	test("LF-terminated oversized line keeps partial previews for last and one-line-budget both", async () => {
+		const file = path.join(tempDir, "lf-terminated.txt");
+		await fs.writeFile(file, `${OVERSIZED}\n`);
+		const settings = baseSettings({ "read.receiptBudgetLines": 1 });
+		const tool = wrapToolWithMetaNotice(new ReadTool(createSession(tempDir, settings)));
+
+		for (const direction of ["last", "both"] as const) {
+			const result = await tool.execute(
+				`lf-${direction}`,
+				{ path: file, truncation: direction },
+				undefined,
+				undefined,
+				createContext(settings, tempDir),
+			);
+			const text = textOf(result);
+			const meta = result.details?.meta?.truncation;
+
+			expect(text).toContain("x");
+			expect(text).toContain("Showing last");
+			expect(text).toContain("of line 1");
+			expect(text).toContain("line is");
+			expect(result.details?.truncation?.truncated).toBe(true);
+			expect(result.details?.truncation?.lastLinePartial).toBe(true);
+			expect(result.details?.truncation?.totalBytes).toBe(60_001);
+			expect(meta).toBeDefined();
+			expect(meta?.truncatedBy).toBe("bytes");
+			expect(meta?.totalBytes).toBe(60_001);
+			expect(meta?.partialLine).toEqual({
+				line: 1,
+				bytes: direction === "last" ? 10_240 : 5_120,
+				sourceBytes: 60_000,
+			});
+		}
+	});
+
+	test("LF-terminated oversized line keeps partial previews on archive and ACP reads", async () => {
+		const archivePath = path.join(tempDir, "lf.tar.gz");
+		await Bun.write(
+			archivePath,
+			await new Bun.Archive({ "docs/lf.txt": `${OVERSIZED}\n` }, { compress: "gzip" }).bytes(),
+		);
+		const settings = baseSettings();
+		const archiveTool = wrapToolWithMetaNotice(new ReadTool(createSession(tempDir, settings)));
+		const acpFile = path.join(tempDir, "lf-acp.txt");
+		await fs.writeFile(acpFile, "disk");
+		const acpTool = wrapToolWithMetaNotice(
+			new ReadTool(createSession(tempDir, settings, { readTextFile: async () => `${OVERSIZED}\n` })),
+		);
+
+		for (const direction of ["last", "both"] as const) {
+			for (const [label, tool, pathArg] of [
+				["archive", archiveTool, `${archivePath}:docs/lf.txt`],
+				["acp", acpTool, acpFile],
+			] as const) {
+				const result = await tool.execute(
+					`lf-${label}-${direction}`,
+					{ path: pathArg, truncation: direction },
+					undefined,
+					undefined,
+					createContext(settings, tempDir),
+				);
+				const text = textOf(result);
+				const meta = result.details?.meta?.truncation;
+
+				expect(text).toContain("x");
+				expect(text).toContain("Showing last");
+				expect(text).toContain("of line 1");
+				expect(result.details?.truncation?.lastLinePartial).toBe(true);
+				expect(meta?.direction).toBe("tail");
+				expect(meta?.truncatedBy).toBe("bytes");
+				expect(meta?.partialLine).toEqual({
+					line: 1,
+					bytes: direction === "last" ? 51_200 : 25_600,
+					sourceBytes: 60_000,
+				});
+			}
+		}
+	});
+
 	test("local receipt reads keep oversized-line previews and metadata for head, last, and both", async () => {
 		const file = path.join(tempDir, "local.txt");
 		await fs.writeFile(file, OVERSIZED);
