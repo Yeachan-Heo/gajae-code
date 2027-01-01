@@ -5650,6 +5650,7 @@ const PY_OS_MUTATORS = new Set(
 	),
 );
 const COPY_SOURCE_MUTATORS = new Set(["copy", "copy2", "copyfile", "copyFile", "copyFileSync"]);
+const PYTHON_DESTINATION_KEYWORDS = new Set(["dst", "dest", "destination"]);
 /** Copy and rename write the destination, not only the source. */
 const TWO_ARG_MUTATORS = new Set(
 	"rename replace move copy copy2 copyfile symlink link renameSync copyFileSync rename copyFile symlinkSync symlink linkSync link".split(
@@ -5689,40 +5690,128 @@ const PYTHON_PATH_MUTATING_METHODS = new Set(
 	"unlink rmdir mkdir chmod lchmod rename symlink_to hardlink_to".split(" "),
 );
 
-function pythonOsOpenWrites(code: string, first: { raw: string; end: number }): boolean | null {
-	let cursor = first.end;
-	let positionalIndex = 1;
+function pythonArgument(raw: string): { name: string | null; value: string } {
+	const text = raw.trim();
+	const match = /^([A-Za-z_]\w*)\s*=\s*(?!=)([\s\S]*)$/.exec(text);
+	return match ? { name: match[1] ?? null, value: (match[2] ?? "").trim() } : { name: null, value: text };
+}
+
+function constantFlagExpressionWrites(raw: string): boolean | null {
+	const text = raw.replace(/require\s*\(\s*["'](?:node:)?fs["']\s*\)/g, "fs");
+	if (/\bO_(?:WRONLY|RDWR|CREAT|TRUNC|APPEND)\b/.test(text)) return true;
+	const identifiers = [...text.matchAll(/\b[A-Za-z_][A-Za-z0-9_]*\b/g)]
+		.map(match => match[0])
+		.filter(id => id !== "os" && id !== "posix" && id !== "fs" && id !== "constants");
+	if (
+		!identifiers.every(id =>
+			/^O_(?:RDONLY|CLOEXEC|NOFOLLOW|DIRECTORY|NONBLOCK|SYNC|DSYNC|NOCTTY|NOATIME|LARGEFILE|PATH)$/.test(id),
+		)
+	)
+		return null;
+	const numbers = text.match(/0[xX][0-9a-fA-F]+|0[oO][0-7]+|0[bB][01]+|\d+/g) ?? [];
+	if (!numbers.every(number => Number(number) === 0)) return null;
+	const leftover = text
+		.replace(/[A-Za-z_][A-Za-z0-9_]*/g, "")
+		.replace(/0[xX][0-9a-fA-F]+|0[oO][0-7]+|0[bB][01]+|\d+/g, "")
+		.replace(/[\s|&()+~.]/g, "");
+	return leftover.length === 0 ? false : null;
+}
+
+function pythonOsOpenDetails(code: string, argAt: number): { path: string; writes: boolean | null } | null {
+	let cursor = argAt;
+	let positionalIndex = 0;
+	let path: string | undefined;
 	let flags: string | undefined;
 	let unknown = false;
 	while (cursor < code.length) {
 		while (/\s/.test(code[cursor] ?? "")) cursor += 1;
-		if (code[cursor] !== ",") break;
-		const argument = readArg(code, cursor + 1);
-		if (!argument) break;
+		if (code[cursor] === ")") break;
+		const argument = readArg(code, cursor);
+		if (!argument) return null;
 		const raw = argument.raw.trim();
-		if (raw.startsWith("*") || raw.startsWith("**")) {
-			unknown = true;
-		} else {
-			const keyword = /^([A-Za-z_]\w*)\s*=\s*([\s\S]*)$/.exec(raw);
-			if (keyword?.[1] === "flags") {
+		if (raw.startsWith("*") || raw.startsWith("**")) unknown = true;
+		else {
+			const keyword = pythonArgument(raw);
+			if (keyword.name === "flags") {
 				if (flags !== undefined) unknown = true;
-				else flags = keyword[2];
-			} else if (!keyword && positionalIndex === 1) {
-				if (flags !== undefined) unknown = true;
-				else flags = raw;
+				else flags = keyword.value;
+			} else if (keyword.name === "path" || keyword.name === "file") {
+				if (path !== undefined) unknown = true;
+				else path = keyword.value;
+			} else if (keyword.name === null) {
+				if (positionalIndex === 0) {
+					if (path !== undefined) unknown = true;
+					else path = raw;
+				} else if (positionalIndex === 1) {
+					if (flags !== undefined) unknown = true;
+					else flags = raw;
+				}
 			}
 		}
 		positionalIndex += 1;
 		cursor = argument.end;
+		while (/\s/.test(code[cursor] ?? "")) cursor += 1;
+		if (code[cursor] === ",") {
+			cursor += 1;
+			continue;
+		}
+		if (code[cursor] === ")") break;
+		return null;
 	}
-	if (unknown || flags === undefined) return null;
-	const raw = flags
-		.trim()
-		.replace(/^\(([\s\S]*)\)$/, "$1")
-		.replace(/\s+/g, "");
-	if (/^(?:os\.|posix\.)?O_RDONLY$/.test(raw) || /^(?:0|0x0|0o0|0b0)$/.test(raw)) return false;
-	if (/\bO_(?:WRONLY|RDWR|CREAT|TRUNC|APPEND)\b/.test(flags)) return true;
-	return null;
+	if (path === undefined) return null;
+	if (unknown || flags === undefined) return { path, writes: null };
+	const flagsText = flags.trim();
+	const constant = constantFlagExpressionWrites(flagsText);
+	if (constant !== null) return { path, writes: constant };
+	if (/^(?:0[xX][0-9a-fA-F]+|0[oO][0-7]+|0[bB][01]+|\d+)$/.test(flagsText)) {
+		return { path, writes: Number(flagsText) !== 0 };
+	}
+	return { path, writes: null };
+}
+
+function pythonOpenDetails(code: string, argAt: number): { file: string; writes: boolean | null } | null {
+	let cursor = argAt;
+	let positionalIndex = 0;
+	let file: string | undefined;
+	let mode: string | undefined;
+	let unknown = false;
+	while (cursor < code.length) {
+		while (/\s/.test(code[cursor] ?? "")) cursor += 1;
+		if (code[cursor] === ")") break;
+		const argument = readArg(code, cursor);
+		if (!argument) return null;
+		const raw = argument.raw.trim();
+		if (raw.startsWith("*") || raw.startsWith("**")) unknown = true;
+		else {
+			const keyword = pythonArgument(raw);
+			if (keyword.name === "mode") {
+				if (mode !== undefined) unknown = true;
+				else mode = keyword.value;
+			} else if (keyword.name === "file" || keyword.name === "path") {
+				if (file !== undefined) unknown = true;
+				else file = keyword.value;
+			} else if (keyword.name === null) {
+				if (positionalIndex === 0) {
+					if (file !== undefined) unknown = true;
+					else file = raw;
+				} else if (positionalIndex === 1) {
+					if (mode !== undefined) unknown = true;
+					else mode = raw;
+				}
+			}
+		}
+		positionalIndex += 1;
+		cursor = argument.end;
+		while (/\s/.test(code[cursor] ?? "")) cursor += 1;
+		if (code[cursor] === ",") {
+			cursor += 1;
+			continue;
+		}
+		if (code[cursor] === ")") break;
+		return null;
+	}
+	if (file === undefined) return null;
+	return { file, writes: unknown ? null : modeWrites(mode) };
 }
 
 function nextCallArg(code: string, end: number): { raw: string; end: number } | null {
@@ -5735,36 +5824,6 @@ function nextCallArg(code: string, end: number): { raw: string; end: number } | 
 function hasRecursiveOptionAfter(code: string, end: number): boolean {
 	const second = nextCallArg(code, end);
 	return second !== null && /\brecursive\s*:\s*true\b/.test(second.raw);
-}
-
-function openModeWrites(code: string, first: { raw: string; end: number }): boolean | null {
-	let cursor = first.end;
-	let positionalIndex = 1;
-	let mode: string | undefined;
-	let unknownMode = false;
-	while (cursor < code.length) {
-		while (/\s/.test(code[cursor] ?? "")) cursor += 1;
-		if (code[cursor] !== ",") break;
-		const argument = readArg(code, cursor + 1);
-		if (!argument) break;
-		const raw = argument.raw.trim();
-		if (raw.startsWith("*") || raw.startsWith("**")) {
-			unknownMode = true;
-		} else {
-			const keyword = /^([A-Za-z_]\w*)\s*=\s*([\s\S]*)$/.exec(raw);
-			if (keyword?.[1] === "mode") {
-				if (mode !== undefined) unknownMode = true;
-				else mode = keyword[2];
-			} else if (!keyword && positionalIndex === 1) {
-				if (mode !== undefined) unknownMode = true;
-				else mode = raw;
-			}
-		}
-		positionalIndex += 1;
-		cursor = argument.end;
-	}
-	if (unknownMode) return null;
-	return modeWrites(mode);
 }
 
 /** Whitespace or a backslash-newline may sit before an attribute (`shutil .copy`). */
@@ -5805,7 +5864,7 @@ function collectSimpleInterpreterAssignments(code: string, language: "py" | "js"
 		}
 	} else {
 		for (const match of code.matchAll(
-			/(?:^|[;\n]\s*)(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*((?:'[^'\n]*'|"[^"\n]*"|`[^`\n\\]*`))\s*(?=;|\n|$|\/\/)/g,
+			/(?:^|[;\n]\s*)(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*((?:'[^'\n]*'|"[^"\n]*"|`[^`\n\\]*`))\s*(?=;|\n|$|\/\/|\/\*)/g,
 		)) {
 			if (match[1] && match[2]) record(match[1], match[2]);
 		}
@@ -5868,6 +5927,21 @@ function literalPathReceiver(parts: string[]): string | null {
 	return joined.length === 0 ? "." : joined;
 }
 
+function jsModeValueWrites(raw: string): boolean | null {
+	const literal = simpleLiteral(raw);
+	if (literal !== null) return /[wax+]/.test(literal);
+	const cleaned = raw
+		.trim()
+		.replace(/^\(([\s\S]*)\)$/, "$1")
+		.trim();
+	const constant = constantFlagExpressionWrites(cleaned);
+	if (constant !== null) return constant;
+	if (/^(?:0[xX][0-9a-fA-F]+|0[oO][0-7]+|0[bB][01]+|\d+)$/.test(cleaned)) {
+		return Number(cleaned) !== 0;
+	}
+	return null;
+}
+
 function jsOpenModeWrites(code: string, first: { raw: string; end: number }): boolean | null {
 	let cursor = first.end;
 	while (/\s/.test(code[cursor] ?? "")) cursor += 1;
@@ -5881,19 +5955,24 @@ function jsOpenModeWrites(code: string, first: { raw: string; end: number }): bo
 		for (const property of raw.slice(1, -1).matchAll(/([A-Za-z_$][\w$]*)\s*:\s*([^,}]+)/g)) {
 			const name = property[1] ?? "";
 			const value = (property[2] ?? "").trim();
-			if (name === "flags" || name === "mode") {
+			if (name === "flags") {
+				const parsed = jsModeValueWrites(value);
+				if (parsed === null) unknown = true;
+				else if (parsed) writes = true;
+			} else if (name === "mode") {
 				const literal = simpleLiteral(value);
-				if (literal === null) unknown = true;
-				else if (/[wax+]/.test(literal)) writes = true;
+				if (literal !== null) {
+					if (/[wax+]/.test(literal)) writes = true;
+				} else if (!/^(?:0[xX][0-9a-fA-F]+|0[oO][0-7]+|\d+)$/.test(value)) unknown = true;
 			} else if (name === "write" || name === "append" || name === "create" || name === "truncate") {
 				if (value === "true") writes = true;
 				else if (value !== "false") unknown = true;
 			}
 		}
-		if (unknown) return null;
+		if (unknown && !writes) return null;
 		return writes;
 	}
-	return modeWrites(raw);
+	return jsModeValueWrites(raw);
 }
 
 /** `Path.open()` defaults to read mode; a dynamic mode cannot be proven read-only. */
@@ -6183,19 +6262,20 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 		if (jsShellCall) {
 			const command = simpleLiteral(first.raw);
 			if (command !== null) {
-				let shellCommand = command;
+				let argv: string[] | null = null;
 				if (JS_CHILD_PROCESS_ARGV_COMMANDS.has(dotted || effectiveName)) {
-					const argv = nextCallArg(code, first.end);
-					if (argv?.raw.trim().startsWith("[")) {
-						const parsed = parseLiteralStringArray(argv.raw);
-						if (parsed) shellCommand = [command, ...parsed].join(" ");
+					const argvArg = nextCallArg(code, first.end);
+					if (argvArg?.raw.trim().startsWith("[")) {
+						const parsed = parseLiteralStringArray(argvArg.raw);
+						if (parsed) argv = [command, ...parsed];
 						else {
 							targets.explicitMutation = true;
 							targets.unknown = true;
 						}
 					}
 				}
-				mergeExtractedTargets(targets, extractBashTargets({ command: shellCommand }, 1, false));
+				if (argv) mergeArgvTargets(argv, targets);
+				else mergeExtractedTargets(targets, extractBashTargets({ command }, 1, false));
 			} else {
 				targets.explicitMutation = true;
 				targets.unknown = true;
@@ -6204,18 +6284,44 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 			continue;
 		}
 		if (pythonOsOpen) {
-			literalWrite(targets, first.raw, pythonOsOpenWrites(code, first), assignments);
+			const details = pythonOsOpenDetails(code, argAt);
+			if (details) literalWrite(targets, details.path, details.writes, assignments);
+			else {
+				targets.explicitMutation = true;
+				targets.unknown = true;
+			}
 			index = Math.max(first.end, index + 1);
 			continue;
 		}
 		if ((open && dotted === "") || jsOpenCall) {
-			literalWrite(
-				targets,
-				first.raw,
-				jsOpenCall ? jsOpenModeWrites(code, first) : openModeWrites(code, first),
-				assignments,
-			);
+			if (language === "py" && open && dotted === "") {
+				const details = pythonOpenDetails(code, argAt);
+				if (details) literalWrite(targets, details.file, details.writes, assignments);
+				else {
+					targets.explicitMutation = true;
+					targets.unknown = true;
+				}
+			} else {
+				literalWrite(targets, first.raw, jsOpenModeWrites(code, first), assignments);
+			}
 			index = Math.max(first.end, index + 1);
+			continue;
+		}
+		const mutatorName = dotted || effectiveName;
+		const firstArg = language === "py" ? pythonArgument(first.raw) : { name: null, value: first.raw };
+		const firstValue = language === "py" ? firstArg.value : first.raw;
+		if (language === "py" && COPY_SOURCE_MUTATORS.has(mutatorName)) {
+			const second = nextCallArg(code, first.end);
+			let destination: string | undefined;
+			if (firstArg.name !== null && PYTHON_DESTINATION_KEYWORDS.has(firstArg.name)) destination = firstArg.value;
+			if (second) {
+				const secondArg = pythonArgument(second.raw);
+				if (secondArg.name === null || PYTHON_DESTINATION_KEYWORDS.has(secondArg.name))
+					destination = secondArg.value;
+			}
+			if (destination !== undefined) literalWrite(targets, destination, true, assignments);
+			else literalWrite(targets, undefined, null, assignments);
+			index = Math.max(second?.end ?? first.end, index + 1);
 			continue;
 		}
 		const recursiveDelete =
@@ -6225,21 +6331,22 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 					dotted === "rm" ||
 					(dotted === "" && (effectiveName === "rmSync" || effectiveName === "rm"))) &&
 				hasRecursiveOptionAfter(code, first.end));
-		if (!COPY_SOURCE_MUTATORS.has(dotted || effectiveName)) literalWrite(targets, first.raw, true, assignments);
+		if (!COPY_SOURCE_MUTATORS.has(mutatorName)) literalWrite(targets, firstValue, true, assignments);
 		if (recursiveDelete) {
-			let literal = simpleLiteral(first.raw);
+			let literal = simpleLiteral(firstValue);
 			if (literal === null) {
-				const identifier = first.raw.trim();
+				const identifier = firstValue.trim();
 				if (/^[A-Za-z_$][\w$]*$/.test(identifier)) literal = assignments.get(identifier) ?? null;
 			}
 			if (literal && literal.length > 0) addRecursivePath(targets, literal);
 		}
 		let end = first.end;
-		if (TWO_ARG_MUTATORS.has(dotted || effectiveName)) {
+		if (TWO_ARG_MUTATORS.has(mutatorName)) {
 			const second = nextCallArg(code, first.end);
 			if (!second) literalWrite(targets, undefined, null, assignments);
 			else {
-				literalWrite(targets, second.raw, true, assignments);
+				const secondValue = language === "py" ? pythonArgument(second.raw).value : second.raw;
+				literalWrite(targets, secondValue, true, assignments);
 				end = second.end;
 			}
 		}
@@ -6545,9 +6652,31 @@ async function readFileBackedScript(cwd: string, operand: string): Promise<strin
 	}
 }
 
+function quoteShellArgument(value: string): string {
+	if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(value)) return value;
+	return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+function mergeArgvTargets(argv: string[], targets: ExtractedTargets): void {
+	const executable = argv[0];
+	if (!executable) return;
+	const base = /(?:^|\/)([^/]+)$/.exec(executable)?.[1] ?? executable;
+	const args = argv.slice(1);
+	if (/^(?:bash|sh|zsh|dash|ash|ksh|fish)$/.test(base)) {
+		const flagIndex = args.findIndex(arg => /^-[A-Za-z]*c[A-Za-z]*$/.test(arg));
+		if (flagIndex >= 0 && args[flagIndex + 1] !== undefined) {
+			mergeExtractedTargets(targets, extractBashTargets({ command: args[flagIndex + 1] ?? "" }, 1, false));
+			return;
+		}
+	}
+	const command = [executable, ...args.map(quoteShellArgument)].join(" ");
+	mergeExtractedTargets(targets, extractBashTargets({ command }, 1, false));
+}
+
 function mergePythonSubprocessCommand(script: string, start: number, targets: ExtractedTargets): void {
 	const first = script[start];
 	let command: string | null = null;
+	let argv: string[] | null = null;
 	if (first === "'" || first === '"') {
 		const arg = readArg(script, start);
 		command = arg ? simpleLiteral(arg.raw) : null;
@@ -6568,9 +6697,10 @@ function mergePythonSubprocessCommand(script: string, start: number, targets: Ex
 		}
 		const list = script.slice(start, cursor);
 		const tokens = [...list.matchAll(/['"]([^'"]*)['"]/g)].map(token => token[1] ?? "");
-		if (tokens.length > 0) command = tokens.join(" ");
+		if (tokens.length > 0) argv = tokens;
 	}
-	if (command !== null) mergeExtractedTargets(targets, extractBashTargets({ command }, 1, false));
+	if (argv) mergeArgvTargets(argv, targets);
+	else if (command !== null) mergeExtractedTargets(targets, extractBashTargets({ command }, 1, false));
 }
 
 function collectPythonSubprocessLiteralWrites(script: string, targets: ExtractedTargets): void {

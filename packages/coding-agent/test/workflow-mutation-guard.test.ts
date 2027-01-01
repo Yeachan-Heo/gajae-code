@@ -1638,6 +1638,34 @@ describe("workflow mutation guard", () => {
 		await Bun.write(path.join(cwd, "deno-file-write.ts"), 'Deno.writeTextFileSync(".gjc/x", "x");\n');
 		await Bun.write(path.join(cwd, "deno-file-remove.ts"), 'Deno.removeSync(".gjc/x");\n');
 		await Bun.write(path.join(cwd, "deno-open-write.ts"), 'Deno.openSync(".gjc/x", { write: true });\n');
+		await Bun.write(path.join(cwd, "kw-open.py"), 'open(file=".gjc/x", mode="w")\n');
+		await Bun.write(path.join(cwd, "kw-remove.py"), 'import os\nos.remove(path=".gjc/x")\n');
+		await Bun.write(path.join(cwd, "kw-rmtree.py"), 'import shutil\nshutil.rmtree(path=".gjc/x")\n');
+		await Bun.write(path.join(cwd, "kw-copy.py"), 'import shutil\nshutil.copy(src="a.txt", dst=".gjc/x")\n');
+		await Bun.write(path.join(cwd, "kw-copy-reverse.py"), 'import shutil\nshutil.copy(dst=".gjc/x", src="a.txt")\n');
+		await Bun.write(path.join(cwd, "kw-rename.py"), 'import os\nos.rename(src="a.txt", dst=".gjc/x")\n');
+		await Bun.write(path.join(cwd, "kw-rename-src.py"), 'import os\nos.rename(src=".gjc/x", dst="out.txt")\n');
+		await Bun.write(
+			path.join(cwd, "open-opt.js"),
+			'const fs = require("node:fs"); fs.openSync(".gjc/x", { flags: "w", mode: 0o600 });\n',
+		);
+		await Bun.write(path.join(cwd, "deno-open-opt.ts"), 'Deno.openSync(".gjc/x", { write: true, mode: 0o600 });\n');
+		await Bun.write(
+			path.join(cwd, "open-flags.js"),
+			'const fs = require("node:fs"); fs.openSync(".gjc/x", { flags: fs.constants.O_WRONLY });\n',
+		);
+		await Bun.write(
+			path.join(cwd, "child-shell-argv.js"),
+			'require("node:child_process").execFileSync("sh", ["-c", "rm -f .gjc/x"]);\n',
+		);
+		await Bun.write(
+			path.join(cwd, "py-sub-shell.py"),
+			'import subprocess\nsubprocess.run(["sh", "-c", "rm -f .gjc/x"])\n',
+		);
+		await Bun.write(
+			path.join(cwd, "js-block-comment.js"),
+			'const p = ".gjc/x" /* note */\nrequire("node:fs").writeFileSync(p, "x");\n',
+		);
 		await Bun.write(path.join(cwd, "bad.sh"), "printf x > .gjc/x\n");
 		await Bun.write(path.join(cwd, "nested.sh"), "python3 bad.py\n");
 		await Bun.write(
@@ -1694,6 +1722,19 @@ describe("workflow mutation guard", () => {
 			"deno run deno-open-write.ts",
 			'deno eval --no-check \'Deno.writeTextFileSync(".gjc/x", "x")\'',
 			"deno eval --no-check 'Deno.removeSync(\".gjc/x\")'",
+			"python3 kw-open.py",
+			"python3 kw-remove.py",
+			"python3 kw-rmtree.py",
+			"python3 kw-copy.py",
+			"python3 kw-copy-reverse.py",
+			"python3 kw-rename.py",
+			"python3 kw-rename-src.py",
+			"node open-opt.js",
+			"deno run deno-open-opt.ts",
+			"node open-flags.js",
+			"node child-shell-argv.js",
+			"python3 py-sub-shell.py",
+			"node js-block-comment.js",
 		]) {
 			const decision = await decideBash(command);
 			expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
@@ -1753,6 +1794,15 @@ describe("workflow mutation guard", () => {
 		);
 		await Bun.write(path.join(cwd, "copy.py"), 'import shutil\nshutil.copy(".gjc/state/x", "out-copy.txt")\n');
 		await Bun.write(path.join(cwd, "osopen.py"), 'import os\nos.open(".gjc/state/x", os.O_RDONLY)\n');
+		await Bun.write(
+			path.join(cwd, "kw-copy-source.py"),
+			'import shutil\nshutil.copy(src=".gjc/state/x", dst="out.txt")\n',
+		);
+		await Bun.write(path.join(cwd, "kw-open-read.py"), 'open(file=".gjc/state/x", mode="r").read()\n');
+		await Bun.write(
+			path.join(cwd, "open-flags-read.js"),
+			'const fs = require("node:fs"); fs.openSync(".gjc/state/x", { flags: fs.constants.O_RDONLY });\n',
+		);
 		for (const command of [
 			"bun mention.ts",
 			"python3 mention.py",
@@ -1760,6 +1810,9 @@ describe("workflow mutation guard", () => {
 			"node copy.js",
 			"python3 copy.py",
 			"python3 osopen.py",
+			"python3 kw-copy-source.py",
+			"python3 kw-open-read.py",
+			"node open-flags-read.js",
 		]) {
 			const decision = await getWorkflowMutationDecision({
 				cwd,
@@ -1793,6 +1846,7 @@ describe("workflow mutation guard", () => {
 			"bun safe.js --foo bad.js",
 			"node safe.js --require harmless",
 			"node -e 'console.log(confirm(\".gjc/state\"))'",
+			"python3 -c 'import os; os.open(\".gjc/state/x\", os.O_RDONLY | os.O_CLOEXEC)'",
 		]) {
 			const decision = await getWorkflowMutationDecision({
 				cwd,
@@ -1802,6 +1856,17 @@ describe("workflow mutation guard", () => {
 			});
 			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
 		}
+		const readonlyJs = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("eval"),
+			args: {
+				cells: [
+					{ language: "js", code: 'openSync(".gjc/state/x", fs.constants.O_RDONLY | fs.constants.O_CLOEXEC)' },
+				],
+			},
+		});
+		expect(readonlyJs.blocked).toBe(false);
 	});
 
 	it("resolves cwd-rooted .gjc references without treating comments, docstrings, or temp .gjc text as protected", async () => {
