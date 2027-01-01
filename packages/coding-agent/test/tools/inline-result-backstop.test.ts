@@ -521,7 +521,7 @@ describe("inline-result backstop (Finding 12)", () => {
 		const saved: Array<{ content: string; toolType: string }> = [];
 		const cap = 0.08 * 1024;
 		const failure = "Bash output artifact save failed: disk full";
-		const body = `${"x".repeat(200)}\n\n${failure}`;
+		const body = `${"x".repeat(200)}\nShowing lines 1-3\n\n${failure}`;
 		const tool = wrapToolWithMetaNotice(
 			makeTool("mytool", {
 				content: [{ type: "text", text: body }],
@@ -558,6 +558,7 @@ describe("inline-result backstop (Finding 12)", () => {
 		const text = inlineText(result);
 		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(cap);
 		expect(text).toContain(failure);
+		expect(text).toContain("Showing lines 1-3");
 		expect(formatOutputNotice(result.details?.meta)).toBe("");
 		expect(stripOutputNotice(text, result.details?.meta)).toBe(text);
 	});
@@ -565,7 +566,7 @@ describe("inline-result backstop (Finding 12)", () => {
 	test("clipping a no-text metadata notice keeps a serializable round-trip override", async () => {
 		const saved: Array<{ content: string; toolType: string }> = [];
 		const cap = 0.08 * 1024;
-		const diagnostics = Array.from({ length: 4 }, (_, i) => `diag${i} ${"d".repeat(200)}`);
+		const diagnostics = Array.from({ length: 4 }, (_, i) => `diag${i} ${"界".repeat(120)}`);
 		const imageData =
 			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 		const tool = wrapToolWithMetaNotice(
@@ -577,8 +578,9 @@ describe("inline-result backstop (Finding 12)", () => {
 		const ctx = makeContext(Settings.isolated({ "tools.maxInlineResultBytes": 0.08 }), saved);
 		const result = await tool.execute("c-no-text-clipped", {}, undefined, undefined, ctx);
 		const text = inlineText(result);
-		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(cap);
+		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(Math.floor(cap));
 		expect(text.length).toBeGreaterThan(0);
+		expect(text).not.toContain("\uFFFD");
 		expect(stripOutputNotice(text, result.details?.meta)).toBe("");
 		const persistedMeta = JSON.parse(JSON.stringify(result.details?.meta));
 		expect(formatOutputNotice(persistedMeta)).toBe(formatOutputNotice(result.details?.meta));

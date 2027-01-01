@@ -12035,7 +12035,8 @@ export class AgentSession {
 				detailRecord.meta && typeof detailRecord.meta === "object"
 					? (detailRecord.meta as Record<string, unknown>)
 					: {};
-			message.details = { ...detailRecord, meta: { ...existingMeta, ...spillMeta } };
+			const { noticeOverride: _noticeOverride, ...existingMetaWithoutOverride } = existingMeta;
+			message.details = { ...detailRecord, meta: { ...existingMetaWithoutOverride, ...spillMeta } };
 			message.content = [
 				...message.content.filter((block): block is ImageContent => block.type === "image"),
 				{ type: "text", text: preview },

@@ -47,6 +47,7 @@ import {
 	resolveBashOutputSinkHeadBytes,
 	resolveBashOutputSinkTailBytes,
 	saveMaskedSpotlightArtifact,
+	stripOutputNotice,
 	wrapToolWithMetaNotice,
 } from "../../src/tools/output-meta";
 import { SearchTool } from "../../src/tools/search";
@@ -817,9 +818,13 @@ describe("Spotlight tool-result integration", () => {
 		);
 		const originalText = `<untrusted-content>\n${bodyLines.join("\n")}\n</untrusted-content>`;
 		const result = await wrapToolWithMetaNotice(
-			makeSearchTool("search", [{ type: "text", text: originalText }]),
+			makeSearchTool("search", [{ type: "text", text: originalText }], {
+				meta: { noticeOverride: "[stale override]" },
+			}),
 		).execute("call-search", {}, undefined, undefined, context);
 		const text = textOf(result);
+		expect(text).not.toContain("[stale override]");
+		expect(formatOutputNotice(result.details?.meta)).not.toContain("[stale override]");
 		expect(text).toContain("needle match in line 11");
 		expect(text).toContain("needle match in line 201");
 		expect(text).toContain("needle match in line 391");
@@ -1147,6 +1152,9 @@ describe("Spotlight tool-result integration", () => {
 			expect(result.details?.meta?.truncation?.totalBytes).toBeGreaterThan(
 				result.details?.meta?.truncation?.outputBytes ?? 0,
 			);
+			expect(result.details?.meta?.truncation?.rangeBase).toBe("rendered");
+			expect(result.details?.meta?.truncation?.shownRange).toBeUndefined();
+			expect(formatOutputNotice(result.details?.meta)).toContain("rendered output after truncation");
 		} finally {
 			save.mockRestore();
 			capture.mockRestore();
@@ -1190,9 +1198,75 @@ describe("Spotlight tool-result integration", () => {
 			expect(truncation?.outputBytes).toBe(Buffer.byteLength(text, "utf-8"));
 			expect(truncation?.outputLines).toBe(text.length === 0 ? 0 : text.split("\n").length);
 			expect(truncation?.totalBytes).toBeGreaterThan(truncation?.outputBytes ?? 0);
-			expect(truncation?.shownRange?.start ?? 0).toBeGreaterThanOrEqual(1);
+			expect(truncation?.rangeBase).toBe("rendered");
+			expect(truncation?.shownRange).toBeUndefined();
 			expect(save).not.toHaveBeenCalled();
 		} finally {
+			save.mockRestore();
+			capture.mockRestore();
+			await manager.close();
+		}
+	});
+
+	test("Spotlight failure suffix refreshes existing truncation metadata without fabricating source ranges", async () => {
+		const server = scoringServer();
+		const capKb = 8;
+		const cap = capKb * 1024;
+		const input = spotlightExactPayload(cap + 500);
+		const manager = SessionManager.inMemory();
+		let captureCalls = 0;
+		const capture = vi.spyOn(manager, "captureArtifactPublication").mockImplementation(() => {
+			captureCalls++;
+			if (captureCalls === 1) return async () => "baseline-artifact";
+			return async () => {
+				throw new Error("/private/session artifact://bogus");
+			};
+		});
+		const save = vi.spyOn(manager, "saveArtifact");
+		const previousSecret = process.env.SPOTLIGHT_TEST_SECRET;
+		const previousAgentDir = process.env.GJC_CODING_AGENT_DIR;
+		const tempAgentDir = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-suffix-agent-"));
+		process.env.SPOTLIGHT_TEST_SECRET = "sk-spotlight-suffix-secret-123456789";
+		process.env.GJC_CODING_AGENT_DIR = tempAgentDir;
+		try {
+			const context = {
+				settings: Settings.isolated({
+					"secrets.enabled": true,
+					"spotlight.enabled": true,
+					"spotlight.url": server.url,
+					"spotlight.minBytes": 100,
+					"tools.artifactSpillThreshold": 100_000,
+					"tools.maxInlineResultBytes": capKb,
+				}),
+				sessionManager: createReadonlySessionManager(manager),
+			} as unknown as AgentToolContext;
+			const result = await wrapToolWithMetaNotice(makeSearchTool("search", [{ type: "text", text: input }])).execute(
+				"suffix-fit-previous-truncation",
+				{},
+				undefined,
+				undefined,
+				context,
+			);
+			const text = textOf(result);
+			expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(cap);
+			expect(text).toContain("Artifact storage failed: no artifact reference is available");
+			const truncation = result.details?.meta?.truncation;
+			const body = stripOutputNotice(text, result.details?.meta);
+			expect(body).toContain("Artifact storage failed: no artifact reference is available");
+			expect(truncation?.rangeBase).toBe("rendered");
+			expect(truncation?.shownRange).toBeUndefined();
+			expect(truncation?.outputBytes).toBe(Buffer.byteLength(body, "utf-8"));
+			expect(truncation?.outputLines).toBe(body.length === 0 ? 0 : body.split("\n").length);
+			expect(truncation?.totalBytes).toBe(Buffer.byteLength(input, "utf-8"));
+			expect(formatOutputNotice(result.details?.meta)).toContain("rendered output after truncation");
+			expect(captureCalls).toBeGreaterThanOrEqual(2);
+			expect(save).not.toHaveBeenCalled();
+		} finally {
+			if (previousSecret === undefined) delete process.env.SPOTLIGHT_TEST_SECRET;
+			else process.env.SPOTLIGHT_TEST_SECRET = previousSecret;
+			if (previousAgentDir === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+			else process.env.GJC_CODING_AGENT_DIR = previousAgentDir;
+			await fs.rm(tempAgentDir, { recursive: true, force: true });
 			save.mockRestore();
 			capture.mockRestore();
 			await manager.close();
@@ -2320,6 +2394,12 @@ describe("Spotlight security and route regressions", () => {
 						const text = textOf(result);
 						expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(cap);
 						expect(text).toContain(`Artifact storage failed: ${expectedFailure}`);
+						const truncation = result.details?.meta?.truncation;
+						if (truncation) {
+							expect(truncation.rangeBase).toBe("rendered");
+							expect(truncation.shownRange).toBeUndefined();
+							expect(formatOutputNotice(result.details?.meta)).toContain("rendered output after truncation");
+						}
 						expect(text).not.toContain("artifact://");
 						expect(text).not.toContain("/private/session");
 						expect(

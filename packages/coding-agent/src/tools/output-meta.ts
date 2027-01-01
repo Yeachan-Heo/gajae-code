@@ -878,16 +878,18 @@ function appendInlineSuffixWithinCap(
 	cap: number,
 ): { text: string; body: string; suffixText: string } {
 	if (cap <= 0) return { text: `${text}${suffix}`, body: text, suffixText: suffix };
+	const byteCap = Math.floor(cap);
 	const textBytes = Buffer.byteLength(text, "utf-8");
 	const suffixBytes = Buffer.byteLength(suffix, "utf-8");
-	if (textBytes + suffixBytes <= cap) return { text: `${text}${suffix}`, body: text, suffixText: suffix };
+	if (textBytes + suffixBytes <= byteCap) return { text: `${text}${suffix}`, body: text, suffixText: suffix };
 	const trimmedSuffix = suffix.trimStart();
-	if (suffixBytes >= cap) {
-		const clipped = truncateHeadBytes(trimmedSuffix, cap).text;
+	if (byteCap <= 0) return { text: "", body: "", suffixText: "" };
+	if (suffixBytes >= byteCap) {
+		const clipped = truncateHeadBytes(trimmedSuffix, byteCap).text;
 		return { text: clipped, body: "", suffixText: clipped };
 	}
 	const trimmed = truncateTailKeepingUntrustedFence(text, {
-		maxBytes: cap - suffixBytes,
+		maxBytes: byteCap - suffixBytes,
 		maxLines: Number.MAX_SAFE_INTEGER,
 	});
 	if (trimmed.content.length === 0) return { text: trimmedSuffix, body: "", suffixText: trimmedSuffix };
@@ -961,17 +963,18 @@ function clampTruncationMeta(meta: OutputMeta, bodyText: string): OutputMeta {
 	const { noticeOverride: _noticeOverride, ...baseMeta } = meta;
 	const outputBytes = Buffer.byteLength(bodyText, "utf-8");
 	const outputLines = bodyText.length === 0 ? 0 : countNewlineCharacters(bodyText) + 1;
-	const totalLines = Math.max(truncation.totalLines, outputLines);
-	const totalBytes = Math.max(truncation.totalBytes, outputBytes);
+	const rendered = truncation.rangeBase === "rendered";
 	const next: TruncationMeta = {
 		...truncation,
 		direction: "tail",
 		truncatedBy: "bytes",
-		totalLines,
-		totalBytes,
+		totalLines: truncation.totalLines,
+		totalBytes: truncation.totalBytes,
 		outputLines,
 		outputBytes,
-		shownRange: { start: Math.max(1, totalLines - outputLines + 1), end: totalLines },
+		...(rendered
+			? {}
+			: { shownRange: { start: Math.max(1, truncation.totalLines - outputLines + 1), end: truncation.totalLines } }),
 		headRange: undefined,
 		tailRange: undefined,
 		elidedBytes: undefined,
@@ -979,6 +982,7 @@ function clampTruncationMeta(meta: OutputMeta, bodyText: string): OutputMeta {
 		partialLine: undefined,
 		nextOffset: undefined,
 	};
+	if (rendered) delete next.shownRange;
 	return { ...baseMeta, truncation: next };
 }
 
@@ -991,12 +995,12 @@ function synthesizeClampedTruncationMeta(meta: OutputMeta, originalBody: string,
 	const outputLines = clampedBody.length === 0 ? 0 : countNewlineCharacters(clampedBody) + 1;
 	const truncation: TruncationMeta = {
 		direction: "tail",
+		rangeBase: "rendered",
 		truncatedBy: "bytes",
 		totalLines,
 		totalBytes,
 		outputLines,
 		outputBytes,
-		shownRange: { start: Math.max(1, totalLines - outputLines + 1), end: totalLines },
 	};
 	return { ...baseMeta, truncation };
 }
@@ -1053,7 +1057,7 @@ function appendOutputNotice(
 		if (!notice) return { content: result, meta };
 		const pushed = notice.trim();
 		const clipped =
-			cap > 0 && Buffer.byteLength(pushed, "utf-8") > cap ? truncateHeadBytes(pushed, cap).text : pushed;
+			cap > 0 && Buffer.byteLength(pushed, "utf-8") > cap ? truncateHeadBytes(pushed, Math.floor(cap)).text : pushed;
 		result.push({ type: "text", text: clipped });
 		return { content: result, meta: clipped !== pushed ? withNoticeOverride(meta, clipped) : meta };
 	}
@@ -1898,28 +1902,41 @@ async function publishMaskedSpotlightArtifact(
 }
 
 function spotlightFailureMeta(meta: OutputMeta | undefined, originalText: string, outputText: string): OutputMeta {
-	if (meta?.truncation) return clampTruncationMeta(meta, outputText);
-	const totalBytes = Buffer.byteLength(originalText, "utf-8");
-	const totalLines = originalText.length === 0 ? 0 : countNewlineCharacters(originalText) + 1;
 	const outputBytes = Buffer.byteLength(outputText, "utf-8");
 	const outputLines = outputText.length === 0 ? 0 : countNewlineCharacters(outputText) + 1;
-	const clampedTotalLines = Math.max(totalLines, outputLines);
-	const clampedTotalBytes = Math.max(totalBytes, outputBytes);
 	const { noticeOverride: _noticeOverride, ...baseMeta } = meta ?? {};
+	if (meta?.truncation) {
+		const {
+			shownRange: _shownRange,
+			headRange: _headRange,
+			tailRange: _tailRange,
+			partialLine: _partialLine,
+			...prior
+		} = meta.truncation;
+		return {
+			...baseMeta,
+			truncation: {
+				...prior,
+				direction: "tail",
+				rangeBase: "rendered",
+				truncatedBy: "bytes",
+				outputLines,
+				outputBytes,
+			},
+		};
+	}
+	const totalBytes = Buffer.byteLength(originalText, "utf-8");
+	const totalLines = originalText.length === 0 ? 0 : countNewlineCharacters(originalText) + 1;
 	return {
 		...baseMeta,
 		truncation: {
 			direction: "tail",
-			noticeOwner: "body",
+			rangeBase: "rendered",
 			truncatedBy: "bytes",
-			totalLines: clampedTotalLines,
-			totalBytes: clampedTotalBytes,
+			totalLines,
+			totalBytes,
 			outputLines,
 			outputBytes,
-			shownRange: {
-				start: Math.max(1, clampedTotalLines - outputLines + 1),
-				end: clampedTotalLines,
-			},
 		},
 	};
 }
@@ -1945,18 +1962,29 @@ function appendSpotlightArtifactFailure(
 			const renderedNotice = appended.suffixText.startsWith("\n\n")
 				? appended.suffixText.slice(2)
 				: appended.suffixText;
-			if (appended.body === block.text) return markNotice({ ...result, content }, renderedNotice);
 			const details =
 				result.details && typeof result.details === "object"
 					? (result.details as Record<string, unknown>)
 					: undefined;
 			const existingMeta =
 				details?.meta && typeof details.meta === "object" ? (details.meta as OutputMeta) : undefined;
+			if (appended.body === block.text) {
+				if (existingMeta?.truncation !== undefined) {
+					const meta = spotlightFailureMeta(existingMeta, block.text, appended.text);
+					return markNotice({ ...result, content, details: { ...(details ?? {}), meta } }, renderedNotice);
+				}
+				if (existingMeta?.noticeOverride !== undefined) {
+					const { noticeOverride: _noticeOverride, ...meta } = existingMeta;
+					return markNotice({ ...result, content, details: { ...(details ?? {}), meta } }, renderedNotice);
+				}
+				return markNotice({ ...result, content }, renderedNotice);
+			}
 			const meta = spotlightFailureMeta(existingMeta, block.text, appended.text);
 			return markNotice({ ...result, content, details: { ...(details ?? {}), meta } }, renderedNotice);
 		}
 	}
-	const pushed = cap > 0 && Buffer.byteLength(notice, "utf-8") > cap ? truncateHeadBytes(notice, cap).text : notice;
+	const pushed =
+		cap > 0 && Buffer.byteLength(notice, "utf-8") > cap ? truncateHeadBytes(notice, Math.floor(cap)).text : notice;
 	content.push({ type: "text", text: pushed });
 	return markNotice({ ...result, content }, pushed);
 }
@@ -1999,7 +2027,7 @@ async function shapeSearchResultWithSpotlight(args: {
 	const baselineBodyText = singleShapeableText(result.content);
 	if (!baselineBodyText) return result;
 	if (existingMeta?.truncation?.artifactFailureDiagnostic && !existingMeta.truncation.artifactId) return result;
-	const { truncation: _baselineTruncation, ...restMeta } = existingMeta ?? {};
+	const { truncation: _baselineTruncation, noticeOverride: _noticeOverride, ...restMeta } = existingMeta ?? {};
 	// Match what wrappedExecute's appendOutputNotice will show the model today.
 	const baselineVisibleText = baselineBodyText + formatOutputNotice(existingMeta);
 	const postShapeNotice = formatOutputNotice(restMeta);
