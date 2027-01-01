@@ -233,8 +233,9 @@ describe("EvalTool path-only artifact saves", () => {
 
 	function stubLargeJsCell(): void {
 		vi.spyOn(evalIndex.jsBackend, "execute").mockImplementation(async (_code, options) => {
-			options.onChunk("x".repeat(60_000));
-			return mockResult;
+			const output = "x".repeat(60_000);
+			options.onChunk(output);
+			return { ...mockResult, output };
 		});
 	}
 
@@ -301,6 +302,59 @@ describe("EvalTool path-only artifact saves", () => {
 			await run.catch(() => undefined);
 			await Bun.sleep(1);
 			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("bounds unstreamed visible eval output when the path-only reservation never settles", async () => {
+		const stalled = Promise.withResolvers<{ id?: string; path?: string }>();
+		const allocateOutputArtifact = vi.fn(() => stalled.promise);
+		vi.spyOn(evalIndex.jsBackend, "execute").mockImplementation(async () => ({
+			...mockResult,
+			output: "y".repeat(60_000),
+		}));
+		const run = wrappedEval(artifactSession(allocateOutputArtifact));
+		try {
+			const result = await withTimeout(run, 3_000, "eval unstreamed reservation blocked");
+			const text = textOf(result);
+			expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+			expect(evalIndex.jsBackend.execute).toHaveBeenCalledTimes(1);
+			expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(12 * 1024);
+			expect(text).toContain(
+				"Artifact storage failed: save timed out after 1000ms; no artifact reference is available",
+			);
+			expect(text).toContain("Showing");
+			expect(text).not.toContain("artifact://");
+		} finally {
+			stalled.resolve();
+			await run.catch(() => undefined);
+		}
+	});
+
+	it("bounds display-only visible eval output when the path-only reservation never settles", async () => {
+		const stalled = Promise.withResolvers<{ id?: string; path?: string }>();
+		const allocateOutputArtifact = vi.fn(() => stalled.promise);
+		vi.spyOn(evalIndex.jsBackend, "execute").mockImplementation(async () => ({
+			...mockResult,
+			output: "",
+			displayOutputs: [
+				{ type: "json", data: { first: "a".repeat(7_000) } },
+				{ type: "json", data: { second: "b".repeat(7_000) } },
+			],
+		}));
+		const run = wrappedEval(artifactSession(allocateOutputArtifact));
+		try {
+			const result = await withTimeout(run, 3_000, "eval display-only reservation blocked");
+			const text = textOf(result);
+			expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+			expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(12 * 1024);
+			expect(text).toContain(
+				"Artifact storage failed: save timed out after 1000ms; no artifact reference is available",
+			);
+			expect(text).toContain("Showing");
+			expect(text).not.toContain("artifact://");
+		} finally {
+			stalled.resolve();
+			await run.catch(() => undefined);
 		}
 	});
 

@@ -1716,6 +1716,7 @@ describe("github tool", () => {
 			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 			expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
 			expect(text).toContain("Artifact storage failed: no artifact reference is available");
+			expect(text).toMatch(/Full failed-job logs omitted from inline output: \d+ lines \(.+\)\./);
 			expect(text).not.toContain("artifact://");
 			expect(text).not.toContain("/private/session");
 			expect(JSON.stringify(result)).not.toContain("/private/session");

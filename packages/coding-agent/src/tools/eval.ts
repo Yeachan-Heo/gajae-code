@@ -328,21 +328,49 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		let outputSink: OutputSink | undefined;
 		let outputSummary: OutputSummary | undefined;
 		let reservationFailure: string | undefined;
+		const maxInlineResultBytes = Math.floor(
+			(settings.get("tools.maxInlineResultBytes") ?? getDefault("tools.maxInlineResultBytes")) * 1024,
+		);
 		let outputDumped = false;
 		const finalizeOutput = async (): Promise<OutputSummary | undefined> => {
 			if (outputDumped || !outputSink) return outputSummary;
 			outputSummary = await outputSink.dump();
-			if (reservationFailure && !outputSummary.artifactId && !outputSummary.artifactFailureDiagnostic) {
-				const maxInlineBytes = Math.floor(
-					(settings.get("tools.maxInlineResultBytes") ?? getDefault("tools.maxInlineResultBytes")) * 1024,
-				);
-				const outputBytes = Buffer.byteLength(outputSummary.output, "utf-8");
-				if (outputSummary.truncated || (maxInlineBytes > 0 && outputBytes > maxInlineBytes)) {
-					outputSummary = { ...outputSummary, artifactFailureDiagnostic: reservationFailure };
-				}
-			}
 			outputDumped = true;
 			return outputSummary;
+		};
+
+		const summarizeFinalResult = async (combinedOutput: string, outputText: string): Promise<OutputSummary> => {
+			const rawSummary = (await finalizeOutput()) ?? {
+				output: "",
+				truncated: false,
+				totalLines: 0,
+				totalBytes: 0,
+				outputLines: 0,
+				outputBytes: 0,
+			};
+			const outputLines = combinedOutput.length > 0 ? combinedOutput.split("\n").length : 0;
+			const outputBytes = Buffer.byteLength(combinedOutput, "utf-8");
+			const missingLines = Math.max(0, rawSummary.totalLines - rawSummary.outputLines);
+			const missingBytes = Math.max(0, rawSummary.totalBytes - rawSummary.outputBytes);
+			const finalOutputBytes = Buffer.byteLength(outputText, "utf-8");
+			const failureDiagnostic =
+				reservationFailure &&
+				!rawSummary.artifactId &&
+				!rawSummary.artifactFailureDiagnostic &&
+				(rawSummary.truncated || (maxInlineResultBytes > 0 && finalOutputBytes > maxInlineResultBytes))
+					? reservationFailure
+					: rawSummary.artifactFailureDiagnostic;
+			return {
+				output: combinedOutput,
+				truncated: rawSummary.truncated,
+				totalLines: outputLines + missingLines,
+				totalBytes: outputBytes + missingBytes,
+				outputLines,
+				outputBytes,
+				artifactId: rawSummary.artifactId,
+				artifactTruncatedBytes: rawSummary.artifactTruncatedBytes,
+				artifactFailureDiagnostic: failureDiagnostic,
+			};
 		};
 
 		const assertActive = (): void => {
@@ -583,7 +611,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 								? `${combinedOutput}\n\nCell ${i + 1} aborted: ${errorMsg}`
 								: combinedOutput || errorMsg;
 
-						const summaryForMeta = await summarizeFinal(combinedOutput, finalizeOutput);
+						const summaryForMeta = await summarizeFinalResult(combinedOutput, outputText);
 						const details: EvalToolDetails = {
 							language: languages[0],
 							languages,
@@ -611,7 +639,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 									? `${combinedOutput}\n\nCommand exited with code ${result.exitCode}`
 									: `Command exited with code ${result.exitCode}`;
 
-						const summaryForMeta = await summarizeFinal(combinedOutput, finalizeOutput);
+						const summaryForMeta = await summarizeFinalResult(combinedOutput, outputText);
 						const details: EvalToolDetails = {
 							language: languages[0],
 							languages,
@@ -639,7 +667,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					(hasImages
 						? `(displayed ${images.length} image${images.length === 1 ? "" : "s"}; no text output)`
 						: "(no output)");
-				const summaryForMeta = await summarizeFinal(combinedOutput, finalizeOutput);
+				const summaryForMeta = await summarizeFinalResult(combinedOutput, outputText);
 
 				const details: EvalToolDetails = {
 					language: languages[0],
@@ -671,35 +699,6 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			signal?.removeEventListener("abort", abortFromCaller);
 		}
 	}
-}
-
-async function summarizeFinal(
-	combinedOutput: string,
-	finalizeOutput: () => Promise<OutputSummary | undefined>,
-): Promise<OutputSummary> {
-	const rawSummary = (await finalizeOutput()) ?? {
-		output: "",
-		truncated: false,
-		totalLines: 0,
-		totalBytes: 0,
-		outputLines: 0,
-		outputBytes: 0,
-	};
-	const outputLines = combinedOutput.length > 0 ? combinedOutput.split("\n").length : 0;
-	const outputBytes = Buffer.byteLength(combinedOutput, "utf-8");
-	const missingLines = Math.max(0, rawSummary.totalLines - rawSummary.outputLines);
-	const missingBytes = Math.max(0, rawSummary.totalBytes - rawSummary.outputBytes);
-	return {
-		output: combinedOutput,
-		truncated: rawSummary.truncated,
-		totalLines: outputLines + missingLines,
-		totalBytes: outputBytes + missingBytes,
-		outputLines,
-		outputBytes,
-		artifactId: rawSummary.artifactId,
-		artifactTruncatedBytes: rawSummary.artifactTruncatedBytes,
-		artifactFailureDiagnostic: rawSummary.artifactFailureDiagnostic,
-	};
 }
 
 interface EvalRenderCellArg {

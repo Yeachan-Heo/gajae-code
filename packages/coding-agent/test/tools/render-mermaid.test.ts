@@ -26,6 +26,28 @@ describe("RenderMermaidTool", () => {
 		expect(result.content[0].text).toContain("Stop");
 	});
 
+	it("still saves and links a normal path-only Mermaid artifact", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-mermaid-normal-"));
+		const artifactPath = path.join(root, "0.render_mermaid.log");
+		const allocateOutputArtifact = vi.fn(async () => ({ id: "0", path: artifactPath }));
+		try {
+			const result = await new RenderMermaidTool({ allocateOutputArtifact } as unknown as ToolSession).execute(
+				"render-mermaid-normal",
+				{ mermaid: "flowchart TD\nA[Start] --> B[Stop]" },
+			);
+			const text = textOf(result);
+			expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+			expect(text).toContain("Start");
+			expect(text).toContain("Saved artifact: artifact://0");
+			expect(result.details?.artifactId).toBe("0");
+			const saved = await fs.readFile(artifactPath, "utf8");
+			expect(saved).toContain("Start");
+			expect(saved).toContain("Stop");
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
 	it("bounds a save that never settles and keeps the diagram", async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-mermaid-stall-"));
 		const artifactPath = path.join(root, "0.render_mermaid.log");
@@ -123,7 +145,10 @@ describe("RenderMermaidTool", () => {
 			sessionId = "owner-b";
 			generation += 1;
 			release.resolve();
-			await Bun.sleep(1);
+			for (let attempt = 0; attempt < 200; attempt += 1) {
+				if ((await fs.readdir(root)).length === 0) break;
+				await Bun.sleep(5);
+			}
 			expect(JSON.stringify(result)).toBe(snapshot);
 			expect(textOf(result)).not.toContain("artifact://");
 			await expect(fs.lstat(artifactPath)).rejects.toMatchObject({ code: "ENOENT" });

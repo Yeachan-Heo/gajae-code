@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@gajae-code/agent-core";
 
-import { getWorktreeDir, hashPath, isEnoent, prompt, untilAborted } from "@gajae-code/utils";
+import { formatBytes, getWorktreeDir, hashPath, isEnoent, prompt, untilAborted } from "@gajae-code/utils";
 import * as z from "zod/v4";
 import type { Settings } from "../config/settings";
 import githubDescription from "../prompts/tools/github.md" with { type: "text" };
@@ -2587,6 +2587,7 @@ function buildTextResult(
 		artifactId?: string;
 		artifactLabel?: string;
 		artifactFailure?: string;
+		artifactFailureDetail?: string;
 		untrusted?: boolean;
 	},
 ): AgentToolResult<GhToolDetails> {
@@ -2595,12 +2596,17 @@ function buildTextResult(
 	// Pass untrusted:false only for a local confirmation that contains none of it.
 	const wrapped = options?.untrusted === false ? visible : wrapUntrustedContent(visible);
 	const failureNotice = options?.artifactFailure ? `Artifact storage failed: ${options.artifactFailure}` : undefined;
-	const modelText = failureNotice ? `${wrapped}\n\n${failureNotice}` : wrapped;
+	const bodyFailureNotice = failureNotice
+		? options?.artifactFailureDetail
+			? `${failureNotice}\n${options.artifactFailureDetail}`
+			: failureNotice
+		: undefined;
+	const modelText = bodyFailureNotice ? `${wrapped}\n\n${bodyFailureNotice}` : wrapped;
 	const builder = toolResult<GhToolDetails>(details).text(modelText);
 	if (sourceUrl) {
 		builder.sourceUrl(sourceUrl);
 	}
-	if (failureNotice && options?.artifactFailure) {
+	if (bodyFailureNotice && failureNotice && options?.artifactFailure) {
 		const totalBytes = Buffer.byteLength(modelText, "utf-8");
 		const totalLines = modelText.split("\n").length;
 		builder.truncationMeta({
@@ -2612,11 +2618,17 @@ function buildTextResult(
 			outputBytes: totalBytes,
 			artifactFailureDiagnostic: options.artifactFailure,
 			artifactFailureNoticeOwner: "body",
-			artifactFailureNoticeText: failureNotice,
+			artifactFailureNoticeText: bodyFailureNotice,
 			noticeOwner: "body",
 		});
 	}
 	return builder.done();
+}
+
+function formatArtifactOmissionDetail(fullText: string): string {
+	const lines = fullText.length > 0 ? fullText.split("\n").length : 0;
+	const bytes = Buffer.byteLength(fullText, "utf-8");
+	return `Full failed-job logs omitted from inline output: ${lines} lines (${formatBytes(bytes)}).`;
 }
 
 export class GithubTool implements AgentTool<typeof githubSchema, GhToolDetails> {
@@ -3754,18 +3766,19 @@ async function executeRunWatch(
 					state: "completed",
 					failedJobLogs,
 				});
-				const saved = await saveArtifactText(
-					session,
-					toolName,
-					wrapUntrustedContent(formatRunWatchResult(repo, run, failedJobLogs, tail, { mode: "full" })),
-					assertOwner,
-				);
+				const fullResult = formatRunWatchResult(repo, run, failedJobLogs, tail, { mode: "full" });
+				const saved = await saveArtifactText(session, toolName, wrapUntrustedContent(fullResult), assertOwner);
 				assertOwner();
 				return buildTextResult(
 					formatRunWatchResult(repo, run, failedJobLogs, tail),
 					run.url,
 					{ ...finalDetails, artifactId: saved.artifactId },
-					{ artifactId: saved.artifactId, artifactLabel: "Full failed-job logs", artifactFailure: saved.failure },
+					{
+						artifactId: saved.artifactId,
+						artifactLabel: "Full failed-job logs",
+						artifactFailure: saved.failure,
+						artifactFailureDetail: saved.failure ? formatArtifactOmissionDetail(fullResult) : undefined,
+					},
 				);
 			}
 
@@ -3844,20 +3857,21 @@ async function executeRunWatch(
 				state: "completed",
 				failedJobLogs,
 			});
-			const saved = await saveArtifactText(
-				session,
-				toolName,
-				wrapUntrustedContent(
-					formatCommitRunWatchResult(repo, headSha, branch, runs, failedJobLogs, tail, { mode: "full" }),
-				),
-				assertOwner,
-			);
+			const fullResult = formatCommitRunWatchResult(repo, headSha, branch, runs, failedJobLogs, tail, {
+				mode: "full",
+			});
+			const saved = await saveArtifactText(session, toolName, wrapUntrustedContent(fullResult), assertOwner);
 			assertOwner();
 			return buildTextResult(
 				formatCommitRunWatchResult(repo, headSha, branch, runs, failedJobLogs, tail),
 				undefined,
 				{ ...finalDetails, artifactId: saved.artifactId },
-				{ artifactId: saved.artifactId, artifactLabel: "Full failed-job logs", artifactFailure: saved.failure },
+				{
+					artifactId: saved.artifactId,
+					artifactLabel: "Full failed-job logs",
+					artifactFailure: saved.failure,
+					artifactFailureDetail: saved.failure ? formatArtifactOmissionDetail(fullResult) : undefined,
+				},
 			);
 		}
 

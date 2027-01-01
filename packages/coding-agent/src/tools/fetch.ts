@@ -1550,6 +1550,8 @@ async function ensureReadUrlCacheArtifact(
 }
 
 function cacheReadUrlEntry(session: ToolSession, requestedUrl: string, raw: boolean, entry: ReadUrlCacheEntry): void {
+	// The failure applies only to the attempt that produced this result; a later tool call may retry the save,
+	// while the current call never retries or links a late artifact.
 	const { artifactFailureDiagnostic: _artifactFailureDiagnostic, ...cacheable } = entry;
 	const cached = {
 		entry: cacheable,
