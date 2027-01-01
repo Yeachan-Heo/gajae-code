@@ -4380,7 +4380,6 @@ function validateGuardRefusalResolutions(
 		if (event.event !== ULTRAGOAL_GUARD_REFUSAL_EVENT) continue;
 		if (typeof event.eventId === "string" && event.eventId.length > 0) refusalIds.add(event.eventId);
 	}
-	const resolvedIds = resolvedGuardRefusalIds(ledger);
 	const seen = new Set<string>();
 	const normalized: UltragoalGuardRefusalResolution[] = [];
 	for (const entry of input) {
@@ -4393,9 +4392,6 @@ function validateGuardRefusalResolutions(
 		if (seen.has(eventId)) throw new Error(`Duplicate guard refusal event id ${eventId} in one checkpoint.`);
 		if (!refusalIds.has(eventId)) {
 			throw new Error(`Unknown guard refusal event id ${eventId}; name an existing guard_refusal ledger event id.`);
-		}
-		if (resolvedIds.has(eventId)) {
-			throw new Error(`Guard refusal event ${eventId} is already resolved; record the current work instead.`);
 		}
 		seen.add(eventId);
 		normalized.push({ eventId, alternative });
@@ -4445,7 +4441,7 @@ async function checkpointUltragoalGoalForSession(
 	const evidence = input.evidence.trim();
 	if (!evidence) throw new Error("checkpoint evidence is required");
 	const ledgerBefore = await readUltragoalLedger(input.cwd);
-	const guardRefusalResolutions = validateGuardRefusalResolutions(
+	const normalizedGuardRefusalResolutions = validateGuardRefusalResolutions(
 		input.resolvedGuardRefusals,
 		input.status,
 		ledgerBefore,
@@ -4465,6 +4461,22 @@ async function checkpointUltragoalGoalForSession(
 	const matchingIdempotentEvent =
 		matchingIdempotentEvents.find(event => event.eventId === goal.completionVerification?.checkpointLedgerEventId) ??
 		matchingIdempotentEvents.at(-1);
+	const exactIdempotentReplay =
+		goal.status === input.status &&
+		goal.evidence === evidence &&
+		matchingIdempotentEvent !== undefined &&
+		sameGuardRefusalResolutions(matchingIdempotentEvent.resolvedGuardRefusals, normalizedGuardRefusalResolutions);
+	if (!exactIdempotentReplay) {
+		const resolvedIds = resolvedGuardRefusalIds(ledgerBefore);
+		for (const entry of normalizedGuardRefusalResolutions) {
+			if (resolvedIds.has(entry.eventId)) {
+				throw new Error(
+					`Guard refusal event ${entry.eventId} is already resolved; record the current work instead.`,
+				);
+			}
+		}
+	}
+	const guardRefusalResolutions = normalizedGuardRefusalResolutions;
 	const idempotentResolutionsMatch = sameGuardRefusalResolutions(
 		matchingIdempotentEvent?.resolvedGuardRefusals,
 		guardRefusalResolutions,
@@ -4572,6 +4584,10 @@ async function checkpointUltragoalGoalForSession(
 			if (!current || current.state_revision !== plan.state_revision) {
 				throw new Error("Ultragoal plan changed before checkpoint");
 			}
+		});
+		await writeSessionActivityMarker(input.cwd, sessionId, {
+			writer: "ultragoal-runtime",
+			path: getUltragoalPaths(input.cwd, sessionId).ledgerPath,
 		});
 		return plan;
 	}

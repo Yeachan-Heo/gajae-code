@@ -1,7 +1,9 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { DEFAULT_ULTRAGOAL_OBJECTIVE } from "@gajae-code/coding-agent/gjc-runtime/goal-mode-request";
+import { sessionActivityPath } from "@gajae-code/coding-agent/gjc-runtime/session-layout";
+import * as sessionResolution from "@gajae-code/coding-agent/gjc-runtime/session-resolution";
 import {
 	assertCanCompleteCurrentGoal,
 	assertUltragoalDropAllowed,
@@ -1049,5 +1051,90 @@ describe("ultragoal nudge guard", () => {
 			cwd,
 		);
 		expect(alreadyResolved.status).not.toBe(0);
+	});
+
+	it("an exact retry of a committed active checkpoint finishes after an activity-marker failure", async () => {
+		const cwd = await tempDir();
+		process.env.GJC_SESSION_ID = TEST_SESSION_ID;
+		await setProjectBudget(cwd, 1);
+		await createUltragoalPlan({ cwd, brief: SINGLE_BRIEF });
+		try {
+			await assertWorkflowMutationAllowed({
+				cwd,
+				sessionId: TEST_SESSION_ID,
+				tool: { name: "bash" } as never,
+				args: { command: "printf x > .gjc/state/test.json" },
+			});
+		} catch {}
+		const refusal = (await readUltragoalLedger(cwd, TEST_SESSION_ID)).findLast(
+			event => event.event === "guard_refusal",
+		);
+		const refusalId = String(refusal?.eventId);
+		const args = [
+			"checkpoint",
+			"--goal-id",
+			"G001",
+			"--status",
+			"active",
+			"--evidence",
+			"continued with the alternative",
+			"--resolved-guard-refusal-id",
+			refusalId,
+			"--guard-refusal-alternative",
+			"used the sanctioned CLI",
+		];
+		const markerPath = sessionActivityPath(cwd, TEST_SESSION_ID);
+		let failedMarkerWrite = false;
+		const markerWrites: Array<string | undefined> = [];
+		const originalWriteMarker = sessionResolution.writeSessionActivityMarker;
+		const spy = vi
+			.spyOn(sessionResolution, "writeSessionActivityMarker")
+			.mockImplementation(async (cwdArg, sessionArg, info) => {
+				markerWrites.push(info.path);
+				if (!failedMarkerWrite && info.path?.endsWith("ledger.jsonl")) {
+					failedMarkerWrite = true;
+					throw new Error("simulated activity marker write failure");
+				}
+				return originalWriteMarker(cwdArg, sessionArg, info);
+			});
+		try {
+			const first = await runNativeUltragoalCommand(args, cwd);
+			expect(first.status).not.toBe(0);
+			const ledgerAfterFailure = await readUltragoalLedger(cwd, TEST_SESSION_ID);
+			const committed = ledgerAfterFailure.findLast(
+				event => event.event === "goal_checkpointed" && event.status === "active",
+			);
+			expect(committed?.resolvedGuardRefusals).toEqual([
+				{ eventId: refusalId, alternative: "used the sanctioned CLI" },
+			]);
+
+			const retry = await runNativeUltragoalCommand(args, cwd);
+			expect(retry.status).toBe(0);
+			const ledgerAfterRetry = await readUltragoalLedger(cwd, TEST_SESSION_ID);
+			expect(ledgerAfterRetry.filter(event => event.event === "goal_checkpointed")).toHaveLength(1);
+			expect(await Bun.file(markerPath).exists()).toBe(true);
+			expect(markerWrites.filter(entry => entry?.endsWith("ledger.jsonl")).length).toBeGreaterThanOrEqual(2);
+
+			// Reusing the same resolved id in a different checkpoint remains rejected.
+			const different = await runNativeUltragoalCommand(
+				[
+					"checkpoint",
+					"--goal-id",
+					"G001",
+					"--status",
+					"active",
+					"--evidence",
+					"different evidence",
+					"--resolved-guard-refusal-id",
+					refusalId,
+					"--guard-refusal-alternative",
+					"used the sanctioned CLI",
+				],
+				cwd,
+			);
+			expect(different.status).not.toBe(0);
+		} finally {
+			spy.mockRestore();
+		}
 	});
 });
