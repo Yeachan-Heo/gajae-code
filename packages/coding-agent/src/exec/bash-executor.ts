@@ -690,7 +690,7 @@ export async function shapeBashWithSpotlight(input: {
 		if ((input.baseline.columnTruncatedLines ?? 0) > 0 && scorer.usesRegexRedaction?.() === true) {
 			return skip("not-eligible");
 		}
-		const mask = input.settings.get("secrets.enabled") === true ? scorer.redactSource?.bind(scorer) : undefined;
+		const mask = scorer.redactSource?.bind(scorer);
 		const maskedSourceText = mask ? mask(input.sourceText) : input.sourceText;
 		if (mask && countSpotlightSourceNewlines(maskedSourceText) !== countSpotlightSourceNewlines(input.sourceText)) {
 			return skip("redaction-layout-change");
@@ -1224,7 +1224,10 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		let spotlightContextLoadFailed = false;
 		if (spotlightConfig && spotlightSource?.complete && spotlightSource.text.length > 0 && !minimized) {
 			const context = await loadSpotlightContext();
-			if (context === undefined && settings.get("secrets.enabled") === true) {
+			if (
+				context === undefined &&
+				(settings.get("secrets.enabled") === true || (spotlightSecretSnapshot?.entries.length ?? 0) > 0)
+			) {
 				spotlightContextLoadFailed = true;
 			}
 			const exhaustiveSourceBytes = Buffer.byteLength(spotlightSource.text, "utf-8");
@@ -1235,7 +1238,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				spotlightConfig.exhaustiveEnabled &&
 				isExhaustiveRequest(context) &&
 				!spotlightSecretSnapshotFailed &&
-				settings.get("secrets.enabled") === true
+				(settings.get("secrets.enabled") === true || (spotlightSecretSnapshot?.entries.length ?? 0) > 0)
 			) {
 				try {
 					exhaustiveMask = (await createOutboundRedactor(settings, spotlightSecretSnapshot))?.redact;

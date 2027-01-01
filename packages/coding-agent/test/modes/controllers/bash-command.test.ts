@@ -560,3 +560,45 @@ describe("deferred shell persistence rebuild race", () => {
 		expect(harness.chatContainer.children).toContain(liveComponent);
 	});
 });
+
+describe("live bash Spotlight metadata", () => {
+	it("uses shaping truncation metadata for shaped results", async () => {
+		const harness = createHarness({ isStreaming: false });
+		harness.ctx.session.executeBash = async () =>
+			({
+				exitCode: 0,
+				cancelled: false,
+				output: "shaped output",
+				truncated: true,
+				totalLines: 100,
+				totalBytes: 5000,
+				outputLines: 4,
+				outputBytes: 100,
+				artifactId: "shaped-artifact",
+				shaping: {
+					kind: "spotlight",
+					artifactId: "shaped-artifact",
+					tokensBefore: 1000,
+					tokensAfter: 50,
+					capturedTokensBefore: 1200,
+					totalLines: 100,
+					keptLines: 4,
+					omittedRanges: [{ start: 5, end: 99 }],
+				},
+			}) as never;
+		const spy = vi.spyOn(BashExecutionComponent.prototype, "setComplete");
+		try {
+			await new CommandController(harness.ctx).handleBashCommand("printf shaped");
+			const options = spy.mock.calls.at(-1)?.[2] as
+				| { truncation?: { direction?: string; truncatedBy?: string; artifactId?: string } }
+				| undefined;
+			expect(options?.truncation).toMatchObject({
+				direction: "middle",
+				truncatedBy: "middle",
+				artifactId: "shaped-artifact",
+			});
+		} finally {
+			spy.mockRestore();
+		}
+	});
+});

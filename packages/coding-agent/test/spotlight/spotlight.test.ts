@@ -24,6 +24,7 @@ import {
 } from "../../src/session/streaming-output";
 import { HttpSpotlightScorer, MAX_SPOTLIGHT_RESPONSE_BYTES } from "../../src/spotlight/client";
 import {
+	createOutboundRedactor,
 	createSpotlightScorer,
 	resolveSpotlightConfig,
 	SPOTLIGHT_MIN_BYTES_DEFAULT,
@@ -3554,7 +3555,7 @@ describe("Spotlight security and route regressions", () => {
 		try {
 			await Bun.write(
 				path.join(agentDir, "config.yml"),
-				"secrets:\n  enabled: true\nspotlight:\n  enabled: true\n  minBytes: 100\ntools:\n  artifactSpillThreshold: 100000\n  maxInlineResultBytes: 1\n",
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: true\n  minBytes: 100\ntools:\n  artifactSpillThreshold: 100000\n  maxInlineResultBytes: 100000\n",
 			);
 			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
 			try {
@@ -3573,7 +3574,10 @@ describe("Spotlight security and route regressions", () => {
 					parameters: { type: "object", properties: {} },
 					execute: async () => {
 						await Bun.write(path.join(agentDir, "secrets.yml"), `- type: plain\n  content: ${secret}\n`);
-						return { content: [{ type: "text", text: input }], details: { linesTruncated: true } };
+						return {
+							content: [{ type: "text", text: input }],
+							details: { linesTruncated: true, displayContent: input },
+						};
 					},
 				} as unknown as AgentTool;
 				const result = await wrapToolWithMetaNotice(tool).execute(
@@ -3598,6 +3602,14 @@ describe("Spotlight security and route regressions", () => {
 				expect(decision).toMatchObject({ outcome: "skipped", reason: "column-truncated" });
 				expect(decision?.stage).not.toBe("exhaustive");
 				expect(decision?.exhaustive).toBeUndefined();
+				const visible = textOf(result);
+				expect(visible).not.toContain(secret);
+				expect(visible).toContain("REDACTED");
+				const displayContent = JSON.stringify(
+					(result.details as { displayContent?: unknown } | undefined)?.displayContent,
+				);
+				expect(displayContent).not.toContain(secret);
+				expect(displayContent).toContain("REDACTED");
 			} finally {
 				await settings.close();
 			}
@@ -3768,34 +3780,44 @@ describe("Spotlight security and route regressions", () => {
 				);
 				const input = lines.join("\n");
 				const manager = SessionManager.inMemory();
-				const tool = {
-					name: "ast_grep",
-					description: "",
-					parameters: { type: "object", properties: {} },
-					execute: async () => {
-						await Bun.write(path.join(agentDir, "secrets.yml"), "broken: [yaml\n");
-						return {
-							content: [{ type: "text", text: input }],
-							details: { displayContent: input },
-						};
-					},
-				} as unknown as AgentTool;
-				const result = await wrapToolWithMetaNotice(tool).execute(
-					"withheld-display-secret",
-					{},
-					undefined,
-					undefined,
-					{
-						settings,
-						sessionManager: createReadonlySessionManager(manager),
-					} as unknown as AgentToolContext,
-				);
-				const visible = textOf(result);
-				expect(visible).not.toContain(secret);
-				expect(visible).toContain("withheld");
-				const displayContent = (result.details as { displayContent?: string } | undefined)?.displayContent;
-				expect(displayContent).toBeDefined();
-				expect(displayContent).not.toContain(secret);
+				for (const displayContent of [input, { text: input, startLine: 1 }]) {
+					const tool = {
+						name: "ast_grep",
+						description: "",
+						parameters: { type: "object", properties: {} },
+						execute: async () => {
+							await Bun.write(path.join(agentDir, "secrets.yml"), "broken: [yaml\n");
+							return {
+								content: [{ type: "text", text: input }],
+								details: { displayContent, meta: { limits: { columnTruncated: true } } },
+							};
+						},
+					} as unknown as AgentTool;
+					const result = await wrapToolWithMetaNotice(tool).execute(
+						"withheld-display-secret",
+						{},
+						undefined,
+						undefined,
+						{
+							settings,
+							sessionManager: createReadonlySessionManager(manager),
+						} as unknown as AgentToolContext,
+					);
+					const visible = textOf(result);
+					expect(visible).not.toContain(secret);
+					expect(visible).toContain("withheld");
+					const returnedDetails = result.details as
+						| { displayContent?: unknown; meta?: { limits?: { columnTruncated?: boolean } } }
+						| undefined;
+					expect(returnedDetails?.meta?.limits?.columnTruncated).toBe(true);
+					const serializedDisplay = JSON.stringify(returnedDetails?.displayContent);
+					expect(serializedDisplay ?? "").not.toContain(secret);
+					if (typeof displayContent === "string") {
+						expect(serializedDisplay).toContain("withheld");
+					} else {
+						expect(returnedDetails?.displayContent).toBeUndefined();
+					}
+				}
 			} finally {
 				await settings.close();
 			}
@@ -3912,6 +3934,81 @@ describe("Spotlight security and route regressions", () => {
 				expect(captured?.complete).toBe(false);
 				const retained = truncateHeadBytes(published, DEFAULT_ARTIFACT_MAX_BYTES).bytes;
 				expect(captured?.omittedBytes).toBe(maskedBytes - retained);
+			} finally {
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("createOutboundRedactor keeps admission snapshot secrets when live setting flips off", async () => {
+		const redactor = await createOutboundRedactor(Settings.isolated({ "secrets.enabled": false }), {
+			entries: [{ type: "plain", content: "snapshot-secret-778899" }],
+		});
+		expect(redactor?.redact("value snapshot-secret-778899 end")).toBe("value [REDACTED] end");
+	});
+
+	test("completion masking keeps admission secrets when secrets.enabled flips off mid-call", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-live-toggle-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const secret = "toggle-secret-4455667788";
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		await Bun.write(path.join(agentDir, "secrets.yml"), `- type: plain\n  content: ${secret}\n`);
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: true\n  minBytes: 1000000\ntools:\n  artifactSpillThreshold: 1\n  maxInlineResultBytes: 100000\n",
+			);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			try {
+				let liveSecretsEnabled = true;
+				const liveSettings = new Proxy(settings, {
+					get(target, property, _receiver) {
+						if (property === "get") {
+							return (key: string) =>
+								key === "secrets.enabled" ? liveSecretsEnabled : target.get(key as never);
+						}
+						const value = Reflect.get(target, property, target);
+						return typeof value === "function" ? value.bind(target) : value;
+					},
+				}) as Settings;
+				const input = Array.from({ length: 160 }, (_, i) =>
+					i === 80
+						? `row ${i} needle ${secret} padding padding padding`
+						: `row ${i} payload padding padding padding padding`,
+				).join("\n");
+				const manager = SessionManager.inMemory();
+				const tool = {
+					name: "ast_grep",
+					description: "",
+					parameters: { type: "object", properties: {} },
+					execute: async () => {
+						liveSecretsEnabled = false;
+						return { content: [{ type: "text", text: input }], details: { displayContent: input } };
+					},
+				} as unknown as AgentTool;
+				const result = await wrapToolWithMetaNotice(tool).execute("live-toggle-secret", {}, undefined, undefined, {
+					settings: liveSettings,
+					sessionManager: createReadonlySessionManager(manager),
+				} as unknown as AgentToolContext);
+				const visible = textOf(result);
+				expect(visible).not.toContain(secret);
+				expect(visible).toContain("REDACTED");
+				const displayContent = JSON.stringify(
+					(result.details as { displayContent?: unknown } | undefined)?.displayContent,
+				);
+				expect(displayContent).not.toContain(secret);
+				const artifactId = (result.details as { meta?: { truncation?: { artifactId?: string } } } | undefined)?.meta
+					?.truncation?.artifactId;
+				expect(artifactId).toBeTruthy();
+				const artifactPath = await manager.getArtifactPath(artifactId!);
+				expect(artifactPath).toBeTruthy();
+				const artifact = await Bun.file(artifactPath!).text();
+				expect(artifact).not.toContain(secret);
+				expect(artifact).toContain("REDACTED");
 			} finally {
 				await settings.close();
 			}

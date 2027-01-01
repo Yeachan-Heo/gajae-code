@@ -231,7 +231,9 @@ export async function createOutboundRedactor(
 	settings: Settings,
 	snapshot?: OutboundSecretSnapshot,
 ): Promise<OutboundRedactor | undefined> {
-	if (settings.get("secrets.enabled") !== true) return undefined;
+	if (settings.get("secrets.enabled") !== true) {
+		return createOutboundRedactorFromSnapshot(snapshot);
+	}
 	const loaded = await loadSecretsWithStatus(settings.getCwd(), settings.getAgentDir());
 	if (loaded.failed) throw new Error("secrets load failed");
 	const entries = mergeSecretEntries(snapshot?.entries ?? [], loaded.entries, collectEnvSecrets());

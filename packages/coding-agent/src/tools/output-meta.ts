@@ -1247,6 +1247,31 @@ function replaceResultText(result: AgentToolResult, text: string): AgentToolResu
 	};
 }
 
+function maskResultForSecrets(
+	result: AgentToolResult,
+	masker: ((text: string) => string) | undefined,
+	secretsLoadFailed: boolean,
+): AgentToolResult {
+	if (!masker && !secretsLoadFailed) return result;
+	if (secretsLoadFailed) return withheldSecretResult(result, "redaction-failed");
+	const content: (TextContent | ImageContent)[] = [];
+	for (const block of result.content) {
+		if (block.type !== "text") {
+			content.push(block);
+			continue;
+		}
+		const masked = maskResultTextForSecrets(block.text, masker, secretsLoadFailed);
+		if (!masked.ok) return withheldSecretResult(result, masked.reason);
+		content.push({ ...block, text: masked.text });
+	}
+	const details = maskDisplayContentDetails(result.details, masker);
+	return {
+		...result,
+		content,
+		...(details === result.details ? {} : { details: details as AgentToolResult["details"] }),
+	};
+}
+
 function withheldSecretResult(
 	result: AgentToolResult,
 	reason: "redaction-failed" | "layout-change" | "too-large",
@@ -1260,8 +1285,10 @@ function withheldSecretResult(
 	const base = replaceResultText(result, message);
 	const details = result.details as { meta?: OutputMeta } | undefined;
 	if (!details?.meta) return base;
+	const replacedDetails = base.details as Record<string, unknown> | undefined;
+	if (!replacedDetails) return base;
 	const { truncation: _truncation, ...restMeta } = details.meta;
-	return { ...base, details: { ...details, meta: restMeta } };
+	return { ...base, details: { ...replacedDetails, meta: restMeta } };
 }
 
 async function spillLargeResultToArtifact(
@@ -1923,7 +1950,7 @@ async function shapeSearchResultWithSpotlight(args: {
 
 	if (config.exhaustiveEnabled && isExhaustiveRequest(callContext) && exhaustiveBudget > 0) {
 		let exhaustiveMasker: ((text: string) => string) | undefined;
-		if (settings.get("secrets.enabled") === true) {
+		if (settings.get("secrets.enabled") === true || (args.secretSnapshot?.entries.length ?? 0) > 0) {
 			try {
 				exhaustiveMasker = (await createOutboundRedactor(settings, args.secretSnapshot))?.redact;
 			} catch {
@@ -2224,7 +2251,11 @@ async function wrappedExecute(
 
 		let spillMasker = artifactMasker;
 		let spillSecretsFailed = secretsLoadFailed;
-		if (settings?.get("secrets.enabled") === true && !secretsLoadFailed) {
+		if (
+			settings &&
+			(settings.get("secrets.enabled") === true || (spotlightSecretSnapshot?.entries.length ?? 0) > 0) &&
+			!secretsLoadFailed
+		) {
 			try {
 				spillMasker = (await createOutboundRedactor(settings, spotlightSecretSnapshot))?.redact;
 				spillSecretsFailed = false;
@@ -2269,11 +2300,21 @@ async function wrappedExecute(
 				sourceAlreadyTruncated: searchSourceAlreadyTruncated,
 				columnTruncated: searchColumnTruncated,
 				secretsActive:
-					settings.get("secrets.enabled") === true || plainSecrets !== undefined || artifactMasker !== undefined,
+					settings.get("secrets.enabled") === true ||
+					(spotlightSecretSnapshot?.entries.length ?? 0) > 0 ||
+					plainSecrets !== undefined ||
+					artifactMasker !== undefined,
 				secretSnapshot: spotlightSecretSnapshot,
 			});
 			result = shaped.result;
 			spotlightDecision = shaped.decision;
+			if (
+				spotlightDecision.outcome === "skipped" &&
+				(spotlightDecision.reason === "column-truncated" || spotlightDecision.reason === "truncated-source") &&
+				(settings.get("secrets.enabled") === true || (spotlightSecretSnapshot?.entries.length ?? 0) > 0)
+			) {
+				result = maskResultForSecrets(result, spillMasker, spillSecretsFailed);
+			}
 		}
 		if (spotlightDecision?.outcome === "skipped") {
 			const finalMeta: OutputMeta | undefined = result.details?.meta;

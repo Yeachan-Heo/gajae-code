@@ -2995,7 +2995,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						let acpArtifactMasker: ((text: string) => string) | undefined;
 						let acpRedactionFailed = false;
 						let acpProjectionSource = spotlightSourceText;
-						if (this.session.settings.get("secrets.enabled") === true) {
+						if (
+							this.session.settings.get("secrets.enabled") === true ||
+							(spotlightInvocation?.secretSnapshot?.entries.length ?? 0) > 0
+						) {
 							try {
 								acpArtifactMasker = (
 									await createOutboundRedactor(this.session.settings, spotlightInvocation?.secretSnapshot)
