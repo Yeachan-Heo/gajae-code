@@ -154,7 +154,41 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")("
 		}
 	});
 
-	it("refuses nonempty claims and unsafe files of either kind", async () => {
+	it("accepts named claims matching the payload name and rejects any other claim content", async () => {
+		const store = openStore();
+		leaf(store, "0.bash.log");
+		const claim = leaf(store, ".artifact-id-0");
+		fs.writeFileSync(claim, "0.bash.log");
+		expect(await inventoryArtifactIds(store)).toEqual({
+			distinctIdCount: 1,
+			claimCount: 1,
+			payloadCount: 1,
+			missingClaimCount: 0,
+			missingPayloadCount: 0,
+			observedNextIdLowerBound: 1n,
+		});
+		fs.writeFileSync(claim, "0.read.log");
+		await expect(inventoryArtifactIds(store)).rejects.toThrow("artifact_inventory_invalid_claim");
+		fs.writeFileSync(claim, "1.bash.log");
+		await expect(inventoryArtifactIds(store)).rejects.toThrow("artifact_inventory_invalid_claim");
+		fs.unlinkSync(claim);
+		leaf(store, ".artifact-id-1");
+		fs.writeFileSync(path.join(store.dir, ".artifact-id-1"), "1.read.log");
+		expect(await inventoryArtifactIds(store)).toMatchObject({
+			distinctIdCount: 2,
+			claimCount: 1,
+			payloadCount: 1,
+			missingClaimCount: 1,
+			missingPayloadCount: 1,
+		});
+		fs.rmSync(path.join(store.dir, ".artifact-id-1"));
+		const mismatched = leaf(store, ".artifact-id-0");
+		fs.writeFileSync(mismatched, "0.other.log");
+		await expect(inventoryArtifactIds(store)).rejects.toThrow("artifact_inventory_invalid_claim");
+		fs.unlinkSync(mismatched);
+	});
+
+	it("refuses invalid nonempty claims and unsafe files of either kind", async () => {
 		const store = openStore();
 		const claim = leaf(store, ".artifact-id-0", 1);
 		await expect(inventoryArtifactIds(store)).rejects.toThrow("artifact_inventory_invalid_claim");
