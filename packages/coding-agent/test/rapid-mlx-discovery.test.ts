@@ -523,29 +523,6 @@ describe("ModelRegistry Rapid-MLX Discovery", () => {
 			},
 		});
 		try {
-			const projectDir = path.join(tempDir, "proxy-project");
-			const agentDir = path.join(tempDir, "proxy-agent");
-			const scratchDir = path.join(tempDir, "proxy-scratch");
-			await fs.mkdir(projectDir);
-			await fs.mkdir(agentDir);
-			await fs.mkdir(scratchDir);
-			// A custom alias that declares Rapid-MLX discovery and carries a secret in a
-			// non-Authorization header. `auth: none` keeps the provider keyless, so the
-			// header is its only credential.
-			await Bun.write(
-				path.join(scratchDir, "models.json"),
-				JSON.stringify({
-					providers: {
-						"alias-mlx": {
-							api: "openai-completions",
-							auth: "none",
-							baseUrl: `http://127.0.0.1:${rapidMlxServer.port}/v1`,
-							headers: { "X-API-Key": "header-secret" },
-							discovery: { type: "rapid-mlx" },
-						},
-					},
-				}),
-			);
 			const inheritedEnv: Record<string, string> = {};
 			for (const [name, value] of Object.entries(process.env)) {
 				if (value === undefined) continue;
@@ -561,52 +538,109 @@ describe("ModelRegistry Rapid-MLX Discovery", () => {
 				inheritedEnv[name] = value;
 			}
 			const proxyUrl = `http://127.0.0.1:${proxyServer.port}`;
-			const child = Bun.spawn(
-				[process.execPath, path.join(import.meta.dir, "fixtures", "rapid-mlx-proxy-probe.ts"), scratchDir],
-				{
-					cwd: projectDir,
-					env: {
-						...inheritedEnv,
-						GJC_CODING_AGENT_DIR: agentDir,
-						HTTP_PROXY: proxyUrl,
-						http_proxy: proxyUrl,
-						HTTPS_PROXY: proxyUrl,
-						https_proxy: proxyUrl,
-						ALL_PROXY: proxyUrl,
-						all_proxy: proxyUrl,
-						RAPID_MLX_API_KEY: "proxy-probe-key",
-						RAPID_MLX_BASE_URL: `http://127.0.0.1:${rapidMlxServer.port}/v1`,
+			const runProbe = async (mode?: string) => {
+				const runName = mode ?? "cleared-before-discovery";
+				const projectDir = path.join(tempDir, `proxy-project-${runName}`);
+				const agentDir = path.join(tempDir, `proxy-agent-${runName}`);
+				const scratchDir = path.join(tempDir, `proxy-scratch-${runName}`);
+				await fs.mkdir(projectDir);
+				await fs.mkdir(agentDir);
+				await fs.mkdir(scratchDir);
+				// A custom alias that declares Rapid-MLX discovery and carries a secret in a
+				// non-Authorization header. `auth: none` keeps the provider keyless, so the
+				// header is its only credential.
+				await Bun.write(
+					path.join(scratchDir, "models.json"),
+					JSON.stringify({
+						providers: {
+							"alias-mlx": {
+								api: "openai-completions",
+								auth: "none",
+								baseUrl: `http://127.0.0.1:${rapidMlxServer.port}/v1`,
+								headers: { "X-API-Key": "header-secret" },
+								discovery: { type: "rapid-mlx" },
+							},
+						},
+					}),
+				);
+				const child = Bun.spawn(
+					[
+						process.execPath,
+						path.join(import.meta.dir, "fixtures", "rapid-mlx-proxy-probe.ts"),
+						scratchDir,
+						...(mode ? [mode] : []),
+					],
+					{
+						cwd: projectDir,
+						env: {
+							...inheritedEnv,
+							GJC_CODING_AGENT_DIR: agentDir,
+							HTTP_PROXY: proxyUrl,
+							http_proxy: proxyUrl,
+							HTTPS_PROXY: proxyUrl,
+							https_proxy: proxyUrl,
+							ALL_PROXY: proxyUrl,
+							all_proxy: proxyUrl,
+							RAPID_MLX_API_KEY: "proxy-probe-key",
+							RAPID_MLX_BASE_URL: `http://127.0.0.1:${rapidMlxServer.port}/v1`,
+						},
+						stdout: "pipe",
+						stderr: "pipe",
 					},
-					stdout: "pipe",
-					stderr: "pipe",
-				},
-			);
-			const [stdout, stderr, exitCode] = await Promise.all([
-				new Response(child.stdout).text(),
-				new Response(child.stderr).text(),
-				child.exited,
-			]);
-			expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
-			const result = JSON.parse(stdout);
-			expect(result.modelIds).toContain("proxy-probe-model");
-			expect(result.aliasModelIds).toContain("alias-model");
-			expect(result.baseUrl).toBe(`http://127.0.0.1:${rapidMlxServer.port}/v1`);
-			// Bun keeps using a proxy it has already used, so the fixture clears the proxy
-			// variables before discovery; the credentials still take the direct socket
-			// because the transport does not depend on reading them.
-			expect(result.proxyVariablesCleared).toBe(true);
-			// Registry discovery and the library descriptor both send the bearer.
-			expect(serverHeaders.filter(headers => headers.authorization === "Bearer proxy-probe-key")).toHaveLength(2);
-			// The alias carries its secret in a non-Authorization header and also arrived
-			// directly, so the credential rule is not limited to `Authorization`.
-			expect(serverHeaders.filter(headers => headers.aliasKey === "header-secret")).toHaveLength(1);
-			// The fixture's control `fetch` to the same loopback origin went through the
-			// proxy, proving the proxy configuration was live for the child; the
-			// credentialed discovery requests did not.
-			expect(proxyRequests.some(request => request.includes("/v1/control"))).toBe(true);
-			expect(proxyRequests.filter(request => request.includes("proxy-probe-key"))).toEqual([]);
-			expect(proxyRequests.filter(request => request.includes("header-secret"))).toEqual([]);
-			expect(proxyRequests.filter(request => request.includes(`:${rapidMlxServer.port}/v1/models`))).toEqual([]);
+				);
+				const [stdout, stderr, exitCode] = await Promise.all([
+					new Response(child.stdout).text(),
+					new Response(child.stderr).text(),
+					child.exited,
+				]);
+				expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
+				return JSON.parse(stdout);
+			};
+			// The original-order run clears the planted proxy variables before discovery.
+			// Bun 1.4.4 resolves proxy config per request rather than caching startup env,
+			// so repeat with the variables live and fresh request counters to keep the
+			// direct-transport check effective there too.
+			for (const mode of [undefined, "live-proxy"] as const) {
+				serverHeaders.length = 0;
+				proxyRequests.length = 0;
+				const result = await runProbe(mode);
+				expect({
+					modelIds: result.modelIds,
+					aliasModelIds: result.aliasModelIds,
+					discoveryStatus: result.discoveryStatus,
+					discoveryError: result.discoveryError,
+					aliasDiscoveryStatus: result.aliasDiscoveryStatus,
+					aliasDiscoveryError: result.aliasDiscoveryError,
+				}).toEqual({
+					modelIds: expect.arrayContaining(["proxy-probe-model"]),
+					aliasModelIds: expect.arrayContaining(["alias-model"]),
+					discoveryStatus: "ok",
+					discoveryError: undefined,
+					aliasDiscoveryStatus: "ok",
+					aliasDiscoveryError: undefined,
+				});
+				expect(result.baseUrl).toBe(`http://127.0.0.1:${rapidMlxServer.port}/v1`);
+				if (mode === undefined) {
+					// Bun keeps using a proxy it has already used, so the fixture clears the proxy
+					// variables before discovery; the credentials still take the direct socket
+					// because the transport does not depend on reading them.
+					expect(result.proxyVariablesCleared).toBe(true);
+				} else {
+					expect(result.proxyVariablesCleared).toBe(false);
+				}
+				// Registry discovery and the library descriptor both send the bearer.
+				expect(serverHeaders.filter(headers => headers.authorization === "Bearer proxy-probe-key")).toHaveLength(2);
+				// The alias carries its secret in a non-Authorization header and also arrived
+				// directly, so the credential rule is not limited to `Authorization`.
+				expect(serverHeaders.filter(headers => headers.aliasKey === "header-secret")).toHaveLength(1);
+				// The fixture's control `fetch` to the same loopback origin went through the
+				// proxy, proving the proxy configuration was live for the child; the
+				// credentialed discovery requests did not.
+				expect(proxyRequests.some(request => request.includes("/v1/control"))).toBe(true);
+				expect(proxyRequests.filter(request => request.includes("proxy-probe-key"))).toEqual([]);
+				expect(proxyRequests.filter(request => request.includes("header-secret"))).toEqual([]);
+				expect(proxyRequests.filter(request => request.includes(`:${rapidMlxServer.port}/v1/models`))).toEqual([]);
+			}
 		} finally {
 			rapidMlxServer.stop(true);
 			proxyServer.stop(true);

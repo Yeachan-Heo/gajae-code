@@ -9,9 +9,11 @@ import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import { AuthStorage } from "../../src/session/auth-storage";
 import { probeOpenAIModelsList } from "../../src/setup/provider-onboarding";
+import { widenLoopbackDiscoveryTimeouts } from "./loopback-discovery-timeout";
 
 const [scratch, baseUrl, localhostBaseUrl] = process.argv.slice(2);
 if (!scratch || !baseUrl || !localhostBaseUrl) throw new Error("probe needs a scratch dir and two base URLs");
+widenLoopbackDiscoveryTimeouts();
 await fs.mkdir(scratch, { recursive: true });
 const probed = await probeOpenAIModelsList({ baseUrl, apiKey: "sk-probe-bearer" });
 const modelsPath = path.join(scratch, "models.yml");
