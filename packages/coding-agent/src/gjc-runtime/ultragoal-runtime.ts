@@ -278,6 +278,7 @@ export interface UltragoalLedgerEvent extends JsonObject {
 	eventId?: string;
 	event?: string;
 	goalId?: string;
+	goalStatus?: string;
 	timestamp?: string;
 }
 
@@ -693,6 +694,9 @@ export function ultragoalGuardRefusalResolutionCommand(
 		typeof refusal?.goalId === "string" && refusal.goalId.trim() ? refusal.goalId.trim() : fallbackGoalId;
 	const refusalEventId =
 		typeof refusal?.eventId === "string" && refusal.eventId.trim() ? refusal.eventId.trim() : "<refusal-event-id>";
+	if (refusal?.goalStatus === "complete") {
+		return `gjc ultragoal checkpoint --goal-id ${refusalGoalId} --status complete --evidence "<the completed goal's existing evidence>" --quality-gate-json <quality-gate-json-or-path>`;
+	}
 	return `gjc ultragoal checkpoint --goal-id ${refusalGoalId} --status active --evidence "<progress after using the workable alternative>" --resolved-guard-refusal-id ${refusalEventId} --guard-refusal-alternative "<the workable alternative you used>"`;
 }
 
@@ -706,10 +710,11 @@ export async function recordUltragoalGuardRefusal(input: {
 	if (!sessionId) return undefined;
 	const plan = await readUltragoalPlan(input.cwd, sessionId);
 	if (!plan || plan.supersededPlanSha256) return undefined;
-	const goalId =
-		plan.goals.find(goal => goal.status === "active")?.id ??
-		plan.goals.find(goal => goal.status === "pending")?.id ??
-		plan.goals[0]?.id;
+	const activeGoal = plan.goals.find(goal => goal.status === "active");
+	const pendingGoal = plan.goals.find(goal => goal.status === "pending");
+	const completedGoal = plan.goals.findLast(goal => goal.status === "complete");
+	const targetGoal = activeGoal ?? pendingGoal ?? completedGoal ?? plan.goals[0];
+	const goalId = targetGoal?.id;
 	const paths = getUltragoalPaths(input.cwd, sessionId);
 	let recorded: UltragoalLedgerEvent | undefined;
 	await withWorkflowStateLock(
@@ -721,6 +726,7 @@ export async function recordUltragoalGuardRefusal(input: {
 					event: ULTRAGOAL_GUARD_REFUSAL_EVENT,
 					tool: input.tool,
 					...(goalId ? { goalId } : {}),
+					...(targetGoal ? { goalStatus: targetGoal.status } : {}),
 					...(input.reason ? { reason: input.reason } : {}),
 					workableAlternative: true,
 				},
@@ -5201,7 +5207,7 @@ export async function recordUltragoalBlockerClassification(input: {
 				const refusal = unresolvedUltragoalGuardRefusal(ledger);
 				if (refusal) {
 					throw new Error(
-						`Guard refusal (${String(refusal.reason ?? "guarded mutation")}) has a workable alternative and is resolvable; it does not justify human_blocked. Use the alternative named in the refusal, then clear refusal ${String(refusal.eventId ?? "<unknown>")} with a complete checkpoint that passes the quality gate or this active checkpoint: ${ultragoalGuardRefusalResolutionCommand(refusal)}`,
+						`Guard refusal (${String(refusal.reason ?? "guarded mutation")}) has a workable alternative and is resolvable; it does not justify human_blocked. Use the alternative named in the refusal, then clear refusal ${String(refusal.eventId ?? "<unknown>")} with a complete checkpoint that passes the quality gate or this checkpoint: ${ultragoalGuardRefusalResolutionCommand(refusal)}`,
 					);
 				}
 			}
@@ -5269,7 +5275,7 @@ export async function recordUltragoalCriticVerdict(input: {
 				const guardRefusal = input.verdict === "OKAY" ? unresolvedUltragoalGuardRefusal(ledger) : undefined;
 				if (guardRefusal) {
 					throw new Error(
-						`A GJC guard refusal has a workable alternative and is resolvable; it cannot back an OKAY pause critic verdict. Use the alternative named in the refusal, then clear refusal ${String(guardRefusal.eventId ?? "<unknown>")} with a complete checkpoint that passes the quality gate or this active checkpoint: ${ultragoalGuardRefusalResolutionCommand(guardRefusal)}`,
+						`A GJC guard refusal has a workable alternative and is resolvable; it cannot back an OKAY pause critic verdict. Use the alternative named in the refusal, then clear refusal ${String(guardRefusal.eventId ?? "<unknown>")} with a complete checkpoint that passes the quality gate or this checkpoint: ${ultragoalGuardRefusalResolutionCommand(guardRefusal)}`,
 					);
 				}
 			}

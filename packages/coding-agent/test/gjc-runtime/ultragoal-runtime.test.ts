@@ -49,6 +49,8 @@ import {
 	startNextUltragoalGoal,
 	type UltragoalCommandResult,
 	UltragoalReviewBlockerRecursionCapError,
+	ultragoalGuardRefusalResolutionCommand,
+	unresolvedUltragoalGuardRefusal,
 	validateExecutorQaRedTeamEvidenceForReview,
 	validateUltragoalQualityGateReadOnly,
 	waitForReplayProcessWithTimeout,
@@ -111,6 +113,18 @@ async function tempDir(): Promise<string> {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ultragoal-runtime-"));
 	tempRoots.push(dir);
 	return dir;
+}
+
+function parseSuggestedUltragoalCommand(command: string, replacements: Record<string, string>): string[] {
+	const tokens: string[] = [];
+	for (const match of command.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)) {
+		const token = match[1] ?? match[2] ?? match[3] ?? "";
+		tokens.push(replacements[token] ?? token);
+	}
+	if (tokens[0] !== "gjc" || tokens[1] !== "ultragoal") {
+		throw new Error(`Unexpected suggested command: ${command}`);
+	}
+	return tokens.slice(2);
 }
 
 /**
@@ -4435,6 +4449,92 @@ describe("native GJC ultragoal runtime", () => {
 				qualityGateJson: await passingLiveQualityGate(root),
 			}),
 		).rejects.toThrow("changed after its completion receipt was verified");
+	});
+
+	it("suggests an identical complete replay for the last completed goal when every goal is complete", async () => {
+		const root = await tempDir();
+		await createUltragoalPlan({ cwd: root, brief: "@goal: First\nFirst step\n@goal: Second\nSecond step" });
+		await startNextUltragoalGoal({ cwd: root });
+		await checkpointUltragoalGoal({
+			cwd: root,
+			goalId: "G001",
+			status: "complete",
+			evidence: "first story verified",
+			qualityGateJson: await passingLiveQualityGate(root),
+		});
+		await startNextUltragoalGoal({ cwd: root });
+		await checkpointUltragoalGoal({
+			cwd: root,
+			goalId: "G002",
+			status: "complete",
+			evidence: "second story verified",
+			qualityGateJson: await passingLiveQualityGate(root),
+		});
+		expect((await verifyUltragoalDurableCompletionState({ cwd: root, sessionId: TEST_SESSION_ID })).state).toBe(
+			"active_verified_complete",
+		);
+
+		const refusal = await recordUltragoalGuardRefusal({
+			cwd: root,
+			sessionId: TEST_SESSION_ID,
+			tool: "bash",
+			reason: "gjc-target",
+		});
+		expect(refusal?.goalId).toBe("G002");
+		expect(refusal?.goalStatus).toBe("complete");
+		const command = ultragoalGuardRefusalResolutionCommand(refusal);
+		expect(command).toContain("--goal-id G002");
+		expect(command).toContain("--status complete");
+		expect(command).toContain("--quality-gate-json");
+		expect(command).not.toContain("--status active");
+
+		const args = parseSuggestedUltragoalCommand(command, {
+			"<the completed goal's existing evidence>": "second story verified",
+			"<quality-gate-json-or-path>": await passingLiveQualityGate(root),
+		});
+		const replayed = await runNativeUltragoalCommand(args, root);
+		expect(replayed.status).toBe(0);
+		expect(unresolvedUltragoalGuardRefusal(await readUltragoalLedger(root, TEST_SESSION_ID))).toBeUndefined();
+		const plan = await readUltragoalPlan(root, TEST_SESSION_ID);
+		expect(plan?.goals.map(goal => `${goal.id}:${goal.status}`)).toEqual(["G001:complete", "G002:complete"]);
+		expect((await verifyUltragoalDurableCompletionState({ cwd: root, sessionId: TEST_SESSION_ID })).state).toBe(
+			"active_verified_complete",
+		);
+	});
+
+	it("names the active goal in the guard refusal resolution command when it is not G001", async () => {
+		const root = await tempDir();
+		await createUltragoalPlan({ cwd: root, brief: "@goal: First\nFirst step\n@goal: Second\nSecond step" });
+		await startNextUltragoalGoal({ cwd: root });
+		await checkpointUltragoalGoal({
+			cwd: root,
+			goalId: "G001",
+			status: "complete",
+			evidence: "first story verified",
+			qualityGateJson: await passingLiveQualityGate(root),
+		});
+		await startNextUltragoalGoal({ cwd: root });
+		const refusal = await recordUltragoalGuardRefusal({
+			cwd: root,
+			sessionId: TEST_SESSION_ID,
+			tool: "bash",
+			reason: "gjc-target",
+		});
+		expect(refusal?.goalId).toBe("G002");
+		const command = ultragoalGuardRefusalResolutionCommand(refusal);
+		expect(command).toContain("--goal-id G002");
+		expect(command).not.toContain("--goal-id G001");
+		expect(command).toContain("--status active");
+
+		const args = parseSuggestedUltragoalCommand(command, {
+			"<progress after using the workable alternative>": "continued after the workable alternative",
+			"<the workable alternative you used>": "used the sanctioned CLI",
+		});
+		const resolved = await runNativeUltragoalCommand(args, root);
+		expect(resolved.status).toBe(0);
+		expect(unresolvedUltragoalGuardRefusal(await readUltragoalLedger(root, TEST_SESSION_ID))).toBeUndefined();
+		const plan = await readUltragoalPlan(root, TEST_SESSION_ID);
+		expect(plan?.goals.map(goal => `${goal.id}:${goal.status}`)).toEqual(["G001:complete", "G002:active"]);
 	});
 
 	it("re-mints on identical-evidence replay when the recorded final-aggregate gate lacks criticReview OKAY (#3365)", async () => {

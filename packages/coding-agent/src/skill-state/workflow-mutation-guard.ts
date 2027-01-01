@@ -6410,32 +6410,485 @@ function collectSimpleInterpreterAssignments(code: string, language: "py" | "js"
 	};
 }
 
+type DestinationPathBase = { unknown: boolean; value: string };
+
+const UNKNOWN_DESTINATION_PATH_BASE: DestinationPathBase = { unknown: true, value: "" };
+
+type DestinationLiteralPart = { kind: "static" | "expression"; value: string };
+
+interface DestinationCallExpression {
+	callee: string;
+	args: string[];
+}
+
+function knownDestinationPathBase(value: string): DestinationPathBase {
+	return { unknown: false, value };
+}
+
+function isGjcReferenceCharacter(value: string | undefined): boolean {
+	return value !== undefined && /[A-Za-z0-9_.\-/$~{}]/.test(value);
+}
+
+function appendDestinationPathBase(base: DestinationPathBase, value: string, separator: "/" | ""): DestinationPathBase {
+	if (base.unknown) return base;
+	if (separator === "") return knownDestinationPathBase(base.value + value);
+	if (!base.value) return knownDestinationPathBase(value);
+	if (!value) return base;
+	const trimmed = base.value.replace(/\/+$/, "");
+	if (value.startsWith("/")) return knownDestinationPathBase(`${trimmed}${value}`);
+	return knownDestinationPathBase(`${trimmed}/${value}`);
+}
+
+function isKnownDestinationCwdExpression(text: string): boolean {
+	const compact = text.replace(/\s+/g, "");
+	return /^(?:process\.cwd|os\.getcwd|pathlib\.Path\.cwd|Path\.cwd)\(\)$/.test(compact);
+}
+
+function destinationQuotedEnd(text: string, index: number): number {
+	const quote = text[index];
+	if (quote === undefined) return index + 1;
+	if (quote === "`") {
+		const template = readJavaScriptTemplate(text, index);
+		return template ? template.end : text.length;
+	}
+	const triple = quote === "'" || quote === '"' ? quote.repeat(3) : undefined;
+	if (triple && text.startsWith(triple, index)) {
+		let cursor = index + 3;
+		while (cursor < text.length) {
+			if (text[cursor] === "\\") {
+				cursor += 2;
+				continue;
+			}
+			if (text.startsWith(triple, cursor)) return cursor + 3;
+			cursor += 1;
+		}
+		return text.length;
+	}
+	let cursor = index + 1;
+	while (cursor < text.length) {
+		if (text[cursor] === "\\") {
+			cursor += 2;
+			continue;
+		}
+		if (text[cursor] === quote) return cursor + 1;
+		cursor += 1;
+	}
+	return text.length;
+}
+
+function stripDestinationOuterParens(text: string): string {
+	let value = text.trim();
+	while (value.startsWith("(") && value.endsWith(")")) {
+		let cursor = 1;
+		let depth = 1;
+		let closesAtEnd = false;
+		while (cursor < value.length && depth > 0) {
+			const ch = value[cursor]!;
+			if (ch === "'" || ch === '"' || ch === "`") {
+				cursor = destinationQuotedEnd(value, cursor);
+				continue;
+			}
+			if (ch === "(") depth += 1;
+			else if (ch === ")") {
+				depth -= 1;
+				if (depth === 0) {
+					closesAtEnd = cursor === value.length - 1;
+					break;
+				}
+			}
+			cursor += 1;
+		}
+		if (!closesAtEnd) break;
+		value = value.slice(1, -1).trim();
+	}
+	return value;
+}
+
+function splitTopLevelDestinationExpression(text: string, operator: "+" | "/"): string[] {
+	const parts: string[] = [];
+	let start = 0;
+	let paren = 0;
+	let bracket = 0;
+	let brace = 0;
+	let index = 0;
+	while (index < text.length) {
+		const ch = text[index]!;
+		if (ch === "'" || ch === '"' || ch === "`") {
+			index = destinationQuotedEnd(text, index);
+			continue;
+		}
+		if (ch === "(") paren += 1;
+		else if (ch === ")") paren = Math.max(0, paren - 1);
+		else if (ch === "[") bracket += 1;
+		else if (ch === "]") bracket = Math.max(0, bracket - 1);
+		else if (ch === "{") brace += 1;
+		else if (ch === "}") brace = Math.max(0, brace - 1);
+		if (paren === 0 && bracket === 0 && brace === 0) {
+			if (
+				operator === "+" &&
+				ch === "+" &&
+				text[index - 1] !== "+" &&
+				text[index + 1] !== "+" &&
+				text[index + 1] !== "="
+			) {
+				parts.push(text.slice(start, index));
+				start = index + 1;
+				index += 1;
+				continue;
+			}
+			if (
+				operator === "/" &&
+				ch === "/" &&
+				text[index - 1] !== "/" &&
+				text[index + 1] !== "/" &&
+				text[index + 1] !== "*" &&
+				text[index + 1] !== "="
+			) {
+				parts.push(text.slice(start, index));
+				start = index + 1;
+				index += 1;
+				continue;
+			}
+		}
+		index += 1;
+	}
+	parts.push(text.slice(start));
+	return parts.map(part => part.trim()).filter(part => part.length > 0);
+}
+
+function destinationQuotedLiteralContent(text: string): string | null {
+	const literal = simpleLiteral(text);
+	if (literal !== null) return literal;
+	const trimmed = text.trim();
+	const match = /^[rRuU]('''|"""|'|")/.exec(trimmed);
+	if (!match) return null;
+	const quote = match[1]!;
+	if (!trimmed.endsWith(quote) || trimmed.length < 1 + quote.length * 2) return null;
+	const body = trimmed.slice(1 + quote.length, -quote.length);
+	return /[\\\n]/.test(body) ? null : body;
+}
+
+function addDestinationLiteralReferences(
+	content: string,
+	base: DestinationPathBase,
+	separator: "/" | "",
+	targets: ExtractedTargets,
+): DestinationPathBase {
+	if (base.unknown) return base;
+	if (content.includes(".gjc")) {
+		const referencePattern = /(?:^|[^A-Za-z0-9_.-])\.gjc(?=$|[^A-Za-z0-9_.-])/g;
+		for (const match of content.matchAll(referencePattern)) {
+			const at = (match.index ?? 0) + match[0].lastIndexOf(".gjc");
+			let end = at + ".gjc".length;
+			while (end < content.length && isGjcReferenceCharacter(content[end])) end += 1;
+			const combined = appendDestinationPathBase(base, content.slice(0, end), separator);
+			if (!combined.unknown && combined.value.trim()) addPathReference(targets, combined.value.trim());
+		}
+	}
+	return appendDestinationPathBase(base, content, separator);
+}
+
+function parseDestinationCallExpression(text: string): DestinationCallExpression | null {
+	let index = 0;
+	let finalOpen = -1;
+	let finalClose = -1;
+	while (index < text.length) {
+		const ch = text[index]!;
+		if (ch === "'" || ch === '"' || ch === "`") {
+			index = destinationQuotedEnd(text, index);
+			continue;
+		}
+		if (ch === "(") {
+			let cursor = index + 1;
+			let depth = 1;
+			while (cursor < text.length && depth > 0) {
+				const inner = text[cursor]!;
+				if (inner === "'" || inner === '"' || inner === "`") {
+					cursor = destinationQuotedEnd(text, cursor);
+					continue;
+				}
+				if (inner === "(") depth += 1;
+				else if (inner === ")") depth -= 1;
+				cursor += 1;
+			}
+			if (depth !== 0) return null;
+			const close = cursor - 1;
+			if (text.slice(close + 1).trim().length === 0) {
+				finalOpen = index;
+				finalClose = close;
+				break;
+			}
+			index = cursor;
+			continue;
+		}
+		index += 1;
+	}
+	if (finalOpen <= 0 || finalClose < 0) return null;
+	const callee = text.slice(0, finalOpen).trim();
+	if (!callee || !/[A-Za-z0-9_$)\]]$/.test(callee)) return null;
+	const args: string[] = [];
+	let cursor = finalOpen + 1;
+	while (cursor < finalClose) {
+		while (/\s/.test(text[cursor] ?? "")) cursor += 1;
+		if (cursor >= finalClose) break;
+		const argument = readArg(text, cursor);
+		if (!argument) return null;
+		args.push(argument.raw);
+		cursor = argument.end;
+		while (/\s/.test(text[cursor] ?? "")) cursor += 1;
+		if (text[cursor] === ",") {
+			cursor += 1;
+			continue;
+		}
+		if (cursor === finalClose) break;
+		return null;
+	}
+	return { callee, args };
+}
+
+function parseBacktickDestinationTemplate(text: string): DestinationLiteralPart[] | null {
+	if (!text.startsWith("`")) return null;
+	const template = readJavaScriptTemplate(text, 0);
+	if (!template || template.end !== text.length) return null;
+	const parts: DestinationLiteralPart[] = [];
+	const end = text.length - 1;
+	let cursor = 1;
+	let staticStart = 1;
+	while (cursor < end) {
+		const ch = text[cursor]!;
+		if (ch === "\\") {
+			cursor += 2;
+			continue;
+		}
+		if (text.startsWith("${", cursor)) {
+			if (cursor > staticStart) parts.push({ kind: "static", value: text.slice(staticStart, cursor) });
+			let expressionEnd = cursor + 2;
+			let braces = 1;
+			while (expressionEnd < end && braces > 0) {
+				const inner = text[expressionEnd]!;
+				if (inner === "'" || inner === '"' || inner === "`") {
+					expressionEnd = destinationQuotedEnd(text, expressionEnd);
+					continue;
+				}
+				if (inner === "{") braces += 1;
+				else if (inner === "}") {
+					braces -= 1;
+					if (braces === 0) break;
+				}
+				expressionEnd += 1;
+			}
+			if (braces !== 0) return null;
+			parts.push({ kind: "expression", value: text.slice(cursor + 2, expressionEnd) });
+			cursor = expressionEnd + 1;
+			staticStart = cursor;
+			continue;
+		}
+		cursor += 1;
+	}
+	if (cursor > staticStart) parts.push({ kind: "static", value: text.slice(staticStart, cursor) });
+	return parts;
+}
+
+function stripPythonFStringExpression(value: string): string {
+	let paren = 0;
+	let bracket = 0;
+	let brace = 0;
+	for (let index = 0; index < value.length; index++) {
+		const ch = value[index]!;
+		if (ch === "'" || ch === '"') {
+			index = destinationQuotedEnd(value, index) - 1;
+			continue;
+		}
+		if (ch === "(") paren += 1;
+		else if (ch === ")") paren = Math.max(0, paren - 1);
+		else if (ch === "[") bracket += 1;
+		else if (ch === "]") bracket = Math.max(0, bracket - 1);
+		else if (ch === "{") brace += 1;
+		else if (ch === "}") brace = Math.max(0, brace - 1);
+		if (paren === 0 && bracket === 0 && brace === 0) {
+			if (ch === ":" || (ch === "!" && value[index + 1] !== "=")) return value.slice(0, index).trim();
+		}
+	}
+	return value.trim();
+}
+
+function parsePythonFStringParts(text: string): DestinationLiteralPart[] | null {
+	const match = /^(?:[rR]?[fF]|[fF][rR])('''|"""|'|")/.exec(text);
+	if (!match) return null;
+	const quote = match[1]!;
+	const openLength = match[0].length;
+	if (!text.endsWith(quote) || text.length < openLength + quote.length) return null;
+	const body = text.slice(openLength, text.length - quote.length);
+	const parts: DestinationLiteralPart[] = [];
+	let staticText = "";
+	const pushStatic = (): void => {
+		if (staticText.length > 0) {
+			parts.push({ kind: "static", value: staticText });
+			staticText = "";
+		}
+	};
+	let cursor = 0;
+	while (cursor < body.length) {
+		const ch = body[cursor]!;
+		if (ch === "{" && body[cursor + 1] === "{") {
+			staticText += "{";
+			cursor += 2;
+			continue;
+		}
+		if (ch === "}" && body[cursor + 1] === "}") {
+			staticText += "}";
+			cursor += 2;
+			continue;
+		}
+		if (ch === "{") {
+			pushStatic();
+			let expressionEnd = cursor + 1;
+			let braces = 1;
+			while (expressionEnd < body.length && braces > 0) {
+				const inner = body[expressionEnd]!;
+				if (inner === "'" || inner === '"') {
+					expressionEnd = destinationQuotedEnd(body, expressionEnd);
+					continue;
+				}
+				if (inner === "{") braces += 1;
+				else if (inner === "}") {
+					braces -= 1;
+					if (braces === 0) break;
+				}
+				expressionEnd += 1;
+			}
+			if (braces !== 0) return null;
+			parts.push({
+				kind: "expression",
+				value: stripPythonFStringExpression(body.slice(cursor + 1, expressionEnd)),
+			});
+			cursor = expressionEnd + 1;
+			continue;
+		}
+		if (ch === "\\") {
+			staticText += body.slice(cursor, cursor + 2);
+			cursor += 2;
+			continue;
+		}
+		staticText += ch;
+		cursor += 1;
+	}
+	pushStatic();
+	return parts;
+}
+
+function evaluateDestinationLiteralParts(
+	parts: readonly DestinationLiteralPart[],
+	base: DestinationPathBase,
+	separator: "/" | "",
+	targets: ExtractedTargets,
+): DestinationPathBase {
+	let current = base;
+	let nextSeparator = separator;
+	for (const part of parts) {
+		if (part.kind === "static") {
+			current = addDestinationLiteralReferences(part.value, current, nextSeparator, targets);
+		} else {
+			current = evaluateDestinationExpression(part.value, current, targets, nextSeparator);
+		}
+		nextSeparator = "";
+	}
+	return current;
+}
+
+function stripDestinationArgumentName(raw: string): string {
+	const text = raw.trim();
+	const match = /^([A-Za-z_]\w*)\s*=(?!=)([\s\S]*)$/.exec(text);
+	return match ? (match[2] ?? "").trim() : text;
+}
+
+function evaluateDestinationCall(
+	call: DestinationCallExpression,
+	base: DestinationPathBase,
+	separator: "/" | "",
+	targets: ExtractedTargets,
+): DestinationPathBase {
+	let current = base;
+	const callee = call.callee;
+	const lastDot = callee.lastIndexOf(".");
+	if (lastDot >= 0) {
+		const prefix = callee.slice(0, lastDot).trim();
+		const method = callee.slice(lastDot + 1).trim();
+		const simpleModulePath = /^[A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*$/.test(prefix);
+		if (!simpleModulePath && method.length > 0) {
+			current = evaluateDestinationExpression(prefix, base, targets, separator);
+		}
+	}
+	let nextSeparator = separator;
+	for (const rawArgument of call.args) {
+		if (current.unknown) break;
+		current = evaluateDestinationExpression(
+			stripDestinationArgumentName(rawArgument),
+			current,
+			targets,
+			nextSeparator,
+		);
+		nextSeparator = "/";
+	}
+	return current;
+}
+
+function evaluateDestinationExpression(
+	raw: string,
+	base: DestinationPathBase,
+	targets: ExtractedTargets,
+	separator: "/" | "",
+): DestinationPathBase {
+	const text = stripDestinationOuterParens(raw.trim());
+	if (!text) return base;
+	if (text.startsWith("`")) {
+		const parts = parseBacktickDestinationTemplate(text);
+		if (parts) return evaluateDestinationLiteralParts(parts, base, separator, targets);
+	}
+	const fstringParts = parsePythonFStringParts(text);
+	if (fstringParts) return evaluateDestinationLiteralParts(fstringParts, base, separator, targets);
+	if (isKnownDestinationCwdExpression(text)) return knownDestinationPathBase("");
+	const literal = destinationQuotedLiteralContent(text);
+	if (literal !== null) return addDestinationLiteralReferences(literal, base, separator, targets);
+	const plusParts = splitTopLevelDestinationExpression(text, "+");
+	if (plusParts.length > 1) {
+		let current = base;
+		let nextSeparator = separator;
+		for (const part of plusParts) {
+			current = evaluateDestinationExpression(part, current, targets, nextSeparator);
+			nextSeparator = "";
+		}
+		return current;
+	}
+	const slashParts = splitTopLevelDestinationExpression(text, "/");
+	if (slashParts.length > 1) {
+		let current = base;
+		let nextSeparator = separator;
+		for (const part of slashParts) {
+			current = evaluateDestinationExpression(part, current, targets, nextSeparator);
+			nextSeparator = "/";
+		}
+		return current;
+	}
+	const call = parseDestinationCallExpression(text);
+	if (call) return evaluateDestinationCall(call, base, separator, targets);
+	return UNKNOWN_DESTINATION_PATH_BASE;
+}
+
 function addDestinationGjcReferences(raw: string | undefined, targets: ExtractedTargets): void {
 	if (raw === undefined || !raw.includes(".gjc")) return;
-	const literal = simpleLiteral(raw);
-	if (literal !== null) {
-		collectGjcPathReferences(literal, targets);
-		return;
-	}
-	const referencePattern = /(?:^|[^A-Za-z0-9_.-])\.gjc(?=$|[^A-Za-z0-9_.-])/g;
-	const isReferenceChar = (value: string | undefined): boolean =>
-		value !== undefined && /[A-Za-z0-9_.\-/$~{}]/.test(value);
-	for (const match of raw.matchAll(referencePattern)) {
-		const at = (match.index ?? 0) + match[0].lastIndexOf(".gjc");
-		let start = at;
-		while (start > 0 && isReferenceChar(raw[start - 1])) start -= 1;
-		const prefix = raw.slice(start, at);
-		if (prefix === "/") {
-			const quote = raw[start - 1];
-			const expressionBefore =
-				quote === '"' || quote === "'" || quote === "`" ? raw.slice(0, start - 1).trimEnd() : "";
-			const cwdRooted = /(?:cwd\s*\(\s*\))\s*[+/]\s*$/.test(expressionBefore);
-			if (!cwdRooted) continue;
-			start = at;
-		}
-		let end = at + ".gjc".length;
-		while (end < raw.length && isReferenceChar(raw[end])) end += 1;
-		addPathReference(targets, raw.slice(start, end).trim());
+	evaluateDestinationExpression(raw, knownDestinationPathBase(""), targets, "");
+}
+
+function addDestinationGjcReferencesForPathParts(parts: readonly string[], targets: ExtractedTargets): void {
+	if (!parts.some(part => part.includes(".gjc"))) return;
+	let base = knownDestinationPathBase("");
+	let separator: "/" | "" = "";
+	for (const part of parts) {
+		const raw = part.trim();
+		if (!raw) continue;
+		base = evaluateDestinationExpression(raw, base, targets, separator);
+		separator = "/";
 	}
 }
 
@@ -6842,7 +7295,7 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 					const receiver = literalPathReceiver(ctor.parts);
 					if (writes === null || receiver === null || receiver.length === 0) {
 						targets.unknown = true;
-						for (const part of ctor.parts) addDestinationGjcReferences(part, targets);
+						addDestinationGjcReferencesForPathParts(ctor.parts, targets);
 					} else addPath(targets, receiver);
 					if (method[1] === "rename" || method[1] === "replace") {
 						const callAt = ctor.after + method[0].indexOf("(");
@@ -8826,7 +9279,7 @@ export async function assertWorkflowMutationRawPathsAllowed(input: {
 	const message = decision.message ?? WORKFLOW_STATE_MUTATION_BLOCK_MESSAGE;
 	throw new ToolError(
 		refusal
-			? `${message}\nRecord the active checkpoint naming refusal ${String(refusal.eventId ?? "<unknown>")}: ${ultragoalGuardRefusalResolutionCommand(refusal)}`
+			? `${message}\nRecord the checkpoint clearing refusal ${String(refusal.eventId ?? "<unknown>")}: ${ultragoalGuardRefusalResolutionCommand(refusal)}`
 			: message,
 	);
 }
@@ -9052,7 +9505,7 @@ export async function assertWorkflowMutationAllowed(input: WorkflowMutationGuard
 		const message = decision.message ?? DEEP_INTERVIEW_MUTATION_BLOCK_MESSAGE;
 		throw new ToolError(
 			refusal
-				? `${message}\nRecord the active checkpoint naming refusal ${String(refusal.eventId ?? "<unknown>")}: ${ultragoalGuardRefusalResolutionCommand(refusal)}`
+				? `${message}\nRecord the checkpoint clearing refusal ${String(refusal.eventId ?? "<unknown>")}: ${ultragoalGuardRefusalResolutionCommand(refusal)}`
 				: message,
 		);
 	}

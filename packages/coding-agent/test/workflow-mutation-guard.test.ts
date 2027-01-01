@@ -3118,6 +3118,119 @@ describe("workflow mutation guard", () => {
 		}
 	});
 
+	it("keeps .gjc writes protected only when rooted at cwd or a literal path, not an unknown base", async () => {
+		const execCwd = await makeTempRoot();
+		await writeActiveSkill(execCwd, "ultragoal", "active");
+		const planCwd = await makeTempRoot();
+		await writeActiveSkill(planCwd, "ralplan", "planner");
+		const files: Array<{ name: string; body: string; protected: boolean }> = [
+			{
+				name: "tmpjoin.js",
+				protected: false,
+				body: 'const fs = require("node:fs"), path = require("node:path");\nconst root = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "x-"));\nfs.writeFileSync(path.join(root, ".gjc/state/a.json"), "{}");\n',
+			},
+			{
+				name: "argjoin.js",
+				protected: false,
+				body: 'const fs = require("fs"), path = require("path");\nfs.writeFileSync(path.join(process.argv[2], ".gjc", "state", "a"), "x");\n',
+			},
+			{
+				name: "tmpl.js",
+				protected: false,
+				body:
+					'const fs = require("fs"); const root = process.argv[2];\nfs.writeFileSync(' +
+					"`$" +
+					"{root}/.gjc/state/a`" +
+					', "x");\n',
+			},
+			{
+				name: "tmpjoin.py",
+				protected: false,
+				body: 'import os, tempfile\nroot = tempfile.mkdtemp()\nopen(os.path.join(root, ".gjc/state/a"), "w").write("x")\n',
+			},
+			{
+				name: "fbase.py",
+				protected: false,
+				body: 'import sys\nroot = sys.argv[1]\nopen(f"{root}/.gjc/state/a", "w").write("x")\n',
+			},
+			{
+				name: "pathjoin.py",
+				protected: false,
+				body: 'import sys\nfrom pathlib import Path\nroot = sys.argv[1]\nPath(root, ".gjc/state/a").write_text("x")\n',
+			},
+			{
+				name: "cwdjoin.js",
+				protected: true,
+				body: 'const fs = require("fs"), path = require("path");\nfs.writeFileSync(path.join(process.cwd(), ".gjc/state", process.argv[2]), "x");\n',
+			},
+			{
+				name: "cwdjoin.py",
+				protected: true,
+				body: 'import os, sys\nopen(os.path.join(os.getcwd(), ".gjc/state", sys.argv[1]), "w").write("x")\n',
+			},
+			{
+				name: "prejoin.js",
+				protected: true,
+				body: 'const fs = require("fs"), path = require("path");\nfs.writeFileSync(path.join(".gjc/state", process.argv[2]), "x");\n',
+			},
+			{
+				name: "dotjoin.js",
+				protected: true,
+				body: 'const fs = require("fs"), path = require("path");\nfs.writeFileSync(path.join(".", ".gjc", process.argv[2]), "x");\n',
+			},
+			{
+				name: "dotpath.py",
+				protected: true,
+				body: 'import sys\nfrom pathlib import Path\nPath(".", ".gjc/state", sys.argv[1]).write_text("x")\n',
+			},
+			{
+				name: "cwdpath.py",
+				protected: true,
+				body: 'import sys\nfrom pathlib import Path\nPath(Path.cwd(), ".gjc/state", sys.argv[1]).write_text("x")\n',
+			},
+		];
+		for (const cwd of [execCwd, planCwd]) {
+			for (const file of files) await Bun.write(path.join(cwd, file.name), file.body);
+		}
+		const decide = (cwd: string, command: string) =>
+			getWorkflowMutationDecision({ cwd, sessionId: "session-a", tool: tool("bash"), args: { command } });
+		for (const file of files) {
+			const runner = file.name.endsWith(".py") ? "python3" : "node";
+			const command = `${runner} ${file.name}`;
+			const executing = await decide(execCwd, command);
+			const planning = await decide(planCwd, command);
+			if (file.protected) {
+				expect({ file: file.name, blocked: executing.blocked, reason: executing.reason }).toEqual({
+					file: file.name,
+					blocked: true,
+					reason: "gjc-target",
+				});
+				expect({ file: file.name, blocked: planning.blocked, reason: planning.reason }).toEqual({
+					file: file.name,
+					blocked: true,
+					reason: "gjc-target",
+				});
+			} else {
+				expect({ file: file.name, blocked: executing.blocked, undetermined: executing.undetermined }).toEqual({
+					file: file.name,
+					blocked: false,
+					undetermined: true,
+				});
+				expect({
+					file: file.name,
+					blocked: planning.blocked,
+					reason: planning.reason,
+					undetermined: planning.undetermined,
+				}).toEqual({
+					file: file.name,
+					blocked: true,
+					reason: "unknown-target",
+					undetermined: true,
+				});
+			}
+		}
+	});
+
 	it("selects the most-recently-updated workflow skill when several are momentarily active", async () => {
 		const cwd = await makeTempRoot();
 		const sessionId = "session-a";
