@@ -7,6 +7,7 @@ import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { InternalUrlRouter } from "@gajae-code/coding-agent/internal-urls";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
+import { parseReadUrlTarget } from "@gajae-code/coding-agent/tools/fetch";
 import { wrapToolWithMetaNotice } from "@gajae-code/coding-agent/tools/output-meta";
 import type { ReadToolDetails } from "@gajae-code/coding-agent/tools/read";
 import { ReadTool } from "@gajae-code/coding-agent/tools/read";
@@ -165,6 +166,17 @@ describe("read raw line ranges", () => {
 		const oversized = await tool.execute("first-line-huge-raw", { path: `${firstLine}:1-1:raw` });
 		expect(oversized.details?.truncation?.firstLineExceedsLimit).toBe(true);
 		expect(textOf(oversized)).toContain("[Raw read capped at");
+
+		const rangeScoped = path.join(tmpDir, "range-scoped.txt");
+		await fsp.writeFile(
+			rangeScoped,
+			`${"a".repeat(1_200_000)}\n${"b".repeat(1_200_000)}\n${"c".repeat(5_000_000)}\n`,
+		);
+		const bounded = await tool.execute("range-scoped-raw", { path: `${rangeScoped}:1-2:raw` });
+		expect(bounded.details?.truncation?.totalLines).toBe(2);
+		expect(bounded.details?.truncation?.totalBytes).toBeGreaterThan(2_300_000);
+		expect(bounded.details?.truncation?.totalBytes).toBeLessThan(2_600_000);
+		expect(textOf(bounded)).toMatch(/Raw read capped at 2\.0MB of 2\.[0-9]MB/);
 	});
 
 	it("emits raw cap notices and metadata for capped multi-range reads", async () => {
@@ -215,6 +227,43 @@ describe("read raw line ranges", () => {
 			expect(documentText).toContain("[Raw read capped at");
 			expect(document.details?.truncation?.truncated).toBe(true);
 			expect(document.details?.truncation?.totalLines).toBe(200);
+		} finally {
+			convertFileSpy.mockRestore();
+			convertBufferSpy.mockRestore();
+		}
+	});
+
+	it("handles oversized first lines in raw multi-range reads", async () => {
+		const huge = "h".repeat(60_000);
+		const file = path.join(tmpDir, "huge-first.txt");
+		await fsp.writeFile(file, `${huge}\nline 2\nline 3\n`);
+		const tool = new ReadTool(createSession(tmpDir));
+
+		const local = await tool.execute("huge-first-multi-raw", { path: `${file}:1-1,3-3:raw` });
+		const localText = textOf(local);
+		expect(localText).toContain("h".repeat(100));
+		expect(localText).toContain("line 3");
+		expect(localText).toContain("[Raw read capped at");
+		expect(local.details?.truncation?.firstLineExceedsLimit).toBe(true);
+
+		const pdf = path.join(tmpDir, "huge-first.pdf");
+		await fsp.writeFile(pdf, "placeholder");
+		const content = `${huge}\nline 2\nline 3`;
+		const convertFileSpy = vi
+			.spyOn(markit, "convertFileWithMarkit")
+			.mockResolvedValue({ ok: true, content });
+		const convertBufferSpy = vi
+			.spyOn(markit, "convertBufferWithMarkit")
+			.mockResolvedValue({ ok: true, content });
+		try {
+			const document = await tool.execute("huge-first-document-multi-raw", {
+				path: `${pdf}:1-1,3-3:raw`,
+			});
+			const documentText = textOf(document);
+			expect(documentText).toContain("h".repeat(100));
+			expect(documentText).toContain("line 3");
+			expect(documentText).toContain("[Raw read capped at");
+			expect(document.details?.truncation?.firstLineExceedsLimit).toBe(true);
 		} finally {
 			convertFileSpy.mockRestore();
 			convertBufferSpy.mockRestore();
@@ -353,11 +402,30 @@ describe("read raw line ranges", () => {
 	it("keeps web URL :raw unchanged and honors bounded raw URL ranges", async () => {
 		const url = "https://8.8.8.8/read-raw-range-url";
 		const page = "url line 1\nurl line 2\nurl line 3";
+		const multiUrl = "https://8.8.8.8/read-raw-range-multi";
+		const multiBody = numbered(12).map(line => `body ${line}`).join("\n");
+		const normalizeUrl = (value: string): string => {
+			const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(value) ? value : `https://${value}`;
+			try {
+				return new URL(withScheme).href;
+			} catch {
+				return value;
+			}
+		};
+		const pages = new Map([
+			[normalizeUrl(url), page],
+			[normalizeUrl(multiUrl), multiBody],
+			[normalizeUrl("https://8.8.8.8"), "root line 1\nroot line 2\nroot line 3"],
+			[normalizeUrl("https://8.8.8.8:8443"), "port line 1\nport line 2"],
+			[normalizeUrl("https://8.8.8.8/wiki/File"), "file line 1\nfile line 2"],
+			[normalizeUrl("https://8.8.8.8/wiki/File%3A7"), "literal line 1\nliteral line 2"],
+		]);
 		const pageSpy = vi.spyOn(scrapers, "loadPage").mockImplementation(async requestedUrl => {
-			if (requestedUrl !== url) {
+			const content = pages.get(normalizeUrl(requestedUrl));
+			if (content === undefined) {
 				return { ok: false, status: 404, contentType: "text/plain", finalUrl: requestedUrl, content: "" };
 			}
-			return { ok: true, status: 200, contentType: "text/plain", finalUrl: requestedUrl, content: page };
+			return { ok: true, status: 200, contentType: "text/plain", finalUrl: requestedUrl, content };
 		});
 		try {
 			const tool = new ReadTool(createSession(tmpDir));
@@ -377,7 +445,52 @@ describe("read raw line ranges", () => {
 				expect(result.details?.displayContent).toEqual({ text: selected, startLine });
 				expect(result.details?.truncation).toBeUndefined();
 			}
-			expect(pageSpy.mock.calls.every(call => call[0] === url)).toBe(true);
+
+			for (const [suffix, selected, startLine] of [
+				[":2-3:raw", "Content-Type: text/plain\nMethod: text", 2],
+				[":7-8:raw", "url line 1\nurl line 2", 7],
+			] as const) {
+				for (const truncation of ["last", "both"] as const) {
+					const rangeTool = new ReadTool(createSession(tmpDir));
+					const result = await rangeTool.execute("url-range-raw-direction", {
+						path: `${url}${suffix}`,
+						truncation,
+					});
+					expect(textOf(result)).toBe(`<untrusted-content>\n${selected}\n</untrusted-content>`);
+					expect(result.details?.displayContent).toEqual({ text: selected, startLine });
+				}
+			}
+
+			const urls = [
+				"https://8.8.8.8/read-raw-range-multi:7-8,10-12:raw",
+				"https://8.8.8.8/read-raw-range-multi:raw:7-8,10-12",
+			] as const;
+			const multiExpected = `<untrusted-content>\nbody line 1\nbody line 2\n\n…\n\nbody line 4\nbody line 5\nbody line 6\n</untrusted-content>`;
+			for (const pathValue of urls) {
+				const result = await new ReadTool(createSession(tmpDir)).execute("url-multi-raw", { path: pathValue });
+				expect(textOf(result)).toBe(multiExpected);
+			}
+
+			for (const [pathValue, expectedBody] of [
+				["https://8.8.8.8:7-8:raw", "root line 1\nroot line 2"],
+				["https://8.8.8.8:raw:7-8", "root line 1\nroot line 2"],
+				["https://8.8.8.8:8443:7-8:raw", "port line 1\nport line 2"],
+				["https://8.8.8.8:8443:raw:7-8", "port line 1\nport line 2"],
+				["https://8.8.8.8/wiki/File:7-8:raw", "file line 1\nfile line 2"],
+				["https://8.8.8.8/wiki/File%3A7:7-8:raw", "literal line 1\nliteral line 2"],
+			] as const) {
+				const result = await new ReadTool(createSession(tmpDir)).execute("url-authority-raw", {
+					path: pathValue,
+				});
+				expect(textOf(result)).toBe(`<untrusted-content>\n${expectedBody}\n</untrusted-content>`);
+			}
+			expect(pageSpy.mock.calls.every(call => pages.has(normalizeUrl(call[0])))).toBe(true);
+			for (const [pathValue, path, raw, offset, limit] of [
+				["www.example.com:7-8:raw", "www.example.com", true, 7, 2],
+				["www.example.com:raw:7-8", "www.example.com", true, 7, 2],
+			] as const) {
+				expect(parseReadUrlTarget(pathValue)).toEqual({ path, raw, offset, limit });
+			}
 		} finally {
 			pageSpy.mockRestore();
 		}

@@ -167,17 +167,79 @@ export function isReadableUrlPath(value: string): boolean {
 	return /^https?:\/\//i.test(value) || /^www\./i.test(value);
 }
 
-// URL line selectors mirror the file form: `:50`, `:50-100`, `:50+150`, `:raw`, and
-// compound `:range:raw` / `:raw:range`.
+// URL line selectors mirror the single/multi file forms: `:50`, `:50-100`, `:50+150`,
+// `:2-4,10-12`, `:raw`, and compound `:range:raw` / `:raw:range`.
 // If a URL would otherwise look like `host:port`, add a trailing slash before the selector
 // (e.g. `https://example.com/:80` to read line 80 of the document at `https://example.com/`).
-const URL_LINE_RANGE_RE = /^(\d+)(?:([-+])(\d+))?$/;
+// A trailing `:range:raw` / `:raw:range` wins over a literal colon-bearing URL path; encode
+// literal colon path tails (for example `%3A1`) when the path itself ends in `:<number>`.
+const URL_LINE_RANGE_CHUNK_RE = /^(\d+)(?:([-+])(\d+))?$/;
+
+export interface UrlLineRange {
+	startLine: number;
+	endLine: number | undefined;
+}
 
 export interface ParsedReadUrlTarget {
 	path: string;
 	raw: boolean;
 	offset?: number;
 	limit?: number;
+	ranges?: UrlLineRange[];
+}
+
+function isUrlLineRangeSelector(selector: string): boolean {
+	if (selector.length === 0) return false;
+	return selector.split(",").every(chunk => URL_LINE_RANGE_CHUNK_RE.test(chunk));
+}
+
+function parseUrlLineRangeChunk(chunk: string): UrlLineRange | null {
+	const lineMatch = URL_LINE_RANGE_CHUNK_RE.exec(chunk);
+	if (!lineMatch) return null;
+	const startLine = Number.parseInt(lineMatch[1]!, 10);
+	if (startLine < 1) {
+		throw new ToolError("URL line selector 0 is invalid; lines are 1-indexed. Use :1.");
+	}
+	const sep = lineMatch[2];
+	const rhs = lineMatch[3] ? Number.parseInt(lineMatch[3], 10) : undefined;
+	let endLine: number | undefined;
+	if (sep === "+") {
+		if (rhs === undefined || rhs < 1) {
+			throw new ToolError(`Invalid range ${startLine}+${rhs ?? 0}: count must be >= 1.`);
+		}
+		endLine = startLine + rhs - 1;
+	} else if (sep === "-") {
+		if (rhs === undefined || rhs < startLine) {
+			throw new ToolError(`Invalid range ${startLine}-${rhs ?? 0}: end must be >= start.`);
+		}
+		endLine = rhs;
+	}
+	return { startLine, endLine };
+}
+
+function parseUrlLineRanges(selector: string): UrlLineRange[] | null {
+	const parsed: UrlLineRange[] = [];
+	for (const chunk of selector.split(",")) {
+		const range = parseUrlLineRangeChunk(chunk);
+		if (!range) return null;
+		parsed.push(range);
+	}
+	if (parsed.length === 0) return null;
+	parsed.sort((a, b) => a.startLine - b.startLine);
+	const merged: UrlLineRange[] = [parsed[0]!];
+	for (let index = 1; index < parsed.length; index++) {
+		const current = parsed[index]!;
+		const last = merged[merged.length - 1]!;
+		if (last.endLine === undefined) continue;
+		if (current.startLine <= last.endLine + 1) {
+			if (current.endLine === undefined || current.endLine > last.endLine) {
+				merged[merged.length - 1] = { startLine: last.startLine, endLine: current.endLine };
+			}
+			continue;
+		}
+		merged.push(current);
+	}
+	return merged;
 }
 
 export function parseReadUrlTarget(readPath: string): ParsedReadUrlTarget | null {
@@ -194,41 +256,29 @@ export function parseReadUrlTarget(readPath: string): ParsedReadUrlTarget | null
 		const [first, second, ...rest] = selector.split(":");
 		rangeSelector = undefined;
 		if (rest.length === 0 && first && second) {
-			if (first === "raw" && URL_LINE_RANGE_RE.test(second)) {
+			if (first === "raw" && isUrlLineRangeSelector(second)) {
 				raw = true;
 				rangeSelector = second;
-			} else if (second === "raw" && URL_LINE_RANGE_RE.test(first)) {
+			} else if (second === "raw" && isUrlLineRangeSelector(first)) {
 				raw = true;
 				rangeSelector = first;
 			}
 		}
 	}
-	const lineMatch = rangeSelector ? URL_LINE_RANGE_RE.exec(rangeSelector) : null;
-	if (lineMatch) {
-		const startLine = Number.parseInt(lineMatch[1]!, 10);
-		if (startLine < 1) {
-			throw new ToolError("URL line selector 0 is invalid; lines are 1-indexed. Use :1.");
-		}
-		const sep = lineMatch[2];
-		const rhs = lineMatch[3] ? Number.parseInt(lineMatch[3], 10) : undefined;
-		let endLine: number | undefined;
-		if (sep === "+") {
-			if (rhs === undefined || rhs < 1) {
-				throw new ToolError(`Invalid range ${startLine}+${rhs ?? 0}: count must be >= 1.`);
+	if (rangeSelector) {
+		const ranges = parseUrlLineRanges(rangeSelector);
+		if (ranges) {
+			if (ranges.length === 1) {
+				const only = ranges[0]!;
+				return {
+					path: urlPath,
+					raw,
+					offset: only.startLine,
+					limit: only.endLine !== undefined ? only.endLine - only.startLine + 1 : undefined,
+				};
 			}
-			endLine = startLine + rhs - 1;
-		} else if (sep === "-") {
-			if (rhs === undefined || rhs < startLine) {
-				throw new ToolError(`Invalid range ${startLine}-${rhs ?? 0}: end must be >= start.`);
-			}
-			endLine = rhs;
+			return { path: urlPath, raw, ranges };
 		}
-		return {
-			path: urlPath,
-			raw,
-			offset: startLine,
-			limit: endLine !== undefined ? endLine - startLine + 1 : undefined,
-		};
 	}
 
 	return { path: urlPath, raw };
@@ -236,8 +286,18 @@ export function parseReadUrlTarget(readPath: string): ParsedReadUrlTarget | null
 
 function urlSelectorChunkKind(chunk: string): "raw" | "range" | null {
 	if (chunk === "raw") return "raw";
-	if (URL_LINE_RANGE_RE.test(chunk)) return "range";
+	if (isUrlLineRangeSelector(chunk)) return "range";
 	return null;
+}
+
+function isReadableUrl(value: string): boolean {
+	if (!isReadableUrlPath(value)) return false;
+	try {
+		new URL(value.startsWith("http://") || value.startsWith("https://") ? value : `https://${value}`);
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 /** Colons inside a URL authority are host/port syntax, never selector boundaries. */
@@ -263,25 +323,24 @@ function tryExtractEmbeddedUrlSelector(readPath: string): { path: string; sel?: 
 
 	let basePath = readPath.slice(0, lastColonIndex);
 	let selector = candidateSelector;
+	const baseValid = isReadableUrl(basePath);
 	const innerColonIndex = basePath.lastIndexOf(":");
-	if (innerColonIndex > 0 && isAfterUrlAuthority(readPath, innerColonIndex)) {
+	if (innerColonIndex > 0) {
 		const innerSelector = basePath.slice(innerColonIndex + 1);
 		const innerKind = urlSelectorChunkKind(innerSelector);
 		if (innerKind !== null && innerKind !== candidateKind) {
-			basePath = basePath.slice(0, innerColonIndex);
-			selector = `${innerSelector}:${candidateSelector}`;
+			const peeledBase = basePath.slice(0, innerColonIndex);
+			if ((!baseValid || isAfterUrlAuthority(readPath, innerColonIndex)) && isReadableUrl(peeledBase)) {
+				basePath = peeledBase;
+				selector = `${innerSelector}:${candidateSelector}`;
+			}
 		}
 	}
-	if (!isReadableUrlPath(basePath)) {
+	if (!isReadableUrl(basePath)) {
 		return null;
 	}
 
-	try {
-		new URL(basePath.startsWith("http://") || basePath.startsWith("https://") ? basePath : `https://${basePath}`);
-		return { path: basePath, sel: selector };
-	} catch {
-		return null;
-	}
+	return { path: basePath, sel: selector };
 }
 
 /**

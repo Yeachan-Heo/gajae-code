@@ -43,7 +43,7 @@ Validation in `parseLineRangeChunk()`:
 
 Selector parsing intentionally falls through for unrecognized trailing `:...`; archive and SQLite paths consume their own colon syntax.
 
-URL selectors are parsed separately in `packages/coding-agent/src/tools/fetch.ts` and support `:raw`, `:N`, `:A-B`, `:A+C`, and compound `:range:raw` / `:raw:range` — no optional `L` prefix there.
+URL selectors are parsed separately in `packages/coding-agent/src/tools/fetch.ts` and support `:raw`, `:N`, `:A-B`, `:A+C`, comma-separated multi-range selectors, and compound `:range:raw` / `:raw:range` — no optional `L` prefix there. Trailing selector components win over literal colon-bearing URL path tails; percent-encode a literal colon path tail (for example `%3A1`) when it would otherwise parse as a selector.
 
 ## Outputs
 - Single-shot `AgentToolResult` built through `toolResult()` in `packages/coding-agent/src/tools/tool-result.ts`.
@@ -322,6 +322,7 @@ Notes: ...
 ## Notes
 - `readSchema` examples include `https://example.com:L1-L40`, but URL selector parsing in `packages/coding-agent/src/tools/fetch.ts` does not accept `L` prefixes.
 - Raw reads omit line anchors to preserve verbatim content. Bounded raw ranges (`:A-B:raw`, `:raw:A-B`, `:A+C:raw`) use the explicit end exactly and add no leading/trailing context or continuation footer; this applies across local files, ACP buffers, archives, converted documents, notebooks, internal URLs, and web URLs, including multi-range selectors. Plain `:raw` and open-ended `:A-:raw` keep existing behavior.
+- Lines are LF-delimited and preserve CR bytes verbatim from CRLF input; bounded raw ranges follow the same line splitting as other reads.
 - `splitPathAndSel()` intentionally treats unknown trailing `:...` as part of the path so `archive.zip:inner/file` and `db.sqlite:table:key` still work.
 - `resolveReadPath()` contains macOS-specific filename fallbacks for screenshot timestamps, NFD Unicode normalization, and curly apostrophes.
 - A bare `/` resolves to the session cwd, not the filesystem root.
