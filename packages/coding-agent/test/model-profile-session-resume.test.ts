@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as crypto from "node:crypto";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent, ThinkingLevel } from "@gajae-code/agent-core";
 import type { Model } from "@gajae-code/ai";
@@ -26,7 +27,7 @@ import type { TUI } from "@gajae-code/tui";
 import { logger, TempDir } from "@gajae-code/utils";
 import { YAML } from "bun";
 import * as z from "zod/v4";
-import { applyStartupModelProfilesForRoot } from "../src/main";
+import { applyStartupModelProfiles, applyStartupModelProfilesForRoot } from "../src/main";
 import { createSdkPreferenceControls, type SdkPreferenceControls } from "../src/sdk/preference-controls";
 import { ManagedCommittedMutationError } from "../src/session/internal/managed-session-storage";
 import { loadTestTheme } from "./helpers/test-theme";
@@ -79,6 +80,11 @@ describe("session-owned model profile state", () => {
     required_providers: [anthropic]
     model_mapping:
       default: anthropic/claude-sonnet-4-5
+  blocked-default:
+    required_providers: [openai]
+    model_mapping:
+      default: openai/gpt-4o-mini
+      executor: openai/gpt-4o-mini
 `,
 		);
 		modelRegistry = new ModelRegistry(authStorage, modelsPath);
@@ -276,6 +282,103 @@ describe("session-owned model profile state", () => {
 		const file = session.sessionFile;
 		if (!file) throw new Error("Expected persisted session file");
 		return file;
+	}
+
+	async function openColdSession(
+		settings: Settings,
+		options: { cwd?: string; agentDir?: string; file?: string; startupModel?: Model } = {},
+	): Promise<AgentSession> {
+		const cwd = options.cwd ?? tempDir.path();
+		const agentDir = options.agentDir ?? tempDir.path();
+		const manager = options.file
+			? await SessionManager.open(options.file)
+			: SessionManager.create(cwd, SessionManager.managedDestination(cwd, agentDir));
+		const created = await createAgentSession({
+			cwd,
+			agentDir,
+			authStorage,
+			modelRegistry,
+			settings,
+			...(options.startupModel ? { model: options.startupModel } : {}),
+			sessionManager: manager,
+			agentId: `profile-regression-${crypto.randomUUID()}`,
+			agentRegistry: new AgentRegistry(),
+			disableExtensionDiscovery: true,
+			extensions: [],
+			skills: [],
+			rules: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			enableMCP: false,
+			enableLsp: false,
+			toolNames: [],
+			skipPythonPreflight: true,
+			deferOptionalModelRefresh: true,
+		});
+		return created.session;
+	}
+
+	async function applyStartupProfiles(session: AgentSession, settings: Settings, startupModel?: Model) {
+		await applyStartupModelProfiles({
+			session,
+			settings,
+			modelRegistry,
+			parsedArgs: {
+				default: undefined,
+				model: startupModel ? `${startupModel.provider}/${startupModel.id}` : undefined,
+				mpreset: undefined,
+				thinking: undefined,
+			} as never,
+			startupModel,
+			startupThinkingLevel: undefined,
+		});
+	}
+
+	async function saveStartupOverrideSession(
+		settings: Settings,
+		model: Model,
+		options: { cwd?: string; agentDir?: string } = {},
+	): Promise<string> {
+		const session = await openColdSession(settings, { ...options, startupModel: model });
+		try {
+			await applyStartupProfiles(session, settings, model);
+			return await saveFile(session);
+		} finally {
+			await session.dispose();
+		}
+	}
+
+	async function durableProjectWorkspace(projectDefault: string, globalDefault: string) {
+		const root = tempDir.path();
+		const cwd = path.join(root, "workspace");
+		const agentDir = path.join(root, "agent");
+		await fs.mkdir(path.join(cwd, ".gjc"), { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		await Bun.write(
+			path.join(cwd, ".gjc", "settings.json"),
+			JSON.stringify({ modelProfile: { default: projectDefault } }),
+		);
+		const configPath = path.join(agentDir, "config.yml");
+		await Bun.write(
+			configPath,
+			YAML.stringify({
+				compaction: { enabled: false },
+				startup: { networkPrewarm: false },
+				modelProfile: { default: globalDefault },
+			}),
+		);
+		await Bun.write(path.join(agentDir, "models.yml"), await Bun.file(modelsPath).text());
+		return { cwd, agentDir, configPath };
+	}
+
+	function captureStderr() {
+		const chunks: string[] = [];
+		const spy = vi.spyOn(process.stderr, "write").mockImplementation(((chunk: string | Uint8Array) => {
+			chunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+			return true;
+		}) as never);
+		return { chunks, restore: () => spy.mockRestore() };
 	}
 
 	async function embeddedResume(file: string, profileDefault?: string) {
@@ -4426,4 +4529,348 @@ describe("session-owned model profile state", () => {
 			await s2.close();
 		}
 	});
+
+	it("keeps the global config unchanged after embedded resume and a session model selection with a project-sourced default", async () => {
+		const m = resolveModel("claude-sonnet-4-6");
+		const m2 = resolveModel("claude-opus-5-6");
+		const workspace = await durableProjectWorkspace("session-a", "session-b");
+		const s1 = await Settings.loadForScope({ cwd: workspace.cwd, agentDir: workspace.agentDir });
+		let file: string;
+		try {
+			file = await saveStartupOverrideSession(s1, m, workspace);
+		} finally {
+			await s1.close();
+		}
+		const before = await Bun.file(workspace.configPath).text();
+		let embedded: EmbeddedAgentSessionResult | undefined;
+		try {
+			embedded = await createEmbeddedAgentSession({
+				cwd: workspace.cwd,
+				agentDir: workspace.agentDir,
+				authStorage,
+				storage: { directory: path.dirname(file), file },
+				systemPrompt: ["Test"],
+				trustedPromptOnly: true,
+				disableExtensionDiscovery: true,
+				enableMCP: false,
+				enableLsp: false,
+				slashCommands: [],
+				toolNames: [],
+				skipPythonPreflight: true,
+			});
+			expect(embedded.session.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-6" });
+			expect(embedded.session.getActiveModelProfile()).toBe("session-a");
+			await embedded.session.setModelTemporary(m2, ThinkingLevel.Low, {
+				persistAsSessionDefault: true,
+				cause: "user-selection",
+			});
+			expect(embedded.session.model).toMatchObject({ provider: "anthropic", id: "claude-opus-5-6" });
+			expect(await Bun.file(workspace.configPath).text()).toBe(before);
+		} finally {
+			await embedded?.session.dispose();
+			await embedded?.releaseResources();
+		}
+	}, 20000);
+
+	it("keeps the global config unchanged after fresh embedded project-default activation and session model selection", async () => {
+		const m2 = resolveModel("claude-opus-5-6");
+		const workspace = await durableProjectWorkspace("session-a", "session-b");
+		const embedded = await createEmbeddedAgentSession({
+			cwd: workspace.cwd,
+			agentDir: workspace.agentDir,
+			authStorage,
+			storage: { directory: path.join(tempDir.path(), "fresh-embedded-sessions") },
+			systemPrompt: ["Test"],
+			trustedPromptOnly: true,
+			disableExtensionDiscovery: true,
+			enableMCP: false,
+			enableLsp: false,
+			slashCommands: [],
+			toolNames: [],
+			skipPythonPreflight: true,
+		});
+		try {
+			expect(embedded.session.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-5" });
+			expect(embedded.session.getActiveModelProfile()).toBe("session-a");
+			const before = await Bun.file(workspace.configPath).text();
+			await embedded.session.setModelTemporary(m2, ThinkingLevel.Low, {
+				persistAsSessionDefault: true,
+				cause: "user-selection",
+			});
+			expect(embedded.session.model).toMatchObject({ provider: "anthropic", id: "claude-opus-5-6" });
+			expect(await Bun.file(workspace.configPath).text()).toBe(before);
+		} finally {
+			await embedded.session.dispose();
+			await embedded.releaseResources();
+		}
+	}, 20000);
+
+	it("keeps the global config unchanged after startup resume and a session model selection with a project-sourced default (pin)", async () => {
+		const m = resolveModel("claude-sonnet-4-6");
+		const m2 = resolveModel("claude-opus-5-6");
+		const workspace = await durableProjectWorkspace("session-a", "session-b");
+		const s1 = await Settings.loadForScope({ cwd: workspace.cwd, agentDir: workspace.agentDir });
+		let file: string;
+		try {
+			file = await saveStartupOverrideSession(s1, m, workspace);
+		} finally {
+			await s1.close();
+		}
+		const before = await Bun.file(workspace.configPath).text();
+		const s2 = await Settings.loadForScope({ cwd: workspace.cwd, agentDir: workspace.agentDir });
+		let resumed: AgentSession | undefined;
+		try {
+			resumed = await openColdSession(s2, { ...workspace, file });
+			await applyStartupProfiles(resumed, s2);
+			expect(resumed.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-6" });
+			expect(resumed.getActiveModelProfile()).toBe("session-a");
+			expect(resumed.getAgentModelOverrides()).toMatchObject({
+				executor: "anthropic/claude-opus-5-6",
+				planner: "anthropic/claude-sonnet-4-6",
+				critic: "anthropic/claude-sonnet-4-5",
+			});
+			await resumed.setModelTemporary(m2, ThinkingLevel.Low, {
+				persistAsSessionDefault: true,
+				cause: "user-selection",
+			});
+			expect(resumed.model).toMatchObject({ provider: "anthropic", id: "claude-opus-5-6" });
+			expect(await Bun.file(workspace.configPath).text()).toBe(before);
+		} finally {
+			await resumed?.dispose();
+			await s2.close();
+		}
+	}, 20000);
+
+	it("keeps the global config unchanged after /resume and a session model selection with a project-sourced default (pin)", async () => {
+		const m = resolveModel("claude-sonnet-4-6");
+		const m2 = resolveModel("claude-opus-5-6");
+		const workspace = await durableProjectWorkspace("session-a", "session-b");
+		const s1 = await Settings.loadForScope({ cwd: workspace.cwd, agentDir: workspace.agentDir });
+		let file: string;
+		try {
+			file = await saveStartupOverrideSession(s1, m, workspace);
+		} finally {
+			await s1.close();
+		}
+		const before = await Bun.file(workspace.configPath).text();
+		const s2 = await Settings.loadForScope({ cwd: workspace.cwd, agentDir: workspace.agentDir });
+		let source: AgentSession | undefined;
+		try {
+			source = await openColdSession(s2, {
+				...workspace,
+				startupModel: resolveModel("claude-sonnet-4-5"),
+			});
+			expect(await source.switchSession(file)).toBe(true);
+			expect(source.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-6" });
+			expect(source.getActiveModelProfile()).toBe("session-a");
+			expect(source.getAgentModelOverrides()).toMatchObject({
+				executor: "anthropic/claude-opus-5-6",
+				planner: "anthropic/claude-sonnet-4-6",
+				critic: "anthropic/claude-sonnet-4-5",
+			});
+			await source.setModelTemporary(m2, ThinkingLevel.Low, {
+				persistAsSessionDefault: true,
+				cause: "user-selection",
+			});
+			expect(source.model).toMatchObject({ provider: "anthropic", id: "claude-opus-5-6" });
+			expect(await Bun.file(workspace.configPath).text()).toBe(before);
+		} finally {
+			await source?.dispose();
+			await s2.close();
+		}
+	}, 20000);
+
+	it("resumes a saved --model session with a warning when the inherited global preset lacks credentials", async () => {
+		const m = resolveModel("claude-sonnet-4-6");
+		const s1 = isolatedSettings();
+		s1.set("modelProfile.default", "blocked-default");
+		const firstStderr = captureStderr();
+		let file: string;
+		try {
+			file = await saveStartupOverrideSession(s1, m);
+		} finally {
+			firstStderr.restore();
+			await s1.close();
+		}
+		const s2 = isolatedSettings();
+		s2.set("modelProfile.default", "blocked-default");
+		let resumed: AgentSession | undefined;
+		const stderr = captureStderr();
+		try {
+			resumed = await openColdSession(s2, { file });
+			await applyStartupProfiles(resumed, s2);
+			expect(resumed.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-6" });
+			expect(resumed.getActiveModelProfile()).toBeUndefined();
+			expect(s2.getOverride("task.agentModelOverrides")).toBeUndefined();
+			expect(resumed.getAgentModelOverrides()).not.toHaveProperty("executor");
+			expect(stderr.chunks.join("")).toContain('Model profile "blocked-default" requires credentials for: openai');
+		} finally {
+			stderr.restore();
+			await resumed?.dispose();
+			await s2.close();
+		}
+	}, 20000);
+
+	it("keeps missing inherited preset credentials fatal when the saved model chain cannot resolve", async () => {
+		const savedManager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "unresolved-saved-model"));
+		savedManager.appendModelChange("anthropic/claude-removed", "default");
+		savedManager.appendConfiguredModelChain({
+			role: "default",
+			entries: ["anthropic/claude-removed"],
+			origin: "startup-override",
+			explicitHead: true,
+		});
+		await savedManager.ensureOnDisk();
+		await savedManager.flush();
+		const file = savedManager.getSessionFile();
+		if (!file) throw new Error("Expected persisted session file");
+		await savedManager.close();
+		const s2 = isolatedSettings();
+		s2.set("modelProfile.default", "blocked-default");
+		s2.set("modelRoles", { default: "anthropic/claude-opus-5-6" });
+		let resumed: AgentSession | undefined;
+		const stderr = captureStderr();
+		try {
+			resumed = await openColdSession(s2, { file });
+			expect(resumed.model).toMatchObject({ provider: "anthropic", id: "claude-opus-5-6" });
+			await expect(applyStartupProfiles(resumed, s2)).rejects.toThrow("requires credentials for: openai");
+			expect(stderr.chunks.join("")).toBe("");
+		} finally {
+			stderr.restore();
+			await resumed?.dispose();
+			await s2.close();
+		}
+	}, 20000);
+
+	it("resumes a legacy model-change-only session with a warning when the inherited global preset lacks credentials", async () => {
+		const savedManager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "legacy-model-change"));
+		savedManager.appendModelChange("anthropic/claude-sonnet-4-6", "default");
+		savedManager.appendMessage({ role: "user", content: "legacy saved model", timestamp: Date.now() });
+		await savedManager.ensureOnDisk();
+		await savedManager.flush();
+		const file = savedManager.getSessionFile();
+		if (!file) throw new Error("Expected persisted session file");
+		await savedManager.close();
+		const s2 = isolatedSettings();
+		s2.set("modelProfile.default", "blocked-default");
+		let resumed: AgentSession | undefined;
+		const stderr = captureStderr();
+		try {
+			resumed = await openColdSession(s2, { file });
+			expect(resumed.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-6" });
+			await applyStartupProfiles(resumed, s2);
+			expect(resumed.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-6" });
+			expect(resumed.getActiveModelProfile()).toBeUndefined();
+			expect(resumed.getAgentModelOverrides()).not.toHaveProperty("executor");
+			expect(stderr.chunks.join("")).toContain('Model profile "blocked-default" requires credentials for: openai');
+		} finally {
+			stderr.restore();
+			await resumed?.dispose();
+			await s2.close();
+		}
+	}, 20000);
+
+	it("reports an inherited global preset whose credentials are missing on /resume while keeping the saved model", async () => {
+		const m = resolveModel("claude-sonnet-4-6");
+		const s1 = isolatedSettings();
+		s1.set("modelProfile.default", "blocked-default");
+		const firstStderr = captureStderr();
+		let file: string;
+		try {
+			file = await saveStartupOverrideSession(s1, m);
+		} finally {
+			firstStderr.restore();
+			await s1.close();
+		}
+		const s2 = isolatedSettings();
+		s2.set("modelProfile.default", "blocked-default");
+		let source: AgentSession | undefined;
+		try {
+			source = makeSession(resolveModel("claude-sonnet-4-5"), s2);
+			expect(await source.switchSession(file)).toBe(true);
+			expect(source.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-6" });
+			expect(source.getActiveModelProfile()).toBeUndefined();
+			expect(s2.getOverride("task.agentModelOverrides")).toBeUndefined();
+			const warnings = source.configWarnings.join("\n");
+			expect(warnings).toContain("Could not apply the default model profile (blocked-default)");
+			expect(warnings).toContain("requires credentials for: openai");
+		} finally {
+			await source?.dispose();
+			await s2.close();
+		}
+	}, 20000);
+
+	it("keeps missing inherited preset credentials fatal on /resume when useCurrentDefault drops the saved chain", async () => {
+		const m = resolveModel("claude-sonnet-4-6");
+		const s1 = isolatedSettings();
+		s1.set("modelProfile.default", "blocked-default");
+		const firstStderr = captureStderr();
+		let file: string;
+		try {
+			file = await saveStartupOverrideSession(s1, m);
+		} finally {
+			firstStderr.restore();
+			await s1.close();
+		}
+		const s2 = isolatedSettings();
+		s2.set("modelProfile.default", "blocked-default");
+		s2.set("session.resumeModelBehavior", "useCurrentDefault");
+		let source: AgentSession | undefined;
+		try {
+			source = makeSession(resolveModel("claude-sonnet-4-5"), s2);
+			await expect(source.switchSession(file)).rejects.toThrow("requires credentials for: openai");
+			expect(source.configWarnings).toEqual([]);
+		} finally {
+			await source?.dispose();
+			await s2.close();
+		}
+	}, 20000);
+
+	it("keeps missing inherited preset credentials fatal on /resume when the target has no saved model", async () => {
+		const targetManager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "no-model-target"));
+		targetManager.appendMessage({ role: "user", content: "no saved model", timestamp: Date.now() });
+		await targetManager.ensureOnDisk();
+		await targetManager.flush();
+		const file = targetManager.getSessionFile();
+		if (!file) throw new Error("Expected persisted session file");
+		await targetManager.close();
+		const s2 = isolatedSettings();
+		s2.set("modelProfile.default", "blocked-default");
+		s2.set("modelRoles", { default: "anthropic/claude-opus-5-6" });
+		let source: AgentSession | undefined;
+		try {
+			source = makeSession(resolveModel("claude-sonnet-4-5"), s2);
+			await expect(source.switchSession(file)).rejects.toThrow("requires credentials for: openai");
+			expect(source.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-5" });
+			expect(source.configWarnings).toEqual([]);
+		} finally {
+			await source?.dispose();
+			await s2.close();
+		}
+	}, 20000);
+
+	it("reports an inherited global preset whose credentials are missing on embedded resume while keeping the saved model (pin)", async () => {
+		const m = resolveModel("claude-sonnet-4-6");
+		const s1 = isolatedSettings();
+		s1.set("modelProfile.default", "blocked-default");
+		const firstStderr = captureStderr();
+		let file: string;
+		try {
+			file = await saveStartupOverrideSession(s1, m);
+		} finally {
+			firstStderr.restore();
+			await s1.close();
+		}
+		const embedded = await embeddedResume(file, "blocked-default");
+		try {
+			expect(embedded.session.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-6" });
+			expect(embedded.session.getActiveModelProfile()).toBeUndefined();
+			expect(embedded.session.getAgentModelOverrides()).not.toHaveProperty("executor");
+			expect(embedded.modelProfileWarning).toContain("Could not apply the default model profile (blocked-default)");
+			expect(embedded.modelProfileWarning).toContain("requires credentials for: openai");
+		} finally {
+			await embedded.session.dispose();
+			await embedded.releaseResources();
+		}
+	}, 20000);
 });

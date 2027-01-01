@@ -52,6 +52,7 @@ import { ConfigDirectoryError } from "./config/machine-identity";
 import {
 	activateModelProfile,
 	applyModelProfileRuntimeBindings,
+	isProjectSourcedModelProfileDefault,
 	ModelProfileCredentialError,
 } from "./config/model-profile-activation";
 import { UnknownModelProfileError } from "./config/model-profile-contract";
@@ -748,11 +749,25 @@ async function applyStartupModelProfilesWithPolicy(
 		!usesCurrentDefault &&
 		((explicitModel !== undefined && restoredProfileState?.sessionScoped === true) ||
 			(restoredChain !== undefined && ["startup-override", "model_selection"].includes(restoredChain.origin)));
-	const defaultProfileResolution = args.settings.getResolutionSnapshot()["modelProfile.default"];
-	const defaultProfileProjectSourced =
-		defaultProfile !== undefined &&
-		defaultProfileResolution.origin === "project" &&
-		defaultProfileResolution.layers.includes("project");
+	// A resumed session that keeps its own usable saved model (resolved from its saved
+	// chain) must still start when the inherited global preset is missing credentials:
+	// report the unapplied roles, do not replace or fail the saved model.
+	const sessionModel = args.session.model;
+	const sessionKeepsOwnModel =
+		!usesCurrentDefault &&
+		sessionModel !== undefined &&
+		restoredChain !== undefined &&
+		((preserveSessionModel && ["startup-override", "model_selection"].includes(restoredChain.origin)) ||
+			(restoredChain.origin === "legacy_session" && restoredChain.entries.length === 1)) &&
+		restoredChain.entries.some(entry => {
+			const parsed = parseModelString(entry);
+			return parsed?.provider === sessionModel.provider && parsed.id === sessionModel.id;
+		});
+	const defaultProfileProjectSourced = isProjectSourcedModelProfileDefault(
+		args.settings,
+		defaultProfile,
+		args.modelRegistry.getModelProfiles?.() ?? new Map(),
+	);
 	const preferCachedProfiles =
 		(args.preferCachedModels === true && args.parsedArgs.mpreset !== undefined) ||
 		(args.preferCachedDefaultProfile === true && defaultProfile !== undefined);
@@ -771,7 +786,7 @@ async function applyStartupModelProfilesWithPolicy(
 					thinkingLevelOverride: args.settings.has("defaultThinkingLevel")
 						? args.settings.get("defaultThinkingLevel")
 						: undefined,
-					tolerateCredentialError: tolerateDefaultProfileFailure,
+					tolerateCredentialError: tolerateDefaultProfileFailure || sessionKeepsOwnModel,
 					tolerateUnknownDefault:
 						onUnknownDefault !== undefined || (allowMissingDefault && tolerateDefaultProfileFailure),
 					runtimeBindingsOnly: args.session.hasRecoveredDefaultFallbackChain() || preserveSessionModel,

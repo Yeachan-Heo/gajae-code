@@ -1,7 +1,10 @@
 import * as path from "node:path";
 import { pathIdentityKey } from "@gajae-code/utils";
 import { releaseSettingsScope } from "../capability";
-import { applyModelProfileRuntimeBindings } from "../config/model-profile-activation";
+import {
+	applyModelProfileRuntimeBindings,
+	isProjectSourcedModelProfileDefault,
+} from "../config/model-profile-activation";
 import { resolveModelProfileName } from "../config/model-profile-contract";
 import type { ModelProfileDefinition } from "../config/model-profiles";
 import { ModelRegistry } from "../config/model-registry";
@@ -459,6 +462,11 @@ export async function createEmbeddedAgentSession(
 		if (!controlOnly && sessionOptions.slashCommands === undefined)
 			created.session.setSlashCommands(await loadSessionSlashCommands(sessionOptions.cwd));
 		const defaultProfile = settings.get("modelProfile.default");
+		const projectSourcedDefault = isProjectSourcedModelProfileDefault(
+			settings,
+			defaultProfile,
+			created.session.modelRegistry.getModelProfiles?.() ?? new Map(),
+		);
 		// A role-only session profile can restore without a saved default chain/model, so the
 		// saved-default guard alone must not let global activation replace the restored preset.
 		// An inherited global activation is not a restored session choice and stays replaceable.
@@ -487,7 +495,10 @@ export async function createEmbeddedAgentSession(
 			try {
 				const outcome = await controls.selectProfile(
 					{ name: defaultProfile, scope: "session" },
-					{ recordSessionScoped: false },
+					{
+						recordSessionScoped: false,
+						...(projectSourcedDefault ? { projectSourcedDefault: true } : {}),
+					},
 				);
 				if (!outcome.applied)
 					return `Could not apply the default model profile (${defaultProfile}). Choose a model in settings.`;
@@ -509,6 +520,7 @@ export async function createEmbeddedAgentSession(
 						modelRegistry: session.modelRegistry,
 						settings,
 						profileName: defaultProfile,
+						...(projectSourcedDefault ? { projectSourcedDefault: true } : {}),
 					},
 					() =>
 						!session.sessionLifecycle.disposed &&
