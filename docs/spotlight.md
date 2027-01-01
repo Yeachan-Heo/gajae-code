@@ -160,7 +160,13 @@ and Bash artifacts saved by Spotlight use the same line-preserving masker before
 storing them; a masked copy that cannot preserve line mapping or exceeds the
 artifact byte cap is rejected rather than saved as an incomplete “full output”. A
 missing secrets file is a valid empty configuration, while any read, parse, or
-validation failure refuses the Spotlight scorer and masked artifact save.
+validation failure refuses the Spotlight scorer and masked artifact save and
+withholds affected results. Background Bash/managed/monitor/PTY job labels are
+masked before registration and snapshots are redacted before storage or
+delivery; streamed background segments retain multiline-secret overlap, with
+oversized unterminated segments withheld, and PTY owner teardown publishes its
+masked failure synchronously before cancellation. Direct unwrapped foreground PTY
+and master-spawn results use the same completion redaction.
 **Outbound masking applies only when `secrets.enabled` is on**; with it off,
 HTTP scorer output is sent and artifacts are saved as-is. The built-in BM25
 scorer makes no outbound request.

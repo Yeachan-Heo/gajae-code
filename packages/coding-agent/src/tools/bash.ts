@@ -597,6 +597,116 @@ async function maskArtifactForRedaction(
 	return { ok: true, text: masked };
 }
 
+const BACKGROUND_STREAM_MAX_PENDING_CHARS = 64 * 1024;
+const BACKGROUND_STREAM_WITHHELD =
+	"[Output withheld because background output redaction failed or exceeded buffering limits.]";
+
+function indexAfterNthNewline(text: string, count: number): number {
+	if (count <= 0) return 0;
+	let seen = 0;
+	for (let i = 0; i < text.length; i += 1) {
+		if (text.charCodeAt(i) !== 10) continue;
+		seen += 1;
+		if (seen === count) return i + 1;
+	}
+	return text.length;
+}
+
+function createMaskedStreamBatcher(options: {
+	settings: Settings;
+	redaction: BashAdmissionRedaction;
+	emit: (text: string) => void;
+}): { push: (chunk: string) => void; flush: () => Promise<void> } {
+	const active =
+		options.redaction.admissionFailed === true ||
+		options.settings.get("secrets.enabled") === true ||
+		(options.redaction.snapshot?.entries.length ?? 0) > 0;
+	if (!active) {
+		return {
+			push: chunk => {
+				if (chunk) options.emit(chunk);
+			},
+			flush: async () => {},
+		};
+	}
+	let holdAll = false;
+	let carryLines = 0;
+	for (const entry of options.redaction.snapshot?.entries ?? []) {
+		if (entry.type === "regex") {
+			holdAll = true;
+			continue;
+		}
+		if (entry.type !== "plain") continue;
+		const lines = entry.content.split(/\r\n|\r|\n/).length - 1;
+		if (lines > carryLines) carryLines = lines;
+	}
+	let pending = "";
+	let withheld = false;
+	let chain = Promise.resolve();
+	const enqueue = (operation: () => Promise<void>): void => {
+		chain = chain.then(operation).catch(error => {
+			logger.warn("Background output redaction failed", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		});
+	};
+	const cutFor = (text: string, final: boolean): number => {
+		if (final) return text.length;
+		if (holdAll) return 0;
+		const totalNewlines = countNewlines(text);
+		if (totalNewlines <= carryLines) return 0;
+		return indexAfterNthNewline(text, totalNewlines - carryLines);
+	};
+	const processPending = async (final: boolean): Promise<void> => {
+		if (withheld || pending.length === 0) return;
+		const cut = cutFor(pending, final);
+		if (cut <= 0) {
+			if (pending.length > BACKGROUND_STREAM_MAX_PENDING_CHARS) {
+				withheld = true;
+				pending = "";
+				options.emit(BACKGROUND_STREAM_WITHHELD);
+			}
+			return;
+		}
+		const rawPart = pending.slice(0, cut);
+		const redacted = await redactCompletionText(options.settings, pending, options.redaction);
+		if (!redacted.ok) {
+			withheld = true;
+			pending = "";
+			options.emit(redacted.message);
+			return;
+		}
+		if (final) {
+			pending = "";
+			if (redacted.text) options.emit(redacted.text);
+			return;
+		}
+		const maskedCut = indexAfterNthNewline(redacted.text, countNewlines(rawPart));
+		const emitPart = redacted.text.slice(0, maskedCut);
+		pending = redacted.text.slice(maskedCut);
+		if (emitPart) options.emit(emitPart);
+	};
+	return {
+		push(chunk: string): void {
+			if (withheld || !chunk) return;
+			pending += chunk;
+			if (pending.length > BACKGROUND_STREAM_MAX_PENDING_CHARS && cutFor(pending, false) <= 0) {
+				withheld = true;
+				pending = "";
+				enqueue(async () => {
+					options.emit(BACKGROUND_STREAM_WITHHELD);
+				});
+				return;
+			}
+			if (cutFor(pending, false) > 0) enqueue(() => processPending(false));
+		},
+		async flush(): Promise<void> {
+			if (!withheld) enqueue(() => processPending(true));
+			await chain;
+		},
+	};
+}
+
 interface BashAdmissionRedaction {
 	readonly snapshot?: OutboundSecretSnapshot;
 	readonly admissionFailed?: boolean;
@@ -611,11 +721,14 @@ async function redactBashAdmissionText(
 	return redacted.ok ? redacted.text : redacted.message;
 }
 
-async function maskBashResultForAdmission(
-	result: BashResult,
+type MaskableBashResult = Pick<BashResult, "output" | "truncated" | "outputLines" | "outputBytes"> &
+	Partial<Pick<BashResult, "shaping" | "artifactId" | "artifactTruncatedBytes" | "artifactFailureDiagnostic">>;
+
+async function maskBashResultForAdmission<T extends MaskableBashResult>(
+	result: T,
 	settings: Settings,
 	redaction: BashAdmissionRedaction,
-): Promise<BashResult> {
+): Promise<T> {
 	const redacted = await redactCompletionText(settings, result.output, redaction);
 	if (redacted.ok) {
 		return redacted.text === result.output
@@ -635,7 +748,7 @@ async function maskBashResultForAdmission(
 		truncated: false,
 		outputLines: 1,
 		outputBytes: Buffer.byteLength(redacted.message, "utf-8"),
-	};
+	} as T;
 }
 
 async function redactBashErrorForAdmission(
@@ -1523,7 +1636,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		};
 	}
 
-	#startManagedBashJob(options: {
+	async #startManagedBashJob(options: {
 		await?: boolean;
 		command: string;
 		commandCwd: string;
@@ -1549,17 +1662,22 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		spotlightAuthStorage?: DecisionCredentialStore;
 		spotlightCredentialSessionId?: string;
 		spotlightContextFailureReason?: SpotlightSkipReason;
-	}): ManagedBashJobHandle {
+	}): Promise<ManagedBashJobHandle> {
 		const manager = this.#resolveOwnedJobManager();
 		if (!manager) {
 			throw new ToolError("Background job manager unavailable for this session.");
 		}
 
-		const label = options.directMasterSpawn
+		const jobRedaction: BashAdmissionRedaction = {
+			snapshot: options.spotlightSecretSnapshot,
+			admissionFailed: options.spotlightContextFailureReason === "redaction-failed",
+		};
+		const rawLabel = options.directMasterSpawn
 			? "gjc sdk spawn"
 			: options.command.length > 120
 				? `${options.command.slice(0, 117)}...`
 				: options.command;
+		const label = await redactBashAdmissionText(this.session.settings, rawLabel, jobRedaction);
 		let latestText = "";
 		let backgrounded = options.startBackgrounded;
 		const activityDetails = options.activity === undefined ? {} : { activity: options.activity };
@@ -1575,10 +1693,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			"bash",
 			label,
 			async ({ jobId, signal: runSignal, reportProgress }) => {
-				const jobRedaction: BashAdmissionRedaction = {
-					snapshot: options.spotlightSecretSnapshot,
-					admissionFailed: options.spotlightContextFailureReason === "redaction-failed",
-				};
 				const redactJobText = (text: string) => redactBashAdmissionText(this.session.settings, text, jobRedaction);
 				const artifactPublisher = createBashArtifactPublisher(
 					options.artifactPublication,
@@ -1587,38 +1701,19 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				);
 				const spillThreshold = resolveBashOutputSinkTailBytes(this.session.settings);
 				const headBytes = resolveBashOutputSinkHeadBytes(this.session.settings);
-				const tailBuffer = new TailBuffer(spillThreshold);
-				let pendingOutputRaw = "";
-				let outputChain = Promise.resolve();
-				const queueOutput = (text: string): void => {
-					if (!text) return;
-					outputChain = outputChain
-						.then(async () => {
-							manager.appendOutput(jobId, await redactJobText(text));
-						})
-						.catch(error => {
-							logger.warn("Bash job output redaction failed", {
-								jobId,
-								error: error instanceof Error ? error.message : String(error),
-							});
-						});
-				};
-				const pushOutputChunk = (chunk: string): void => {
-					pendingOutputRaw += chunk;
-					const lastNewline = pendingOutputRaw.lastIndexOf("\n");
-					if (lastNewline < 0) return;
-					const complete = pendingOutputRaw.slice(0, lastNewline + 1);
-					pendingOutputRaw = pendingOutputRaw.slice(lastNewline + 1);
-					queueOutput(complete);
-				};
-				const flushOutput = async (): Promise<void> => {
-					if (pendingOutputRaw) {
-						const remainder = pendingOutputRaw;
-						pendingOutputRaw = "";
-						queueOutput(remainder);
-					}
-					await outputChain;
-				};
+				const maskedTail = new TailBuffer(spillThreshold);
+				let jobCompleted = false;
+				const outputBatcher = createMaskedStreamBatcher({
+					settings: this.session.settings,
+					redaction: jobRedaction,
+					emit: text => {
+						manager.appendOutput(jobId, text);
+						maskedTail.append(text);
+						if (jobCompleted) return;
+						latestText = maskedTail.text();
+						void reportProgress(latestText, runningDetails(jobId));
+					},
+				});
 				// Only a foreground wait blocks the turn; once folded or started in the
 				// background the agent is free and this tool call has already settled.
 				const awaitingInput = new AwaitingInputDetector({
@@ -1632,8 +1727,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				});
 
 				let executionResult: BashResult | BashInteractiveResult | undefined;
-				let previewSeq = 0;
-				let jobCompleted = false;
 				try {
 					const result = options.directMasterSpawn
 						? await this.#runDirectMasterSpawn(
@@ -1659,21 +1752,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								oneShot: true,
 								ignoreShellPrefix: this.#isolateRestrictedShell(),
 								disableShellSnapshot: true,
-								onChunk: chunk => {
-									tailBuffer.append(chunk);
-									const seq = ++previewSeq;
-									const rawPreview = tailBuffer.text();
-									void redactJobText(rawPreview).then(masked => {
-										if (jobCompleted || seq !== previewSeq) return;
-										latestText = masked;
-										void reportProgress(masked, runningDetails(jobId));
-									});
-								},
 								// onChunk is throttled and drops chunks inside the window; the
 								// detector must see every chunk, so it reads the raw stream.
 								onRawChunk: chunk => {
 									awaitingInput.push(chunk);
-									pushOutputChunk(chunk);
+									outputBatcher.push(chunk);
 								},
 								onMinimizedSave: async originalText =>
 									publishBashOriginalArtifact(
@@ -1690,7 +1773,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								spotlightNoticeText: formatBashNoticeReserve(options.notices),
 								baselineIncludesTruncationNotice: true,
 							});
-					await flushOutput();
+					await outputBatcher.flush();
 					const maskedResult = await maskBashResultForAdmission(result, this.session.settings, jobRedaction);
 					executionResult = maskedResult;
 					awaitingInput.dispose();
@@ -1715,20 +1798,18 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								};
 					latestText = finalText;
 					jobCompleted = true;
-					previewSeq += 1;
 					options.onCompletion?.(jobId, backgrounded);
 					completion.resolve({ kind: "completed", result: reportedResult });
 					// The manager catches observer errors; never tie job lifetime to UI progress.
 					void reportProgress(finalText, completedDetails(jobId));
 					return finalText;
 				} catch (error) {
-					await flushOutput();
+					await outputBatcher.flush();
 					awaitingInput.dispose();
 					const redactedError = await redactBashErrorForAdmission(error, this.session.settings, jobRedaction);
 					const message = redactedError.message;
 					latestText = message;
 					jobCompleted = true;
-					previewSeq += 1;
 					options.onCompletion?.(jobId, backgrounded);
 					completion.resolve({ kind: "failed", error: redactedError, result: executionResult });
 					void reportProgress(message, failedDetails(jobId));
@@ -2300,9 +2381,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		signal: AbortSignal | undefined,
 		resolvedEnv: Record<string, string>,
 		activity: BashActivityDeclaration | undefined,
+		redaction: BashAdmissionRedaction,
 	): Promise<AgentToolResult<BashToolDetails>> {
 		const result = await this.#runDirectMasterSpawn(command, commandCwd, timeoutMs, signal, resolvedEnv);
-		return this.#buildCompletedResult(result, timeoutSec, { requestedTimeoutSec, notices, activity });
+		const maskedResult = await maskBashResultForAdmission(result, this.session.settings, redaction);
+		return this.#buildCompletedResult(maskedResult, timeoutSec, { requestedTimeoutSec, notices, activity });
 	}
 
 	/**
@@ -2352,8 +2435,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			snapshot: monitorInvocation?.secretSnapshot,
 			admissionFailed: monitorInvocation?.contextFailureReason === "redaction-failed",
 		};
-		const label =
+		const rawMonitorLabel =
 			opts.label ?? (prepared.command.length > 120 ? `${prepared.command.slice(0, 117)}...` : prepared.command);
+		const label = await redactBashAdmissionText(this.session.settings, rawMonitorLabel, monitorRedaction);
 		const monitorTimeoutMs = input.timeout === undefined ? null : prepared.timeoutMs;
 		const onRawLine = opts.onRawLine;
 		let currentJobId = "";
@@ -2405,44 +2489,22 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				);
 				const spillThreshold = resolveBashOutputSinkTailBytes(this.session.settings);
 				const headBytes = resolveBashOutputSinkHeadBytes(this.session.settings);
-				const tailBuffer = new TailBuffer(spillThreshold);
-				let previewSeq = 0;
-				let pendingMonitorRaw = "";
-				let monitorOutputChain = Promise.resolve();
-				const queueMonitorOutput = (text: string): void => {
-					if (!text) return;
-					monitorOutputChain = monitorOutputChain
-						.then(async () => {
-							const masked = await redactBashAdmissionText(this.session.settings, text, monitorRedaction);
-							manager.appendOutput(id, masked);
-							const slice = manager.readOutputSince(id, cursorOffset, ownerId ? { ownerId } : undefined);
-							if (!slice) return;
-							cursorOffset = slice.nextOffset;
-							dispatchLines(slice.text);
-						})
-						.catch(error => {
-							logger.warn("Monitor output redaction failed", {
-								jobId: id,
-								error: error instanceof Error ? error.message : String(error),
-							});
+				const maskedTail = new TailBuffer(spillThreshold);
+				const outputBatcher = createMaskedStreamBatcher({
+					settings: this.session.settings,
+					redaction: monitorRedaction,
+					emit: text => {
+						manager.appendOutput(id, text);
+						const slice = manager.readOutputSince(id, cursorOffset, ownerId ? { ownerId } : undefined);
+						if (!slice) return;
+						cursorOffset = slice.nextOffset;
+						dispatchLines(slice.text);
+						maskedTail.append(text);
+						void reportProgress(maskedTail.text(), {
+							async: { state: "running", jobId: id, type: "bash" },
 						});
-				};
-				const pushMonitorOutput = (chunk: string): void => {
-					pendingMonitorRaw += chunk;
-					const lastNewline = pendingMonitorRaw.lastIndexOf("\n");
-					if (lastNewline < 0) return;
-					const complete = pendingMonitorRaw.slice(0, lastNewline + 1);
-					pendingMonitorRaw = pendingMonitorRaw.slice(lastNewline + 1);
-					queueMonitorOutput(complete);
-				};
-				const flushMonitorOutput = async (): Promise<void> => {
-					if (pendingMonitorRaw) {
-						const remainder = pendingMonitorRaw;
-						pendingMonitorRaw = "";
-						queueMonitorOutput(remainder);
-					}
-					await monitorOutputChain;
-				};
+					},
+				});
 
 				try {
 					const result = await executeBash(prepared.command, {
@@ -2463,18 +2525,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						disableShellSnapshot: true,
 						spotlightSecretSnapshot: monitorInvocation?.secretSnapshot,
 						spotlightContextFailureReason: monitorInvocation?.contextFailureReason,
-						onChunk: chunk => {
-							tailBuffer.append(chunk);
-							const seq = ++previewSeq;
-							const rawPreview = tailBuffer.text();
-							void redactBashAdmissionText(this.session.settings, rawPreview, monitorRedaction).then(masked => {
-								if (seq !== previewSeq) return;
-								void reportProgress(masked, {
-									async: { state: "running", jobId: id, type: "bash" },
-								});
-							});
-						},
-						onRawChunk: chunk => pushMonitorOutput(chunk),
+						onRawChunk: chunk => outputBatcher.push(chunk),
 						onMinimizedSave: originalText =>
 							publishBashOriginalArtifact(
 								artifactPublication,
@@ -2483,7 +2534,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								monitorRedaction,
 							),
 					});
-					await flushMonitorOutput();
+					await outputBatcher.flush();
 					flushTrailingLine();
 					const maskedResult = await maskBashResultForAdmission(result, this.session.settings, monitorRedaction);
 					const resultText = appendArtifactDetails(maskedResult.output || "(no output)", maskedResult);
@@ -2496,7 +2547,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					if (opts.shouldAcknowledgeCompletion?.()) manager.acknowledgeDeliveries([id]);
 					return redactedResultText;
 				} catch (error) {
-					await flushMonitorOutput();
+					await outputBatcher.flush();
 					flushTrailingLine();
 					throw await redactBashErrorForAdmission(
 						error instanceof Error ? error : new Error(String(error)),
@@ -2591,17 +2642,27 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			);
 		}
 		if (directMasterSpawn && masterCapability !== undefined && !asyncRequested) {
-			return await this.#executeDirectMasterSpawn(
-				command,
-				commandCwd,
-				timeoutSec,
-				timeoutMs,
-				requestedTimeoutSec,
-				pendingNotices,
-				signal,
-				resolvedEnv,
-				activity,
-			);
+			const spotlightInvocation = await this.#spotlightContextFor(command, toolCallId, ctx, searchTerms);
+			const directRedaction: BashAdmissionRedaction = {
+				snapshot: spotlightInvocation?.secretSnapshot,
+				admissionFailed: spotlightInvocation?.contextFailureReason === "redaction-failed",
+			};
+			try {
+				return await this.#executeDirectMasterSpawn(
+					command,
+					commandCwd,
+					timeoutSec,
+					timeoutMs,
+					requestedTimeoutSec,
+					pendingNotices,
+					signal,
+					resolvedEnv,
+					activity,
+					directRedaction,
+				);
+			} catch (error) {
+				throw await redactBashErrorForAdmission(error, this.session.settings, directRedaction);
+			}
 		}
 
 		if (asyncRequested) {
@@ -2614,7 +2675,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				throw new ToolError("Async job manager unavailable for this session.");
 			}
 			const spotlightInvocation = await this.#spotlightContextFor(command, toolCallId, ctx, searchTerms);
-			const job = this.#startManagedBashJob({
+			const job = await this.#startManagedBashJob({
 				await: awaitRequested,
 				command,
 				commandCwd,
@@ -2675,7 +2736,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			const startBackgrounded = autoBackgroundWaitMs === 0;
 			const foreground = new BashForeground();
 			const spotlightInvocation = await this.#spotlightContextFor(command, toolCallId, ctx, searchTerms);
-			const job = this.#startManagedBashJob({
+			const job = await this.#startManagedBashJob({
 				command,
 				commandCwd,
 				timeoutMs,
@@ -3637,7 +3698,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			// across the fold.
 			const bridgeManager = ownedManager;
 			const bridgeEndpointId = this.session.getAsyncEndpointId?.() ?? this.session.getSessionId?.() ?? "local";
-			const bridgeLabel = command.length > 120 ? `${command.slice(0, 117)}...` : command;
+			const rawBridgeLabel = command.length > 120 ? `${command.slice(0, 117)}...` : command;
+			const bridgeLabel = await redactAcpFailure(rawBridgeLabel);
 			const bridgeCompletion = Promise.withResolvers<ManagedBashJobCompletion>();
 			const bridgeForeground = new BashForeground();
 
@@ -3856,47 +3918,23 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		let lastPtyFoldKeyTime = 0;
 		let ptyJobId!: string;
 		let ptyOutputSeen = false;
-		let ptyOutcome: BashInteractiveResult | undefined;
 		const spotlightInvocation = await this.#spotlightContextFor(command, toolCallId, ctx, searchTerms);
 		const ptyRedaction: BashAdmissionRedaction = {
 			snapshot: spotlightInvocation?.secretSnapshot,
 			admissionFailed: spotlightInvocation?.contextFailureReason === "redaction-failed",
 		};
-		let ptyPendingOutput = "";
-		let ptyOutputChain = Promise.resolve();
-		const queuePtyOutput = (text: string): void => {
-			if (!text) return;
-			ptyOutputChain = ptyOutputChain
-				.then(async () => {
-					if (!ptyJobId) return;
-					ownedManager?.appendOutput(
-						ptyJobId,
-						await redactBashAdmissionText(this.session.settings, text, ptyRedaction),
-					);
-				})
-				.catch(error => {
-					logger.warn("PTY output redaction failed", {
-						jobId: ptyJobId,
-						error: error instanceof Error ? error.message : String(error),
-					});
-				});
-		};
-		const pushPtyOutput = (chunk: string): void => {
-			ptyPendingOutput += chunk;
-			const lastNewline = ptyPendingOutput.lastIndexOf("\n");
-			if (lastNewline < 0) return;
-			const complete = ptyPendingOutput.slice(0, lastNewline + 1);
-			ptyPendingOutput = ptyPendingOutput.slice(lastNewline + 1);
-			queuePtyOutput(complete);
-		};
-		const flushPtyOutput = async (): Promise<void> => {
-			if (ptyPendingOutput) {
-				const remainder = ptyPendingOutput;
-				ptyPendingOutput = "";
-				queuePtyOutput(remainder);
-			}
-			await ptyOutputChain;
-		};
+		const ptyLabel = await redactBashAdmissionText(
+			this.session.settings,
+			command.length > 120 ? `${command.slice(0, 117)}...` : command,
+			ptyRedaction,
+		);
+		const ptyOutputBatcher = createMaskedStreamBatcher({
+			settings: this.session.settings,
+			redaction: ptyRedaction,
+			emit: text => {
+				if (ptyJobId) ownedManager?.appendOutput(ptyJobId, text);
+			},
+		});
 		const artifactPublisher = createBashArtifactPublisher(artifactPublication, this.session.settings, ptyRedaction);
 		const result: BashResult | BashInteractiveResult = interactiveUi
 			? await runInteractiveBashPty(interactiveUi, {
@@ -3913,7 +3951,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					onControls: controls => {
 						if (!ownedManager) return;
 						const ptyManager = ownedManager;
-						const ptyLabel = command.length > 120 ? `${command.slice(0, 117)}...` : command;
 						const ptyOwnerId = this.session.getAgentId?.() ?? "0-Main";
 						let ptyKillStarted = false;
 						const killPtyOnce = (): void => {
@@ -3930,13 +3967,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						};
 						const ownerTeardownText = (): string => {
 							const retained = ptyManager.readOutputSince(ptyJobId, 0, { ownerId: ptyOwnerId });
-							const output = ptyOutcome?.output || retained?.text || "";
-							if (!output && !ptyOutcome) return "PTY job owner was torn down.";
-							const summary = ptyOutcome ? { ...ptyOutcome, output } : interactiveResultFromText(output);
-							const body = [
-								output || "(no output)",
-								...(retained?.truncated && !ptyOutcome?.truncated ? ["(output truncated)"] : []),
-							].join("\n");
+							const output = retained?.text ?? "";
+							if (!output) return "PTY job owner was torn down.";
+							const summary = interactiveResultFromText(output);
+							const body = [output, ...(retained?.truncated ? ["(output truncated)"] : [])].join("\n");
 							return formatBashFailureMessage(summary, body, "PTY job owner was torn down.");
 						};
 						// The job's runner simply awaits the run that is ALREADY executing,
@@ -3966,8 +4000,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 									} catch (error) {
 										throw await redactBashErrorForAdmission(error, this.session.settings, ptyRedaction);
 									} finally {
-										if (!ptyOutputSeen && outcome) queuePtyOutput(this.#formatResultOutput(outcome));
-										await flushPtyOutput();
+										if (!ptyOutputSeen && outcome) ptyOutputBatcher.push(this.#formatResultOutput(outcome));
+										await ptyOutputBatcher.flush();
 										if (!ptyBackgrounded) ptyManager.cancel(ptyJobId);
 									}
 								},
@@ -3991,21 +4025,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						);
 						const unregisterPtyOwnerCleanup = ptyManager.registerOwnerCleanup(ptyOwnerId, () => {
 							killPtyOnce();
-							void (async () => {
-								await flushPtyOutput();
-								const rawTeardown = ownerTeardownText();
-								const maskedTeardown = await redactBashAdmissionText(
-									this.session.settings,
-									rawTeardown,
-									ptyRedaction,
-								);
-								ptyManager.failNow(ptyJobId, ptyGeneration, maskedTeardown);
-							})();
+							ptyManager.failNow(ptyJobId, ptyGeneration, ownerTeardownText());
 						});
 						void controls.terminalCompletion.then(
-							outcome => {
-								ptyOutcome = outcome;
-							},
+							() => {},
 							(error: unknown) => {
 								logger.warn("PTY terminal completion failed", {
 									jobId: ptyJobId,
@@ -4079,13 +4102,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					},
 					onOutput: chunk => {
 						ptyOutputSeen = true;
-						pushPtyOutput(chunk);
+						ptyOutputBatcher.push(chunk);
 						awaitingInput.push(chunk);
 					},
 				})
-					.catch(error => {
+					.catch(async error => {
 						if (ptyAdmission) ownedManager?.releaseCapacity(ptyAdmission);
-						throw error;
+						throw await redactBashErrorForAdmission(error, this.session.settings, ptyRedaction);
 					})
 					// Completion, error, and a fold all settle this foreground wait.
 					.finally(() => awaitingInput.dispose())
@@ -4121,30 +4144,47 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					ignoreShellPrefix: this.#isolateRestrictedShell() || directMasterSpawn,
 					// Even an ordinary command name could be a destructive snapshot alias.
 					disableShellSnapshot: true,
-				}).finally(() => awaitingInput.dispose());
+				})
+					.catch(async error => {
+						throw await redactBashErrorForAdmission(error, this.session.settings, ptyRedaction);
+					})
+					.finally(() => awaitingInput.dispose());
 		ptyFoldUnregister?.();
 		// Folded: the foreground was settled by the fold, so return the background
 		// -start result verbatim instead of presenting a half-finished command.
 		if (ptyFoldResult) return ptyFoldResult;
 
-		if (result.cancelled) {
+		const maskedResult = await maskBashResultForAdmission(result, this.session.settings, ptyRedaction);
+		if (maskedResult.cancelled) {
 			const noticeSuffix = pendingNotices.length > 0 ? `\n\n${pendingNotices.join("\n")}` : "";
-			const baseCancelledText = normalizeResultOutput(result) || "Command aborted";
+			const baseCancelledText = normalizeResultOutput(maskedResult) || "Command aborted";
 			if (signal?.aborted) {
-				throw new ToolAbortError(formatBashFailureMessage(result, baseCancelledText, "Command aborted"));
+				throw await redactBashErrorForAdmission(
+					new ToolAbortError(formatBashFailureMessage(maskedResult, baseCancelledText, "Command aborted")),
+					this.session.settings,
+					ptyRedaction,
+				);
 			}
 			const failureText = `${baseCancelledText}${noticeSuffix}`;
-			throw new ToolError(formatBashFailureMessage(result, failureText));
+			throw await redactBashErrorForAdmission(
+				new ToolError(formatBashFailureMessage(maskedResult, failureText)),
+				this.session.settings,
+				ptyRedaction,
+			);
 		}
-		if (isInteractiveResult(result) && result.timedOut) {
+		if (isInteractiveResult(maskedResult) && maskedResult.timedOut) {
 			const timeoutMessage = `Command timed out after ${timeoutSec} seconds`;
-			const output = normalizeResultOutput(result);
+			const output = normalizeResultOutput(maskedResult);
 			const noticeSuffix = pendingNotices.length > 0 ? `\n\n${pendingNotices.join("\n")}` : "";
 			const baseText = output ? `${output}\n\n${timeoutMessage}` : timeoutMessage;
 			const failureText = `${baseText}${noticeSuffix}`;
-			throw new ToolError(formatBashFailureMessage(result, failureText, timeoutMessage));
+			throw await redactBashErrorForAdmission(
+				new ToolError(formatBashFailureMessage(maskedResult, failureText, timeoutMessage)),
+				this.session.settings,
+				ptyRedaction,
+			);
 		}
-		return this.#buildCompletedResult(result, timeoutSec, {
+		return this.#buildCompletedResult(maskedResult, timeoutSec, {
 			requestedTimeoutSec,
 			notices: pendingNotices,
 			activity,

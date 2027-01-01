@@ -12,6 +12,7 @@ import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import { type BashResult, executeBash, setShellFactoryForTests } from "../../src/exec/bash-executor";
 import { getSettingsForTab } from "../../src/modes/components/settings-defs";
+import * as masterCli from "../../src/sdk/cli/master-cli";
 import { wrapCursorPerCallSearchTool } from "../../src/sdk/session";
 import { loadSecretsWithStatus } from "../../src/secrets";
 import { AgentSession } from "../../src/session/agent-session";
@@ -128,6 +129,32 @@ function bashTodayVisible(result: BashResult): string {
 	const builder = new OutputMetaBuilder();
 	builder.truncationFromSummary(result, { direction: "tail" });
 	return `${result.output}${formatOutputNotice(builder.get())}`;
+}
+
+function createPtyTestUi(): NonNullable<AgentToolContext["ui"]> {
+	return {
+		custom<T>(factory: unknown): Promise<T> {
+			const result = Promise.withResolvers<T>();
+			let component: { dispose?: () => void } | undefined;
+			const done = (value: T) => {
+				component?.dispose?.();
+				result.resolve(value);
+			};
+			try {
+				component = (
+					factory as (
+						tui: { terminal: { rows: number; columns: number }; requestRender: () => void },
+						theme: Record<string, never>,
+						keybindings: Record<string, never>,
+						done: (result: T) => void,
+					) => { dispose?: () => void }
+				)({ terminal: { rows: 40, columns: 120 }, requestRender: () => {} }, {}, {}, done);
+			} catch (error) {
+				result.reject(error);
+			}
+			return result.promise;
+		},
+	} as unknown as NonNullable<AgentToolContext["ui"]>;
 }
 
 async function runBashModelPath(
@@ -4656,9 +4683,10 @@ describe("Spotlight security and route regressions", () => {
 				sessionManager: createReadonlySessionManager(bridgeManager),
 			} as unknown as AgentToolContext;
 			try {
+				const command = `acp-job-tail ${secret}`;
 				const result = await new BashTool(session).execute(
 					"acp-job-tail",
-					{ command: "acp-job-tail" },
+					{ command },
 					undefined,
 					undefined,
 					context,
@@ -4668,6 +4696,8 @@ describe("Spotlight security and route regressions", () => {
 				expect(text).toContain("REDACTED");
 				const job = manager.getAllJobs()[0];
 				expect(job).toBeTruthy();
+				expect(job?.label).not.toContain(secret);
+				expect(job?.label).toContain("REDACTED");
 				expect(appended.join("")).not.toContain(secret);
 				expect(appended.join("")).toContain("REDACTED");
 			} finally {
@@ -4728,6 +4758,10 @@ describe("Spotlight security and route regressions", () => {
 				}
 				const slice = manager.readOutputSince(started.jobId, 0);
 				const retained = slice?.text ?? "";
+				expect(started.label).not.toContain(secret);
+				expect(started.label).toContain("REDACTED");
+				expect(manager.getJob(started.jobId)?.label).not.toContain(secret);
+				expect(manager.getJob(started.jobId)?.label).toContain("REDACTED");
 				expect(retained).not.toContain(secret);
 				expect(retained).toContain("REDACTED");
 				expect(lines.join("\n")).not.toContain(secret);
@@ -4795,8 +4829,565 @@ describe("Spotlight security and route regressions", () => {
 					if (status !== "running") break;
 					await Bun.sleep(20);
 				}
+				const startedText = started.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+				expect(startedText).not.toContain(secret);
+				expect(startedText).toContain("REDACTED");
+				expect(manager.getJob(jobId!)?.label).not.toContain(secret);
+				expect(manager.getJob(jobId!)?.label).toContain("REDACTED");
 				expect(appended.join("")).not.toContain(secret);
 				expect(appended.join("")).toContain("REDACTED");
+			} finally {
+				await manager.dispose({ timeoutMs: 1_000 });
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("managed async job masks multiline secrets split across writes in previews, tails, and delivery", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-managed-multiline-secret-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const alpha = "managed-multiline-alpha-111111";
+		const beta = "managed-multiline-beta-222222";
+		const multiline = `${alpha}\n${beta}`;
+		const secretsPath = path.join(agentDir, "secrets.yml");
+		const payloadPath = path.join(project, "payload.txt");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: false\nasync:\n  enabled: true\nbash:\n  autoBackground:\n    enabled: false\n",
+			);
+			await Bun.write(secretsPath, `- type: plain\n  content: ${JSON.stringify(multiline)}\n`);
+			await Bun.write(payloadPath, `${multiline}\n`);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			const deliveries: Array<{ text: string; label?: string }> = [];
+			const manager = new AsyncJobManager({
+				onJobComplete: async (_jobId, text, job) => {
+					deliveries.push({ text, label: job?.label });
+				},
+			});
+			const appended: string[] = [];
+			const appendOutput = manager.appendOutput.bind(manager);
+			manager.appendOutput = (jobId, chunk) => {
+				appended.push(chunk);
+				appendOutput(jobId, chunk);
+			};
+			const session = {
+				cwd: project,
+				hasUI: false,
+				skills: [],
+				getSessionFile: () => null,
+				settings,
+				getSessionSpawns: () => "*",
+				getSessionId: () => "managed-multiline-secret",
+				getAgentId: () => "0-Main",
+				getAsyncJobManager: () => manager,
+				captureArtifactPublication: () => undefined,
+			} as unknown as ToolSession;
+			const context = {
+				settings,
+				sessionManager: createReadonlySessionManager(SessionManager.inMemory()),
+			} as unknown as AgentToolContext;
+			const previews: string[] = [];
+			try {
+				const command = `head -n 1 '${payloadPath}'; sleep 0.2; tail -n 1 '${payloadPath}'; sleep 0.05; rm -f '${secretsPath}'`;
+				const started = await new BashTool(session).execute(
+					"managed-multiline-secret",
+					{ command, cwd: project, async: true, await: false },
+					undefined,
+					frame => {
+						previews.push(frame.content.map(block => (block.type === "text" ? block.text : "")).join("\n"));
+					},
+					context,
+				);
+				const jobId = (started.details as { async?: { jobId?: string } } | undefined)?.async?.jobId;
+				expect(jobId).toBeTruthy();
+				for (let i = 0; i < 200; i += 1) {
+					const status = manager.getJob(jobId!)?.status;
+					if (status !== "running") break;
+					await Bun.sleep(20);
+				}
+				for (let i = 0; i < 200 && deliveries.length === 0; i += 1) await Bun.sleep(20);
+				const startedText = started.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+				const retained = manager.readOutputSince(jobId!, 0)?.text ?? "";
+				for (const value of [startedText, appended.join(""), previews.join("\n"), retained]) {
+					expect(value).not.toContain(alpha);
+					expect(value).not.toContain(beta);
+				}
+				expect(appended.join("")).toContain("REDACTED");
+				expect(manager.getJob(jobId!)?.label).not.toContain(alpha);
+				expect(manager.getJob(jobId!)?.label).not.toContain(beta);
+				expect(deliveries.length).toBeGreaterThan(0);
+				expect(deliveries[0]!.text).not.toContain(alpha);
+				expect(deliveries[0]!.text).not.toContain(beta);
+				expect(deliveries[0]!.text).toContain("REDACTED");
+				expect(deliveries[0]!.label).not.toContain(alpha);
+				expect(deliveries[0]!.label).not.toContain(beta);
+			} finally {
+				await manager.dispose({ timeoutMs: 1_000 });
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("monitor job masks multiline secrets split across writes and oversized unterminated lines", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-monitor-multiline-secret-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const alpha = "monitor-multiline-alpha-333333";
+		const beta = "monitor-multiline-beta-444444";
+		const multiline = `${alpha}\n${beta}`;
+		const secretsPath = path.join(agentDir, "secrets.yml");
+		const payloadPath = path.join(project, "payload.txt");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: false\n",
+			);
+			await Bun.write(secretsPath, `- type: plain\n  content: ${JSON.stringify(multiline)}\n`);
+			await Bun.write(payloadPath, `${multiline}\n`);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			const manager = new AsyncJobManager({ onJobComplete: async () => {} });
+			const session = {
+				cwd: project,
+				hasUI: false,
+				skills: [],
+				getSessionFile: () => null,
+				settings,
+				getSessionSpawns: () => "*",
+				getSessionId: () => "monitor-multiline-secret",
+				getAgentId: () => "0-Main",
+				getAsyncJobManager: () => manager,
+				captureArtifactPublication: () => undefined,
+			} as unknown as ToolSession;
+			const context = {
+				settings,
+				sessionManager: createReadonlySessionManager(SessionManager.inMemory()),
+			} as unknown as AgentToolContext;
+			try {
+				const lines: string[] = [];
+				const started = await new BashTool(session).startMonitorJob(
+					{
+						command: `head -n 1 '${payloadPath}'; sleep 0.2; tail -n 1 '${payloadPath}'; rm -f '${secretsPath}'`,
+						cwd: project,
+					},
+					{
+						ctx: context,
+						onRawLine: line => lines.push(line),
+						shouldAcceptRawLine: () => true,
+					},
+				);
+				for (let i = 0; i < 200; i += 1) {
+					const status = manager.getJob(started.jobId)?.status;
+					if (status !== "running") break;
+					await Bun.sleep(20);
+				}
+				const retained = manager.readOutputSince(started.jobId, 0)?.text ?? "";
+				expect(retained).not.toContain(alpha);
+				expect(retained).not.toContain(beta);
+				expect(retained).toContain("REDACTED");
+				expect(lines.join("\n")).not.toContain(alpha);
+				expect(lines.join("\n")).not.toContain(beta);
+				const huge = await new BashTool(session).startMonitorJob(
+					{ command: "awk 'BEGIN{for(i=0;i<100000;i++)printf \"a\"}'", cwd: project },
+					{ ctx: context, onRawLine: () => {}, shouldAcceptRawLine: () => true },
+				);
+				for (let i = 0; i < 200; i += 1) {
+					const status = manager.getJob(huge.jobId)?.status;
+					if (status !== "running") break;
+					await Bun.sleep(20);
+				}
+				const hugeRetained = manager.readOutputSince(huge.jobId, 0)?.text ?? "";
+				expect(hugeRetained).toContain("Output withheld");
+				expect(Buffer.byteLength(hugeRetained, "utf8")).toBeLessThan(2_000);
+			} finally {
+				await manager.dispose({ timeoutMs: 1_000 });
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("PTY background job masks split multiline secrets and oversized unterminated output", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-pty-secret-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const alpha = "pty-multiline-alpha-555555";
+		const beta = "pty-multiline-beta-666666";
+		const multiline = `${alpha}\n${beta}`;
+		const secretsPath = path.join(agentDir, "secrets.yml");
+		const payloadPath = path.join(project, "payload.txt");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: false\n",
+			);
+			await Bun.write(secretsPath, `- type: plain\n  content: ${JSON.stringify(multiline)}\n`);
+			await Bun.write(payloadPath, `${multiline}\n`);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			const manager = new AsyncJobManager({ onJobComplete: async () => {} });
+			const appended: string[] = [];
+			const appendOutput = manager.appendOutput.bind(manager);
+			manager.appendOutput = (jobId, chunk) => {
+				appended.push(chunk);
+				appendOutput(jobId, chunk);
+			};
+			const session = {
+				cwd: project,
+				hasUI: true,
+				skills: [],
+				getSessionFile: () => null,
+				settings,
+				getSessionSpawns: () => "*",
+				getSessionId: () => "pty-multiline-secret",
+				getAgentId: () => "0-Main",
+				getAsyncJobManager: () => manager,
+				captureArtifactPublication: () => undefined,
+			} as unknown as ToolSession;
+			const context = {
+				hasUI: true,
+				ui: createPtyTestUi(),
+				settings,
+				sessionManager: createReadonlySessionManager(SessionManager.inMemory()),
+			} as unknown as AgentToolContext;
+			try {
+				const command = `head -n 1 '${payloadPath}'; sleep 0.2; tail -n 1 '${payloadPath}'; sleep 0.05; rm -f '${secretsPath}'`;
+				await new BashTool(session).execute(
+					"pty-multiline-secret",
+					{ command, cwd: project, pty: true },
+					undefined,
+					undefined,
+					context,
+				);
+				const jobId = manager.getAllJobs()[0]?.id;
+				expect(jobId).toBeTruthy();
+				expect(appended.join("")).not.toContain(alpha);
+				expect(appended.join("")).not.toContain(beta);
+				expect(appended.join("")).toContain("REDACTED");
+				const huge = await new BashTool(session).execute(
+					"pty-huge-secret",
+					{ command: "awk 'BEGIN{for(i=0;i<100000;i++)printf \"a\"}'", cwd: project, pty: true },
+					undefined,
+					undefined,
+					context,
+				);
+				expect(huge.content.map(block => (block.type === "text" ? block.text : "")).join("\n")).not.toContain(
+					"a".repeat(70_000),
+				);
+				const hugeJobId = manager.getAllJobs().find(job => job.id !== jobId)?.id;
+				expect(hugeJobId).toBeTruthy();
+				const hugeRetained = manager.readOutputSince(hugeJobId!, 0)?.text ?? "";
+				expect(hugeRetained).toContain("Output withheld");
+				expect(Buffer.byteLength(hugeRetained, "utf8")).toBeLessThan(2_000);
+			} finally {
+				await manager.dispose({ timeoutMs: 1_000 });
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("PTY owner teardown masks teardown delivery synchronously before cancelAll", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-pty-teardown-secret-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const secret = "pty-teardown-secret-7777777777";
+		const secretsPath = path.join(agentDir, "secrets.yml");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: false\n",
+			);
+			await Bun.write(secretsPath, `- type: plain\n  content: ${secret}\n`);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			const deliveries: string[] = [];
+			const manager = new AsyncJobManager({
+				onJobComplete: async (_jobId, text) => {
+					deliveries.push(text);
+				},
+			});
+			const session = {
+				cwd: project,
+				hasUI: true,
+				skills: [],
+				getSessionFile: () => null,
+				settings,
+				getSessionSpawns: () => "*",
+				getSessionId: () => "pty-teardown-secret",
+				getAgentId: () => "0-Main",
+				getAsyncJobManager: () => manager,
+				captureArtifactPublication: () => undefined,
+			} as unknown as ToolSession;
+			const context = {
+				hasUI: true,
+				ui: createPtyTestUi(),
+				settings,
+				sessionManager: createReadonlySessionManager(SessionManager.inMemory()),
+			} as unknown as AgentToolContext;
+			try {
+				const command = `printf 'row ${secret} payload padding padding\\n'; rm -f '${secretsPath}'; sleep 30`;
+				const foreground = new BashTool(session)
+					.execute("pty-teardown-secret", { command, cwd: project, pty: true }, undefined, undefined, context)
+					.then(
+						() => ({ ok: true as const }),
+						error => ({ ok: false as const, error }),
+					);
+				let jobId: string | undefined;
+				for (let i = 0; i < 200; i += 1) {
+					jobId = manager.getAllJobs()[0]?.id;
+					if (jobId && (manager.readOutputSince(jobId, 0)?.text ?? "").includes("REDACTED")) break;
+					await Bun.sleep(20);
+				}
+				expect(jobId).toBeTruthy();
+				expect(manager.getJob(jobId!)?.status).toBe("running");
+				manager.runOwnerCleanups({ ownerId: "0-Main" });
+				manager.cancelAll({ ownerId: "0-Main" });
+				expect(manager.getJob(jobId!)?.status).toBe("failed");
+				for (let i = 0; i < 200 && deliveries.length === 0; i += 1) await Bun.sleep(20);
+				expect(deliveries.length).toBeGreaterThan(0);
+				expect(deliveries.join("\n")).not.toContain(secret);
+				expect(deliveries.join("\n")).toContain("torn down");
+				const retained = manager.readOutputSince(jobId!, 0)?.text ?? "";
+				expect(retained).not.toContain(secret);
+				await Promise.race([foreground, Bun.sleep(2_000)]);
+			} finally {
+				await manager.dispose({ timeoutMs: 1_000 });
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("direct foreground PTY and master spawn apply admission redaction", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-direct-redaction-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const secret = "direct-admission-secret-8888888888";
+		const secretsPath = path.join(agentDir, "secrets.yml");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		const spy = vi.spyOn(masterCli, "runSdkSpawn").mockImplementation((async () => {
+			await fs.rm(secretsPath, { force: true });
+			return { exitCode: 0, rendered: { code: `row ${secret} payload` } };
+		}) as never);
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: false\n",
+			);
+			await Bun.write(secretsPath, `- type: plain\n  content: ${secret}\n`);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			const masterSession = {
+				cwd: project,
+				hasUI: true,
+				skills: [],
+				getSessionFile: () => null,
+				settings,
+				getSessionSpawns: () => "*",
+				getSessionId: () => "direct-master",
+				getAgentId: () => "0-Main",
+				getMasterBashCapability: () => "master-capability-fixture",
+				getMasterOwnerSessionId: () => "master-owner",
+				getSessionAgentDir: () => agentDir,
+				captureArtifactPublication: () => undefined,
+			} as unknown as ToolSession;
+			const context = {
+				hasUI: true,
+				ui: createPtyTestUi(),
+				settings,
+				sessionManager: createReadonlySessionManager(SessionManager.inMemory()),
+			} as unknown as AgentToolContext;
+			try {
+				const direct = await new BashTool(masterSession).execute(
+					"direct-master-secret",
+					{ command: "gjc sdk spawn --cwd /tmp --prompt task", cwd: project },
+					undefined,
+					undefined,
+					context,
+				);
+				const directText = direct.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+				expect(directText).not.toContain(secret);
+				expect(directText).toContain("REDACTED");
+				await Bun.write(secretsPath, `- type: plain\n  content: ${secret}\n`);
+				const ptyCommand = `printf 'row ${secret} payload padding padding\\n'; rm -f '${secretsPath}'`;
+				const pty = await new BashTool(masterSession).execute(
+					"direct-pty-secret",
+					{ command: ptyCommand, cwd: project, pty: true },
+					undefined,
+					undefined,
+					context,
+				);
+				const ptyText = pty.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+				expect(ptyText).not.toContain(secret);
+				expect(ptyText).toContain("REDACTED");
+				await Bun.write(secretsPath, "- type: plain\n");
+				const failedDirect = await new BashTool(masterSession).execute(
+					"direct-master-failed-secret",
+					{ command: "gjc sdk spawn --cwd /tmp --prompt task", cwd: project },
+					undefined,
+					undefined,
+					context,
+				);
+				const failedDirectText = failedDirect.content
+					.map(block => (block.type === "text" ? block.text : ""))
+					.join("\n");
+				expect(failedDirectText).not.toContain(secret);
+				expect(failedDirectText).toContain("withheld");
+				await Bun.write(secretsPath, "- type: plain\n");
+				const failedPty = await new BashTool(masterSession).execute(
+					"direct-pty-failed-secret",
+					{ command: `printf 'row ${secret} payload\\n'`, cwd: project, pty: true },
+					undefined,
+					undefined,
+					context,
+				);
+				const failedPtyText = failedPty.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+				expect(failedPtyText).not.toContain(secret);
+				expect(failedPtyText).toContain("withheld");
+			} finally {
+				await settings.close();
+			}
+		} finally {
+			spy.mockRestore();
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("managed job label and delivery withhold when admission secret load fails", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-managed-admission-failed-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const secret = "managed-admission-failed-9999999999";
+		const secretsPath = path.join(agentDir, "secrets.yml");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: false\nasync:\n  enabled: true\nbash:\n  autoBackground:\n    enabled: false\n",
+			);
+			await Bun.write(secretsPath, "- type: plain\n");
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			const deliveries: string[] = [];
+			const manager = new AsyncJobManager({
+				onJobComplete: async (_jobId, text) => {
+					deliveries.push(text);
+				},
+			});
+			const session = {
+				cwd: project,
+				hasUI: false,
+				skills: [],
+				getSessionFile: () => null,
+				settings,
+				getSessionSpawns: () => "*",
+				getSessionId: () => "managed-admission-failed",
+				getAgentId: () => "0-Main",
+				getAsyncJobManager: () => manager,
+				captureArtifactPublication: () => undefined,
+			} as unknown as ToolSession;
+			const context = {
+				settings,
+				sessionManager: createReadonlySessionManager(SessionManager.inMemory()),
+			} as unknown as AgentToolContext;
+			try {
+				const command = `printf 'row ${secret} payload\\n'`;
+				const started = await new BashTool(session).execute(
+					"managed-admission-failed",
+					{ command, cwd: project, async: true, await: false },
+					undefined,
+					undefined,
+					context,
+				);
+				const jobId = (started.details as { async?: { jobId?: string } } | undefined)?.async?.jobId;
+				expect(jobId).toBeTruthy();
+				for (let i = 0; i < 200; i += 1) {
+					const status = manager.getJob(jobId!)?.status;
+					if (status !== "running") break;
+					await Bun.sleep(20);
+				}
+				for (let i = 0; i < 200 && deliveries.length === 0; i += 1) await Bun.sleep(20);
+				const startedText = started.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+				expect(startedText).not.toContain(secret);
+				expect(startedText).toContain("withheld");
+				expect(manager.getJob(jobId!)?.label).not.toContain(secret);
+				expect(manager.getJob(jobId!)?.label).toContain("withheld");
+				expect(deliveries.length).toBeGreaterThan(0);
+				expect(deliveries.join("\n")).not.toContain(secret);
+				expect(deliveries.join("\n")).toContain("withheld");
+			} finally {
+				await manager.dispose({ timeoutMs: 1_000 });
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("auto-background fold receipt masks the job label and preview", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-fold-receipt-secret-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const secret = "fold-receipt-secret-1212121212";
+		const secretsPath = path.join(agentDir, "secrets.yml");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: false\nasync:\n  enabled: true\nbash:\n  autoBackground:\n    enabled: true\n    thresholdMs: 50\n",
+			);
+			await Bun.write(secretsPath, `- type: plain\n  content: ${secret}\n`);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			const manager = new AsyncJobManager({ onJobComplete: async () => {} });
+			const session = {
+				cwd: project,
+				hasUI: false,
+				skills: [],
+				getSessionFile: () => null,
+				settings,
+				getSessionSpawns: () => "*",
+				getSessionId: () => "fold-receipt-secret",
+				getAgentId: () => "0-Main",
+				getAsyncJobManager: () => manager,
+				captureArtifactPublication: () => undefined,
+			} as unknown as ToolSession;
+			const context = {
+				settings,
+				sessionManager: createReadonlySessionManager(SessionManager.inMemory()),
+			} as unknown as AgentToolContext;
+			try {
+				const command = `printf 'row ${secret} payload\\n'; rm -f '${secretsPath}'; sleep 5`;
+				const result = await new BashTool(session).execute(
+					"fold-receipt-secret",
+					{ command, cwd: project },
+					undefined,
+					undefined,
+					context,
+				);
+				const text = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+				const jobId = (result.details as { async?: { jobId?: string } } | undefined)?.async?.jobId;
+				expect(jobId).toBeTruthy();
+				expect(text).not.toContain(secret);
+				expect(text).toContain("REDACTED");
+				expect(text).toContain("Background job");
+				expect(manager.getJob(jobId!)?.label).not.toContain(secret);
+				expect(manager.getJob(jobId!)?.label).toContain("REDACTED");
 			} finally {
 				await manager.dispose({ timeoutMs: 1_000 });
 				await settings.close();
