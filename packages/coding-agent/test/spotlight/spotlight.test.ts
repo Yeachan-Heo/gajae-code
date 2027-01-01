@@ -5008,6 +5008,84 @@ describe("Spotlight security and route regressions", () => {
 		}
 	}, 30_000);
 
+	test("ACP fallback flushes batched output and marks trimmed masked snapshots truncated", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-acp-fallback-buffer-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const secretsPath = path.join(agentDir, "secrets.yml");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: false\ntools:\n  bashOutputTailBytes: 1024\n  maxInlineResultBytes: 0\n",
+			);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			try {
+				const runFallback = async (rawOutput: string, terminalId: string): Promise<string> => {
+					const manager = SessionManager.inMemory();
+					let reads = 0;
+					const handle: ClientBridgeTerminalHandle = {
+						terminalId,
+						waitForExit: async () => {
+							await Bun.sleep(350);
+							return { exitCode: 0, signal: null };
+						},
+						currentOutput: async () => {
+							reads += 1;
+							if (reads === 1) return { output: rawOutput, truncated: false };
+							throw new Error("terminal/output read failed");
+						},
+						kill: async () => {},
+						release: async () => {},
+					};
+					const bridge: ClientBridge = { capabilities: { terminal: true }, createTerminal: async () => handle };
+					const session = {
+						cwd: project,
+						hasUI: false,
+						skills: [],
+						getSessionFile: () => null,
+						settings,
+						getClientBridge: () => bridge,
+						getSessionSpawns: () => "*",
+						getSessionId: () => terminalId,
+						getAgentId: () => "0-Main",
+						captureArtifactPublication: () => undefined,
+					} as unknown as ToolSession;
+					const context = {
+						settings,
+						sessionManager: createReadonlySessionManager(manager),
+					} as unknown as AgentToolContext;
+					const result = await new BashTool(session).execute(
+						terminalId,
+						{ command: "fallback", timeout: 5 },
+						undefined,
+						undefined,
+						context,
+					);
+					return result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+				};
+
+				const token = "acptok_abc12345";
+				await Bun.write(secretsPath, '- type: regex\n  content: "acptok_[a-z0-9]{8}"\n');
+				const regexText = await runFallback(`row ${token} payload\n`, "term-fallback-regex");
+				expect(regexText).not.toContain(token);
+				expect(regexText).toContain("REDACTED");
+				expect(regexText).toContain("Terminal output recovery failed");
+
+				await Bun.write(secretsPath, '- type: plain\n  content: "a"\n');
+				const expandedText = await runFallback(`${"a".repeat(60_000)}\n`, "term-fallback-expanded");
+				expect(expandedText).toContain("(output truncated)");
+				expect(expandedText).toContain("REDACTED");
+				expect(expandedText).not.toContain("a".repeat(1_000));
+			} finally {
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
 	test("executeBash masks completion rotated secrets on timeout and abort", async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-executor-failure-secret-"));
 		const project = path.join(root, "project");
@@ -6396,6 +6474,82 @@ describe("Spotlight security and route regressions", () => {
 				expect(failedFrames.join("\n")).not.toContain(secret);
 				expect(failedText).not.toContain(secret);
 				expect(failedText).toContain("withheld");
+			} finally {
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("fallback foreground previews flush regex-masked output and awaiting-input frames", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-fallback-preview-regex-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const token = "pfx_abc12345";
+		const secretsPath = path.join(agentDir, "secrets.yml");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: false\n",
+			);
+			await Bun.write(secretsPath, '- type: regex\n  content: "pfx_[a-z0-9]{8}"\n');
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			const session = {
+				cwd: project,
+				hasUI: false,
+				skills: [],
+				getSessionFile: () => null,
+				settings,
+				getSessionSpawns: () => "*",
+				getSessionId: () => "fallback-preview-regex",
+				getAgentId: () => "0-Main",
+				getAsyncJobManager: () => undefined,
+				captureArtifactPublication: () => undefined,
+			} as unknown as ToolSession;
+			const context = {
+				settings,
+				sessionManager: createReadonlySessionManager(SessionManager.inMemory()),
+			} as unknown as AgentToolContext;
+			try {
+				const frames: string[] = [];
+				await new BashTool(session).execute(
+					"fallback-preview-regex",
+					{ command: `printf 'row ${token} payload\\n'`, cwd: project },
+					undefined,
+					frame => frames.push(frame.content.map(block => (block.type === "text" ? block.text : "")).join("\n")),
+					context,
+				);
+				expect(frames.join("\n")).not.toContain(token);
+				expect(frames.join("\n")).toContain("REDACTED");
+
+				const awaitingFrames: Array<{ text: string; awaiting: boolean }> = [];
+				await new BashTool(session).execute(
+					"fallback-preview-awaiting",
+					{
+						command: `printf 'row ${token} https://example.com/auth open this url in a browser\\n'; sleep 4`,
+						cwd: project,
+						timeout: 6,
+					},
+					undefined,
+					frame => {
+						const details = frame.details as { awaitingInput?: unknown } | undefined;
+						awaitingFrames.push({
+							text: frame.content.map(block => (block.type === "text" ? block.text : "")).join("\n"),
+							awaiting: details?.awaitingInput !== undefined,
+						});
+					},
+					context,
+				);
+				const detected = awaitingFrames
+					.filter(frame => frame.awaiting)
+					.map(frame => frame.text)
+					.join("\n");
+				expect(awaitingFrames.some(frame => frame.awaiting)).toBe(true);
+				expect(detected).not.toContain(token);
+				expect(detected).toContain("REDACTED");
 			} finally {
 				await settings.close();
 			}

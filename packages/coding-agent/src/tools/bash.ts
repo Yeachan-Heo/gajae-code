@@ -3088,10 +3088,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					latestText = acpMaskedTail.text();
 					const combined = retainedAcpSnapshot + text;
 					const combinedBytes = Buffer.byteLength(combined, "utf8");
-					retainedAcpSnapshot =
-						combinedBytes > ACP_RAW_OVERLAP_BYTES
-							? sliceTextAfterUtf8ByteOffset(combined, combinedBytes - ACP_RAW_OVERLAP_BYTES)
-							: combined;
+					if (combinedBytes > ACP_RAW_OVERLAP_BYTES) {
+						retainedAcpSnapshot = sliceTextAfterUtf8ByteOffset(combined, combinedBytes - ACP_RAW_OVERLAP_BYTES);
+						retainedAcpTruncated = true;
+					} else {
+						retainedAcpSnapshot = combined;
+					}
 				},
 			});
 			const appendAcpSnapshot = async (
@@ -3124,6 +3126,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				output: retainedAcpSnapshot,
 				truncated: retainedAcpTruncated,
 			});
+			const terminalizeAcpOutput = async (
+				snapshot: ClientBridgeTerminalOutput,
+				fromRetainedFallback: boolean,
+			): Promise<ClientBridgeTerminalOutput> => {
+				await appendAcpSnapshot(snapshot.output, snapshot.truncated, true);
+				return fromRetainedFallback ? retainedAcpOutput() : snapshot;
+			};
 
 			const runToCompletion = async (
 				runSignal: AbortSignal | undefined,
@@ -3173,18 +3182,26 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					if (runSignal?.aborted) {
 						await boundedKill();
 						let current: ClientBridgeTerminalOutput = { output: "", truncated: false };
+						let fromRetainedFallback = false;
 						let readDiagnostic: string | undefined;
 						try {
-							current = (await readOutput(1_000, false)) ?? retainedAcpOutput();
+							const read = await readOutput(1_000, false);
+							if (read === undefined) {
+								current = retainedAcpOutput();
+								fromRetainedFallback = true;
+							} else {
+								current = read;
+							}
 						} catch (error) {
 							current = retainedAcpOutput();
+							fromRetainedFallback = true;
 							readDiagnostic = await redactAcpFailure(boundArtifactSaveDiagnostic(error));
 							logger.warn("ACP terminal aborted output read failed", {
 								terminalId: handle.terminalId,
 								error,
 							});
 						}
-						await appendAcpSnapshot(current.output, current.truncated, true);
+						current = await terminalizeAcpOutput(current, fromRetainedFallback);
 						const prepared = await prepareAcpTerminalOutput(current, artifactPublication);
 						throw new ToolAbortError(
 							await redactAcpFailure(formatClientTerminalAbortFailure(prepared, readDiagnostic, pendingNotices)),
@@ -3207,18 +3224,26 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						if (raced.kind === "aborted" || runSignal?.aborted) {
 							await boundedKill();
 							let current: ClientBridgeTerminalOutput = { output: "", truncated: false };
+							let fromRetainedFallback = false;
 							let readDiagnostic: string | undefined;
 							try {
-								current = (await readOutput(1_000, false)) ?? retainedAcpOutput();
+								const read = await readOutput(1_000, false);
+								if (read === undefined) {
+									current = retainedAcpOutput();
+									fromRetainedFallback = true;
+								} else {
+									current = read;
+								}
 							} catch (error) {
 								current = retainedAcpOutput();
+								fromRetainedFallback = true;
 								readDiagnostic = await redactAcpFailure(boundArtifactSaveDiagnostic(error));
 								logger.warn("ACP terminal aborted output read failed", {
 									terminalId: handle.terminalId,
 									error,
 								});
 							}
-							await appendAcpSnapshot(current.output, current.truncated, true);
+							current = await terminalizeAcpOutput(current, fromRetainedFallback);
 							const prepared = await prepareAcpTerminalOutput(current, artifactPublication);
 							throw new ToolAbortError(
 								await redactAcpFailure(
@@ -3230,18 +3255,26 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						if (raced.kind === "wait-failed") {
 							await boundedKill();
 							let current: ClientBridgeTerminalOutput = { output: "", truncated: false };
+							let fromRetainedFallback = false;
 							let readDiagnostic: string | undefined;
 							try {
-								current = (await readOutput(1_000, false)) ?? retainedAcpOutput();
+								const read = await readOutput(1_000, false);
+								if (read === undefined) {
+									current = retainedAcpOutput();
+									fromRetainedFallback = true;
+								} else {
+									current = read;
+								}
 							} catch (error) {
 								current = retainedAcpOutput();
+								fromRetainedFallback = true;
 								readDiagnostic = await redactAcpFailure(boundArtifactSaveDiagnostic(error));
 								logger.warn("ACP terminal output recovery after wait failure failed", {
 									terminalId: handle.terminalId,
 									error,
 								});
 							}
-							await appendAcpSnapshot(current.output, current.truncated, true);
+							current = await terminalizeAcpOutput(current, fromRetainedFallback);
 							const prepared = await prepareAcpTerminalOutput(current, artifactPublication);
 							throw new ToolError(
 								await redactAcpFailure(
@@ -3262,18 +3295,26 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							// buffered output is still readable.
 							await boundedKill();
 							let current: ClientBridgeTerminalOutput = { output: "", truncated: false };
+							let fromRetainedFallback = false;
 							let readDiagnostic: string | undefined;
 							try {
-								current = (await readOutput(1_000, false)) ?? retainedAcpOutput();
+								const read = await readOutput(1_000, false);
+								if (read === undefined) {
+									current = retainedAcpOutput();
+									fromRetainedFallback = true;
+								} else {
+									current = read;
+								}
 							} catch (error) {
 								current = retainedAcpOutput();
+								fromRetainedFallback = true;
 								readDiagnostic = await redactAcpFailure(boundArtifactSaveDiagnostic(error));
 								logger.warn("ACP terminal final output read failed", {
 									terminalId: handle.terminalId,
 									error,
 								});
 							}
-							await appendAcpSnapshot(current.output, current.truncated, true);
+							current = await terminalizeAcpOutput(current, fromRetainedFallback);
 							const prepared = await prepareAcpTerminalOutput(current, artifactPublication);
 							const timeoutNotices = await Promise.all([
 								...pendingNotices.map(notice => redactAcpFailure(notice)),
@@ -3310,8 +3351,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							await boundedKill();
 							const diagnostic = boundArtifactSaveDiagnostic(error);
 							const recoveredOutput = retainedAcpOutput();
-							await appendAcpSnapshot(recoveredOutput.output, recoveredOutput.truncated, true);
-							const prepared = await prepareAcpTerminalOutput(recoveredOutput, artifactPublication);
+							const postFlushOutput = await terminalizeAcpOutput(recoveredOutput, true);
+							const prepared = await prepareAcpTerminalOutput(postFlushOutput, artifactPublication);
 							logger.warn("ACP terminal poll output read failed", {
 								terminalId: handle.terminalId,
 								error,
@@ -3366,18 +3407,26 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				if (runSignal?.aborted) {
 					await boundedKill();
 					let current: ClientBridgeTerminalOutput = { output: "", truncated: false };
+					let fromRetainedFallback = false;
 					let readDiagnostic: string | undefined;
 					try {
-						current = (await readOutput(1_000, false)) ?? retainedAcpOutput();
+						const read = await readOutput(1_000, false);
+						if (read === undefined) {
+							current = retainedAcpOutput();
+							fromRetainedFallback = true;
+						} else {
+							current = read;
+						}
 					} catch (error) {
 						current = retainedAcpOutput();
+						fromRetainedFallback = true;
 						readDiagnostic = await redactAcpFailure(boundArtifactSaveDiagnostic(error));
 						logger.warn("ACP terminal aborted output read failed", {
 							terminalId: handle.terminalId,
 							error,
 						});
 					}
-					await appendAcpSnapshot(current.output, current.truncated, true);
+					current = await terminalizeAcpOutput(current, fromRetainedFallback);
 					const prepared = await prepareAcpTerminalOutput(current, artifactPublication);
 					throw new ToolAbortError(
 						await redactAcpFailure(formatClientTerminalAbortFailure(prepared, readDiagnostic, pendingNotices)),
@@ -3387,16 +3436,19 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				// Fetch final output; the terminal is released in the outer finally.
 				let finalReadDiagnostic: string | undefined;
 				let finalOutput: ClientBridgeTerminalOutput;
+				let finalFromRetainedFallback = false;
 				try {
 					const recovered = await readOutput(1_000, false);
 					if (recovered === undefined) {
 						finalOutput = retainedAcpOutput();
+						finalFromRetainedFallback = true;
 						finalReadDiagnostic = "terminal/output read timed out";
 					} else {
 						finalOutput = recovered;
 					}
 				} catch (error) {
 					finalOutput = retainedAcpOutput();
+					finalFromRetainedFallback = true;
 					finalReadDiagnostic = await redactAcpFailure(boundArtifactSaveDiagnostic(error));
 					logger.warn("ACP terminal final output read failed", {
 						terminalId: handle.terminalId,
@@ -3405,7 +3457,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				}
 				if (runSignal?.aborted) {
 					await boundedKill();
-					await appendAcpSnapshot(finalOutput.output, finalOutput.truncated, true);
+					finalOutput = await terminalizeAcpOutput(finalOutput, finalFromRetainedFallback);
 					const prepared = await prepareAcpTerminalOutput(finalOutput, artifactPublication);
 					throw new ToolAbortError(
 						await redactAcpFailure(
@@ -3419,7 +3471,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				const exitCode: number | undefined =
 					rawExitCode != null ? rawExitCode : exitStatus.signal ? 137 : undefined;
 
-				await appendAcpSnapshot(finalOutput.output, finalOutput.truncated, true);
+				finalOutput = await terminalizeAcpOutput(finalOutput, finalFromRetainedFallback);
 				const prepared = await prepareAcpTerminalOutput(finalOutput, artifactPublication, {
 					captureProcessedOutput: true,
 				});
@@ -3968,17 +4020,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const spillThreshold = resolveBashOutputSinkTailBytes(this.session.settings);
 		const headBytes = resolveBashOutputSinkHeadBytes(this.session.settings);
 
-		// Track masked output for streaming previews (tail only)
-		let maskedPreviewText = "";
-		const awaitingInput = new AwaitingInputDetector({
-			onDetect: signal => {
-				void onUpdate?.({
-					content: [{ type: "text", text: maskedPreviewText }],
-					details: { ...(activity === undefined ? {} : { activity }), awaitingInput: signal },
-				});
-			},
-		});
-
 		const interactiveUi = directMasterSpawn ? undefined : ptyUi;
 		if (interactiveUi && this.session.filesystemRoot) {
 			// The PTY launcher starts the configured login shell before any wrapper
@@ -3987,6 +4028,54 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				"Interactive PTY execution is unavailable in a confined session because the PTY shell starts before the sandbox. Run the command without pty.",
 			);
 		}
+		const spotlightInvocation = await this.#spotlightContextFor(command, toolCallId, ctx, searchTerms);
+		const ptyRedaction: BashAdmissionRedaction = {
+			snapshot: spotlightInvocation?.secretSnapshot,
+			admissionFailed: spotlightInvocation?.contextFailureReason === "redaction-failed",
+		};
+
+		// Track masked output for streaming previews (tail only)
+		let maskedPreviewText = "";
+		const previewTailBuffer = new TailBuffer(spillThreshold);
+		const previewRawTail = new TailBuffer(2048);
+		let previewBatcher: ReturnType<typeof createMaskedStreamBatcher> | undefined;
+		const pushMaskedPreview = (text: string): void => {
+			previewTailBuffer.append(text);
+			maskedPreviewText = previewTailBuffer.text();
+			if (!interactiveUi) {
+				onUpdate?.({
+					content: [{ type: "text", text: maskedPreviewText }],
+					details: {} as BashToolDetails,
+				});
+			}
+		};
+		const awaitingInput = new AwaitingInputDetector({
+			onDetect: signal => {
+				void (async () => {
+					try {
+						if (previewBatcher) {
+							await previewBatcher.flush();
+						} else {
+							const rawTail = previewRawTail.text();
+							if (rawTail) {
+								const redacted = await redactCompletionText(this.session.settings, rawTail, {
+									snapshot: ptyRedaction.snapshot,
+									admissionFailed: ptyRedaction.admissionFailed,
+								});
+								maskedPreviewText = redacted.ok ? redacted.text : redacted.message;
+							}
+						}
+					} catch {
+						maskedPreviewText = "[output withheld: secret redaction failed]";
+					}
+					await onUpdate?.({
+						content: [{ type: "text", text: maskedPreviewText }],
+						details: { ...(activity === undefined ? {} : { activity }), awaitingInput: signal },
+					});
+				})();
+			},
+		});
+
 		const ptyAdmission = interactiveUi && ownedManager ? ownedManager.reserveCapacity() : undefined;
 		// A PTY command is foldable too: the runner owns the session, so the fold
 		// registers a job that delivers the run's real outcome after the foreground
@@ -3997,11 +4086,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		let lastPtyFoldKeyTime = 0;
 		let ptyJobId!: string;
 		let ptyOutputSeen = false;
-		const spotlightInvocation = await this.#spotlightContextFor(command, toolCallId, ctx, searchTerms);
-		const ptyRedaction: BashAdmissionRedaction = {
-			snapshot: spotlightInvocation?.secretSnapshot,
-			admissionFailed: spotlightInvocation?.contextFailureReason === "redaction-failed",
-		};
 		const ptyLabel = truncateBackgroundLabel(
 			await redactBashAdmissionText(this.session.settings, command, ptyRedaction),
 		);
@@ -4012,21 +4096,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				if (ptyJobId) ownedManager?.appendOutput(ptyJobId, text);
 			},
 		});
-		const previewTailBuffer = new TailBuffer(spillThreshold);
-		const previewBatcher = createMaskedStreamBatcher({
-			settings: this.session.settings,
-			redaction: ptyRedaction,
-			emit: text => {
-				previewTailBuffer.append(text);
-				maskedPreviewText = previewTailBuffer.text();
-				if (!interactiveUi) {
-					onUpdate?.({
-						content: [{ type: "text", text: maskedPreviewText }],
-						details: {} as BashToolDetails,
-					});
-				}
-			},
-		});
+		if (interactiveUi) {
+			previewBatcher = createMaskedStreamBatcher({
+				settings: this.session.settings,
+				redaction: ptyRedaction,
+				emit: pushMaskedPreview,
+			});
+		}
 		const artifactPublisher = createBashArtifactPublisher(artifactPublication, this.session.settings, ptyRedaction);
 		const result: BashResult | BashInteractiveResult = interactiveUi
 			? await runInteractiveBashPty(interactiveUi, {
@@ -4206,7 +4282,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					onOutput: chunk => {
 						ptyOutputSeen = true;
 						ptyOutputBatcher.push(chunk);
-						previewBatcher.push(chunk);
+						previewBatcher?.push(chunk);
+						previewRawTail.append(chunk);
 						awaitingInput.push(chunk);
 					},
 				})
@@ -4215,7 +4292,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						throw await redactBashErrorForAdmission(error, this.session.settings, ptyRedaction);
 					})
 					// Completion, error, and a fold all settle this foreground wait.
-					.finally(() => awaitingInput.dispose())
+					.finally(async () => {
+						await previewBatcher?.flush();
+						awaitingInput.dispose();
+					})
 			: await executeBash(command, {
 					sandboxRoot: this.session.filesystemRoot,
 					confineNetworkMode: this.session.confineNetworkMode,
@@ -4232,10 +4312,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					headBytes,
 					outputView,
 					matchSourceBudget: matchSourceBudgetForSession(this.session),
-					onChunk: chunk => previewBatcher.push(chunk),
+					onChunk: chunk => pushMaskedPreview(chunk),
 					// onChunk is throttled and drops chunks; the detector needs all of them.
 					internalRawChunk: true,
-					onRawChunk: chunk => awaitingInput.push(chunk),
+					onRawChunk: chunk => {
+						previewRawTail.append(chunk);
+						awaitingInput.push(chunk);
+					},
 					onMinimizedSave: originalText =>
 						publishBashOriginalArtifact(artifactPublication, originalText, this.session.settings, {
 							snapshot: spotlightInvocation?.secretSnapshot,
@@ -4255,7 +4338,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					.catch(async error => {
 						throw await redactBashErrorForAdmission(error, this.session.settings, ptyRedaction);
 					})
-					.finally(() => awaitingInput.dispose());
+					.finally(async () => {
+						await previewBatcher?.flush();
+						awaitingInput.dispose();
+					});
 		ptyFoldUnregister?.();
 		// Folded: the foreground was settled by the fold, so return the background
 		// -start result verbatim instead of presenting a half-finished command.

@@ -163,8 +163,11 @@ withholds affected results. Background Bash/managed/monitor/PTY job labels are
 masked before registration (after redacting the full value and before display
 truncation) and snapshots are redacted before storage or delivery; Monitor
 descriptions/commands and notifications reuse masked values, ACP cumulative
-polls are streamed through cross-poll masked batching, fallback foreground
-preview and awaiting-input frames use masked batchers, streamed background
+polls are streamed through cross-poll masked batching, ACP fallback reads flush
+pending masked snapshots and mark trimmed masked snapshots truncated, fallback
+foreground previews reuse the executor's masked stream, awaiting-input frames
+mask the current raw tail with completion redaction, PTY preview batchers flush
+on completion/error/fold, streamed background
 segments derive multiline-secret carry and regex-hold rules from the same
 completion-time secret union used for masking (so mid-command additions are
 covered), retain that overlap, and withhold oversized unterminated segments
