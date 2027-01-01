@@ -51,7 +51,7 @@ export class LegacyArtifactMap {
 	readonly #offsets: Uint32Array;
 	readonly #count: number;
 
-	private constructor(blob: Buffer, offsets: Uint32Array, count: number) {
+	constructor(blob: Buffer, offsets: Uint32Array, count: number) {
 		this.#blob = blob;
 		this.#offsets = offsets;
 		this.#count = count;
@@ -168,6 +168,7 @@ export interface ArtifactLookupAccess<T> {
 	ensureLegacyState(refresh: boolean): Promise<boolean>;
 	legacyEntry(id: string): LegacyArtifactEntry | undefined;
 	rootStampChanged(): boolean;
+	listingStampChanged(): boolean;
 	orphanStampChanged(): boolean;
 }
 
@@ -178,6 +179,7 @@ function needsCachedRefresh(
 	claim: LookupClaimRead,
 	access: ArtifactLookupAccess<unknown>,
 ): boolean {
+	if (claim.kind === "absent" && entry === undefined) return access.listingStampChanged();
 	if (access.rootStampChanged()) return true;
 	if (claim.kind === "empty") {
 		if (entry === undefined) return true;

@@ -96,6 +96,13 @@ function isSafeFilename(filename: string): boolean {
 	return typeof filename === "string" && /^[a-zA-Z0-9_.-]+$/.test(filename);
 }
 
+const ARTIFACT_CLAIM_PREFIX = ".artifact-id-";
+const MAX_CLAIM_FILENAME_BYTES = 255;
+
+function claimFilenameTooLong(id: string): boolean {
+	return Buffer.byteLength(`${ARTIFACT_CLAIM_PREFIX}${id}`, "utf8") > MAX_CLAIM_FILENAME_BYTES;
+}
+
 // An ordinary directory can contain a link to an issued marker or payload.
 // In-place replacement must not truncate the target of either kind of link.
 async function checkExplicitReplacement(filename: string): Promise<void> {
@@ -933,6 +940,12 @@ export class ArtifactManager {
 		if (!current) return true;
 		if (sameLookupRootStamp(current, this.#lookupRootStamp)) return false;
 		return !(this.#ownRootStamp && sameLookupRootStamp(current, this.#ownRootStamp));
+	}
+
+	#lookupListingStampChanged(): boolean {
+		if (!this.#lookupRootStamp || this.#lookupExternalRootChange) return true;
+		const current = captureLookupRootStamp(this.#dir);
+		return current === null || !sameLookupRootStamp(current, this.#lookupRootStamp);
 	}
 
 	#lookupOrphanStampChanged(): boolean {
@@ -1836,7 +1849,8 @@ export class ArtifactManager {
 
 	#readLookupClaim(id: string, plainRoot?: ManagedDirectoryRoot): LookupClaimRead {
 		this.#assertNamespace();
-		const claimName = `.artifact-id-${id}`;
+		if (claimFilenameTooLong(id)) return { kind: "absent" };
+		const claimName = `${ARTIFACT_CLAIM_PREFIX}${id}`;
 		if (this.#store) {
 			const claimPath = path.join(this.#dir, claimName);
 			const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fsSync.constants;
@@ -1910,6 +1924,7 @@ export class ArtifactManager {
 	}
 
 	async #resolveOrdinaryStore(id: string): Promise<StoreArtifactCapture | null> {
+		if (claimFilenameTooLong(id)) return null;
 		const store = this.#store!;
 		store.assertBound();
 		store.verifyRootSecurity();
@@ -1937,6 +1952,7 @@ export class ArtifactManager {
 			ensureLegacyState: refresh => this.#ensureLegacyLookupState(refresh),
 			legacyEntry: id => this.#lookupEntry(id),
 			rootStampChanged: () => this.#lookupRootStampChanged(),
+			listingStampChanged: () => this.#lookupListingStampChanged(),
 			orphanStampChanged: () => this.#lookupOrphanStampChanged(),
 		};
 		const resolved = await resolveArtifactById(id, access);
@@ -1947,6 +1963,7 @@ export class ArtifactManager {
 
 	async #resolveOrdinaryPlain(id: string): Promise<ExplicitArtifactRead | null> {
 		if (typeof id !== "string" || !/^\d+$/.test(id)) return null;
+		if (claimFilenameTooLong(id)) return null;
 		const root = bindArtifactRoot(this.#dir);
 		if (!root) return null;
 		const verifyLeaf = (filename: string): ExplicitArtifactRead | null => {
@@ -1982,6 +1999,7 @@ export class ArtifactManager {
 			},
 			legacyEntry: id => this.#lookupEntry(id),
 			rootStampChanged: () => this.#lookupRootStampChanged(),
+			listingStampChanged: () => this.#lookupListingStampChanged(),
 			orphanStampChanged: () => this.#lookupOrphanStampChanged(),
 		};
 		const resolved = await resolveArtifactById(id, access);
@@ -1997,6 +2015,7 @@ export class ArtifactManager {
 	} | null> {
 		this.#assertNamespace();
 		if (typeof id !== "string" || !/^\d+$/.test(id)) return null;
+		if (claimFilenameTooLong(id)) return null;
 		if (this.#store && this.#attemptId === undefined && !this.#isNamespaceScoped()) {
 			return await this.#resolveOrdinaryStore(id);
 		}
@@ -2085,6 +2104,10 @@ export class ArtifactManager {
 	}
 
 	async readRange(id: string, range: ArtifactByteRange = {}): Promise<string> {
+		if (typeof id === "string" && /^\d+$/.test(id) && claimFilenameTooLong(id)) {
+			this.#assertNamespace();
+			throw new Error(`artifact://${id} not found`);
+		}
 		if (this.#store || this.#attemptId !== undefined) {
 			const artifact = await this.#captureRead(id);
 			if (!artifact) throw new Error(`artifact://${id} not found`);
@@ -2103,6 +2126,10 @@ export class ArtifactManager {
 	}
 
 	async openReadStream(id: string, range: ArtifactByteRange = {}): Promise<ReadableStream<Uint8Array>> {
+		if (typeof id === "string" && /^\d+$/.test(id) && claimFilenameTooLong(id)) {
+			this.#assertNamespace();
+			throw new Error(`artifact://${id} not found`);
+		}
 		const artifact =
 			this.#store || this.#attemptId !== undefined
 				? await this.#captureManagedArtifact(id)
@@ -2175,6 +2202,7 @@ export class ArtifactManager {
 	 */
 	async getPath(id: string): Promise<string | null> {
 		if (typeof id !== "string" || !/^\d+$/.test(id)) return null;
+		if (claimFilenameTooLong(id)) return null;
 		if (this.#store || this.#attemptId !== undefined) {
 			const artifact = await this.#captureManagedArtifact(id);
 			this.#assertNamespace();
