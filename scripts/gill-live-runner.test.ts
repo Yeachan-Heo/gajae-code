@@ -509,6 +509,39 @@ describe("Gill live runner fake-server harness", () => {
 		});
 	});
 
+	test("exports deterministic literal lane records with stage, reason, and token estimates", () => {
+		const deterministic = JSON.stringify({
+			type: "message",
+			message: {
+				role: "toolResult",
+				toolName: "read",
+				toolCallId: "r1",
+				details: {
+					meta: {
+						gill: {
+							enabled: true,
+							outcome: "computed",
+							stage: "deterministic",
+							reason: "exact-literal",
+							tokensBefore: 40,
+							tokensAfter: 12,
+						},
+					},
+				},
+			},
+		});
+		const exported = extractSessionRecords([deterministic], { session: "deterministic" });
+		expect(exported.records).toHaveLength(1);
+		expect(exported.records[0]).toMatchObject({
+			toolName: "read",
+			stage: "deterministic",
+			reason: "exact-literal",
+			outcome: "computed",
+			tokensBefore: 40,
+			tokensAfter: 12,
+		});
+	});
+
 	test("exports session cost from assistant usage.cost.total and marks partial cost unavailable", () => {
 		const assistant = (costTotal: unknown) =>
 			JSON.stringify({

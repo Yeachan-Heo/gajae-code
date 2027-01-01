@@ -707,22 +707,42 @@ describe("read tool log preview integration", () => {
 			expect(logDecision(lossy)?.preview?.kind).toBe("lossy");
 			expect(textOf(lossy)).not.toContain("All source lines are represented");
 
-			for (const request of ["List every line and count them", "Verify the log output"]) {
+			for (const request of [
+				"List every line and count them",
+				"Verify the log output",
+				"Read the log in full",
+				"show the entire contents",
+			]) {
 				const manager = SessionManager.inMemory();
 				manager.appendMessage({
 					role: "user",
 					content: [{ type: "text", text: request }],
 					timestamp: Date.now(),
 				});
+				const context = {
+					settings,
+					sessionManager: createReadonlySessionManager(manager),
+				} as unknown as AgentToolContext;
 				const result = await wrappedRead(root, settings).execute(
 					"notice-request",
 					{ path: exactPath },
 					undefined,
 					undefined,
-					{ settings, sessionManager: createReadonlySessionManager(manager) } as unknown as AgentToolContext,
+					context,
 				);
 				expect(logDecision(result)?.reason).toBe("exact-reversible");
 				expect(textOf(result)).not.toContain("All source lines are represented");
+				if (request === "Read the log in full" || request === "show the entire contents") {
+					const variedResult = await wrappedRead(root, settings).execute(
+						"lossy-full-request",
+						{ path: variedPath },
+						undefined,
+						undefined,
+						context,
+					);
+					expect(logDecision(variedResult)?.preview?.kind).not.toBe("lossy");
+					expect(textOf(variedResult)).not.toContain("[lossy log preview");
+				}
 			}
 		} finally {
 			await settings.close();

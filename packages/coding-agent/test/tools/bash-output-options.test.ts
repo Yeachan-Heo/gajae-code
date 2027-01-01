@@ -6,7 +6,7 @@ import type { AgentTool, AgentToolContext, AgentToolResult } from "@gajae-code/a
 import { validateToolArguments } from "@gajae-code/ai/utils/validation";
 import { AsyncJobManager } from "@gajae-code/coding-agent/async";
 import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/settings";
-import { disposeAllShellSessions } from "@gajae-code/coding-agent/exec/bash-executor";
+import { disposeAllShellSessions, executeBash } from "@gajae-code/coding-agent/exec/bash-executor";
 import {
 	DEFAULT_ARTIFACT_MAX_BYTES,
 	MatchSourceBudget,
@@ -15,6 +15,7 @@ import {
 	runWithOutputRedaction,
 } from "@gajae-code/coding-agent/session/streaming-output";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
+import { withheldGillDecision } from "../../src/gill/withheld";
 import { BashTool, type BashToolInput } from "../../src/tools/bash";
 import { OutputMetaBuilder, wrapToolWithMetaNotice } from "../../src/tools/output-meta";
 
@@ -401,6 +402,34 @@ describe("OutputSink view", () => {
 		}
 	});
 
+	it("publishes a masked pathname-backed artifact for secret-masked column truncation", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bash-output-options-artifact-column-masked-"));
+		const artifactPath = path.join(dir, "view.log");
+		const secret = "unmasked-path-secret";
+		try {
+			const summary = await runWithOutputRedaction(
+				[secret],
+				async () => {
+					const sink = new OutputSink({
+						maxColumns: 4,
+						artifactPath,
+						artifactId: "column-truncation",
+					});
+					sink.push(`abcdef\n${secret}\n`);
+					return sink.dump();
+				},
+				text => text.replaceAll(secret, "[MASKED]"),
+			);
+			expect(summary.truncated).toBe(true);
+			expect(summary.artifactId).toBe("column-truncation");
+			const published = await fs.readFile(artifactPath, "utf8");
+			expect(published).toContain("[MASKED]");
+			expect(published).not.toContain(secret);
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("marks omission for a redacted no-match view clipped by the column cap", async () => {
 		const secret = "abc";
 		const result = await runWithOutputRedaction(
@@ -616,6 +645,50 @@ describe("bash output option", () => {
 		} finally {
 			await fs.rm(agentDir, { recursive: true, force: true });
 		}
+	});
+
+	it("normalizes stale Gill metadata and removes artifact references when completion redaction withholds", async () => {
+		expect(
+			withheldGillDecision({
+				version: 1,
+				enabled: true,
+				stage: "exhaustive",
+				outcome: "projected",
+				sourceBytes: 120,
+				tokensBefore: 40,
+				tokensAfter: 12,
+				artifactId: "artifact-7",
+				exhaustive: {
+					matchedLines: 2,
+					outputBytes: 20,
+					pageable: true,
+					artifactId: "artifact-7",
+					completeInOutput: false,
+				},
+			}),
+		).toEqual({
+			version: 1,
+			enabled: true,
+			stage: "exhaustive",
+			outcome: "skipped",
+			reason: "redaction-failed",
+			sourceBytes: 120,
+			tokensBefore: 40,
+			tokensAfter: 40,
+		});
+		const result = await executeBash("printf 'abcdef\\n'", {
+			settings,
+			cwd: dir,
+			oneShot: true,
+			sessionKey: "redaction-failure",
+			gillContextFailureReason: "redaction-failed",
+		});
+		expect(result.output).toContain("output withheld");
+		expect(result.gill?.outcome).toBe("skipped");
+		expect(result.gill?.reason).toBe("redaction-failed");
+		expect(result.gill?.tokensAfter).toBe(result.gill?.tokensBefore);
+		expect(result.shaping).toBeUndefined();
+		expect(result.artifactId).toBeUndefined();
 	});
 
 	it("rejects out-of-range fields", () => {

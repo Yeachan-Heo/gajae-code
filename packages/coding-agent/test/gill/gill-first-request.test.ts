@@ -77,11 +77,12 @@ function makeContributor(
 	options?: {
 		manager?: SessionManager;
 		sessionId?: string;
+		omitSessionId?: boolean;
 		filesystemRoot?: string;
 	},
 ) {
 	const manager = options?.manager ?? SessionManager.inMemory();
-	const sessionId = options?.sessionId ?? "session-a";
+	const sessionId = options?.omitSessionId ? undefined : (options?.sessionId ?? "session-a");
 	const toolSession = createToolSession(root, settings, options?.filesystemRoot, sessionId);
 	return {
 		manager,
@@ -137,6 +138,22 @@ describe("Gill first-request preview contributor", () => {
 			const reused = await contributor({ prompt: "Why is logs/app.log failing?" });
 			expect(reused?.details.reused).toBe(true);
 			expect(reused?.content).toBe(result.content);
+		} finally {
+			await settings.close();
+		}
+	});
+
+	test("skips preview when no session identity is available", async () => {
+		const root = await makeTemp("gill-first-request-no-session-");
+		await fs.mkdir(path.join(root, "logs"), { recursive: true });
+		await fs.writeFile(path.join(root, "logs/app.log"), numberedLog("no session marker"));
+		const settings = Settings.isolated({
+			"gill.enabled": true,
+			"gill.preview.firstRequest.enabled": true,
+		});
+		try {
+			const { contributor } = makeContributor(root, settings, { omitSessionId: true });
+			expect(await contributor({ prompt: "Why is logs/app.log failing?" })).toBeUndefined();
 		} finally {
 			await settings.close();
 		}
@@ -446,6 +463,42 @@ describe("Gill first-request preview contributor", () => {
 			const verification = await contributor({ prompt: "Verify why logs/app.log failed" });
 			expect(verification?.content).toContain("[Gill first-request preview]");
 			expect(verification?.content).not.toContain("All source lines are represented");
+		} finally {
+			await settings.close();
+		}
+	});
+
+	test("keeps delivered preview dedup usable after a later root turn aborts the old preflight signal", async () => {
+		const root = await makeTemp("gill-first-request-later-turn-");
+		await fs.mkdir(path.join(root, "logs"), { recursive: true });
+		await fs.writeFile(path.join(root, "logs/app.log"), numberedLog("later turn marker"));
+		const settings = Settings.isolated({
+			"gill.enabled": true,
+			"gill.preview.firstRequest.enabled": true,
+		});
+		try {
+			const { contributor, toolSession, manager } = makeContributor(root, settings);
+			const controller = new AbortController();
+			const preview = await contributor({ prompt: "Why is logs/app.log failing?", signal: controller.signal });
+			expect(preview).toBeDefined();
+			if (!preview) return;
+			manager.appendCustomMessageEntry(
+				GILL_FIRST_REQUEST_PREVIEW_CUSTOM_TYPE,
+				preview.content,
+				preview.display,
+				preview.details,
+				preview.attribution,
+			);
+			// Simulate the next normal root turn replacing/aborting the prior preflight signal.
+			controller.abort();
+			const result = await demoReadTool(toolSession).execute(
+				"read-next-turn",
+				{ path: "logs/app.log" },
+				undefined,
+				undefined,
+				{ settings, sessionManager: createReadonlySessionManager(manager) } as AgentToolContext,
+			);
+			expect(textOf(result)).toContain("[Gill first-request preview deduplicated]");
 		} finally {
 			await settings.close();
 		}

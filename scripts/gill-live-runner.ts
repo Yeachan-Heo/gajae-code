@@ -249,6 +249,8 @@ interface ToolGillEvidence {
 	readonly scorer?: string;
 	readonly urlConfigured?: boolean;
 	readonly reason?: string;
+	readonly stage?: string;
+	readonly outcome?: string;
 	readonly decisionFallbackEnabled?: boolean;
 }
 
@@ -901,6 +903,8 @@ function parseToolGill(meta: unknown): ToolGillEvidence | undefined {
 		...(gill && typeof gill.scorer === "string" ? { scorer: gill.scorer } : {}),
 		...(gill && typeof gill.urlConfigured === "boolean" ? { urlConfigured: gill.urlConfigured } : {}),
 		...(gill && typeof gill.reason === "string" ? { reason: gill.reason } : {}),
+		...(gill && typeof gill.stage === "string" ? { stage: gill.stage } : {}),
+		...(gill && typeof gill.outcome === "string" ? { outcome: gill.outcome } : {}),
 		...(gill && isRecord(gill.decisionFallback) && typeof gill.decisionFallback.enabled === "boolean"
 			? { decisionFallbackEnabled: gill.decisionFallback.enabled }
 			: {}),

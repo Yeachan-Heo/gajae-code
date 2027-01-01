@@ -34,6 +34,7 @@ import { isExhaustiveRequest } from "../gill/intent";
 import { GILL_SEARCH_TERMS_FIELD, gillSearchTermsSchema } from "../gill/schema";
 import { gillGeneratedOutputNoticeDetails } from "../gill/shape";
 import type { GillCallContext, GillDecisionMeta, GillSkipReason } from "../gill/types";
+import { withheldGillDecision } from "../gill/withheld";
 import { buildGjcRuntimeSessionEnv, GJC_SKIP_PROJECT_SETTINGS_ENV } from "../gjc-runtime/goal-mode-request";
 import {
 	MANAGED_OWNER_PREDECESSOR_GENERATION_ENV,
@@ -660,7 +661,9 @@ async function redactBashAdmissionText(
 }
 
 type MaskableBashResult = Pick<BashResult, "output" | "truncated" | "outputLines" | "outputBytes"> &
-	Partial<Pick<BashResult, "shaping" | "artifactId" | "artifactTruncatedBytes" | "artifactFailureDiagnostic">>;
+	Partial<
+		Pick<BashResult, "shaping" | "artifactId" | "artifactTruncatedBytes" | "artifactFailureDiagnostic" | "gill">
+	>;
 
 async function maskBashResultForAdmission<T extends MaskableBashResult>(
 	result: T,
@@ -678,10 +681,12 @@ async function maskBashResultForAdmission<T extends MaskableBashResult>(
 		artifactId: _artifactId,
 		artifactTruncatedBytes: _artifactTruncatedBytes,
 		artifactFailureDiagnostic: _artifactFailureDiagnostic,
+		gill,
 		...rest
 	} = result;
 	return {
 		...rest,
+		...(gill === undefined ? {} : { gill: withheldGillDecision(gill) }),
 		output: redacted.message,
 		truncated: false,
 		outputLines: 1,
@@ -741,10 +746,12 @@ async function maskAcpBridgeOutput(
 		artifactId: _artifactId,
 		artifactTruncatedBytes: _artifactTruncatedBytes,
 		artifactFailureDiagnostic: _artifactFailureDiagnostic,
+		gill,
 		...rest
 	} = result;
 	return {
 		...rest,
+		...(gill === undefined ? {} : { gill: withheldGillDecision(gill) }),
 		output: redacted.message,
 		truncated: false,
 		outputLines: 1,

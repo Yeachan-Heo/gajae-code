@@ -86,7 +86,8 @@ export type GillSkipReason =
 	| "exact-reversible"
 	| "lossy-high-variation"
 	| "complete-list"
-	| "pageable-original";
+	| "pageable-original"
+	| "exact-literal";
 
 export interface GillDecisionFallbackMeta {
 	readonly enabled: boolean;
@@ -135,9 +136,17 @@ export interface GillExhaustiveMeta {
 export interface GillDecisionMeta {
 	readonly version: 1;
 	readonly enabled: boolean;
-	readonly outcome: "shaped" | "skipped" | "previewed" | "projected" | "deduplicated";
+	readonly outcome: "shaped" | "skipped" | "previewed" | "projected" | "deduplicated" | "computed";
 	/** Local pipeline stage that produced this record. */
-	readonly stage?: "shaping" | "preview" | "lossy-preview" | "exhaustive" | "decision" | "disabled" | "first-request";
+	readonly stage?:
+		| "shaping"
+		| "preview"
+		| "lossy-preview"
+		| "exhaustive"
+		| "decision"
+		| "disabled"
+		| "first-request"
+		| "deterministic";
 	readonly reason?: GillSkipReason;
 	readonly sourceBytes: number;
 	readonly triggerBytes?: number;

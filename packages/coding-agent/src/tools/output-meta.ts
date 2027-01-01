@@ -34,6 +34,7 @@ import { buildExhaustiveProjection, GILL_EXHAUSTIVE_MAX_INLINE_BYTES } from "../
 import { isExhaustiveRequest } from "../gill/intent";
 import { shapeGillResultDetailed } from "../gill/shape";
 import type { GillDecisionMeta, GillShapingMeta, GillSkipReason } from "../gill/types";
+import { withheldGillDecision } from "../gill/withheld";
 import { formatGroupedDiagnosticMessages } from "../lsp/utils";
 import type { Theme } from "../modes/theme/theme";
 import { takeDiscoveryDeliveryCheck } from "../session/internal/artifact-discovery-grants";
@@ -1497,21 +1498,7 @@ function withheldSecretResult(result: AgentToolResult, reason: SecretMaskReason)
 		}
 		const originalGill = originalMeta.gill as unknown;
 		if (originalGill && typeof originalGill === "object") {
-			const gillRecord = originalGill as Record<string, unknown>;
-			if (gillRecord.reason === "redaction-failed" && gillRecord.outcome === "skipped") {
-				cleanMeta.gill = originalGill as OutputMeta["gill"];
-			} else {
-				cleanMeta.gill = {
-					version: 1,
-					enabled: gillRecord.enabled === false ? false : true,
-					stage: gillRecord.stage === "exhaustive" ? "exhaustive" : "shaping",
-					outcome: "skipped",
-					reason: "redaction-failed",
-					...(typeof gillRecord.sourceBytes === "number" ? { sourceBytes: gillRecord.sourceBytes } : {}),
-					tokensBefore: typeof gillRecord.tokensBefore === "number" ? gillRecord.tokensBefore : 0,
-					tokensAfter: typeof gillRecord.tokensAfter === "number" ? gillRecord.tokensAfter : 0,
-				} as OutputMeta["gill"];
-			}
+			cleanMeta.gill = withheldGillDecision(originalGill) as OutputMeta["gill"];
 		}
 	}
 	const nextDetails: Record<string, unknown> = {};

@@ -539,7 +539,8 @@ import {
 	resolveGillConfig,
 } from "../gill/config";
 import { buildGillCallContext } from "../gill/context";
-import type { GillCallContext } from "../gill/types";
+import type { GillCallContext, GillDecisionMeta } from "../gill/types";
+import { withheldGillDecision } from "../gill/withheld";
 import { assertDeepInterviewIntentManifest, matchesDeepInterviewIdentity } from "../gjc-runtime/deep-interview-state";
 import {
 	buildGjcRuntimeSessionEnv,
@@ -4279,15 +4280,18 @@ async function maskExecutionOutput<T extends { output: string; outputBytes: numb
 		artifactId: _artifactId,
 		artifactTruncatedBytes: _artifactTruncatedBytes,
 		artifactFailureDiagnostic: _artifactFailureDiagnostic,
+		gill,
 		...rest
 	} = result as T & {
 		shaping?: unknown;
 		artifactId?: unknown;
 		artifactTruncatedBytes?: unknown;
 		artifactFailureDiagnostic?: unknown;
+		gill?: GillDecisionMeta;
 	};
 	return {
 		...rest,
+		...(gill === undefined ? {} : { gill: withheldGillDecision(gill) }),
 		...(Object.hasOwn(rest, "displayOutputs") ? { displayOutputs: [] } : {}),
 		output: redacted.message,
 		truncated: false,

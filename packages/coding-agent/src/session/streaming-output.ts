@@ -3078,7 +3078,10 @@ export class OutputSink {
 			}
 			if (!this.#artifactFinalizationFailed && this.#artifactPath) {
 				const masked = this.#hasActiveSecretMasking();
-				if (masked && (this.#truncated || view?.omitted || this.#artifactTruncatedBytes > 0)) {
+				if (
+					masked &&
+					(this.#truncated || this.#columnDroppedBytes > 0 || view?.omitted || this.#artifactTruncatedBytes > 0)
+				) {
 					if (this.#prepareMaskedFileArtifact()) this.#createFileSink();
 				} else if (!masked && (view?.omitted || this.#artifactTruncatedBytes > 0)) {
 					this.#createFileSink();

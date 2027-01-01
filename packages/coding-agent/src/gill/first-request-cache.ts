@@ -27,9 +27,11 @@ export interface CachedGillFirstRequestPreview {
 	readonly policyHash: string;
 	readonly scope: string;
 	readonly content: string;
-	/** Preflight cancellation token: an aborted entry is never reusable/deduplicated. */
+	/** Preflight cancellation token; an aborted entry cannot be reused or deduplicated unless already delivered in the session branch. */
 	readonly signal?: AbortSignal;
 }
+
+export const GILL_FIRST_REQUEST_PREVIEW_CUSTOM_TYPE = "gill-first-request-preview";
 
 export interface ConsumeGillFirstRequestPreviewInput {
 	readonly toolSession: ToolSession;
@@ -38,6 +40,7 @@ export interface ConsumeGillFirstRequestPreviewInput {
 	readonly confinementRoot: string | undefined;
 	readonly sessionId: string | undefined;
 	readonly absolutePath: string;
+	readonly previewDelivered?: boolean;
 }
 
 export interface ConsumedGillFirstRequestPreview extends CachedGillFirstRequestPreview {
@@ -56,8 +59,9 @@ export function buildGillFirstRequestScope(
 	sessionId: string | undefined,
 	cwd: string,
 	confinementRoot: string | undefined,
-): string {
-	return JSON.stringify([sessionId ?? "session", cwd, confinementRoot ?? null]);
+): string | undefined {
+	if (!sessionId) return undefined;
+	return JSON.stringify([sessionId, cwd, confinementRoot ?? null]);
 }
 
 export function firstRequestPreviewCacheKey(scope: string, absolutePath: string): string {
@@ -206,11 +210,12 @@ export async function consumeGillFirstRequestPreview(
 	const config = resolveGillConfig(input.settings);
 	if (!config || !config.previewEnabled || !config.firstRequestPreviewEnabled) return undefined;
 	const scope = buildGillFirstRequestScope(input.sessionId, input.cwd, input.confinementRoot);
+	if (!scope) return undefined;
 	const key = firstRequestPreviewCacheKey(scope, input.absolutePath);
 	const cached = firstRequestPreviewCache.get(key);
 	if (!cached) return undefined;
 	firstRequestPreviewCache.delete(key);
-	if (cached.signal?.aborted) return undefined;
+	if (cached.signal?.aborted && input.previewDelivered !== true) return undefined;
 	const policyHash = await computeGillFirstRequestPolicyHash(
 		input.settings,
 		input.cwd,

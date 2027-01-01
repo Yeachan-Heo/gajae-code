@@ -31,7 +31,11 @@ import {
 	formatDeterministicLiteralResult,
 	GILL_DETERMINISTIC_MAX_SOURCE_BYTES,
 } from "../gill/deterministic";
-import { consumeGillFirstRequestPreview, renderGillFirstRequestDedupReceipt } from "../gill/first-request-cache";
+import {
+	consumeGillFirstRequestPreview,
+	GILL_FIRST_REQUEST_PREVIEW_CUSTOM_TYPE,
+	renderGillFirstRequestDedupReceipt,
+} from "../gill/first-request-cache";
 import { isEnumerativeRequest, isExhaustiveRequest, isVerificationRequest } from "../gill/intent";
 import {
 	buildExactLogPreview,
@@ -1797,6 +1801,23 @@ function transcriptionUnavailableReason(error: unknown): string {
 
 interface GillCurrentPromptContext {
 	__gjcCurrentPrompt?: string;
+}
+
+function hasDeliveredFirstRequestPreview(_toolContext?: AgentToolContext): boolean {
+	let branch: SessionEntry[] = [];
+	try {
+		branch = _toolContext?.sessionManager?.getBranch() ?? [];
+	} catch {
+		return false;
+	}
+	return branch.some(entry => {
+		if (entry.type === "custom_message") {
+			return (entry as { customType?: unknown }).customType === GILL_FIRST_REQUEST_PREVIEW_CUSTOM_TYPE;
+		}
+		if (entry.type !== "message" || !entry.message) return false;
+		const message = entry.message as { role?: unknown; customType?: unknown };
+		return message.role === "custom" && message.customType === GILL_FIRST_REQUEST_PREVIEW_CUSTOM_TYPE;
+	});
 }
 
 function gillBranchForCall(_toolContext?: AgentToolContext): SessionEntry[] {
@@ -3797,6 +3818,16 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 												return toolResult<ReadToolDetails>(details)
 													.text(outputText)
 													.sourcePath(absolutePath)
+													.gillDecision({
+														version: 1,
+														enabled: true,
+														outcome: "computed",
+														stage: "deterministic",
+														reason: "exact-literal",
+														sourceBytes: rawBytes.byteLength,
+														tokensBefore: estimateTextTokensHeuristic(sourceText),
+														tokensAfter: estimateTextTokensHeuristic(outputText),
+													})
 													.done();
 											}
 										}
@@ -3830,6 +3861,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 							confinementRoot,
 							sessionId: this.session.getSessionId?.() ?? undefined,
 							absolutePath,
+							previewDelivered: hasDeliveredFirstRequestPreview(_toolContext),
 						});
 						if (dedup) {
 							const receipt = renderGillFirstRequestDedupReceipt(absolutePath, dedup.version, dedup.policyHash);

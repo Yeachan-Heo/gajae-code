@@ -22,6 +22,7 @@ import {
 	buildGillFirstRequestScope,
 	computeGillFirstRequestPolicyHash,
 	fileVersionInsideCursor,
+	GILL_FIRST_REQUEST_PREVIEW_CUSTOM_TYPE,
 	getGillFirstRequestPreview,
 	resetGillFirstRequestPreviewCache,
 	runGillFirstRequestScoped,
@@ -30,9 +31,7 @@ import {
 import { isEnumerativeRequest, isExhaustiveRequest } from "./intent";
 import type { GillCallContext } from "./types";
 
-export { resetGillFirstRequestPreviewCache };
-
-export const GILL_FIRST_REQUEST_PREVIEW_CUSTOM_TYPE = "gill-first-request-preview";
+export { GILL_FIRST_REQUEST_PREVIEW_CUSTOM_TYPE, resetGillFirstRequestPreviewCache };
 
 const EDIT_REQUEST_PATTERN =
 	/\b(?:fix|edit|modify|change|update|patch|write|create|delete|remove|rename|move|refactor|implement|apply|replace|rewrite|append|truncate|chmod|commit|stage|install|upgrade|generate|build|delete|rm|mv|cp)\b|(?:고쳐|수정|편집|삭제|생성|변경|작성|고치)|(?:修正|編集|削除|変更|書き込|作成)/iu;
@@ -159,7 +158,9 @@ export function createGillFirstRequestPreviewContributor(
 			const confinementRoot = confined ? (input.toolSession.filesystemRoot ?? cwd) : undefined;
 			const confinement = confinementRoot ? WorkspaceConfinement.forRoot(confinementRoot) : undefined;
 			const sessionId = input.getSessionId?.() ?? input.toolSession.getSessionId?.() ?? undefined;
+			if (!sessionId) return undefined;
 			const scope = buildGillFirstRequestScope(sessionId, cwd, confinementRoot);
+			if (!scope) return undefined;
 			const policyHash = await computeGillFirstRequestPolicyHash(
 				input.settings,
 				cwd,

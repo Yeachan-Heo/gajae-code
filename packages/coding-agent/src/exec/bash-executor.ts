@@ -35,6 +35,7 @@ import { buildExhaustiveProjection } from "../gill/exhaustive";
 import { isExhaustiveRequest } from "../gill/intent";
 import { countGillSourceNewlines, shapeGillResultDetailed } from "../gill/shape";
 import type { GillCallContext, GillDecisionMeta, GillShapingMeta, GillSkipReason } from "../gill/types";
+import { withheldGillDecision } from "../gill/withheld";
 import {
 	activeOutputRedactionFailed,
 	activeOutputSecretSnapshot,
@@ -875,10 +876,12 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			artifactId: _artifactId,
 			artifactTruncatedBytes: _artifactTruncatedBytes,
 			artifactFailureDiagnostic: _artifactFailureDiagnostic,
+			gill,
 			...rest
 		} = result;
 		return {
 			...rest,
+			...(gill === undefined ? {} : { gill: withheldGillDecision(gill) }),
 			output: redacted.message,
 			truncated: false,
 			outputLines: 1,

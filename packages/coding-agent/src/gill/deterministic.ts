@@ -186,6 +186,12 @@ function literalFromQuotedMatch(match: RegExpExecArray): string | undefined {
 	return raw;
 }
 
+function unquotedLiteralEndsClause(after: string): boolean {
+	if (after.trim().length === 0) return true;
+	if (/^[\s]*[.,;:!?)\]}]/u.test(after)) return true;
+	return /^[\s]+(?:and|or|then|in|from|on|to)\b/iu.test(after);
+}
+
 function extractLiteral(requestText: string): string | undefined {
 	const sourcePaths = new Set(extractDeterministicSourcePaths(requestText));
 	// Prefer a literal explicitly introduced by a containing/matching/for phrase.
@@ -208,6 +214,8 @@ function extractLiteral(requestText: string): string | undefined {
 			if (cleaned !== undefined) return cleaned;
 		}
 		if (keyword[4] !== undefined) {
+			const after = requestText.slice((keyword.index ?? 0) + keyword[0].length);
+			if (!unquotedLiteralEndsClause(after)) return undefined;
 			const cleaned = normalizeUnquotedLiteral(keyword[4]);
 			if (cleaned !== undefined && !looksLikeSourcePath(cleaned) && !sourcePaths.has(cleaned)) return cleaned;
 		}

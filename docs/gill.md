@@ -43,8 +43,8 @@ marker remain readable by the exporter and artifact-reopen analysis. Historical
 measurements below retain the original Spotlight naming so older claims remain
 traceable.
 
-To turn Gill off, open `/settings` → **Tools** and disable **Gill
-Output Shaping**, or set `gill.enabled: false` in the global operator
+To turn Gill off, open `/settings` → **Tools** and disable **GJC Gill
+context optimization**, or set `gill.enabled: false` in the global operator
 config (`~/.gjc/agent/config.yml`, or under `$GJC_CODING_AGENT_DIR` when that
 override is set). Because this is a global/operator-only setting, project files
 and runtime overrides cannot turn it on or off for a project.
@@ -62,7 +62,7 @@ and runtime overrides cannot turn it on or off for a project.
 | `gill.decision.timeoutMs` | `10000` | Time cap for the fallback decision request (maximum `30000`). |
 | `gill.preview.enabled` | `true` | Exact reversible log preview on the first plain bare `.log` read when Gill is enabled (512 KiB, 10,000 lines and 120-record bounds). |
 | `gill.preview.notice.enabled` | `false` | Add the local completeness notice to successful exact previews only when preview plus notice remains shorter than today's output; omitted on lossy/full/exhaustive/enumerative/verification requests. |
-| `gill.preview.firstRequest.enabled` | `false` | Attach a versioned, masked, untrusted exact preview before the first model request when a read-only question explicitly names exactly one authorized `.log` file; uses the normal read checks/masking, skips explicit range/`:raw` selectors, and never prefetches unnamed paths. |
+| `gill.preview.firstRequest.enabled` | `false` | Attach a versioned, masked, untrusted exact preview before the first model request when a read-only question explicitly names exactly one authorized `.log` file; requires a session identity, uses the normal read checks/masking, skips explicit range/`:raw` selectors, and never prefetches unnamed paths. |
 | `gill.preview.lossy` | `false` | Experimental lossy high-variation log preview; never used for full, explicit-range or count requests. |
 | `gill.guards.enabled` | `true` | Narrowed Bash status guard; `false` restores the prior blanket status-line protection for ON-only ablation. Error/failure lines stay protected either way. |
 | `gill.exhaustive.enabled` | `true` | Exhaustive count/list requests bypass shaping and return an exact count plus a complete list or pageable original. `false` restores normal shaping for ablation. |
@@ -475,13 +475,16 @@ or count lines containing one literal, a bare `read` of that named file returns
 the exact computed count and the complete ordered matching rows directly,
 instead of a truncated receipt or preview. Matching is plain substring (never a
 regex), preserves numeric fields, duplicates, CRLF line endings and UTF-8 text,
-reports zero matches explicitly, and rejects empty literals. The source goes
+reports zero matches explicitly, rejects empty literals, and requires quoted or
+clause-terminated single-word unquoted literals. The source goes
 through the normal read authorization, masking, layout check and column-cap
 checks; sources over 4 MiB or 100,000 lines and results over the exhaustive
 inline budget fall back to the normal bounded read path. Any failure or
 redaction uncertainty also falls back to the normal read path. More than one
 named source, an implicit request, or a non-list/count request keeps the normal
-read behavior.
+read behavior. Local metadata records this route as `stage: "deterministic"`,
+`outcome: "computed"`, `reason: "exact-literal"` with source bytes and
+before/after token estimates.
 
 ## Exhaustive requests
 
@@ -548,7 +551,7 @@ reason (`disabled`, `too-small`, `too-large`, `no-match`, `all-protected`,
 `decode-mismatch`, `not-shorter`, `lossy-not-allowed-enumerative`,
 `lossy-empty`, `lossy-bytes-limit`, `lossy-invalid-utf8`, `lossy-lines-limit`,
 `lossy-records-limit`, `lossy-not-shorter`, `exact-reversible`,
-`lossy-high-variation`, `complete-list`, `pageable-original`), effective
+`lossy-high-variation`, `complete-list`, `pageable-original`, `exact-literal`), effective
 scorer/URL-configured
 proof fields, and decision-fallback diagnostics when available; it is never
 model-visible.

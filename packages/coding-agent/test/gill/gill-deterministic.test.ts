@@ -92,6 +92,19 @@ describe("deterministic literal list-all/count requests", () => {
 		expect(extractDeterministicLiteralRequest("List all lines in data/events.log containing it")).toBeUndefined();
 		expect(extractDeterministicLiteralRequest('List all lines in data/events.log containing ""')).toBeUndefined();
 		expect(
+			extractDeterministicLiteralRequest(
+				"List every line in data/events.log containing error code 500 and report the exact count",
+			),
+		).toBeUndefined();
+		expect(
+			extractDeterministicLiteralRequest("Count lines in data/events.log matching 500 internal errors."),
+		).toBeUndefined();
+		expect(
+			extractDeterministicLiteralRequest(
+				'List every line in data/events.log containing "error code 500" and count them',
+			),
+		).toEqual({ literal: "error code 500", wantsList: true, wantsCount: true });
+		expect(
 			extractDeterministicLiteralRequest('List all lines in data/events.log containing "  padded  " and count them'),
 		).toEqual({
 			literal: "  padded  ",
@@ -213,8 +226,14 @@ describe("read tool deterministic literal route", () => {
 			expect(rows).toEqual(
 				Array.from({ length: 10 }, (_, i) => `${20 * (i + 1)} EVENT_APPLY ordinal=${20 * (i + 1)} status=ok`),
 			);
-			// No bare log preview decision was emitted for this route.
-			expect((result.details as ReadToolDetails | undefined)?.meta?.gill).toBeUndefined();
+			// The exact lane records its own decision instead of a bare log preview.
+			const decision = (result.details as ReadToolDetails | undefined)?.meta?.gill;
+			expect(decision?.outcome).toBe("computed");
+			expect(decision?.stage).toBe("deterministic");
+			expect(decision?.reason).toBe("exact-literal");
+			expect(decision?.sourceBytes).toBeGreaterThan(0);
+			expect(decision?.tokensBefore).toBeGreaterThan(0);
+			expect(decision?.tokensAfter).toBeGreaterThan(0);
 		} finally {
 			await settings.close();
 		}
