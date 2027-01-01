@@ -315,7 +315,7 @@ import {
 } from "../async";
 import { AwaitedJobs } from "../async/awaited-jobs";
 import { asyncJobEndpointId as deriveAsyncJobEndpointId } from "../async/endpoint-id";
-import { formatAsyncResultForFollowUp } from "../async/result-formatting";
+import { buildFailedAsyncDeliveryText, prepareAsyncDeliveryText } from "../async/result-formatting";
 import { reset as resetCapabilities } from "../capability";
 import type { Rule } from "../capability/rule";
 import type { SourceMeta } from "../capability/types";
@@ -740,6 +740,7 @@ import { type AudioFileReference, audioMimeType, prepareAudio } from "../utils/a
 import { parseCommandArgs } from "../utils/command-args";
 import { type EditMode, resolveEditMode } from "../utils/edit-mode";
 import { extractFileMentions, generateFileMentionMessages } from "../utils/file-mentions";
+import { lexicalPathLocationsEqual, pathContainsPath } from "../utils/path-containment";
 import { generateSessionRecap, selectRecapModel } from "../utils/recap-generator";
 import { invalidateSessionTitleGeneration } from "../utils/session-title-generation";
 import * as titleGenerator from "../utils/title-generator";
@@ -1524,6 +1525,8 @@ export interface AgentSessionConfig {
 	skipIgnoreFiles?: boolean;
 	/** Called after a lazy first-turn scan publishes the resolved tree to the stable prompt builder. */
 	onWorkspaceTreeReady?: (tree: WorkspaceTree) => void | Promise<void>;
+	/** Drop the SDK's cwd-bound Task implementation after a committed move. */
+	invalidateTaskForMove?: (cwd: string) => void;
 	/** Rebuild the SSH tool from current capability discovery results. */
 	reloadSshTool?: () => Promise<AgentTool | null>;
 	requestedToolNames?: ReadonlySet<string>;
@@ -4078,6 +4081,11 @@ interface SendCustomMessageOptions {
 	onQueuedPromoted?: (promotion: { startsOwnRun?: boolean; removed?: boolean }) => void;
 }
 
+type PendingCwdMoveReservation = {
+	jobMove?: Disposable & { commit(): void };
+	taskPathMove?: Disposable & { commit(): void };
+};
+
 type CompactionCandidateFailureCategory =
 	| "auth"
 	| "auth_unavailable"
@@ -4190,6 +4198,13 @@ export class AgentSession {
 	#provisionalStreamingToolCallIds = new Set<string>();
 	readonly agent: Agent;
 	sessionManager: SessionManager;
+	#toolSessionManager: SessionManager;
+
+	/** @internal Cold forks install a provisional manager for MCP before tools may use it. */
+	get toolSessionManager(): SessionManager {
+		return this.#toolSessionManager;
+	}
+
 	readonly settings: Settings;
 	/** The confined shell's network reach; see {@link AgentSessionConfig.confineNetworkMode}. */
 	readonly #confineNetworkMode: ConfineNetworkMode | undefined;
@@ -5552,8 +5567,14 @@ export class AgentSession {
 					}
 				: undefined;
 			const allowArtifact = ownedCompletion === undefined || isOwnedCompletionEnvelopeAllowed(ownedCompletion);
-			void formatAsyncResultForFollowUp(this.sessionManager, disposition.text, allowArtifact)
-				.then(formattedResult => {
+			void prepareAsyncDeliveryText(
+				this.toolSessionManager,
+				this.#ownedAsyncJobManager,
+				job,
+				disposition.text,
+				allowArtifact,
+			)
+				.then(deliveryText => {
 					const manager = this.#ownedAsyncJobManager;
 					if (manager?.isDeliverySuppressed(job.id, job.generation)) {
 						manager.clearParkedDelivery(job.generation);
@@ -5573,7 +5594,7 @@ export class AgentSession {
 						this.yieldQueue.enqueue("async-result", {
 							jobId: disposition.receipt.jobId,
 							generation: disposition.receipt.jobGeneration,
-							result: `${formattedResult}\n\n${describeFoldReceipt(disposition.receipt)}`,
+							...deliveryText(`\n\n${describeFoldReceipt(disposition.receipt)}`),
 							job,
 							durationMs: undefined,
 							ownedCompletion,
@@ -5597,6 +5618,9 @@ export class AgentSession {
 	#unregisterResourceGc?: () => void;
 	#unregisterRuntimeStateFinalizer?: () => void;
 	#coordinatorRuntimeStateFileOverrideForTests: string | undefined = undefined;
+	readonly #bindMoveListeners: () => void;
+	#moveReservations = new Map<object, PendingCwdMoveReservation>();
+	#coordinatorRescopeMove?: object;
 	#unregisterBeforeMoveListener?: () => void;
 	#unregisterMoveAbortListener?: () => void;
 	#unregisterMovePublicationListener?: () => void;
@@ -5655,13 +5679,20 @@ export class AgentSession {
 	 */
 	readonly #ownedAsyncJobManager: AsyncJobManager | undefined;
 	// A switch may temporarily load a target while the predecessor's job finishes.
-	readonly #awaitedJobs = new AwaitedJobs(job => {
-		this.#awaitedOwners.set(job, {
-			manager: this.sessionManager,
-			id: this.sessionManager.getSessionId(),
-			file: this.sessionManager.getSessionFile(),
-		});
-	});
+	readonly #awaitedJobs = new AwaitedJobs(job => this.#currentAwaitedTranscript().jobs.add(job));
+	#currentAwaitedTranscript() {
+		const manager = this.toolSessionManager;
+		const id = manager.getSessionId();
+		const generation = manager.getSessionIdentityGeneration();
+		if (
+			this.#awaitedTranscript?.manager !== manager ||
+			this.#awaitedTranscript.id !== id ||
+			this.#awaitedTranscript.generation !== generation
+		) {
+			this.#awaitedTranscript = { manager, id, generation, jobs: new WeakSet() };
+		}
+		return this.#awaitedTranscript;
+	}
 	#activeHeldAwaitedTurn = false;
 	#deferHeldAwaitedResults = false;
 	#awaitedResultPending = false;
@@ -5669,17 +5700,20 @@ export class AgentSession {
 	/** In-process observers of awaited results entering the yield queue; one wrapper per subscription. */
 	readonly #queuedAwaitedResultListeners = new Set<{ listener: () => void }>();
 	#queuedAwaitedResultNoticeScheduled = false;
-	#awaitedOwners = new WeakMap<AsyncJob, { manager: SessionManager; id: string; file: string | undefined }>();
+	// Stop belongs to the enrolling transcript, not to the store used to publish its output.
+	#awaitedTranscript?: { manager: SessionManager; id: string; generation: number; jobs: WeakSet<AsyncJob> };
 	#queuedAwaitedToken = 0;
 	readonly #isQueuedAwaitedEntry = (entry: unknown): boolean => {
 		if (!entry || typeof entry !== "object") return false;
 		const job = (entry as { job?: AsyncJob }).job;
 		if (!job) return false;
-		const owner = this.#awaitedOwners.get(job);
+		const owner = this.#awaitedTranscript;
 		return (
 			owner?.manager === this.sessionManager &&
+			owner.jobs.has(job) &&
 			owner.id === this.sessionManager.getSessionId() &&
-			owner.file === this.sessionManager.getSessionFile()
+			!owner.manager.hasStagedTranscriptAdoption() &&
+			owner.generation === owner.manager.getSessionIdentityGeneration()
 		);
 	};
 	/** Awaited result batches taken out of the queue and not yet accepted or refused: a queue drop cannot reach them. */
@@ -8103,6 +8137,7 @@ export class AgentSession {
 		});
 		this.agent.bindRunCancellationDomainBridge(this.#runCancellationDomains, this.#agentSessionClaimKey);
 		this.sessionManager = config.sessionManager;
+		this.#toolSessionManager = config.sessionManager;
 		this.sessionManager.bindAgentSession();
 		this.#installPersistErrorObserver();
 		this.#confineNetworkMode = config.confineNetworkMode;
@@ -8149,131 +8184,204 @@ export class AgentSession {
 				cwd: () => this.sessionManager.getCwd(),
 			});
 		}
-		this.#registerRuntimeStateFinalizer();
-		this.#unregisterBeforeMoveListener = this.sessionManager.registerBeforeMoveListener(async move => {
-			// The coordinator move does not relocate the cwd-scoped Ultragoal tree.
-			const goal = this.#goalModeState?.goal;
-			if (
-				(goal?.provenance?.source === "ultragoal" && goal.status !== "complete" && goal.status !== "dropped") ||
-				(await this.#goalContinuationHeld()) ||
-				(await hasUnfinishedUltragoalState(move.previousCwd, this.sessionManager.getSessionId())) ||
-				(await stoppedHistoryFenceExists(move.previousCwd, this.sessionManager.getSessionId()))
-			) {
-				throw new Error(
-					"Refusing to rescope: unfinished Ultragoal, stopped-history, or held goal state belongs to this workspace.",
-				);
-			}
-			const admittedBeforeBarrier = this.#beginCoordinatorRescopeBarrier();
-			await Promise.allSettled([
-				...admittedBeforeBarrier.eventHandlers,
-				...admittedBeforeBarrier.releasedBarrierPersists,
-			]);
-			this.#bindPendingAgentEndToRescopeBarrier();
-			await this.#drainUnbarrieredCoordinatorPersists();
-			this.#advanceCoordinatorPersistGeneration();
-			const moveId = crypto.randomUUID();
-			this.#coordinatorRescopeMoveId = moveId;
-			await prepareCoordinatorRuntimeStateRescope({
-				moveId,
-				sessionId: this.sessionId,
-				previousCwd: move.previousCwd,
-				newCwd: move.newCwd,
-				previousCwdIdentity: move.previousCwdIdentity,
-				newCwdIdentity: move.newCwdIdentity,
-				previousSessionFile: move.previousSessionFile ?? null,
-				newSessionFile: move.newSessionFile ?? null,
-				// The rescope family must decide pin-vs-derived from the marker THIS session
-				// owns, never from the ambient pin (#5473).
-				stateFile: this.#runtimeStateMarkerFile({ sessionId: this.sessionId, cwd: move.previousCwd }),
-			});
-		});
-		this.#unregisterMoveAbortListener = this.sessionManager.registerMoveAbortListener(async move => {
-			const moveId = this.#coordinatorRescopeMoveId;
-			try {
-				if (moveId && !move.preserveRecoveryJournal) {
-					await clearCoordinatorRuntimeStateRescope(
-						{
-							sessionId: this.sessionId,
-							cwd: move.newCwd,
-							sessionFile: move.newSessionFile ?? null,
-							stateFile: this.#runtimeStateMarkerFile({ sessionId: this.sessionId, cwd: move.newCwd }),
-						},
-						moveId,
-						move.previousCwd,
+		const invalidateTaskForMove = config.invalidateTaskForMove;
+		this.#bindMoveListeners = () => {
+			const moveIdentity = (move: {
+				previousCwd: string;
+				newCwd: string;
+				previousSessionFile: string | undefined;
+				newSessionFile: string | undefined;
+			}) => {
+				const sessionId = this.sessionManager.getSessionId();
+				const sessionFileMoves =
+					move.previousSessionFile !== undefined &&
+					(move.newSessionFile === undefined ||
+						!lexicalPathLocationsEqual(move.previousSessionFile, move.newSessionFile));
+				const managedDestination = this.sessionManager.isManagedDestination();
+				// Path-backed Tasks move with the session's artifact tree. Derive that
+				// tree from the previous transcript path even while an adopted
+				// ArtifactManager hides getArtifactsDir(). A managed session keeps its
+				// normal managed-store Tasks pathless, but an adopted path store
+				// physically inside the moving tree (possibly through an alias) must be
+				// fenced too; external stores stay untouched.
+				const taskPathStores: string[] = [];
+				let taskOwnerTranscriptFile: string | undefined;
+				if (sessionFileMoves && move.previousSessionFile) {
+					const oldArtifactDir = path.resolve(move.previousSessionFile.slice(0, -6));
+					taskPathStores.push(oldArtifactDir);
+					if (managedDestination) {
+						if (this.sessionManager.getArtifactsDir() === null) {
+							const manager = this.sessionManager.getArtifactManager();
+							if (manager && manager.getManagedStore() === undefined) {
+								const adoptedDir = path.resolve(manager.dir);
+								if (pathContainsPath(oldArtifactDir, adoptedDir)) taskPathStores.push(adoptedDir);
+							}
+						}
+					} else {
+						taskOwnerTranscriptFile = path.resolve(move.previousSessionFile);
+					}
+				}
+				return {
+					previousEndpointId: this.#asyncJobEndpointId(sessionId, move.previousSessionFile),
+					nextEndpointId: this.#asyncJobEndpointId(sessionId, move.newSessionFile),
+					taskPathStores,
+					taskOwnerTranscriptFile,
+				};
+			};
+
+			const takeMoveReservation = (move: object): PendingCwdMoveReservation | undefined => {
+				const reservation = this.#moveReservations.get(move);
+				this.#moveReservations.delete(move);
+				return reservation;
+			};
+			this.#unregisterBeforeMoveListener?.();
+			this.#unregisterMoveAbortListener?.();
+			this.#unregisterMovePublicationListener?.();
+			this.#unregisterAfterMoveListener?.();
+			this.#registerRuntimeStateFinalizer();
+			this.#unregisterBeforeMoveListener = this.sessionManager.registerBeforeMoveListener(async move => {
+				// The coordinator move does not relocate the cwd-scoped Ultragoal tree.
+				const goal = this.#goalModeState?.goal;
+				if (
+					(goal?.provenance?.source === "ultragoal" && goal.status !== "complete" && goal.status !== "dropped") ||
+					(await this.#goalContinuationHeld()) ||
+					(await hasUnfinishedUltragoalState(move.previousCwd, this.sessionManager.getSessionId())) ||
+					(await stoppedHistoryFenceExists(move.previousCwd, this.sessionManager.getSessionId()))
+				) {
+					throw new Error(
+						"Refusing to rescope: unfinished Ultragoal, stopped-history, or held goal state belongs to this workspace.",
 					);
 				}
-			} finally {
-				this.#coordinatorRescopeMoveId = undefined;
-				this.#endCoordinatorRescopeBarrier();
-			}
-		});
-		this.#unregisterMovePublicationListener = this.sessionManager.registerMovePublicationListener(async move => {
-			const moveId = this.#coordinatorRescopeMoveId;
-			if (!moveId) throw new Error("Coordinator rescope publication has no prepared move identity.");
-			await markCoordinatorRuntimeStateRescopePublishing(
-				{
+				const identity = moveIdentity(move);
+				const admittedBeforeBarrier = this.#beginCoordinatorRescopeBarrier();
+				this.#coordinatorRescopeMove = move;
+				// Only a session that owns the manager may relocate its endpoint. A
+				// child borrowing inheritedAsyncJobManager must not move the parent's
+				// endpoint, but its own path-backed Task store still needs the move
+				// fence and commit-time resume revocation.
+				const endpointJobs = this.#disposeAsyncJobManager ? this.#ownedAsyncJobManager : undefined;
+				const taskJobs = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
+				const [primaryTaskPathStore, ...additionalTaskPathStores] = identity.taskPathStores;
+				const taskPathMove = primaryTaskPathStore
+					? taskJobs?.prepareTaskPathMove(primaryTaskPathStore, {
+							...(identity.taskOwnerTranscriptFile
+								? { ownerTranscriptFile: identity.taskOwnerTranscriptFile }
+								: {}),
+							...(additionalTaskPathStores.length > 0 ? { additionalTaskPathStores } : {}),
+						})
+					: undefined;
+				let jobMove: (Disposable & { commit(): void }) | undefined;
+				try {
+					jobMove = endpointJobs?.prepareEndpointMove(identity.previousEndpointId, identity.nextEndpointId);
+				} catch (error) {
+					taskPathMove?.[Symbol.dispose]();
+					throw error;
+				}
+				this.#moveReservations.set(move, { jobMove, taskPathMove });
+				await Promise.allSettled([
+					...admittedBeforeBarrier.eventHandlers,
+					...admittedBeforeBarrier.releasedBarrierPersists,
+				]);
+				this.#bindPendingAgentEndToRescopeBarrier();
+				await this.#drainUnbarrieredCoordinatorPersists();
+				this.#advanceCoordinatorPersistGeneration();
+				const moveId = crypto.randomUUID();
+				this.#coordinatorRescopeMoveId = moveId;
+				await prepareCoordinatorRuntimeStateRescope({
+					moveId,
 					sessionId: this.sessionId,
-					cwd: move.newCwd,
-					sessionFile: move.newSessionFile ?? null,
-					stateFile: this.#runtimeStateMarkerFile({ sessionId: this.sessionId, cwd: move.newCwd }),
-				},
-				move.previousCwd,
-				moveId,
-			);
-		});
-		// Every committed rescope (`move_session`, `/move`, SDK/ACP `session.cwd.move`) funnels
-		// through SessionManager.moveTo, so one after-move listener covers all surfaces: it
-		// relocates the coordinator-shared runtime state to the new cwd (otherwise the identity
-		// fence refuses every later persist) and rebinds the postmortem finalizer, which
-		// otherwise keeps writing terminal state to the launch root's cwd/session file.
-		this.#unregisterAfterMoveListener = this.sessionManager.registerAfterMoveListener(async move => {
-			try {
-				await relocateRestartCleanupPointer({
 					previousCwd: move.previousCwd,
 					newCwd: move.newCwd,
-					sessionId: this.sessionId,
-					agentDir: this.getSessionAgentDir(),
-					previousSessionFile: move.previousSessionFile,
-					nextSessionFile: this.sessionManager.getSessionFile() ?? undefined,
+					previousCwdIdentity: move.previousCwdIdentity,
+					newCwdIdentity: move.newCwdIdentity,
+					previousSessionFile: move.previousSessionFile ?? null,
+					newSessionFile: move.newSessionFile ?? null,
+					// The rescope family must decide pin-vs-derived from the marker THIS session
+					// owns, never from the ambient pin (#5473).
+					stateFile: this.#runtimeStateMarkerFile({ sessionId: this.sessionId, cwd: move.previousCwd }),
 				});
-			} catch (error) {
-				logger.warn("Failed to relocate restart cleanup authority after session move", {
-					error: error instanceof Error ? error.message : String(error),
-				});
-			}
-			try {
-				// A move can promote an explicit --session-dir destination to managed
-				// storage without changing the session id. Its local root changes from
-				// artifacts/local to scratch, so complete migration before releasing
-				// the rescope barrier or allowing the next prompt's sync resolver.
-				await initializeLocalRoot(this.#localProtocolOptions());
-				const relocated = await relocateCoordinatorRuntimeStateForRescope(
-					{
-						sessionId: this.sessionId,
-						cwd: move.newCwd,
-						sessionFile: this.sessionManager.getSessionFile() ?? null,
-						previousSessionFile: move.previousSessionFile ?? null,
-						stateFile: this.#runtimeStateMarkerFile({ sessionId: this.sessionId, cwd: move.newCwd }),
-					},
-					move.previousCwd,
-				);
-				if (!relocated) throw new Error("Coordinator runtime state rescope was refused.");
-				await clearCoordinatorRuntimeStateRescope(
-					{
-						sessionId: this.sessionId,
-						cwd: move.newCwd,
-						sessionFile: this.sessionManager.getSessionFile() ?? null,
-						stateFile: this.#runtimeStateMarkerFile({ sessionId: this.sessionId, cwd: move.newCwd }),
-					},
-					this.#coordinatorRescopeMoveId,
-					move.previousCwd,
-				);
-			} catch (error) {
-				// Publication has already committed, so the move-abort listener cannot
-				// recover this state. Retry coordinator relocation independently of the
-				// failed local-root gate so later persists cannot remain behind a barrier
-				// that no longer has a rollback path.
+			});
+			this.#unregisterMoveAbortListener = this.sessionManager.registerMoveAbortListener(async move => {
+				// A rejected inner move may abort while an outer move still owns its
+				// reservations and barrier; release only the move matching this attempt.
+				const reservation = takeMoveReservation(move);
+				reservation?.jobMove?.[Symbol.dispose]();
+				reservation?.taskPathMove?.[Symbol.dispose]();
+				const ownsCoordinator = this.#coordinatorRescopeMove === move;
+				const moveId = ownsCoordinator ? this.#coordinatorRescopeMoveId : undefined;
 				try {
+					if (moveId && !move.preserveRecoveryJournal) {
+						await clearCoordinatorRuntimeStateRescope(
+							{
+								sessionId: this.sessionId,
+								cwd: move.newCwd,
+								sessionFile: move.newSessionFile ?? null,
+								stateFile: this.#runtimeStateMarkerFile({ sessionId: this.sessionId, cwd: move.newCwd }),
+							},
+							moveId,
+							move.previousCwd,
+						);
+					}
+				} finally {
+					if (ownsCoordinator) {
+						this.#coordinatorRescopeMove = undefined;
+						this.#coordinatorRescopeMoveId = undefined;
+						this.#endCoordinatorRescopeBarrier();
+					}
+				}
+			});
+			this.#unregisterMovePublicationListener = this.sessionManager.registerMovePublicationListener(async move => {
+				const moveId = this.#coordinatorRescopeMove === move ? this.#coordinatorRescopeMoveId : undefined;
+				if (!moveId) throw new Error("Coordinator rescope publication has no prepared move identity.");
+				await markCoordinatorRuntimeStateRescopePublishing(
+					{
+						sessionId: this.sessionId,
+						cwd: move.newCwd,
+						sessionFile: move.newSessionFile ?? null,
+						stateFile: this.#runtimeStateMarkerFile({ sessionId: this.sessionId, cwd: move.newCwd }),
+					},
+					move.previousCwd,
+					moveId,
+				);
+			});
+			// Every committed rescope (`move_session`, `/move`, SDK/ACP `session.cwd.move`) funnels
+			// through SessionManager.moveTo, so one after-move listener covers all surfaces: it
+			// relocates the coordinator-shared runtime state to the new cwd (otherwise the identity
+			// fence refuses every later persist) and rebinds the postmortem finalizer, which
+			// otherwise keeps writing terminal state to the launch root's cwd/session file.
+			this.#unregisterAfterMoveListener = this.sessionManager.registerAfterMoveListener(async move => {
+				const reservation = takeMoveReservation(move);
+				if (reservation) {
+					{
+						using jobMove = reservation.jobMove;
+						jobMove?.commit();
+					}
+					{
+						using taskPathMove = reservation.taskPathMove;
+						taskPathMove?.commit();
+					}
+				}
+				invalidateTaskForMove?.(move.newCwd);
+				try {
+					await relocateRestartCleanupPointer({
+						previousCwd: move.previousCwd,
+						newCwd: move.newCwd,
+						sessionId: this.sessionId,
+						agentDir: this.getSessionAgentDir(),
+						previousSessionFile: move.previousSessionFile,
+						nextSessionFile: this.sessionManager.getSessionFile() ?? undefined,
+					});
+				} catch (error) {
+					logger.warn("Failed to relocate restart cleanup authority after session move", {
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+				try {
+					// A move can promote an explicit --session-dir destination to managed
+					// storage without changing the session id. Its local root changes from
+					// artifacts/local to scratch, so complete migration before releasing
+					// the rescope barrier or allowing the next prompt's sync resolver.
+					await initializeLocalRoot(this.#localProtocolOptions());
 					const relocated = await relocateCoordinatorRuntimeStateForRescope(
 						{
 							sessionId: this.sessionId,
@@ -8284,7 +8392,7 @@ export class AgentSession {
 						},
 						move.previousCwd,
 					);
-					if (!relocated) throw new Error("Coordinator runtime state rescope recovery was refused.");
+					if (!relocated) throw new Error("Coordinator runtime state rescope was refused.");
 					await clearCoordinatorRuntimeStateRescope(
 						{
 							sessionId: this.sessionId,
@@ -8295,20 +8403,50 @@ export class AgentSession {
 						this.#coordinatorRescopeMoveId,
 						move.previousCwd,
 					);
-				} catch (recoveryError) {
-					logger.error("Failed to recover coordinator runtime state after committed session move", {
-						cwd: move.newCwd,
-						error: String(error),
-						recoveryError: String(recoveryError),
-					});
+				} catch (error) {
+					// Publication has already committed, so the move-abort listener cannot
+					// recover this state. Retry coordinator relocation independently of the
+					// failed local-root gate so later persists cannot remain behind a barrier
+					// that no longer has a rollback path.
+					try {
+						const relocated = await relocateCoordinatorRuntimeStateForRescope(
+							{
+								sessionId: this.sessionId,
+								cwd: move.newCwd,
+								sessionFile: this.sessionManager.getSessionFile() ?? null,
+								previousSessionFile: move.previousSessionFile ?? null,
+								stateFile: this.#runtimeStateMarkerFile({ sessionId: this.sessionId, cwd: move.newCwd }),
+							},
+							move.previousCwd,
+						);
+						if (!relocated) throw new Error("Coordinator runtime state rescope recovery was refused.");
+						await clearCoordinatorRuntimeStateRescope(
+							{
+								sessionId: this.sessionId,
+								cwd: move.newCwd,
+								sessionFile: this.sessionManager.getSessionFile() ?? null,
+								stateFile: this.#runtimeStateMarkerFile({ sessionId: this.sessionId, cwd: move.newCwd }),
+							},
+							this.#coordinatorRescopeMoveId,
+							move.previousCwd,
+						);
+					} catch (recoveryError) {
+						logger.error("Failed to recover coordinator runtime state after committed session move", {
+							cwd: move.newCwd,
+							error: String(error),
+							recoveryError: String(recoveryError),
+						});
+					}
+					throw error;
+				} finally {
+					this.#registerRuntimeStateFinalizer();
+					this.#coordinatorRescopeMove = undefined;
+					this.#coordinatorRescopeMoveId = undefined;
+					this.#endCoordinatorRescopeBarrier();
 				}
-				throw error;
-			} finally {
-				this.#registerRuntimeStateFinalizer();
-				this.#coordinatorRescopeMoveId = undefined;
-				this.#endCoordinatorRescopeBarrier();
-			}
-		});
+			});
+		};
+		this.#bindMoveListeners();
 		// Power assertions are taken per turn (see #beginInFlight); nothing acquired here.
 		this.#evalKernelOwnerId = config.evalKernelOwnerId ?? `agent-session:${Snowflake.next()}`;
 		this.#recoveryHydrationContext = config.recoveryHydrationContext;
@@ -10339,7 +10477,7 @@ export class AgentSession {
 		// and its parked ingress at adoption, even for sessions without an agent id.
 		this.#awaitedJobs.clear();
 		// Old rows can survive until asynchronous handoff cleanup finishes.
-		this.#awaitedOwners = new WeakMap();
+		this.#awaitedTranscript = undefined;
 		this.#awaitedResultGeneration++;
 		this.#awaitedResultPending = false;
 		this.#deferHeldAwaitedResults = false;
@@ -10387,13 +10525,25 @@ export class AgentSession {
 				jobs.map(async job => {
 					const registration = lookupOwnedRegistration(job.id, job.generation, endpointId);
 					const outcome = `Job ${job.id}: ${job.status}\n${job.errorText ?? job.resultText ?? "(no output)"}`;
-					let result: string;
+					const ownedCompletion = registration
+						? {
+								lineageIdHash: registration.lineageIdHash,
+								promptAttemptEpoch: registration.promptAttemptEpoch,
+								registration,
+							}
+						: undefined;
+					let deliveryText: () => { result: string; preview?: string };
 					try {
-						result = await formatAsyncResultForFollowUp(this.sessionManager, outcome);
+						deliveryText = await prepareAsyncDeliveryText(
+							this.toolSessionManager,
+							this.#ownedAsyncJobManager,
+							job,
+							outcome,
+							!ownedCompletion || isOwnedCompletionEnvelopeAllowed(ownedCompletion),
+						);
 					} catch (error) {
 						const reason = truncateHeadBytes(operatorErrorMessage(error), 1024).text;
-						const bounded = truncateHeadBytes(outcome, fallbackBytes);
-						result = `${bounded.text}${bounded.bytes < Buffer.byteLength(outcome) ? "\n[Outcome truncated because artifact formatting failed.]" : ""}\nOutcome formatting failed for ${job.id}: ${reason}`;
+						deliveryText = () => buildFailedAsyncDeliveryText(job, outcome, reason, fallbackBytes);
 						if (isCurrent() && !this.#isDisposed)
 							this.emitNotice(
 								"warning",
@@ -10405,16 +10555,8 @@ export class AgentSession {
 						jobId: job.id,
 						generation: job.generation,
 						job,
-						result,
-						...(registration
-							? {
-									ownedCompletion: {
-										lineageIdHash: registration.lineageIdHash,
-										promptAttemptEpoch: registration.promptAttemptEpoch,
-										registration,
-									},
-								}
-							: {}),
+						deliveryText,
+						...(ownedCompletion ? { ownedCompletion } : {}),
 					};
 				}),
 			);
@@ -10422,9 +10564,9 @@ export class AgentSession {
 			this.#awaitedResultGeneration++;
 			this.#queuedAwaitedToken++;
 			this.#awaitedResultPending = true;
-			for (const entry of entries) {
+			for (const { deliveryText, ...entry } of entries) {
 				this.#ownedAsyncJobManager?.retainDeliveryClaim(entry.job);
-				this.yieldQueue.enqueue("async-result", entry);
+				this.yieldQueue.enqueue("async-result", { ...entry, ...deliveryText() });
 			}
 		});
 		if (delivered) this.yieldQueue.rearmIdle();
@@ -14981,6 +15123,7 @@ export class AgentSession {
 					const callSignal = signal
 						? AbortSignal.any([signal, scope.abortController.signal])
 						: scope.abortController.signal;
+					const assertOwner = this.#captureDispatchOwner();
 					const claimed = await this.#ttsrBeforeNestedToolCall(target, scope, callName, args, callSignal);
 					try {
 						// Dispatch fence, immediately before the call with no await between:
@@ -14989,6 +15132,7 @@ export class AgentSession {
 						// parked further in.
 						this.#assertNestedToolScopeActive(scope);
 						if (callSignal.aborted) throw new ToolAbortError();
+						assertOwner();
 					} catch (error) {
 						// This call never dispatched, so its claims have no result to fold into.
 						// Once dispatched, the parent result and cancellation paths own settlement.
@@ -16489,6 +16633,38 @@ export class AgentSession {
 		return deriveAsyncJobEndpointId(this.#asyncJobProviderSessionId, sessionId, sessionFile);
 	}
 
+	#captureJobArtifactRollback(): (rekeyed: boolean, restoredEphemeral?: boolean) => void {
+		// Share even an empty enrollment set with first registrations made while
+		// the switch awaits I/O. Capture the job scope before the same snapshot.
+		const owner = this.#currentAwaitedTranscript();
+		const file = owner.manager.getSessionFile();
+		const memoryStore = file === undefined ? owner.manager.getArtifactManager() : undefined;
+		const endpoint = this.#asyncJobEndpointId(owner.id, file);
+		const jobs = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
+		const restore =
+			jobs && AsyncJobManager.forEndpoint(endpoint) === jobs
+				? jobs.captureArtifactScopeRollback(endpoint)
+				: undefined;
+		return (rekeyed, restoredEphemeral) => {
+			if (
+				owner.manager !== this.sessionManager ||
+				owner.manager.getSessionId() !== owner.id ||
+				owner.manager.getSessionFile() !== file
+			)
+				return;
+			// An empty store can remain empty or be initialized for the first
+			// time before handoff detaches it. Never replace an established root.
+			if (
+				file !== undefined ||
+				memoryStore === owner.manager.getArtifactManager() ||
+				(memoryStore === null && restoredEphemeral)
+			)
+				restore?.(rekeyed);
+			owner.generation = owner.manager.getSessionIdentityGeneration();
+			this.#awaitedTranscript = owner;
+		};
+	}
+
 	#assertJobManagerEndpointAdmission(successorSessionId: string, successorSessionFile: string | undefined): void {
 		const successorEndpointId = this.#asyncJobEndpointId(successorSessionId, successorSessionFile);
 		const ownManager = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
@@ -16941,6 +17117,11 @@ export class AgentSession {
 		this.#unregisterRuntimeStateFinalizer = undefined;
 		this.#unregisterBeforeMoveListener?.();
 		this.#unregisterBeforeMoveListener = undefined;
+		for (const reservation of this.#moveReservations.values()) {
+			reservation.jobMove?.[Symbol.dispose]();
+			reservation.taskPathMove?.[Symbol.dispose]();
+		}
+		this.#moveReservations.clear();
 		this.#unregisterMoveAbortListener?.();
 		this.#unregisterMoveAbortListener = undefined;
 		this.#unregisterMovePublicationListener?.();
@@ -19185,6 +19366,36 @@ export class AgentSession {
 		}
 	}
 
+	/**
+	 * Admission can wait across a fork, artifact adoption/release, or cwd move.
+	 * A store change rotates the artifact owner token, and any committed cwd move
+	 * changes the cwd generation; both retire work admitted before the wait.
+	 */
+	#captureDispatchOwner(): () => void {
+		const owner = this.#toolSessionManager;
+		const generation = owner.getSessionIdentityGeneration();
+		const artifactOwnerToken = owner.getArtifactOwnerToken();
+		const cwdGeneration = owner.getCwdGeneration();
+		// Policy and permission callbacks may consult the public manager. Never
+		// admit work while it points at a provisional cold-fork candidate.
+		if (owner !== this.sessionManager || owner.hasStagedTranscriptAdoption())
+			throw new ToolError("Tool session owner changed");
+		if (owner.requiresMoveRecovery()) throw new ToolError("session_move_recovery_required");
+		return () => {
+			if (
+				owner !== this.sessionManager ||
+				owner !== this.#toolSessionManager ||
+				owner.hasStagedTranscriptAdoption() ||
+				generation !== owner.getSessionIdentityGeneration() ||
+				artifactOwnerToken !== owner.getArtifactOwnerToken() ||
+				cwdGeneration !== owner.getCwdGeneration()
+			) {
+				throw new ToolError("Tool session owner changed");
+			}
+			if (owner.requiresMoveRecovery()) throw new ToolError("session_move_recovery_required");
+		};
+	}
+
 	/** Wrap guarded tools so SDK permission modes remain fail-closed without a reverse provider. */
 	#wrapToolForAcpPermission<T extends AgentTool>(tool: T): T {
 		if (!PERMISSION_REQUIRED_TOOLS.has(tool.name)) return tool;
@@ -19259,6 +19470,7 @@ export class AgentSession {
 					type PermissionRaceResult =
 						| { kind: "permission"; outcome: ClientBridgePermissionOutcome }
 						| { kind: "aborted" };
+					const assertOwner = this.#captureDispatchOwner();
 					const permissionSignals = [this.#permissionEpoch.signal];
 					if (signal) permissionSignals.push(signal);
 					if (inheritedEpoch) permissionSignals.push(inheritedEpoch);
@@ -19297,6 +19509,7 @@ export class AgentSession {
 					if (outcome.outcome === "cancelled") {
 						throw new ToolAbortError("Permission request cancelled");
 					}
+					assertOwner();
 					const selectedOption = PERMISSION_OPTIONS_BY_ID.get(outcome.optionId);
 					if (!selectedOption) {
 						throw new ToolError(`Tool permission response used unknown option ID: ${outcome.optionId}`);
@@ -19316,7 +19529,6 @@ export class AgentSession {
 		}) as T;
 	}
 	#wrapToolForCwdTransitionFence<T extends AgentTool>(tool: T): T {
-		if (tool.name === "move_session") return tool;
 		return new Proxy(tool, {
 			get: (target, prop) => {
 				if (prop !== "execute") return Reflect.get(target, prop, target);
@@ -19327,9 +19539,15 @@ export class AgentSession {
 					onUpdate: never,
 					ctx: never,
 				) => {
-					return await this.sessionManager.runWithCwdReadLease(async () => {
+					const assertOwner = this.#captureDispatchOwner();
+					// The move itself owns the write lease, but must pass the same
+					// recovery and session admission checks before rescoping anything.
+					if (target.name === "move_session")
+						return target.execute(toolCallId, args as never, signal, onUpdate, ctx);
+					return await this.#toolSessionManager.runWithCwdReadLease(async () => {
 						// Lease admission can wait for a writer; fence before the target starts.
 						if (signal?.aborted) throw new ToolAbortError();
+						assertOwner();
 						const admittedGeneration = this.sessionManager.getCwdGeneration();
 						const result = await target.execute(toolCallId, args as never, signal, onUpdate, ctx);
 						// The lease keeps writers out for the whole execution, so this can
@@ -19387,16 +19605,18 @@ export class AgentSession {
 					onUpdate: never,
 					ctx: never,
 				) => {
+					const assertOwner = this.#captureDispatchOwner();
+					const owner = this.#toolSessionManager;
 					if (target.name === "debug") {
 						await assertDebugExecutionMutationAllowed({
-							cwd: this.sessionManager.getCwd(),
-							sessionId: this.sessionManager.getSessionId(),
+							cwd: owner.getCwd(),
+							sessionId: owner.getSessionId(),
 							args,
 						});
 					} else {
 						await assertWorkflowMutationAllowed({
-							cwd: this.sessionManager.getCwd(),
-							sessionId: this.sessionManager.getSessionId(),
+							cwd: owner.getCwd(),
+							sessionId: owner.getSessionId(),
 							tool: target,
 							args,
 						});
@@ -19405,6 +19625,7 @@ export class AgentSession {
 					// Permission-required tools let the permission wrapper report its own
 					// cancellation reason just inside this guard.
 					if (signal?.aborted && !PERMISSION_REQUIRED_TOOLS.has(target.name)) throw new ToolAbortError();
+					assertOwner();
 					return await target.execute(toolCallId, args as never, signal, onUpdate, ctx);
 				};
 			},
@@ -20075,7 +20296,7 @@ export class AgentSession {
 		}
 
 		const getCustomToolContext = (): CustomToolContext => ({
-			sessionManager: createReadonlySessionManager(this.sessionManager),
+			sessionManager: createReadonlySessionManager(this.#toolSessionManager),
 			modelRegistry: this.#modelRegistry,
 			settings: createCustomToolSettings(this.settings, role => this.#effectiveModelRoleValue(role)),
 			credentialSessionId: this.credentialSessionId,
@@ -20374,7 +20595,7 @@ export class AgentSession {
 
 	#getCustomToolContext(): CustomToolContext {
 		return {
-			sessionManager: createReadonlySessionManager(this.sessionManager),
+			sessionManager: createReadonlySessionManager(this.#toolSessionManager),
 			modelRegistry: this.#modelRegistry,
 			settings: createCustomToolSettings(this.settings, role => this.#effectiveModelRoleValue(role)),
 			credentialSessionId: this.credentialSessionId,
@@ -30429,6 +30650,16 @@ export class AgentSession {
 		});
 	}
 
+	#assertHostStoreForkSupported(manager: SessionManager, sessionFile: string | undefined): void {
+		if (sessionFile === undefined || manager.getHostSessionStorage() === undefined) return;
+		// A host-supplied store cannot inherit a cold fork: the bounded path reads a
+		// local FileSessionStorage candidate, while the eager path cannot materialize a
+		// transcript once automatic cold retirement activates (its size bound is lower
+		// than the auto threshold). Decide before settlement can touch the prompt, queue
+		// or bridge: an admitted append during settlement must not turn this into a late refusal.
+		throw new Error("A host-supplied session store supports create and resume, not fork.");
+	}
+
 	/**
 	 * Fork the current session, creating a new session file with the exact same state.
 	 * Copies all entries and artifacts to the new session.
@@ -30436,10 +30667,15 @@ export class AgentSession {
 	 * @returns true if completed, false if cancelled by hook or not persisting
 	 */
 	async fork(): Promise<boolean> {
+		// Refuse a host-supplied store before the transition mutates queued work,
+		// disconnects the agent, or aborts an active prompt. The decision cannot wait
+		// for settlement: an append admitted during settlement can activate cold retirement.
+		this.#assertHostStoreForkSupported(this.sessionManager, this.sessionFile);
 		// Fork replaces session identity/file and publishes session_switch; serialize
 		// it with handoff and the other transitions via the shared lease.
 		this.#beginSessionTransition("fork");
 		try {
+			using _sourceCwd = this.sessionManager.reserveCwdForFork();
 			const previousSessionFile = this.sessionFile;
 			const previousWorkflowGateSessionId = this.sessionId;
 			const previousSessionIdentity = this.sessionManager.getSessionId();
@@ -30489,9 +30725,12 @@ export class AgentSession {
 					undefined,
 					{ confined: previousManager.isFilesystemConfined() },
 				);
+				using _candidateCwd = forkedManager.reserveCwdForFork();
 				forkedManager.setRestartSeedProjectionPolicy(this.getSessionAgentDir(), this.#obfuscator);
 				let exactRetirement: PreparedExactMcpRetirement | undefined;
 				let adopted = false;
+				const rollbackSessionAgentModels = this.getSessionAgentModelOverrideState();
+				let retiredSessionAgentModelRevision: number | undefined;
 				try {
 					await initializeLocalRoot({
 						getAgentDir: () => this.getSessionAgentDir(),
@@ -30500,21 +30739,35 @@ export class AgentSession {
 						getManagedLegacyLocalMigrationSource: () => forkedManager.getManagedLegacyLocalMigrationSource(),
 						getSessionId: () => forkedManager.getSessionId(),
 					});
+					const previousEndpoint = this.#asyncJobEndpointId(previousSessionIdentity, previousSessionFile);
+					const jobs = AsyncJobManager.forEndpoint(previousEndpoint);
+					const rekey = jobs && jobs === (this.#ownedAsyncJobManager ?? AsyncJobManager.instance());
+					// A child may have owner-scoped jobs without an endpoint of its own.
 					await this.#settleOwnAsyncJobsBeforeArtifactRetirement();
 					this.#assertJobManagerEndpointAdmission(forkedManager.getSessionId(), forkedManager.getSessionFile());
+					// A check alone would let a second manager take the key while MCP
+					// retirement is committing, after its controls can no longer roll back.
+					using _endpoint = rekey
+						? jobs.reserveSuccessorEndpoint(
+								this.#asyncJobEndpointId(forkedManager.getSessionId(), forkedManager.getSessionFile()),
+							)
+						: undefined;
 					exactRetirement = await this.#prepareExactMcpControlRetirement(previousManager.getSessionId(), true);
 					if (exactRetirement && !exactRetirement.canCommit())
 						throw new Error("Exact MCP control retirement changed before session adoption");
 					forkedManager.bindAgentSession();
 					this.sessionManager = forkedManager;
-					this.#installPersistErrorObserver();
 					adopted = true;
+					this.#installPersistErrorObserver();
 					if (!exactRetirement) revokeExactMcpControls(this);
+					try {
+						this.retireSessionAgentModelOverrides();
+					} finally {
+						retiredSessionAgentModelRevision = this.#sessionAgentModelSelectionRevision;
+					}
 					await exactRetirement?.commit();
 					revokeExactMcpControls(this);
-					this.retireSessionAgentModelOverrides();
-					this.#commitSessionTransition();
-					this.#dropCopiedRestartSeedMessages();
+					this.#rekeyJobManagerForSessionIdentity(previousSessionIdentity, previousSessionFile);
 				} catch (error) {
 					try {
 						await exactRetirement?.abort();
@@ -30528,6 +30781,12 @@ export class AgentSession {
 					if (adopted) {
 						this.sessionManager = previousManager;
 						this.#installPersistErrorObserver();
+						if (retiredSessionAgentModelRevision !== undefined) {
+							this.#restoreSessionAgentModelOverrides(
+								rollbackSessionAgentModels,
+								retiredSessionAgentModelRevision,
+							);
+						}
 					}
 					const forkedFile = forkedManager.getSessionFile();
 					const cleanupErrors: unknown[] = [];
@@ -30560,7 +30819,14 @@ export class AgentSession {
 					}
 					throw error;
 				}
-				this.#rekeyJobManagerForSessionIdentity(previousSessionIdentity, previousSessionFile);
+				this.#toolSessionManager = forkedManager;
+				if (SessionManager.isProcessCwdOwner(previousManager)) {
+					SessionManager.releaseProcessCwdOwnership(previousManager);
+					SessionManager.claimProcessCwdOwnership(forkedManager);
+				}
+				this.#bindMoveListeners();
+				this.#commitSessionTransition();
+				this.#dropCopiedRestartSeedMessages();
 				settleForkPredecessorWork();
 				try {
 					await previousManager.close();
@@ -37021,6 +37287,7 @@ export class AgentSession {
 			// and the generated handoff document is preserved for copy/retry.
 			const previousSessionFile = this.sessionFile;
 			await this.sessionManager.flush();
+			const restoreArtifactScope = this.#captureJobArtifactRollback();
 			const rollbackSessionState = await this.sessionManager.captureRollbackState();
 			const rollbackSessionAgentModels = this.getSessionAgentModelOverrideState();
 			let retiredSessionAgentModelRevision: number | undefined;
@@ -37039,6 +37306,7 @@ export class AgentSession {
 			let committed = false;
 			let prepared: PreparedNewSession | undefined;
 			let exactRetirement: PreparedExactMcpRetirement | undefined;
+			let ephemeral: { restore: () => void; dispose: () => void } | undefined;
 			try {
 				// Prepare successor entries, persistence, display state, and gate
 				// construction without publishing manager identity. Managed local-root
@@ -37073,6 +37341,7 @@ export class AgentSession {
 				if (exactRetirement && !exactRetirement.canCommit())
 					throw new Error("Exact MCP control retirement changed before session adoption");
 
+				ephemeral = this.sessionManager.stageEphemeralArtifactsForHandoff();
 				// Handoff can roll back after adoption. Keep an existing predecessor grant
 				// fenced until retirement succeeds; never recreate it on rollback.
 				if (exactRetirement) {
@@ -37095,6 +37364,7 @@ export class AgentSession {
 				// manager under it (review thread P1).
 				this.#rekeyJobManagerForSessionIdentity(rollbackSessionState.sessionId, rollbackSessionState.sessionFile);
 				committed = true;
+				ephemeral?.dispose();
 				// Invalidate predecessor formatting only once rollback is no longer possible.
 				this.#retirePredecessorAwaitedWork();
 				await this.#runToolSessionTransitionCleanups();
@@ -37200,13 +37470,13 @@ export class AgentSession {
 					this.sessionManager.getSessionFile() !== rollbackSessionState.sessionFile
 				) {
 					revokeExactMcpControls(this);
-				}
-				if (
-					retiredSessionAgentModelRevision !== undefined &&
-					this.sessionManager.getSessionId() === rollbackSessionState.sessionId &&
-					this.sessionManager.getSessionFile() === rollbackSessionState.sessionFile
-				) {
-					this.#restoreSessionAgentModelOverrides(rollbackSessionAgentModels, retiredSessionAgentModelRevision);
+				} else {
+					// Handoff only rekeys after the reversible window closes.
+					ephemeral?.restore();
+					restoreArtifactScope(false, ephemeral !== undefined);
+					if (retiredSessionAgentModelRevision !== undefined) {
+						this.#restoreSessionAgentModelOverrides(rollbackSessionAgentModels, retiredSessionAgentModelRevision);
+					}
 				}
 				this.#syncAgentSessionId(rollbackSessionState.sessionId);
 				this.#rekeyHindsightMemoryForCurrentSessionId();
@@ -37236,6 +37506,8 @@ export class AgentSession {
 				throw Object.assign(rollbackError instanceof Error ? rollbackError : new Error(String(rollbackError)), {
 					handoffDocument: handoffText,
 				});
+			} finally {
+				ephemeral?.dispose();
 			}
 		} catch (error) {
 			// Genuine handoff-signal cancellation maps to a cancellation error, but
@@ -45668,6 +45940,7 @@ export class AgentSession {
 			// Flush pending writes before switching so restore snapshots reflect committed state.
 			await switchManager().flushBeforeLeaving();
 			assertAuditIdentity();
+			const restoreArtifactScope = this.#captureJobArtifactRollback();
 			const previousSessionState = await switchManager().captureRollbackState();
 			assertAuditIdentity();
 			const previousSessionAgentModelOverrides = this.getSessionAgentModelOverrideState();
@@ -46629,6 +46902,7 @@ export class AgentSession {
 				) {
 					revokeExactMcpControls(this);
 				} else {
+					restoreArtifactScope(sessionIdentityRekeyed && successorEndpointId !== predecessorEndpointId);
 					// A fallback can leave retry intent only in memory, without a chain marker.
 					this.#sessionLocalModelSelection = previousSessionLocalModelSelection;
 					if (stagedSessionAgentModelRevision !== undefined) {

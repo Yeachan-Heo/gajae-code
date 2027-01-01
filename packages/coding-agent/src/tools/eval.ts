@@ -9,9 +9,16 @@ import type { EvalCellResult, EvalDisplayOutput, EvalLanguage, EvalStatusEvent, 
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import { truncateToVisualLines } from "../modes/components/visual-truncate";
 import { getMarkdownTheme, type Theme } from "../modes/theme/theme";
-import { DEFAULT_MAX_BYTES, OutputSink, type OutputSummary, TailBuffer } from "../session/streaming-output";
+import {
+	DEFAULT_MAX_BYTES,
+	OutputSink,
+	type OutputSummary,
+	TailBuffer,
+	type TerminalArtifactPublisher,
+} from "../session/streaming-output";
 import { getTreeBranch, getTreeContinuePrefix, renderCodeCell } from "../tui";
 import { type NestedToolScope, resolveEvalBackends, type ToolSession } from ".";
+import { captureToolArtifactOwner } from "./artifact-owner";
 import {
 	formatStyledTruncationWarning,
 	resolveOutputMaxColumns,
@@ -255,8 +262,24 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const cwd = session.cwd;
 		const settings = session.settings;
 		const sessionFile = session.getSessionFile?.() ?? null;
+		const cwdGeneration = session.getCwdGeneration?.();
+		const moved = () =>
+			session.cwd !== cwd ||
+			session.getCwdGeneration?.() !== cwdGeneration ||
+			(session.getSessionFile?.() ?? null) !== sessionFile;
+		const assertArtifactOwner = captureToolArtifactOwner(session);
+		// A nested move_session can commit in the last cell. Its result still belongs
+		// to this transcript, but never start a new cell against the retired cwd.
+		const assertResultOwner = captureToolArtifactOwner(session, { allowRelocation: true });
 		const kernelOwnerId = session.getEvalKernelOwnerId?.() ?? null;
 		const sessionId = sessionFile ? `session:${sessionFile}:cwd:${cwd}` : `cwd:${cwd}`;
+		const assertSessionOwnerUnchanged = (phase: "execute" | "result" = "execute"): void => {
+			if (phase === "execute") assertArtifactOwner();
+			else assertResultOwner();
+			if ((phase === "execute" && moved()) || (session.getEvalKernelOwnerId?.() ?? null) !== kernelOwnerId) {
+				throw new ToolError("Eval session owner changed. Cells already started may have run.");
+			}
+		};
 		// Reuse the model-facing eval call's scope, so nested tool reminders fold into
 		// that call's result and a late nested call cannot claim or invalidate a
 		// finished eval. Nested eval is refused: it would otherwise rebind the
@@ -264,6 +287,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		// its own kernel session.
 		const nestedToolScope: NestedToolScope = { parentToolCallId: toolCallId, abortController: new AbortController() };
 		const rejectNestedEval = (name: string): void => {
+			assertSessionOwnerUnchanged();
 			if (name === "eval") {
 				throw new ToolError("eval cannot be called from inside eval; add another cell to this eval call instead.");
 			}
@@ -306,19 +330,20 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			return outputSummary;
 		};
 
+		const assertActive = (): void => {
+			throwIfAborted(sessionAbortController.signal);
+			session.assertEvalExecutionAllowed?.();
+			assertSessionOwnerUnchanged();
+		};
 		const execution = Promise.resolve().then(async (): Promise<AgentToolResult<EvalToolDetails | undefined>> => {
 			try {
-				throwIfAborted(sessionAbortController.signal);
-				session.assertEvalExecutionAllowed?.();
 				const cells: ResolvedEvalCell[] = [];
 				for (let i = 0; i < params.cells.length; i++) {
-					throwIfAborted(sessionAbortController.signal);
-					session.assertEvalExecutionAllowed?.();
+					assertActive();
 					const cell = params.cells[i];
 					const language: EvalLanguage = cell.language === "py" ? "python" : "js";
 					const resolved = await resolveBackend(evalSession, language);
-					throwIfAborted(sessionAbortController.signal);
-					session.assertEvalExecutionAllowed?.();
+					assertActive();
 					cells.push({
 						index: i,
 						title: cell.title,
@@ -383,14 +408,31 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					});
 				};
 
-				throwIfAborted(sessionAbortController.signal);
-				session.assertEvalExecutionAllowed?.();
+				assertActive();
 				const { path: artifactPath, id: artifactId } = (await session.allocateOutputArtifact?.("eval")) ?? {};
-				throwIfAborted(sessionAbortController.signal);
-				session.assertEvalExecutionAllowed?.();
+				assertActive();
+				// Only the aggregate sink owns publication. A cell can move the session
+				// after its first chunk, so never open a staging file across SDK calls.
+				const reservedBy = artifactId ? session.getArtifactManager?.() : undefined;
+				const initialPublication = session.captureArtifactPublication?.();
+				const publish: TerminalArtifactPublisher | undefined = initialPublication
+					? async content => {
+							assertSessionOwnerUnchanged("result");
+							const relocated = moved();
+							if (!relocated && artifactId && artifactPath) {
+								if (!reservedBy || !session.isArtifactManagerAuthorized?.(reservedBy))
+									return { status: "unavailable" };
+								reservedBy.publishAllocatedSync(artifactId, "eval", Buffer.from(content));
+								return { status: "published", artifactId };
+							}
+							// A verified relocation retires the old reservation, not the transcript.
+							const publication = relocated ? session.captureArtifactPublication?.() : initialPublication;
+							const id = await publication?.(content, "eval");
+							return id ? { status: "published", artifactId: id } : { status: "unavailable" };
+						}
+					: undefined;
 				outputSink = new OutputSink({
-					artifactPath,
-					artifactId,
+					...(publish ? { artifactPublisher: publish } : { artifactPath, artifactId }),
 					headBytes: resolveOutputSinkHeadBytes(settings),
 					maxColumns: resolveOutputMaxColumns(settings),
 					onChunk: chunk => {
@@ -411,8 +453,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					cellResult.exitCode = undefined;
 					cellResult.durationMs = undefined;
 					pushUpdate();
-					throwIfAborted(sessionAbortController.signal);
-					session.assertEvalExecutionAllowed?.();
+					assertActive();
 
 					const startTime = Date.now();
 					const result = await backend.execute(cell.code, {
@@ -424,12 +465,13 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 						session: evalSession,
 						deadlineMs,
 						reset: cell.reset,
-						artifactPath,
-						artifactId,
+						artifactPath: undefined,
+						artifactId: undefined,
 						onChunk: chunk => {
 							outputSink!.push(chunk);
 						},
 					});
+					assertSessionOwnerUnchanged("result");
 					const durationMs = Date.now() - startTime;
 
 					const cellStatusEvents: EvalStatusEvent[] = [];
@@ -574,7 +616,9 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		});
 
 		try {
-			return await (session.trackEvalExecution?.(execution, sessionAbortController) ?? execution);
+			const result = await (session.trackEvalExecution?.(execution, sessionAbortController) ?? execution);
+			assertSessionOwnerUnchanged("result");
+			return result;
 		} finally {
 			signal?.removeEventListener("abort", abortFromCaller);
 		}
@@ -605,6 +649,8 @@ async function summarizeFinal(
 		outputLines,
 		outputBytes,
 		artifactId: rawSummary.artifactId,
+		artifactTruncatedBytes: rawSummary.artifactTruncatedBytes,
+		artifactFailureDiagnostic: rawSummary.artifactFailureDiagnostic,
 	};
 }
 

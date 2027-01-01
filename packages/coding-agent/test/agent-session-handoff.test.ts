@@ -18,6 +18,7 @@ import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import * as activeStateModule from "@gajae-code/coding-agent/skill-state/active-state";
 import { hookFetch, TempDir } from "@gajae-code/utils";
+import { MCPManager } from "../src/runtime-mcp/manager";
 import { attachExactMcpControls } from "../src/runtime-mcp/redaction";
 import { makeAssistantMessage } from "./session-manager/helpers";
 
@@ -46,12 +47,43 @@ describe("AgentSession handoff", () => {
 		await aborted.promise;
 	}
 
+	async function interceptMcpRetirement(beforeCommit: () => Promise<void>): Promise<void> {
+		const cwd = session.sessionManager.getCwd();
+		const manager = new MCPManager(cwd, null, { toolsOnly: true });
+		await session.replaceOwnedMcpManager(manager);
+		attachExactMcpControls(session, {
+			grantSource: "root-interactive-exact-config",
+			configPath: path.join(cwd, "mcp.json"),
+		});
+		const reset = manager.prepareExactServerControlReset.bind(manager);
+		vi.spyOn(manager, "prepareExactServerControlReset").mockImplementationOnce(async () => {
+			const prepared = await reset();
+			return {
+				...prepared,
+				commit: async () => {
+					await beforeCommit();
+					await prepared.commit();
+				},
+			};
+		});
+	}
+
+	async function useInMemoryHandoffSession(): Promise<void> {
+		await session.dispose();
+		sessionManager = SessionManager.inMemory(tempDir.path());
+		seedHandoffSession();
+	}
+
 	beforeEach(async () => {
 		tempDir = TempDir.createSync("@pi-handoff-");
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		authStorage.setRuntimeApiKey("anthropic", "test-key");
 		modelRegistry = new ModelRegistry(authStorage);
 		sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
+		seedHandoffSession();
+	});
+
+	function seedHandoffSession() {
 		events = [];
 
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -106,7 +138,7 @@ describe("AgentSession handoff", () => {
 			},
 			timestamp: Date.now() - 1,
 		});
-	});
+	}
 
 	afterEach(async () => {
 		if (session) {
@@ -490,6 +522,77 @@ describe("AgentSession handoff", () => {
 		expect(asyncManager.getJob(foreignJobId)?.status).toBe("running");
 		foreignGate.resolve("foreign complete");
 		await asyncManager.getJob(foreignJobId)?.promise;
+	});
+
+	it.each([
+		"exact-mcp",
+		"post-adoption",
+	] as const)("restores in-memory artifacts when handoff rolls back during reversible adoption (%s)", async mode => {
+		await useInMemoryHandoffSession();
+		const originalText = "predecessor temporary artifact\n";
+		const originalId = await sessionManager.saveArtifact(originalText, "bash");
+		if (!originalId) throw new Error("Expected ephemeral artifact allocation");
+		const originalManager = sessionManager.getArtifactManager();
+		if (!originalManager) throw new Error("Expected ephemeral artifact manager");
+		const originalRoot = originalManager.dir;
+		const originalPath = await sessionManager.getArtifactPath(originalId);
+		if (!originalPath) throw new Error("Expected ephemeral artifact path");
+		expect(await Bun.file(originalPath).text()).toBe(originalText);
+		const previousSessionId = sessionManager.getSessionId();
+		const previousGeneration = sessionManager.getSessionIdentityGeneration();
+		const failureMessage = mode === "exact-mcp" ? "handoff MCP refused" : "post-adoption boom";
+		vi.spyOn(compactionModule, "generateHandoff").mockResolvedValue("## Goal\nContinue from here");
+		if (mode === "exact-mcp") {
+			await interceptMcpRetirement(async () => {
+				throw new Error(failureMessage);
+			});
+		} else {
+			const originalCommit = sessionManager.commitPreparedNewSession.bind(sessionManager);
+			vi.spyOn(sessionManager, "commitPreparedNewSession").mockImplementationOnce(prepared => {
+				originalCommit(prepared);
+				throw new Error(failureMessage);
+			});
+		}
+
+		await expect(session.handoff()).rejects.toThrow(failureMessage);
+		expect(sessionManager.getSessionId()).toBe(previousSessionId);
+		expect(sessionManager.getSessionIdentityGeneration()).toBeGreaterThan(previousGeneration);
+		expect(sessionManager.getArtifactManager()).toBe(originalManager);
+		expect(await sessionManager.getArtifactPath(originalId)).toBe(originalPath);
+		expect(await sessionManager.readArtifactText(originalId)).toBe(originalText);
+		expect(await Bun.file(originalPath).text()).toBe(originalText);
+		expect((await fs.stat(originalRoot)).isDirectory()).toBe(true);
+
+		const nextText = "post-rollback artifact\n";
+		const nextId = await sessionManager.saveArtifact(nextText, "bash");
+		if (!nextId) throw new Error("Expected post-rollback artifact allocation");
+		expect(nextId).not.toBe(originalId);
+		const nextPath = await sessionManager.getArtifactPath(nextId);
+		if (!nextPath) throw new Error("Expected post-rollback artifact path");
+		expect(nextPath).not.toBe(originalPath);
+		expect(await sessionManager.readArtifactText(originalId)).toBe(originalText);
+		expect(await sessionManager.readArtifactText(nextId)).toBe(nextText);
+		expect(await Bun.file(originalPath).text()).toBe(originalText);
+		expect(await Bun.file(nextPath).text()).toBe(nextText);
+		expect(sessionManager.getArtifactManager()).toBe(originalManager);
+	});
+
+	it("deletes the predecessor in-memory artifact root after a successful handoff close", async () => {
+		await useInMemoryHandoffSession();
+		const originalId = await sessionManager.saveArtifact("predecessor temporary artifact\n", "bash");
+		if (!originalId) throw new Error("Expected ephemeral artifact allocation");
+		const originalManager = sessionManager.getArtifactManager();
+		if (!originalManager) throw new Error("Expected ephemeral artifact manager");
+		const originalRoot = originalManager.dir;
+		vi.spyOn(compactionModule, "generateHandoff").mockResolvedValue("## Goal\nContinue from here");
+		const previousSessionId = session.sessionId;
+
+		const result = await session.handoff();
+		expect(result?.document).toBe("## Goal\nContinue from here");
+		expect(session.sessionId).not.toBe(previousSessionId);
+
+		await session.dispose();
+		await expect(fs.stat(originalRoot)).rejects.toMatchObject({ code: "ENOENT" });
 	});
 
 	it("does not run auto maintenance after final yield", async () => {

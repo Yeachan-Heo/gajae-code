@@ -30,6 +30,7 @@ import {
 	type SpecialHandler,
 } from "../web/scrapers/types";
 import { convertWithMarkit, fetchBinary } from "../web/scrapers/utils";
+import { captureToolArtifactOwner } from "./artifact-owner";
 import { applyListLimit } from "./list-limit";
 import { formatStyledArtifactReference, type OutputMeta } from "./output-meta";
 import { formatExpandHint, getDomain, replaceTabs } from "./render-utils";
@@ -1330,7 +1331,17 @@ interface ReadUrlCacheEntry {
 // a miss simply refetches, so correctness never depends on a hit.
 export const READ_URL_CACHE_MAX_KEYS = 64;
 
-const readUrlCache = new Map<string, ReadUrlCacheEntry>();
+// A transcript path alone cannot identify an adopted store. Keep the owner
+// snapshot internal; callers receive only the page, never its authority token.
+const readUrlCache = new Map<
+	string,
+	{
+		entry: ReadUrlCacheEntry;
+		artifactOwnerToken?: symbol;
+		sessionId?: string | null;
+		identityGeneration?: number;
+	}
+>();
 
 function getReadUrlCacheKey(session: ToolSession, requestedUrl: string, raw: boolean): string {
 	const sessionFile = session.getSessionFile();
@@ -1346,7 +1357,7 @@ export const readUrlCacheTestHooks = {
 	},
 	get retainedOutputChars(): number {
 		let total = 0;
-		for (const entry of new Set(readUrlCache.values())) total += entry.output.length;
+		for (const { entry } of new Set(readUrlCache.values())) total += entry.output.length;
 		return total;
 	},
 	reset(): void {
@@ -1404,8 +1415,16 @@ async function unlinkOwnedStaging(staging: string, dev: bigint, ino: bigint): Pr
  * Publish text at an explicit artifact path the way `ArtifactManager.save` does:
  * a temp file opened with `O_NOFOLLOW` and mode 0600, then rename. A symlink is
  * not followed. A pre-existing regular file is replaced, so mode 0644 is not kept.
+ * When `assertOwner` is provided, every staging await is fenced and the final
+ * rename is synchronous after the last owner check so publication cannot land
+ * on a path retired by a concurrent session change.
  */
-export async function publishExplicitArtifactText(destination: string, text: string): Promise<void> {
+export async function publishExplicitArtifactText(
+	destination: string,
+	text: string,
+	assertOwner?: () => void,
+): Promise<void> {
+	assertOwner?.();
 	const bytes = Buffer.from(text, "utf8");
 	const parent = path.dirname(destination);
 	// Bun.write created a missing parent. Match that when the allocated path's
@@ -1414,8 +1433,10 @@ export async function publishExplicitArtifactText(destination: string, text: str
 		await fs.lstat(parent);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		assertOwner?.();
 		await fs.mkdir(parent, { recursive: true, mode: 0o700 });
 	}
+	assertOwner?.();
 	// Keep the staging component a fixed length. A destination basename near NAME_MAX
 	// plus a UUID would make the temp name longer than the filesystem allows.
 	const staging = path.join(parent, `.artifact-${randomUUID()}.staging`);
@@ -1432,15 +1453,21 @@ export async function publishExplicitArtifactText(destination: string, text: str
 		const opened = await handle.stat({ bigint: true });
 		stagedDev = opened.dev;
 		stagedIno = opened.ino;
+		assertOwner?.();
 		if (process.platform !== "win32") await handle.chmod(0o600);
+		assertOwner?.();
 		await handle.writeFile(bytes);
+		assertOwner?.();
 		await handle.sync();
+		assertOwner?.();
 		const staged = await handle.stat({ bigint: true });
+		assertOwner?.();
 		if (process.platform !== "win32" && (Number(staged.mode) & 0o777) !== 0o600) {
 			throw new Error("artifact_publish_mode");
 		}
 		await handle.close();
 		handle = undefined;
+		assertOwner?.();
 
 		let existing: nodeFs.Stats | undefined;
 		try {
@@ -1451,8 +1478,16 @@ export async function publishExplicitArtifactText(destination: string, text: str
 		if (existing?.isSymbolicLink()) throw new Error("artifact_destination_symlink");
 		if (existing && !existing.isFile()) throw new Error("artifact_destination_not_file");
 
-		await fs.rename(staging, destination);
+		// Final owner check and publication share one synchronous turn. A fork
+		// during staging or sync therefore cannot rename into the retired path.
+		if (assertOwner) {
+			assertOwner();
+			nodeFs.renameSync(staging, destination);
+		} else {
+			await fs.rename(staging, destination);
+		}
 		const named = await fs.lstat(destination, { bigint: true });
+		assertOwner?.();
 		if (
 			!named.isFile() ||
 			named.isSymbolicLink() ||
@@ -1471,22 +1506,39 @@ export async function publishExplicitArtifactText(destination: string, text: str
 	}
 }
 
-async function persistReadUrlArtifact(session: ToolSession, output: string): Promise<string | undefined> {
+async function persistReadUrlArtifact(
+	session: ToolSession,
+	output: string,
+	assertOwner: () => void,
+): Promise<string | undefined> {
+	assertOwner();
 	const { path: artifactPath, id } = (await session.allocateOutputArtifact?.("read")) ?? {};
+	assertOwner();
 	if (!artifactPath) return undefined;
-	await publishExplicitArtifactText(artifactPath, wrapUntrustedContent(output));
+	await publishExplicitArtifactText(artifactPath, wrapUntrustedContent(output), assertOwner);
+	assertOwner();
 	return id;
 }
 
-async function ensureReadUrlCacheArtifact(session: ToolSession, entry: ReadUrlCacheEntry): Promise<ReadUrlCacheEntry> {
+async function ensureReadUrlCacheArtifact(
+	session: ToolSession,
+	entry: ReadUrlCacheEntry,
+	assertOwner: () => void,
+): Promise<ReadUrlCacheEntry> {
 	if (entry.artifactId) return entry;
-	const artifactId = await persistReadUrlArtifact(session, entry.output);
+	const artifactId = await persistReadUrlArtifact(session, entry.output, assertOwner);
 	return artifactId ? { ...entry, artifactId } : entry;
 }
 
 function cacheReadUrlEntry(session: ToolSession, requestedUrl: string, raw: boolean, entry: ReadUrlCacheEntry): void {
-	readUrlCache.set(getReadUrlCacheKey(session, requestedUrl, raw), entry);
-	readUrlCache.set(getReadUrlCacheKey(session, entry.details.finalUrl, raw), entry);
+	const cached = {
+		entry,
+		artifactOwnerToken: session.getArtifactOwnerToken?.(),
+		sessionId: session.getSessionId?.(),
+		identityGeneration: session.getSessionIdentityGeneration?.(),
+	};
+	readUrlCache.set(getReadUrlCacheKey(session, requestedUrl, raw), cached);
+	readUrlCache.set(getReadUrlCacheKey(session, entry.details.finalUrl, raw), cached);
 	while (readUrlCache.size > READ_URL_CACHE_MAX_KEYS) {
 		const oldest = readUrlCache.keys().next().value;
 		if (oldest === undefined) break;
@@ -1497,8 +1549,8 @@ function cacheReadUrlEntry(session: ToolSession, requestedUrl: string, raw: bool
 async function buildReadUrlCacheEntry(
 	session: ToolSession,
 	params: { path: string; raw?: boolean },
-	signal?: AbortSignal,
-	options?: { ensureArtifact?: boolean },
+	signal: AbortSignal | undefined,
+	options: { ensureArtifact?: boolean; assertOwner: () => void },
 ): Promise<ReadUrlCacheEntry> {
 	const { path: url, raw = false } = params;
 
@@ -1510,8 +1562,11 @@ async function buildReadUrlCacheEntry(
 
 	const storage = session.settings.getStorage();
 	const result = await renderUrl(url, effectiveTimeout, raw, session.settings, signal, storage);
+	options.assertOwner();
 	const built = buildUrlReadOutput(result, result.content);
-	const artifactId = options?.ensureArtifact ? await persistReadUrlArtifact(session, built.output) : undefined;
+	const artifactId = options.ensureArtifact
+		? await persistReadUrlArtifact(session, built.output, options.assertOwner)
+		: undefined;
 
 	return {
 		artifactId,
@@ -1537,11 +1592,22 @@ export async function loadReadUrlCacheEntry(
 	signal?: AbortSignal,
 	options?: { ensureArtifact?: boolean; preferCached?: boolean },
 ): Promise<ReadUrlCacheEntry> {
+	const assertOwner = captureToolArtifactOwner(session);
 	const raw = params.raw ?? false;
 	const cached = readUrlCache.get(getReadUrlCacheKey(session, params.path, raw));
-	if (options?.preferCached && cached) {
-		const prepared = options.ensureArtifact ? await ensureReadUrlCacheArtifact(session, cached) : cached;
+	if (
+		options?.preferCached &&
+		cached &&
+		cached.artifactOwnerToken === session.getArtifactOwnerToken?.() &&
+		cached.sessionId === session.getSessionId?.() &&
+		cached.identityGeneration === session.getSessionIdentityGeneration?.()
+	) {
+		const prepared = options.ensureArtifact
+			? await ensureReadUrlCacheArtifact(session, cached.entry, assertOwner)
+			: cached.entry;
+		assertOwner();
 		const materialized = await materializeReadUrlCacheEntry(session, prepared);
+		assertOwner();
 		if (materialized) {
 			cacheReadUrlEntry(session, params.path, raw, materialized);
 			return materialized;
@@ -1550,7 +1616,9 @@ export async function loadReadUrlCacheEntry(
 
 	const fresh = await buildReadUrlCacheEntry(session, params, signal, {
 		ensureArtifact: options?.ensureArtifact,
+		assertOwner,
 	});
+	assertOwner();
 	cacheReadUrlEntry(session, params.path, raw, fresh);
 	return fresh;
 }
@@ -1619,7 +1687,9 @@ export async function executeReadUrl(
 	signal?: AbortSignal,
 	direction: TruncationDirection = "head",
 ): Promise<AgentToolResult<ReadUrlToolDetails>> {
+	const assertOwner = captureToolArtifactOwner(session);
 	let cacheEntry = await loadReadUrlCacheEntry(session, params, signal, { preferCached: true });
+	assertOwner();
 	// `head` intentionally retains the historical whole-output accounting so the
 	// existing URL golden remains byte-identical. Non-head directions account for
 	// and truncate only the body; preamble bytes/chars are never part of that cap.
@@ -1647,7 +1717,8 @@ export async function executeReadUrl(
 	});
 	const needsArtifact = truncation.truncated;
 	if (needsArtifact && !cacheEntry.artifactId) {
-		cacheEntry = await ensureReadUrlCacheArtifact(session, cacheEntry);
+		cacheEntry = await ensureReadUrlCacheArtifact(session, cacheEntry, assertOwner);
+		assertOwner();
 		cacheReadUrlEntry(session, params.path, params.raw ?? false, cacheEntry);
 	}
 	const output =

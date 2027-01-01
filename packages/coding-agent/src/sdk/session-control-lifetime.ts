@@ -5,6 +5,7 @@ interface Move {
 	newCwd: string;
 	previousSessionFile: string | undefined;
 	newSessionFile: string | undefined;
+	preserveRecoveryJournal?: boolean;
 }
 interface PendingMove {
 	move: Move;
@@ -21,8 +22,15 @@ export function getSessionControlLifetime(
 	retire: (preserveAuthorization: boolean) => void,
 ): SessionControlLifetime {
 	const existing = lifetimes.get(session);
-	if (existing) return existing;
 	const manager = session.sessionManager;
+	// Recovery state invalidates both an existing binding and a first lookup.
+	if (manager.requiresMoveRecovery()) {
+		if (existing) existing.assertAvailable();
+		throw Object.assign(new Error("Session controls are unavailable until session move recovery completes."), {
+			code: "resource_gone",
+		});
+	}
+	if (existing) return existing;
 	// A late binding cannot observe the before snapshot of an admitted move.
 	// Reject without caching anything; a settled lookup captures the real endpoint.
 	if (manager.hasPendingCwdMove())
@@ -145,6 +153,12 @@ export function getSessionControlLifetime(
 	const removeAbort = manager.registerMoveAbortListener(
 		move => {
 			if (!checkOwner()) return;
+			// A preserved journal means the native rollback did not prove a restored predecessor.
+			// A matching legacy cwd/file pair must not be mistaken for normal recovery.
+			if (move.preserveRecoveryJournal) {
+				reject();
+				return;
+			}
 			// An earlier before-listener may reject before this binding was invoked.
 			if (!current || current.completed) {
 				if (!matches(cwd, sessionFile)) reject();
@@ -162,6 +176,10 @@ export function getSessionControlLifetime(
 	const lifetime: SessionControlLifetime = {
 		assertAvailable() {
 			if (disposed) unavailable("Session controls are disposed.");
+			if (manager.requiresMoveRecovery()) {
+				reject();
+				unavailable("Session controls are unavailable until session move recovery completes.");
+			}
 			if (rejected || !sameNonManagerOwner()) {
 				reject();
 				unavailable("Session control identity has retired.");

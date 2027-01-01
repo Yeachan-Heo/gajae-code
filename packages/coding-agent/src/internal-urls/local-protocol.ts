@@ -1761,18 +1761,20 @@ function explicitLocalRoot(options: LocalProtocolOptions): string | null {
 }
 
 async function initializeExplicitLocalRoot(localRoot: string): Promise<string> {
-	await fs.mkdir(path.dirname(localRoot), { recursive: true });
+	// The explicit artifact sibling may later move into managed storage.
+	// Create private directories from the start; never chmod a pre-existing root.
+	await fs.mkdir(path.dirname(localRoot), { recursive: true, mode: 0o700 });
 	await assertDirectoryNotSymlink(path.dirname(localRoot));
-	await fs.mkdir(localRoot, { recursive: true });
+	await fs.mkdir(localRoot, { recursive: true, mode: 0o700 });
 	await assertDirectoryNotSymlink(localRoot);
 	return await fs.realpath(localRoot);
 }
 
 function initializeExplicitLocalRootSync(localRoot: string): string {
-	fsSync.mkdirSync(path.dirname(localRoot), { recursive: true });
+	fsSync.mkdirSync(path.dirname(localRoot), { recursive: true, mode: 0o700 });
 	const parentStat = fsSync.lstatSync(path.dirname(localRoot));
 	if (!parentStat.isDirectory() || parentStat.isSymbolicLink()) throw new Error("Unsafe local:// root");
-	fsSync.mkdirSync(localRoot, { recursive: true });
+	fsSync.mkdirSync(localRoot, { recursive: true, mode: 0o700 });
 	const rootStat = fsSync.lstatSync(localRoot);
 	if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error("Unsafe local:// root");
 	return fsSync.realpathSync(localRoot);
