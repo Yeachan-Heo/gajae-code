@@ -201,8 +201,8 @@ descriptions/commands and notifications reuse masked values, ACP cumulative
 polls are streamed through cross-poll masked batching, ACP fallback reads flush
 pending masked snapshots and mark trimmed masked snapshots truncated, fallback
 foreground previews reuse the executor's masked stream, awaiting-input frames
-mask the current raw tail with completion redaction, PTY preview batchers flush
-on completion/error/fold, streamed background
+update from the carry-aware masked stream batcher's preview tail, PTY preview
+batchers flush on completion/error/fold, streamed background
 segments derive multiline-secret carry and regex-hold rules from the same
 completion-time secret union used for masking (so mid-command additions are
 covered), retain that overlap, and withhold oversized unterminated segments
@@ -470,26 +470,23 @@ full, explicit-range, or count requests, and an exact preview is attempted first
 
 ### Deterministic literal source results
 
-When the current request names one source path and explicitly asks to list all
-or count lines containing one literal, a bare `read` of that named file returns
-the exact computed count and the complete ordered matching rows directly,
-instead of a truncated receipt or preview. Matching is plain substring (never a
-regex), preserves numeric fields, duplicates, CRLF line endings and UTF-8 text,
-reports zero matches explicitly, rejects empty literals, and requires quoted or
-clause-terminated single-word unquoted literals (end punctuation or an explicit
-count/report/list clause, never another literal after a comma/semicolon/conjunction).
-Only literals introduced by a containing/matching phrase qualify; quoted
-candidates reject source paths and trailing alternatives, and later introducers
-are scanned before giving up. Leading topic quotes such as `For "login failures"`
-fall back to the normal read path. The source goes
-through the normal read authorization, masking, layout check and column-cap
-checks; sources over 4 MiB or 100,000 lines and results over the exhaustive
-inline budget fall back to the normal bounded read path. Any failure or
-redaction uncertainty also falls back to the normal read path. More than one
-named source, an implicit request, or a non-list/count request keeps the normal
-read behavior. Local metadata records this route as `stage: "deterministic"`,
-`outcome: "computed"`, `reason: "exact-literal"` with source bytes and
-before/after token estimates.
+A bare `read` returns the exact computed count and ordered matching rows directly
+only when the whole request matches one of the fixed unambiguous list/count
+forms: one action, one named source, one containing/matching introducer and one
+literal, with nothing left over. The result header shows both `source=` and
+`literal=`, followed by the count and ordered rows. Matching is plain substring
+(never a regex), preserves numeric fields, duplicates, CRLF line endings and
+UTF-8 text, and reports zero matches explicitly. Anything else returns no
+shortcut and takes the normal read path: second introducers, `or`/`and`
+alternatives, comma/semicolon-separated literals, negation, topic quotes,
+conditions, extra clauses, unbalanced quotes, empty literals, source paths as
+literals, multi-word unquoted literals, and requests with more than one named
+source. The source goes through the normal read authorization, masking, layout
+check and column-cap checks; sources over 4 MiB or 100,000 lines and results
+over the exhaustive inline budget fall back to the normal bounded read path. Any
+failure or redaction uncertainty also falls back to the normal read path. Local
+metadata records this route as `stage: "deterministic"`, `outcome: "computed"`,
+`reason: "exact-literal"` with source bytes and before/after token estimates.
 
 ## Exhaustive requests
 

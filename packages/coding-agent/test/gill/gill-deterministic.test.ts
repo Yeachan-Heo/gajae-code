@@ -69,87 +69,138 @@ function requestContext(settings: Settings, request: string): AgentToolContext {
 }
 
 describe("deterministic literal list-all/count requests", () => {
-	test("extracts explicit request source and literal without parsing paths as literals", () => {
+	test("accepts only unambiguous whole-request literal list/count forms", () => {
+		const accepted: ReadonlyArray<{
+			request: string;
+			expected: { literal: string; wantsList: boolean; wantsCount: boolean };
+		}> = [
+			{
+				request: "Inspect data/events.log, list every line containing EVENT_APPLY, and report the exact count.",
+				expected: { literal: "EVENT_APPLY", wantsList: true, wantsCount: true },
+			},
+			{
+				request: 'List all lines in "data/events.log" matching "a.b[0](x)" and count them',
+				expected: { literal: "a.b[0](x)", wantsList: true, wantsCount: true },
+			},
+			{
+				request: "Count lines in data/events.log containing the word ERROR.",
+				expected: { literal: "ERROR", wantsList: false, wantsCount: true },
+			},
+			{
+				request: 'List every line in data/events.log containing "error code 500" and count them',
+				expected: { literal: "error code 500", wantsList: true, wantsCount: true },
+			},
+			{
+				request: 'List all lines in data/events.log containing "  padded  " and count them',
+				expected: { literal: "  padded  ", wantsList: true, wantsCount: true },
+			},
+			{
+				request: 'For "data/events.log", list all lines containing EVENT_APPLY',
+				expected: { literal: "EVENT_APPLY", wantsList: true, wantsCount: false },
+			},
+			{
+				request: "List every line in events.log containing MISSING_TOKEN and report the exact count.",
+				expected: { literal: "MISSING_TOKEN", wantsList: true, wantsCount: true },
+			},
+			{
+				request: "Inspect events.log, count lines containing MISSING_TOKEN.",
+				expected: { literal: "MISSING_TOKEN", wantsList: false, wantsCount: true },
+			},
+			{
+				request: "List all lines in events.log containing `code 500` and count them",
+				expected: { literal: "code 500", wantsList: true, wantsCount: true },
+			},
+			{
+				request: "List all lines in events.log containing 'single quoted' and report the exact count",
+				expected: { literal: "single quoted", wantsList: true, wantsCount: true },
+			},
+		];
+		const rejected: readonly string[] = [
+			"List all lines in data/events.log containing it",
+			'List all lines in data/events.log containing ""',
+			'List all lines in data/events.log containing "   "',
+			"List every line in data/events.log containing error code 500 and report the exact count",
+			"Count lines in data/events.log matching 500 internal errors.",
+			"List all lines in data/events.log containing error or warning",
+			"List all lines in data/events.log containing foo and bar",
+			"List all lines in data/events.log containing error, warning",
+			"List all lines in data/events.log containing error; warning",
+			'List all lines in data/events.log containing "foo" or "bar"',
+			'List all lines in data/events.log containing foo or "bar"',
+			'List all lines in data/events.log containing "error" or matching "failed"',
+			"List all lines in data/events.log containing foo or containing bar",
+			"List all lines in data/events.log containing foo and containing bar",
+			'List all lines in data/events.log containing "foo"; matching "bar"',
+			'List all lines in data/events.log containing "foo", matching "bar"',
+			'List all lines in data/events.log containing "foo" matching "bar"',
+			"List all lines in data/events.log containing foo and matching bar",
+			"List all lines in data/events.log containing foo containing bar",
+			'Count lines in data/events.log containing "error" or matching "failed"',
+			"Count lines in data/events.log containing foo or containing bar",
+			"Count lines in data/events.log containing foo and containing bar",
+			'Count lines in data/events.log containing "foo"; matching "bar"',
+			'Count lines in data/events.log containing "foo" and "bar"',
+			'Count lines in data/events.log containing "foo" or "bar" and report the exact count',
+			'List all lines in data/events.log containing "foo" or "bar" and count them',
+			'List all lines in data/events.log containing "foo" and report the exact count or list "bar"',
+			"List all lines in data/events.log containing foo and report the exact count please",
+			"List all lines in data/events.log containing foo and report the exact count extra",
+			"List all lines in data/events.log containing foo if bar",
+			"List all lines in data/events.log containing foo because bar",
+			"List all lines in data/events.log containing foo in the last hour",
+			"If data/events.log has errors, list all lines containing error",
+			"When data/events.log rotates, list all lines containing error",
+			"Do not list all lines in data/events.log containing error",
+			"List all lines in data/events.log not containing error",
+			'List all lines in "data/events.log" and "other.log" containing error',
+			'List all lines in data/events.log containing "other.log"',
+			'For "login failures", list every line in data/events.log containing EVENT_APPLY',
+			'For "login failures containing error", list all lines in data/events.log containing EVENT_APPLY',
+			'For "login failures", list all lines in data/events.log',
+			'In data/events.log, list all lines for "login failures containing error"',
+			'List all lines in data/events.log containing "error',
+			'List all lines in data/events.log containing error"',
+			'List all lines in data/events.log containing "error""',
+			'List all lines in "data/events.log containing EVENT_APPLY',
+			"List all lines in data/events.log containing error`",
+			"List all lines in data/events.log",
+			"List all matching EVENT_APPLY lines in data/events.log.",
+			"Debug why data/events.log stalls",
+			"이벤트 로그에서 EVENT_APPLY가 포함된 모든 줄을 나열하고 개수를 알려줘.",
+			"EVENT_APPLY を含む行をすべて列挙して件数を教えてください。",
+		];
+		const acceptedFailures = accepted
+			.map(({ request, expected }) => ({ request, expected, actual: extractDeterministicLiteralRequest(request) }))
+			.filter(({ expected, actual }) => JSON.stringify(actual) !== JSON.stringify(expected));
+		expect(acceptedFailures).toEqual([]);
+		const rejectedFailures = rejected
+			.map(request => ({ request, actual: extractDeterministicLiteralRequest(request) }))
+			.filter(({ actual }) => actual !== undefined);
+		expect(rejectedFailures).toEqual([]);
+
 		const request = "Inspect data/events.log, list every line containing EVENT_APPLY, and report the exact count.";
 		expect(extractDeterministicSourcePaths(request)).toEqual(["data/events.log"]);
-		expect(extractDeterministicLiteralRequest(request)).toEqual({
-			literal: "EVENT_APPLY",
-			wantsList: true,
-			wantsCount: true,
-		});
-		expect(
-			extractDeterministicLiteralRequest('List all lines in "data/events.log" matching "a.b[0](x)" and count them'),
-		).toEqual({
-			literal: "a.b[0](x)",
-			wantsList: true,
-			wantsCount: true,
-		});
-		expect(extractDeterministicLiteralRequest("Count lines in data/events.log containing the word ERROR.")).toEqual({
-			literal: "ERROR",
-			wantsList: false,
-			wantsCount: true,
-		});
-		expect(extractDeterministicLiteralRequest("List all lines in data/events.log containing it")).toBeUndefined();
-		expect(extractDeterministicLiteralRequest('List all lines in data/events.log containing ""')).toBeUndefined();
-		expect(
-			extractDeterministicLiteralRequest(
-				"List every line in data/events.log containing error code 500 and report the exact count",
-			),
-		).toBeUndefined();
-		expect(
-			extractDeterministicLiteralRequest("Count lines in data/events.log matching 500 internal errors."),
-		).toBeUndefined();
-		expect(
-			extractDeterministicLiteralRequest(
-				'List every line in data/events.log containing "error code 500" and count them',
-			),
-		).toEqual({ literal: "error code 500", wantsList: true, wantsCount: true });
-		expect(
-			extractDeterministicLiteralRequest('List all lines in data/events.log containing "  padded  " and count them'),
-		).toEqual({
-			literal: "  padded  ",
-			wantsList: true,
-			wantsCount: true,
-		});
-		expect(
-			extractDeterministicLiteralRequest('For "data/events.log", list all lines containing EVENT_APPLY'),
-		).toEqual({
-			literal: "EVENT_APPLY",
-			wantsList: true,
-			wantsCount: false,
-		});
-		expect(
-			extractDeterministicLiteralRequest(
-				'For "login failures", list every line in data/events.log containing EVENT_APPLY',
-			),
-		).toEqual({
-			literal: "EVENT_APPLY",
-			wantsList: true,
-			wantsCount: false,
-		});
-		expect(
-			extractDeterministicLiteralRequest("List all lines in data/events.log containing error or warning"),
-		).toBeUndefined();
-		expect(
-			extractDeterministicLiteralRequest("List all lines in data/events.log containing foo and bar"),
-		).toBeUndefined();
-		expect(
-			extractDeterministicLiteralRequest("List all lines in data/events.log containing error, warning"),
-		).toBeUndefined();
-		expect(
-			extractDeterministicLiteralRequest("List all lines in data/events.log containing error; warning"),
-		).toBeUndefined();
-		expect(
-			extractDeterministicLiteralRequest('List all lines in data/events.log containing "foo" or "bar"'),
-		).toBeUndefined();
-		expect(
-			extractDeterministicLiteralRequest('List all lines in data/events.log containing foo or "bar"'),
-		).toBeUndefined();
-		expect(
-			extractDeterministicLiteralRequest('For "login failures", list all lines in data/events.log'),
-		).toBeUndefined();
-		expect(extractDeterministicLiteralRequest("Debug why data/events.log stalls")).toBeUndefined();
-		expect(extractDeterministicLiteralRequest("List all lines in data/events.log")).toBeUndefined();
+	});
+
+	test("rejects generated two-literal and connector combinations", () => {
+		const literals = ["foo", "error", '"foo"', '"foo bar"', "'foo'", "`foo`"];
+		const connectors = [" and ", " or ", ", ", "; ", ", and ", ", or ", " or matching ", " and containing "];
+		const failures: Array<{ request: string; actual: unknown }> = [];
+		for (const first of literals) {
+			for (const second of literals) {
+				for (const connector of connectors) {
+					for (const request of [
+						`List all lines in data/events.log containing ${first}${connector}${second}`,
+						`Count lines in data/events.log containing ${first}${connector}${second}`,
+						`List all lines in data/events.log containing ${first}${connector}${second} and count them`,
+					]) {
+						const actual = extractDeterministicLiteralRequest(request);
+						if (actual !== undefined) failures.push({ request, actual });
+					}
+				}
+			}
+		}
+		expect(failures).toEqual([]);
 	});
 
 	test("matches ordered rows, duplicates, numeric fields, CRLF, UTF-8 and regex metacharacters", () => {
@@ -198,7 +249,10 @@ describe("deterministic literal list-all/count requests", () => {
 		if (!none.ok) return;
 		expect(none.matchCount).toBe(0);
 		expect(none.matchedLines).toEqual([]);
-		expect(formatDeterministicLiteralResult("x.log", none)).toContain("count=0");
+		const formatted = formatDeterministicLiteralResult("x.log", none);
+		expect(formatted.split("\n")[0]).toContain("source=x.log");
+		expect(formatted.split("\n")[0]).toContain('literal="missing"');
+		expect(formatted).toContain("count=0");
 		expect(computeDeterministicLiteralMatches("one\ntwo\n", "")).toEqual({
 			ok: false,
 			reason: "empty-literal",
@@ -257,6 +311,8 @@ describe("read tool deterministic literal route", () => {
 			);
 			const text = textOf(result);
 			expect(text).toContain("[Gill exact literal result]");
+			expect(text).toContain("source=");
+			expect(text).toContain('literal="EVENT_APPLY"');
 			expect(text).toContain("count=10");
 			expect(text).toContain("total_lines=200");
 			const rows = text.split("\n").filter(line => line.includes("EVENT_APPLY") && !line.startsWith("[Gill"));

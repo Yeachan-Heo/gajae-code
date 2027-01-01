@@ -40,13 +40,14 @@ export type DeterministicLiteralFailure = {
 	readonly reason: "empty-literal" | "invalid-utf8" | "too-large";
 };
 
-const COUNT_PATTERN =
-	/\b(?:exact\s+count|count(?:ing|s)?|how\s+many|number\s+of|total\s+(?:number|count)|tally|tallies)\b|(?:몇\s*개|개수|총\s*개수|세어|카운트)|(?:いくつ|件数|数えて)/iu;
-const LIST_ALL_PATTERN =
-	/\b(?:list|enumerate|show|give|report|return|print|output)\b[\s\S]*\b(?:all|every|each)\b|\b(?:all|every|each)\s+(?:matching\s+)?(?:lines?|rows?|matches?|occurrences?|entries|items?)\b|(?:모두|모든|전부|나열|목록)|(?:すべて|全て|全部|列挙|一覧)/iu;
-
-const KEYWORD_LITERAL_PATTERN =
-	/(?:containing|contains?|matching|matches?(?:\s+for)?|occurrences?\s+of|instances?\s+of|lines?\s+(?:with|containing)|rows?\s+(?:with|containing))\s+(?:the\s+)?(?:(?:literal|word|string|text|token|phrase|keyword|term)\s+)?(?:`([^`]*)`|"((?:[^"\\]|\\.)*)"|'([^']*)'|([^\s,;]+))/i;
+const SOURCE_SLOT = "(?:`([^`\\r\\n]+)`|\"([^\"\\r\\n]+)\"|'([^'\\r\\n]+)'|([A-Za-z0-9_.@~/-]+))";
+const INTRO_SLOT =
+	"(?:containing|contains|matching|matches?(?:\\s+for)?|occurrences?\\s+of|instances?\\s+of|with)\\s+(?:the\\s+)?(?:(?:literal|word|string|text|token|phrase|keyword|term)\\s+)?";
+const LITERAL_SLOT = "(?:`([^`\\r\\n]+)`|\"((?:[^\"\\\\\\r\\n]|\\\\.)+)\"|'([^'\\r\\n]+)'|([^\\s,;'\"`()\\[\\]{}]+?))";
+const COUNT_SUFFIX = "(?:,\\s*|\\s+)and\\s+(?:report(?:\\s+the)?(?:\\s+exact)?\\s+count|count\\s+them)";
+const LIST_ACTION_PREFIX =
+	"(?:list|enumerate|show|give|report|return|print|output)\\s+(?:all|every|each)\\s+(?:matching\\s+)?(?:lines?|rows?|matches?|occurrences?|entries|items?)\\s+";
+const COUNT_SUBJECT = "counts?(?:\\s+(?:all|the))?\\s+(?:lines?|rows?|entries?|matches?|occurrences?)";
 const STOPWORD_LITERALS = new Set([
 	"all",
 	"any",
@@ -136,16 +137,8 @@ const SOURCE_EXTENSIONS = new Set([
 	"conf",
 ]);
 
-function normalizeQuotedLiteral(value: string): string | undefined {
-	return value.length === 0 ? undefined : value;
-}
-
-function stripTrailingPunctuation(value: string): string {
-	return value.replace(/[.,;:!?]+$/u, "");
-}
-
 function normalizeUnquotedLiteral(value: string): string | undefined {
-	const cleaned = stripTrailingPunctuation(value.trim());
+	const cleaned = value.trim();
 	if (cleaned.length === 0) return undefined;
 	if (STOPWORD_LITERALS.has(cleaned.toLowerCase())) return undefined;
 	return cleaned;
@@ -172,68 +165,119 @@ export function extractDeterministicSourcePaths(requestText: string): string[] {
 	return paths;
 }
 
-function isExplicitClauseAction(text: string): boolean {
-	return /^(?:(?:and|or|then)\s+)?(?:also\s+)?(?:count|report|list|show|give|print|output|return|include|tally|enumerate|total|tell|explain|verify|check|describe|state|provide|fetch|find|compute|calculate)\b/iu.test(
-		text,
-	);
+interface DeterministicRequestForm {
+	readonly pattern: RegExp;
+	readonly wantsList: boolean;
+	readonly wantsCount: boolean;
+	readonly hasOptionalCountSuffix: boolean;
 }
 
-function unquotedLiteralEndsClause(after: string): boolean {
-	const trimmed = after.trimStart();
-	if (trimmed.length === 0) return true;
-	const punctuation = /^[.,;:!?)\]}]/u.exec(trimmed);
-	if (punctuation) {
-		const remainder = trimmed.slice(punctuation[0].length).trimStart();
-		return remainder.length === 0 || isExplicitClauseAction(remainder);
-	}
-	if (after.length === trimmed.length) return false;
-	return /^(?:and|or|then)\b/iu.test(trimmed) && isExplicitClauseAction(trimmed);
+const OPTIONAL_COUNT_CAPTURE = `(?:(${COUNT_SUFFIX}))?`;
+const TRAILING_SENTENCE_PUNCTUATION = "[.!?]?";
+const REQUEST_FORMS: readonly DeterministicRequestForm[] = [
+	{
+		pattern: new RegExp(
+			`^Inspect\\s+${SOURCE_SLOT},\\s+${LIST_ACTION_PREFIX}${INTRO_SLOT}${LITERAL_SLOT}${OPTIONAL_COUNT_CAPTURE}${TRAILING_SENTENCE_PUNCTUATION}$`,
+			"iu",
+		),
+		wantsList: true,
+		wantsCount: false,
+		hasOptionalCountSuffix: true,
+	},
+	{
+		pattern: new RegExp(
+			`^Inspect\\s+${SOURCE_SLOT},\\s+${COUNT_SUBJECT}\\s+${INTRO_SLOT}${LITERAL_SLOT}${TRAILING_SENTENCE_PUNCTUATION}$`,
+			"iu",
+		),
+		wantsList: false,
+		wantsCount: true,
+		hasOptionalCountSuffix: false,
+	},
+	{
+		pattern: new RegExp(
+			`^${LIST_ACTION_PREFIX}(?:in|from)\\s+${SOURCE_SLOT}\\s+${INTRO_SLOT}${LITERAL_SLOT}${OPTIONAL_COUNT_CAPTURE}${TRAILING_SENTENCE_PUNCTUATION}$`,
+			"iu",
+		),
+		wantsList: true,
+		wantsCount: false,
+		hasOptionalCountSuffix: true,
+	},
+	{
+		pattern: new RegExp(
+			`^${COUNT_SUBJECT}\\s+(?:in|from)\\s+${SOURCE_SLOT}\\s+${INTRO_SLOT}${LITERAL_SLOT}${TRAILING_SENTENCE_PUNCTUATION}$`,
+			"iu",
+		),
+		wantsList: false,
+		wantsCount: true,
+		hasOptionalCountSuffix: false,
+	},
+	{
+		pattern: new RegExp(
+			`^For\\s+${SOURCE_SLOT},\\s+${LIST_ACTION_PREFIX}${INTRO_SLOT}${LITERAL_SLOT}${OPTIONAL_COUNT_CAPTURE}${TRAILING_SENTENCE_PUNCTUATION}$`,
+			"iu",
+		),
+		wantsList: true,
+		wantsCount: false,
+		hasOptionalCountSuffix: true,
+	},
+	{
+		pattern: new RegExp(
+			`^For\\s+${SOURCE_SLOT},\\s+${COUNT_SUBJECT}\\s+${INTRO_SLOT}${LITERAL_SLOT}${TRAILING_SENTENCE_PUNCTUATION}$`,
+			"iu",
+		),
+		wantsList: false,
+		wantsCount: true,
+		hasOptionalCountSuffix: false,
+	},
+];
+
+function resolveRequestSource(match: RegExpExecArray, requestText: string): string | undefined {
+	const source = match[1] ?? match[2] ?? match[3] ?? match[4];
+	if (source === undefined || !looksLikeSourcePath(source)) return undefined;
+	const paths = extractDeterministicSourcePaths(requestText);
+	if (paths.length !== 1 || paths[0] !== source) return undefined;
+	return source;
 }
 
-function extractLiteral(requestText: string): string | undefined {
-	const sourcePaths = new Set(extractDeterministicSourcePaths(requestText));
-	// Prefer a literal explicitly introduced by a containing/matching phrase;
-	// skip rejected candidates (such as a quoted source path) and keep scanning.
-	const keywordPattern = new RegExp(KEYWORD_LITERAL_PATTERN.source, `${KEYWORD_LITERAL_PATTERN.flags}g`);
-	for (const keyword of requestText.matchAll(keywordPattern)) {
-		const after = requestText.slice((keyword.index ?? 0) + keyword[0].length);
-		const quoted = keyword[1] ?? keyword[2] ?? keyword[3];
-		if (quoted !== undefined) {
-			if (!unquotedLiteralEndsClause(after)) continue;
-			const decoded =
-				keyword[2] !== undefined
-					? (() => {
-							try {
-								return JSON.parse(`"${keyword[2]}"`) as string;
-							} catch {
-								return keyword[2]!;
-							}
-						})()
-					: quoted;
-			const cleaned = normalizeQuotedLiteral(decoded);
-			if (cleaned !== undefined && !looksLikeSourcePath(cleaned) && !sourcePaths.has(cleaned)) return cleaned;
-			continue;
+function resolveRequestLiteral(match: RegExpExecArray, requestText: string): string | undefined {
+	let literal: string | undefined;
+	if (match[5] !== undefined) {
+		literal = match[5];
+	} else if (match[6] !== undefined) {
+		try {
+			literal = JSON.parse(`"${match[6]}"`) as string;
+		} catch {
+			return undefined;
 		}
-		if (keyword[4] !== undefined) {
-			if (!unquotedLiteralEndsClause(after)) continue;
-			const cleaned = normalizeUnquotedLiteral(keyword[4]);
-			if (cleaned !== undefined && !looksLikeSourcePath(cleaned) && !sourcePaths.has(cleaned)) return cleaned;
-		}
+	} else if (match[7] !== undefined) {
+		literal = match[7];
+	} else if (match[8] !== undefined) {
+		literal = normalizeUnquotedLiteral(match[8]);
 	}
-	return undefined;
+	if (literal === undefined || literal.trim().length === 0) return undefined;
+	if (/[\r\n\u0000-\u001f\u007f]/u.test(literal)) return undefined;
+	if (looksLikeSourcePath(literal)) return undefined;
+	if (extractDeterministicSourcePaths(requestText).includes(literal)) return undefined;
+	return literal;
 }
 
 /** Parse an explicit literal list-all/count request; returns undefined when not explicit. */
 export function extractDeterministicLiteralRequest(requestText: string): DeterministicLiteralRequest | undefined {
 	const trimmed = requestText.trim();
 	if (!trimmed) return undefined;
-	const wantsCount = COUNT_PATTERN.test(trimmed);
-	const wantsList = LIST_ALL_PATTERN.test(trimmed);
-	if (!wantsCount && !wantsList) return undefined;
-	if (extractDeterministicSourcePaths(trimmed).length !== 1) return undefined;
-	const literal = extractLiteral(trimmed);
-	if (literal === undefined) return undefined;
-	return { literal, wantsList, wantsCount };
+	for (const form of REQUEST_FORMS) {
+		const match = form.pattern.exec(trimmed);
+		if (!match) continue;
+		if (resolveRequestSource(match, trimmed) === undefined) continue;
+		const literal = resolveRequestLiteral(match, trimmed);
+		if (literal === undefined) continue;
+		return {
+			literal,
+			wantsList: form.wantsList,
+			wantsCount: form.wantsCount || (form.hasOptionalCountSuffix && match[9] !== undefined),
+		};
+	}
+	return undefined;
 }
 
 function splitSourceLines(source: string): string[] {
