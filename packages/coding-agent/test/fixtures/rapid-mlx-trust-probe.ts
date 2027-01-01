@@ -4,9 +4,11 @@ import { rapidMlxModelManagerOptions } from "@gajae-code/ai/provider-models/open
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { $credentialEnv } from "@gajae-code/utils";
+import { widenLoopbackDiscoveryTimeouts } from "./loopback-discovery-timeout";
 
 const scratch = process.argv[2];
 if (!scratch) throw new Error("probe requires a scratch directory");
+widenLoopbackDiscoveryTimeouts();
 const auth = await AuthStorage.create(path.join(scratch, "probe-auth.db"));
 try {
 	const registry = new ModelRegistry(auth, path.join(scratch, "models.json"));

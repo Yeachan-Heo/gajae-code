@@ -52,6 +52,7 @@ import { ConfigDirectoryError } from "./config/machine-identity";
 import {
 	activateModelProfile,
 	applyModelProfileRuntimeBindings,
+	isProjectSourcedModelProfileDefault,
 	ModelProfileCredentialError,
 } from "./config/model-profile-activation";
 import { UnknownModelProfileError } from "./config/model-profile-contract";
@@ -729,18 +730,44 @@ async function applyStartupModelProfilesWithPolicy(
 	const explicitModel = args.parsedArgs.model ? (args.startupModel ?? args.session.model) : undefined;
 	const defaultProfile = args.settings.get("modelProfile.default");
 	const restoredChain = args.session.getConfiguredModelChainState?.("default");
-	const restoredSessionProfile =
-		args.session.wasSessionProfileRestored?.() ||
-		(args.settings.get("session.resumeModelBehavior") !== "useCurrentDefault" &&
-			restoredChain !== undefined &&
-			!restoredChain.preserveGlobalProfile &&
-			!["legacy_session", "profile-activation"].includes(restoredChain.origin));
-	const skipDefaultProfile = restoredSessionProfile && args.parsedArgs.mpreset === undefined;
-	const defaultProfileResolution = args.settings.getResolutionSnapshot()["modelProfile.default"];
-	const defaultProfileProjectSourced =
-		defaultProfile !== undefined &&
-		defaultProfileResolution.origin === "project" &&
-		defaultProfileResolution.layers.includes("project");
+	const restoredProfileState = args.session.getSessionModelProfileState?.();
+	const usesCurrentDefault = args.settings.get("session.resumeModelBehavior") === "useCurrentDefault";
+	// A session-owned preset wins over the global default. A session model choice
+	// or explicit startup --model keeps its model while the global profile still
+	// supplies the remaining roles.
+	const restoredProfileExplicitlyCleared =
+		restoredChain?.origin === "model_selection" && restoredProfileState?.preset === null;
+	const skipDefaultProfile =
+		args.parsedArgs.mpreset === undefined &&
+		!usesCurrentDefault &&
+		(args.session.wasSessionProfileRestored?.() === true ||
+			(restoredChain !== undefined &&
+				!restoredChain.preserveGlobalProfile &&
+				!["legacy_session", "profile-activation", "startup-override"].includes(restoredChain.origin) &&
+				(restoredChain.origin !== "model_selection" || restoredProfileExplicitlyCleared)));
+	const preserveSessionModel =
+		!usesCurrentDefault &&
+		((explicitModel !== undefined && restoredProfileState?.sessionScoped === true) ||
+			(restoredChain !== undefined && ["startup-override", "model_selection"].includes(restoredChain.origin)));
+	// A resumed session that keeps its own usable saved model (resolved from its saved
+	// chain) must still start when the inherited global preset is missing credentials:
+	// report the unapplied roles, do not replace or fail the saved model.
+	const sessionModel = args.session.model;
+	const sessionKeepsOwnModel =
+		!usesCurrentDefault &&
+		sessionModel !== undefined &&
+		restoredChain !== undefined &&
+		((preserveSessionModel && ["startup-override", "model_selection"].includes(restoredChain.origin)) ||
+			(restoredChain.origin === "legacy_session" && restoredChain.entries.length === 1)) &&
+		restoredChain.entries.some(entry => {
+			const parsed = parseModelString(entry);
+			return parsed?.provider === sessionModel.provider && parsed.id === sessionModel.id;
+		});
+	const defaultProfileProjectSourced = isProjectSourcedModelProfileDefault(
+		args.settings,
+		defaultProfile,
+		args.modelRegistry.getModelProfiles?.() ?? new Map(),
+	);
 	const preferCachedProfiles =
 		(args.preferCachedModels === true && args.parsedArgs.mpreset !== undefined) ||
 		(args.preferCachedDefaultProfile === true && defaultProfile !== undefined);
@@ -759,10 +786,10 @@ async function applyStartupModelProfilesWithPolicy(
 					thinkingLevelOverride: args.settings.has("defaultThinkingLevel")
 						? args.settings.get("defaultThinkingLevel")
 						: undefined,
-					tolerateCredentialError: tolerateDefaultProfileFailure,
+					tolerateCredentialError: tolerateDefaultProfileFailure || sessionKeepsOwnModel,
 					tolerateUnknownDefault:
 						onUnknownDefault !== undefined || (allowMissingDefault && tolerateDefaultProfileFailure),
-					runtimeBindingsOnly: args.session.hasRecoveredDefaultFallbackChain(),
+					runtimeBindingsOnly: args.session.hasRecoveredDefaultFallbackChain() || preserveSessionModel,
 					userSelectionRevision,
 					projectSourcedDefault: defaultProfileProjectSourced,
 					inheritedGlobalDefault: true,

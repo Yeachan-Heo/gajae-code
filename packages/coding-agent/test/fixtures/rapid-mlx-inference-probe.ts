@@ -3,6 +3,7 @@
 import { rapidMlxModelManagerOptions } from "@gajae-code/ai/provider-models/openai-compat";
 import { stream } from "@gajae-code/ai/stream";
 import type { Model } from "@gajae-code/ai/types";
+import { widenLoopbackDiscoveryTimeouts } from "./loopback-discovery-timeout";
 
 const mode = process.argv[2];
 const baseUrl = Bun.env.PROBE_BASE_URL;
@@ -15,6 +16,7 @@ if (!mode || !baseUrl) throw new Error("probe requires a mode and PROBE_BASE_URL
 await fetch(`${baseUrl}/control`).catch(() => undefined);
 
 if (mode === "discovery") {
+	widenLoopbackDiscoveryTimeouts();
 	// Keyless descriptor discovery is the path a `gjc` session runs before any
 	// credential exists. It must not consult the proxy either.
 	const models = await rapidMlxModelManagerOptions({ baseUrl }).fetchDynamicModels?.();
