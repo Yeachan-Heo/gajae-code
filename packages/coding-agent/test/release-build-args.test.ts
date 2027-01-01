@@ -54,6 +54,8 @@ describe("release build compile args", () => {
 		expect(releaseEntrypoints).toContain("./packages/coding-agent/src/tools/bash-rm-guard-worker.ts");
 		expect(releaseEntrypoints).toContain("./packages/coding-agent/src/eval/js/worker-entry.ts");
 		expect(releaseArgs).toContain("./packages/stats/src/sync-worker.ts");
+		expect(releaseArgs).toContain("./packages/coding-agent/src/session/internal/artifact-hosted-writer-worker.ts");
+		expect(buildDevCompileArgs()).toContain("./src/session/internal/artifact-hosted-writer-worker.ts");
 		expect(releaseArgs).toContain("./packages/coding-agent/src/tools/browser/tab-worker-entry.ts");
 		expect(releaseArgs).toContain("./packages/coding-agent/src/tools/bash-rm-guard-worker.ts");
 		expect(releaseArgs).toContain("./packages/coding-agent/src/eval/js/worker-entry.ts");

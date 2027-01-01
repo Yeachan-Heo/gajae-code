@@ -209,6 +209,57 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
 			expect(fs.readdirSync(payloadPath)).toEqual([]);
 		});
 
+		it("rejects standalone exact namespace markers without changing them and accepts similar names", async () => {
+			const store = openStore();
+			seedTranscript(store, lines(header));
+			const payload = createPayload(store);
+
+			for (const [marker, directory] of [
+				["artifact-checkpoint", false],
+				["artifact-binding", false],
+				["artifact-work", false],
+				["artifact-generation", false],
+				["artifacts-v2", true],
+				["next-id", false],
+				["artifact-issuance", false],
+				["+0.shards", true],
+			] as const) {
+				const pathMarker = path.join(payload, marker);
+				if (directory) fs.mkdirSync(pathMarker, { mode: 0o700 });
+				else leaf(payload, marker);
+				const before = fs.readdirSync(payload).sort();
+				await expect(inspectLegacyArtifactMigration(store, name, "s")).rejects.toThrow(
+					"artifact_namespace_present",
+				);
+				expect(fs.readdirSync(payload).sort()).toEqual(before);
+				fs.rmSync(pathMarker, { recursive: directory });
+			}
+
+			for (const similar of [
+				"artifact-generation.log",
+				"artifacts-v2.log",
+				"next-id.log",
+				"artifact-issuance.log",
+				"+0shards",
+				"artifact-checkpoint.log",
+				"artifact-binding.log",
+				"artifact-work.log",
+			])
+				leaf(payload, similar);
+			const before = fs.readdirSync(payload).sort();
+			const result = await inspectLegacyArtifactMigration(store, name, "s");
+			expect(result.allocation).toBe("historical_bound_unproven");
+			expect(result.artifacts).toEqual({
+				distinctIdCount: 0,
+				claimCount: 0,
+				payloadCount: 0,
+				missingClaimCount: 0,
+				missingPayloadCount: 0,
+				observedNextIdLowerBound: 0n,
+			});
+			expect(fs.readdirSync(payload).sort()).toEqual(before);
+		});
+
 		it("rejects duplicate and ambiguous artifact evidence using the inventory contracts", async () => {
 			const store = openStore();
 			seedTranscript(store, lines(header));
