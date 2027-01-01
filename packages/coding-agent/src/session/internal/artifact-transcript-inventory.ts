@@ -1,3 +1,4 @@
+import * as crypto from "node:crypto";
 import * as timers from "node:timers/promises";
 import { isRecord } from "@gajae-code/utils";
 import {
@@ -7,6 +8,7 @@ import {
 	isSessionTranscriptFileName,
 	type StoredSessionRecord,
 } from "../../sdk/session-readonly/format";
+import type { ManagedFileSnapshot } from "../../sdk/session-readonly/inspection";
 import { parseFilesystemScope } from "../session-confinement";
 import type { FileEntry } from "../session-manager";
 import { createBoundedLineChunkConsumer, decodeBoundedJsonLine, hasStrictSessionSchema } from "./bounded-transcript";
@@ -89,9 +91,32 @@ export async function inventoryArtifactTranscript(
 	sessionId: string,
 	signal?: AbortSignal,
 ): Promise<ArtifactTranscriptInventory> {
+	const inventory: ArtifactTranscriptInventory = { recordCount: 0, mentionCount: 0, highestMentionedId: null };
+	await scanTranscript(store, name, sessionId, { inventory, signal });
+	return inventory;
+}
+
+/** Hash the exact validated records, not a second open or re-serialized JSON. */
+export async function fingerprintArtifactTranscript(
+	store: ManagedSessionDescendantStore,
+	name: string,
+	sessionId: string,
+	signal?: AbortSignal,
+): Promise<ManagedFileSnapshot["identity"]> {
+	const hash = crypto.createHash("sha256");
+	const { dev, ino, size, mtimeNs, ctimeNs } = await scanTranscript(store, name, sessionId, { hash, signal });
+	return { dev, ino, nlink: 1n, size, mtimeNs, ctimeNs, sha256: hash.digest("hex") };
+}
+
+async function scanTranscript(
+	store: ManagedSessionDescendantStore,
+	name: string,
+	sessionId: string,
+	options: ({ inventory: ArtifactTranscriptInventory } | { hash: crypto.Hash }) & { signal?: AbortSignal },
+) {
+	const { signal } = options;
 	signal?.throwIfAborted();
 	const descriptor = captureInventoryTranscript(store, name, sessionId);
-	const inventory: ArtifactTranscriptInventory = { recordCount: 0, mentionCount: 0, highestMentionedId: null };
 	const consumer = createBoundedLineChunkConsumer((start, line) => {
 		let record: unknown;
 		try {
@@ -101,8 +126,10 @@ export async function inventoryArtifactTranscript(
 		}
 		if (!isRecord(record) || !validRecord(record, start === 0, sessionId))
 			throw new Error("invalid_artifact_transcript");
-		observeReferences(record, inventory);
-		inventory.recordCount++;
+		if ("inventory" in options) {
+			observeReferences(record, options.inventory);
+			options.inventory.recordCount++;
+		}
 		return undefined;
 	});
 	for (let offset = 0; offset < descriptor.size; offset += CHUNK_BYTES) {
@@ -114,6 +141,7 @@ export async function inventoryArtifactTranscript(
 		const length = Math.min(CHUNK_BYTES, descriptor.size - offset);
 		const { bytes } = store.readRangeExpectedSync(name, offset, length, descriptor);
 		if (bytes.byteLength !== length) throw new Error("artifact_transcript_short_read");
+		if ("hash" in options) options.hash.update(bytes);
 		const failure = consumer.consume(Buffer.from(bytes.buffer, bytes.byteOffset, length), offset);
 		if (failure) throw new Error(`artifact_transcript_${failure}`);
 	}
@@ -123,5 +151,5 @@ export async function inventoryArtifactTranscript(
 	if (!store.captureArtifactDescriptor(name)) throw new Error("artifact_transcript_missing");
 	store.readRangeExpectedSync(name, 0, 0, descriptor);
 	signal?.throwIfAborted();
-	return inventory;
+	return descriptor;
 }

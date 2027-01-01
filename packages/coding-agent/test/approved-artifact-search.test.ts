@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import type { SecretEntry } from "../src/secrets";
 import { ApprovedArtifactSearch } from "../src/session/internal/approved-artifact-search";
 import type { ArtifactCommittedReader, ArtifactCommittedRecord } from "../src/session/internal/artifact-search-index";
 
@@ -8,13 +9,17 @@ afterEach(() => {
 	while (scopes.length > 0) scopes.pop()?.close();
 });
 
+function plainSecrets(...secrets: string[]): SecretEntry[] {
+	return secrets.map(content => ({ type: "plain" as const, content }));
+}
+
 function createScope(
 	sessionId: string,
 	readApproved: ArtifactCommittedReader,
 	isCurrent: () => boolean = () => true,
-	plainSecrets: readonly string[] = [],
+	secretEntries: readonly SecretEntry[] = [],
 ): ApprovedArtifactSearch {
-	const scope = new ApprovedArtifactSearch({ sessionId, readApproved, isCurrent, plainSecrets });
+	const scope = new ApprovedArtifactSearch({ sessionId, readApproved, isCurrent, secretEntries });
 	scopes.push(scope);
 	return scope;
 }
@@ -146,7 +151,7 @@ describe("ApprovedArtifactSearch", () => {
 			"session-a",
 			(_sessionId, id) => store.get(id) ?? null,
 			() => true,
-			["hunter2", "secret", "secretword"],
+			plainSecrets("hunter2", "secret", "secretword"),
 		);
 		await admit(scope, "1");
 		for (const secret of ["hunter2", "secret", "secretword"]) {
@@ -158,10 +163,10 @@ describe("ApprovedArtifactSearch", () => {
 	});
 
 	it("snapshots policy and masks across the exact preview boundary before cutting", async () => {
-		const secrets = ["confidentialphrase"];
+		const secrets = plainSecrets("confidentialphrase");
 		const scope = createScope(
 			"session-a",
-			(_, id) => record(id, `${"a".repeat(501)} confidentialphrase after`),
+			(_, id) => record(id, `${`a`.repeat(501)} confidentialphrase after`),
 			() => true,
 			secrets,
 		);
@@ -169,6 +174,270 @@ describe("ApprovedArtifactSearch", () => {
 		await admit(scope, "7");
 		expect(scope.search("confidentialphrase").hits).toEqual([]);
 		expect(scope.search("artifact://7").hits[0]?.snippet).toBe(`${"a".repeat(501)} [REDACTED]`);
+	});
+
+	it("redacts configured regex and multiline secrets before indexing and slicing", async () => {
+		const entries: SecretEntry[] = [
+			{ type: "regex", content: "TOKEN-[0-9]{4}" },
+			{ type: "regex", content: "BEGIN-SECRET[\\s\\S]*?END-SECRET" },
+		];
+		const store = new Map([
+			["1", record("1", `${`x`.repeat(18)}TOKEN-5678${`x`.repeat(122)} needle boundary`)],
+			["2", record("2", "alpha BEGIN-SECRET\nTOKEN-9999 hidden-line\nEND-SECRET needle omega")],
+		]);
+		const scope = createScope(
+			"session-a",
+			(_, id) => store.get(id) ?? null,
+			() => true,
+			entries,
+		);
+		await admit(scope, "1", "2");
+		for (const secret of ["TOKEN-5678", "TOKEN-9999", "BEGIN-SECRET", "hidden-line", "END-SECRET"])
+			expect(scope.search(secret)).toEqual({ kind: "fulltext", hits: [] });
+		const hits = scope.search("needle").hits;
+		expect(hits.map(hit => hit.id).sort()).toEqual(["1", "2"]);
+		for (const hit of hits) {
+			expect(hit.snippet).toContain("needle");
+			expect(hit.snippet).not.toMatch(/TOKEN-|5678|9999|BEGIN-SECRET|END-SECRET|hidden-line/);
+		}
+		expect(hits.find(hit => hit.id === "2")?.snippet).toContain("[REDACTED]");
+		expect(scope.search("2").hits[0]?.snippet).not.toMatch(/BEGIN-SECRET|END-SECRET|hidden-line/);
+	});
+
+	it("masks sanitize-joined secrets before an excerpt boundary can cut them", async () => {
+		const entries: SecretEntry[] = [
+			{ type: "regex", content: "TOKEN-[0-9]{4}" },
+			{ type: "plain", content: "secretpassword123" },
+		];
+		const store = new Map([
+			["3", record("3", `TOK\u001b[31mEN-5678${`y`.repeat(120)} needle`)],
+			["4", record("4", `sec\u0007retpassword123${`x`.repeat(120)} needle`)],
+		]);
+		const scope = createScope(
+			"session-a",
+			(_, id) => store.get(id) ?? null,
+			() => true,
+			entries,
+		);
+		await admit(scope, "3", "4");
+		for (const secret of ["EN-5678", "5678", "secretpassword123", "word123"])
+			expect(scope.search(secret).hits).toEqual([]);
+		const hits = scope.search("needle").hits;
+		expect(hits.map(hit => hit.id).sort()).toEqual(["3", "4"]);
+		for (const hit of hits) {
+			expect(hit.snippet).toContain("needle");
+			expect(hit.snippet).not.toMatch(/5678|word123|TOKEN-|secretpassword123/);
+		}
+	});
+
+	it("masks multiline plain secrets across CRLF and display-flattened forms", async () => {
+		const entries = plainSecrets("BEGIN-SECRET\nhidden\nEND-SECRET");
+		const store = new Map([
+			["5", record("5", "before BEGIN-SECRET\r\nhidden\r\nEND-SECRET needle")],
+			["6", record("6", "before BEGIN-SECRET hidden END-SECRET needle")],
+		]);
+		const scope = createScope(
+			"session-a",
+			(_, id) => store.get(id) ?? null,
+			() => true,
+			entries,
+		);
+		await admit(scope, "5", "6");
+		expect(scope.search("hidden").hits).toEqual([]);
+		const hits = scope.search("needle").hits;
+		expect(hits.map(hit => hit.id).sort()).toEqual(["5", "6"]);
+		for (const hit of hits) {
+			expect(hit.snippet).toContain("needle");
+			expect(hit.snippet).not.toMatch(/BEGIN-SECRET|hidden|END-SECRET/);
+		}
+	});
+
+	it("masks line-anchored and boundary-sensitive regex secrets without losing lines", async () => {
+		const entries: SecretEntry[] = [
+			{ type: "regex", content: "^TOKEN-[0-9]{4}$", flags: "m" },
+			{ type: "regex", content: "\\bTOKEN-[0-9]{4}\\b" },
+		];
+		const store = new Map([
+			["7", record("7", `alpha\nTOK\u001b[31mEN-5678\nneedle`)],
+			["8", record("8", `xTOKEN-1234 ${"a".repeat(116)} needle`)],
+		]);
+		const scope = createScope(
+			"session-a",
+			(_, id) => store.get(id) ?? null,
+			() => true,
+			entries,
+		);
+		await admit(scope, "7", "8");
+		for (const secret of ["EN-5678", "1234"]) expect(scope.search(secret).hits).toEqual([]);
+		const hits = scope.search("needle").hits;
+		expect(hits.map(hit => hit.id).sort()).toEqual(["7", "8"]);
+		for (const hit of hits) {
+			expect(hit.snippet).toContain("needle");
+			expect(hit.snippet).not.toMatch(/5678|1234|TOKEN-/);
+		}
+	});
+
+	it("preserves U+2028 and U+2029 line boundaries for anchored regex secrets", async () => {
+		const entries: SecretEntry[] = [{ type: "regex", content: "^TOKEN-[0-9]{4}$", flags: "m" }];
+		const store = new Map([
+			["12", record("12", `alpha\u2028TOK\u001b[31mEN-5678\u2028needle`)],
+			["13", record("13", `alpha\u2029TOK\u001b[31mEN-5678\u2029needle`)],
+		]);
+		const scope = createScope(
+			"session-a",
+			(_, id) => store.get(id) ?? null,
+			() => true,
+			entries,
+		);
+		await admit(scope, "12", "13");
+		expect(scope.search("TOKEN-5678").hits).toEqual([]);
+		const hits = scope.search("needle").hits;
+		expect(hits.map(hit => hit.id).sort()).toEqual(["12", "13"]);
+		for (const hit of hits) {
+			expect(hit.snippet).toContain("needle");
+			expect(hit.snippet).not.toMatch(/5678|TOKEN-/);
+		}
+	});
+
+	it("re-redacts after shrinking a snippet whose boundary redaction expands", async () => {
+		const entries: SecretEntry[] = [
+			{ type: "regex", content: "^LEAKME" },
+			{ type: "regex", content: "\\bTOKEN-[0-9]{4}\\b" },
+		];
+		const body = `${"x".repeat(1000)}LEAKME${"a".repeat(121)} needle ${"b".repeat(362)} TOKEN-12345XYZ`;
+		const scope = createScope(
+			"session-a",
+			(_, id) => (id === "10" ? record("10", body) : null),
+			() => true,
+			entries,
+		);
+		await admit(scope, "10");
+		const hits = scope.search("needle").hits;
+		expect(hits).toHaveLength(1);
+		expect(hits[0]!.snippet).toContain("needle");
+		expect(hits[0]!.snippet).not.toMatch(/LEAKME|TOKEN-1234/);
+		expect(Buffer.byteLength(hits[0]!.snippet)).toBeLessThanOrEqual(512);
+	});
+
+	it("does not redact common spaces for a whitespace-only plain secret", async () => {
+		const entries = plainSecrets("\t");
+		const scope = createScope(
+			"session-a",
+			(_, id) => (id === "11" ? record("11", "alpha needle omega") : null),
+			() => true,
+			entries,
+		);
+		await admit(scope, "11");
+		expect(scope.search("needle").hits[0]?.snippet).toBe("alpha needle omega");
+	});
+
+	it("keeps boundary regex matches redacted across cap truncation without leaking prefixes", async () => {
+		const entries: SecretEntry[] = [
+			{ type: "regex", content: "^L" },
+			{ type: "regex", content: "[A-Z0-9]{18}$" },
+		];
+		const token = "LEAKTOKEN123456789";
+		const snippet = `L${"a".repeat(126)} needle ${"b".repeat(359)}${token}`;
+		expect(Buffer.byteLength(snippet)).toBe(512);
+		const body = `${`x`.repeat(10)}${snippet}.`;
+		const scope = createScope(
+			"session-a",
+			(_, id) => (id === "14" ? record("14", body) : null),
+			() => true,
+			entries,
+		);
+		await admit(scope, "14");
+		const hits = scope.search("needle").hits;
+		expect(hits).toHaveLength(1);
+		expect(hits[0]!.snippet).toContain("needle");
+		expect(hits[0]!.snippet).not.toMatch(/LEAKTOKE/);
+		expect(Buffer.byteLength(hits[0]!.snippet)).toBeLessThanOrEqual(512);
+	});
+
+	it("preserves U+2028 and U+2029 consumed by an earlier redacted match", async () => {
+		const entries: SecretEntry[] = [
+			{ type: "regex", content: "^TOKEN-[0-9]{4}$", flags: "m" },
+			{ type: "regex", content: "END\\s*" },
+		];
+		const scope = createScope(
+			"session-a",
+			(_, id) => (id === "15" ? record("15", `END\u2028TOK\u001b[31mEN-5678\u2028needle`) : null),
+			() => true,
+			entries,
+		);
+		await admit(scope, "15");
+		expect(scope.search("TOKEN-5678").hits).toEqual([]);
+		const hits = scope.search("needle").hits;
+		expect(hits).toHaveLength(1);
+		expect(hits[0]!.snippet).toContain("needle");
+		expect(hits[0]!.snippet).not.toMatch(/5678|TOKEN-/);
+	});
+
+	it("masks plain secrets that flatten mixed line-terminator and tab spacing", async () => {
+		const entries = plainSecrets("a\u2028\tb");
+		const scope = createScope(
+			"session-a",
+			(_, id) => (id === "16" ? record("16", "before a\u2028\t\u001b[31mb needle") : null),
+			() => true,
+			entries,
+		);
+		await admit(scope, "16");
+		const snippet = scope.search("needle").hits[0]?.snippet ?? "";
+		expect(snippet).toContain("[REDACTED]");
+		expect(snippet).not.toMatch(/a {2}b|a\tb/);
+	});
+
+	it("redacts boundary matches repeatedly when one replacement enables another", async () => {
+		const entries: SecretEntry[] = [
+			{ type: "regex", content: "^LEAK" },
+			{ type: "regex", content: "\\bTOKEN-[0-9]{4}\\b" },
+		];
+		const body = `xLEAKTOKEN-1234 ${"z".repeat(112)} needle omega`;
+		const scope = createScope(
+			"session-a",
+			(_, id) => (id === "17" ? record("17", body) : null),
+			() => true,
+			entries,
+		);
+		await admit(scope, "17");
+		const hits = scope.search("needle").hits;
+		expect(hits).toHaveLength(1);
+		expect(hits[0]!.snippet).toContain("needle");
+		expect(hits[0]!.snippet).not.toMatch(/LEAK|TOKEN-1234/);
+	});
+
+	it("redacts chained body matches to a fixed point before indexing", async () => {
+		const entries: SecretEntry[] = [
+			{ type: "regex", content: "LEAK x" },
+			{ type: "regex", content: "\\bTOKEN-[0-9]{4}\\b" },
+		];
+		const scope = createScope(
+			"session-a",
+			(_, id) => (id === "18" ? record("18", "LEAK\nxTOKEN-1234 needle") : null),
+			() => true,
+			entries,
+		);
+		await admit(scope, "18");
+		expect(scope.search("TOKEN").hits).toEqual([]);
+		const hits = scope.search("needle").hits;
+		expect(hits).toHaveLength(1);
+		expect(hits[0]!.snippet).toContain("needle");
+		expect(hits[0]!.snippet).not.toMatch(/TOKEN-1234/);
+	});
+
+	it("drops a document when redaction cannot remove a marker-matching secret", async () => {
+		const entries: SecretEntry[] = [
+			{ type: "plain", content: "secret" },
+			{ type: "regex", content: "\\[REDACTED\\]" },
+		];
+		const scope = createScope(
+			"session-a",
+			(_, id) => (id === "19" ? record("19", "alpha secret needle") : null),
+			() => true,
+			entries,
+		);
+		await admit(scope, "19");
+		expect(scope.search("needle").hits).toEqual([]);
 	});
 
 	it("withholds full-text hits from another generation or a null record", async () => {

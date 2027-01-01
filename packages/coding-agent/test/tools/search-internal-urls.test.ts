@@ -361,35 +361,40 @@ describe("SearchTool internal URL resolution", () => {
 		expect(calls).toHaveLength(0);
 	});
 
-	it("rejects mixed artifact search when manager approval is revoked during regular grep", async () => {
-		await Bun.write(path.join(artifactsDir, "4.bash.log"), "artifact needle line\n");
-		await Bun.write(path.join(tmpDir, "mixed.txt"), "mixed needle line\n");
-		const mixedPath = path.resolve(tmpDir, "mixed.txt");
+	for (const revoked of ["manager approval", "session generation"]) {
+		it(`rejects mixed artifact search when ${revoked} changes during regular grep`, async () => {
+			await Bun.write(path.join(artifactsDir, "4.bash.log"), "artifact needle line\n");
+			await Bun.write(path.join(tmpDir, "mixed.txt"), "mixed needle line\n");
+			const mixedPath = path.resolve(tmpDir, "mixed.txt");
 
-		for (const pattern of ["needle", "absent-token"]) {
-			let authorized = true;
-			const manager = new ArtifactManager(artifactsDir);
-			const session = createSession({
-				getArtifactManager: () => manager,
-				isArtifactManagerAuthorized: candidate => candidate === manager && authorized,
-				getSnapshotArtifactsDir: () => null,
-				getAuthorizedArtifactsDirs: () => [artifactsDir],
-			});
-			const { grep, calls } = createRecordedGrep(options => {
-				authorized = false;
-				return grepResultForMix(options.pattern);
-			});
-			const tool = new SearchTool(session, { grep });
+			for (const pattern of ["needle", "absent-token"]) {
+				let changed = false;
+				const manager = new ArtifactManager(artifactsDir);
+				const session = createSession({
+					getArtifactManager: () => manager,
+					isArtifactManagerAuthorized: candidate =>
+						candidate === manager && !(changed && revoked === "manager approval"),
+					getSnapshotArtifactsDir: () => null,
+					getAuthorizedArtifactsDirs: () => [artifactsDir],
+					getSessionId: () => "same-session",
+					getSessionIdentityGeneration: () => (changed && revoked === "session generation" ? 1 : 0),
+				});
+				const { grep, calls } = createRecordedGrep(options => {
+					changed = true;
+					return grepResultForMix(options.pattern);
+				});
+				const tool = new SearchTool(session, { grep });
 
-			await expect(
-				tool.execute("test-call", {
-					pattern,
-					paths: ["artifact://4", "mixed.txt"],
-				}),
-			).rejects.toThrow("not authorized");
-			expect(calls.map(call => path.resolve(call.path))).toEqual([mixedPath]);
-		}
-	});
+				await expect(
+					tool.execute("test-call", {
+						pattern,
+						paths: ["artifact://4", "mixed.txt"],
+					}),
+				).rejects.toThrow("not authorized");
+				expect(calls.map(call => path.resolve(call.path))).toEqual([mixedPath]);
+			}
+		});
+	}
 
 	it("rejects mixed artifact search when the artifact file is replaced with same bytes during regular grep", async () => {
 		const artifactContent = "artifact needle line\n";

@@ -5,6 +5,7 @@ import type { SSHHost } from "../../src/capability/ssh";
 import { Settings } from "../../src/config/settings";
 import type { ToolSession } from "../../src/sdk";
 import { createReadonlySessionManager, SessionManager } from "../../src/session/session-manager";
+import { OutputSink } from "../../src/session/streaming-output";
 import * as connectionManager from "../../src/ssh/connection-manager";
 import type { SSHResult } from "../../src/ssh/ssh-executor";
 import * as sshExecutor from "../../src/ssh/ssh-executor";
@@ -674,6 +675,36 @@ describe("ssh remote output trust boundary", () => {
 		} finally {
 			saveArtifact.mockRestore();
 		}
+	});
+
+	it("ssh execute counts capped UTF-8 artifact bytes and omissions once through a pathless publisher", async () => {
+		const publishArtifact = vi.fn(async () => "ssh-unicode");
+		const session = {
+			settings: Settings.isolated(),
+			allocateOutputArtifact: async () => ({}),
+			captureArtifactPublication: () => publishArtifact,
+		} as unknown as ToolSession;
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async (_host, _command, options) => {
+			const sink = new OutputSink({
+				artifactPublisher: options?.artifactPublisher,
+				artifactMaxBytes: 4,
+				spillThreshold: 2,
+			});
+			sink.push("界界");
+			return { exitCode: 0, cancelled: false, ...(await sink.dump()) };
+		};
+
+		const result = await settle(tool(session).execute("ssh-utf8-cap", { host: "box", command: "cat", timeout: 1 }));
+		const truncation = result.details?.meta?.truncation;
+
+		expect(publishArtifact).toHaveBeenCalledTimes(1);
+		expect(publishArtifact).toHaveBeenCalledWith("界", "ssh");
+		expect(truncation).toMatchObject({
+			artifactId: "ssh-unicode",
+			totalBytes: Buffer.byteLength("界界", "utf-8"),
+			artifactTruncatedBytes: 3,
+		});
 	});
 
 	const remote = overlongRemote("HEADMARKER", "TAILMARKER");

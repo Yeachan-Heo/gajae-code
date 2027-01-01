@@ -253,13 +253,12 @@ function createSshArtifactPublisher(
 	artifactPublication: SessionArtifactPublication | undefined,
 ): TerminalArtifactPublisher | undefined {
 	if (!artifactPublication) return undefined;
-	return async (content, info) => {
+	return async content => {
 		try {
 			const artifactId = await artifactPublication(content, "ssh");
 			if (!artifactId) return { status: "unavailable" };
-			return info.omittedBytes > 0
-				? { status: "published", artifactId, omittedBytes: info.omittedBytes }
-				: { status: "published", artifactId };
+			// OutputSink already counts source omissions; this adapter makes no further cut.
+			return { status: "published", artifactId };
 		} catch (error) {
 			return { status: "failed", diagnostic: error instanceof Error ? error.message : String(error) };
 		}

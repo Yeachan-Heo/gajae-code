@@ -17,6 +17,11 @@ import { CURRENT_SESSION_VERSION } from "../../src/sdk/session-readonly/format";
 import { AgentSession, type AgentSessionEvent } from "../../src/session/agent-session";
 import { ArtifactManager } from "../../src/session/artifacts";
 import { AuthStorage } from "../../src/session/auth-storage";
+import { createArtifactNamespace } from "../../src/session/internal/artifact-namespace";
+import {
+	ManagedSessionDescendantStore,
+	managedDirectoryRoot,
+} from "../../src/session/internal/managed-session-storage";
 import { SessionManager, SessionManagerTestHooks } from "../../src/session/session-manager";
 import { FileSessionStorage } from "../../src/session/session-storage";
 import { AgentOutputManager, TaskTool } from "../../src/task";
@@ -1488,4 +1493,68 @@ describe("task no-session output refs", () => {
 			await owner.close();
 		}
 	});
+});
+
+describe.skipIf(process.platform !== "linux")("task namespace artifact manager rejection", () => {
+	afterEach(() => {
+		AsyncJobManager.resetForTests();
+		InternalUrlRouter.resetForTests();
+		vi.restoreAllMocks();
+	});
+
+	for (const mode of ["shared", "ensure"] as const) {
+		it(`rejects a namespace manager (${mode}) before job registration or session changes`, async () => {
+			vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+				agents: [TEST_AGENT],
+				projectAgentsDir: null,
+			});
+			const createAgentSession = vi
+				.spyOn(sdkModule, "createAgentSession")
+				.mockResolvedValue(createSessionResult(createYieldingSession(`namespace ${mode} child must not run`)));
+			const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-task-namespace-manager-")));
+			const parent = new ManagedSessionDescendantStore(managedDirectoryRoot(root), root);
+			let manager: ArtifactManager | undefined;
+			const jobManager = new AsyncJobManager({ onJobComplete: async () => {} });
+			AsyncJobManager.setInstance(jobManager);
+			try {
+				const binding = await createArtifactNamespace(parent);
+				manager = ArtifactManager.openNamespaceManager(parent, binding);
+				expect(manager.getManagedStore()).toBeUndefined();
+				expect(manager.getManagedRootAuthority()).toBeDefined();
+				expect(manager.getManagedSubtreeRootAuthority()).toBeDefined();
+
+				const session = createSession(null, `namespace-${mode}-${Snowflake.next()}`);
+				const issued = manager;
+				const getManager = () => (mode === "shared" ? issued : null);
+				const ensureManager = vi.fn(async () => issued);
+				session.getArtifactManager = getManager;
+				session.ensureArtifactManager = ensureManager;
+				session.isArtifactManagerAuthorized = candidate => candidate === issued;
+				const register = vi.spyOn(session, "registerSessionCleanup");
+				const rootBefore = (await fs.readdir(root, { recursive: true })).sort();
+				const tool = await TaskTool.create(session);
+
+				await expect(
+					tool.execute("tool-call", {
+						agent: "executor",
+						tasks: [{ id: "NoSession", description: "produce output", assignment: "Return a result." }],
+					} as TaskParams),
+				).rejects.toThrow("Managed task persistence authority is unavailable");
+
+				expect(createAgentSession).not.toHaveBeenCalled();
+				expect(jobManager.getSubagentRecords()).toEqual([]);
+				expect(jobManager.getJobsSnapshot().jobs).toEqual([]);
+				expect((await fs.readdir(root, { recursive: true })).sort()).toEqual(rootBefore);
+				expect(register).not.toHaveBeenCalled();
+				expect(session.getArtifactManager).toBe(getManager);
+				expect(session.getArtifactsDir?.()).toBeNull();
+				expect(ensureManager).toHaveBeenCalledTimes(mode === "ensure" ? 1 : 0);
+			} finally {
+				await jobManager.dispose({ timeoutMs: 1000 });
+				manager?.close();
+				parent.close();
+				await fs.rm(root, { recursive: true, force: true });
+			}
+		});
+	}
 });

@@ -492,6 +492,18 @@ export interface ExecutorOptions {
 	parentTaskPool?: SessionTaskPool;
 }
 
+function requireManagedTaskStore(manager: ArtifactManager) {
+	const store = manager.getManagedStore();
+	if (!store) throw new Error("Managed task persistence authority is unavailable");
+	return store;
+}
+
+// A namespace manager hides its writable store. Its directory is not an
+// alternative destination for legacy child transcripts or output sidecars.
+export function assertTaskArtifactAuthority(manager: ArtifactManager | null | undefined): void {
+	if (manager?.getManagedRootAuthority()) requireManagedTaskStore(manager);
+}
+
 export class ManagedTaskPersistence {
 	readonly #taskId: string;
 	readonly #getArtifacts: () => ArtifactManager;
@@ -506,8 +518,7 @@ export class ManagedTaskPersistence {
 		this.#taskId = validateAllocatedTaskId(taskId);
 		this.#getArtifacts = getArtifacts;
 		this.#publication = publication;
-		if (!artifacts.getManagedSubtreeRootAuthority())
-			throw new Error("Managed task persistence authority is unavailable");
+		requireManagedTaskStore(artifacts);
 	}
 
 	async openSession(
@@ -516,8 +527,7 @@ export class ManagedTaskPersistence {
 		filesystemScope?: "cwd",
 	): Promise<SessionManager> {
 		const artifacts = this.#getArtifacts();
-		const store = artifacts.getManagedStore();
-		if (!store) throw new Error("Managed task persistence authority is unavailable");
+		const store = requireManagedTaskStore(artifacts);
 		artifacts.assertManagedBinding();
 		const sessionFile = path.join(artifacts.dir, `${this.#taskId}.jsonl`);
 		const session = await SessionManager.openNestedManaged(
@@ -536,8 +546,7 @@ export class ManagedTaskPersistence {
 	async openStagedSession(cwd: string, attemptId?: string, filesystemScope?: "cwd"): Promise<SessionManager> {
 		const open = async (parentPublicationHeld: boolean) => {
 			const artifacts = this.#getArtifacts();
-			const store = artifacts.getManagedStore();
-			if (!store) throw new Error("Managed task persistence authority is unavailable");
+			const store = requireManagedTaskStore(artifacts);
 			artifacts.assertManagedBinding();
 			const sessionFile = path.join(artifacts.dir, `${this.#taskId}.jsonl`);
 			const session = await SessionManager.stagedNestedManaged(
@@ -563,6 +572,7 @@ export class ManagedTaskPersistence {
 	async publishOutput(rawOutput: string, metadata: Uint8Array): Promise<void> {
 		const publish = async () => {
 			const artifacts = this.#getArtifacts();
+			requireManagedTaskStore(artifacts);
 			artifacts.assertManagedBinding();
 			const assertPublicationOwner = () => {
 				const current = this.#getArtifacts();
@@ -588,6 +598,7 @@ export class ManagedTaskPersistence {
 	async publishReviewFindings(findings: ReportFindingDetails[]): Promise<ReviewFindingsArtifactRef> {
 		const publish = async () => {
 			const artifacts = this.#getArtifacts();
+			requireManagedTaskStore(artifacts);
 			artifacts.assertManagedBinding();
 			const assertPublicationOwner = () => {
 				const current = this.#getArtifacts();
@@ -1291,6 +1302,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 		};
 	}
 
+	assertTaskArtifactAuthority(options.parentArtifactManager);
 	// Set up artifact paths and write input file upfront if artifacts dir provided
 	let subtaskSessionFile: string | undefined = options.sessionFile ?? undefined;
 	if (!subtaskSessionFile && options.artifactsDir) {
@@ -3471,6 +3483,8 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 	) {
 		return runSubprocessOnce(options);
 	}
+	// Probe options deliberately strip persistence, so check the parent before spawning one.
+	assertTaskArtifactAuthority(options.parentArtifactManager);
 	const attempts: AutoroutingAttempt[] = [];
 	const consumed = new Set<string>();
 	const skips = buildBoundedRoutingSkips(options.autoroutingSkips);

@@ -24560,7 +24560,7 @@ export class SessionManager {
 		try {
 			this.#assertArtifactPublicationOwner(publicationOwner);
 			const manager = this.#getOrCreateArtifactManager();
-			if (!manager || manager.getManagedStore() || manager.getAttemptId() !== undefined) return {};
+			if (!manager || manager.getManagedRootAuthority() || manager.getAttemptId() !== undefined) return {};
 			const token = this.#syncArtifactLifecycle();
 			const sessionId = this.#sessionId;
 			const sessionFile = this.#sessionFile;
