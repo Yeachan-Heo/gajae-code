@@ -3449,11 +3449,7 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 			if (sysShadowed) break;
 		}
 	}
-	if (
-		/(?:^|[;\n:])[ \t]*[A-Za-z_]\w*[ \t]*(?::[^=\n;]+?)?[ \t]*=(?![=>])[ \t]*\([^;\n]*\bsys\b/.test(code) ||
-		/\)\s*\.\s*(?:stdout|stderr|write)\b\s*(?:\|\|=|&&=|\?\?=|[+\-*/%&|^@]?=)(?!=|>)/.test(code)
-	)
-		compromised = true;
+	if (/\)\s*\.\s*(?:stdout|stderr|write)\b\s*(?:\|\|=|&&=|\?\?=|[+\-*/%&|^@]?=)(?!=|>)/.test(code)) compromised = true;
 
 	const sysAliases = new Set<string>(["sys"]);
 	const streamAliases = new Set<string>();
@@ -3564,6 +3560,35 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 
 	const escapeList = (names: Set<string>): string =>
 		[...names].map(name => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+	const referencesMutableStream = (expression: string, alias: string): boolean => {
+		const token = alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+		const streamAccess = new RegExp(
+			`(?<![\\w$.])${token}\\s*(?:\\.\\s*(?:stdout|stderr)\\b|\\[\\s*["'](?:stdout|stderr)["']\\s*\\])`,
+		);
+		const bareReference = new RegExp(
+			`(?<![\\w$.])${token}(?![\\w$])(?!\\s*(?:\\.\\s*[A-Za-z_]\\w*|\\[\\s*["'][A-Za-z_]\\w*["']\\s*\\]))`,
+		);
+		return streamAccess.test(expression) || bareReference.test(expression);
+	};
+	for (const match of code.matchAll(
+		/(?:^|[;\n:])[ \t]*[A-Za-z_]\w*[ \t]*(?::[^=\n;]+?)?[ \t]*=(?![=>])[ \t]*\(([^;\n]*)/g,
+	)) {
+		const expression = match[1] ?? "";
+		for (const alias of sysAliases) {
+			if (referencesMutableStream(expression, alias)) {
+				compromised = true;
+				break;
+			}
+		}
+		if (compromised) break;
+		for (const alias of streamAliases) {
+			if (referencesMutableStream(expression, alias)) {
+				compromised = true;
+				break;
+			}
+		}
+		if (compromised) break;
+	}
 	const assignment = "(?:\\*\\*=|\\/\\/=|>>=|<<=|:=|[+\\-*\\/%&|^@]?=(?!=|>))";
 	const chain = "(?:\\s*(?:\\.\\s*[A-Za-z_]\\w*|\\[[^\\]\\n]*\\]))*";
 	const annotation = "(?:\\s*:\\s*[^=\\n;]+?)?";

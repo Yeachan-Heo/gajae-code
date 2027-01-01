@@ -4737,6 +4737,34 @@ describe("unresolved bash mutation guard", () => {
 		});
 	});
 
+	it("keeps parenthesized Python sys metadata reads classified as read-only", async () => {
+		const cwd = await makeTempRoot();
+		for (const command of [
+			`python3 -c 'import sys; version = (sys.version_info.major, sys.version_info.minor); print(version)'`,
+			`python3 -c 'import sys as s; version = (s.version_info.major, s.version_info.minor); print(version)'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+		const code = "import sys\nversion = (sys.version_info.major, sys.version_info.minor)\nprint(version)\n";
+		const toolDecision = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("python"),
+			args: { code },
+		});
+		expect({ code, blocked: toolDecision.blocked }).toEqual({ code, blocked: false });
+
+		// Complex parenthesized expressions that still expose a mutable stream stay fail-closed.
+		for (const command of [
+			`python3 -c 'import sys; stream = (sys if True else None); stream.stdout = None; print("x")'`,
+			`python3 -c 'import sys; stream = sys.stdout; target = (stream if True else None); print(target)'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+		}
+	});
+
 	it("blocks parenthesized Python sys aliases and subprocess receivers piping to protected state", async () => {
 		const cwd = await makeTempRoot();
 		for (const command of [
