@@ -145,6 +145,8 @@ export interface SessionIndexEvent {
 	sessionId: string;
 	/** Temporary launch/registration intent, retained only for this host identity. */
 	ephemeral?: boolean;
+	/** Session opted out of managed notification delivery; notification daemons skip attachment. */
+	notificationsOptOut?: boolean;
 	/** Persisted `--confine` scope copied from the registering session manager. */
 	filesystemScope?: FilesystemScope;
 	locator: SessionLocatorV2;
@@ -184,6 +186,16 @@ export interface SessionIndexEvent {
 	forcedStaleRelease?: boolean;
 	/** OS process incarnation (C1); absent on legacy v1/v2 events. */
 	hostIncarnation?: string;
+	/**
+	 * Normalized host session-storage module bound to this host's transcripts.
+	 * Absent means the default file store or a registration predating provider binding.
+	 */
+	hostStorageModule?: string;
+	/**
+	 * Effective-store identity marker read from the host's configured store at registration.
+	 * Broker-private: never returned by session list or any SDK response.
+	 */
+	hostStorageIdentity?: string;
 	/** Present on host_heartbeat checkpoints (C2). */
 	activity?: SessionActivity;
 	masterRole?: MasterRoleAttestationV2;
@@ -194,6 +206,8 @@ export interface IndexedSession {
 	sessionId: string;
 	/** Temporary hosts are internal inventory only, never public list/resume targets. */
 	ephemeral?: boolean;
+	/** Session opted out of managed notification delivery; notification daemons skip attachment. */
+	notificationsOptOut?: boolean;
 	/** Persisted `--confine` provenance; ACP session/list hides these indexed rows. */
 	filesystemScope?: FilesystemScope;
 	locator: SessionLocatorV2;
@@ -216,6 +230,10 @@ export interface IndexedSession {
 	/** True only for a terminal-uncertain claim written by a forced stale-worktree release. */
 	forcedStaleRelease?: boolean;
 	hostIncarnation?: string;
+	/** Normalized host session-storage module bound to this host; absent for the default file store. */
+	hostStorageModule?: string;
+	/** Broker-private effective-store identity bound to this live host's transcripts. */
+	hostStorageIdentity?: string;
 	identityProvenance: SessionIdentityProvenance;
 	activity?: SessionActivity;
 	/** Wall-clock timestamp of the latest admitted heartbeat, when one exists. */
@@ -463,6 +481,31 @@ const tupleKey = (event: SessionIndexEvent) =>
 	`${event.sessionId}\u0000${event.endpointGeneration}\u0000${event.locator.stateRoot}`;
 /** Composite identity (C1): (sessionId, generation, process incarnation, stateRoot). */
 const effectiveIncarnation = (event: SessionIndexEvent) => event.hostIncarnation ?? event.processIncarnation;
+
+type RegistrationAuthorityFields = Pick<
+	SessionIndexEvent,
+	| "sessionId"
+	| "endpointGeneration"
+	| "pid"
+	| "processIncarnation"
+	| "hostIncarnation"
+	| "lifecycleRequestId"
+	| "endpointMtimeMs"
+	| "endpointFileId"
+>;
+
+/** True when a broker-authored event belongs to the exact host registration it follows. */
+function sameRegistrationAuthority(left: RegistrationAuthorityFields, right: RegistrationAuthorityFields): boolean {
+	return (
+		left.sessionId === right.sessionId &&
+		left.endpointGeneration === right.endpointGeneration &&
+		left.pid === right.pid &&
+		(left.hostIncarnation ?? left.processIncarnation) === (right.hostIncarnation ?? right.processIncarnation) &&
+		left.lifecycleRequestId === right.lifecycleRequestId &&
+		left.endpointMtimeMs === right.endpointMtimeMs &&
+		left.endpointFileId === right.endpointFileId
+	);
+}
 const identityKey = (event: SessionIndexEvent) => `${tupleKey(event)}\u0000${effectiveIncarnation(event) ?? ""}`;
 
 function hasSessionLocatorV2(event: SessionIndexEvent): boolean {
@@ -701,6 +744,12 @@ function projectIdentity(
 	const evidenceTs = Math.max(heartbeat?.ts ?? 0, latest.type === "host_registered" ? latest.ts : 0);
 	const heartbeatFresh = evidenceTs > 0 && now - evidenceTs < 2 * SESSION_HEARTBEAT_INTERVAL_MS;
 	const recordedIncarnation = effectiveIncarnation(latest);
+	const registrationHostStorageModule = state.registration
+		? state.registration.hostStorageModule
+		: latest.hostStorageModule;
+	const registrationHostStorageIdentity = state.registration
+		? state.registration.hostStorageIdentity
+		: latest.hostStorageIdentity;
 	// OS incarnation probes are never taken while the machine-global index lock is
 	// held (#4544): callers that already probed pass the observation in, and
 	// unlocked callers probe directly. On Windows a probe can spawn powershell.exe
@@ -733,6 +782,10 @@ function projectIdentity(
 		indexSeq: latest.indexSeq,
 		hostIncarnation: latest.hostIncarnation,
 		masterRole: latest.masterRole,
+		...(registrationHostStorageModule === undefined ? {} : { hostStorageModule: registrationHostStorageModule }),
+		...(registrationHostStorageIdentity === undefined
+			? {}
+			: { hostStorageIdentity: registrationHostStorageIdentity }),
 		identityProvenance: recordedIncarnation === undefined ? "legacy" : "composite",
 		...(latest.filesystemScope === "cwd" || state.registration?.filesystemScope === "cwd"
 			? { filesystemScope: "cwd" as const }
@@ -740,6 +793,7 @@ function projectIdentity(
 		activity: heartbeat?.activity,
 		lastHeartbeatAt: heartbeat?.ts,
 		...(state.registration?.ephemeral || (!state.registration && state.ephemeralLaunch) ? { ephemeral: true } : {}),
+		notificationsOptOut: state.registration?.notificationsOptOut,
 		ambiguous,
 		terminal,
 		live:
@@ -1080,7 +1134,8 @@ function isValidSnapshot(snapshot: unknown): snapshot is { indexSeq: number; eve
  * contributes no events to re-derive). Tombstone rule "retain" exempts deleted sessions
  * from age/row eviction (C4 audit evidence retained); "expire" evicts them like any
  * other session. Registration events retain identity-scoped metadata such as the
- * ephemeral marker.
+ * ephemeral marker and notification consent. Preserve complete events (including
+ * additive fields unknown to resident v4 hosts) and their original checksums.
  */
 function compactEvents(events: SessionIndexEvent[], policy: ResolvedRetentionPolicy): SessionIndexEvent[] {
 	if (events.length === 0) return events;
@@ -2491,6 +2546,7 @@ export class SessionIndex {
 	async append(
 		input: Omit<SessionIndexEvent, "version" | "indexSeq" | "checksum" | "ts"> &
 			Partial<Pick<SessionIndexEvent, "ts">>,
+		expectedRegistrationSeq?: number,
 	): Promise<SessionIndexEvent> {
 		const indexPath = path.resolve(logFor(this.#agentDir));
 		return await SessionIndex.#enqueue(indexPath, async () => {
@@ -2530,8 +2586,38 @@ export class SessionIndex {
 						`sdk broker: session index self-repaired before append (${repair.reason ?? "corrupt suffix"}); evidence quarantined at ${repair.quarantinePath ?? "unknown"}`,
 					);
 				}
+				// A delayed consent change must never revive an unregistered or replaced host.
+				// A broker-recorded cwd reconciliation for the same authority is not a
+				// replacement, so consent may update the original registration and must
+				// retain the reconciled locator.
+				let reconciledLocator: SessionLocatorV2 | undefined;
+				if (expectedRegistrationSeq !== undefined) {
+					const stateRoot = path.resolve(input.locator.stateRoot);
+					const registration = this.#events.findLast(
+						event =>
+							event.type === "host_registered" &&
+							event.sessionId === input.sessionId &&
+							event.indexSeq === expectedRegistrationSeq &&
+							path.resolve(event.locator.stateRoot) === stateRoot,
+					);
+					if (!registration || !sameRegistrationAuthority(input, registration))
+						throw new Error("Session registration changed before notification consent was published");
+					for (const event of this.#events) {
+						if (
+							event.sessionId !== input.sessionId ||
+							event.indexSeq <= expectedRegistrationSeq ||
+							event.type === "host_heartbeat" ||
+							path.resolve(event.locator.stateRoot) !== stateRoot
+						)
+							continue;
+						if (event.type !== "record_reconciled" || !sameRegistrationAuthority(event, registration))
+							throw new Error("Session registration changed before notification consent was published");
+						reconciledLocator = event.locator;
+					}
+				}
 				const unsigned: Omit<SessionIndexEvent, "checksum"> = {
 					...input,
+					...(reconciledLocator ? { locator: reconciledLocator } : {}),
 					version: SESSION_INDEX_EVENT_VERSION,
 					indexSeq: this.indexSeq + 1,
 					ts: input.ts ?? Date.now(),
@@ -3036,6 +3122,44 @@ export class SessionIndex {
 				.sessions,
 			warnings: this.#warnings,
 		};
+	}
+
+	/**
+	 * Best-effort read-only scan for live session hosts registered by an older
+	 * build without notification consent metadata. Never takes the index lock or
+	 * creates directories, so post-update diagnostics cannot mutate a caller's
+	 * agent directory (or block on a busy writer).
+	 */
+	async listLiveLegacyNotificationHosts(): Promise<Array<{ sessionId: string; pid: number }>> {
+		const scan = await this.#scan();
+		return reduceEvents([...scan.snapshotEvents, ...scan.validLogEvents], this.#policy.clock(), this.#agentDir)
+			.sessions.filter(
+				session => session.live && session.endpointGeneration > 0 && session.notificationsOptOut === undefined,
+			)
+			.map(session => ({ sessionId: session.sessionId, pid: session.pid }))
+			.sort((left, right) => left.sessionId.localeCompare(right.sessionId));
+	}
+
+	/**
+	 * Best-effort read-only scan for live session hosts whose notification consent
+	 * is either explicitly opted out or unknown (registered by an older build).
+	 * A consent-unaware notification target must not restart its daemon while one
+	 * of these hosts is live.
+	 */
+	async listLiveNotificationConsentUnsafeHosts(): Promise<
+		Array<{ sessionId: string; pid: number; notificationsOptOut?: boolean }>
+	> {
+		const scan = await this.#scan();
+		return reduceEvents([...scan.snapshotEvents, ...scan.validLogEvents], this.#policy.clock(), this.#agentDir)
+			.sessions.filter(
+				session => session.live && session.endpointGeneration > 0 && session.notificationsOptOut !== false,
+			)
+			.map(session => ({
+				sessionId: session.sessionId,
+				pid: session.pid,
+				...(session.notificationsOptOut === undefined ? {} : { notificationsOptOut: session.notificationsOptOut }),
+			}))
+			.sort((left, right) => left.sessionId.localeCompare(right.sessionId));
 	}
 
 	/**
@@ -3596,6 +3720,8 @@ export class SessionIndex {
 							...(row.hostIncarnation === undefined ? {} : { hostIncarnation: row.hostIncarnation }),
 							...(row.masterRole === undefined ? {} : { masterRole: row.masterRole }),
 							...(row.filesystemScope === undefined ? {} : { filesystemScope: row.filesystemScope }),
+							...(row.hostStorageModule === undefined ? {} : { hostStorageModule: row.hostStorageModule }),
+							...(row.hostStorageIdentity === undefined ? {} : { hostStorageIdentity: row.hostStorageIdentity }),
 							// Preserve the host's last observed activity state while this
 							// broker-owned heartbeat only renews liveness. A live idle host
 							// must not be rewritten as active merely because its pid is alive.
@@ -3660,6 +3786,30 @@ export class SessionIndex {
 			: undefined;
 	}
 
+	/** Latest committed registration for one exact authority, for post-commit consent recovery. */
+	findLatestHostRegistrationForAuthority(
+		expected: Pick<
+			SessionIndexEvent,
+			| "sessionId"
+			| "endpointGeneration"
+			| "pid"
+			| "processIncarnation"
+			| "hostIncarnation"
+			| "lifecycleRequestId"
+			| "endpointMtimeMs"
+			| "endpointFileId"
+			| "locator"
+		>,
+	): SessionIndexEvent | undefined {
+		const stateRoot = path.resolve(expected.locator.stateRoot);
+		return this.#events.findLast(
+			event =>
+				event.type === "host_registered" &&
+				path.resolve(event.locator.stateRoot) === stateRoot &&
+				sameRegistrationAuthority(event, expected),
+		);
+	}
+
 	findHostRegistration(
 		sessionId: string,
 		endpointGeneration: number,
@@ -3688,7 +3838,10 @@ export class SessionIndex {
 					indexSeq: event.indexSeq,
 					hostIncarnation: event.hostIncarnation,
 					masterRole: event.masterRole,
+					...(event.hostStorageModule === undefined ? {} : { hostStorageModule: event.hostStorageModule }),
+					...(event.hostStorageIdentity === undefined ? {} : { hostStorageIdentity: event.hostStorageIdentity }),
 					...(event.ephemeral ? { ephemeral: true } : {}),
+					notificationsOptOut: event.notificationsOptOut,
 					...(event.filesystemScope === undefined ? {} : { filesystemScope: event.filesystemScope }),
 					identityProvenance: event.hostIncarnation === undefined ? "legacy" : "composite",
 					ambiguous: false,

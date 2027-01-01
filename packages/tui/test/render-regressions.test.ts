@@ -16,7 +16,7 @@ import {
 import type { Terminal, TerminalAppearance } from "@gajae-code/tui/terminal";
 import { visibleWidth } from "@gajae-code/tui/utils";
 import { getDefaultTabWidth, setDefaultTabWidth } from "@gajae-code/utils";
-import { settle, VirtualTerminal, visible } from "./virtual-terminal";
+import { settle, settleRendered, VirtualTerminal, visible } from "./virtual-terminal";
 
 class MutableLinesComponent implements Component {
 	#lines: string[];
@@ -217,6 +217,10 @@ class StreamingImageTranscript implements Component {
 	append(): void {
 		this.#revision += 1;
 		this.#tailCount += 1;
+	}
+
+	touchStatus(): void {
+		this.#revision += 1;
 	}
 
 	invalidate(): void {}
@@ -596,6 +600,63 @@ describe("TUI terminal-state regressions", () => {
 				const followedOutput = term.getWriteLog().join("");
 				expect(followedOutput).toContain(encodeKittyPlacementDelete(placement!));
 				expect(extractKittyPlacementReferences(followedOutput)).toEqual([]);
+			} finally {
+				tui.stop();
+				setCellDimensions(originalCellDimensions);
+				setTerminalImageProtocol(originalProtocol);
+				resetKittyTransmissions();
+				setKittyTransmitWriter(sequence => process.stdout.write(sequence));
+			}
+		});
+
+		it("preserves a partially visible archived Kitty placement across a live viewport repaint", async () => {
+			const originalProtocol = TERMINAL.imageProtocol;
+			const originalCellDimensions = getCellDimensions();
+			setCellDimensions({ widthPx: 10, heightPx: 10 });
+			setTerminalImageProtocol(ImageProtocol.Kitty);
+			resetKittyTransmissions();
+			setKittyTransmitWriter(() => {});
+
+			const term = new VirtualTerminal(40, 6, { isProcessTerminal: true });
+			const tui = new TUI(term);
+			const transcript = new StreamingImageTranscript(
+				new Image(
+					"AA==",
+					"image/png",
+					{ fallbackColor: value => value },
+					{ maxWidthCells: 4, maxHeightCells: 2 },
+					{ widthPx: 20, heightPx: 20 },
+				),
+			);
+			const composer = new MutableLinesComponent(["composer"]);
+			tui.addChild(transcript);
+			tui.addChild(composer);
+			tui.setBottomPinnedComponent(composer);
+
+			try {
+				tui.start();
+				await settleRendered(term);
+				const [placement] = extractKittyPlacementReferences(term.getWriteLog().join(""));
+				expect(placement).toBeDefined();
+
+				term.clearWriteLog();
+				transcript.append();
+				tui.requestRender();
+				await settleRendered(term);
+				expect(term.getWriteLog().join("")).not.toContain(encodeKittyPlacementDelete(placement!));
+
+				const viewportBefore = visible(term);
+				const scrollbackBefore = term.getScrollBuffer().map(line => line.trimEnd());
+				term.clearWriteLog();
+				transcript.touchStatus();
+				tui.requestRender();
+				await settleRendered(term);
+				const repaintOutput = term.getWriteLog().join("");
+				expect(repaintOutput).toContain("tail-0");
+				expect(repaintOutput).not.toContain(encodeKittyPlacementDelete(placement!));
+				expect(extractKittyPlacementReferences(repaintOutput)).toEqual([]);
+				expect(visible(term)).toEqual(viewportBefore);
+				expect(term.getScrollBuffer().map(line => line.trimEnd())).toEqual(scrollbackBefore);
 			} finally {
 				tui.stop();
 				setCellDimensions(originalCellDimensions);

@@ -133,6 +133,8 @@ export interface StateWriterOptions {
 	 * chmodded or repaired.
 	 */
 	privateDurable?: { directory: string };
+	/** Sync the temporary file and parent directory chain before returning a durable marker publication. */
+	durable?: true;
 	receipt?: StateWriterReceiptContext;
 	audit?: StateWriterAuditContext;
 	sourceRevision?: number;
@@ -1389,8 +1391,13 @@ export async function writeJsonAtomic(
 	value: unknown,
 	options?: StateWriterOptions,
 ): Promise<string> {
-	const filePath = resolveGjcTarget(targetPath, cwdForOptions(options));
-	await atomicWrite(filePath, jsonText(withWorkflowReceipt(value, buildReceipt(options))));
+	const cwd = cwdForOptions(options);
+	const filePath = resolveGjcTarget(targetPath, cwd);
+	await atomicWrite(
+		filePath,
+		jsonText(withWorkflowReceipt(value, buildReceipt(options))),
+		options?.durable ? cwd : undefined,
+	);
 	await maybeAudit(filePath, options);
 	return filePath;
 }

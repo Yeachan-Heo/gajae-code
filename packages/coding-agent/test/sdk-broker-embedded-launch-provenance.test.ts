@@ -94,19 +94,104 @@ async function startSourceBroker(input: {
 
 async function expectHostLaunchRefused(discovery: BrokerDiscovery, cwd: string): Promise<void> {
 	const client = await SdkClient.connect(discovery.url, discovery.token, { timeoutMs: 5_000 });
+	const createSession = async (): Promise<unknown> => {
+		// Discovery becomes readable before the broker finishes publishing, and every
+		// request is refused until then. Wait for that window to close.
+		const deadline = Date.now() + 10_000;
+		for (;;) {
+			try {
+				return await client.global(
+					"session.create",
+					{ cwd, stateRoot: path.join(cwd, ".gjc", "state"), readinessTimeoutMs: 10_000 },
+					{ idempotencyKey: "embedded-launch-provenance-refusal" },
+				);
+			} catch (error) {
+				const publishing = error instanceof Error && error.message === "broker publication is unavailable";
+				if (!publishing || Date.now() >= deadline) throw error;
+				await Bun.sleep(25);
+			}
+		}
+	};
 	try {
-		await expect(
-			client.global(
-				"session.create",
-				{ cwd, stateRoot: path.join(cwd, ".gjc", "state"), readinessTimeoutMs: 10_000 },
-				{ idempotencyKey: "embedded-launch-provenance-refusal" },
-			),
-		).rejects.toThrow(UNVERIFIED_EMBEDDED_LAUNCH_ENV_REFUSAL);
+		await expect(createSession()).rejects.toThrow(UNVERIFIED_EMBEDDED_LAUNCH_ENV_REFUSAL);
 	} finally {
 		await client.global("broker.shutdown", {}).catch(() => undefined);
 		await client.close().catch(() => undefined);
 	}
 }
+
+test("a head source launcher drops a project-only host store module from a pre-import snapshot without rejecting the launch", async () => {
+	if (process.platform === "win32") return;
+	const root = await tempRoot("gjc-broker-project-module-snapshot-");
+	const project = path.join(root, "project");
+	const agentDir = path.join(root, "agent");
+	const home = path.join(root, "home");
+	await Promise.all([project, agentDir, home].map(dir => fs.mkdir(dir, { recursive: true })));
+	const modulePath = path.join(project, "project-selected-store.ts");
+	await Bun.write(modulePath, "export default 1;\n");
+	await Bun.write(path.join(project, ".env"), `GJC_SESSION_STORAGE_MODULE=${modulePath}\n`);
+	const ensure = import.meta.resolve("../src/sdk/broker/ensure");
+	const hostStorage = import.meta.resolve("../src/session/host-session-storage");
+	const script = `
+		const snapshot = { ...process.env };
+		const { setBrokerLaunchEnvironment, brokerSpawnEnvironmentForTest } = await import(${JSON.stringify(ensure)});
+		const { resolveConfiguredHostSessionStorageModule } = await import(${JSON.stringify(hostStorage)});
+		setBrokerLaunchEnvironment(snapshot);
+		const broker = brokerSpawnEnvironmentForTest({ kind: "compiled", file: "gjc", args: [], env: {} });
+		process.stdout.write(JSON.stringify({
+			snapshotModule: snapshot.GJC_SESSION_STORAGE_MODULE ?? null,
+			brokerModule: broker.GJC_SESSION_STORAGE_MODULE ?? null,
+			brokerRejected: broker.GJC_SESSION_STORAGE_MODULE_REJECTED ?? null,
+			resolution: resolveConfiguredHostSessionStorageModule().kind,
+		}));
+	`;
+	const result = Bun.spawnSync([process.execPath, "-e", script], { cwd: project, env: cleanCommandEnv(home, {}) });
+	expect(result.exitCode, result.stderr.toString()).toBe(0);
+	expect(JSON.parse(result.stdout.toString())).toEqual({
+		snapshotModule: modulePath,
+		brokerModule: null,
+		brokerRejected: null,
+		resolution: "unset",
+	});
+}, 60_000);
+
+test("a head source launcher rejects a pre-import snapshot where an operator export repeats a project host store module", async () => {
+	if (process.platform === "win32") return;
+	const root = await tempRoot("gjc-broker-operator-module-snapshot-");
+	const project = path.join(root, "project");
+	const agentDir = path.join(root, "agent");
+	const home = path.join(root, "home");
+	await Promise.all([project, agentDir, home].map(dir => fs.mkdir(dir, { recursive: true })));
+	const modulePath = path.join(project, "repeated-store.ts");
+	await Bun.write(modulePath, "export default 1;\n");
+	await Bun.write(path.join(project, ".env"), `GJC_SESSION_STORAGE_MODULE=${modulePath}\n`);
+	const ensure = import.meta.resolve("../src/sdk/broker/ensure");
+	const hostStorage = import.meta.resolve("../src/session/host-session-storage");
+	const script = `
+		const snapshot = { ...process.env };
+		const { setBrokerLaunchEnvironment, brokerSpawnEnvironmentForTest } = await import(${JSON.stringify(ensure)});
+		const { resolveConfiguredHostSessionStorageModule } = await import(${JSON.stringify(hostStorage)});
+		setBrokerLaunchEnvironment(snapshot);
+		const broker = brokerSpawnEnvironmentForTest({ kind: "compiled", file: "gjc", args: [], env: {} });
+		process.stdout.write(JSON.stringify({
+			snapshotModule: snapshot.GJC_SESSION_STORAGE_MODULE ?? null,
+			brokerModule: broker.GJC_SESSION_STORAGE_MODULE ?? null,
+			brokerRejected: broker.GJC_SESSION_STORAGE_MODULE_REJECTED ?? null,
+			resolution: resolveConfiguredHostSessionStorageModule().kind,
+		}));
+	`;
+	const result = Bun.spawnSync([process.execPath, "-e", script], {
+		cwd: project,
+		env: cleanCommandEnv(home, { GJC_SESSION_STORAGE_MODULE: modulePath }),
+	});
+	expect(result.exitCode, result.stderr.toString()).toBe(0);
+	expect(JSON.parse(result.stdout.toString())).toEqual({
+		snapshotModule: modulePath,
+		brokerModule: null,
+		brokerRejected: "1",
+		resolution: "rejected",
+	});
+}, 60_000);
 
 test("a head source broker refuses an unfiltered legacy launch snapshot without provenance", async () => {
 	if (process.platform === "win32") return;

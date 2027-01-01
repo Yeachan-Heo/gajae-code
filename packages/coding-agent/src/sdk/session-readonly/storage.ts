@@ -78,6 +78,12 @@ export interface SessionStorageReader {
 	readBytesSync?(path: string): Uint8Array;
 	/** Exact bytes and descriptor-bound identity captured from one opened regular file. */
 	readSnapshotSync?(path: string): SessionStorageSnapshot;
+	/**
+	 * Descriptor-bound capped snapshot: refuses a file larger than `maxBytes` before allocating
+	 * or reading its bytes, and returns the final descriptor identity with the read bytes so
+	 * callers can reject growth that changed the snapshot after the precheck.
+	 */
+	readSnapshotBoundedSync?(path: string, maxBytes: number): SessionStorageSnapshot;
 	statSync(path: string): SessionStorageStat;
 	exists(path: string): Promise<boolean>;
 	readText(path: string): Promise<string>;
@@ -109,6 +115,31 @@ export class FileSessionReader implements SessionStorageReader {
 			const stat = statFromNode(fs.fstatSync(fd, { bigint: true }));
 			if (!stat.isFile) throw new Error(`Not a regular file: ${fpath}`);
 			return { bytes: fs.readFileSync(fd), stat };
+		} finally {
+			fs.closeSync(fd);
+		}
+	}
+
+	readSnapshotBoundedSync(fpath: string, maxBytes: number): SessionStorageSnapshot {
+		if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new RangeError("Invalid session snapshot byte bound");
+		const flags = fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0);
+		const fd = fs.openSync(fpath, flags);
+		try {
+			const before = fs.fstatSync(fd, { bigint: true });
+			if (!before.isFile()) throw new Error(`Not a regular file: ${fpath}`);
+			if (before.size > BigInt(maxBytes)) throw new Error("snapshot_exceeds_bound");
+			const size = Number(before.size);
+			const bytes = Buffer.alloc(size);
+			let offset = 0;
+			while (offset < size) {
+				const count = fs.readSync(fd, bytes, offset, size - offset, offset);
+				if (count === 0) throw new Error("source_changed");
+				offset += count;
+			}
+			const after = fs.fstatSync(fd, { bigint: true });
+			if (!after.isFile() || after.dev !== before.dev || after.ino !== before.ino || after.nlink !== before.nlink)
+				throw new Error("source_changed");
+			return { bytes, stat: statFromNode(after) };
 		} finally {
 			fs.closeSync(fd);
 		}

@@ -27,6 +27,7 @@ const childName = `time_${transcriptId}.jsonl`;
 const NO_MATCHES = "<untrusted-content>\nNo approved artifact matches\n</untrusted-content>";
 const roots: string[] = [];
 const stores: ManagedSessionDescendantStore[] = [];
+const settingsToClose: Settings[] = [];
 
 function open(dir: string, mode: "read-only" | "read-write" = "read-write") {
 	const root = managedDirectoryRoot(dir);
@@ -91,15 +92,36 @@ const scope = (
 	plainSecrets,
 	isCurrent: () => true,
 });
-const sessionFor = (target: acceptance.HostedArtifactAcceptanceTarget, state = { generation: 1 }): ToolSession => ({
+const sessionFor = (
+	target: acceptance.HostedArtifactAcceptanceTarget,
+	state = { generation: 1 },
+	settings: Settings = Settings.isolated({ "search.contextBefore": 0, "search.contextAfter": 0 }),
+): ToolSession => ({
 	cwd: target.transcripts.dir,
 	hasUI: false,
 	getSessionFile: () => path.join(target.transcripts.dir, target.name),
 	getSessionId: () => target.transcriptId,
 	getSessionIdentityGeneration: () => state.generation,
 	getSessionSpawns: () => "*",
-	settings: Settings.isolated({ "search.contextBefore": 0, "search.contextAfter": 0 }),
+	settings,
 });
+
+async function settingsForSecrets(secretsYaml: string): Promise<Settings> {
+	const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "hosted-search-secrets-"));
+	roots.push(root);
+	const cwd = path.join(root, "project");
+	const agentDir = path.join(root, "agent");
+	fs.mkdirSync(path.join(cwd, ".gjc"), { recursive: true });
+	fs.mkdirSync(agentDir, { recursive: true });
+	fs.writeFileSync(
+		path.join(agentDir, "config.yml"),
+		"secrets:\n  enabled: true\nsearch:\n  contextBefore: 0\n  contextAfter: 0\n",
+	);
+	fs.writeFileSync(path.join(agentDir, "secrets.yml"), secretsYaml);
+	const settings = await Settings.loadForScope({ cwd, agentDir });
+	settingsToClose.push(settings);
+	return settings;
+}
 const resultText = (result: { content: Array<{ type: string; text?: string }> }) =>
 	result.content
 		.filter(c => c.type === "text")
@@ -116,7 +138,8 @@ async function expectRefusal(run: Promise<unknown>): Promise<void> {
 	expect((error as Error).message).toContain("artifact discovery");
 }
 
-afterEach(() => {
+afterEach(async () => {
+	for (const settings of settingsToClose.splice(0)) await settings.close();
 	for (const store of stores.splice(0).reverse()) store.close();
 	for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
@@ -143,16 +166,16 @@ describe.skipIf(process.platform !== "linux")("hosted artifact search", () => {
 				{ filesystemRoot: f.target.transcripts.dir },
 			] as Partial<ToolSession>[];
 			for (const override of invalid)
-				expect(() =>
+				await expect(
 					bindArtifactDiscovery(
 						{ ...session, ...override } as ToolSession,
 						scope(f.target, f.transaction, [approvedId]),
 					),
-				).toThrow();
+				).rejects.toThrow();
 			const ids = [approvedId];
 			const owner = { ...f.target.owner };
 			const boundTarget: acceptance.HostedArtifactAcceptanceTarget = { ...f.target, owner };
-			bindArtifactDiscovery(session, scope(boundTarget, f.transaction, ids, ["hunter2"]));
+			await bindArtifactDiscovery(session, scope(boundTarget, f.transaction, ids, ["hunter2"]));
 			Object.assign(owner, { generation: "mutated-generation", attemptId: crypto.randomUUID() });
 			ids.push(unapprovedId);
 			Object.assign(boundTarget, { owner: { ...owner, generation: "replaced-owner" } });
@@ -194,11 +217,11 @@ describe.skipIf(process.platform !== "linux")("hosted artifact search", () => {
 				expect(exact).not.toContain(`ID ${gapId}:`);
 			}
 			const direct = scope(f.target, f.transaction, [approvedId, gapId], ["hunter2"]);
-			expect(await acceptedSearch.searchAcceptedArtifacts(direct, "needle", signal())).toMatchObject({
+			expect(await acceptedSearch.searchAcceptedArtifacts(direct, "needle", signal(), [])).toMatchObject({
 				kind: "fulltext",
 			});
 			expect(
-				await acceptedSearch.searchAcceptedArtifacts(direct, `artifact://${approvedId}`, signal()),
+				await acceptedSearch.searchAcceptedArtifacts(direct, `artifact://${approvedId}`, signal(), []),
 			).toMatchObject({
 				kind: "exact",
 			});
@@ -212,12 +235,73 @@ describe.skipIf(process.platform !== "linux")("hosted artifact search", () => {
 	);
 
 	it.serial(
+		"redacts configured regex and multiline secrets on the direct tool route",
+		async () => {
+			const settings = await settingsForSecrets(
+				"- type: regex\n  content: 'TOKEN-[0-9]{4}'\n- type: regex\n  content: 'BEGIN-SECRET[\\s\\S]*?END-SECRET'\n",
+			);
+			const boundary = `${`x`.repeat(18)}TOKEN-5678${`x`.repeat(122)} needle boundary`;
+			const multiline = "alpha BEGIN-SECRET\nTOKEN-9999 hidden-line\nEND-SECRET needle omega";
+			const f = await setup([
+				{ tool: "bash", bytes: Buffer.from(boundary) },
+				{ tool: "bash", bytes: Buffer.from(multiline) },
+			]);
+			const approvedIds = [f.transaction.start, f.transaction.start + 1];
+			await acceptance.recordHostedArtifactAcceptance(f.target, f.transaction, f.expected, signal());
+			const session = sessionFor(f.target, { generation: 1 }, settings);
+			await bindArtifactDiscovery(session, scope(f.target, f.transaction, approvedIds));
+			const tool = await searchTool(session);
+			const nearby = await tool.execute("nearby", { pattern: "needle", paths: ["artifact://approved"] });
+			const text = resultText(nearby);
+			const display = (nearby.details as { displayContent?: string } | undefined)?.displayContent;
+			expect(typeof display).toBe("string");
+			for (const out of [text, display ?? ""]) {
+				expect(out).toContain(`ID ${approvedIds[0]}:`);
+				expect(out).toContain(`ID ${approvedIds[1]}:`);
+				expect(out).toContain("needle");
+				expect(out).toContain("[REDACTED]");
+				for (const leaked of [
+					"TOKEN-5678",
+					"5678",
+					"TOKEN-9999",
+					"9999",
+					"BEGIN-SECRET",
+					"END-SECRET",
+					"hidden-line",
+				])
+					expect(out).not.toContain(leaked);
+			}
+			for (const query of ["TOKEN-5678", "TOKEN-9999", "BEGIN-SECRET", "hidden-line", "END-SECRET"])
+				expect(
+					resultText(await tool.execute(`only-${query}`, { pattern: query, paths: ["artifact://approved"] })),
+				).toBe(NO_MATCHES);
+		},
+		20_000,
+	);
+
+	it.serial(
+		"rejects binding when the configured secret policy cannot be loaded",
+		async () => {
+			const settings = await settingsForSecrets("not-a-list\n");
+			const f = await setup([{ tool: "bash", bytes: Buffer.from("alpha TOKEN-1234 needle omega") }]);
+			await acceptance.recordHostedArtifactAcceptance(f.target, f.transaction, f.expected, signal());
+			const session = sessionFor(f.target, { generation: 1 }, settings);
+			await expect(
+				bindArtifactDiscovery(session, scope(f.target, f.transaction, [f.transaction.start])),
+			).rejects.toThrow("artifact discovery");
+			const tool = await searchTool(session);
+			expect(tool.description).not.toContain("artifact://approved");
+		},
+		20_000,
+	);
+
+	it.serial(
 		"rechecks the worker's checkpoint at wrapped delivery",
 		async () => {
 			const f = await setup([{ tool: "bash", bytes: Buffer.from("needle accepted") }]);
 			await acceptance.recordHostedArtifactAcceptance(f.target, f.transaction, f.expected, signal());
 			const session = sessionFor(f.target);
-			bindArtifactDiscovery(session, scope(f.target, f.transaction, [f.transaction.start]));
+			await bindArtifactDiscovery(session, scope(f.target, f.transaction, [f.transaction.start]));
 			const tool = await searchTool(session);
 			const execute = SearchTool.prototype.execute;
 			const spy = vi.spyOn(SearchTool.prototype, "execute").mockImplementationOnce(async function (
@@ -252,7 +336,12 @@ describe.skipIf(process.platform !== "linux")("hosted artifact search", () => {
 				{ ...f.target, owner: { ...f.target.owner, transcripts: f.target.transcripts } },
 			])
 				await expect(
-					acceptedSearch.searchAcceptedArtifacts(scope(wrong, f.transaction, [approvedId]), "needle", signal()),
+					acceptedSearch.searchAcceptedArtifacts(
+						scope(wrong, f.transaction, [approvedId]),
+						"needle",
+						signal(),
+						[],
+					),
 				).rejects.toThrow();
 			for (const change of ["host-close", "owner-transcript-close", "host-change"] as const) {
 				const current = await setup([{ tool: "bash", bytes: Buffer.from("needle accepted") }]);
@@ -263,7 +352,10 @@ describe.skipIf(process.platform !== "linux")("hosted artifact search", () => {
 					signal(),
 				);
 				const session = sessionFor(current.target);
-				bindArtifactDiscovery(session, scope(current.target, current.transaction, [current.transaction.start]));
+				await bindArtifactDiscovery(
+					session,
+					scope(current.target, current.transaction, [current.transaction.start]),
+				);
 				const tool = await searchTool(session);
 				const run = async () =>
 					resultText(await tool.execute("search", { pattern: "needle", paths: ["artifact://approved"] }));

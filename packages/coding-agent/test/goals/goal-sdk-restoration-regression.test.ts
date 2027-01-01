@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -6,6 +6,7 @@ import { Agent } from "@gajae-code/agent-core";
 import { getBundledModel } from "@gajae-code/ai/models";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
+import * as ultragoalCancellation from "../../src/gjc-runtime/ultragoal-cancellation";
 import type { Goal } from "../../src/goals/state";
 import { AgentSession } from "../../src/session/agent-session";
 import { AuthStorage } from "../../src/session/auth-storage";
@@ -115,6 +116,128 @@ describe("goal SDK restoration regression test for issue #7947", () => {
 				expect(goalState.reason).toBe("completed");
 			}
 		} finally {
+			await session.dispose();
+			await manager.close();
+		}
+	});
+
+	it("preserves a goal created while startup restoration awaits cancellation checks", async () => {
+		const manager = SessionManager.create(cwd, SessionManager.managedDestination(cwd, agentDir));
+		manager.appendMessage({ role: "user", content: "test", timestamp: Date.now() });
+		const savedGoal: Goal = {
+			id: "goal-saved",
+			objective: "Saved goal",
+			status: "active",
+			tokensUsed: 0,
+			timeUsedSeconds: 0,
+			createdAt: 1,
+			updatedAt: 1,
+		};
+		manager.appendModeChange("goal", { goal: savedGoal });
+		await manager.flush();
+		const sessionContext = manager.buildSessionContext();
+		const session = new AgentSession({
+			agent: new Agent({
+				initialState: {
+					model: testModel(),
+					systemPrompt: ["Test"],
+					tools: [],
+					messages: sessionContext.messages,
+				},
+			}),
+			sessionManager: manager,
+			settings: Settings.isolated({ "compaction.enabled": false, "goal.enabled": true }),
+			modelRegistry: new ModelRegistry(await AuthStorage.create(":memory:")),
+		});
+		const cancellationEntered = Promise.withResolvers<void>();
+		const cancellationRelease = Promise.withResolvers<void>();
+		const cancelled = spyOn(session, "isGoalRunCancelled").mockImplementation(async () => {
+			cancellationEntered.resolve();
+			await cancellationRelease.promise;
+			return false;
+		});
+		try {
+			await cancellationEntered.promise;
+			await session.goalRuntime.createGoal({ objective: "Created during restore" });
+			const created = session.getGoalModeState()!;
+			expect(created.goal.objective).toBe("Created during restore");
+			cancellationRelease.resolve();
+			await Bun.sleep(100);
+
+			const state = session.getGoalModeState();
+			expect(state).toMatchObject({
+				enabled: true,
+				goal: { id: created.goal.id, objective: "Created during restore" },
+			});
+			expect(state?.goal.id).not.toBe(savedGoal.id);
+		} finally {
+			cancellationRelease.resolve();
+			cancelled.mockRestore();
+			await session.dispose();
+			await manager.close();
+		}
+	});
+
+	it("preserves a replacement goal changed during the final startup hold check", async () => {
+		const manager = SessionManager.create(cwd, SessionManager.managedDestination(cwd, agentDir));
+		manager.appendMessage({ role: "user", content: "test", timestamp: Date.now() });
+		const savedGoal: Goal = {
+			id: "goal-saved",
+			objective: "Saved goal",
+			status: "active",
+			tokensUsed: 0,
+			timeUsedSeconds: 0,
+			createdAt: 1,
+			updatedAt: 1,
+			provenance: { source: "user" },
+		};
+		manager.appendModeChange("goal", { goal: savedGoal });
+		await manager.flush();
+		const sessionContext = manager.buildSessionContext();
+		const session = new AgentSession({
+			agent: new Agent({
+				initialState: {
+					model: testModel(),
+					systemPrompt: ["Test"],
+					tools: [],
+					messages: sessionContext.messages,
+				},
+			}),
+			sessionManager: manager,
+			settings: Settings.isolated({ "compaction.enabled": false, "goal.enabled": true }),
+			modelRegistry: new ModelRegistry(await AuthStorage.create(":memory:")),
+		});
+		const holdEntered = Promise.withResolvers<void>();
+		const holdRelease = Promise.withResolvers<void>();
+		let calls = 0;
+		const held = spyOn(ultragoalCancellation, "humanCancellationHoldsGoal").mockImplementation(async () => {
+			calls += 1;
+			if (calls < 4) return false;
+			if (calls === 4) {
+				holdEntered.resolve();
+				await holdRelease.promise;
+				return true;
+			}
+			return false;
+		});
+		try {
+			await holdEntered.promise;
+			await session.goalRuntime.dropGoal();
+			await session.goalRuntime.createGoal({ objective: "Replacement during final hold" });
+			const replacement = session.getGoalModeState()!;
+			expect(replacement.goal.objective).toBe("Replacement during final hold");
+			holdRelease.resolve();
+			await Bun.sleep(100);
+
+			const state = session.getGoalModeState();
+			expect(state).toMatchObject({
+				enabled: true,
+				goal: { id: replacement.goal.id, objective: "Replacement during final hold" },
+			});
+			expect(state?.goal.id).not.toBe(savedGoal.id);
+		} finally {
+			holdRelease.resolve();
+			held.mockRestore();
 			await session.dispose();
 			await manager.close();
 		}

@@ -22,6 +22,7 @@ export interface DaemonPaths {
 	seenUpdates: string;
 	ownerRegistry: string;
 	recoveryReceipt: string;
+	recoveryIntent: string;
 }
 
 export function agentDirDigest(agentDir: string): string {
@@ -51,5 +52,6 @@ export function daemonPaths(agentDir: string): DaemonPaths {
 		seenUpdates: path.join(dir, "telegram-seen-updates.json"),
 		ownerRegistry: path.join(dir, "telegram-daemon-owners"),
 		recoveryReceipt: path.join(dir, "telegram-daemon.recovery.json"),
+		recoveryIntent: path.join(dir, "notification-recovery-intent.json"),
 	};
 }

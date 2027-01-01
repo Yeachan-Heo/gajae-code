@@ -5,11 +5,13 @@
  * canonical source path). The video bytes stay on disk until a request that
  * supports native video reads asks for them.
  */
-import type * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage } from "@gajae-code/agent-core";
 import type { VideoReferenceContent } from "@gajae-code/ai/core";
+import { videoFileIdentity } from "@gajae-code/ai/utils/inline-video";
+
+export { videoFileIdentity };
 
 const VIDEO_MIME_BY_EXT: Record<string, string> = {
 	".mp4": "video/mp4",
@@ -20,19 +22,6 @@ const VIDEO_MIME_BY_EXT: Record<string, string> = {
 	".avi": "video/x-msvideo",
 	".wmv": "video/x-ms-wmv",
 };
-
-/**
- * Preserve full-width identity fields across JSONL round trips. On macOS APFS
- * `st_dev` changes across reboots (#5990), so Darwin binds birthtime instead.
- */
-export function videoFileIdentity(
-	stat: Pick<nodeFs.BigIntStats, "dev" | "ino" | "birthtimeNs" | "size" | "mtimeNs" | "ctimeNs">,
-): string {
-	if (process.platform === "darwin") {
-		return `${stat.ino}:${stat.birthtimeNs}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
-	}
-	return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
-}
 
 /** Resolve only structured attachments on the active branch, never paths from tool text or arguments. */
 export function attachedVideos(message: AgentMessage): VideoReferenceContent[] {

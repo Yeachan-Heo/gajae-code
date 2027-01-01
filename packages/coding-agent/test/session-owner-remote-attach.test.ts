@@ -236,7 +236,13 @@ async function findFiles(root: string, name: string): Promise<string[]> {
 	return listed.filter(entry => path.basename(entry) === name).map(entry => path.join(root, entry));
 }
 
-type BrokerRow = { sessionId?: unknown; pid?: unknown; live?: unknown; endpointGeneration?: unknown };
+type BrokerRow = {
+	sessionId?: unknown;
+	pid?: unknown;
+	live?: unknown;
+	terminal?: unknown;
+	endpointGeneration?: unknown;
+};
 
 /** One broker request over a fresh SDK client; returns the `result` payload, or the frame without one. */
 async function brokerGlobal(
@@ -265,7 +271,12 @@ function processAlive(pid: number): boolean {
 }
 
 /** A host the broker launched for S instead of reusing the TUI; only a failing run has one. */
-type LaunchedHost = { pid: number; endpointGeneration?: unknown; endpointIncarnation?: unknown };
+type LaunchedHost = {
+	pid: number;
+	sessionId?: string;
+	endpointGeneration?: unknown;
+	endpointIncarnation?: unknown;
+};
 
 /**
  * Closes, through the broker, every host serving `sessionId` other than the owner, and waits for
@@ -278,11 +289,24 @@ async function closeLaunchedHosts(
 	ownerPid: number,
 	known: readonly LaunchedHost[],
 ): Promise<void> {
+	const rows = await brokerRows(discovery);
+	const sessionRows = rows.filter(row => row.sessionId === sessionId && typeof row.pid === "number");
+	const sessionPids = new Set<number>();
+	for (const row of sessionRows) if (typeof row.pid === "number") sessionPids.add(row.pid);
 	const hosts = new Map<number, LaunchedHost>();
-	for (const host of known) if (host.pid !== ownerPid) hosts.set(host.pid, host);
-	for (const row of await brokerRows(discovery))
-		if (row.sessionId === sessionId && typeof row.pid === "number" && row.pid !== ownerPid && !hosts.has(row.pid))
-			hosts.set(row.pid, { pid: row.pid });
+	// A launched host belongs to this session, and is either still its indexed row or still
+	// alive. Dead pids from another session cleanup must not make the broker close this one's owner.
+	for (const host of known)
+		if (
+			host.pid !== ownerPid &&
+			(host.sessionId === undefined || host.sessionId === sessionId) &&
+			(sessionPids.has(host.pid) || processAlive(host.pid))
+		)
+			hosts.set(host.pid, host);
+	for (const row of sessionRows) {
+		if (typeof row.pid !== "number" || row.pid === ownerPid || hosts.has(row.pid)) continue;
+		hosts.set(row.pid, { pid: row.pid });
+	}
 	const failures: unknown[] = [];
 	for (const host of hosts.values()) {
 		const authority =
@@ -776,7 +800,9 @@ describe.skipIf(process.platform === "win32")("remote clients attach to the TUI 
 			"the TUI's claim on S",
 		);
 		const rowsForS = async () => (await brokerRows(started.discovery)).filter(row => row.sessionId === sessionId);
-		const endpointPublished = async () => (await rowsForS()).some(row => Number(row.endpointGeneration ?? 0) > 0);
+		const activeRowsForS = async () => (await rowsForS()).filter(row => row.terminal !== true);
+		const endpointPublished = async () =>
+			(await activeRowsForS()).some(row => Number(row.endpointGeneration ?? 0) > 0);
 		expect(await endpointPublished()).toBe(false);
 
 		const acp = startAcp(fixture);
@@ -804,7 +830,7 @@ describe.skipIf(process.platform === "win32")("remote clients attach to the TUI 
 			await Bun.sleep(3_000);
 			// Both are waiting: the endpoint is still held back, and no host was launched for S.
 			expect(await endpointPublished()).toBe(false);
-			expect((await rowsForS()).every(row => row.pid === tuiPid)).toBe(true);
+			expect((await activeRowsForS()).every(row => row.pid === tuiPid)).toBe(true);
 
 			await fs.rm(hold);
 			const resume = await withTimeout(resumed, 30_000, "broker session.resume");
@@ -912,7 +938,7 @@ describe.skipIf(process.platform === "win32")("remote clients attach to the TUI 
 				const pid = Number((await rowsOf(id)).find(row => row.live === true)?.pid);
 				expect(pid).toBeGreaterThan(0);
 				expect(await holderOf(id)).toBe(pid);
-				launchedHosts.push({ pid });
+				launchedHosts.push({ sessionId: id, pid });
 				return { id, pid };
 			};
 			const firstHost = await create(FIRST_PROMPT);
@@ -1120,7 +1146,9 @@ describe.skipIf(process.platform === "win32")("remote clients attach to the TUI 
 			shutdown: () => closeLaunchedHosts(started.discovery, sessionId, tuiPid ?? -1, launchedHosts),
 		});
 		const rowsForS = async () => (await brokerRows(started.discovery)).filter(row => row.sessionId === sessionId);
-		const endpointPublished = async () => (await rowsForS()).some(row => Number(row.endpointGeneration ?? 0) > 0);
+		const activeRowsForS = async () => (await rowsForS()).filter(row => row.terminal !== true);
+		const endpointPublished = async () =>
+			(await activeRowsForS()).some(row => Number(row.endpointGeneration ?? 0) > 0);
 		const holderOfS = async () =>
 			(await sessionOwners(env, workspace)).find(owner => owner.sessionId === sessionId)?.holder;
 		const acp = startAcp(fixture);

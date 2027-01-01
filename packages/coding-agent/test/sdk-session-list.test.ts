@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { Broker } from "../src/sdk/broker/broker";
-import { SessionIndex } from "../src/sdk/broker/session-index";
+import { resolveSessionLocator, SessionIndex } from "../src/sdk/broker/session-index";
 import * as sessionDirectory from "../src/sdk/session-directory";
 import {
 	SESSION_LIST_SAVED_SESSION_OMISSION_DETAIL_CODES,
@@ -80,6 +80,40 @@ test.each([
 			},
 		});
 		expect(SESSION_LIST_SAVED_SESSION_OMISSION_DETAIL_CODES).toContain(code);
+	} finally {
+		await broker.stop();
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});
+
+test("broker session.list omits notification opt-out consent from public rows", async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-sdk-session-list-consent-"));
+	const cwd = path.join(root, "workspace");
+	const agentDir = path.join(root, "agent");
+	await fs.mkdir(cwd, { recursive: true });
+	const broker = new Broker({ agentDir });
+	await broker.start();
+	try {
+		const index = await new SessionIndex(agentDir).open();
+		const locator = await resolveSessionLocator(cwd, path.join(root, ".gjc", "state"));
+		await index.append({
+			type: "host_registered",
+			sessionId: "consent-row",
+			locator,
+			endpointGeneration: 1,
+			pid: process.pid,
+			notificationsOptOut: true,
+		});
+		const response = await broker.handleRequest("session.list", {});
+		expect(response.ok).toBe(true);
+		if (!response.ok) throw new Error("expected session.list success");
+		const sessions = (response.result as { sessions: Array<Record<string, unknown>> }).sessions;
+		const row = sessions.find(session => session.sessionId === "consent-row");
+		expect(row).toBeDefined();
+		expect(row).not.toHaveProperty("notificationsOptOut");
+		expect(row).not.toHaveProperty("lifecycleRequestId");
+		expect(row).not.toHaveProperty("abortCapability");
+		expect(row).not.toHaveProperty("closeCapability");
 	} finally {
 		await broker.stop();
 		await fs.rm(root, { recursive: true, force: true });

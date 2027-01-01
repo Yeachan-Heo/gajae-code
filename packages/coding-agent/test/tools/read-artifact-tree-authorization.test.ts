@@ -29,6 +29,8 @@ function toolSessionFor(sessionManager: SessionManager, cwd: string): ToolSessio
 		hasUI: false,
 		hasEditTool: false,
 		getSessionFile: () => sessionManager.getSessionFile() ?? null,
+		getSessionId: () => sessionManager.getSessionId(),
+		getSessionIdentityGeneration: () => sessionManager.getSessionIdentityGeneration(),
 		getSessionSpawns: () => "*",
 		getArtifactsDir: () => sessionManager.getArtifactsDir(),
 		getArtifactManager: () => sessionManager.getArtifactManager(),
@@ -189,12 +191,14 @@ describe("ReadTool managed artifact authority", () => {
 		expect(read).toHaveBeenCalledTimes(1);
 	});
 
-	for (const revoked of ["manager", "root", "root accessor", "permission"]) {
+	for (const revoked of ["manager", "root", "root accessor", "permission", "generation", "session ID"]) {
 		it(`rejects a revoked ${revoked} between protocol resolution and delivery`, async () => {
 			const manager = owner.getArtifactManager()!;
 			const id = await manager.save("secret", "note");
 			const store = manager.getManagedStore()!;
 			const read = store.readRangeExpectedSync.bind(store);
+			const sessionId = owner.getSessionId();
+			const generation = owner.getSessionIdentityGeneration();
 			let expired = false;
 			spyOn(store, "readRangeExpectedSync").mockImplementation((...args) => {
 				const bytes = read(...args);
@@ -210,6 +214,11 @@ describe("ReadTool managed artifact authority", () => {
 				isArtifactManagerAuthorized: () => !expired || revoked !== "permission",
 				getArtifactsDir: () => (expired && revoked === "root" ? tempDir : manager.dir),
 				getAuthorizedArtifactsDirs: () => [],
+				getSessionId: () => (expired && revoked === "session ID" ? "successor" : sessionId),
+				getSessionIdentityGeneration:
+					revoked === "session ID"
+						? undefined
+						: () => (expired && revoked === "generation" ? generation + 1 : generation),
 			};
 			await expect(readInternalUrl(expiring, `artifact://${id}`)).rejects.toThrow("not authorized");
 			expect(expired).toBe(true);

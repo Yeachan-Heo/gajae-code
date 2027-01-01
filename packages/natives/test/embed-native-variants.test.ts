@@ -63,6 +63,9 @@ describe("embed native variant selection", () => {
 			publishLinkedFileNoReplaceAsync: () => ({}),
 			exactUnlinkRetained: () => ({}),
 			windowsPayloadAbsentExpected: () => false,
+			retireTranscript: () => ({}),
+			recoverTranscriptRetirements: () => ({}),
+			createPinnedLockFile: () => undefined,
 			RecoveryFsRoot: class {
 				renameManagedFileNoReplaceAsync() {
 					return Promise.resolve();
@@ -81,6 +84,13 @@ describe("embed native variant selection", () => {
 				windowsPayloadAbsent: () => false,
 			}),
 		).toEqual(["windowsPayloadAbsentExpected"]);
+		expect(missingRequiredAddonExports({ ...addon, retireTranscript: undefined })).toEqual(["retireTranscript"]);
+		expect(missingRequiredAddonExports({ ...addon, recoverTranscriptRetirements: undefined })).toEqual([
+			"recoverTranscriptRetirements",
+		]);
+		expect(missingRequiredAddonExports({ ...addon, createPinnedLockFile: undefined })).toEqual([
+			"createPinnedLockFile",
+		]);
 	});
 
 	it("selects only the rebuilt variant for implicit embedding after a version bump", async () => {

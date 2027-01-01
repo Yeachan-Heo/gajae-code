@@ -1,12 +1,15 @@
 import { expect, it } from "bun:test";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { inspect } from "../scripts/inspect-artifact-migration";
 import { CURRENT_SESSION_VERSION } from "../src/sdk/session-readonly/format";
 import {
 	bindArtifactInventoryCandidate,
 	listManagedCandidates,
 	MANAGED_TOMBSTONES_DIRECTORY,
+	ManagedSessionScopeTestHooks,
 	managedInternalDirectory,
 	resolveManagedScope,
 } from "../src/sdk/session-readonly/scope";
@@ -14,6 +17,7 @@ import {
 	managedDirectoryAuthorityForScope,
 	prepareManagedSessionScopeForWriteSync,
 } from "../src/session/internal/managed-session-scope";
+import { ManagedSessionStorageTestHooks } from "../src/session/internal/managed-session-storage";
 
 it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 	"reports only the unique owned session and never starts recovery or prints source content",
@@ -140,6 +144,59 @@ it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 		}
 	},
 	30000,
+);
+
+it.skipIf(process.platform !== "linux")(
+	"preserves full Windows ReFS directory identity under platform hooks",
+	async () => {
+		const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), "preflight-refs-"));
+		const cwd = root;
+		const agentDir = path.join(cwd, "agent");
+		const sessionsRoot = path.join(agentDir, "sessions");
+		const id = "inspect-refs";
+		const volume = "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}";
+		ManagedSessionScopeTestHooks.platform = "win32";
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity = pathname => {
+			const stat = fsSync.lstatSync(pathname, { bigint: true });
+			return {
+				ok: true,
+				platform: "win32",
+				canonicalPath: `${volume}\\${path.basename(String(pathname))}`,
+				dev: stat.dev.toString(),
+				ino: stat.ino.toString(),
+				fileId: stat.ino.toString(16).padStart(32, "0").slice(-32),
+				fileSystem: "ReFS",
+			};
+		};
+		ManagedSessionStorageTestHooks.forcePathBacked = true;
+		try {
+			await fs.mkdir(sessionsRoot, { recursive: true, mode: 0o700 });
+			const resolved = resolveManagedScope({ cwd, agentDir, sessionsRoot });
+			if (resolved.kind !== "resolved") throw new Error(resolved.code);
+			const { scope } = resolved;
+			const prepared = prepareManagedSessionScopeForWriteSync(scope);
+			if (prepared.kind !== "resolved") throw new Error(prepared.code);
+			managedDirectoryAuthorityForScope(scope)?.close();
+			const header = JSON.stringify({
+				type: "session",
+				version: CURRENT_SESSION_VERSION,
+				id,
+				timestamp: "2026-06-01",
+				cwd,
+			});
+			await fs.writeFile(path.join(scope.directoryPath, "time_s.jsonl"), `${header}\n`, { mode: 0o600 });
+			const payload = path.join(scope.directoryPath, "time_s");
+			await fs.mkdir(payload, { recursive: true, mode: 0o700 });
+			await fs.writeFile(path.join(payload, "3.bash.log"), "private output", { mode: 0o600 });
+			const report = await inspect(agentDir, cwd, id);
+			expect(report.artifacts).toMatchObject({ observedNextIdLowerBound: 4n });
+		} finally {
+			ManagedSessionScopeTestHooks.platform = undefined;
+			ManagedSessionScopeTestHooks.resolveDirectoryIdentity = undefined;
+			ManagedSessionStorageTestHooks.forcePathBacked = undefined;
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	},
 );
 
 it.skipIf(process.platform !== "linux")("refuses ENAMETOOLONG only in strict legacy discovery", async () => {

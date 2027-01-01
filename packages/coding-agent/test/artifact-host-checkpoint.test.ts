@@ -492,7 +492,11 @@ describe.skipIf(process.platform !== "linux")("hosted artifact checkpoint", () =
 		expect(isSupportedSessionHeader(header)).toBe(false);
 		expect(() => parseStoredSessionEntries(content)).toThrow("Unsupported session version: 7");
 		expect(await readSessionMetadata([file])).toEqual([]);
-		expect(inspectSessionTranscriptFormatBounded(file, new LegacyArtifactGcFence())).toEqual({
+		const fence = new LegacyArtifactGcFence();
+		fence.shareCapacity({ checked: false });
+		fence.bindTranscript(fs.lstatSync(file));
+		fence.bindInitialRoot(file.slice(0, -".jsonl".length));
+		expect(inspectSessionTranscriptFormatBounded(file, fence)).toEqual({
 			kind: "unsupported",
 			reason: "transcript_unsupported_session_version",
 		});

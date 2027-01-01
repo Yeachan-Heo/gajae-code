@@ -2,7 +2,8 @@ import { $credentialEnv } from "@gajae-code/utils";
 import type { ModelManagerOptions } from "../model-manager";
 import { Effort, getAnthropicModelFamily, STANDARD_THINKING_EFFORTS, THINKING_EFFORTS } from "../model-thinking";
 import { getBundledModels } from "../models";
-import type { Api, FetchImpl, Model, Provider, ThinkingConfig } from "../types";
+import { OPENGATEWAY_BASE_URL } from "../providers/opengateway-base-url";
+import type { Api, FetchImpl, Model, ModelInput, Provider, ThinkingConfig } from "../types";
 import { isAnthropicOAuthToken, isRecord, toBoolean, toNumber, toPositiveNumber } from "../utils";
 import {
 	fetchOpenAICompatibleModels,
@@ -53,12 +54,14 @@ function toModelName(value: unknown, fallback: string): string {
 	return trimmed.length > 0 ? trimmed : fallback;
 }
 
-function toInputCapabilities(value: unknown): ("text" | "image")[] {
+function toInputCapabilities(value: unknown): ModelInput[] {
 	if (!Array.isArray(value)) {
 		return ["text"];
 	}
-	const supportsImage = value.some(item => item === "image");
-	return supportsImage ? ["text", "image"] : ["text"];
+	const input: ModelInput[] = ["text"];
+	if (value.some(item => item === "image")) input.push("image");
+	if (value.some(item => item === "video")) input.push("video");
+	return input;
 }
 
 /**
@@ -383,6 +386,7 @@ async function fetchOllamaNativeModels(
 				reasoning: metadata.reasoning ?? false,
 				thinking: metadata.thinking,
 				input: metadata.input ?? ["text"],
+				supportsTools: metadata.supportsTools === true,
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 				contextWindow: metadata.contextWindow,
 				maxTokens: metadata.maxTokens,
@@ -409,6 +413,7 @@ interface OllamaResolvedMetadata {
 	reasoning?: boolean;
 	thinking?: ThinkingConfig;
 	input?: ("text" | "image")[];
+	supportsTools?: boolean;
 }
 
 interface OllamaShowMetadata {
@@ -418,6 +423,7 @@ interface OllamaShowMetadata {
 	reasoning?: boolean;
 	thinking?: ThinkingConfig;
 	input?: ("text" | "image")[];
+	supportsTools?: boolean;
 }
 
 function getOllamaContextWindow(modelInfo: Record<string, unknown> | undefined): number | undefined {
@@ -484,6 +490,7 @@ async function fetchOllamaShowMetadata(
 					? (["text", "image"] as Array<"text" | "image">)
 					: (["text"] as Array<"text">)
 				: undefined,
+			supportsTools: capabilities ? capabilities.includes("tools") : undefined,
 		};
 	} catch {
 		// fall through; caller decides on the fallback
@@ -506,7 +513,11 @@ function createOllamaMetadataResolver(nativeBaseUrl: string): (modelId: string) 
 			const metadata = await fetchOllamaShowMetadata(nativeBaseUrl, modelId);
 			if (!metadata) {
 				cache.delete(modelId);
-				return { contextWindow: OLLAMA_FALLBACK_CONTEXT_WINDOW, maxTokens: OLLAMA_DEFAULT_MAX_TOKENS };
+				return {
+					contextWindow: OLLAMA_FALLBACK_CONTEXT_WINDOW,
+					maxTokens: OLLAMA_DEFAULT_MAX_TOKENS,
+					supportsTools: false,
+				};
 			}
 			return {
 				...metadata,
@@ -1056,6 +1067,7 @@ export function ollamaModelManagerOptions(config?: OllamaModelManagerConfig): Mo
 						if (metadata.input) {
 							model.input = metadata.input;
 						}
+						model.supportsTools = metadata.supportsTools === true;
 					}),
 				);
 				return openAiCompatible;
@@ -1309,7 +1321,6 @@ export interface OpenGatewayModelManagerConfig {
 	baseUrl?: string;
 }
 
-const OPENGATEWAY_BASE_URL = "https://apis.opengateway.ai/v1";
 /** OpenGateway serves accelerated deployments of an upstream model as `<upstream id>-ultrafast`. */
 const OPENGATEWAY_ULTRAFAST_SUFFIX = "-ultrafast";
 

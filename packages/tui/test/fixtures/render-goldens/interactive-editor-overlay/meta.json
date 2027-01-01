@@ -17,15 +17,15 @@
   "artifacts": {
     "viewport": {
       "file": "viewport.txt",
-      "sha256": "06add0d79873dfd13624b1d671ea35b62543b790d9785a1020fa0126ca45fccd"
+      "sha256": "8ac3af670c6b02ac278b5c957228c7f23431f8bafe67a0e5d731b2a8acc6ec5f"
     },
     "scrollback": {
       "file": "scrollback.txt",
-      "sha256": "06add0d79873dfd13624b1d671ea35b62543b790d9785a1020fa0126ca45fccd"
+      "sha256": "8ac3af670c6b02ac278b5c957228c7f23431f8bafe67a0e5d731b2a8acc6ec5f"
     },
     "writelog": {
       "file": "writelog.bin",
-      "sha256": "50ad2c85763b71aeec1fcc1e3b474086ed88e49bded163b3aed7587d9d0d1b21"
+      "sha256": "3bfb3018834f203098faf68478a83ace6e58fa731d536ec33697197c5dbdc5fa"
     }
   }
 }

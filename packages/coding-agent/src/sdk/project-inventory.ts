@@ -23,17 +23,29 @@ export class EmbeddedForkOutcomeUnknownError extends Error {
 
 /** Capture all branches without taking ownership of the source. The caller owns the returned manager. */
 export async function forkEmbeddedSession(
-	input: { file: string; cwd: string; owner?: { readonly surface: SessionOwnerSurface } } & (
-		| { directory: string; managed?: false }
-		| { agentDir: string; managed: true }
-	),
+	input: {
+		file: string;
+		cwd: string;
+		expectedSourceSessionId?: string;
+		owner?: { readonly surface: SessionOwnerSurface };
+		beforePublish?: (sessionId: string) => Promise<void>;
+	} & ({ directory: string; managed?: false } | { agentDir: string; managed: true }),
 ): Promise<SessionManager> {
 	const managed = input.managed === true;
 	if (managed ? !input.agentDir : !input.directory) throw new Error("An explicit fork destination is required");
+	if (input.expectedSourceSessionId !== undefined && input.expectedSourceSessionId.length === 0)
+		throw new Error("Expected source session id must not be empty");
 	const capture = SessionManager.captureTranscriptStrict(input.file);
 	if (capture.kind !== "captured") throw new Error("Could not capture source transcript for fork");
 	let publicationStarted = false;
 	try {
+		if (
+			input.expectedSourceSessionId !== undefined &&
+			input.expectedSourceSessionId !== capture.snapshot.identity.sessionId
+		)
+			throw new Error("Could not create captured session fork: source session id mismatch before publication", {
+				cause: { kind: "error", reason: "identity-mismatch" },
+			});
 		const destination = managed ? SessionManager.managedDestination(input.cwd, input.agentDir) : input.directory;
 		const copied = await SessionManager.forkFromCaptured(
 			capture.snapshot,
@@ -46,6 +58,7 @@ export async function forkEmbeddedSession(
 			() => {
 				publicationStarted = true;
 			},
+			input.beforePublish,
 		).catch((error: unknown) => {
 			if (!publicationStarted)
 				throw new Error("Could not create captured session fork: destination setup failed before publication", {

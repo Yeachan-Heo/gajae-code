@@ -44,7 +44,7 @@ async function search(
 	// lease again before returning; no partial results cross that boundary.
 	const index = new ApprovedArtifactSearch({
 		sessionId,
-		plainSecrets: request.plainSecrets,
+		secretEntries: request.secretEntries,
 		isCurrent: () => {
 			parent.assertBound();
 			witness.assertBound();

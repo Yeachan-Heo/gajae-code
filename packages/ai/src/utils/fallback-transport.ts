@@ -39,6 +39,12 @@ export const EMPTY_RESPONSE_PROVIDER_CODE = "empty_response";
  */
 export const PROVIDER_PROTOCOL_MISMATCH_ERROR_CODE = "provider_protocol_mismatch";
 /**
+ * Code an OpenAI-compatible server sends when the model wrote a tool call the server
+ * could not parse. Carried on `AssistantMessage.errorCode`, not in the transport facts:
+ * facts would change managed fallback and configured retry decisions. Case-sensitive.
+ */
+export const INVALID_TOOL_CALL_ERROR_CODE = "invalid_tool_call";
+/**
  * OpenAI's typed capacity-overload code. It arrives without an HTTP status —
  * inside an HTTP 200 terminal Responses envelope or a Codex error event — so the
  * code itself is the only structured evidence of the failure and must survive

@@ -3,15 +3,28 @@ import * as crypto from "node:crypto";
 import * as path from "node:path";
 import { deflateSync } from "node:zlib";
 import { Agent } from "@gajae-code/agent-core";
-import { type Context, getBundledModel, type ImageContent, type SimpleStreamOptions } from "@gajae-code/ai";
+import {
+	type Context,
+	getBundledModel,
+	type ImageContent,
+	type SimpleStreamOptions,
+	type VideoReferenceContent,
+} from "@gajae-code/ai";
 import { createMockModel, type MockHandler } from "@gajae-code/ai/providers/mock";
 import { logger, TempDir } from "@gajae-code/utils";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import { ExtensionRunner, loadExtensions } from "../src/extensibility/extensions";
+import {
+	type AudioFileReference,
+	createAudioReference,
+	createSessionImageInput,
+	createVideoReference,
+	type SessionImagePromptOptions,
+	type SessionImageSubmissionOptions,
+} from "../src/sdk";
 import { getPromptImageProcessBudgetSnapshot, PromptImageUploadStore } from "../src/sdk/host/prompt-image-upload";
 import { createSdkRunCapability } from "../src/sdk/host/sdk-run-capability";
-import { createSessionImageInput } from "../src/sdk/image-input";
 import { AgentSession, type QueuedInputSubmission } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
@@ -111,6 +124,17 @@ async function cancel(submission: QueuedInputSubmission): Promise<void> {
 	expect(submission.cancel()).toBe(true);
 	expect(await submission.terminal).toMatchObject({ disposition: "removed", reason: "cancelled" });
 	await tick();
+}
+
+async function mixedMediaRefs(): Promise<{ video: VideoReferenceContent; audio: AudioFileReference }> {
+	const videoPath = path.join(temp.path(), "clip.mp4");
+	const audioPath = path.join(temp.path(), "clip.wav");
+	await Bun.write(videoPath, new Uint8Array([0]));
+	await Bun.write(audioPath, new Uint8Array([0]));
+	const video = await createVideoReference(videoPath);
+	const audio: AudioFileReference | undefined = await createAudioReference(audioPath);
+	if (!video || !audio) throw new Error("Expected SDK media reference helpers to resolve test files");
+	return { video, audio };
 }
 
 async function wireAccept(store: PromptImageUploadStore, bytes: Buffer) {
@@ -1119,6 +1143,161 @@ test("session disposal during prepare cannot resurrect a decoder lease", async (
 	await disposing;
 	expect(createSessionImageInput(session)).toBe(controller);
 	await expect(controller.prompt("stale", [image()])).rejects.toMatchObject({ code: "resource_gone" });
+	expect(getPromptImageProcessBudgetSnapshot()).toEqual(baseline);
+	expect(providerCalls).toBe(0);
+});
+
+test("mixed-media prompt forwards only explicit media options and preserves quota", async () => {
+	const baseline = getPromptImageProcessBudgetSnapshot();
+	const session = buildSession();
+	const controller = createSessionImageInput(session);
+	const { video, audio } = await mixedMediaRefs();
+	const signal = new AbortController().signal;
+	let forwarded: Record<string, unknown> | undefined;
+	const prompt = vi.spyOn(session, "prompt").mockImplementation(async (_text, options) => {
+		forwarded = options as unknown as Record<string, unknown>;
+	});
+	await controller.prompt("mixed image", [image()], {
+		expandPromptTemplates: false,
+		preflightSignal: signal,
+		videoReferences: [video],
+		audioAttachments: [audio],
+		arbitraryOption: "must-not-forward",
+	} as SessionImagePromptOptions & { arbitraryOption: string });
+	expect(prompt).toHaveBeenCalledTimes(1);
+	expect(forwarded?.videoReferences).toEqual([video]);
+	expect(forwarded?.audioAttachments).toEqual([audio]);
+	expect(forwarded?.expandPromptTemplates).toBe(false);
+	expect(forwarded?.preflightSignal).toBe(signal);
+	expect(forwarded).not.toHaveProperty("arbitraryOption");
+	expect(getPromptImageProcessBudgetSnapshot()).toEqual(baseline);
+	expect(providerCalls).toBe(0);
+});
+
+test("mixed-media prompt rejects invalid media options and cleans up on failure", async () => {
+	const baseline = getPromptImageProcessBudgetSnapshot();
+	const session = buildSession();
+	const controller = createSessionImageInput(session);
+	const { video, audio } = await mixedMediaRefs();
+	await expect(
+		controller.prompt("bad video", [image()], { videoReferences: "clip.mp4" as never }),
+	).rejects.toMatchObject({ code: "invalid_input" });
+	await expect(
+		controller.prompt("bad audio", [image()], { audioAttachments: { sourcePath: "clip.wav" } as never }),
+	).rejects.toMatchObject({ code: "invalid_input" });
+	expect(getPromptImageProcessBudgetSnapshot()).toEqual(baseline);
+	const failure = new Error("mixed media refused");
+	vi.spyOn(session, "prompt").mockRejectedValueOnce(failure);
+	await expect(
+		controller.prompt("refused mixed", [image()], { videoReferences: [video], audioAttachments: [audio] }),
+	).rejects.toBe(failure);
+	expect(getPromptImageProcessBudgetSnapshot()).toEqual(baseline);
+	expect(providerCalls).toBe(0);
+});
+
+test("queued mixed media forwards explicit media options with receipt and cleanup", async () => {
+	const baseline = getPromptImageProcessBudgetSnapshot();
+	const session = buildSession();
+	const model = session.model!;
+	session.agent.setModel({ ...model, input: model.input.filter(entry => entry !== "audio") });
+	const { video, audio } = await mixedMediaRefs();
+	const evaluation = holdEvaluation(session);
+	const controller = createSessionImageInput(session);
+	const signal = new AbortController().signal;
+	const submit = session.submitUserMessage.bind(session);
+	let forwarded: Record<string, unknown> | undefined;
+	const spy = vi.spyOn(session, "submitUserMessage").mockImplementation((content, options) => {
+		forwarded = options as unknown as Record<string, unknown>;
+		return submit(content, options);
+	});
+	const submission = await controller.submitUserMessage("queued mixed", [image()], {
+		deliverAs: "followUp",
+		queuePolicy: "sequential",
+		preflightSignal: signal,
+		videoReferences: [video],
+		audioAttachments: [audio],
+		arbitraryOption: "must-not-forward",
+	} as SessionImageSubmissionOptions & { arbitraryOption: string });
+	expect(spy).toHaveBeenCalledTimes(1);
+	expect(forwarded?.deliverAs).toBe("followUp");
+	expect(forwarded?.queuePolicy).toBe("sequential");
+	expect(forwarded?.preflightSignal).toBe(signal);
+	expect(forwarded?.trackSubmission).toBe(true);
+	expect(forwarded?.videoReferences).toEqual([video]);
+	expect(forwarded?.audioAttachments).toEqual([audio]);
+	expect(forwarded).not.toHaveProperty("arbitraryOption");
+	const queued = session.agent.snapshotFollowUp()[0];
+	if (queued?.role !== "user" || !Array.isArray(queued.content)) throw new Error("Expected queued mixed user message");
+	expect(queued.content.some(part => part.type === "text" && part.text.includes("(audio not attached"))).toBe(true);
+	await cancel(submission);
+	expect(getPromptImageProcessBudgetSnapshot()).toEqual(baseline);
+	expect(providerCalls).toBe(0);
+	evaluation.release();
+	await evaluation.done;
+});
+
+test("tracked media-only prompts are accepted while an empty tracked prompt is refused", async () => {
+	const session = buildSession();
+	const { video, audio } = await mixedMediaRefs();
+	const evaluation = holdEvaluation(session);
+	await expect(session.submitUserMessage("", { deliverAs: "followUp", trackSubmission: true })).rejects.toMatchObject({
+		code: "invalid_input",
+	});
+	await expect(
+		session.submitUserMessage("   ", { deliverAs: "followUp", trackSubmission: true, videoReferences: [] }),
+	).rejects.toMatchObject({ code: "invalid_input" });
+	const videoSubmission = await session.submitUserMessage("", {
+		deliverAs: "followUp",
+		trackSubmission: true,
+		videoReferences: [video],
+	});
+	const videoQueued = session.agent.snapshotFollowUp()[0];
+	if (videoQueued?.role !== "user" || !Array.isArray(videoQueued.content))
+		throw new Error("Expected queued video-only user message");
+	expect(videoQueued.content[0]).toEqual({ type: "text", text: "[Video]" });
+	await cancel(videoSubmission);
+	const audioSubmission = await session.submitUserMessage("", {
+		deliverAs: "followUp",
+		trackSubmission: true,
+		audioAttachments: [audio],
+	});
+	const audioQueued = session.agent.snapshotFollowUp()[0];
+	if (audioQueued?.role !== "user" || !Array.isArray(audioQueued.content))
+		throw new Error("Expected queued audio-only user message");
+	expect(audioQueued.content[0]).toEqual({ type: "text", text: "[Audio]" });
+	await cancel(audioSubmission);
+	expect(providerCalls).toBe(0);
+	evaluation.release();
+	await evaluation.done;
+});
+
+test("queued mixed media rejects invalid options and releases failed dispatch quota", async () => {
+	const baseline = getPromptImageProcessBudgetSnapshot();
+	const session = buildSession();
+	const controller = createSessionImageInput(session);
+	const { video, audio } = await mixedMediaRefs();
+	await expect(
+		controller.submitUserMessage("bad video", [image()], {
+			deliverAs: "followUp",
+			videoReferences: "clip.mp4" as never,
+		}),
+	).rejects.toMatchObject({ code: "invalid_input" });
+	await expect(
+		controller.submitUserMessage("bad audio", [image()], {
+			deliverAs: "followUp",
+			audioAttachments: { sourcePath: "clip.wav" } as never,
+		}),
+	).rejects.toMatchObject({ code: "invalid_input" });
+	expect(getPromptImageProcessBudgetSnapshot()).toEqual(baseline);
+	const failure = new Error("queued mixed refused");
+	vi.spyOn(session, "submitUserMessage").mockRejectedValueOnce(failure);
+	await expect(
+		controller.submitUserMessage("refused mixed", [image()], {
+			deliverAs: "steer",
+			videoReferences: [video],
+			audioAttachments: [audio],
+		}),
+	).rejects.toBe(failure);
 	expect(getPromptImageProcessBudgetSnapshot()).toEqual(baseline);
 	expect(providerCalls).toBe(0);
 });

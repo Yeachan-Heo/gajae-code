@@ -1,9 +1,9 @@
 import * as fs from "node:fs";
 import * as timers from "node:timers/promises";
-import { canonicalFileId } from "../../sdk/session-readonly/inspection";
+import { canonicalDeviceId, canonicalFileId } from "../../sdk/session-readonly/inspection";
 import { observedArtifactId } from "../artifact-filename";
 import { isArtifactNamespaceMarker } from "./legacy-artifact-gc-fence";
-import type { ManagedSessionDescendantStore } from "./managed-session-storage";
+import { type ManagedSessionDescendantStore, managedStoragePlatform } from "./managed-session-storage";
 
 const BATCH_SIZE = 64;
 const CLAIM = 1;
@@ -25,7 +25,7 @@ function checkDirectory(store: ManagedSessionDescendantStore, initial?: fs.BigIn
 	const root = store.subtreeRootAuthority;
 	if (
 		!stat.isDirectory() ||
-		canonicalFileId(stat.dev) !== root.dev ||
+		canonicalDeviceId(stat.dev, managedStoragePlatform()) !== root.dev ||
 		canonicalFileId(stat.ino) !== root.ino ||
 		(initial &&
 			(stat.dev !== initial.dev ||

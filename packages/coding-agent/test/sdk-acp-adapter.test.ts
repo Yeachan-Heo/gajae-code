@@ -9,6 +9,7 @@ import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
 import { AcpSdkAdapter, type AcpSdkAdapterError, acpMcpLaunchFailure } from "../src/sdk/acp";
 import { writeBrokerDiscovery } from "../src/sdk/broker/discovery";
 import { lifecycleRequestTimeoutMs } from "../src/sdk/broker/startup-budget";
+import { SESSION_INDEX_EVENT_VERSION } from "../src/sdk/broker/state-version";
 import { SdkClientError, type SdkRequestOptions } from "../src/sdk/client";
 import { MAX_REVERSE_PAYLOAD_BYTES } from "../src/sdk/host";
 import type { SessionAttachment } from "../src/sdk/router";
@@ -16,6 +17,7 @@ import { SESSION_ABORT_TIMEOUT_MS, SESSION_REQUEST_TIMEOUT_MS } from "../src/sdk
 
 class FakeSdkClient {
 	connectionId = "acp-connection";
+	acpParentCapability: string | undefined = undefined;
 	frames: Record<string, unknown>[] = [];
 	globalResponse: unknown = { ok: true };
 	listeners = new Set<(frame: Record<string, unknown>) => void>();
@@ -1063,6 +1065,33 @@ test("ACP lifecycle aliases forward caller idempotency keys outside operation in
 	}
 });
 
+test("ACP lifecycle requests carry the broker-issued ACP parent capability only for session launches", async () => {
+	const sdk = new FakeSdkClient();
+	sdk.acpParentCapability = "broker-issued-acp-parent-capability";
+	const adapter = new AcpSdkAdapter({ client: sdk as never });
+	const clock = spyOn(Date, "now").mockReturnValue(Date.now());
+	try {
+		await adapter.start();
+		await adapter.lifecycle("session.create", { cwd: "/workspace/new" }, "acp-create");
+		await adapter.lifecycle("session.fork", { cwd: "/workspace/fork", sessionId: "fork" }, "acp-fork");
+		await adapter.lifecycle("session.resume", { cwd: "/workspace/resume", sessionId: "resume" }, "acp-resume");
+		await adapter.lifecycle("session.close", { sessionId: "close" }, "acp-close");
+		await adapter.global("session.create", { cwd: "/workspace/global" }, "generic-create");
+		const inputs = new Map(sdk.frames.map(frame => [frame.idempotencyKey, frame.input as Record<string, unknown>]));
+		for (const key of ["acp-create", "acp-fork", "acp-resume"]) {
+			expect(inputs.get(key)).toMatchObject({
+				acpParentCapability: "broker-issued-acp-parent-capability",
+			});
+			expect(inputs.get(key)).not.toHaveProperty("parentSurface");
+		}
+		expect(inputs.get("acp-close")).not.toHaveProperty("acpParentCapability");
+		expect(inputs.get("generic-create")).not.toHaveProperty("acpParentCapability");
+	} finally {
+		await adapter.close();
+		clock.mockRestore();
+	}
+});
+
 test("ACP reverse dispatch captures Router identity before reverse dispatch and rejects duplicates", async () => {
 	const harness = createRouterHarness();
 	const callbacks: Array<{ method: string; params: Record<string, unknown> }> = [];
@@ -1409,9 +1438,11 @@ test("the production ACP MCP launch path preserves broker admission timeout fail
 			version: 1,
 			protocolVersion: 3,
 			packageGeneration: packageJson.version,
+			sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 			filtersSessionEnv: 1,
 			filtersEmbeddedLaunchEnv: 1,
 			exitReceipts: 1,
+			acpParentEnrollment: 1,
 			subsessions: 1,
 			ownerId: "acp-admission-timeout-owner",
 			pid: process.pid,

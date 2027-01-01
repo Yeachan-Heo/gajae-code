@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { CURRENT_SESSION_VERSION } from "../src/sdk/session-readonly/format";
+import type { SecretEntry } from "../src/secrets";
 import {
 	type AcceptedArtifactSearchScope,
 	searchAcceptedArtifacts,
@@ -79,6 +80,12 @@ function scope(
 }
 
 const signal = () => new AbortController().signal;
+const runSearch = (
+	scope: AcceptedArtifactSearchScope,
+	query: string,
+	signal: AbortSignal,
+	entries: readonly SecretEntry[] = [],
+) => searchAcceptedArtifacts(scope, query, signal, entries);
 
 function bodyPath(payloadPath: string, id: number): string {
 	const hex = Math.floor(id / 64)
@@ -101,19 +108,19 @@ describe.skipIf(process.platform !== "linux")("accepted artifact search", () => 
 				{ tool: "read", bytes: Buffer.from("needle beta") },
 			]);
 			const ids = [transaction.start, transaction.start + 1];
-			await expect(searchAcceptedArtifacts(scope(target, transaction, ids), "needle", signal())).rejects.toThrow(
+			await expect(runSearch(scope(target, transaction, ids), "needle", signal())).rejects.toThrow(
 				"artifact_search_refused",
 			);
 			await recordPrivateArtifactAcceptance(target, transaction, expected);
 			const current = scope(target, transaction, ids);
-			const fulltext = await searchAcceptedArtifacts(current, "needle", signal());
+			const fulltext = await runSearch(current, "needle", signal());
 			expect(fulltext.kind).toBe("fulltext");
 			expect(fulltext.hits.map(hit => hit.id).sort()).toEqual(ids.map(String).sort());
-			expect(await searchAcceptedArtifacts(current, String(ids[0]), signal())).toEqual({
+			expect(await runSearch(current, String(ids[0]), signal())).toEqual({
 				kind: "exact",
 				hits: [{ id: String(ids[0]), snippet: "alpha needle omega" }],
 			});
-			expect(await searchAcceptedArtifacts(current, `artifact://${ids[1]}`, signal())).toEqual({
+			expect(await runSearch(current, `artifact://${ids[1]}`, signal())).toEqual({
 				kind: "exact",
 				hits: [{ id: String(ids[1]), snippet: "needle beta" }],
 			});
@@ -143,12 +150,12 @@ describe.skipIf(process.platform !== "linux")("accepted artifact search", () => 
 			await recordPrivateArtifactAcceptance(target, transaction, expected);
 			await recordPrivateArtifactAcceptance({ ...target, attemptId: otherAttemptId }, other, expected);
 			const current = scope(target, transaction, [transaction.start, emptyId, other.start]);
-			expect(await searchAcceptedArtifacts(current, "shared", signal())).toEqual({
+			expect(await runSearch(current, "shared", signal())).toEqual({
 				kind: "fulltext",
 				hits: [{ id: String(transaction.start), snippet: "shared approved" }],
 			});
 			for (const id of [emptyId, unapprovedId, other.start]) {
-				expect(await searchAcceptedArtifacts(current, String(id), signal())).toEqual({ kind: "exact", hits: [] });
+				expect(await runSearch(current, String(id), signal())).toEqual({ kind: "exact", hits: [] });
 			}
 		},
 		20_000,
@@ -165,18 +172,14 @@ describe.skipIf(process.platform !== "linux")("accepted artifact search", () => 
 				[left, "needle left"],
 				[right, "needle right"],
 			] as const) {
-				const result = await searchAcceptedArtifacts(
-					scope(source.target, source.transaction, [0]),
-					"needle",
-					signal(),
-				);
+				const result = await runSearch(scope(source.target, source.transaction, [0]), "needle", signal());
 				expect(result.hits).toEqual([{ id: "0", snippet: text }]);
 			}
 			const mixed = scope({ ...left.target, witness: right.target.witness }, left.transaction, [0]);
-			await expect(searchAcceptedArtifacts(mixed, "0", signal())).rejects.toThrow("artifact_search_refused");
-			await expect(
-				searchAcceptedArtifacts(scope(left.target, right.transaction, [0]), "needle", signal()),
-			).rejects.toThrow("artifact_search_refused");
+			await expect(runSearch(mixed, "0", signal())).rejects.toThrow("artifact_search_refused");
+			await expect(runSearch(scope(left.target, right.transaction, [0]), "needle", signal())).rejects.toThrow(
+				"artifact_search_refused",
+			);
 		},
 		20_000,
 	);
@@ -197,13 +200,9 @@ describe.skipIf(process.platform !== "linux")("accepted artifact search", () => 
 				{ ...grant, approvedIds: Array.from({ length: 65 }, (_, index) => index) },
 				{ ...grant, plainSecrets: ["x".repeat(16385)] },
 			]) {
-				await expect(searchAcceptedArtifacts(invalid, "needle", signal())).rejects.toThrow(
-					"artifact_search_refused",
-				);
+				await expect(runSearch(invalid, "needle", signal())).rejects.toThrow("artifact_search_refused");
 			}
-			expect((await searchAcceptedArtifacts(grant, "needle", signal())).hits).toEqual([
-				{ id: "0", snippet: "needle accepted" },
-			]);
+			expect((await runSearch(grant, "needle", signal())).hits).toEqual([{ id: "0", snippet: "needle accepted" }]);
 		},
 		20_000,
 	);
@@ -216,16 +215,96 @@ describe.skipIf(process.platform !== "linux")("accepted artifact search", () => 
 			]);
 			await recordPrivateArtifactAcceptance(target, transaction, expected);
 			const current = scope(target, transaction, [transaction.start], ["hunter2"]);
-			expect(await searchAcceptedArtifacts(current, "hunter2", signal())).toEqual({ kind: "fulltext", hits: [] });
-			const shown = await searchAcceptedArtifacts(current, "alpha", signal());
+			expect(await runSearch(current, "hunter2", signal())).toEqual({ kind: "fulltext", hits: [] });
+			const shown = await runSearch(current, "alpha", signal());
 			expect(shown).toEqual({
 				kind: "fulltext",
 				hits: [{ id: String(transaction.start), snippet: "alpha [REDACTED] omega" }],
 			});
 			expect(JSON.stringify(shown)).not.toContain("hunter2");
-			expect(await searchAcceptedArtifacts(current, `artifact://${transaction.start}`, signal())).toEqual({
+			expect(await runSearch(current, `artifact://${transaction.start}`, signal())).toEqual({
 				kind: "exact",
 				hits: [{ id: String(transaction.start), snippet: "alpha [REDACTED] omega" }],
+			});
+		},
+		20_000,
+	);
+
+	it.serial(
+		"refuses a direct search that omits the effective secret policy",
+		async () => {
+			const { target, transaction, expected } = await setup([
+				{ tool: "bash", bytes: Buffer.from("alpha TOKEN-1234 needle omega") },
+			]);
+			await recordPrivateArtifactAcceptance(target, transaction, expected);
+			const current = scope(target, transaction, [transaction.start]);
+			const missing = searchAcceptedArtifacts as unknown as (
+				scope: AcceptedArtifactSearchScope,
+				query: string,
+				signal: AbortSignal,
+			) => Promise<unknown>;
+			await expect(missing(current, "needle", signal())).rejects.toThrow("artifact_search_refused");
+		},
+		20_000,
+	);
+
+	it.serial(
+		"deduplicates overlapping host and configured policy entries before caps",
+		async () => {
+			const { target, transaction, expected } = await setup([
+				{ tool: "bash", bytes: Buffer.from("alpha TOKEN-1234 needle omega") },
+			]);
+			await recordPrivateArtifactAcceptance(target, transaction, expected);
+			const repeated = "x".repeat(9000);
+			const current = scope(target, transaction, [transaction.start], [repeated]);
+			const entries: SecretEntry[] = [
+				{ type: "plain", content: repeated },
+				{ type: "regex", content: "TOKEN-[0-9]{4}" },
+			];
+			expect(await runSearch(current, "alpha", signal(), entries)).toEqual({
+				kind: "fulltext",
+				hits: [{ id: String(transaction.start), snippet: "alpha [REDACTED] needle omega" }],
+			});
+		},
+		20_000,
+	);
+
+	it.serial(
+		"keeps distinct secret entries even when NUL would collide legacy keys",
+		async () => {
+			const { target, transaction, expected } = await setup([
+				{ tool: "bash", bytes: Buffer.from("alpha foo needle omega") },
+			]);
+			await recordPrivateArtifactAcceptance(target, transaction, expected);
+			const current = scope(target, transaction, [transaction.start]);
+			const entries: SecretEntry[] = [
+				{ type: "plain", content: "foo\0bar" },
+				{ type: "plain", content: "foo", flags: "bar\0" },
+			];
+			expect(await runSearch(current, "alpha", signal(), entries)).toEqual({
+				kind: "fulltext",
+				hits: [{ id: String(transaction.start), snippet: "alpha [REDACTED] needle omega" }],
+			});
+		},
+		20_000,
+	);
+
+	it.serial(
+		"masks configured regex entries before indexing and excerpt selection",
+		async () => {
+			const { target, transaction, expected } = await setup([
+				{ tool: "bash", bytes: Buffer.from("alpha TOKEN-1234 needle omega") },
+			]);
+			await recordPrivateArtifactAcceptance(target, transaction, expected);
+			const current = scope(target, transaction, [transaction.start]);
+			const entries: SecretEntry[] = [{ type: "regex", content: "TOKEN-[0-9]{4}" }];
+			expect(await runSearch(current, "TOKEN-1234", signal(), entries)).toEqual({
+				kind: "fulltext",
+				hits: [],
+			});
+			expect(await runSearch(current, "alpha", signal(), entries)).toEqual({
+				kind: "fulltext",
+				hits: [{ id: String(transaction.start), snippet: "alpha [REDACTED] needle omega" }],
 			});
 		},
 		20_000,
@@ -240,7 +319,7 @@ describe.skipIf(process.platform !== "linux")("accepted artifact search", () => 
 				]);
 				await recordPrivateArtifactAcceptance(target, transaction, expected);
 				const current = scope(target, transaction, [transaction.start]);
-				expect((await searchAcceptedArtifacts(current, "needle", signal())).hits).toHaveLength(1);
+				expect((await runSearch(current, "needle", signal())).hits).toHaveLength(1);
 				if (change === "body") {
 					await Bun.write(bodyPath(payload.canonicalPath, transaction.start), Buffer.from("tamper changed"));
 				} else {
@@ -252,7 +331,7 @@ describe.skipIf(process.platform !== "linux")("accepted artifact search", () => 
 						]),
 					);
 				}
-				const failure = await searchAcceptedArtifacts(current, "needle", signal()).then(
+				const failure = await runSearch(current, "needle", signal()).then(
 					() => "",
 					error => (error as Error).message,
 				);
@@ -271,7 +350,7 @@ describe.skipIf(process.platform !== "linux")("accepted artifact search", () => 
 			await recordPrivateArtifactAcceptance(target, transaction, expected);
 			let current = true;
 			const revoking = scope(target, transaction, [transaction.start], [], () => current);
-			const shown = await searchAcceptedArtifacts(revoking, "needle", signal());
+			const shown = await runSearch(revoking, "needle", signal());
 			expect(shown.kind).toBe("fulltext");
 			expect(shown.hits.map(hit => hit.id)).toEqual([String(transaction.start)]);
 			expect(shown.hits[0]!.snippet.length).toBeLessThanOrEqual(512);
@@ -280,21 +359,17 @@ describe.skipIf(process.platform !== "linux")("accepted artifact search", () => 
 			for (const dir of [target.parent.dir, target.witness.dir, target.transcripts.dir, payload.canonicalPath]) {
 				expect(serialized).not.toContain(dir);
 			}
-			const revoked = searchAcceptedArtifacts(revoking, "needle", signal());
-			await expect(searchAcceptedArtifacts(revoking, "needle", signal())).rejects.toThrow("artifact_search_busy");
+			const revoked = runSearch(revoking, "needle", signal());
+			await expect(runSearch(revoking, "needle", signal())).rejects.toThrow("artifact_search_busy");
 			current = false;
 			await expect(revoked).rejects.toThrow("artifact_search_scope_revoked");
 			const controller = new AbortController();
 			const reason = new Error("test-cancel");
-			const pending = searchAcceptedArtifacts(
-				scope(target, transaction, [transaction.start]),
-				"needle",
-				controller.signal,
-			);
+			const pending = runSearch(scope(target, transaction, [transaction.start]), "needle", controller.signal);
 			controller.abort(reason);
 			await expect(pending).rejects.toBe(reason);
 			const next = scope(target, transaction, [transaction.start]);
-			expect(await searchAcceptedArtifacts(next, "needle", signal())).toEqual(shown);
+			expect(await runSearch(next, "needle", signal())).toEqual(shown);
 		},
 		20_000,
 	);
