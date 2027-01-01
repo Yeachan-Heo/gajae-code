@@ -82,6 +82,7 @@ import {
 	validateModelProfileOwnershipMarker,
 } from "../config/model-profile-ownership";
 import * as ps from "../config/model-profile-session-state";
+import { type ModelSelectorValue, normalizeModelSelectorValue } from "../config/model-selector-value";
 import { EDIT_SNAPSHOT_EXTERNALIZED_NOTICE, editSnapshotReceipt } from "../edit/renderer";
 import type { TtsrInjectionRecord } from "../export/ttsr";
 import {
@@ -979,6 +980,13 @@ export interface SessionEntryBase {
 	id: string;
 	parentId: string | null;
 	timestamp: string;
+	/**
+	 * Marker-only field on in-memory bounded provider-state projection clones: the
+	 * transcript parent id before synthetic reparenting, so replay can validate
+	 * parent-child provenance instead of trusting fabricated adjacency. Never
+	 * written to the session transcript.
+	 */
+	providerStateOriginalParentId?: string | null;
 }
 
 export interface ColdSpillRef {
@@ -1247,6 +1255,12 @@ export interface ThinkingLevelChangeEntry extends SessionEntryBase {
 	 * never mints session scope without operator effort intent (issue #4695).
 	 */
 	operatorIntent?: boolean;
+	/**
+	 * Marker-only field on bounded provider-state clones: identifies a legacy staged
+	 * thinking_level_change that preceded a staged default model_change so bounded reduction
+	 * retains the intermediate staging link. Never written to the session transcript.
+	 */
+	providerStateLegacyStagingRole?: string;
 }
 
 export interface ModelChangeEntry extends SessionEntryBase {
@@ -1263,10 +1277,27 @@ export interface ModelChangeEntry extends SessionEntryBase {
 	reason?: string;
 	/** Effective thinking level when the change was recorded. */
 	thinkingLevel?: string | null;
+	/** Correlates a head-native role model_change with its staged default-chain operation. */
+	roleSelectionCorrelationId?: string;
+	/**
+	 * Marker-only field on bounded provider-state clones: identifies a legacy staged default
+	 * model_change that preceded a role model_change so bounded reduction retains both entries.
+	 * Never written to the session transcript.
+	 */
+	providerStateLegacyStagingRole?: string;
 }
 
 /** Persisted configured fallback chain for one model role. */
-export type ConfiguredModelChainEntry = SharedConfiguredModelChainEntry;
+export type ConfiguredModelChainEntry = SharedConfiguredModelChainEntry & {
+	/**
+	 * Marker-only field on bounded provider-state clones: marks a predecessor configured chain
+	 * retained so bounded replay preserves the profile state immediately preceding the latest
+	 * chain for its provider-state key. Never written to the session transcript.
+	 */
+	providerStateLegacyPreviousChain?: true;
+	/** Marker-only field on bounded provider-state projection clones; see {@link SessionEntryBase}. */
+	providerStateOriginalParentId?: string | null;
+};
 
 export type ConfiguredModelChain = Pick<
 	ConfiguredModelChainEntry,
@@ -1278,6 +1309,8 @@ export type ConfiguredModelChain = Pick<
 	| "explicitHead"
 	| "cleared"
 	| "sessionModelProfileState"
+	| "roleSelectionCorrelationId"
+	| "roleSelectionProvenance"
 >;
 
 export interface DefaultModelSelectionEntriesOptions {
@@ -1678,10 +1711,15 @@ function countParentBucketRecords(bytes: Uint8Array, parentId: string): number {
 	return count;
 }
 
+/** Incremented whenever `providerStateEntryKey` changes which entries provider state retains. */
+const SESSION_MEMORY_PROVIDER_STATE_KEY_VERSION = 5;
+
 interface SessionMemoryCommitContents extends CommitMarkerContents {
 	retirementFirstKeptEntryId?: string;
 	leafId?: string;
 	reducer?: ReducerState;
+	/** Key-semantics version the committed provider state was produced under. */
+	providerStateKeyVersion?: number;
 	/** Resident inline provider-affecting entries only; oversized values live in `metadataDelta`. */
 	providerStateEntries?: SessionEntry[];
 	labels?: Array<[string, string]>;
@@ -1726,6 +1764,16 @@ function isProviderStateEntry(entry: SessionEntry): boolean {
 	);
 }
 
+const PROVIDER_STATE_DEFAULT_MODEL_CHANGE_KEY = "model_change:default";
+
+function providerStateStagedDefaultKey(role: string): string {
+	return `model_change:default:staged:${role}`;
+}
+
+function providerStateStagedThinkingKey(role: string): string {
+	return `thinking_level_change:staged:${role}`;
+}
+
 function providerStateEntryKey(entry: SessionEntry): string | undefined {
 	if (!isProviderStateEntry(entry)) return undefined;
 	if (
@@ -1733,15 +1781,116 @@ function providerStateEntryKey(entry: SessionEntry): string | undefined {
 		(entry.customType === MODEL_PROFILE_OWNERSHIP_ENTRY || entry.customType === ps.SESSION_MODEL_PROFILE_STATE_ENTRY)
 	)
 		return `${entry.type}:${entry.customType}`;
+	if (entry.type === "model_change") {
+		// Keep every role's latest model change: a staged role selection needs both its
+		// default model_change and its role model_change when the bounded reducer replays
+		// provider state across a compaction boundary. A legacy staged default entry is
+		// retained separately from the latest default-only write so its pairing provenance
+		// survives bounded reduction even after a later default model_change replaces the
+		// primary default entry.
+		const stagingRole = entry.providerStateLegacyStagingRole;
+		if (stagingRole !== undefined && stagingRole.length > 0) {
+			return providerStateStagedDefaultKey(stagingRole);
+		}
+		return `${entry.type}:${entry.role ?? "default"}`;
+	}
+	if (entry.type === "thinking_level_change") {
+		// A legacy staged role selection can have an intermediate thinking change between
+		// its chain and default model_change. Retain that staging link under its own key
+		// so a later thinking change cannot evict it from bounded provider state.
+		const stagingRole = entry.providerStateLegacyStagingRole;
+		if (stagingRole !== undefined && stagingRole.length > 0) {
+			return providerStateStagedThinkingKey(stagingRole);
+		}
+		return entry.type;
+	}
 	if (entry.type === "configured_model_chain") {
 		// A staged selection can carry its thinking change on the chain record. Keep
 		// that effort record under its own key so a later chain replacement without
 		// a thinking change cannot evict the latest effort from provider state.
-		return configuredModelChainSelectionThinkingLevel(entry) !== undefined
-			? `${entry.type}_thinking:${entry.role}`
-			: `${entry.type}:${entry.role}`;
+		// A retained predecessor chain uses its own key so bounded replay still sees
+		// the profile state immediately preceding the latest chain.
+		const prefix =
+			configuredModelChainSelectionThinkingLevel(entry) !== undefined ? `${entry.type}_thinking` : entry.type;
+		return entry.providerStateLegacyPreviousChain === true
+			? `${prefix}_previous:${entry.role}`
+			: `${prefix}:${entry.role}`;
 	}
 	return entry.type;
+}
+
+/** Clone a configured chain as the bounded provider-state predecessor marker. */
+function providerStatePreviousChainClone(entry: SessionEntry): ConfiguredModelChainEntry | undefined {
+	if (entry.type !== "configured_model_chain") return undefined;
+	if (entry.providerStateLegacyPreviousChain === true) return undefined;
+	const clone = cloneSessionEntry(entry);
+	if (clone.type !== "configured_model_chain") return undefined;
+	clone.providerStateLegacyPreviousChain = true;
+	return clone;
+}
+
+/**
+ * Detect a legacy uncorrelated role model_change whose immediate parent in the transcript is
+ * the given default model_change, and return the annotated staged-default clone used by the
+ * bounded provider-state reducer to preserve both entries independently.
+ */
+function legacyStagedDefaultPromotion(
+	roleEntry: SessionEntry,
+	currentDefaultEntry: SessionEntry | undefined,
+): { defaultKey: string; stagingKey: string; role: string; annotated: ModelChangeEntry } | undefined {
+	if (roleEntry.type !== "model_change") return undefined;
+	const role = roleEntry.role;
+	if (
+		role === undefined ||
+		role === "default" ||
+		roleEntry.cleared === true ||
+		roleEntry.roleSelectionCorrelationId !== undefined
+	)
+		return undefined;
+	if (
+		currentDefaultEntry?.type !== "model_change" ||
+		(currentDefaultEntry.role ?? "default") !== "default" ||
+		currentDefaultEntry.cleared === true ||
+		currentDefaultEntry.id !== roleEntry.parentId
+	)
+		return undefined;
+	return {
+		defaultKey: PROVIDER_STATE_DEFAULT_MODEL_CHANGE_KEY,
+		stagingKey: providerStateStagedDefaultKey(role),
+		role,
+		annotated: { ...currentDefaultEntry, providerStateLegacyStagingRole: role },
+	};
+}
+
+/**
+ * Return a bounded provider-state clone of the intermediate thinking_level_change that
+ * immediately preceded a promoted legacy staged default model_change, so a later thinking
+ * change cannot evict the staging link from provider state.
+ */
+function legacyStagedThinkingPromotion(
+	thinkingEntry: SessionEntry | undefined,
+	defaultEntryId: string | undefined,
+	role: string,
+): { stagingKey: string; annotated: ThinkingLevelChangeEntry } | undefined {
+	if (thinkingEntry?.type !== "thinking_level_change") return undefined;
+	if (thinkingEntry.providerStateLegacyStagingRole !== undefined) return undefined;
+	if (defaultEntryId === undefined || thinkingEntry.id !== defaultEntryId) return undefined;
+	return {
+		stagingKey: providerStateStagedThinkingKey(role),
+		annotated: { ...thinkingEntry, providerStateLegacyStagingRole: role },
+	};
+}
+
+/**
+ * Reverse transcript scans see a role model_change before its parent default model_change;
+ * remember the expected parent so that older default entry is stored under its staged key.
+ */
+function legacyStagedDefaultPendingParent(entry: SessionEntry): { parentId: string; role: string } | undefined {
+	if (entry.type !== "model_change" || entry.cleared === true || entry.roleSelectionCorrelationId !== undefined)
+		return undefined;
+	const role = entry.role;
+	if (role === undefined || role === "default" || !entry.parentId) return undefined;
+	return { parentId: entry.parentId, role };
 }
 /** Map a session entry to its rolling-tail record kind. */
 function tailRecordKindForEntry(entry: SessionEntry): TailRecordKind {
@@ -3972,13 +4121,27 @@ function buildDetachedProviderContextEntries(
 	let syntheticParentId: string | null = null;
 	for (const stateEntry of resolvedProviderState) {
 		if (projectedIds.has(stateEntry.id)) continue;
-		providerStateEntries.push({ ...stateEntry, parentId: syntheticParentId });
+		providerStateEntries.push({
+			...stateEntry,
+			providerStateOriginalParentId:
+				stateEntry.providerStateOriginalParentId !== undefined
+					? stateEntry.providerStateOriginalParentId
+					: stateEntry.parentId,
+			parentId: syntheticParentId,
+		});
 		syntheticParentId = stateEntry.id;
 	}
 	const detachedEntries = [...providerStateEntries, ...providerEntries];
 	if (providerEntries[0] && syntheticParentId) {
 		// Re-parent only the projected entry, not its identity used for receipt validation.
-		detachedEntries[providerStateEntries.length] = { ...providerEntries[0], parentId: syntheticParentId };
+		detachedEntries[providerStateEntries.length] = {
+			...providerEntries[0],
+			providerStateOriginalParentId:
+				providerEntries[0].providerStateOriginalParentId !== undefined
+					? providerEntries[0].providerStateOriginalParentId
+					: providerEntries[0].parentId,
+			parentId: syntheticParentId,
+		};
 	}
 	return detachedEntries;
 }
@@ -4081,15 +4244,45 @@ function projectSessionContext(
 			selector => typeof selector === "string" && (selector === model || selector.startsWith(`${model}:`)),
 		);
 	};
-	const reconcileModelChangeRoleOverride = (role: string, model: string | undefined): void => {
+	type PendingRoleSelection = {
+		sawDefaultModelChange: boolean;
+		model?: string;
+		correlationId?: string;
+		/** Last real transcript entry in the staged chain; validates contiguous pairing. */
+		stagedEntryId?: string;
+		/** Real default model_change id expected as the role entry's direct parent. */
+		defaultModelChangeId?: string;
+		baseRoleSelection?: {
+			entries: readonly string[];
+			state: ps.SessionModelProfileState;
+			previousState: ps.SessionModelProfileState | undefined;
+		};
+	};
+	const transcriptParentIdOf = (entry: SessionEntry): string | null =>
+		entry.providerStateOriginalParentId !== undefined ? entry.providerStateOriginalParentId : entry.parentId;
+	const reconcileModelChangeRoleOverride = (
+		role: string,
+		model: string | undefined,
+		pairedRoleSelection: boolean,
+	): void => {
 		if (!sessionModelProfileState) return;
 		const overrides = sessionModelProfileState.roleOverrides;
 		const hasModelRole = Object.hasOwn(overrides.modelRoles, role);
 		const hasAgentRole = Object.hasOwn(overrides.agentModelOverrides, role);
 		if (!hasModelRole && !hasAgentRole) return;
-		// A head-native role selection already committed in the same state payload as its
-		// model_change; an older saved override naming another model is a legacy selection.
+		// A staged role selection carries operation-specific provenance: its updated state
+		// payload lives in the preceding configured default chain and the role model_change
+		// is appended in the same atomic group. Head-native writes correlate that pair by id;
+		// completed predecessor-format role cycles are matched only when the staged chain
+		// provides independent durable evidence (it introduced or changed the role override
+		// relative to the prior persisted session state). Legacy records lack an operation id,
+		// so a base default-only stage that restaged an unchanged override followed by an
+		// interrupted role write is indistinguishable from a completed unchanged cycle; replay
+		// retires that ambiguous override instead of restoring a possibly stale selector.
+		// An unpaired legacy model_change without that matching evidence retires the saved
+		// override even when its model occurs in a saved ordered selector list.
 		if (
+			pairedRoleSelection &&
 			model &&
 			(selectorMatchesModelChange(overrides.modelRoles[role], model) ||
 				selectorMatchesModelChange(overrides.agentModelOverrides[role], model))
@@ -4097,6 +4290,42 @@ function projectSessionContext(
 			return;
 		if (hasModelRole) delete overrides.modelRoles[role];
 		if (hasAgentRole) delete overrides.agentModelOverrides[role];
+	};
+	const baseStagedRoleSelectionMatchesOverride = (
+		pending: PendingRoleSelection,
+		role: string,
+		model: string | undefined,
+	): boolean => {
+		const staged = pending.baseRoleSelection;
+		if (!staged || !model) return false;
+		const stagedEntries = normalizeModelSelectorValue(staged.entries);
+		if (stagedEntries.length === 0) return false;
+		const overrides = staged.state.roleOverrides;
+		const previousOverrides = staged.previousState?.roleOverrides;
+		const candidates: Array<{
+			path: "modelRoles" | "agentModelOverrides";
+			value: ModelSelectorValue;
+		}> = [];
+		const modelRoleValue = overrides.modelRoles[role];
+		if (modelRoleValue !== undefined && modelRoleValue !== null)
+			candidates.push({ path: "modelRoles", value: modelRoleValue });
+		const agentRoleValue = overrides.agentModelOverrides[role];
+		if (agentRoleValue !== undefined && agentRoleValue !== null)
+			candidates.push({ path: "agentModelOverrides", value: agentRoleValue });
+		if (candidates.length === 0) return false;
+		return candidates.every(
+			candidate =>
+				// Base-format default-only profile staging also wrote state-bearing chains
+				// without role-cycle provenance. Selector/model equality alone is ambiguous
+				// with an interrupted role write, so the chain must have introduced or changed
+				// the role override relative to the prior persisted session state. That state
+				// delta is the only independent durable evidence legacy records carry. When a
+				// completed role cycle bootstraps the first profile state there is no prior
+				// persisted state, so its absent overrides count as empty and introduce this one.
+				util.isDeepStrictEqual(normalizeModelSelectorValue(candidate.value), stagedEntries) &&
+				selectorMatchesModelChange(candidate.value, model) &&
+				!util.isDeepStrictEqual(previousOverrides?.[candidate.path]?.[role], candidate.value),
+		);
 	};
 
 	let compaction: CompactionEntry | null = null;
@@ -4122,12 +4351,47 @@ function projectSessionContext(
 	// inference into `models.default`. This flag never feeds `getLastModelChangeRole`,
 	// which is keyed solely on the nearest `model_change` entry (R1).
 	let hasExplicitDefaultModel = false;
+	// A staged role selection writes its updated profile state into a configured
+	// default chain and then appends [optional thinking, default model_change, role
+	// model_change] in one atomic group. Head-native writes share an
+	// operation-specific correlation id so an adjacent same-model legacy
+	// model_change cannot inherit that provenance. Completed predecessor-format
+	// role cycles have no id and are recognized by their exact staged chain/state.
+	let stagedRoleSelection: PendingRoleSelection | undefined;
 
 	for (const entry of path) {
+		const pendingRoleSelection = stagedRoleSelection;
+		stagedRoleSelection = undefined;
 		if (entry.type === "thinking_level_change") {
+			if (
+				pendingRoleSelection &&
+				!pendingRoleSelection.sawDefaultModelChange &&
+				// Legacy base-format staging has no correlation id; bounded projection can
+				// place reduced entries next to each other, so require the real parent link.
+				(pendingRoleSelection.correlationId !== undefined ||
+					pendingRoleSelection.baseRoleSelection === undefined ||
+					transcriptParentIdOf(entry) === pendingRoleSelection.stagedEntryId)
+			)
+				stagedRoleSelection = { ...pendingRoleSelection, stagedEntryId: entry.id };
 			thinkingLevel = entry.thinkingLevel ?? "off";
 		} else if (entry.type === "model_change") {
 			const role = entry.role ?? "default";
+			if (
+				role === "default" &&
+				pendingRoleSelection &&
+				!pendingRoleSelection.sawDefaultModelChange &&
+				!entry.cleared &&
+				entry.model &&
+				(pendingRoleSelection.correlationId !== undefined ||
+					pendingRoleSelection.baseRoleSelection === undefined ||
+					transcriptParentIdOf(entry) === pendingRoleSelection.stagedEntryId)
+			)
+				stagedRoleSelection = {
+					...pendingRoleSelection,
+					sawDefaultModelChange: true,
+					model: entry.model,
+					defaultModelChangeId: entry.id,
+				};
 			if (entry.cleared) {
 				delete models[role];
 				if (role === "default") hasExplicitDefaultModel = true;
@@ -4135,11 +4399,39 @@ function projectSessionContext(
 				models[role] = entry.model;
 				if (role === "default") hasExplicitDefaultModel = true;
 			}
-			if (role !== "default") reconcileModelChangeRoleOverride(role, entry.model);
+			if (role !== "default") {
+				// Correlation ids prove the role write belongs to the staged chain even when
+				// bounded provider-state reduction replaced its paired default model_change
+				// with a later default-only write (dropping the adjacent default entry).
+				const pairedCorrelatedRoleSelection =
+					pendingRoleSelection?.correlationId !== undefined &&
+					entry.roleSelectionCorrelationId === pendingRoleSelection.correlationId &&
+					!entry.cleared &&
+					entry.model !== undefined &&
+					(pendingRoleSelection.model === undefined || pendingRoleSelection.model === entry.model);
+				const pairedBaseRoleSelection =
+					pendingRoleSelection?.sawDefaultModelChange === true &&
+					pendingRoleSelection.correlationId === undefined &&
+					entry.roleSelectionCorrelationId === undefined &&
+					!entry.cleared &&
+					pendingRoleSelection.defaultModelChangeId !== undefined &&
+					// Synthetic provider-state reparenting must never make an unpaired legacy
+					// role write look adjacent to the staged default model_change.
+					transcriptParentIdOf(entry) === pendingRoleSelection.defaultModelChangeId &&
+					pendingRoleSelection.model === entry.model &&
+					baseStagedRoleSelectionMatchesOverride(pendingRoleSelection, role, entry.model);
+				reconcileModelChangeRoleOverride(
+					role,
+					entry.model,
+					pairedCorrelatedRoleSelection || pairedBaseRoleSelection,
+				);
+			}
 		} else if (entry.type === "configured_model_chain") {
+			const previousChainMarker = entry.providerStateLegacyPreviousChain === true;
 			const selectionThinkingLevel = configuredModelChainSelectionThinkingLevel(entry);
 			if (selectionThinkingLevel !== undefined) thinkingLevel = selectionThinkingLevel ?? "off";
 			const configuredChain = normalizeConfiguredModelChainEntry(entry);
+			const previousSessionModelProfileState = sessionModelProfileState;
 			if (configuredChain?.cleared) {
 				delete configuredModelChains[configuredChain.role];
 			} else if (configuredChain) {
@@ -4149,8 +4441,36 @@ function projectSessionContext(
 				if (configuredChain.sessionModelProfileState === null) sessionModelProfileState = undefined;
 				else {
 					const validated = ps.validateSessionModelProfileState(configuredChain.sessionModelProfileState);
-					if (validated) sessionModelProfileState = validated;
-					else {
+					if (validated) {
+						sessionModelProfileState = validated;
+						// A retained predecessor chain's own paired role write was reduced away;
+						// it supplies only the profile state that preceded the latest chain.
+						if (
+							!previousChainMarker &&
+							configuredChain.role === "default" &&
+							configuredChain.origin === "profile-activation"
+						) {
+							if (configuredChain.roleSelectionCorrelationId !== undefined)
+								stagedRoleSelection = {
+									sawDefaultModelChange: false,
+									correlationId: configuredChain.roleSelectionCorrelationId,
+									stagedEntryId: entry.id,
+								};
+							else if (
+								configuredChain.sessionModelProfileState !== null &&
+								configuredChain.roleSelectionProvenance !== "default_only"
+							)
+								stagedRoleSelection = {
+									sawDefaultModelChange: false,
+									stagedEntryId: entry.id,
+									baseRoleSelection: {
+										entries: configuredChain.entries,
+										state: validated,
+										previousState: previousSessionModelProfileState,
+									},
+								};
+						}
+					} else {
 						logger.warn("Ignored unreadable embedded session_model_profile_state chain payload", {
 							entryId: entry.id,
 						});
@@ -12573,14 +12893,81 @@ export class SessionManager {
 							return fail("bounded_scan_unsupported");
 					}
 					const providerEntry = record as unknown as SessionEntry;
+					const currentDefaultEntry = providerState.get(PROVIDER_STATE_DEFAULT_MODEL_CHANGE_KEY)?.entry;
+					const promotion = legacyStagedDefaultPromotion(providerEntry, currentDefaultEntry);
+					if (promotion) {
+						const defaultSlot = providerState.get(promotion.defaultKey)!;
+						providerState.delete(promotion.defaultKey);
+						providerStateBytes -= defaultSlot.bytes;
+						const priorStaged = providerState.get(promotion.stagingKey);
+						if (priorStaged) {
+							providerState.delete(promotion.stagingKey);
+							providerStateBytes -= priorStaged.bytes;
+						}
+						const promotedBytes = Buffer.byteLength(JSON.stringify(promotion.annotated), "utf8") + 64;
+						if (providerStateBytes + promotedBytes > REDUCER_BUDGET_BYTES) return fail("bounded_scan_budget");
+						providerStateBytes += promotedBytes;
+						providerState.set(promotion.stagingKey, {
+							ordinal: defaultSlot.ordinal,
+							entry: promotion.annotated,
+							bytes: promotedBytes,
+						});
+						const thinkingSlot = providerState.get("thinking_level_change");
+						const thinkingPromotion = legacyStagedThinkingPromotion(
+							thinkingSlot?.entry,
+							currentDefaultEntry?.parentId ?? undefined,
+							promotion.role,
+						);
+						if (thinkingSlot && thinkingPromotion) {
+							const priorStagedThinking = providerState.get(thinkingPromotion.stagingKey);
+							providerState.delete("thinking_level_change");
+							providerStateBytes -= thinkingSlot.bytes;
+							if (priorStagedThinking) {
+								providerState.delete(thinkingPromotion.stagingKey);
+								providerStateBytes -= priorStagedThinking.bytes;
+							}
+							const promotedThinkingBytes =
+								Buffer.byteLength(JSON.stringify(thinkingPromotion.annotated), "utf8") + 64;
+							if (providerStateBytes + promotedThinkingBytes > REDUCER_BUDGET_BYTES)
+								return fail("bounded_scan_budget");
+							providerStateBytes += promotedThinkingBytes;
+							providerState.set(thinkingPromotion.stagingKey, {
+								ordinal: thinkingSlot.ordinal,
+								entry: thinkingPromotion.annotated,
+								bytes: promotedThinkingBytes,
+							});
+						}
+					}
 					const providerKey = providerStateEntryKey(providerEntry);
 					if (providerKey) {
-						const bytes = lineBytes.byteLength + 64;
 						const previous = providerState.get(providerKey);
-						const nextBytes = providerStateBytes - (previous?.bytes ?? 0) + bytes;
-						if (providerState.size >= 256 && !previous) return fail("bounded_scan_budget");
+						let priorEntry: ConfiguredModelChainEntry | undefined;
+						let priorKey: string | undefined;
+						let replacedPrior: { ordinal: number; entry: SessionEntry; bytes: number } | undefined;
+						if (previous && providerEntry.type === "configured_model_chain") {
+							const candidate = providerStatePreviousChainClone(previous.entry);
+							const candidateKey = candidate ? providerStateEntryKey(candidate) : undefined;
+							if (candidate && candidateKey) {
+								priorEntry = candidate;
+								priorKey = candidateKey;
+								replacedPrior = providerState.get(candidateKey);
+							}
+						}
+						const bytes = lineBytes.byteLength + 64;
+						const priorBytes = priorEntry ? Buffer.byteLength(JSON.stringify(priorEntry), "utf8") + 64 : 0;
+						const nextSize = providerState.size + (previous ? 0 : 1) + (priorEntry && !replacedPrior ? 1 : 0);
+						if (nextSize > 256) return fail("bounded_scan_budget");
+						const nextBytes =
+							providerStateBytes - (previous?.bytes ?? 0) - (replacedPrior?.bytes ?? 0) + bytes + priorBytes;
 						if (nextBytes > REDUCER_BUDGET_BYTES) return fail("bounded_scan_budget");
 						providerStateBytes = nextBytes;
+						if (priorEntry && priorKey) {
+							providerState.set(priorKey, {
+								ordinal: previous!.ordinal,
+								entry: priorEntry,
+								bytes: priorBytes,
+							});
+						}
 						providerState.set(providerKey, { ordinal, entry: providerEntry, bytes });
 					}
 					if ((ordinal & 1023) === 0) recordFirstOpenGcRequest(telemetry, true);
@@ -17826,6 +18213,7 @@ export class SessionManager {
 				retirementFirstKeptEntryId: runtime.retirementFirstKeptEntryId,
 				leafId: this.#leafId,
 				reducer: runtime.reducer,
+				providerStateKeyVersion: SESSION_MEMORY_PROVIDER_STATE_KEY_VERSION,
 				providerStateEntries: this.#markerProviderStateEntries(),
 				labels: [...runtime.labelsPins.labelsEntries()],
 				usageStatistics: this.#usageStatistics,
@@ -18225,19 +18613,65 @@ export class SessionManager {
 		let activeSteps = 0;
 		const providerState = new Map<string, { order: number; ordinal: number; entry: SessionEntry }>();
 		let providerStateBytes = 0;
+		let pendingLegacyStaging: { parentId: string; role: string } | undefined;
+		let pendingLegacyThinkingStaging: { parentId: string; role: string } | undefined;
 		while (active && activeSteps <= sessionEntries.length) {
 			const ordinal = sessionEntries.length - activeSteps - 1;
 			if (!activeCompaction && active.type === "compaction") activeCompaction = active;
-			const providerKey = providerStateEntryKey(active);
+			const pendingStaging = pendingLegacyStaging;
+			const pendingThinkingStaging = pendingLegacyThinkingStaging;
+			pendingLegacyStaging = undefined;
+			pendingLegacyThinkingStaging = undefined;
+			let providerEntry: SessionEntry = active;
+			if (
+				pendingThinkingStaging &&
+				active.type === "thinking_level_change" &&
+				active.id === pendingThinkingStaging.parentId
+			) {
+				providerEntry = { ...active, providerStateLegacyStagingRole: pendingThinkingStaging.role };
+			}
+			if (
+				pendingStaging &&
+				active.type === "model_change" &&
+				(active.role ?? "default") === "default" &&
+				active.cleared !== true &&
+				active.id === pendingStaging.parentId
+			) {
+				providerEntry = { ...active, providerStateLegacyStagingRole: pendingStaging.role };
+				if (active.parentId)
+					pendingLegacyThinkingStaging = { parentId: active.parentId, role: pendingStaging.role };
+			}
+			const providerKey = providerStateEntryKey(providerEntry);
 			if (providerKey && !providerState.has(providerKey)) {
-				const bytes = Buffer.byteLength(JSON.stringify(active), "utf8") + 64;
+				const bytes = Buffer.byteLength(JSON.stringify(providerEntry), "utf8") + 64;
 				if (providerStateBytes + bytes > REDUCER_BUDGET_BYTES) {
 					runtime.sidecarIneligible = true;
 					return;
 				}
 				providerStateBytes += bytes;
-				providerState.set(providerKey, { order: activeSteps, ordinal, entry: cloneSessionEntry(active) });
+				providerState.set(providerKey, { order: activeSteps, ordinal, entry: cloneSessionEntry(providerEntry) });
+			} else if (providerKey && providerEntry.type === "configured_model_chain") {
+				const priorEntry = providerStatePreviousChainClone(providerEntry);
+				const priorKey = priorEntry ? providerStateEntryKey(priorEntry) : undefined;
+				if (priorEntry && priorKey && !providerState.has(priorKey)) {
+					if (providerState.size >= 256) {
+						runtime.sidecarIneligible = true;
+						return;
+					}
+					const bytes = Buffer.byteLength(JSON.stringify(priorEntry), "utf8") + 64;
+					if (providerStateBytes + bytes > REDUCER_BUDGET_BYTES) {
+						runtime.sidecarIneligible = true;
+						return;
+					}
+					providerStateBytes += bytes;
+					providerState.set(priorKey, {
+						order: activeSteps,
+						ordinal,
+						entry: cloneSessionEntry(priorEntry),
+					});
+				}
 			}
+			pendingLegacyStaging = legacyStagedDefaultPendingParent(active);
 			if (active.type === "model_change" && runtime.reducer.modelChange.latest === undefined) {
 				runtime.reducer = applyReducerDelta(runtime.reducer, {
 					kind: "latest_model_change",
@@ -20305,6 +20739,8 @@ export class SessionManager {
 		};
 		const providerState = new Map<string, { order: number; entry: SessionEntry }>();
 		let providerStateBytes = 0;
+		let pendingLegacyStaging: { parentId: string; role: string } | undefined;
+		let pendingLegacyThinkingStaging: { parentId: string; role: string } | undefined;
 		while (currentId !== null) {
 			const resolved: { entry: SessionEntry; index: ColdEntryIndex } | undefined =
 				prefetched?.get(currentId) ?? this.#readColdBranchEntry(currentId);
@@ -20312,14 +20748,47 @@ export class SessionManager {
 			priorOrdinal = resolved.index.ordinal;
 			const entry: SessionEntry = resolved.entry;
 			const index: ColdEntryIndex = resolved.index;
-			const providerKey = providerStateEntryKey(entry);
+			const pendingStaging = pendingLegacyStaging;
+			const pendingThinkingStaging = pendingLegacyThinkingStaging;
+			pendingLegacyStaging = undefined;
+			pendingLegacyThinkingStaging = undefined;
+			let providerEntry: SessionEntry = entry;
+			if (
+				pendingThinkingStaging &&
+				entry.type === "thinking_level_change" &&
+				entry.id === pendingThinkingStaging.parentId
+			) {
+				providerEntry = { ...entry, providerStateLegacyStagingRole: pendingThinkingStaging.role };
+			}
+			if (
+				pendingStaging &&
+				entry.type === "model_change" &&
+				(entry.role ?? "default") === "default" &&
+				entry.cleared !== true &&
+				entry.id === pendingStaging.parentId
+			) {
+				providerEntry = { ...entry, providerStateLegacyStagingRole: pendingStaging.role };
+				if (entry.parentId) pendingLegacyThinkingStaging = { parentId: entry.parentId, role: pendingStaging.role };
+			}
+			const providerKey = providerStateEntryKey(providerEntry);
 			if (providerKey && !providerState.has(providerKey)) {
 				if (providerState.size >= 256) return false;
-				const entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8") + 64;
+				const entryBytes = Buffer.byteLength(JSON.stringify(providerEntry), "utf8") + 64;
 				if (providerStateBytes + entryBytes > REDUCER_BUDGET_BYTES) return false;
 				providerStateBytes += entryBytes;
-				providerState.set(providerKey, { order: index.ordinal, entry: cloneSessionEntry(entry) });
+				providerState.set(providerKey, { order: index.ordinal, entry: cloneSessionEntry(providerEntry) });
+			} else if (providerKey && providerEntry.type === "configured_model_chain") {
+				const priorEntry = providerStatePreviousChainClone(providerEntry);
+				const priorKey = priorEntry ? providerStateEntryKey(priorEntry) : undefined;
+				if (priorEntry && priorKey && !providerState.has(priorKey)) {
+					if (providerState.size >= 256) return false;
+					const entryBytes = Buffer.byteLength(JSON.stringify(priorEntry), "utf8") + 64;
+					if (providerStateBytes + entryBytes > REDUCER_BUDGET_BYTES) return false;
+					providerStateBytes += entryBytes;
+					providerState.set(priorKey, { order: index.ordinal, entry: cloneSessionEntry(priorEntry) });
+				}
 			}
+			pendingLegacyStaging = legacyStagedDefaultPendingParent(entry);
 			if (!boundaryReached) {
 				retainedLeafToBoundary.push(entry);
 				retainedBytes += index.byteLength;
@@ -20696,20 +21165,90 @@ export class SessionManager {
 	#applySidecarReducerDelta(entry: SessionEntry, ordinal: number): boolean {
 		const runtime = this.#sidecarRuntime;
 		if (!runtime?.enabled) return false;
+		let baseProviderEntries = runtime.providerStateEntries;
+		let baseProviderOrder = runtime.providerStateOrder;
+		if (entry.type === "model_change") {
+			const currentDefaultEntry = baseProviderEntries.find(
+				candidate => providerStateEntryKey(candidate) === PROVIDER_STATE_DEFAULT_MODEL_CHANGE_KEY,
+			);
+			const promotion = legacyStagedDefaultPromotion(entry, currentDefaultEntry);
+			if (promotion) {
+				baseProviderEntries = baseProviderEntries
+					.filter(candidate => providerStateEntryKey(candidate) !== promotion.stagingKey)
+					.map(candidate => (candidate === currentDefaultEntry ? promotion.annotated : candidate));
+				baseProviderOrder = baseProviderOrder
+					.filter(key => key !== promotion.stagingKey)
+					.map(key => (key === promotion.defaultKey ? promotion.stagingKey : key));
+				const thinkingCandidate = currentDefaultEntry
+					? baseProviderEntries.find(
+							candidate =>
+								candidate.type === "thinking_level_change" && candidate.id === currentDefaultEntry.parentId,
+						)
+					: undefined;
+				const thinkingPromotion = legacyStagedThinkingPromotion(
+					thinkingCandidate,
+					currentDefaultEntry?.parentId ?? undefined,
+					promotion.role,
+				);
+				const thinkingSourceKey = thinkingCandidate ? providerStateEntryKey(thinkingCandidate) : undefined;
+				if (
+					thinkingCandidate &&
+					thinkingPromotion &&
+					thinkingSourceKey &&
+					baseProviderOrder.includes(thinkingSourceKey)
+				) {
+					baseProviderEntries = baseProviderEntries
+						.filter(candidate => providerStateEntryKey(candidate) !== thinkingPromotion.stagingKey)
+						.map(candidate => (candidate === thinkingCandidate ? thinkingPromotion.annotated : candidate));
+					baseProviderOrder = baseProviderOrder
+						.filter(key => key !== thinkingPromotion.stagingKey)
+						.map(key => (key === thinkingSourceKey ? thinkingPromotion.stagingKey : key));
+				}
+			}
+		}
 		const providerKey = providerStateEntryKey(entry);
+		let rekeyedPriorKey: string | undefined;
+		if (providerKey && entry.type === "configured_model_chain") {
+			const existing = baseProviderEntries.find(candidate => providerStateEntryKey(candidate) === providerKey);
+			if (existing) {
+				const priorEntry = providerStatePreviousChainClone(existing);
+				const priorKey = priorEntry ? providerStateEntryKey(priorEntry) : undefined;
+				if (!priorEntry || !priorKey || !baseProviderOrder.includes(providerKey)) return false;
+				const entriesByKey = new Map<string, SessionEntry>();
+				for (const candidate of baseProviderEntries) {
+					const key = providerStateEntryKey(candidate);
+					if (key && key !== providerKey && key !== priorKey) entriesByKey.set(key, candidate);
+				}
+				entriesByKey.set(priorKey, priorEntry);
+				baseProviderOrder = baseProviderOrder
+					.filter(key => key !== priorKey)
+					.map(key => (key === providerKey ? priorKey : key));
+				baseProviderEntries = baseProviderOrder
+					.map(key => entriesByKey.get(key))
+					.filter((candidate): candidate is SessionEntry => candidate !== undefined);
+				rekeyedPriorKey = priorKey;
+			} else if (baseProviderOrder.includes(providerKey)) {
+				// The prior chain is demoted outside the resident list; fall back rather than re-key it.
+				return false;
+			}
+		}
 		if (providerKey) {
-			const existed = runtime.providerStateOrder.includes(providerKey);
-			if (!existed && runtime.providerStateOrder.length >= 256) return false;
+			const existed = baseProviderOrder.includes(providerKey);
+			if (!existed && baseProviderOrder.length >= 256) return false;
 			const demoted = this.#persistProviderStateValue(entry, ordinal);
 			const nextProviderEntries = [
-				...runtime.providerStateEntries.filter(candidate => providerStateEntryKey(candidate) !== providerKey),
+				...baseProviderEntries.filter(candidate => providerStateEntryKey(candidate) !== providerKey),
 				...(demoted ? [] : [cloneSessionEntry(entry)]),
 			];
 			const providerBytes =
 				Buffer.byteLength(JSON.stringify(nextProviderEntries), "utf8") + (runtime.metadataDelta?.size ?? 0);
 			if (providerBytes > REDUCER_BUDGET_BYTES) return false;
-			runtime.providerStateOrder = [...runtime.providerStateOrder.filter(key => key !== providerKey), providerKey];
+			runtime.providerStateOrder = [...baseProviderOrder.filter(key => key !== providerKey), providerKey];
 			runtime.providerStateEntries = nextProviderEntries;
+			if (rekeyedPriorKey) {
+				runtime.metadataDelta?.byKey.delete(rekeyedPriorKey);
+				this.#syncMetadataDeltaDescriptorBytes();
+			}
 		}
 		if (entry.type === "model_change") {
 			runtime.reducer = applyReducerDelta(runtime.reducer, {
@@ -20958,6 +21497,7 @@ export class SessionManager {
 				retirementFirstKeptEntryId?: unknown;
 				leafId?: unknown;
 				reducer?: unknown;
+				providerStateKeyVersion?: unknown;
 				providerStateEntries?: unknown;
 				labels?: unknown;
 				usageStatistics?: unknown;
@@ -20987,6 +21527,10 @@ export class SessionManager {
 				return undefined;
 			if (Object.hasOwn(value, "metadataDelta") && !isValidMetadataDeltaCommit(value.metadataDelta))
 				return undefined;
+			// Older commits retain collapsed `model_change` provider state keyed by type
+			// only; adopting them cannot rebuild a staged role entry pair. Refuse the
+			// marker so startup rebuilds the transcript under current key semantics.
+			if (value.providerStateKeyVersion !== SESSION_MEMORY_PROVIDER_STATE_KEY_VERSION) return undefined;
 			return {
 				gen: value.gen,
 				descriptor: {
@@ -21006,6 +21550,7 @@ export class SessionManager {
 					: {}),
 				...(typeof value.leafId === "string" ? { leafId: value.leafId } : {}),
 				...(value.reducer && typeof value.reducer === "object" ? { reducer: value.reducer as ReducerState } : {}),
+				providerStateKeyVersion: SESSION_MEMORY_PROVIDER_STATE_KEY_VERSION,
 				...(Array.isArray(value.providerStateEntries)
 					? { providerStateEntries: value.providerStateEntries as SessionEntry[] }
 					: {}),
@@ -21902,6 +22447,8 @@ export class SessionManager {
 			entries.push(temporaryEntry);
 			parentId = temporaryEntry.id;
 		}
+		const hasRoleSelection = options?.selectionRole !== undefined && options.selectionRole !== "default";
+		const roleSelectionCorrelationId = hasRoleSelection ? crypto.randomUUID() : undefined;
 		if (options?.configuredDefaultChain) {
 			const chainEntry: ConfiguredModelChainEntry = {
 				type: "configured_model_chain",
@@ -21919,6 +22466,13 @@ export class SessionManager {
 				cleared: options.configuredDefaultChain.length === 0,
 				...(options.sessionModelProfileState !== undefined
 					? { sessionModelProfileState: options.sessionModelProfileState }
+					: {}),
+				...(roleSelectionCorrelationId ? { roleSelectionCorrelationId } : {}),
+				...(options.configuredDefaultChainOrigin === "profile-activation" &&
+				options.configuredDefaultChain.length > 0 &&
+				!hasRoleSelection &&
+				options.sessionModelProfileState !== undefined
+					? { roleSelectionProvenance: "default_only" as const }
 					: {}),
 				...(thinkingLevel !== undefined ? { selectionThinkingLevel: thinkingLevel } : {}),
 			};
@@ -21957,6 +22511,7 @@ export class SessionManager {
 				timestamp: new Date().toISOString(),
 				model,
 				role: options.selectionRole,
+				...(roleSelectionCorrelationId ? { roleSelectionCorrelationId } : {}),
 			};
 			entries.push(roleEntry);
 		}
@@ -26320,6 +26875,9 @@ export class SessionManager {
 			...(preservesGlobalProfile(chain) ? { preserveGlobalProfile: true } : {}),
 			...(chain.sessionModelProfileState !== undefined
 				? { sessionModelProfileState: chain.sessionModelProfileState }
+				: {}),
+			...(chain.roleSelectionProvenance !== undefined
+				? { roleSelectionProvenance: chain.roleSelectionProvenance }
 				: {}),
 			explicitHead: chain.explicitHead,
 			cleared: chain.cleared,

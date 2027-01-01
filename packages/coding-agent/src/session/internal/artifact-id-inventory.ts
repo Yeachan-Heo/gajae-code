@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as timers from "node:timers/promises";
 import { canonicalDeviceId, canonicalFileId } from "../../sdk/session-readonly/inspection";
 import { observedArtifactId } from "../artifact-filename";
+import { MAX_ARTIFACT_CLAIM_BYTES, parseArtifactClaimBytes } from "./artifact-lookup";
 import { isArtifactNamespaceMarker } from "./legacy-artifact-gc-fence";
 import { type ManagedSessionDescendantStore, managedStoragePlatform } from "./managed-session-storage";
 
@@ -100,6 +101,8 @@ export async function inventoryArtifactIds(
 	signal?: AbortSignal,
 ): Promise<ArtifactIdInventory> {
 	const seen = new Map<number, number>();
+	const claimPayloadNames = new Map<number, string>();
+	const payloadNames = new Map<number, string>();
 	let maxId = -1;
 	let claimCount = 0;
 	let payloadCount = 0;
@@ -120,7 +123,31 @@ export async function inventoryArtifactIds(
 			if (previous & kind) throw new Error("artifact_inventory_duplicate");
 			const descriptor = store.captureArtifactDescriptor(name);
 			if (descriptor?.nlink !== 1n) throw new Error("artifact_inventory_changed");
-			if (claim && descriptor.size !== 0) throw new Error("artifact_inventory_invalid_claim");
+			if (claim) {
+				if (descriptor.size !== 0) {
+					let snapshot: { bytes: Uint8Array } | null;
+					try {
+						snapshot = store.readExpectedBounded(name, MAX_ARTIFACT_CLAIM_BYTES);
+					} catch (error) {
+						if (error instanceof Error && error.message === "artifact_capacity_exceeded")
+							throw new Error("artifact_inventory_invalid_claim");
+						throw error;
+					}
+					if (!snapshot || snapshot.bytes.byteLength !== descriptor.size)
+						throw new Error("artifact_inventory_changed");
+					const parsed = parseArtifactClaimBytes(snapshot.bytes, String(id));
+					if (parsed.kind !== "named") throw new Error("artifact_inventory_invalid_claim");
+					const payloadName = payloadNames.get(id);
+					if (payloadName !== undefined && payloadName !== parsed.filename)
+						throw new Error("artifact_inventory_invalid_claim");
+					claimPayloadNames.set(id, parsed.filename);
+				}
+			} else {
+				const claimPayloadName = claimPayloadNames.get(id);
+				if (claimPayloadName !== undefined && claimPayloadName !== name)
+					throw new Error("artifact_inventory_invalid_claim");
+				payloadNames.set(id, name);
+			}
 			seen.set(id, previous | kind);
 			maxId = Math.max(maxId, id);
 			if (claim) claimCount++;

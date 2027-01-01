@@ -251,6 +251,19 @@ describe("red-team provider chain resolution", () => {
 		await expect(chainIds(undefined, { auth: ["searchapi"] })).resolves.toEqual(["duckduckgo"]);
 	});
 
+	it("uses keyed Olostep only when selected with credentials, never in auto", async () => {
+		await expect(chainIds(undefined, { preferred: "olostep", auth: ["olostep"] })).resolves.toEqual([
+			"olostep",
+			"duckduckgo",
+		]);
+		await expect(chainIds(undefined, { fallback: ["olostep"], auth: ["olostep"] })).resolves.toEqual([
+			"olostep",
+			"duckduckgo",
+		]);
+		await expect(chainIds(undefined, { preferred: "olostep" })).resolves.toEqual(["duckduckgo"]);
+		await expect(chainIds(undefined, { auth: ["olostep"] })).resolves.toEqual(["duckduckgo"]);
+	});
+
 	it("only uses SerpApi when explicitly selected with its own credentials", async () => {
 		await expect(chainIds(undefined, { preferred: "serpapi", auth: ["serpapi"] })).resolves.toEqual([
 			"serpapi",

@@ -910,7 +910,7 @@ for (const mode of publicationModes) {
 						expect(await fsp.readFile(path.join(artifactsDir, `${priorId}.task.log`), "utf8")).toBe(
 							"ordinary sibling",
 						);
-						expect(fs.statSync(path.join(artifactsDir, publishedClaim)).size).toBe(0);
+						expect(await fsp.readFile(path.join(artifactsDir, publishedClaim), "utf8")).toBe(publishedBody);
 						expect(await fsp.readFile(path.join(artifactsDir, publishedBody), "utf8")).toBe("target output");
 						expect(fs.readdirSync(artifactsDir).filter(name => name.includes(".staging"))).toEqual([]);
 
@@ -950,6 +950,7 @@ for (const mode of publicationModes) {
 						try {
 							const manager = new ArtifactManager(store);
 							const seedId = await manager.save("warm seed", "task");
+							const beforeNames = fs.readdirSync(artifactsDir).sort();
 							const receiptPath = path.join(artifactsDir, malformed.name);
 							let claimName: string | undefined;
 							let claimIno: bigint | undefined;
@@ -982,7 +983,10 @@ for (const mode of publicationModes) {
 							const claimPath = path.join(artifactsDir, preservedClaim);
 							expect(fs.existsSync(claimPath)).toBe(true);
 							expect(fs.statSync(claimPath, { bigint: true }).ino).toEqual(claimIno);
-							expect(fs.statSync(claimPath).size).toBe(0);
+							expect(await fsp.readFile(claimPath, "utf8")).toBe(bodyName);
+							expect(fs.readdirSync(artifactsDir).sort()).toEqual(
+								[...beforeNames, preservedClaim, malformed.name, bodyName].sort(),
+							);
 							// A warm store no longer walks the root to discover an unregistered
 							// peer receipt; its own marker lookup completes the publication.
 							expect(await fsp.readFile(path.join(artifactsDir, bodyName), "utf8")).toBe("blocked body");
