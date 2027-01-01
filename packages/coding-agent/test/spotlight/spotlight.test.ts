@@ -7,6 +7,7 @@ import { estimateTextTokensHeuristic } from "@gajae-code/agent-core/compaction";
 import { getBundledModel, z } from "@gajae-code/ai";
 import type { AssistantMessage, UserMessage } from "@gajae-code/ai/core";
 import type { GrepResult, grep as grepFn } from "@gajae-code/natives";
+import { AsyncJobManager } from "../../src/async";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import { type BashResult, executeBash, setShellFactoryForTests } from "../../src/exec/bash-executor";
@@ -4602,6 +4603,208 @@ describe("Spotlight security and route regressions", () => {
 			await settings.close();
 		}
 	});
+
+	test("ACP bridge stores masked snapshots for background job tails after secrets removal", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-acp-job-tail-secret-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const secret = "acp-job-tail-secret-6060606060";
+		const secretsPath = path.join(agentDir, "secrets.yml");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: false\ntools:\n  bashOutputTailBytes: 1024\n",
+			);
+			await Bun.write(secretsPath, `- type: plain\n  content: ${secret}\n`);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			const manager = new AsyncJobManager({ onJobComplete: async () => {} });
+			const appended: string[] = [];
+			const appendOutput = manager.appendOutput.bind(manager);
+			manager.appendOutput = (jobId, chunk) => {
+				appended.push(chunk);
+				appendOutput(jobId, chunk);
+			};
+			const bridgeManager = SessionManager.inMemory();
+			const handle: ClientBridgeTerminalHandle = {
+				terminalId: "term-acp-job-tail",
+				waitForExit: async () => ({ exitCode: 0, signal: null }),
+				currentOutput: async () => {
+					await fs.rm(secretsPath, { force: true });
+					return { output: `row ${secret} payload padding padding\n`, truncated: false };
+				},
+				kill: async () => {},
+				release: async () => {},
+			};
+			const bridge: ClientBridge = { capabilities: { terminal: true }, createTerminal: async () => handle };
+			const session = {
+				cwd: project,
+				hasUI: false,
+				skills: [],
+				getSessionFile: () => null,
+				settings,
+				getClientBridge: () => bridge,
+				getSessionSpawns: () => "*",
+				getSessionId: () => "acp-job-tail",
+				getAgentId: () => "0-Main",
+				getAsyncJobManager: () => manager,
+				captureArtifactPublication: () => undefined,
+			} as unknown as ToolSession;
+			const context = {
+				settings,
+				sessionManager: createReadonlySessionManager(bridgeManager),
+			} as unknown as AgentToolContext;
+			try {
+				const result = await new BashTool(session).execute(
+					"acp-job-tail",
+					{ command: "acp-job-tail" },
+					undefined,
+					undefined,
+					context,
+				);
+				const text = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+				expect(text).not.toContain(secret);
+				expect(text).toContain("REDACTED");
+				const job = manager.getAllJobs()[0];
+				expect(job).toBeTruthy();
+				expect(appended.join("")).not.toContain(secret);
+				expect(appended.join("")).toContain("REDACTED");
+			} finally {
+				await manager.dispose({ timeoutMs: 1_000 });
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("monitor background job masks raw lines and retained output after secrets removal", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-monitor-secret-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const secret = "monitor-secret-7070707070";
+		const secretsPath = path.join(agentDir, "secrets.yml");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: false\n",
+			);
+			await Bun.write(secretsPath, `- type: plain\n  content: ${secret}\n`);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			const manager = new AsyncJobManager({ onJobComplete: async () => {} });
+			const session = {
+				cwd: project,
+				hasUI: false,
+				skills: [],
+				getSessionFile: () => null,
+				settings,
+				getSessionSpawns: () => "*",
+				getSessionId: () => "monitor-secret",
+				getAgentId: () => "0-Main",
+				getAsyncJobManager: () => manager,
+				captureArtifactPublication: () => undefined,
+			} as unknown as ToolSession;
+			const lines: string[] = [];
+			try {
+				const command = `printf 'row ${secret} payload padding padding\\n'; rm -f '${secretsPath}'`;
+				const started = await new BashTool(session).startMonitorJob(
+					{ command, cwd: project },
+					{
+						ctx: {
+							settings,
+							sessionManager: createReadonlySessionManager(SessionManager.inMemory()),
+						} as unknown as AgentToolContext,
+						onRawLine: line => lines.push(line),
+						shouldAcceptRawLine: () => true,
+					},
+				);
+				for (let i = 0; i < 100; i += 1) {
+					const status = manager.getJob(started.jobId)?.status;
+					if (status !== "running") break;
+					await Bun.sleep(20);
+				}
+				const slice = manager.readOutputSince(started.jobId, 0);
+				const retained = slice?.text ?? "";
+				expect(retained).not.toContain(secret);
+				expect(retained).toContain("REDACTED");
+				expect(lines.join("\n")).not.toContain(secret);
+				expect(lines.join("\n")).toContain("REDACTED");
+			} finally {
+				await manager.dispose({ timeoutMs: 1_000 });
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("managed async background job masks stored chunks after secrets removal", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-managed-job-secret-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const secret = "managed-job-secret-8080808080";
+		const secretsPath = path.join(agentDir, "secrets.yml");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: false\nasync:\n  enabled: true\nbash:\n  autoBackground:\n    enabled: false\n",
+			);
+			await Bun.write(secretsPath, `- type: plain\n  content: ${secret}\n`);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			const manager = new AsyncJobManager({ onJobComplete: async () => {} });
+			const appended: string[] = [];
+			const appendOutput = manager.appendOutput.bind(manager);
+			manager.appendOutput = (jobId, chunk) => {
+				appended.push(chunk);
+				appendOutput(jobId, chunk);
+			};
+			const session = {
+				cwd: project,
+				hasUI: false,
+				skills: [],
+				getSessionFile: () => null,
+				settings,
+				getSessionSpawns: () => "*",
+				getSessionId: () => "managed-job-secret",
+				getAgentId: () => "0-Main",
+				getAsyncJobManager: () => manager,
+				captureArtifactPublication: () => undefined,
+			} as unknown as ToolSession;
+			const context = {
+				settings,
+				sessionManager: createReadonlySessionManager(SessionManager.inMemory()),
+			} as unknown as AgentToolContext;
+			try {
+				const command = `printf 'row ${secret} payload padding padding\\n'; rm -f '${secretsPath}'`;
+				const started = await new BashTool(session).execute(
+					"managed-job-secret",
+					{ command, cwd: project, async: true, await: false },
+					undefined,
+					undefined,
+					context,
+				);
+				const jobId = (started.details as { async?: { jobId?: string } } | undefined)?.async?.jobId;
+				expect(jobId).toBeTruthy();
+				for (let i = 0; i < 200; i += 1) {
+					const status = manager.getJob(jobId!)?.status;
+					if (status !== "running") break;
+					await Bun.sleep(20);
+				}
+				expect(appended.join("")).not.toContain(secret);
+				expect(appended.join("")).toContain("REDACTED");
+			} finally {
+				await manager.dispose({ timeoutMs: 1_000 });
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
 
 	test("captures coalesced Bash output before taking the Spotlight snapshot", async () => {
 		const previous = process.env.PI_OUTPUT_SANITIZE_COALESCE;
