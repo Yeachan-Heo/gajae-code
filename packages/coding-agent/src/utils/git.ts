@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { $inheritedEnv, $which, hasFsCode, isEnoent, startupProjectEnvSnapshot } from "@gajae-code/utils";
+import { $inheritedEnv, $which, hasFsCode, isEnoent, logger, startupProjectEnvSnapshot } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import {
 	parseDiffHunks as parseCommitDiffHunks,
@@ -95,6 +95,61 @@ export interface PatchOptions {
 	readonly reverse?: boolean;
 	readonly env?: Record<string, string | undefined>;
 	readonly signal?: AbortSignal;
+	/** Revalidated immediately before the Git effect, after staging awaits. */
+	readonly assertOwner?: () => void;
+	/** Called after admission succeeds, immediately before Git starts the write. */
+	readonly onEffectStart?: () => void;
+}
+
+export interface StashPushOptions {
+	readonly signal?: AbortSignal;
+	readonly assertOwner?: () => void;
+}
+
+/** Exact stash entry created by one call, proven by its unique message marker. */
+export interface StashEntry {
+	readonly oid: string;
+	readonly marker: string;
+	readonly message: string;
+}
+
+/** Recovery coordinates for a stash entry intentionally left on the shared stack. */
+export interface StashRecovery {
+	readonly oid: string;
+	readonly message: string;
+}
+
+/** Recovery coordinates when a stash push ran but its entry could not be proven. */
+export interface StashUnverified {
+	readonly marker: string;
+	readonly message: string;
+	readonly reason: string;
+	/**
+	 * Stash OID proven by the ownership marker even when `git stash push`
+	 * exited abnormally after publishing the entry. The working tree may be
+	 * partially cleaned, so callers must not automatically re-apply this entry.
+	 */
+	readonly oid?: string;
+}
+
+export type StashPushResult = StashEntry | false | StashUnverified;
+
+export interface StashRestoreOptions {
+	readonly index?: boolean;
+	readonly signal?: AbortSignal;
+	readonly assertOwner?: () => void;
+}
+
+export interface StashRestoreResult {
+	readonly applied: boolean;
+	readonly dropped: boolean;
+	readonly preserved?: StashRecovery;
+	/**
+	 * The entry was applied, but post-apply cleanup (stash-list inspection or
+	 * ref deletion) did not confirm removal. Callers must not advise re-applying
+	 * the entry.
+	 */
+	readonly cleanupFailure?: string;
 }
 
 export interface RestoreOptions {
@@ -650,6 +705,20 @@ async function writeTempPatch(content: string): Promise<string> {
 	}
 }
 
+/**
+ * Temporary patch cleanup is diagnostic only: a failed removal must never
+ * overwrite the result of an already completed Git apply or check.
+ */
+async function removeTempPatch(tempPath: string): Promise<void> {
+	try {
+		await fs.promises.rm(path.dirname(tempPath), { recursive: true, force: true });
+	} catch (error) {
+		logger.warn("git.patch: temporary patch cleanup failed", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+}
+
 // ════════════════════════════════════════════════════════════════════════════
 // Internal: Repository resolution
 // ════════════════════════════════════════════════════════════════════════════
@@ -1071,11 +1140,26 @@ export const diff = Object.assign(
 			cwd: string,
 			base: string,
 			headRef: string,
-			options: { binary?: boolean; signal?: AbortSignal; allowFailure?: boolean } = {},
+			options: {
+				binary?: boolean;
+				nameOnly?: boolean;
+				noRenames?: boolean;
+				zeroTerminated?: boolean;
+				literalPathspecs?: boolean;
+				files?: readonly string[];
+				signal?: AbortSignal;
+				allowFailure?: boolean;
+			} = {},
 		): Promise<string> {
-			const args = ["diff-tree", "-r", "-p"];
+			const args = ["diff-tree", "-r"];
+			if (options.nameOnly) args.push("--name-only");
+			else args.push("-p");
 			if (options.binary) args.push("--binary");
+			if (options.noRenames) args.push("--no-renames");
+			if (options.zeroTerminated) args.push("-z");
+			if (options.literalPathspecs) args.unshift("--literal-pathspecs");
 			args.push(base, headRef);
+			if (options.files?.length) args.push("--", ...options.files);
 			if (options.allowFailure) {
 				return (await runCommand(cwd, args, { readOnly: true, signal: options.signal })).stdout;
 			}
@@ -1329,7 +1413,10 @@ export const branch = {
 
 	/** Create a new branch at the given start point. */
 	async create(cwd: string, name: string, startPoint = "HEAD", signal?: AbortSignal): Promise<void> {
-		await runEffect(cwd, ["branch", name, startPoint], { signal });
+		throwIfAborted(signal);
+		// Git may have published the ref before the child exits; an abort after
+		// start must let the result settle so the caller can record the branch.
+		await runEffect(cwd, ["branch", name, startPoint]);
 	},
 
 	/** Force-move a branch to a new start point. */
@@ -1438,12 +1525,40 @@ export const ref = {
 		refName: string,
 		newValue: string,
 		expectedOldValue: string,
-		options: { reason?: string; signal?: AbortSignal } = {},
+		options: { reason?: string; signal?: AbortSignal; noDeref?: boolean } = {},
 	): Promise<void> {
 		const args = ["update-ref"];
 		if (options.reason) args.push("-m", options.reason);
+		if (options.noDeref) {
+			// An unborn symref resolves to zero and can satisfy an empty CAS.
+			const symbolic = await runCommand(cwd, ["symbolic-ref", "--quiet", "--no-recurse", refName], {
+				signal: options.signal,
+			});
+			if (symbolic.exitCode !== 1) throw new Error("Refusing to overwrite symbolic or unverifiable ref");
+			args.push("--no-deref");
+		}
 		args.push(refName, newValue, expectedOldValue);
 		await runEffect(cwd, args, { signal: options.signal });
+	},
+
+	/**
+	 * Delete a ref only while it still holds `expectedOldValue`. Git checks the
+	 * current value under its own ref lock, so a ref moved by a concurrent writer
+	 * first makes this return false and leaves their commit untouched. Git may
+	 * not dereference a symbolic ref here: replacing this ref with a symref must
+	 * never delete the target branch even when both resolve to the same commit.
+	 */
+	async tryDelete(
+		cwd: string,
+		refName: string,
+		expectedOldValue: string,
+		options: { reason?: string; signal?: AbortSignal } = {},
+	): Promise<boolean> {
+		const args = ["update-ref"];
+		if (options.reason) args.push("-m", options.reason);
+		args.push("--no-deref", "-d", refName, expectedOldValue);
+		const result = await runCommand(cwd, args, { signal: options.signal });
+		return result.exitCode === 0;
 	},
 
 	/** Tags pointing at a ref. */
@@ -1570,7 +1685,12 @@ export const worktree = {
 export const patch = {
 	/** Apply a patch file. */
 	async apply(cwd: string, patchPath: string, options: PatchOptions = {}): Promise<void> {
-		await runEffect(cwd, buildApplyArgs(patchPath, options), { env: options.env, signal: options.signal });
+		options.assertOwner?.();
+		throwIfAborted(options.signal);
+		// Admission ends before Git starts. Once accepted, the write runs to
+		// completion so cancellation cannot kill it with partial changes left.
+		options.onEffectStart?.();
+		await runEffect(cwd, buildApplyArgs(patchPath, options), { env: options.env });
 	},
 
 	/** Apply a patch from a string (writes to a temp file). */
@@ -1578,9 +1698,11 @@ export const patch = {
 		if (!patchText.trim()) return;
 		const tempPath = await writeTempPatch(patchText);
 		try {
+			options.assertOwner?.();
+			throwIfAborted(options.signal);
 			await patch.apply(cwd, tempPath, options);
 		} finally {
-			await fs.promises.rm(path.dirname(tempPath), { recursive: true, force: true });
+			await removeTempPatch(tempPath);
 		}
 	},
 
@@ -1601,7 +1723,7 @@ export const patch = {
 		try {
 			return await patch.canApply(cwd, tempPath, options);
 		} finally {
-			await fs.promises.rm(path.dirname(tempPath), { recursive: true, force: true });
+			await removeTempPatch(tempPath);
 		}
 	},
 
@@ -1633,22 +1755,185 @@ export const cherryPick = Object.assign(
 // API: stash
 // ════════════════════════════════════════════════════════════════════════════
 
+interface StashListEntry {
+	readonly oid: string;
+	readonly subject: string;
+}
+
+async function listStashEntries(cwd: string, signal?: AbortSignal): Promise<StashListEntry[]> {
+	const output = await runText(cwd, ["stash", "list", "--format=%H%x00%s"], { readOnly: true, signal });
+	return output.split("\n").flatMap(line => {
+		const separator = line.indexOf("\0");
+		if (separator <= 0) return [];
+		const oid = line.slice(0, separator).trim();
+		if (!oid) return [];
+		return [{ oid, subject: line.slice(separator + 1).trim() }];
+	});
+}
+
+async function stashSubject(cwd: string, oid: string, signal?: AbortSignal): Promise<string | undefined> {
+	const output = await tryText(cwd, ["show", "-s", "--format=%s", oid], { readOnly: true, signal });
+	return output?.trim() || undefined;
+}
+
 export const stash = {
-	/** Stash working tree + index changes. Returns true when git created a new stash entry. */
-	async push(cwd: string, message?: string): Promise<boolean> {
+	/**
+	 * Stash working tree + index changes. Returns the created entry with its exact
+	 * oid and unique marker, false only when no new entry was created and that
+	 * absence was proven by a successful list plus unchanged refs/stash, or a
+	 * recovery marker when creation could not be confirmed. When `git stash push`
+	 * exits abnormally after publishing an entry, the marker result still carries
+	 * the proven OID and failure reason for manual recovery without re-applying.
+	 */
+	async push(cwd: string, message?: string, options: StashPushOptions = {}): Promise<StashPushResult> {
 		ensureAvailable();
 		const previousStash = await ref.resolve(cwd, "refs/stash");
-		const args = ["stash", "push", "--include-untracked"];
-		if (message) args.push("-m", message);
-		await runEffect(cwd, args);
-		const nextStash = await ref.resolve(cwd, "refs/stash");
-		return nextStash !== null && nextStash !== previousStash;
+		options.assertOwner?.();
+		throwIfAborted(options.signal);
+		const marker = `gjc-stash-owner:${crypto.randomUUID()}`;
+		// Git exposes only the first subject line to stash ownership lookup.
+		const stashMessage = !message ? marker : /[\r\n]/.test(message) ? `${marker} ${message}` : `${message} ${marker}`;
+		const args = ["stash", "push", "--include-untracked", "-m", stashMessage];
+		let pushFailure: string | undefined;
+		try {
+			await runEffect(cwd, args);
+		} catch (err) {
+			pushFailure =
+				err instanceof GitCommandError
+					? err.result.stderr.trim() || err.message
+					: err instanceof Error
+						? err.message
+						: String(err);
+		}
+		let entries: StashListEntry[] | undefined;
+		let listFailure: string | undefined;
+		try {
+			entries = await listStashEntries(cwd);
+		} catch (err) {
+			listFailure = err instanceof Error ? err.message : String(err);
+		}
+		let currentStash: string | null;
+		let resolveFailure: string | undefined;
+		try {
+			currentStash = await ref.resolve(cwd, "refs/stash");
+		} catch (err) {
+			// The push may already have moved user changes out of the working tree.
+			// Keep list evidence and return recovery coordinates instead of throwing.
+			resolveFailure = err instanceof Error ? err.message : String(err);
+			currentStash = null;
+		}
+		const abnormalReason = (oid: string, cause: string): string =>
+			`stash push failed after creating stash entry ${oid}: ${cause}; working-tree cleanup may be incomplete, so the entry was not re-applied`;
+		if (entries) {
+			const owned = entries.find(entry => entry.subject.includes(marker));
+			if (owned && previousStash !== owned.oid) {
+				if (pushFailure) {
+					return {
+						oid: owned.oid,
+						marker,
+						message: stashMessage,
+						reason: abnormalReason(owned.oid, pushFailure),
+					};
+				}
+				return { oid: owned.oid, marker, message: stashMessage };
+			}
+			// Proven no-op only when every post-effect observation succeeded: the list
+			// had no new marker and the stash ref did not move.
+			if (!pushFailure && !resolveFailure && currentStash === previousStash) return false;
+		}
+		let subjectFailure: string | undefined;
+		if (currentStash && currentStash !== previousStash) {
+			let subject: string | undefined;
+			try {
+				subject = await stashSubject(cwd, currentStash);
+			} catch (err) {
+				subjectFailure = err instanceof Error ? err.message : String(err);
+			}
+			if (subject?.includes(marker)) {
+				if (pushFailure) {
+					return {
+						oid: currentStash,
+						marker,
+						message: stashMessage,
+						reason: abnormalReason(currentStash, pushFailure),
+					};
+				}
+				return { oid: currentStash, marker, message: stashMessage };
+			}
+		}
+		const observationFailures = [
+			listFailure ? `stash list failed: ${listFailure}` : undefined,
+			resolveFailure ? `refs/stash lookup failed: ${resolveFailure}` : undefined,
+			subjectFailure ? `stash subject lookup failed: ${subjectFailure}` : undefined,
+		].filter((failure): failure is string => Boolean(failure));
+		const evidenceReason =
+			observationFailures.length > 0
+				? observationFailures.join("; ")
+				: `could not match ownership marker in stash evidence (refs/stash ${currentStash ? "present" : "absent"} vs previous ${previousStash ? "present" : "absent"})`;
+		// Never report a shared-stack top OID unless the ownership marker proved
+		// it belongs to this call.
+		return {
+			marker,
+			message: stashMessage,
+			reason: pushFailure ? `stash push failed: ${pushFailure}; ${evidenceReason}` : evidenceReason,
+		};
 	},
 	/** Pop the most recent stash entry, optionally restoring its staged state. */
 	async pop(cwd: string, options?: { index?: boolean }): Promise<void> {
 		const args = ["stash", "pop"];
 		if (options?.index) args.push("--index");
 		await runEffect(cwd, args);
+	},
+	/**
+	 * Restore one exact stash entry and delete it only if it is the
+	 * sole entry in the shared stack. A concurrent linked-worktree stash always stays untouched;
+	 * any remaining entry is reported for manual recovery instead of being dropped.
+	 */
+	async restoreOwned(cwd: string, entry: StashEntry, options: StashRestoreOptions = {}): Promise<StashRestoreResult> {
+		ensureAvailable();
+		options.assertOwner?.();
+		throwIfAborted(options.signal);
+		const subject = await stashSubject(cwd, entry.oid, options.signal);
+		if (!subject?.includes(entry.marker)) {
+			throw new Error(`Refusing to restore stash ${entry.oid}: ownership marker is missing.`);
+		}
+		const applyArgs = ["stash", "apply"];
+		if (options.index) applyArgs.push("--index");
+		applyArgs.push(entry.oid);
+		await runEffect(cwd, applyArgs, { signal: options.signal });
+		// The apply has succeeded from here on. Cleanup failures must keep that
+		// fact and report the unconfirmed/remaining entry instead of throwing.
+		let cleanupFailure: string | undefined;
+		try {
+			// Git stash drop only accepts a mutable reflog position. Never drop by
+			// position: retire a singleton with an OID CAS, otherwise keep history.
+			const listed = await runCommand(cwd, ["stash", "list", "-2", "--format=%H"], { readOnly: true });
+			if (listed.exitCode !== 0) {
+				cleanupFailure = `stash list failed after apply: ${listed.stderr.trim() || `exit ${listed.exitCode}`}`;
+			} else if (listed.stdout.trim() === entry.oid) {
+				if (await ref.tryDelete(cwd, "refs/stash", entry.oid)) {
+					return { applied: true, dropped: true };
+				}
+				cleanupFailure = "stash ref cleanup did not confirm removal";
+			}
+		} catch (err) {
+			cleanupFailure = `stash cleanup failed after apply: ${err instanceof Error ? err.message : String(err)}`;
+		}
+		if (!cleanupFailure) {
+			// Cleanup was not proven because more than one stash entry exists; keep
+			// this exact entry untouched for OID-based manual verification.
+			return {
+				applied: true,
+				dropped: false,
+				preserved: { oid: entry.oid, message: entry.message },
+			};
+		}
+		return {
+			applied: true,
+			dropped: false,
+			preserved: { oid: entry.oid, message: entry.message },
+			cleanupFailure,
+		};
 	},
 };
 

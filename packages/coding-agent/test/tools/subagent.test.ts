@@ -8,6 +8,7 @@ import type { AssistantMessage } from "@gajae-code/ai";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { AsyncJobManager } from "../../src/async";
+import { rememberAsyncOutputNotice } from "../../src/async/result-formatting";
 import { kNoAuth } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 
@@ -1848,6 +1849,123 @@ describe("SubagentTool", () => {
 		expect(getText(result)).toContain("Output: agent://0-ArtifactBacked");
 		await manager.dispose({ timeoutMs: 100 });
 		await fs.rm(artifactsDir, { recursive: true, force: true });
+	});
+
+	it("keeps portable subagent notices across full, preview, and details while preserving current results", async () => {
+		const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "subagent-portable-"));
+		const manager = new AsyncJobManager({ onJobComplete: async () => {}, retentionMs: 1000 });
+		AsyncJobManager.setInstance(manager);
+		const tool = new SubagentTool(createSession());
+		const sharedUri = "agent://0-SharedTask";
+		const generatedNotice = `Task completed; output stored in ${sharedUri} (1 lines, 5 bytes).`;
+		const portableNotice = "Task completed; output stored in the previous session (1 lines, 5 bytes).";
+		const synopsis = `<synopsis ref="${sharedUri}">`;
+		const printed = `printed ${sharedUri} and agent://0-Printed`;
+		const fullText = `${generatedNotice}\n${synopsis}<meta lines="1">\n${printed}\n${"p".repeat(4_000)}`;
+		const registerJob = async (
+			subagentId: string,
+			jobId: string,
+			mode: "current" | "expired" | "error",
+		): Promise<void> => {
+			const registeredId = manager.register(
+				"task",
+				`${subagentId} job`,
+				async ({ jobId: registeredJobId }) => {
+					const job = manager.getJob(registeredJobId);
+					if (!job) throw new Error("Expected registered portable subagent job");
+					rememberAsyncOutputNotice(job, generatedNotice, portableNotice);
+					rememberAsyncOutputNotice(job, synopsis, "<synopsis>");
+					if (mode === "error") throw new Error(fullText);
+					return fullText;
+				},
+				{
+					id: jobId,
+					ownerId: "0-Main",
+					isProducerCurrent: () => mode === "current",
+					metadata: { subagent: { id: subagentId, agent: "executor", agentSource: "bundled" } },
+				},
+			);
+			await manager.getJob(registeredId)?.promise;
+			await Bun.write(path.join(artifactsDir, `${subagentId}.md`), "portable subagent output");
+			await Bun.write(path.join(artifactsDir, `${subagentId}.md.meta.json`), "{}");
+			manager.registerSubagentRecord({
+				subagentId,
+				ownerId: "0-Main",
+				currentJobId: registeredId,
+				historicalJobIds: [],
+				status: mode === "error" ? "failed" : "completed",
+				sessionFile: path.join(artifactsDir, `${subagentId}.jsonl`),
+				resumable: true,
+			});
+		};
+		try {
+			await registerJob("0-PortableCurrent", "job-portable-current", "current");
+			await registerJob("0-PortableExpired", "job-portable-expired", "expired");
+			await registerJob("0-PortableError", "job-portable-error", "error");
+
+			for (const verbosity of ["receipt", "preview", "full"] as const) {
+				const current = await tool.execute(`subagent-current-${verbosity}`, {
+					action: "inspect",
+					ids: ["0-PortableCurrent"],
+					verbosity,
+				});
+				const currentSnapshot = current.details?.subagents[0];
+				expect(currentSnapshot?.resultText).toContain(generatedNotice);
+				expect(currentSnapshot?.resultPreview).toContain(generatedNotice);
+				expect(currentSnapshot?.resultText).toContain(synopsis);
+				expect(currentSnapshot?.resultText).toContain(printed);
+				expect(currentSnapshot?.outputRef).toBe("agent://0-PortableCurrent");
+				expect(getText(current)).toContain(generatedNotice);
+				expect(getText(current)).toContain("Output: agent://0-PortableCurrent");
+
+				const expired = await tool.execute(`subagent-expired-${verbosity}`, {
+					action: "inspect",
+					ids: ["0-PortableExpired"],
+					verbosity,
+				});
+				const expiredSnapshot = expired.details?.subagents[0];
+				expect(expiredSnapshot?.resultText).toContain(portableNotice);
+				expect(expiredSnapshot?.resultPreview).toContain(portableNotice);
+				expect(expiredSnapshot?.resultText).not.toContain(generatedNotice);
+				expect(expiredSnapshot?.resultText).not.toContain(synopsis);
+				expect(expiredSnapshot?.resultText).toContain("<synopsis>");
+				expect(expiredSnapshot?.resultText).toContain(printed);
+				expect(expiredSnapshot?.outputRef).toBeUndefined();
+				expect(getText(expired)).toContain(portableNotice);
+				expect(getText(expired)).not.toContain(generatedNotice);
+				expect(getText(expired)).not.toContain("Output: agent://0-PortableExpired");
+				expect(getText(expired)).toContain(printed);
+
+				const failed = await tool.execute(`subagent-error-${verbosity}`, {
+					action: "inspect",
+					ids: ["0-PortableError"],
+					verbosity,
+				});
+				const failedSnapshot = failed.details?.subagents[0];
+				expect(failedSnapshot?.errorText).toContain(portableNotice);
+				expect(failedSnapshot?.resultPreview).toContain(portableNotice);
+				expect(failedSnapshot?.errorText).not.toContain(generatedNotice);
+				expect(failedSnapshot?.errorText).not.toContain(synopsis);
+				expect(failedSnapshot?.errorText).toContain(printed);
+				expect(failedSnapshot?.resultText).toBeUndefined();
+				expect(failedSnapshot?.outputRef).toBeUndefined();
+				expect(getText(failed)).toContain(portableNotice);
+				expect(getText(failed)).not.toContain(generatedNotice);
+			}
+			// Once the job expires, only the durable record and sidecars remain.
+			await Bun.sleep(1100);
+			for (const jobId of ["job-portable-current", "job-portable-expired", "job-portable-error"])
+				expect(manager.getJob(jobId)).toBeUndefined();
+			for (const id of ["0-PortableCurrent", "0-PortableExpired", "0-PortableError"]) {
+				const result = await tool.execute(`record-${id}`, { action: "inspect", ids: [id], verbosity: "full" });
+				const snapshot = result.details?.subagents[0];
+				expect(snapshot?.id).toBe(id);
+				expect(snapshot?.outputRef).toBe(id === "0-PortableCurrent" ? `agent://${id}` : undefined);
+			}
+		} finally {
+			await manager.dispose({ timeoutMs: 100 });
+			await fs.rm(artifactsDir, { recursive: true, force: true });
+		}
 	});
 
 	it("freezes durationMs once a subagent completes instead of counting forever", async () => {

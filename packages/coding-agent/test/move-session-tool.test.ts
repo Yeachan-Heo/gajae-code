@@ -7,7 +7,9 @@ import { AsyncJobManager } from "@gajae-code/coding-agent/async";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import * as internalUrls from "@gajae-code/coding-agent/internal-urls";
 import { resolveLocalRoot, resolveLocalUrlToPath } from "@gajae-code/coding-agent/internal-urls";
-import { createAgentSession } from "@gajae-code/coding-agent/sdk";
+import { type CreateAgentSessionOptions, createAgentSession } from "@gajae-code/coding-agent/sdk";
+import type { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
+import { ArtifactManager } from "@gajae-code/coding-agent/session/artifacts";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "@gajae-code/coding-agent/session/messages";
 import { CONFINED_SESSION_MOVE_ERROR, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import {
@@ -18,7 +20,9 @@ import {
 	Snowflake,
 	setAgentDir,
 	setProjectDir,
+	withTimeout,
 } from "@gajae-code/utils";
+import { asyncJobEndpointId } from "../src/async/endpoint-id";
 import { FileLockTestHooks } from "../src/config/file-lock";
 import { sessionRuntimeDir } from "../src/gjc-runtime/session-layout";
 import {
@@ -26,6 +30,11 @@ import {
 	persistCoordinatorRuntimeStateFromEvent,
 	prepareCoordinatorRuntimeStateRescope,
 } from "../src/gjc-runtime/session-state-sidecar";
+import {
+	lookupOwnedRegistration,
+	registerOwnedRegistration,
+	settleOwnedCompletionRegistration,
+} from "../src/session/terminal-abort";
 import { syncSkillActiveState } from "../src/skill-state/active-state";
 import { moveSessionToolRenderer } from "../src/tools/move-session";
 
@@ -91,6 +100,20 @@ describe("move_session tool (agent-invokable session rescope)", () => {
 		});
 	}
 
+	async function enableColdRetirement(session: AgentSession) {
+		const { sessionManager } = session;
+		for (let index = 0; index < 4; index++)
+			sessionManager.appendMessage({ role: "user", content: `cold prefix ${index}`, timestamp: index + 1 });
+		const firstKept = sessionManager.appendMessage({ role: "user", content: "retained fork tail", timestamp: 5 });
+		sessionManager.appendCompaction("cold prefix summary", undefined, firstKept, 64);
+		await sessionManager.ensureOnDisk();
+		await sessionManager.flush();
+		session.agent.replaceMessages(sessionManager.buildSessionContext().messages);
+		session.settings.set("sessionMemory.mode", "enabled");
+		expect(sessionManager.getSessionMemoryStats().coldRetirementActive).toBe(true);
+		expect(sessionManager.getSessionMemoryStats().coldEntriesRetired).toBeGreaterThan(0);
+	}
+
 	it("exposes move_session in a top-level session and moves tool cwd", async () => {
 		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `gjc-move-session-${Snowflake.next()}-`));
 		tempDirs.push(tempDir);
@@ -116,6 +139,563 @@ describe("move_session tool (agent-invokable session rescope)", () => {
 			const pwd = await bashTool.execute("pwd-after-move-session", { command: "pwd" });
 			expect(textContent(pwd)).toContain(cwdB);
 		} finally {
+			await session.dispose();
+		}
+	}, 20_000);
+
+	it("runs result hooks after a same-session move_session relocation", async () => {
+		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `gjc-move-session-${Snowflake.next()}-`));
+		tempDirs.push(tempDir);
+		const cwdA = path.join(tempDir, "root");
+		const cwdB = path.join(cwdA, "repo-b");
+		fs.mkdirSync(cwdB, { recursive: true });
+		const sessionManager = SessionManager.create(cwdA, SessionManager.managedDestination(cwdA, tempDir));
+		let resultHookCalls = 0;
+		let hookSessionFile: string | undefined;
+		const { session } = await makeSession(cwdA, sessionManager, {
+			toolNames: ["move_session"],
+			extensions: [
+				api => {
+					api.registerFunctionHook(
+						"tool_result",
+						async (_invocation, _capabilities, next) => {
+							resultHookCalls += 1;
+							hookSessionFile = sessionManager.getSessionFile();
+							return await next();
+						},
+						{ capabilities: ["tool.inspect"], target: "move_session" },
+					);
+				},
+			] satisfies CreateAgentSessionOptions["extensions"],
+		});
+		try {
+			await sessionManager.ensureOnDisk();
+			const sessionId = sessionManager.getSessionId();
+			const generation = sessionManager.getSessionIdentityGeneration();
+			const fileBefore = sessionManager.getSessionFile();
+			const moveTool = session.getToolByName("move_session")!;
+			const result = await moveTool.execute("move-result-hook", { path: cwdB });
+
+			expect(textContent(result)).toContain(cwdB);
+			expect(sessionManager.getCwd()).toBe(cwdB);
+			expect(resultHookCalls).toBe(1);
+			expect(hookSessionFile).toBe(sessionManager.getSessionFile());
+			expect(sessionManager.getSessionFile()).not.toBe(fileBefore);
+			expect(sessionManager.getSessionId()).toBe(sessionId);
+			expect(sessionManager.getSessionIdentityGeneration()).toBe(generation);
+		} finally {
+			await session.dispose();
+		}
+	}, 20_000);
+
+	it.each(["original", "moved"])("uses the moved file as the baseline for same-ID adoption (%s)", async target => {
+		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-move-identity-"));
+		tempDirs.push(tempDir);
+		const cwd = path.join(tempDir, "root");
+		const next = path.join(cwd, "repo");
+		fs.mkdirSync(next, { recursive: true });
+		const owner = SessionManager.create(cwd, SessionManager.managedDestination(cwd, tempDir));
+		const { session } = await makeSession(cwd, owner, {
+			settings: Settings.isolated({ "async.enabled": true }),
+			toolNames: ["move_session"],
+		});
+		try {
+			await owner.ensureOnDisk();
+			await owner.flush();
+			const original = owner.getSessionFile();
+			const jobs = session.getAsyncJobManager();
+			if (!original || !jobs) throw new Error("Missing persisted session or job manager");
+			const backup = await Bun.file(original).bytes();
+			const id = owner.getSessionId();
+			const generation = owner.getSessionIdentityGeneration();
+			const prior = jobs.captureTaskArtifactOwner();
+			await owner.moveTo(next);
+			const moved = owner.getSessionFile();
+			if (!moved || moved === original) throw new Error("Expected a relocated transcript");
+			expect(prior()).toBe(true);
+			const current = jobs.captureTaskArtifactOwner();
+			if (target === "original") await Bun.write(original, backup, { mode: 0o600 });
+			await owner.setSessionFile(target === "original" ? original : moved);
+			expect(owner.getSessionId()).toBe(id);
+			expect(current()).toBe(target === "moved");
+			expect(owner.getSessionIdentityGeneration()).toBe(target === "moved" ? generation : generation + 1);
+		} finally {
+			await session.dispose();
+		}
+	}, 20_000);
+
+	it.each([
+		"committed move",
+		"store change",
+	])("keeps selective Stop available for an awaited result across a %s", async change => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-move-stop-"));
+		tempDirs.push(root);
+		const cwd = path.join(root, "cwd");
+		const target = path.join(cwd, "repo");
+		fs.mkdirSync(target, { recursive: true });
+		const owner = SessionManager.create(cwd, SessionManager.managedDestination(cwd, root));
+		const { session } = await makeSession(cwd, owner, { settings: Settings.isolated({ "async.enabled": true }) });
+		try {
+			await owner.ensureOnDisk();
+			const jobs = session.getAsyncJobManager();
+			if (!jobs) throw new Error("Missing async jobs");
+			const queued = Promise.withResolvers<void>();
+			session.onQueuedAwaitedResult(queued.resolve);
+			jobs.register("bash", "awaited", async () => "done", { ownerId: session.getAgentId(), await: true });
+			await withTimeout(queued.promise, 3000, "Missing queued result");
+			const token = session.queuedAwaitedResultGeneration;
+			if (token === undefined) throw new Error("Missing Stop token");
+			if (change === "store change") {
+				const replacement = new ArtifactManager(target);
+				owner.adoptArtifactManager(replacement);
+				expect(session.queuedAwaitedResultGeneration).toBe(token);
+				owner.releaseArtifactManager(replacement);
+			} else {
+				await owner.moveTo(target);
+			}
+			expect(session.queuedAwaitedResultGeneration).toBe(token);
+			expect(session.discardQueuedAwaitedResult(token)).toBe(true);
+			expect(session.yieldQueue.hasQueuedAwaitedResult()).toBe(false);
+		} finally {
+			await session.dispose();
+		}
+	}, 20_000);
+
+	it("reserves the provider endpoint across move, abort and a subsequent cold fork", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-move-provider-"));
+		tempDirs.push(root);
+		const cwd = path.join(root, "cwd");
+		const target = path.join(cwd, "repo");
+		fs.mkdirSync(target, { recursive: true });
+		const owner = SessionManager.create(cwd, SessionManager.managedDestination(cwd, root));
+		const providerSessionId = crypto.randomUUID();
+		const { session } = await makeSession(cwd, owner, {
+			providerSessionId,
+			settings: Settings.isolated({ "async.enabled": true }),
+		});
+		const other = new AsyncJobManager({ onJobComplete: async () => {} });
+		const release = Promise.withResolvers<string>();
+		try {
+			await owner.ensureOnDisk();
+			const jobs = session.getAsyncJobManager();
+			if (!jobs) throw new Error("Missing async jobs");
+			const endpoint = (manager: SessionManager) =>
+				asyncJobEndpointId(providerSessionId, manager.getSessionId(), manager.getSessionFile());
+			const before = endpoint(owner);
+			expect(AsyncJobManager.forEndpoint(before)).toBe(jobs);
+			let next = "";
+			const stop = owner.registerBeforeMoveListener(move => {
+				next = asyncJobEndpointId(providerSessionId, owner.getSessionId(), move.newSessionFile);
+				expect(AsyncJobManager.registerForEndpoint(next, other)).toBe(false);
+				throw new Error("cancel prepared move");
+			});
+			await expect(owner.moveTo(target)).rejects.toThrow("cancel prepared move");
+			stop();
+			expect(AsyncJobManager.registerForEndpoint(next, other)).toBe(true);
+			await expect(owner.moveTo(target)).rejects.toThrow(/endpoint .*unavailable/);
+			expect(owner.getCwd()).toBe(cwd);
+			AsyncJobManager.unregisterForEndpoint(next, other);
+			const id = jobs.register("bash", "live", () => release.promise);
+			const job = jobs.getJob(id)!;
+			const registration = {
+				endpointId: before,
+				endpointGeneration: 1,
+				promptAttemptEpoch: 1,
+				lineageIdHash: crypto.randomUUID(),
+				jobId: id,
+				jobGeneration: job.generation,
+			};
+			registerOwnedRegistration(registration);
+			await owner.moveTo(target);
+			expect(endpoint(owner)).toBe(next);
+			expect(AsyncJobManager.forEndpoint(before)).toBeUndefined();
+			expect(AsyncJobManager.forEndpoint(next)).toBe(jobs);
+			expect(jobs.isCurrentEndpointJob(job)).toBe(true);
+			expect(lookupOwnedRegistration(id, job.generation, next)).toBe(registration);
+			expect(lookupOwnedRegistration(id, job.generation, before)).toBeUndefined();
+			settleOwnedCompletionRegistration(registration);
+			release.resolve("settled");
+			await job.promise;
+			await enableColdRetirement(session);
+			expect(await session.fork()).toBe(true);
+			expect(AsyncJobManager.forEndpoint(next)).toBeUndefined();
+			expect(AsyncJobManager.forEndpoint(endpoint(session.sessionManager))).toBe(jobs);
+		} finally {
+			release.resolve("closing");
+			await other.dispose();
+			await session.dispose();
+		}
+	}, 20_000);
+
+	it("moves the async job endpoint only for the session that owns its manager", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-move-inherited-jobs-"));
+		tempDirs.push(root);
+		const parentCwd = path.join(root, "parent");
+		const childCwd = path.join(root, "child");
+		const parentTarget = path.join(parentCwd, "repo");
+		const childTarget = path.join(childCwd, "repo");
+		fs.mkdirSync(parentTarget, { recursive: true });
+		fs.mkdirSync(childTarget, { recursive: true });
+		const parentManager = SessionManager.create(parentCwd, SessionManager.managedDestination(parentCwd, root));
+		const childManager = SessionManager.create(childCwd, SessionManager.managedDestination(childCwd, root));
+		const parentProviderSessionId = crypto.randomUUID();
+		const childProviderSessionId = crypto.randomUUID();
+		const { session: parent } = await makeSession(parentCwd, parentManager, {
+			providerSessionId: parentProviderSessionId,
+			agentId: "0-Parent",
+			settings: Settings.isolated({ "async.enabled": true }),
+		});
+		try {
+			const jobs = parent.getAsyncJobManager();
+			if (!jobs) throw new Error("Missing parent async jobs");
+			const { session: child } = await makeSession(childCwd, childManager, {
+				providerSessionId: childProviderSessionId,
+				parentTaskPrefix: "0-Parent",
+				inheritedAsyncJobManager: jobs,
+				agentId: "0-Child",
+				settings: Settings.isolated({ "async.enabled": true }),
+			});
+			try {
+				await parentManager.ensureOnDisk();
+				await childManager.ensureOnDisk();
+				const endpointOf = (providerSessionId: string, manager: SessionManager) =>
+					asyncJobEndpointId(providerSessionId, manager.getSessionId(), manager.getSessionFile());
+				const parentBefore = endpointOf(parentProviderSessionId, parentManager);
+				expect(child.getAsyncJobManager()).toBe(jobs);
+				expect(AsyncJobManager.forEndpoint(parentBefore)).toBe(jobs);
+				expect(AsyncJobManager.endpointIdOf(jobs)).toBe(parentBefore);
+
+				// A child borrowing the parent's manager relocates only its own transcript;
+				// the parent's endpoint and manager registration must stay intact.
+				await childManager.moveTo(childTarget);
+				expect(childManager.getCwd()).toBe(fs.realpathSync(childTarget));
+				expect(AsyncJobManager.forEndpoint(parentBefore)).toBe(jobs);
+				expect(AsyncJobManager.endpointIdOf(jobs)).toBe(parentBefore);
+				expect(AsyncJobManager.forEndpoint(endpointOf(childProviderSessionId, childManager))).toBeUndefined();
+
+				// The owning parent still relocates its own provider endpoint on a move.
+				await parentManager.moveTo(parentTarget);
+				const parentAfter = endpointOf(parentProviderSessionId, parentManager);
+				expect(parentAfter).not.toBe(parentBefore);
+				expect(AsyncJobManager.forEndpoint(parentBefore)).toBeUndefined();
+				expect(AsyncJobManager.forEndpoint(parentAfter)).toBe(jobs);
+				expect(AsyncJobManager.endpointIdOf(jobs)).toBe(parentAfter);
+			} finally {
+				await child.dispose();
+			}
+		} finally {
+			await parent.dispose();
+		}
+	}, 20_000);
+
+	it("fork reserves the source cwd until cancellation and refuses an already admitted move", async () => {
+		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-fork-move-"));
+		tempDirs.push(tempDir);
+		const cwd = path.join(tempDir, "root");
+		const target = path.join(cwd, "target");
+		fs.mkdirSync(target, { recursive: true });
+		const manager = SessionManager.create(cwd, SessionManager.managedDestination(cwd, tempDir));
+		let admissions = 0;
+		const { session } = await makeSession(cwd, manager, {
+			extensions: [
+				api => {
+					api.on("session_before_switch", async () => {
+						admissions++;
+						await expect(manager.moveTo(target)).rejects.toThrow("cwd is busy during fork");
+						return { cancel: true };
+					});
+				},
+			] satisfies CreateAgentSessionOptions["extensions"],
+		});
+		try {
+			await enableColdRetirement(session);
+			await manager.runExclusiveCwdMoveTransition(async () => {
+				await expect(session.fork()).rejects.toThrow("cwd is busy during fork");
+			});
+			expect(admissions).toBe(0);
+			expect(await session.fork()).toBe(false);
+			expect(admissions).toBe(1);
+			expect(manager.getCwd()).toBe(cwd);
+			await manager.moveTo(target);
+			expect(manager.getCwd()).toBe(target);
+		} finally {
+			await session.dispose();
+		}
+	}, 20_000);
+
+	it("moves only the committed cold fork successor through retained tools and result hooks", async () => {
+		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `gjc-move-session-${Snowflake.next()}-`));
+		tempDirs.push(tempDir);
+		const cwdA = path.join(tempDir, "root");
+		const repoB = path.join(cwdA, "repo-b");
+		fs.mkdirSync(repoB, { recursive: true });
+		const original = SessionManager.create(cwdA, SessionManager.managedDestination(cwdA, tempDir));
+		let resultHookCalls = 0;
+		let hookSessionFile: string | undefined;
+		let hookCwd: string | undefined;
+		const { session } = await makeSession(cwdA, original, {
+			toolNames: ["move_session", "bash", "read"],
+			extensions: [
+				api => {
+					api.registerFunctionHook(
+						"tool_result",
+						async (_invocation, _capabilities, next) => {
+							resultHookCalls += 1;
+							hookSessionFile = session.sessionManager.getSessionFile();
+							hookCwd = session.sessionManager.getCwd();
+							return await next();
+						},
+						{ capabilities: ["tool.inspect"], target: "move_session" },
+					);
+				},
+			] satisfies CreateAgentSessionOptions["extensions"],
+		});
+		try {
+			const moveTool = session.getToolByName("move_session");
+			const bashTool = session.getToolByName("bash");
+			const readTool = session.getToolByName("read");
+			if (!moveTool || !bashTool || !readTool)
+				throw new Error("Expected retained move_session, bash, and read tools");
+
+			await enableColdRetirement(session);
+			const originalFile = original.getSessionFile();
+			if (!originalFile) throw new Error("Expected the cold retirement source session file");
+			const originalCwd = original.getCwd();
+			setProjectDir(originalCwd);
+			expect(SessionManager.claimProcessCwdOwnership(original)).toBe(true);
+			expect(session.sessionManager).toBe(original);
+			expect(await session.fork()).toBe(true);
+			const successor = session.sessionManager;
+			expect(successor).not.toBe(original);
+			expect(session.toolSessionManager).toBe(successor);
+			expect(SessionManager.isProcessCwdOwner(successor)).toBe(true);
+			expect(SessionManager.isProcessCwdOwner(original)).toBe(false);
+			const forkFile = successor.getSessionFile();
+			if (!forkFile) throw new Error("Expected the cold fork session file");
+			expect(forkFile).not.toBe(originalFile);
+			expect(successor.getCwd()).toBe(originalCwd);
+			expect(original.getCwd()).toBe(originalCwd);
+			expect(original.getSessionFile()).toBe(originalFile);
+
+			const artifactId = await successor.saveArtifact("artifact survives cold fork move\n", "note");
+			if (!artifactId) throw new Error("Expected a saved artifact before the cold fork move");
+			const artifactPathBefore = await successor.getArtifactPath(artifactId);
+			if (!artifactPathBefore) throw new Error("Expected an artifact path before the cold fork move");
+			const readBefore = await readTool.execute("read-cold-fork-artifact-before", {
+				path: `artifact://${artifactId}`,
+			});
+			expect(textContent(readBefore)).toContain("artifact survives cold fork move");
+			expect(readBefore.details).toMatchObject({ resolvedPath: artifactPathBefore });
+
+			const target = fs.realpathSync(repoB);
+			const result = await moveTool.execute("move-cold-fork-successor", { path: repoB });
+			expect(textContent(result)).toContain(target);
+			expect(successor.getCwd()).toBe(target);
+			expect(process.cwd()).toBe(target);
+			expect(original.getCwd()).toBe(originalCwd);
+			const movedFile = successor.getSessionFile();
+			if (!movedFile) throw new Error("Expected the moved cold fork session file");
+			expect(movedFile).not.toBe(forkFile);
+			expect(movedFile).not.toBe(originalFile);
+			expect(fs.existsSync(movedFile)).toBe(true);
+			expect(original.getSessionFile()).toBe(originalFile);
+			expect(resultHookCalls).toBe(1);
+			expect(hookSessionFile).toBe(movedFile);
+			expect(hookCwd).toBe(target);
+
+			const pwd = await bashTool.execute("pwd-after-cold-fork-move", { command: "pwd" });
+			expect(textContent(pwd)).toContain(target);
+
+			const artifactPathAfter = await successor.getArtifactPath(artifactId);
+			if (!artifactPathAfter) throw new Error("Expected an artifact path after the cold fork move");
+			expect(artifactPathAfter).not.toBe(artifactPathBefore);
+			const readAfter = await readTool.execute("read-cold-fork-artifact-after", {
+				path: `artifact://${artifactId}`,
+			});
+			expect(textContent(readAfter)).toContain("artifact survives cold fork move");
+			expect(readAfter.details).toMatchObject({ resolvedPath: artifactPathAfter });
+
+			await expect(moveTool.execute("move-cold-fork-again", { path: repoB })).rejects.toThrow(
+				/already been rescoped/,
+			);
+			expect(successor.getCwd()).toBe(target);
+			expect(successor.getSessionFile()).toBe(movedFile);
+		} finally {
+			await session.dispose();
+		}
+	}, 30_000);
+
+	it.each([
+		["retained", "managed"],
+		["guarded", "managed"],
+		["retained", "explicit"],
+		["guarded", "explicit"],
+		["guarded", "memory"],
+	])(
+		"commits a nested eval move_session relocation in the same session owner (%s, %s)",
+		async (surface, storage) => {
+			const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `gjc-move-session-${Snowflake.next()}-`));
+			tempDirs.push(tempDir);
+			const cwdA = path.join(tempDir, "root");
+			const cwdB = path.join(cwdA, "repo-b");
+			fs.mkdirSync(cwdB, { recursive: true });
+			setAgentDir(tempDir);
+			const sessionManager =
+				storage === "memory"
+					? SessionManager.inMemory(cwdA)
+					: SessionManager.create(
+							cwdA,
+							storage === "managed"
+								? SessionManager.managedDestination(cwdA, tempDir)
+								: SessionManager.explicitDestination(path.join(tempDir, "sessions")),
+						);
+			const { session } = await makeSession(cwdA, sessionManager, {
+				settings: Settings.isolated({ "eval.js": true, "eval.py": false, "async.enabled": false }),
+				toolNames: ["eval", "move_session"],
+			});
+			try {
+				if (storage !== "memory") await sessionManager.ensureOnDisk();
+				const sessionId = sessionManager.getSessionId();
+				const generation = sessionManager.getSessionIdentityGeneration();
+				const fileBefore = sessionManager.getSessionFile();
+				const tool = surface === "guarded" ? session.getToolForExecution("eval") : session.getToolByName("eval");
+				if (!tool) throw new Error("Missing eval tool");
+				const result = await tool.execute("nested-eval-move", {
+					cells: [
+						{
+							language: "js",
+							timeout: 5,
+							code: `console.log("A".repeat(60000));
+							const moved = await tool.move_session({ path: "repo-b" });
+							console.log(typeof moved === "string" ? moved : moved.text);
+							console.log("B".repeat(60000));`,
+						},
+					],
+				});
+
+				expect(textContent(result)).toContain(cwdB);
+				expect(sessionManager.getCwd()).toBe(cwdB);
+				if (storage === "memory") expect(sessionManager.getSessionFile()).toBeUndefined();
+				else expect(sessionManager.getSessionFile()).not.toBe(fileBefore);
+				expect(sessionManager.getSessionId()).toBe(sessionId);
+				expect(sessionManager.getSessionIdentityGeneration()).toBe(generation);
+				const meta = (result.details as { meta?: { truncation?: { artifactId?: string } } })?.meta;
+				const id = meta?.truncation?.artifactId;
+				if (!id) throw new Error("Missing moved eval output");
+				const saved = await sessionManager.getArtifactManager()?.readRange(id);
+				expect(saved).toContain("A".repeat(60000));
+				expect(saved).toContain(cwdB);
+				expect(saved).toContain("B".repeat(60000));
+				if (storage === "memory") return;
+				const dir = sessionManager.getArtifactsDir();
+				if (!dir || !fileBefore) throw new Error("Missing session paths");
+				expect(fs.existsSync(fileBefore.slice(0, -6))).toBe(false);
+				expect(fs.readdirSync(dir).filter(name => name.endsWith(".staging"))).toEqual([]);
+			} finally {
+				await session.dispose();
+			}
+		},
+		20_000,
+	);
+
+	it("rejects a second cell after a nested in-memory move", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-eval-memory-"));
+		tempDirs.push(root);
+		setAgentDir(root);
+		const cwd = path.join(root, "cwd");
+		const next = path.join(cwd, "repo");
+		fs.mkdirSync(next, { recursive: true });
+		const manager = SessionManager.inMemory(cwd);
+		const { session } = await makeSession(cwd, manager, {
+			settings: Settings.isolated({ "eval.js": true, "eval.py": false, "async.enabled": false }),
+			toolNames: ["eval", "move_session"],
+		});
+		try {
+			const tool = session.getToolByName("eval");
+			if (!tool) throw new Error("Missing eval tool");
+			await expect(
+				tool.execute("nested-memory-cells", {
+					cells: [
+						{ language: "js", code: `await tool.move_session({path: "repo"})` },
+						{ language: "js", code: `console.log("stale cell")` },
+					],
+				}),
+			).rejects.toThrow(/session owner changed/i);
+			expect(manager.getCwd()).toBe(next);
+			expect(manager.getSessionFile()).toBeUndefined();
+		} finally {
+			await session.dispose();
+		}
+	}, 20_000);
+
+	it("rejects a nested eval move_session after a cold fork without storing its prepared output in the successor", async () => {
+		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `gjc-move-session-${Snowflake.next()}-`));
+		tempDirs.push(tempDir);
+		setAgentDir(tempDir);
+		const cwdA = path.join(tempDir, "root");
+		const cwdB = path.join(cwdA, "repo-b");
+		fs.mkdirSync(cwdB, { recursive: true });
+		const sessionManager = SessionManager.create(
+			cwdA,
+			SessionManager.explicitDestination(path.join(tempDir, "sessions")),
+		);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { session } = await makeSession(cwdA, sessionManager, {
+			settings: Settings.isolated({ "eval.js": true, "eval.py": false, "async.enabled": false }),
+			toolNames: ["eval", "move_session"],
+			extensions: [
+				api => {
+					api.on("tool_call", async event => {
+						if (event.toolName !== "move_session") return;
+						entered.resolve();
+						await release.promise;
+					});
+				},
+			] satisfies CreateAgentSessionOptions["extensions"],
+		});
+		let pending: Promise<unknown> | undefined;
+		let allocationSpy: { mockRestore: () => void } | undefined;
+		try {
+			await enableColdRetirement(session);
+			const preForkManager = session.sessionManager;
+			let priorAllocation: { id?: string; path?: string } | undefined;
+			const allocateOriginal = preForkManager.allocateArtifactPath.bind(preForkManager);
+			allocationSpy = spyOn(preForkManager, "allocateArtifactPath").mockImplementation(async toolType => {
+				const allocation = await allocateOriginal(toolType);
+				priorAllocation = allocation;
+				return allocation;
+			});
+			const evalTool = session.getToolByName("eval")!;
+			pending = evalTool.execute("nested-eval-fork", {
+				cells: [
+					{
+						language: "js",
+						code: "console.log('prior'.repeat(16000)); await tool.move_session({ path: 'repo-b' });",
+					},
+				],
+			});
+			const outcome = pending.then(
+				() => undefined,
+				error => error,
+			);
+			await withTimeout(entered.promise, 5_000, "Missing nested move tool hook");
+			if (!priorAllocation?.path) throw new Error("Expected a prepared eval output artifact");
+			expect(await session.fork()).toBe(true);
+			const owner = session.sessionManager;
+			expect(owner).not.toBe(preForkManager);
+			const priorPath = priorAllocation.path;
+			release.resolve();
+			expect(await outcome).toMatchObject({ message: "Tool session owner changed" });
+			expect(owner.getCwd()).toBe(cwdA);
+			expect(fs.existsSync(priorPath)).toBe(false);
+			const dir = owner.getArtifactsDir();
+			if (!dir) throw new Error("Missing fork artifact directory");
+			if (fs.existsSync(dir)) expect(fs.readdirSync(dir).filter(name => name.endsWith(".eval.log"))).toEqual([]);
+		} finally {
+			release.resolve();
+			allocationSpy?.mockRestore();
+			if (pending) await pending.catch(() => undefined);
 			await session.dispose();
 		}
 	}, 20_000);

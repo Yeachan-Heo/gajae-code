@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -23,6 +23,7 @@ import type {
 } from "../src/extensibility/extensions/types";
 import { initializeExtensions } from "../src/modes/runtime-init";
 import { createAgentSession } from "../src/sdk";
+import { SDK_BROKER_AUTOSTART_ENV } from "../src/sdk/broker/ensure";
 import { createNotificationsExtension } from "../src/sdk/bus";
 import { SdkClient } from "../src/sdk/client";
 import { type ControlSurface, dispatchControl } from "../src/sdk/host/control";
@@ -55,6 +56,19 @@ import {
 	isolatedNotificationSettings,
 } from "./helpers/notification-settings";
 import { testBrokerDiscovery } from "./sdk-test-broker-discovery";
+
+// Sessions here start SDK hosts that register with the broker for their agent
+// dir, which autostarts a detached broker that outlives this file. The bus tests
+// start their own fixture broker, so run the rest in attach-only mode where
+// registration is a logged no-op.
+const previousBrokerAutostart = process.env[SDK_BROKER_AUTOSTART_ENV];
+beforeAll(() => {
+	process.env[SDK_BROKER_AUTOSTART_ENV] = "0";
+});
+afterAll(() => {
+	if (previousBrokerAutostart === undefined) delete process.env[SDK_BROKER_AUTOSTART_ENV];
+	else process.env[SDK_BROKER_AUTOSTART_ENV] = previousBrokerAutostart;
+});
 
 interface ControlResponse {
 	ok?: boolean;
@@ -287,7 +301,7 @@ describe("AgentSession active model rebind after a provider configuration change
 	let auth: AuthStorage | undefined;
 	const busRoots: FixtureRootCleanup[] = [];
 
-	afterEach(async () => {
+	async function disposeFixture(): Promise<void> {
 		await session?.dispose();
 		session = undefined;
 		await registry?.dispose();
@@ -297,7 +311,9 @@ describe("AgentSession active model rebind after a provider configuration change
 		await cleanupFixtureRoots(busRoots);
 		if (tempDir) await fs.rm(tempDir, { recursive: true, force: true });
 		tempDir = undefined;
-	});
+	}
+
+	afterEach(disposeFixture);
 
 	async function setup(entries: ProviderEntry[], options: SetupOptions = {}) {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-active-model-rebind-"));
@@ -2200,6 +2216,8 @@ describe("AgentSession active model rebind after a provider configuration change
 					await expect(asking).resolves.toMatchObject({ replyText: "ok" });
 					expect(a.hits.count).toBe(1);
 					if (scope) expect(scope.model.contextWindow).toBe(metadata.contextWindow);
+					// Each pass builds a fresh SDK fixture; release this one before the next overwrites it.
+					await disposeFixture();
 				}
 			});
 

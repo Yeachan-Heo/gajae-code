@@ -167,6 +167,12 @@ import {
 	confinedStoragePlacementRefusal,
 } from "../tools/workspace-confine";
 import * as git from "../utils/git";
+import {
+	lexicalPathContainmentRelative,
+	lexicalPathLocationsEqual,
+	pathContainmentRelative,
+	pathContainsPath,
+} from "../utils/path-containment";
 import { invalidateSessionTitleGeneration } from "../utils/session-title-generation";
 import { ArtifactManager } from "./artifacts";
 import {
@@ -3641,7 +3647,22 @@ export function createReadonlySessionManager(manager: SessionManager): ReadonlyS
 }
 
 /** Internal artifact-writing capability. Read-only facades expose it only through a private weak-map lookup. */
-export type SessionArtifactPublication = (content: string, toolType: string) => Promise<string | undefined>;
+export type SessionArtifactPublication = {
+	(content: string, toolType: string): Promise<string | undefined>;
+	/** Wait until any pending native cwd move has proved commit or rollback. */
+	awaitMoveSettlement?: () => Promise<void>;
+	/** Run a delegated managed publication under this publication owner and move barrier. */
+	withPublication?: <T>(operation: () => Promise<T>) => Promise<T>;
+};
+
+interface SessionArtifactPublicationOwner {
+	lifecycle: symbol;
+	sessionId: string;
+	sessionFile: string | undefined;
+	moveEpoch: number;
+	identityGeneration: number;
+	ownerToken: symbol;
+}
 
 export type SessionArtifactCapability = Readonly<
 	Pick<SessionManager, "allocateArtifactPath" | "saveArtifact" | "putBlob" | "captureArtifactPublication">
@@ -4942,6 +4963,26 @@ function retainedTreeSnapshotEquals(
 				entry.size === other.size &&
 				entry.mtimeNs === other.mtimeNs &&
 				entry.ctimeNs === other.ctimeNs &&
+				entry.sha256 === other.sha256
+			);
+		})
+	);
+}
+
+/** Compare copied tree content only; copy restoration allocates new inodes where rename identity stays exact. */
+function retainedTreeSnapshotContentEquals(
+	left: native.NativeDirectoryTreeSnapshot,
+	right: native.NativeDirectoryTreeSnapshot,
+): boolean {
+	return (
+		left.entries.length === right.entries.length &&
+		left.entries.every((entry, index) => {
+			const other = right.entries[index];
+			return (
+				other !== undefined &&
+				entry.relativePath === other.relativePath &&
+				entry.kind === other.kind &&
+				entry.size === other.size &&
 				entry.sha256 === other.sha256
 			);
 		})
@@ -6800,6 +6841,7 @@ export async function syncSessionMoveDirectory(
 	openDirectory: (directory: string) => Promise<SessionMoveDirectoryHandle> = value => fs.promises.open(value, "r"),
 ): Promise<void> {
 	if (platform === "win32") return;
+	await SessionManagerTestHooks.beforeSessionMoveDirectorySync?.(directory);
 	const handle = await openDirectory(directory);
 	try {
 		await handle.sync();
@@ -6870,15 +6912,64 @@ class CrossDeviceMoveUnsupportedError extends Error {
 	}
 }
 
-async function movePathAcrossDevicesSafe(source: string, destination: string): Promise<void> {
+class SessionMoveIdentityUnconfirmedError extends Error {
+	constructor(
+		message = "Atomic session rename did not preserve the captured source identity",
+		options?: ErrorOptions,
+	) {
+		super(message, options);
+		this.name = "SessionMoveIdentityUnconfirmedError";
+	}
+}
+
+interface CrossDeviceMoveOptions {
+	/** Refuses the rename unless the source still has this verified physical/content identity. */
+	expectedSourceIdentity?: CrossDeviceTreeIdentity;
+	/** Retains the verified destination identity even when a later durability effect fails. */
+	onVerified?: (identity: CrossDeviceTreeIdentity) => void;
+}
+
+async function movePathAcrossDevicesSafe(
+	source: string,
+	destination: string,
+	onRenamed?: () => void,
+	options?: CrossDeviceMoveOptions,
+): Promise<void> {
 	const sourceIdentity = await captureCrossDeviceTreeIdentity(source);
+	if (options?.expectedSourceIdentity !== undefined && sourceIdentity !== options.expectedSourceIdentity)
+		throw new SessionMoveIdentityUnconfirmedError(
+			"Atomic session rename did not preserve the captured source identity before rollback restore",
+		);
 	const outcome = classifyNativePublishOutcome(nativeSessionManager().renameNoReplacePath(source, destination));
 	if (outcome.ok) {
-		if ((await captureCrossDeviceTreeIdentity(destination)) !== sourceIdentity)
-			throw new Error("Atomic session rename did not preserve the captured source identity");
+		onRenamed?.();
+		await SessionManagerTestHooks.afterSessionMoveRename?.(source, destination);
+		let destinationIdentity: CrossDeviceTreeIdentity;
+		try {
+			destinationIdentity = await captureCrossDeviceTreeIdentity(destination);
+		} catch (error) {
+			throw new SessionMoveIdentityUnconfirmedError(
+				"Atomic session rename could not confirm the captured source identity",
+				{ cause: error },
+			);
+		}
+		if (destinationIdentity !== sourceIdentity) throw new SessionMoveIdentityUnconfirmedError();
+		options?.onVerified?.(destinationIdentity);
 		await syncSessionMoveDirectory(path.dirname(destination));
 		if (path.dirname(source) !== path.dirname(destination)) await syncSessionMoveDirectory(path.dirname(source));
 		return;
+	}
+	if (outcome.mutationState !== "not_committed") {
+		// A committed or unclassifiable native failure may already have changed the
+		// namespace (for example the POSIX terminal identity check reports
+		// `committed/not_provable` after a successful rename). Record the effect and
+		// treat the move as unconfirmed so the recovery journal is retained instead
+		// of reviving authority for the previous path.
+		onRenamed?.();
+		throw new SessionMoveIdentityUnconfirmedError(
+			`Atomic session rename effect receipt is unconfirmed (${outcome.mutationState}): ${outcome.code ?? outcome.reason}`,
+			{ cause: new Error(formatNativePublishDiagnostic(outcome)) },
+		);
 	}
 	if (outcome.reason === "destination_exists") {
 		const error = new Error(`Session move destination already exists: ${destination}`) as NodeJS.ErrnoException;
@@ -9739,6 +9830,7 @@ interface SessionManagerStateSnapshot {
 	fileEntries: readonly FileEntry[];
 	materializedFileEntries: readonly FileEntry[];
 	adoptedArtifactManager: ArtifactManager | null;
+	adoptedArtifactReleaseHandle: ArtifactManager | null;
 	coldRestoreFile?: string;
 	/** Explicit persistence identity for snapshot serialization safety. Preserved across cross-manager adoptions. */
 	readonly explicitPersistIdentity?: ExplicitPersistIdentity;
@@ -9767,7 +9859,11 @@ export const SessionManagerTestHooks: {
 	afterForkTranscriptPublished?: () => void | Promise<void>;
 	beforeEphemeralArtifactManagerInstall?: (dir: string) => void | Promise<void>;
 	/** Runs before a header patch touches the header, so a throw leaves it unapplied. */
-	beforeHeaderPatch?: (patch: HeaderPatchRecord["patch"]) => void;
+	beforeHeaderPatch?: (patch: HeaderPatchRecord["patch"]) => void | Promise<void>;
+	/** Runs after an explicit native rename, before its post-rename identity confirmation. */
+	afterSessionMoveRename?: (source: string, destination: string) => void | Promise<void>;
+	/** Runs before a post-rename directory fsync. */
+	beforeSessionMoveDirectorySync?: (directory: string) => void | Promise<void>;
 	beforePersistPatchFence?: (attempt: number) => void;
 	beforeTitlePatchPersistence?: () => Promise<void>;
 	beforeTitleRewriteFence?: () => Promise<void>;
@@ -9779,6 +9875,8 @@ export const SessionManagerTestHooks: {
 	beforeExplicitSourceInspection?: (filePath: string, storage: SessionStorage) => void | Promise<void>;
 	beforeManagedSourceStat?: (filePath: string, storage: SessionStorage) => void | Promise<void>;
 	beforeExistingSessionHydration?: (filePath: string) => void | Promise<void>;
+	/** Runs while bounded lazy adoption has staged its transcript path but not yet bound its session id. */
+	beforeStagedTranscriptAdoptionCommit?: (filePath: string) => void | Promise<void>;
 	beforeManagedMissingInit?: (filePath: string, storage: SessionStorage) => void | Promise<void>;
 	beforeManagedMissingPublish?: (filePath: string, storage: SessionStorage) => void | Promise<void>;
 	beforeManagedMissingReturn?: (filePath: string, storage: SessionStorage) => void | Promise<void>;
@@ -10085,12 +10183,95 @@ export type ResolveContinueRecentScopePolicy = (
 	cwd: string,
 ) => Promise<ContinueRecentScopePolicy | undefined> | ContinueRecentScopePolicy | undefined;
 
+interface AdoptedArtifactManagerMoveRelocation {
+	readonly previousManager: ArtifactManager;
+	readonly relativePath: string;
+	readonly sourceArtifactDir: string;
+	nextManager?: ArtifactManager;
+}
+
+interface ManagedMoveSourceRestore {
+	readonly restoredTranscript: ManagedFileSnapshot | null;
+	readonly transcriptRekeyed: boolean;
+	readonly artifactsRekeyed: boolean;
+}
+
+interface AdoptedArtifactMoveLease {
+	readonly manager: ArtifactManager | null;
+	readonly releaseHandle: ArtifactManager | null;
+}
+
+interface SharedArtifactPublicationLeaseState {
+	active: number;
+	idle?: Promise<void>;
+	release?: () => void;
+}
+
+const sharedArtifactPublicationLeases = new WeakMap<ArtifactManager, SharedArtifactPublicationLeaseState>();
+const artifactManagerOwnerSessions = new WeakMap<ArtifactManager, Set<SessionManager>>();
+
+function registerArtifactManagerOwner(manager: ArtifactManager, session: SessionManager): void {
+	let owners = artifactManagerOwnerSessions.get(manager);
+	if (!owners) {
+		owners = new Set();
+		artifactManagerOwnerSessions.set(manager, owners);
+	}
+	owners.add(session);
+}
+
+function unregisterArtifactManagerOwner(manager: ArtifactManager, session: SessionManager): void {
+	const owners = artifactManagerOwnerSessions.get(manager);
+	if (!owners) return;
+	owners.delete(session);
+	if (owners.size === 0) artifactManagerOwnerSessions.delete(manager);
+}
+
+function acquireSharedArtifactPublicationLease(manager: ArtifactManager): () => void {
+	let state = sharedArtifactPublicationLeases.get(manager);
+	if (!state) {
+		state = { active: 0 };
+		sharedArtifactPublicationLeases.set(manager, state);
+	}
+	const lease = state;
+	lease.active += 1;
+	let released = false;
+	return () => {
+		if (released) return;
+		released = true;
+		lease.active -= 1;
+		if (lease.active === 0) {
+			const release = lease.release;
+			lease.idle = undefined;
+			lease.release = undefined;
+			release?.();
+		}
+	};
+}
+
+async function awaitSharedArtifactPublicationsIdle(manager: ArtifactManager): Promise<void> {
+	for (;;) {
+		const state = sharedArtifactPublicationLeases.get(manager);
+		if (!state || state.active === 0) return;
+		const lease = state;
+		let idle = lease.idle;
+		if (!idle) {
+			const deferred = Promise.withResolvers<void>();
+			idle = deferred.promise;
+			lease.idle = deferred.promise;
+			lease.release = deferred.resolve;
+		}
+		await idle;
+	}
+}
+
 export class SessionManager {
 	readonly #stateSnapshots = new WeakMap<
 		SessionManagerStateSnapshot,
 		Readonly<SessionManagerStateSnapshot> & { readonly explicitPersistIdentity?: ExplicitPersistIdentity }
 	>();
 	#artifactLifecycle = Symbol("session-artifact-lifecycle");
+	#artifactOwnerToken = Symbol("session-artifact-owner");
+	#artifactOwnerRegistrations = new Set<ArtifactManager>();
 	#artifactLifecycleSessionId = "";
 	#artifactLifecycleSessionFile: string | undefined;
 	#artifactClosing = false;
@@ -10113,6 +10294,8 @@ export class SessionManager {
 	readonly #preparedForkLocalRoots = new WeakMap<PreparedNewSessionState, ForkArtifactPublication>();
 	readonly #preparedForks = new WeakMap<PreparedNewSessionState, ForkTranscriptPublicationRecorder>();
 	#committedIdentity: { id: string; file: string | undefined } | undefined;
+	// Only an in-place bounded switch can expose a provisional path to existing callers.
+	#stagedTranscriptAdoption = false;
 	#titleMutationRevision = 0;
 	#titleMutationTail: Promise<void> = Promise.resolve();
 	/** True once a lifecycle pre-allocated id has been adopted (consume-once). */
@@ -10233,6 +10416,7 @@ export class SessionManager {
 	/** Serializes model, SDK, and ACP cwd transitions; dispose joins this tail. */
 	#cwdTransitionTail: Promise<void> = Promise.resolve();
 	#cwdTransitionOwner: symbol | undefined;
+	#forkCwdReserved?: symbol;
 	#cwdMoveAdmissionClosing = false;
 	#cwdMoveAdmissionClosed = false;
 	#pendingCwdMoveAdmissions = new Set<AbortController>();
@@ -10243,6 +10427,24 @@ export class SessionManager {
 	#cwdMoveWork = new Map<symbol, Set<Promise<void>>>();
 	#cwdReadLeaseOwner = Symbol("cwd-read-lease-owner");
 	#cwdGeneration = 0;
+	#moveRecoveryRequired = false;
+	#artifactPublicationBarrier:
+		| {
+				readonly move: object;
+				readonly promise: Promise<void>;
+				readonly resolve: () => void;
+				outcome: "pending" | "committed" | "aborted" | "recovery";
+		  }
+		| undefined;
+	#movePublicationEpoch = 0;
+	#activeArtifactPublications = 0;
+	#artifactPublicationsIdle: Promise<void> | undefined;
+	#artifactPublicationsDrained: (() => void) | undefined;
+
+	/** @internal Neither side of a failed rollback is safe for further dispatch. */
+	requiresMoveRecovery(): boolean {
+		return this.#moveRecoveryRequired;
+	}
 	/**
 	 * Listeners invoked after every committed `moveTo`, for every move surface
 	 * (`move_session`, TUI `/move`, SDK/ACP `session.cwd.move`). They receive the previous
@@ -10332,6 +10534,8 @@ export class SessionManager {
 	#stagedArtifactOwner?: { parent: ArtifactManager; attempt: ArtifactManager };
 	#stagedCommitArtifacts: { parent: ArtifactManager; attempt: ArtifactManager } | undefined;
 	#stagedMutation: Promise<void> | undefined;
+	#stagedParentMoveLease?: { release: () => void };
+	#stagedParentArtifactsResolver?: () => ArtifactManager;
 	#preparedNewSessionCleanupInProgress = false;
 	/** Active cold-sidecar runtime (retirement + lazy resolution). Undefined when disabled. */
 	#sidecarRuntime: SessionMemorySidecarRuntime | undefined = undefined;
@@ -10380,6 +10584,10 @@ export class SessionManager {
 	// Subagents adopt the parent's manager so artifact IDs are unique across the
 	// whole agent tree and all files land in the parent's artifacts dir.
 	#adoptedArtifactManager: ArtifactManager | null = null;
+	// The external manager object the host adopted. A move that relocates an
+	// adopted store swaps the active manager while preserving this identity so
+	// the host can still release its adoption.
+	#adoptedArtifactManagerOrigin: ArtifactManager | null = null;
 	// Filesystem-backed artifact fallback for non-persistent sessions (persist=false).
 	// The directory is created lazily on first save so artifact content is read back
 	// from disk on demand instead of being retained in memory for the session lifetime.
@@ -11190,6 +11398,10 @@ export class SessionManager {
 		if (snapshot.adoptedArtifactManager !== null && !(snapshot.adoptedArtifactManager instanceof ArtifactManager)) {
 			throw new Error("Session rollback adopted artifact manager is not live.");
 		}
+		const releaseHandle = snapshot.adoptedArtifactReleaseHandle ?? snapshot.adoptedArtifactManager;
+		if (releaseHandle !== null && !(releaseHandle instanceof ArtifactManager)) {
+			throw new Error("Session rollback adopted artifact manager is not live.");
+		}
 		// Preserve explicit identity from cross-manager adoptions. The identity is now
 		// stored as an enumerable property on the snapshot so it survives documented
 		// caller-adjusted copies (spread, JSON round-trip, structuredClone, etc.).
@@ -11235,6 +11447,7 @@ export class SessionManager {
 			snapshot.titleHistoryPolicyTrusted !== issued.titleHistoryPolicyTrusted ||
 			snapshot.coldRestoreFile !== issued.coldRestoreFile ||
 			snapshot.adoptedArtifactManager !== issued.adoptedArtifactManager ||
+			snapshot.adoptedArtifactReleaseHandle !== issued.adoptedArtifactReleaseHandle ||
 			snapshot.flushed !== issued.flushed ||
 			snapshot.ensuredOnDisk !== issued.ensuredOnDisk ||
 			snapshot.needsFullRewriteOnNextPersist !== issued.needsFullRewriteOnNextPersist ||
@@ -11298,6 +11511,7 @@ export class SessionManager {
 				fileEntries: [],
 				materializedFileEntries: [],
 				adoptedArtifactManager: this.#adoptedArtifactManager,
+				adoptedArtifactReleaseHandle: this.#adoptedArtifactManagerOrigin,
 				coldRestoreFile: this.#sessionFile,
 			});
 		}
@@ -11453,7 +11667,12 @@ export class SessionManager {
 			this.#residentBlobRevision++;
 			this.#artifactManager = null;
 			this.#artifactManagerSessionFile = null;
-			this.#adoptedArtifactManager = issued.adoptedArtifactManager;
+			this.#restoreAdoptedArtifactManager(
+				issued.adoptedArtifactManager,
+				issued.adoptedArtifactManager === null
+					? null
+					: (issued.adoptedArtifactReleaseHandle ?? issued.adoptedArtifactManager),
+			);
 			this.#artifactLifecycle = Symbol("session-artifact-rollback");
 			installed = true;
 			this.#noteCommittedIdentityChange(predecessorId, predecessorFile);
@@ -11509,6 +11728,7 @@ export class SessionManager {
 				entry.type === "session" ? { ...entry } : entry,
 			),
 			adoptedArtifactManager: this.#adoptedArtifactManager,
+			adoptedArtifactReleaseHandle: this.#adoptedArtifactManagerOrigin,
 		});
 	}
 
@@ -11577,7 +11797,12 @@ export class SessionManager {
 			this.#managedPersistExpectedIdentity = restoredIdentity;
 			this.#artifactManager = null;
 			this.#artifactManagerSessionFile = null;
-			this.#adoptedArtifactManager = issued.adoptedArtifactManager;
+			this.#restoreAdoptedArtifactManager(
+				issued.adoptedArtifactManager,
+				issued.adoptedArtifactManager === null
+					? null
+					: (issued.adoptedArtifactReleaseHandle ?? issued.adoptedArtifactManager),
+			);
 			this.#artifactLifecycle = Symbol("session-artifact-rollback");
 			this.#commitResidentTextStoreTransition(prepared);
 			this.#noteCommittedIdentityChange(previousId, previousFile);
@@ -11665,7 +11890,7 @@ export class SessionManager {
 
 		this.#artifactManager = null;
 		this.#artifactManagerSessionFile = null;
-		this.#adoptedArtifactManager = null;
+		this.#replaceAdoptedArtifactManager(null);
 	}
 
 	#prepareFreshSessionTransition(
@@ -11707,6 +11932,7 @@ export class SessionManager {
 		this.#lazyReopenAttempted = true;
 		this.#lazyReopenSucceeded = false;
 		this.#lazyReopenFallbackReason = "proof_invalid";
+		const previousFile = this.#sessionFile;
 		this.#sessionFile = sessionFile;
 		const runtime = this.#resetSidecarRuntime(false, stagedCandidate);
 		runtime.enabled = true;
@@ -11844,6 +12070,8 @@ export class SessionManager {
 			}
 			const entries: FileEntry[] = [header, ...hotEntries];
 			await resolveBlobRefsInEntries(entries, this.#blobStore);
+			if (this.#stagedTranscriptAdoption && SessionManagerTestHooks.beforeStagedTranscriptAdoptionCommit)
+				await SessionManagerTestHooks.beforeStagedTranscriptAdoptionCommit(sessionFile);
 			const tailResidentBytes = records.reduce((total, record) => total + tailRecordResidentBytes(record), 0);
 			if (!runtime.tailCache.tryAllocate(tailResidentBytes)) return false;
 			const hotSuffixBytes = records.reduce((total, record) => total + record.byteLength, 0);
@@ -11921,7 +12149,7 @@ export class SessionManager {
 		} finally {
 			if (!initialized) {
 				this.#sidecarRuntime = undefined;
-				this.#sessionFile = undefined;
+				this.#sessionFile = previousFile;
 			}
 		}
 	}
@@ -12015,6 +12243,7 @@ export class SessionManager {
 		}
 		const overallStarted = startFirstOpenPhase();
 		let initialized = false;
+		const previousFile = this.#sessionFile;
 		try {
 			this.#sessionFile = sessionFile;
 			const runtime = this.#resetSidecarRuntime();
@@ -12027,7 +12256,6 @@ export class SessionManager {
 						if (!isEnoent(error)) {
 							this.#lazyReopenFallbackReason = "bounded_first_open_stale_cleanup_failed";
 							this.#sidecarRuntime = undefined;
-							this.#sessionFile = undefined;
 							return false;
 						}
 					}
@@ -12074,6 +12302,8 @@ export class SessionManager {
 			const hotContextStarted = startFirstOpenPhase();
 			const entries: FileEntry[] = [discovery.header, ...built.hotEntries];
 			await resolveBlobRefsInEntries(entries, this.#blobStore);
+			if (this.#stagedTranscriptAdoption && SessionManagerTestHooks.beforeStagedTranscriptAdoptionCommit)
+				await SessionManagerTestHooks.beforeStagedTranscriptAdoptionCommit(sessionFile);
 			const prepared = this.#prepareResidentTextStoreTransition(
 				{
 					target: { sessionId: discovery.header.id, sessionFile },
@@ -12136,7 +12366,7 @@ export class SessionManager {
 					}
 				}
 				this.#sidecarRuntime = undefined;
-				this.#sessionFile = undefined;
+				this.#sessionFile = previousFile;
 			}
 			this.#releaseExclusiveLockWithRetry(buildLock);
 		}
@@ -13267,13 +13497,20 @@ export class SessionManager {
 							cwd: targetHeader.inspection.cwd,
 						});
 						managedTransition?.adopt();
-						await this.#initSessionFile(
-							resolvedSessionFile,
-							false,
-							undefined,
-							expectedSessionId === undefined ? true : { sessionId: expectedSessionId },
-							true,
-						);
+						// The loader stages the target path before blob hydration, then may
+						// await ownership even after binding the ID. Neither is a commit.
+						this.#stagedTranscriptAdoption = true;
+						try {
+							await this.#initSessionFile(
+								resolvedSessionFile,
+								false,
+								undefined,
+								expectedSessionId === undefined ? true : { sessionId: expectedSessionId },
+								true,
+							);
+						} finally {
+							this.#stagedTranscriptAdoption = false;
+						}
 						if (this.#artifactLifecycle === lifecycle && this.#sessionFile === resolvedSessionFile) {
 							installedGeneration = this.#artifactLifecycle;
 							installedSessionId = this.#sessionId;
@@ -13504,6 +13741,7 @@ export class SessionManager {
 				artifactManager: this.#artifactManager,
 				artifactManagerSessionFile: this.#artifactManagerSessionFile,
 				adoptedArtifactManager: this.#adoptedArtifactManager,
+				adoptedArtifactManagerOrigin: this.#adoptedArtifactManagerOrigin,
 			};
 			this.#applyFreshSessionMetadata(fresh);
 			try {
@@ -13532,7 +13770,7 @@ export class SessionManager {
 				this.#managedPersistExpectedIdentity = previous.managedPersistExpectedIdentity;
 				this.#artifactManager = previous.artifactManager;
 				this.#artifactManagerSessionFile = previous.artifactManagerSessionFile;
-				this.#adoptedArtifactManager = previous.adoptedArtifactManager;
+				this.#restoreAdoptedArtifactManager(previous.adoptedArtifactManager, previous.adoptedArtifactManagerOrigin);
 				prepared.dispose();
 				throw error;
 			}
@@ -14126,7 +14364,7 @@ export class SessionManager {
 
 		this.#artifactManager = null;
 		this.#artifactManagerSessionFile = null;
-		this.#adoptedArtifactManager = null;
+		this.#replaceAdoptedArtifactManager(null);
 		this.#managedPersistExpectedIdentity = expectedIdentity;
 		this.#commitResidentTextStoreTransition(transition);
 		this.#clearManagedTranscriptRelocationResolver();
@@ -14844,7 +15082,21 @@ export class SessionManager {
 		}
 	}
 
+	/** @internal A fork copies a pinned location. Refuse overlap rather than
+	 * waiting on a move which may itself be awaiting the fork's caller. */
+	reserveCwdForFork(): Disposable {
+		if (this.#forkCwdReserved || this.hasPendingCwdMove()) throw new Error("Session cwd is busy during fork.");
+		const token = Symbol("fork-cwd");
+		this.#forkCwdReserved = token;
+		return {
+			[Symbol.dispose]: () => {
+				if (this.#forkCwdReserved === token) this.#forkCwdReserved = undefined;
+			},
+		};
+	}
+
 	async runExclusiveCwdMoveTransition<T>(fn: () => Promise<T>): Promise<T> {
+		if (this.#forkCwdReserved) throw new Error("Session cwd is busy during fork.");
 		if (this.#cwdMoveAdmissionClosing || this.#cwdMoveAdmissionClosed)
 			throw new Error("Session cwd move admission is closed.");
 		const transitionOwner = this.#cwdTransitionOwner;
@@ -14939,6 +15191,7 @@ export class SessionManager {
 	 * acquisition stays authoritative until the lease is released.
 	 */
 	async runWithCwdReadLease<T>(fn: () => Promise<T>): Promise<T> {
+		if (this.#moveRecoveryRequired) throw new Error("session_move_recovery_required");
 		const activeReadLease = cwdReadLeaseAls.getStore();
 		// Nested tool dispatch (for example eval -> tool bridge) inherits the
 		// outer lease's cwd authority, but receives an execution-local context so
@@ -14975,6 +15228,9 @@ export class SessionManager {
 		if (owner !== undefined && cwdTransitionAls.getStore() === owner) return fn();
 		if (this.#strictClosePending || this.#cwdMoveAdmissionClosed) throw new Error("Session manager is closing.");
 		while (this.#cwdWriterPending > 0) await this.#cwdTransitionTail.catch(() => {});
+		// A writer we waited on may have failed into move recovery; fence after
+		// the wait as well as at lease entry before exposing the cwd to the tool.
+		if (this.#moveRecoveryRequired) throw new Error("session_move_recovery_required");
 		if (this.#cwdReaderCount === 0) {
 			const { promise, resolve } = Promise.withResolvers<void>();
 			this.#cwdReadersIdle = promise;
@@ -15155,6 +15411,184 @@ export class SessionManager {
 		};
 	}
 
+	readonly #settledMoves = new WeakSet<object>();
+
+	#armMovePublicationBarrier(move: object): Disposable {
+		if (this.#artifactPublicationBarrier) throw new Error("Session artifact publication barrier is already active.");
+		const pending = Promise.withResolvers<void>();
+		this.#artifactPublicationBarrier = {
+			move,
+			promise: pending.promise,
+			resolve: () => pending.resolve(),
+			outcome: "pending",
+		};
+		return {
+			[Symbol.dispose]: () => {
+				this.#settleMovePublicationBarrier(move, "recovery");
+			},
+		};
+	}
+
+	#settleMovePublicationBarrier(move: object, outcome: "committed" | "aborted" | "recovery"): void {
+		const barrier = this.#artifactPublicationBarrier;
+		if (!barrier || barrier.move !== move || barrier.outcome !== "pending") return;
+		barrier.outcome = outcome;
+		this.#artifactPublicationBarrier = undefined;
+		this.#movePublicationEpoch += 1;
+		barrier.resolve();
+	}
+
+	async #waitForArtifactPublicationsDrained(): Promise<void> {
+		while (this.#activeArtifactPublications > 0) {
+			if (!this.#artifactPublicationsIdle) {
+				const idle = Promise.withResolvers<void>();
+				this.#artifactPublicationsIdle = idle.promise;
+				this.#artifactPublicationsDrained = () => idle.resolve();
+			}
+			await this.#artifactPublicationsIdle;
+		}
+		const sharedManager = this.#currentSharedArtifactPublicationManager();
+		if (sharedManager) await awaitSharedArtifactPublicationsIdle(sharedManager);
+	}
+
+	#currentSharedArtifactPublicationManager(): ArtifactManager | null {
+		return this.#adoptedArtifactManager ?? this.#artifactManager ?? this.#ephemeralArtifactManager;
+	}
+
+	#registerArtifactManagerOwner(manager: ArtifactManager | null): void {
+		if (!manager) return;
+		const stagedOwner = this.#stagedArtifactOwner;
+		const stagedParentFollowsResolver =
+			stagedOwner !== undefined &&
+			manager === stagedOwner.parent &&
+			(this.#stagedParentArtifactsResolver !== undefined ||
+				(this.#managedTranscriptRelocationResolver !== undefined &&
+					manager === this.#managedTranscriptRelocationParentArtifacts));
+		// A nested managed child follows its parent manager; the parent coordinates
+		// publication moves for the shared manager it already owns. A staged child
+		// also owns no shared-entry lifetime before promotion: its attempt root is
+		// private, and its promoted parent follows the installed resolver instead.
+		if (
+			(this.#managedTranscriptRelocationResolver && manager === this.#managedTranscriptRelocationParentArtifacts) ||
+			stagedParentFollowsResolver ||
+			(stagedOwner !== undefined && manager === stagedOwner.attempt)
+		) {
+			this.#unregisterArtifactManagerOwner(manager);
+			return;
+		}
+		registerArtifactManagerOwner(manager, this);
+		this.#artifactOwnerRegistrations.add(manager);
+	}
+
+	#unregisterArtifactManagerOwner(manager: ArtifactManager | null | undefined): void {
+		if (!manager) return;
+		unregisterArtifactManagerOwner(manager, this);
+		this.#artifactOwnerRegistrations.delete(manager);
+	}
+
+	#unregisterAllArtifactManagerOwners(): void {
+		for (const manager of this.#artifactOwnerRegistrations) unregisterArtifactManagerOwner(manager, this);
+		this.#artifactOwnerRegistrations.clear();
+	}
+
+	#pendingManagedRelocationOwner(manager: ArtifactManager | undefined): SessionManager | undefined {
+		if (!manager) return undefined;
+		const owners = artifactManagerOwnerSessions.get(manager);
+		if (!owners) return undefined;
+		for (const owner of owners) {
+			if (owner === this) continue;
+			if (owner.#moveRecoveryRequired || owner.#artifactPublicationBarrier) return owner;
+		}
+		return undefined;
+	}
+
+	async #awaitMovePublicationSettlement(): Promise<void> {
+		if (this.#moveRecoveryRequired) throw new Error("session_move_recovery_required");
+		for (;;) {
+			const barrier = this.#artifactPublicationBarrier;
+			if (!barrier) return;
+			await barrier.promise;
+			if (barrier.outcome === "recovery" || this.#moveRecoveryRequired)
+				throw new Error("session_move_recovery_required");
+		}
+	}
+
+	async #acquireStagedParentMoveLease(manager: ArtifactManager, waitForSettlement: boolean): Promise<void> {
+		for (;;) {
+			let pendingOwner: SessionManager | undefined;
+			for (const owner of artifactManagerOwnerSessions.get(manager) ?? []) {
+				if (owner === this) continue;
+				if (owner.#moveRecoveryRequired) throw new Error("session_move_recovery_required");
+				if (owner.#artifactPublicationBarrier) {
+					pendingOwner = owner;
+					break;
+				}
+			}
+			if (!pendingOwner || !waitForSettlement) break;
+			await pendingOwner.#awaitMovePublicationSettlement();
+		}
+		this.#releaseStagedParentMoveLease();
+		this.#stagedParentMoveLease = {
+			release: acquireSharedArtifactPublicationLease(manager),
+		};
+	}
+
+	#releaseStagedParentMoveLease(): void {
+		const lease = this.#stagedParentMoveLease;
+		if (!lease) return;
+		this.#stagedParentMoveLease = undefined;
+		lease.release();
+	}
+
+	async #enterArtifactPublication(): Promise<() => void> {
+		for (;;) {
+			if (this.#moveRecoveryRequired) throw new Error("session_move_recovery_required");
+			const barrier = this.#artifactPublicationBarrier;
+			if (barrier) {
+				await barrier.promise;
+				if (barrier.outcome === "recovery" || this.#moveRecoveryRequired)
+					throw new Error("session_move_recovery_required");
+				continue;
+			}
+			const resolver = this.#managedTranscriptRelocationResolver;
+			if (resolver) {
+				// Check the last verified parent manager before invoking the resolver so
+				// a child publication never probes a parent mid-relocation.
+				const knownOwner = this.#pendingManagedRelocationOwner(this.#managedTranscriptRelocationParentArtifacts);
+				if (knownOwner) {
+					await knownOwner.#awaitMovePublicationSettlement();
+					continue;
+				}
+				const target = resolver();
+				const targetOwner = this.#pendingManagedRelocationOwner(target);
+				if (targetOwner) {
+					await targetOwner.#awaitMovePublicationSettlement();
+					continue;
+				}
+				const leaveShared = acquireSharedArtifactPublicationLease(target);
+				this.#activeArtifactPublications += 1;
+				return () => {
+					leaveShared();
+					this.#leaveArtifactPublication();
+				};
+			}
+			this.#activeArtifactPublications += 1;
+			return () => {
+				this.#leaveArtifactPublication();
+			};
+		}
+	}
+
+	#leaveArtifactPublication(): void {
+		if (this.#activeArtifactPublications === 0) return;
+		this.#activeArtifactPublications -= 1;
+		if (this.#activeArtifactPublications !== 0) return;
+		const drained = this.#artifactPublicationsDrained;
+		this.#artifactPublicationsIdle = undefined;
+		this.#artifactPublicationsDrained = undefined;
+		drained?.();
+	}
+
 	async #runMoveAbortListeners(move: {
 		previousCwd: string;
 		newCwd: string;
@@ -15166,7 +15600,14 @@ export class SessionManager {
 	}): Promise<void> {
 		// A retired writer cannot publish an abort against its successor.
 		if (!this.#ownsCwdTransition()) return;
+		if (move.preserveRecoveryJournal) {
+			this.#moveRecoveryRequired = true;
+			this.#artifactOwnerToken = Symbol("move-recovery-required");
+			this.#artifactLifecycle = Symbol("move-recovery-required");
+		}
+		this.#settledMoves.add(move);
 		// Native rollback outcome is established before recovery listeners run.
+		this.#settleMovePublicationBarrier(move, move.preserveRecoveryJournal ? "recovery" : "aborted");
 		this.#uncommittedCwdMoveOwner = undefined;
 		for (const listener of [...this.#moveAbortListeners]) {
 			try {
@@ -15183,7 +15624,9 @@ export class SessionManager {
 		previousSessionFile: string | undefined;
 	}): Promise<void> {
 		if (!this.#ownsCwdTransition()) throw new Error("Session cwd move transition owner is unavailable.");
+		this.#settledMoves.add(move);
 		// Native commit outcome is established before committed-chain listeners run.
+		this.#settleMovePublicationBarrier(move, "committed");
 		this.#uncommittedCwdMoveOwner = undefined;
 		for (const listener of [...this.#afterMoveListeners]) {
 			try {
@@ -15285,6 +15728,7 @@ export class SessionManager {
 	}
 
 	async #moveTo(newCwd: string, options?: SessionCwdMoveOptions): Promise<void> {
+		if (this.#forkCwdReserved) throw new Error("Session cwd is busy during fork.");
 		if (this.#strictClosePending && !this.#ownsCwdTransition()) throw new Error("Session manager is closing.");
 		if (!this.#ownsCwdTransition()) {
 			return this.runExclusiveCwdMoveTransition(() => this.moveTo(newCwd, options));
@@ -15292,6 +15736,7 @@ export class SessionManager {
 		const owner = this.#cwdTransitionOwner;
 		if (this.#cwdMoveAdmissionClosed && (owner === undefined || !this.#cwdMoveAdmittedOwners.has(owner)))
 			throw new Error("Session cwd move admission is closed.");
+		if (this.#moveRecoveryRequired) throw new Error("session_move_recovery_required");
 		const previousCwd = this.cwd;
 		const previousSessionDir = this.sessionDir;
 		const previousSessionFile = this.#sessionFile;
@@ -15391,6 +15836,8 @@ export class SessionManager {
 			this.destination !== previousDestination
 		)
 			throw new Error("Session cwd move admission changed during validation; retry after it settles.");
+		// The same event object identifies this attempt in every listener, including
+		// aborts triggered by a nested move rejected before admission.
 		const moveDetails = {
 			previousCwd,
 			newCwd: resolvedCwd,
@@ -15403,18 +15850,64 @@ export class SessionManager {
 		const managedMove = this.destination.kind === "managed" && nextDestination.kind === "managed";
 		let managedSourceStore: ManagedSessionDescendantStore | undefined;
 		let managedDestinationStore: ManagedSessionDescendantStore | undefined;
-		let rollbackManagedMove: (() => Promise<void>) | undefined;
+		let rollbackManagedMove: (() => Promise<ManagedMoveSourceRestore>) | undefined;
 		let managedTranscript: ManagedFileSnapshot | null = null;
 		let managedPublishedTranscript: ManagedFileSnapshot | null = null;
 		let residentTransition: PreparedResidentStoreTransition | undefined;
 		const hadPersistedSession = this.#ensuredOnDisk;
+		this.#uncommittedCwdMoveOwner = owner;
+		const adoptedArtifactMoveLease = this.#captureAdoptedArtifactMoveLease();
+		let adoptedArtifactRelocation: AdoptedArtifactManagerMoveRelocation | undefined;
+		try {
+			adoptedArtifactRelocation = await this.#prepareAdoptedArtifactManagerMove(
+				previousSessionFile,
+				nextSessionFile,
+				nextDestination,
+			);
+			this.#assertAdoptedArtifactMoveLease(adoptedArtifactMoveLease);
+		} catch (error) {
+			if (this.#uncommittedCwdMoveOwner === owner) this.#uncommittedCwdMoveOwner = undefined;
+			throw error;
+		}
 		try {
 			await this.#runBeforeMoveListeners(moveDetails);
+			this.#assertAdoptedArtifactMoveLease(adoptedArtifactMoveLease);
 		} catch (error) {
 			await this.#runMoveAbortListeners(moveDetails);
 			throw error;
 		}
 
+		// Artifact publication waits only once the move begins native publication,
+		// so publication listeners can await artifacts without deadlocking settlement.
+		let movePublicationBarrier: Disposable | undefined;
+		using _movePublicationBarrier = {
+			[Symbol.dispose]: () => {
+				movePublicationBarrier?.[Symbol.dispose]();
+			},
+		};
+		const armMovePublicationBarrier = async (): Promise<void> => {
+			if (movePublicationBarrier) return;
+			try {
+				movePublicationBarrier = this.#armMovePublicationBarrier(moveDetails);
+			} catch (error) {
+				await this.#runMoveAbortListeners(moveDetails);
+				throw error;
+			}
+			await this.#waitForArtifactPublicationsDrained();
+		};
+		// Every admitted attempt must settle, including exceptions while adopting
+		// a destination identity or rebinding a copied-back artifact subtree.
+		// Detached child moves share the writer, not this event's settlement.
+		await using _settlement = {
+			[Symbol.asyncDispose]: async () => {
+				if (this.#settledMoves.has(moveDetails)) return;
+				try {
+					residentTransition?.dispose();
+				} finally {
+					await this.#runMoveAbortListeners(Object.assign(moveDetails, { preserveRecoveryJournal: true }));
+				}
+			},
+		};
 		let targetIdentityRevalidated = false;
 		let publicationStarted = false;
 		if (this.persist && this.#sessionFile) {
@@ -15426,16 +15919,24 @@ export class SessionManager {
 				throw error;
 			}
 			this.#persistChain = Promise.resolve();
+			if (!this.#adoptedArtifactMoveLeaseMatches(adoptedArtifactMoveLease)) {
+				await this.#runMoveAbortListeners(moveDetails);
+				throw new Error("Adopted artifact authority changed during move validation.");
+			}
 
 			const oldSessionFile = this.#sessionFile;
 			const newSessionFile = nextSessionFile!;
 			const oldArtifactDir = oldSessionFile.slice(0, -6); // strip .jsonl
 			const newArtifactDir = newSessionFile.slice(0, -6);
 			let managedArtifacts: native.NativeDirectoryTreeSnapshot | undefined;
+			let managedArtifactsInspected = false;
+			let managedArtifactPublicationStarted = false;
 			let managedPublishedArtifacts: native.NativeDirectoryTreeSnapshot | undefined;
 			hadSessionFile = managedMove ? false : this.#storage.existsSync(oldSessionFile);
 			let movedSessionFile = false;
 			let movedArtifactDir = false;
+			let movedSessionIdentity: CrossDeviceTreeIdentity | undefined;
+			let movedArtifactIdentity: CrossDeviceTreeIdentity | undefined;
 			try {
 				const materializedEntries = materializeResidentEntriesForReadSync(
 					this.#fileEntries,
@@ -15502,42 +16003,132 @@ export class SessionManager {
 					throw new Error("artifact_destination_mismatch");
 				destination.fsyncTree();
 			};
+			const restoreManagedSource = async (): Promise<ManagedMoveSourceRestore> => {
+				const sourceStore = managedSourceStore;
+				const destinationStore = managedDestinationStore;
+				if (!sourceStore || !destinationStore) throw new Error("managed_move_authority_unavailable");
+				// A refusal that happened before any publication must not adopt the foreign
+				// snapshot as this manager's next expected identity. Treat it as an untouched
+				// source: preserve the caller's original error and leave the fence unchanged.
+				if (
+					managedTranscript &&
+					previousPersistIdentity &&
+					!sameManagedTranscript(managedTranscript.identity, previousPersistIdentity)
+				) {
+					return { restoredTranscript: managedTranscript, transcriptRekeyed: false, artifactsRekeyed: false };
+				}
+				if (managedArtifacts && !managedPublishedArtifacts && managedArtifactPublicationStarted) {
+					try {
+						managedPublishedArtifacts = destinationStore.captureTree(path.basename(newArtifactDir));
+					} catch (captureError) {
+						if (!(captureError instanceof Error) || captureError.message !== "not_found") throw captureError;
+					}
+				}
+				const sourceArtifactsSnapshot = managedArtifacts;
+				const publishedArtifactsSnapshot = managedPublishedArtifacts;
+				let restoreArtifacts = false;
+				// A capture error before the first publication leaves the source tree
+				// uninspected; it is not evidence of an external source change.
+				if (managedArtifactsInspected) {
+					if (sourceArtifactsSnapshot) {
+						let sourceArtifacts: native.NativeDirectoryTreeSnapshot | undefined;
+						try {
+							sourceArtifacts = sourceStore.captureTree(path.basename(oldArtifactDir));
+						} catch (captureError) {
+							if (!(captureError instanceof Error) || captureError.message !== "not_found") throw captureError;
+						}
+						if (sourceArtifacts) {
+							// Another writer may have recreated the source tree. Only the exact
+							// move-owned tree is safe to reuse; anything else is preserved as-is.
+							if (!retainedTreeSnapshotEquals(sourceArtifacts, sourceArtifactsSnapshot))
+								throw new Error("managed_move_source_artifacts_changed");
+						} else {
+							if (!publishedArtifactsSnapshot) throw new Error("managed_move_source_artifacts_unavailable");
+							restoreArtifacts = true;
+						}
+					} else {
+						let unexpectedSourceArtifacts = false;
+						try {
+							sourceStore.captureTree(path.basename(oldArtifactDir));
+							unexpectedSourceArtifacts = true;
+						} catch (captureError) {
+							if (!(captureError instanceof Error) || captureError.message !== "not_found") throw captureError;
+						}
+						if (unexpectedSourceArtifacts) throw new Error("managed_move_source_artifacts_changed");
+					}
+				}
+				const sourceTranscript = sourceStore.readExpected(path.basename(oldSessionFile));
+				if (managedTranscript) {
+					if (
+						sourceTranscript &&
+						(!sameManagedTranscript(sourceTranscript.identity, managedTranscript.identity) ||
+							!sourceTranscript.bytes.equals(managedTranscript.bytes))
+					)
+						throw new ManagedAppendIdentityMismatchError(path.basename(oldSessionFile));
+				} else if (sourceTranscript !== null) {
+					throw new ManagedAppendIdentityMismatchError(path.basename(oldSessionFile));
+				}
+				let artifactsRekeyed = false;
+				if (restoreArtifacts && sourceArtifactsSnapshot && publishedArtifactsSnapshot) {
+					await copyManagedTree(
+						destinationStore,
+						path.basename(newArtifactDir),
+						sourceStore,
+						path.basename(oldArtifactDir),
+						publishedArtifactsSnapshot,
+					);
+					// The restored namespace has a new directory identity, even at the same path.
+					this.#artifactManager = null;
+					this.#artifactManagerSessionFile = null;
+					artifactsRekeyed = true;
+					const restored = sourceStore.captureTree(path.basename(oldArtifactDir));
+					if (!retainedTreeSnapshotContentEquals(restored, sourceArtifactsSnapshot))
+						throw new Error("managed_move_source_restore_mismatch");
+				}
+				let restoredTranscript = sourceTranscript;
+				let transcriptRekeyed = false;
+				if (managedTranscript && sourceTranscript === null) {
+					let publishedIdentity: ManagedFileSnapshot["identity"] | undefined;
+					await sourceStore.publishNoReplace(path.basename(oldSessionFile), managedTranscript.bytes, identity => {
+						publishedIdentity = identity;
+					});
+					const restored = sourceStore.readExpected(path.basename(oldSessionFile));
+					if (
+						!restored?.bytes.equals(managedTranscript.bytes) ||
+						!publishedIdentity ||
+						!sameManagedTranscript(restored.identity, publishedIdentity)
+					)
+						throw new ManagedAppendIdentityMismatchError(path.basename(oldSessionFile));
+					restoredTranscript = restored;
+					transcriptRekeyed = true;
+				}
+				let transcriptMatches = restoredTranscript === null;
+				if (managedTranscript)
+					transcriptMatches = restoredTranscript?.bytes.equals(managedTranscript.bytes) === true;
+				if (!transcriptMatches) throw new ManagedAppendIdentityMismatchError(path.basename(oldSessionFile));
+				return { restoredTranscript, transcriptRekeyed, artifactsRekeyed };
+			};
 			try {
 				// The move republishes this session's transcript at its new path, if it has one on disk.
 				// Checked before any publication effect, so the strict seam refuses with nothing moved.
 				if (oldSessionFile !== newSessionFile && this.#storage.existsSync(oldSessionFile))
 					this.#ownershipClaims.checkWrite("session move");
 				await this.#runMovePublicationListeners(moveDetails);
+				this.#assertAdoptedArtifactMoveLease(adoptedArtifactMoveLease);
 				publicationStarted = true;
 			} catch (error) {
 				residentTransition?.dispose();
 				await this.#runMoveAbortListeners(moveDetails);
 				throw error;
 			}
+			await armMovePublicationBarrier();
 			try {
 				if (managedMove) {
 					if (previousDestination.kind !== "managed" || nextDestination.kind !== "managed")
 						throw new Error("managed_move_destination_unavailable");
 					managedSourceStore = this.#managedTranscriptStore(oldSessionFile);
 					managedDestinationStore = managedStoreFromContext(nextDestination.securityContext, newSessionDir);
-					rollbackManagedMove = async () => {
-						if (!managedSourceStore || !managedDestinationStore)
-							throw new Error("managed_move_authority_unavailable");
-						if (managedArtifacts && managedPublishedArtifacts) {
-							await copyManagedTree(
-								managedDestinationStore,
-								path.basename(newArtifactDir),
-								managedSourceStore,
-								path.basename(oldArtifactDir),
-								managedPublishedArtifacts,
-							);
-							// The restored namespace has a new directory identity, even at the same path.
-							this.#artifactManager = null;
-							this.#artifactManagerSessionFile = null;
-						}
-						if (managedTranscript && !managedSourceStore.readExpected(path.basename(oldSessionFile)))
-							await managedSourceStore.publishNoReplace(path.basename(oldSessionFile), managedTranscript.bytes);
-					};
+					rollbackManagedMove = restoreManagedSource;
 					managedTranscript = managedSourceStore.readExpected(path.basename(oldSessionFile));
 					hadSessionFile = managedTranscript !== null;
 					// The move adopts the copied transcript and rewrites it from resident entries: bytes
@@ -15545,6 +16136,14 @@ export class SessionManager {
 					const persisted = this.#managedPersistExpectedIdentity;
 					if (managedTranscript && persisted && !sameManagedTranscript(managedTranscript.identity, persisted))
 						throw new ManagedAppendIdentityMismatchError(path.basename(oldSessionFile));
+					// Capture the source tree before the first publication so a destination
+					// refusal rolls back against a known source snapshot.
+					try {
+						managedArtifacts = managedSourceStore.captureTree(path.basename(oldArtifactDir));
+					} catch (error) {
+						if (!(error instanceof Error) || error.message !== "not_found") throw error;
+					}
+					managedArtifactsInspected = true;
 					if (managedTranscript) {
 						await managedDestinationStore.publishNoReplace(
 							path.basename(newSessionFile),
@@ -15556,8 +16155,8 @@ export class SessionManager {
 							throw new ManagedAppendIdentityMismatchError(path.basename(newSessionFile));
 						movedSessionFile = true;
 					}
-					try {
-						managedArtifacts = managedSourceStore.captureTree(path.basename(oldArtifactDir));
+					if (managedArtifacts) {
+						managedArtifactPublicationStarted = true;
 						await copyManagedTree(
 							managedSourceStore,
 							path.basename(oldArtifactDir),
@@ -15567,8 +16166,6 @@ export class SessionManager {
 						);
 						managedPublishedArtifacts = managedDestinationStore.captureTree(path.basename(newArtifactDir));
 						movedArtifactDir = true;
-					} catch (error) {
-						if (!(error instanceof Error) || error.message !== "not_found") throw error;
 					}
 					if (managedPublishedTranscript) {
 						const terminalTranscript = managedDestinationStore.readExpected(path.basename(newSessionFile));
@@ -15596,17 +16193,37 @@ export class SessionManager {
 					}
 				} else {
 					if (hadSessionFile && oldSessionFile !== newSessionFile) {
-						await movePathAcrossDevicesSafe(oldSessionFile, newSessionFile);
-						movedSessionFile = true;
+						await movePathAcrossDevicesSafe(
+							oldSessionFile,
+							newSessionFile,
+							() => {
+								movedSessionFile = true;
+							},
+							{
+								onVerified: identity => {
+									movedSessionIdentity = identity;
+								},
+							},
+						);
 					}
 					try {
 						const stat = await fs.promises.stat(oldArtifactDir);
 						if (stat.isDirectory() && oldArtifactDir !== newArtifactDir) {
-							await movePathAcrossDevicesSafe(oldArtifactDir, newArtifactDir);
-							movedArtifactDir = true;
+							await movePathAcrossDevicesSafe(
+								oldArtifactDir,
+								newArtifactDir,
+								() => {
+									movedArtifactDir = true;
+								},
+								{
+									onVerified: identity => {
+										movedArtifactIdentity = identity;
+									},
+								},
+							);
 						}
 					} catch (err) {
-						if (!isEnoent(err)) throw err;
+						if (movedArtifactDir || !isEnoent(err)) throw err;
 					}
 				}
 				if (options?.expectedIdentity || options?.targetHandle) {
@@ -15619,81 +16236,136 @@ export class SessionManager {
 					await this.#assertCwdTargetIdentity(resolvedCwd, options);
 					targetIdentityRevalidated = true;
 				}
+				this.#assertAdoptedArtifactMoveLease(adoptedArtifactMoveLease);
+				if (adoptedArtifactRelocation) {
+					this.#installAdoptedArtifactManagerRelocation(
+						adoptedArtifactRelocation,
+						nextDestination,
+						newSessionDir,
+						newArtifactDir,
+					);
+				}
 			} catch (err) {
+				let artifactsRekeyed = false;
+				let transcriptRekeyed = false;
+				let managedRollbackCompleted = false;
+				let restoredTranscript: ManagedFileSnapshot | null = null;
 				if (managedMove && managedDestinationStore) {
+					const destinationStore = managedDestinationStore;
 					try {
-						if (managedArtifacts && !managedPublishedArtifacts) {
-							try {
-								managedPublishedArtifacts = managedDestinationStore.captureTree(path.basename(newArtifactDir));
-							} catch (captureError) {
-								if (!(captureError instanceof Error) || captureError.message !== "not_found")
-									throw captureError;
-							}
-						}
-						if (managedSourceStore && managedArtifacts && managedPublishedArtifacts) {
-							let sourceArtifacts: native.NativeDirectoryTreeSnapshot | undefined;
-							try {
-								sourceArtifacts = managedSourceStore.captureTree(path.basename(oldArtifactDir));
-							} catch (captureError) {
-								if (!(captureError instanceof Error) || captureError.message !== "not_found")
-									throw captureError;
-							}
-							if (!sourceArtifacts || !retainedTreeSnapshotEquals(sourceArtifacts, managedArtifacts)) {
-								if (sourceArtifacts)
-									managedSourceStore.removeTreeExpected(path.basename(oldArtifactDir), sourceArtifacts);
-								await copyManagedTree(
-									managedDestinationStore,
-									path.basename(newArtifactDir),
-									managedSourceStore,
-									path.basename(oldArtifactDir),
-									managedPublishedArtifacts,
-								);
-								this.#artifactManager = null;
-								this.#artifactManagerSessionFile = null;
-								const restored = managedSourceStore.captureTree(path.basename(oldArtifactDir));
-								if (!retainedTreeSnapshotEqualsAfterRename(restored, managedArtifacts))
-									throw new Error("managed_move_source_restore_mismatch");
-							}
-						}
-						if (
-							managedSourceStore &&
-							managedTranscript &&
-							!managedSourceStore.readExpected(path.basename(oldSessionFile))
-						)
-							await managedSourceStore.publishNoReplace(path.basename(oldSessionFile), managedTranscript.bytes);
+						const rollback = rollbackManagedMove;
+						if (!rollback) throw new Error("managed_move_authority_unavailable");
+						const restored = await rollback();
+						artifactsRekeyed = restored.artifactsRekeyed;
+						transcriptRekeyed = restored.transcriptRekeyed;
+						restoredTranscript = restored.restoredTranscript;
+						managedRollbackCompleted = true;
 					} catch (rollbackErr) {
-						await this.#runMoveAbortListeners({ ...moveDetails, preserveRecoveryJournal: true });
+						// A failed restore cannot prove the predecessor is ours again. Retain any
+						// published destination as the active transcript/store authority (never
+						// reactivate the predecessor), while keeping the predecessor cwd visible so
+						// SDK rescopes fail closed instead of reporting a committed move.
+						this.cwd = previousCwd;
+						this.sessionDir = newSessionDir;
+						this.destination = nextDestination;
+						this.#titleHistoryPolicyTrusted = false;
+						this.#relocateSessionFile(newSessionFile);
+						this.#managedTranscriptStoreCache = {
+							directory: path.resolve(newSessionDir),
+							store: destinationStore,
+						};
+						this.#managedPersistExpectedIdentity = managedPublishedTranscript?.identity;
+						this.#artifactManager = null;
+						this.#artifactManagerSessionFile = null;
+						if (adoptedArtifactRelocation && adoptedArtifactRelocation.nextManager === undefined) {
+							try {
+								this.#installAdoptedArtifactManagerRelocation(
+									adoptedArtifactRelocation,
+									nextDestination,
+									newSessionDir,
+									newArtifactDir,
+								);
+							} catch {
+								this.#restoreAdoptedArtifactManager(null, this.#adoptedArtifactManagerOrigin);
+							}
+						}
+						this.#headerExportRevision += 1;
+						this.#noteUncertainTranscriptWrite();
+						await this.#runMoveAbortListeners(Object.assign(moveDetails, { preserveRecoveryJournal: true }));
 						discardResidentTransitionAndThrow(
 							new Error(`Failed to rollback managed move: ${toError(rollbackErr).message}`, {
 								cause: toError(err),
 							}),
 						);
 					}
+				} else if (err instanceof SessionMoveIdentityUnconfirmedError) {
+					// The destination no longer matches the captured source; moving it back
+					// could overwrite the predecessor with a replacement. Preserve the journal.
+					await this.#runMoveAbortListeners(Object.assign(moveDetails, { preserveRecoveryJournal: true }));
+					discardResidentTransitionAndThrow(err);
 				} else {
 					try {
-						if (movedArtifactDir) await movePathAcrossDevicesSafe(newArtifactDir, oldArtifactDir);
-						if (movedSessionFile) await movePathAcrossDevicesSafe(newSessionFile, oldSessionFile);
+						if (movedArtifactDir) {
+							if (!movedArtifactIdentity)
+								throw new SessionMoveIdentityUnconfirmedError(
+									"Atomic session rename identity unavailable before rollback restore",
+								);
+							await movePathAcrossDevicesSafe(newArtifactDir, oldArtifactDir, undefined, {
+								expectedSourceIdentity: movedArtifactIdentity,
+							});
+						}
+						if (movedSessionFile) {
+							if (!movedSessionIdentity)
+								throw new SessionMoveIdentityUnconfirmedError(
+									"Atomic session rename identity unavailable before rollback restore",
+								);
+							await movePathAcrossDevicesSafe(newSessionFile, oldSessionFile, undefined, {
+								expectedSourceIdentity: movedSessionIdentity,
+							});
+						}
 					} catch (rollbackError) {
-						await this.#runMoveAbortListeners({ ...moveDetails, preserveRecoveryJournal: true });
+						await this.#runMoveAbortListeners(Object.assign(moveDetails, { preserveRecoveryJournal: true }));
 						discardResidentTransitionAndThrow(
 							new Error(`Failed to rollback move: ${toError(rollbackError).message}`, { cause: toError(err) }),
 						);
 					}
 				}
+				if (managedRollbackCompleted) {
+					this.#managedPersistExpectedIdentity = transcriptRekeyed
+						? restoredTranscript?.identity
+						: previousPersistIdentity;
+					if (transcriptRekeyed && previousPersistIdentity && this.#managedPersistExpectedIdentity) {
+						this.#managedRollbackIdentity = Object.freeze({
+							sessionId: this.#sessionId,
+							sessionFile: oldSessionFile,
+							before: Object.freeze({ ...previousPersistIdentity }),
+							after: Object.freeze({ ...this.#managedPersistExpectedIdentity }),
+						});
+					}
+				}
+				if (adoptedArtifactRelocation) {
+					this.#restoreAdoptedArtifactManagerForMove(
+						adoptedArtifactRelocation,
+						managedSourceStore,
+						artifactsRekeyed,
+					);
+				}
 				await this.#runMoveAbortListeners(moveDetails);
 				discardResidentTransitionAndThrow(err);
 			}
-			this.#sessionFile = newSessionFile;
+			this.#relocateSessionFile(newSessionFile);
 		}
 		if (!publicationStarted) {
 			try {
 				await this.#runMovePublicationListeners(moveDetails);
+				this.#assertAdoptedArtifactMoveLease(adoptedArtifactMoveLease);
 				publicationStarted = true;
 			} catch (error) {
 				await this.#runMoveAbortListeners(moveDetails);
 				throw error;
 			}
 		}
+		await armMovePublicationBarrier();
 
 		// Update cwd and sessionDir after physical publication succeeds. Metadata failures restore the source
 		// authority but deliberately retain any destination publication evidence rather than deleting it.
@@ -15762,6 +16434,7 @@ export class SessionManager {
 			}
 		} catch (error) {
 			residentTransition?.dispose();
+			residentTransition = undefined;
 			await this.#closePersistWriter().catch(() => {});
 			this.#persistChain = Promise.resolve();
 			// Until rollback is proven, the destination is still active. Keep both handoffs and
@@ -15774,16 +16447,40 @@ export class SessionManager {
 			} else if (sourceFailure?.handedOff) this.#noteUncertainTranscriptWrite();
 			if (rollbackManagedMove) {
 				let restored: ManagedFileSnapshot | null;
+				let artifactsRekeyed = false;
+				let transcriptRekeyed = false;
 				try {
-					await rollbackManagedMove().catch(rollbackError => {
-						if (toError(rollbackError).message !== "cleanup_pending") throw rollbackError;
-					});
 					if (!managedSourceStore || !previousSessionFile) throw new Error("managed_move_authority_unavailable");
-					restored = managedSourceStore.readExpected(path.basename(previousSessionFile));
+					const outcome = await rollbackManagedMove().catch(rollbackError => {
+						if (toError(rollbackError).message !== "cleanup_pending") throw rollbackError;
+						return undefined;
+					});
+					if (outcome) {
+						restored = outcome.restoredTranscript;
+						transcriptRekeyed = outcome.transcriptRekeyed;
+						artifactsRekeyed = outcome.artifactsRekeyed;
+					} else {
+						restored = managedSourceStore.readExpected(path.basename(previousSessionFile));
+						if (
+							managedTranscript &&
+							previousPersistIdentity &&
+							restored &&
+							!sameManagedTranscript(restored.identity, previousPersistIdentity)
+						)
+							throw new ManagedAppendIdentityMismatchError(path.basename(previousSessionFile));
+					}
 					if (managedTranscript ? !restored?.bytes.equals(managedTranscript.bytes) : restored !== null)
 						throw new ManagedAppendIdentityMismatchError(path.basename(previousSessionFile));
 				} catch (rollbackError) {
-					await this.#runMoveAbortListeners({ ...moveDetails, preserveRecoveryJournal: true });
+					// Restore is unproven. Keep the destination transcript/store authority
+					// active and never re-authorize the predecessor store; report the move
+					// from the predecessor cwd so SDK rescopes cannot mistake it for success.
+					this.cwd = previousCwd;
+					const header = this.#fileEntries.find(entry => entry.type === "session") as SessionHeader | undefined;
+					if (header) applyHeaderPatch(header, { cwd: previousCwd });
+					this.#headerExportRevision++;
+					this.#noteUncertainTranscriptWrite();
+					await this.#runMoveAbortListeners(Object.assign(moveDetails, { preserveRecoveryJournal: true }));
 					throw new Error(`Failed to rollback managed move: ${toError(rollbackError).message}`, {
 						cause: toError(error),
 					});
@@ -15793,7 +16490,14 @@ export class SessionManager {
 				this.#closeRetryOriginError = sourceRetryError;
 				this.#persistErrorReported = sourceErrorReported;
 				this.#needsFullRewriteOnNextPersist = sourceRewriteDebt;
-				this.#sessionFile = previousSessionFile;
+				this.#relocateSessionFile(previousSessionFile);
+				if (adoptedArtifactRelocation) {
+					this.#restoreAdoptedArtifactManagerForMove(
+						adoptedArtifactRelocation,
+						managedSourceStore,
+						artifactsRekeyed,
+					);
+				}
 				this.cwd = previousCwd;
 				this.sessionDir = previousSessionDir;
 				this.destination = previousDestination;
@@ -15802,8 +16506,13 @@ export class SessionManager {
 					managedMove && managedSourceStore
 						? { directory: path.resolve(previousSessionDir), store: managedSourceStore }
 						: null;
-				this.#managedPersistExpectedIdentity = restored?.identity;
-				if (previousSessionFile && previousPersistIdentity && this.#managedPersistExpectedIdentity) {
+				this.#managedPersistExpectedIdentity = transcriptRekeyed ? restored?.identity : previousPersistIdentity;
+				if (
+					transcriptRekeyed &&
+					previousSessionFile &&
+					previousPersistIdentity &&
+					this.#managedPersistExpectedIdentity
+				) {
 					this.#managedRollbackIdentity = Object.freeze({
 						sessionId: this.#sessionId,
 						sessionFile: previousSessionFile,
@@ -15824,7 +16533,10 @@ export class SessionManager {
 			await this.#runAfterMoveListeners(moveDetails);
 			throw error;
 		}
-		if (residentTransition) this.#commitResidentTextStoreTransition(residentTransition);
+		if (residentTransition) {
+			this.#commitResidentTextStoreTransition(residentTransition);
+			residentTransition = undefined;
+		}
 
 		// Update terminal breadcrumb only after the durable cwd transition succeeds.
 		if (this.#sessionFile) {
@@ -16270,6 +16982,12 @@ export class SessionManager {
 		}
 	}
 
+	#assertTranscriptPublicationWritable(): void {
+		if (this.#moveRecoveryRequired) throw new Error("session_move_recovery_required");
+		if (this.#stagedTranscriptAdoption)
+			throw new Error("Session transcript publication is unavailable during staged transcript adoption.");
+	}
+
 	#queuePersistTask(
 		task: (write: TranscriptWriteAttempt) => Promise<void>,
 		options?: { ignoreError?: boolean; shouldRecordError?: () => boolean },
@@ -16294,6 +17012,11 @@ export class SessionManager {
 	 * the managed authority (RecoveryFsRoot, identity checks, exactReplacePath).
 	 */
 	#withSessionPersistenceFenceSync<T>(operation: () => T): T {
+		this.#assertTranscriptPublicationWritable();
+		return this.#withPersistenceLockSync(operation);
+	}
+
+	#withPersistenceLockSync<T>(operation: () => T): T {
 		this.#assertStagedWritable();
 		if (this.#persistenceFenceDepth > 0) return operation();
 		this.#persistenceFenceDepth = 1;
@@ -16334,6 +17057,7 @@ export class SessionManager {
 	}
 
 	#ensurePersistWriter(): NdjsonFileWriter | undefined {
+		this.#assertTranscriptPublicationWritable();
 		if (!this.persist || !this.#sessionFile) return undefined;
 		if (this.#persistError) throw this.#persistError;
 		if (this.destination.kind === "managed") {
@@ -16661,6 +17385,7 @@ export class SessionManager {
 		this.#managedTranscriptRelocationResolver = resolver;
 		this.#managedTranscriptRelocationResolverToken = registrationToken;
 		this.#managedTranscriptRelocationParentArtifacts = originalParentArtifacts;
+		this.#unregisterArtifactManagerOwner(originalParentArtifacts);
 		return () => {
 			if (this.#managedTranscriptRelocationResolverToken === registrationToken)
 				this.#clearManagedTranscriptRelocationResolver();
@@ -16674,6 +17399,23 @@ export class SessionManager {
 		this.#managedTranscriptRelocationParentArtifacts = undefined;
 	}
 
+	#installPromotedStagedRelocationResolver(expectedParent: ArtifactManager | undefined): void {
+		const resolver = this.#stagedParentArtifactsResolver;
+		if (!resolver) return;
+		if (!expectedParent) throw new Error("managed_transcript_relocation_parent_authority_unavailable");
+		const currentParent = resolver();
+		if (currentParent !== expectedParent || this.#adoptedArtifactManager !== expectedParent)
+			throw new Error("managed_transcript_relocation_parent_authority_unavailable");
+		expectedParent.assertManagedBinding();
+		this.registerManagedTranscriptRelocationResolver(resolver);
+		if (this.#managedTranscriptRelocationParentArtifacts !== expectedParent) {
+			this.#clearManagedTranscriptRelocationResolver();
+			throw new Error("managed_transcript_relocation_parent_authority_unavailable");
+		}
+		this.#stagedParentArtifactsResolver = undefined;
+		this.#unregisterArtifactManagerOwner(expectedParent);
+	}
+
 	#refreshManagedTranscriptRelocation(sessionFile = this.#sessionFile): void {
 		const currentSessionFile = this.#sessionFile;
 		const resolver = this.#managedTranscriptRelocationResolver;
@@ -16682,8 +17424,13 @@ export class SessionManager {
 
 		const parentArtifacts = resolver();
 		const nextDirectory = path.resolve(parentArtifacts.dir);
-		const parentArtifactsChanged = this.#managedTranscriptRelocationParentArtifacts !== parentArtifacts;
-		if (nextDirectory === path.resolve(this.destination.directory) && !parentArtifactsChanged) return;
+		const previousParentArtifacts = this.#managedTranscriptRelocationParentArtifacts;
+		const parentArtifactsChanged = previousParentArtifacts !== parentArtifacts;
+		const previousDirectory = path.resolve(this.destination.directory);
+		if (nextDirectory === previousDirectory && !parentArtifactsChanged) return;
+		const followsParentArtifacts = this.#adoptedArtifactManager === previousParentArtifacts;
+		const physicallyRelocated = nextDirectory !== previousDirectory;
+		this.#assertTranscriptPublicationWritable();
 		parentArtifacts.assertManagedBinding();
 		const parentStore = parentArtifacts.getManagedStore();
 		if (!parentStore || path.resolve(parentStore.dir) !== nextDirectory)
@@ -16696,7 +17443,8 @@ export class SessionManager {
 		if (path.basename(nextSessionFile) !== transcriptName)
 			throw new Error("managed_transcript_relocation_transcript_name_mismatch");
 
-		if (this.#stagedPublication) throw new Error("managed_transcript_relocation_staged_publication_unavailable");
+		if (this.#stagedPublication && !this.#stagedPublication.committed)
+			throw new Error("managed_transcript_relocation_staged_publication_unavailable");
 		if (this.#persistWriter || this.#persistWriterPath)
 			throw new Error("managed_transcript_relocation_writer_unavailable");
 		if (this.#boundedManagedSource) throw new Error("managed_transcript_relocation_bounded_source_unavailable");
@@ -16743,7 +17491,8 @@ export class SessionManager {
 			const previousDestination = this.destination;
 			const previousCache = this.#managedTranscriptStoreCache;
 			const previousOwnedAuthority = this.#ownedManagedAuthority;
-			const previousArtifactStore = this.#artifactManager?.getManagedStore();
+			const previousArtifactManager = this.#artifactManager;
+			const previousArtifactStore = previousArtifactManager?.getManagedStore();
 			// A hot/shadow sidecar remains a disposable cache over the same verified
 			// transcript bytes. Keep its resident state and cache root; only retag the
 			// cache key. Cold and bounded source state was rejected above because it
@@ -16753,7 +17502,7 @@ export class SessionManager {
 			this.#managedTranscriptRelocationFileOrigin ??= currentSessionFile;
 			this.destination = nextDestination;
 			this.sessionDir = nextDirectory;
-			this.#sessionFile = nextSessionFile;
+			this.#relocateSessionFile(nextSessionFile);
 			this.#managedTranscriptStoreCache = { directory: nextDirectory, store: nextStore };
 			this.#managedPersistExpectedIdentity = { ...destinationTranscript.identity };
 			this.#managedRangeExpectedDescriptor = {
@@ -16764,11 +17513,20 @@ export class SessionManager {
 				mtimeNs: destinationTranscript.identity.mtimeNs,
 				ctimeNs: destinationTranscript.identity.ctimeNs,
 			};
-			this.#adoptedArtifactManager = parentArtifacts;
+			// Verified parent relocation preserves the same logical artifact owner. Keep
+			// sharing only when this child previously shared the parent's manager, and
+			// preserve the host's original release handle across the rebound manager.
+			if (followsParentArtifacts) this.#adoptedArtifactManager = parentArtifacts;
 			this.#managedTranscriptRelocationParentArtifacts = parentArtifacts;
+			if (parentArtifactsChanged && previousParentArtifacts)
+				this.#unregisterArtifactManagerOwner(previousParentArtifacts);
+			this.#unregisterArtifactManagerOwner(parentArtifacts);
 			this.#artifactManager = null;
 			this.#artifactManagerSessionFile = null;
+			if (previousArtifactManager && previousArtifactManager !== parentArtifacts)
+				this.#unregisterArtifactManagerOwner(previousArtifactManager);
 			this.#ownedManagedAuthority = undefined;
+			if (physicallyRelocated || (parentArtifactsChanged && followsParentArtifacts)) this.#movePublicationEpoch += 1;
 			adopted = true;
 
 			// These stores were created by this manager. Their close methods release
@@ -17043,7 +17801,11 @@ export class SessionManager {
 		if (!sessionFile) return false;
 		const runtime = this.#sidecarRuntime;
 		if (!runtime?.enabled || runtime.tail.transcriptSize !== descriptor.size) return false;
-		return this.#withSessionPersistenceFenceSync(() => {
+		// Only bounded first-open supplies the discovered header ID. Its
+		// disposable marker must be built before adoption, without granting
+		// reentrant callers permission to mutate the staged transcript.
+		if (sessionIdOverride === undefined) this.#assertTranscriptPublicationWritable();
+		return this.#withPersistenceLockSync(() => {
 			const markerPath = runtime.commitPath;
 			const gen = this.#commitGen + 1;
 			const metadataDeltaCommit = this.#buildMetadataDeltaCommit();
@@ -20926,6 +21688,7 @@ export class SessionManager {
 		start?: () => void;
 		write?: TranscriptWriteAttempt;
 	}): Promise<void> {
+		this.#assertTranscriptPublicationWritable();
 		if (!this.persist || !this.#sessionFile) return;
 		// Bounded freshness loop: prepare whole-session bytes, then enter the
 		// non-yielding fence with a live-token check. A revision change discards the
@@ -22137,6 +22900,9 @@ export class SessionManager {
 		this.#ownershipClaims.recordTranscript();
 		this.#ownershipClaims.releaseAll();
 		this.#clearManagedTranscriptRelocationResolver();
+		this.#stagedParentArtifactsResolver = undefined;
+		this.#releaseStagedParentMoveLease();
+		this.#unregisterAllArtifactManagerOwners();
 		const runtime = this.#sidecarRuntime;
 		if (runtime) {
 			runtime.enabled = false;
@@ -22772,6 +23538,11 @@ export class SessionManager {
 		return this.#committedIdentityGeneration;
 	}
 
+	/** @internal Temporary path during bounded adoption, never a same-session move. */
+	hasStagedTranscriptAdoption(): boolean {
+		return this.#stagedTranscriptAdoption;
+	}
+
 	// Explicit local:// initialization creates these directories before adoption. Create
 	// them exclusively here so a failed prepare can remove only the empty tree we issued.
 	#reserveForkLocalRoot(stage: PreparedNewSessionState): void {
@@ -22955,6 +23726,13 @@ export class SessionManager {
 		const receipt = this.#forkPublication;
 		if (!receipt || receipt.file !== this.#sessionFile || receipt.sessionId !== this.#sessionId) return undefined;
 		return { ...receipt, identity: { ...receipt.identity } };
+	}
+
+	// Moving a transcript (including a verified move rollback) preserves its
+	// generation, but a later adoption must compare against its current location.
+	#relocateSessionFile(file: string | undefined): void {
+		this.#sessionFile = file;
+		if (this.#committedIdentity) this.#committedIdentity.file = file;
 	}
 
 	#noteCommittedIdentityChange(previousId: string, previousFile: string | undefined): void {
@@ -23338,6 +24116,7 @@ export class SessionManager {
 	 */
 	getArtifactsDir(): string | null {
 		if (this.#adoptedArtifactManager) return null;
+		if (this.#stagedTranscriptAdoption) return null;
 		const sessionFile = this.#sessionFile;
 		return sessionFile ? sessionFile.slice(0, -6) : null;
 	}
@@ -23441,6 +24220,55 @@ export class SessionManager {
 		};
 	}
 
+	#replaceAdoptedArtifactManager(manager: ArtifactManager | null): void {
+		const previous = this.#adoptedArtifactManager;
+		if (previous === manager) return;
+		if (previous) this.#unregisterArtifactManagerOwner(previous);
+		this.#adoptedArtifactManager = manager;
+		this.#adoptedArtifactManagerOrigin = manager;
+		this.#artifactOwnerToken = Symbol("session-artifact-owner");
+		this.#registerArtifactManagerOwner(manager);
+	}
+
+	#assertArtifactAdoptionMoveAllowed(): void {
+		if (this.#uncommittedCwdMoveOwner !== undefined)
+			throw new Error("Adopted artifact authority changed during move validation.");
+	}
+
+	#captureAdoptedArtifactMoveLease(): AdoptedArtifactMoveLease {
+		return {
+			manager: this.#adoptedArtifactManager,
+			releaseHandle: this.#adoptedArtifactManagerOrigin,
+		};
+	}
+
+	#adoptedArtifactMoveLeaseMatches(lease: AdoptedArtifactMoveLease): boolean {
+		return (
+			this.#adoptedArtifactManager === lease.manager && this.#adoptedArtifactManagerOrigin === lease.releaseHandle
+		);
+	}
+
+	#assertAdoptedArtifactMoveLease(lease: AdoptedArtifactMoveLease): void {
+		if (!this.#adoptedArtifactMoveLeaseMatches(lease))
+			throw new Error("Adopted artifact authority changed during move validation.");
+	}
+
+	/** Restore adopted authority together with the original handle its host may release. */
+	#restoreAdoptedArtifactManager(manager: ArtifactManager | null, releaseHandle: ArtifactManager | null): void {
+		const previous = this.#adoptedArtifactManager;
+		if (previous === manager && this.#adoptedArtifactManagerOrigin === releaseHandle) return;
+		if (previous && previous !== manager) this.#unregisterArtifactManagerOwner(previous);
+		this.#adoptedArtifactManager = manager;
+		this.#adoptedArtifactManagerOrigin = releaseHandle;
+		this.#artifactOwnerToken = Symbol("session-artifact-owner");
+		this.#registerArtifactManagerOwner(manager);
+	}
+
+	/** @internal Logical artifact authority survives relocation, not adoption or release. */
+	getArtifactOwnerToken(): symbol {
+		return this.#artifactOwnerToken;
+	}
+
 	/**
 	 * Adopt an externally-owned ArtifactManager. Used by subagents to share
 	 * the parent session's artifact directory and ID counter.
@@ -23448,15 +24276,17 @@ export class SessionManager {
 	adoptArtifactManager(manager: ArtifactManager, parent?: ArtifactManager): void {
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
 		this.#assertArtifactOpen();
-		if (this.#adoptedArtifactManager !== manager) this.#artifactLifecycle = Symbol("artifact-adoption");
-		this.#adoptedArtifactManager = manager;
+		this.#assertArtifactAdoptionMoveAllowed();
 		if (parent) this.#stagedArtifactOwner ??= { parent, attempt: manager };
+		if (this.#adoptedArtifactManager !== manager) this.#artifactLifecycle = Symbol("artifact-adoption");
+		this.#replaceAdoptedArtifactManager(manager);
 	}
 
 	/** Release only the matching externally adopted manager. */
 	releaseArtifactManager(manager: ArtifactManager): void {
-		if (this.#adoptedArtifactManager === manager) {
-			this.#adoptedArtifactManager = null;
+		if (this.#adoptedArtifactManager === manager || this.#adoptedArtifactManagerOrigin === manager) {
+			this.#assertArtifactAdoptionMoveAllowed();
+			this.#replaceAdoptedArtifactManager(null);
 			this.#artifactLifecycle = Symbol("artifact-release");
 		}
 	}
@@ -23467,9 +24297,219 @@ export class SessionManager {
 		if (this.#adoptedArtifactManager) this.releaseArtifactManager(this.#adoptedArtifactManager);
 	}
 
+	#adoptedArtifactMoveProofError(): never {
+		throw new Error("Cannot prove the adopted artifact store relocation for this session move.");
+	}
+
+	#adoptedArtifactMovePathEntersRoot(target: string, canonicalRoot: string): boolean {
+		const { root } = path.parse(target);
+		let current = root;
+		for (const part of target.slice(root.length).split(path.sep).filter(Boolean)) {
+			current = path.join(current, part);
+			let canonical: string;
+			try {
+				canonical = fs.realpathSync(current);
+			} catch (error) {
+				if (isEnoent(error)) break;
+				throw error;
+			}
+			if (pathContainsPath(canonicalRoot, canonical)) return true;
+		}
+		return false;
+	}
+
+	/**
+	 * Prove before publication that an adopted store can follow this move. A
+	 * lexically nested path is not authority: the moved root, physical directory
+	 * layout, symlink safety and manager binding must all agree, or the move is
+	 * refused. External stores that do not overlap the moved artifact tree stay
+	 * untouched; their owning Task transcript is fenced independently.
+	 */
+	async #prepareAdoptedArtifactManagerMove(
+		previousSessionFile: string | undefined,
+		nextSessionFile: string | undefined,
+		nextDestination: SessionDestination,
+	): Promise<AdoptedArtifactManagerMoveRelocation | undefined> {
+		const adopted = this.#adoptedArtifactManager;
+		if (!adopted) return undefined;
+		if (!previousSessionFile || !nextSessionFile || lexicalPathLocationsEqual(previousSessionFile, nextSessionFile))
+			return undefined;
+		const oldArtifactDir = path.resolve(previousSessionFile.slice(0, -6));
+		const newArtifactDir = path.resolve(nextSessionFile.slice(0, -6));
+		if (lexicalPathLocationsEqual(oldArtifactDir, newArtifactDir)) return undefined;
+		const adoptedDir = path.resolve(adopted.dir);
+		// Containment is a physical path property: an adopted store reached through an
+		// ancestor alias is inside the moved tree even when its lexical path is not.
+		// Lexical nesting stays case-exact so a case-only sibling on a case-sensitive
+		// Windows volume is not mistaken for the moved tree, while canonical spelling
+		// resolves aliases on case-insensitive volumes.
+		const lexicalRelative = lexicalPathContainmentRelative(oldArtifactDir, adoptedDir);
+		const lexicalContains = lexicalRelative !== null;
+		const lexicalContainedBy = lexicalPathContainmentRelative(adoptedDir, oldArtifactDir) !== null;
+		const canonicalRoot = canonicalizeThroughExistingAncestor(oldArtifactDir);
+		const canonicalAdopted = canonicalizeThroughExistingAncestor(adoptedDir);
+		const physicalRelative = pathContainmentRelative(canonicalRoot, canonicalAdopted);
+		const physicalContains = physicalRelative !== null;
+		const physicalContainedBy = pathContainsPath(canonicalAdopted, canonicalRoot);
+		if (physicalContainedBy && !physicalContains) this.#adoptedArtifactMoveProofError();
+		if (!physicalContains) {
+			if (
+				lexicalContains ||
+				lexicalContainedBy ||
+				this.#adoptedArtifactMovePathEntersRoot(adoptedDir, canonicalRoot)
+			) {
+				this.#adoptedArtifactMoveProofError();
+			}
+			if (this.#adoptedArtifactManager !== adopted) {
+				throw new Error("Adopted artifact authority changed during move validation.");
+			}
+			return undefined;
+		}
+		if (this.#stagedTranscriptAdoption || this.#stagedAuthorityRevoked() || !this.persist) {
+			this.#adoptedArtifactMoveProofError();
+		}
+		if (adopted.getAttemptId() !== undefined) this.#adoptedArtifactMoveProofError();
+		const managedRoot = adopted.getManagedRootAuthority();
+		const managedStore = adopted.getManagedStore();
+		if (managedRoot !== undefined && managedStore === undefined) {
+			this.#adoptedArtifactMoveProofError();
+		}
+		if (managedStore !== undefined && nextDestination.kind !== "managed") {
+			this.#adoptedArtifactMoveProofError();
+		}
+		if (managedRoot !== undefined) {
+			const adoptedRoot = managedRoot;
+			const sameRoot = (expected: ManagedDirectoryRoot): boolean =>
+				expected.canonicalPath === adoptedRoot.canonicalPath &&
+				expected.dev === adoptedRoot.dev &&
+				expected.ino === adoptedRoot.ino;
+			if (
+				(this.destination.kind === "managed" && !sameRoot(this.destination.securityContext.rootAuthority)) ||
+				(nextDestination.kind === "managed" && !sameRoot(nextDestination.securityContext.rootAuthority))
+			)
+				this.#adoptedArtifactMoveProofError();
+		}
+
+		const isMissing = (error: unknown): boolean => (error as NodeJS.ErrnoException)?.code === "ENOENT";
+		let rootStat: fs.Stats | undefined;
+		let adoptedStat: fs.Stats | undefined;
+		try {
+			rootStat = await fs.promises.lstat(oldArtifactDir);
+		} catch (error) {
+			if (!isMissing(error)) throw error;
+		}
+		try {
+			adoptedStat = await fs.promises.lstat(adoptedDir);
+		} catch (error) {
+			if (!isMissing(error)) throw error;
+		}
+		if (rootStat && (rootStat.isSymbolicLink() || !rootStat.isDirectory())) this.#adoptedArtifactMoveProofError();
+		if (adoptedStat && (adoptedStat.isSymbolicLink() || !adoptedStat.isDirectory()))
+			this.#adoptedArtifactMoveProofError();
+		if (!rootStat && adoptedStat) this.#adoptedArtifactMoveProofError();
+		let relativePath: string;
+		if (lexicalContains) {
+			if (!lexicalPathLocationsEqual(path.resolve(canonicalAdopted), path.resolve(canonicalRoot, lexicalRelative))) {
+				this.#adoptedArtifactMoveProofError();
+			}
+			relativePath = lexicalRelative;
+		} else {
+			if (physicalRelative === null) this.#adoptedArtifactMoveProofError();
+			relativePath = physicalRelative;
+		}
+		if (relativePath === ".." || relativePath.startsWith(`..${path.sep}`) || path.isAbsolute(relativePath)) {
+			this.#adoptedArtifactMoveProofError();
+		}
+		if (!adoptedStat && relativePath) {
+			let cursor = lexicalContains ? oldArtifactDir : canonicalRoot;
+			for (const part of relativePath.split(path.sep)) {
+				cursor = path.join(cursor, part);
+				let componentStat: fs.Stats;
+				try {
+					componentStat = await fs.promises.lstat(cursor);
+				} catch (error) {
+					if (isMissing(error)) break;
+					throw error;
+				}
+				if (componentStat.isSymbolicLink() || !componentStat.isDirectory()) {
+					this.#adoptedArtifactMoveProofError();
+				}
+			}
+		}
+		if (this.#adoptedArtifactManager !== adopted) {
+			throw new Error("Adopted artifact authority changed during move validation.");
+		}
+		return { previousManager: adopted, relativePath, sourceArtifactDir: canonicalRoot };
+	}
+
+	#installAdoptedArtifactManagerRelocation(
+		relocation: AdoptedArtifactManagerMoveRelocation,
+		nextDestination: SessionDestination,
+		newSessionDir: string,
+		newArtifactDir: string,
+	): void {
+		if (this.#adoptedArtifactManager !== relocation.previousManager) {
+			throw new Error("Adopted artifact authority changed during move validation.");
+		}
+		const newAdoptedDir = relocation.relativePath
+			? path.join(newArtifactDir, relocation.relativePath)
+			: newArtifactDir;
+		let nextManager: ArtifactManager;
+		if (nextDestination.kind === "managed") {
+			const store = managedStoreFromContext(nextDestination.securityContext, newSessionDir);
+			const relative = lexicalPathContainmentRelative(newSessionDir, newAdoptedDir);
+			if (!relative) {
+				throw new Error("Adopted artifact manager relocation escaped the destination session.");
+			}
+			nextManager = new ArtifactManager(store.deriveSubtree(relative.split(path.sep).join("/")));
+		} else {
+			nextManager = new ArtifactManager(newAdoptedDir);
+		}
+		this.#unregisterArtifactManagerOwner(this.#adoptedArtifactManager);
+		this.#adoptedArtifactManager = nextManager;
+		this.#registerArtifactManagerOwner(nextManager);
+		relocation.nextManager = nextManager;
+	}
+
+	#restoreAdoptedArtifactManagerForMove(
+		relocation: AdoptedArtifactManagerMoveRelocation,
+		sourceManagedStore?: ManagedSessionDescendantStore,
+		artifactsRekeyed = false,
+	): void {
+		const nextManager = relocation.nextManager;
+		const installed = nextManager !== undefined && this.#adoptedArtifactManager === nextManager;
+		const activePrevious = this.#adoptedArtifactManager === relocation.previousManager;
+		if (!installed && !(artifactsRekeyed && activePrevious)) return;
+		let restored = relocation.previousManager;
+		if ((installed || artifactsRekeyed) && relocation.previousManager.getManagedStore() && sourceManagedStore) {
+			// A managed rollback copies the tree back into a recreated directory, so the
+			// previous manager's retained inode is stale. Rebind the active authority to
+			// the restored source while preserving the original host release handle.
+			const restoredArtifactDir = relocation.relativePath
+				? path.join(relocation.sourceArtifactDir, relocation.relativePath)
+				: relocation.sourceArtifactDir;
+			const relative = lexicalPathContainmentRelative(sourceManagedStore.dir, restoredArtifactDir);
+			if (!relative) {
+				throw new Error("Restored adopted artifact store escaped the source session.");
+			}
+			restored = new ArtifactManager(sourceManagedStore.deriveSubtree(relative.split(path.sep).join("/")));
+			this.#artifactManager = null;
+			this.#artifactManagerSessionFile = null;
+		}
+		this.#unregisterArtifactManagerOwner(this.#adoptedArtifactManager);
+		this.#adoptedArtifactManager = restored;
+		this.#registerArtifactManagerOwner(restored);
+		if (installed) nextManager?.getManagedStore()?.close();
+	}
 	/** Prove manager authority by exact object identity, never by pathname shape. */
 	isArtifactManagerAuthorized(manager: ArtifactManager): boolean {
-		if (this.#artifactClosing || this.#strictClosePending || this.#stagedAuthorityRevoked()) return false;
+		if (
+			this.#artifactClosing ||
+			this.#strictClosePending ||
+			this.#stagedAuthorityRevoked() ||
+			this.#stagedTranscriptAdoption
+		)
+			return false;
 		if (this.#adoptedArtifactManager) return manager === this.#adoptedArtifactManager;
 		if (this.#sessionFile)
 			return manager === this.#artifactManager && this.#artifactManagerSessionFile === this.#sessionFile;
@@ -23477,6 +24517,9 @@ export class SessionManager {
 	}
 
 	#syncArtifactLifecycle(): symbol {
+		// A staged lazy adoption changes the path before its identity commits; do not
+		// rotate the predecessor lifecycle until the adoption commits or rolls back.
+		if (this.#stagedTranscriptAdoption) return this.#artifactLifecycle;
 		if (
 			this.#artifactLifecycleSessionId !== this.#sessionId ||
 			this.#artifactLifecycleSessionFile !== this.#sessionFile
@@ -23490,6 +24533,8 @@ export class SessionManager {
 
 	#assertArtifactOpen(): void {
 		this.#assertStagedWritable();
+		if (this.#stagedTranscriptAdoption)
+			throw new Error("Session artifact publication is unavailable during staged transcript adoption.");
 		if (this.#artifactClosing || this.#strictClosePending) throw new Error("Session manager is closing.");
 	}
 
@@ -23497,6 +24542,7 @@ export class SessionManager {
 		if (!this.#artifactClosing) {
 			this.#artifactClosing = true;
 			this.#artifactLifecycle = Symbol("session-artifact-close");
+			this.#artifactOwnerToken = Symbol("session-artifact-owner");
 		}
 	}
 
@@ -23542,8 +24588,16 @@ export class SessionManager {
 	}
 
 	#currentArtifactManager(): ArtifactManager | null {
-		if (this.#artifactClosing || this.#strictClosePending || this.#stagedAuthorityRevoked()) return null;
-		return this.#getOrCreateArtifactManager() ?? this.#ephemeralArtifactManager;
+		if (
+			this.#artifactClosing ||
+			this.#strictClosePending ||
+			this.#stagedAuthorityRevoked() ||
+			this.#stagedTranscriptAdoption
+		)
+			return null;
+		const manager = this.#getOrCreateArtifactManager() ?? this.#ephemeralArtifactManager;
+		this.#registerArtifactManagerOwner(manager);
+		return manager;
 	}
 
 	/** Linearizably establish this session's persistent or ephemeral artifact manager. */
@@ -23555,6 +24609,7 @@ export class SessionManager {
 		const sessionId = this.#sessionId;
 		const sessionFile = this.#sessionFile;
 		const manager = this.#getOrCreateArtifactManager() ?? (await this.#ensureEphemeralArtifactManager());
+		this.#registerArtifactManagerOwner(manager);
 		if (manager) this.#assertArtifactContinuation(token, sessionId, sessionFile, manager);
 		return manager;
 	}
@@ -23566,18 +24621,24 @@ export class SessionManager {
 	#getOrCreateArtifactManager(): ArtifactManager | null {
 		this.#assertArtifactOpen();
 		this.#syncArtifactLifecycle();
-		if (this.#adoptedArtifactManager) return this.#adoptedArtifactManager;
+		if (this.#adoptedArtifactManager) {
+			this.#registerArtifactManagerOwner(this.#adoptedArtifactManager);
+			return this.#adoptedArtifactManager;
+		}
 		const sessionFile = this.#sessionFile;
 		if (!sessionFile) {
+			if (this.#artifactManager) this.#unregisterArtifactManagerOwner(this.#artifactManager);
 			this.#artifactManager = null;
 			this.#artifactManagerSessionFile = null;
 			return null;
 		}
 
 		if (this.#artifactManager && this.#artifactManagerSessionFile === sessionFile) {
+			this.#registerArtifactManagerOwner(this.#artifactManager);
 			return this.#artifactManager;
 		}
 
+		if (this.#artifactManager) this.#unregisterArtifactManagerOwner(this.#artifactManager);
 		const artifactDir = sessionFile.slice(0, -6);
 		let artifactStorage: string | ManagedSessionDescendantStore = artifactDir;
 		if (this.destination.kind === "managed") {
@@ -23586,6 +24647,7 @@ export class SessionManager {
 		const manager = new ArtifactManager(artifactStorage);
 		this.#artifactManager = manager;
 		this.#artifactManagerSessionFile = sessionFile;
+		this.#registerArtifactManagerOwner(manager);
 		return manager;
 	}
 
@@ -23599,16 +24661,23 @@ export class SessionManager {
 	 */
 	async allocateArtifactPath(toolType: string): Promise<{ id?: string; path?: string }> {
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
-		const manager = this.#getOrCreateArtifactManager();
-		if (!manager || manager.getManagedRootAuthority() || manager.getAttemptId() !== undefined) return {};
-		const token = this.#syncArtifactLifecycle();
-		const sessionId = this.#sessionId;
-		const sessionFile = this.#sessionFile;
-		const allocation = await manager.allocatePath(toolType);
-		// A reservation is not a grant to a caller whose session changed during
-		// initialization. No writable pathname escapes before the final fence.
-		this.#assertArtifactContinuation(token, sessionId, sessionFile, manager);
-		return allocation;
+		const publicationOwner = this.#captureArtifactPublicationOwner();
+		const leavePublication = await this.#enterArtifactPublication();
+		try {
+			this.#assertArtifactPublicationOwner(publicationOwner);
+			const manager = this.#getOrCreateArtifactManager();
+			if (!manager || manager.getManagedRootAuthority() || manager.getAttemptId() !== undefined) return {};
+			const token = this.#syncArtifactLifecycle();
+			const sessionId = this.#sessionId;
+			const sessionFile = this.#sessionFile;
+			const allocation = await manager.allocatePath(toolType);
+			// A reservation is not a grant to a caller whose session changed during
+			// initialization. No writable pathname escapes before the final fence.
+			this.#assertArtifactContinuation(token, sessionId, sessionFile, manager);
+			return allocation;
+		} finally {
+			leavePublication();
+		}
 	}
 
 	/**
@@ -23619,6 +24688,17 @@ export class SessionManager {
 	 */
 	async saveArtifact(content: string, toolType: string): Promise<string | undefined> {
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
+		const publicationOwner = this.#captureArtifactPublicationOwner();
+		const leavePublication = await this.#enterArtifactPublication();
+		try {
+			this.#assertArtifactPublicationOwner(publicationOwner);
+			return await this.#saveArtifactAdmitted(content, toolType);
+		} finally {
+			leavePublication();
+		}
+	}
+
+	async #saveArtifactAdmitted(content: string, toolType: string): Promise<string | undefined> {
 		this.#assertArtifactOpen();
 		if (!/^[a-zA-Z0-9_-]+$/.test(toolType)) throw new Error("Unsafe artifact tool type");
 		const token = this.#syncArtifactLifecycle();
@@ -23639,26 +24719,76 @@ export class SessionManager {
 		return id;
 	}
 
+	#captureArtifactPublicationOwner(): SessionArtifactPublicationOwner {
+		return {
+			lifecycle: this.#syncArtifactLifecycle(),
+			sessionId: this.#sessionId,
+			sessionFile: this.#sessionFile,
+			moveEpoch: this.#movePublicationEpoch,
+			identityGeneration: this.getSessionIdentityGeneration(),
+			ownerToken: this.#artifactOwnerToken,
+		};
+	}
+
+	#assertArtifactPublicationOwner(captured: SessionArtifactPublicationOwner, manager?: ArtifactManager | null): void {
+		this.#assertArtifactOpen();
+		// Publication entered only after an in-flight parent relocation settled; refresh
+		// here makes a verified physical relocation advance this child's move epoch so a
+		// capture from before the parent move continues into the settled destination.
+		this.#refreshManagedTranscriptRelocation();
+		if (
+			captured.moveEpoch !== this.#movePublicationEpoch &&
+			captured.sessionId === this.#sessionId &&
+			captured.identityGeneration === this.getSessionIdentityGeneration() &&
+			captured.ownerToken === this.#artifactOwnerToken
+		)
+			return;
+		if (
+			captured.lifecycle !== this.#syncArtifactLifecycle() ||
+			captured.sessionId !== this.#sessionId ||
+			captured.sessionFile !== this.#sessionFile
+		)
+			throw new Error("Session artifact continuation is no longer authorized.");
+		if (manager)
+			this.#assertArtifactContinuation(captured.lifecycle, captured.sessionId, captured.sessionFile, manager);
+	}
+
 	/** Capture artifact publication authority for one session lifecycle. */
 	captureArtifactPublication(): SessionArtifactPublication {
+		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
 		this.#assertArtifactOpen();
-		const lifecycle = this.#syncArtifactLifecycle();
-		const sessionId = this.#sessionId;
-		const sessionFile = this.#sessionFile;
+		const pendingParentOwner = this.#managedTranscriptRelocationResolver
+			? this.#pendingManagedRelocationOwner(this.#managedTranscriptRelocationParentArtifacts)
+			: undefined;
+		if (this.#managedTranscriptRelocationResolver && !this.#artifactPublicationBarrier && !pendingParentOwner)
+			this.#refreshManagedTranscriptRelocation();
+		const owner = this.#captureArtifactPublicationOwner();
 		const manager = this.#getOrCreateArtifactManager() ?? this.#ephemeralArtifactManager;
-		if (manager) this.#assertArtifactContinuation(lifecycle, sessionId, sessionFile, manager);
+		if (manager && !this.#artifactPublicationBarrier && !pendingParentOwner)
+			this.#assertArtifactContinuation(owner.lifecycle, owner.sessionId, owner.sessionFile, manager);
 
-		return async (content, toolType) => {
-			this.#assertArtifactOpen();
-			if (
-				lifecycle !== this.#syncArtifactLifecycle() ||
-				sessionId !== this.#sessionId ||
-				sessionFile !== this.#sessionFile
-			)
-				throw new Error("Session artifact continuation is no longer authorized.");
-			if (manager) this.#assertArtifactContinuation(lifecycle, sessionId, sessionFile, manager);
-			return this.saveArtifact(content, toolType);
+		const publication: SessionArtifactPublication = async (content, toolType) => {
+			if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
+			const leavePublication = await this.#enterArtifactPublication();
+			try {
+				this.#assertArtifactPublicationOwner(owner, manager);
+				return await this.#saveArtifactAdmitted(content, toolType);
+			} finally {
+				leavePublication();
+			}
 		};
+		publication.awaitMoveSettlement = () => this.#awaitMovePublicationSettlement();
+		publication.withPublication = async <T>(operation: () => Promise<T>): Promise<T> => {
+			if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
+			const leavePublication = await this.#enterArtifactPublication();
+			try {
+				this.#assertArtifactPublicationOwner(owner, manager);
+				return await operation();
+			} finally {
+				leavePublication();
+			}
+		};
+		return publication;
 	}
 
 	#captureEvictedRead(handle: unknown, token = this.#syncArtifactLifecycle()) {
@@ -23842,14 +24972,55 @@ export class SessionManager {
 		return manager;
 	}
 
-	/** Unbind the active ephemeral root only after a successor transition commits. */
-	#retireEphemeralArtifacts(): void {
+	/** @internal Detach a memory store across reversible handoff.
+	 * The provisional successor must neither see nor retire the predecessor's files.
+	 * Record an empty predecessor as well so rollback retires the successor's first save. */
+	stageEphemeralArtifactsForHandoff(): { restore: () => void; dispose: () => void } | undefined {
+		const manager = this.#ephemeralArtifactManager;
 		const dir = this.#ephemeralArtifactDir;
 		const init = this.#ephemeralArtifactInit;
-		if (!dir && !init) return;
+		if (this.#sessionFile !== undefined && (!manager || !dir || !init)) return undefined;
+		const id = this.#sessionId;
+		const file = this.#sessionFile;
 		this.#ephemeralArtifactManager = null;
 		this.#ephemeralArtifactDir = null;
 		this.#ephemeralArtifactInit = null;
+		let pending = true;
+		return {
+			restore: () => {
+				if (!pending || this.#sessionId !== id || this.#sessionFile !== file) return;
+				this.#assertArtifactOpen();
+				this.#retireEphemeralArtifacts();
+				this.#ephemeralArtifactManager = manager;
+				this.#ephemeralArtifactDir = dir;
+				// A lazy first save that had not installed its manager yet was never
+				// exposed; do not revive its discarded init promise on rollback, but
+				// retain cleanup responsibility for the directory it created.
+				this.#ephemeralArtifactInit = manager ? init : null;
+				if (!manager && (dir || init)) this.#queueEphemeralCleanup(dir, init);
+				pending = false;
+			},
+			dispose: () => {
+				if (pending && (manager || dir || init)) this.#queueEphemeralCleanup(dir, init);
+				pending = false;
+			},
+		};
+	}
+
+	/** Unbind the active ephemeral root only after a successor transition commits. */
+	#retireEphemeralArtifacts(): void {
+		const manager = this.#ephemeralArtifactManager;
+		const dir = this.#ephemeralArtifactDir;
+		const init = this.#ephemeralArtifactInit;
+		if (!dir && !init) return;
+		if (manager) this.#unregisterArtifactManagerOwner(manager);
+		this.#ephemeralArtifactManager = null;
+		this.#ephemeralArtifactDir = null;
+		this.#ephemeralArtifactInit = null;
+		this.#queueEphemeralCleanup(dir, init);
+	}
+
+	#queueEphemeralCleanup(dir: string | null, init: Promise<ArtifactManager | null> | null): void {
 		const cleanup = (async () => {
 			const initialized = await init;
 			const cleanupDir = dir ?? initialized?.dir;
@@ -23895,6 +25066,7 @@ export class SessionManager {
 	 * session is not persisted.
 	 */
 	async saveDraft(text: string): Promise<void> {
+		this.#assertTranscriptPublicationWritable();
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
 		if (this.destination.kind === "managed") {
 			if (text.length === 0) {
@@ -23959,6 +25131,7 @@ export class SessionManager {
 	 * sidecar so a subsequent resume does not re-restore the same text.
 	 */
 	async consumeDraft(): Promise<string | null> {
+		this.#assertTranscriptPublicationWritable();
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
 		if (this.destination.kind === "managed") {
 			const draft = await this.#getManagedDraftStore()?.consume("draft.txt");
@@ -24306,6 +25479,7 @@ export class SessionManager {
 	 */
 	#assertRecoveryHydrationWritable(): void {
 		this.#assertStagedWritable();
+		this.#assertTranscriptPublicationWritable();
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
 		if (this.#recoveryHydrationContext) throw new Error("recovery_hydration_not_promoted");
 		if (this.#strictClosePending) throw new Error("Session manager is closing.");
@@ -24422,7 +25596,7 @@ export class SessionManager {
 			restoreOnFailure?: boolean;
 		},
 	): Promise<void> {
-		SessionManagerTestHooks.beforeHeaderPatch?.(patch);
+		await SessionManagerTestHooks.beforeHeaderPatch?.(patch);
 		if (options?.allowStrictClose) {
 			if (this.#recoveryHydrationContext) throw new Error("recovery_hydration_not_promoted");
 		} else this.#assertRecoveryHydrationWritable();
@@ -29052,7 +30226,7 @@ export class SessionManager {
 		};
 		const parentArtifacts =
 			artifactParent ?? new ArtifactManager(finalPath.endsWith(".jsonl") ? finalPath.slice(0, -6) : finalPath);
-		return manager.#initializeStagedSession(parentArtifacts);
+		return manager.#initializeStagedSession(parentArtifacts, false);
 	}
 
 	/** Managed-authority variant of {@link openStaged}; also requires FileSessionStorage. */
@@ -29065,6 +30239,8 @@ export class SessionManager {
 		filesystemScope?: FilesystemScope,
 		cwd: string = getProjectDir(),
 		artifactParent?: ArtifactManager,
+		parentArtifactsResolver?: () => ArtifactManager,
+		parentPublicationHeld = false,
 	): Promise<SessionManager> {
 		assertStagedSessionInputs(attemptId, storage);
 
@@ -29104,10 +30280,11 @@ export class SessionManager {
 			committed: false,
 			discarded: false,
 		};
-		return manager.#initializeStagedSession(artifactParent ?? new ArtifactManager(store));
+		manager.#stagedParentArtifactsResolver = parentArtifactsResolver;
+		return manager.#initializeStagedSession(artifactParent ?? new ArtifactManager(store), parentPublicationHeld);
 	}
 
-	async #initializeStagedSession(parent: ArtifactManager): Promise<SessionManager> {
+	async #initializeStagedSession(parent: ArtifactManager, parentPublicationHeld: boolean): Promise<SessionManager> {
 		const staged = this.#stagedPublication!;
 		const assertTranscriptAbsent = (): void => {
 			staged.managedParentStore?.assertBound();
@@ -29115,33 +30292,39 @@ export class SessionManager {
 			if (fs.lstatSync(staged.stagedSessionFile, { throwIfNoEntry: false }))
 				throw new Error("Staged session attempt already exists");
 		};
-		staged.managedParentStore?.assertBound();
-		staged.managedStagingStore?.assertBound();
-		const profile = this.#residentCacheProfileAgentDir();
-		recoverStagedTranscriptRetirements(profile, path.dirname(staged.finalSessionFile));
-		recoverStagedTranscriptRetirements(profile, path.dirname(staged.stagedSessionFile));
-		assertTranscriptAbsent();
-		const attempt = await parent.createAttemptStaging(staged.attemptId);
+		if (staged.managedParentStore) await this.#acquireStagedParentMoveLease(parent, !parentPublicationHeld);
 		try {
-			// Issuance reserves only the artifact root. A transcript that appeared while
-			// waiting belongs to another writer and must never enter discardStaged.
-			assertTranscriptAbsent();
-			await this.#initializeFreshTranscriptAt(staged.stagedSessionFile, true);
-			this.adoptArtifactManager(attempt, parent);
 			staged.managedParentStore?.assertBound();
-			return this;
-		} catch (error) {
+			staged.managedStagingStore?.assertBound();
+			const profile = this.#residentCacheProfileAgentDir();
+			recoverStagedTranscriptRetirements(profile, path.dirname(staged.finalSessionFile));
+			recoverStagedTranscriptRetirements(profile, path.dirname(staged.stagedSessionFile));
+			assertTranscriptAbsent();
+			const attempt = await parent.createAttemptStaging(staged.attemptId);
 			try {
-				// No successful handoff: never infer authority to delete a transcript
-				// from the fact that initialization started, even on a late error.
-				await attempt.discardAttemptStaging();
-			} catch (cleanupError) {
-				if (isAuthorizedPendingCleanup(toError(cleanupError))) throw error;
-				throw new AggregateError(
-					[toError(error), toError(cleanupError)],
-					"Staged session open and cleanup both failed.",
-				);
+				// Issuance reserves only the artifact root. A transcript that appeared while
+				// waiting belongs to another writer and must never enter discardStaged.
+				assertTranscriptAbsent();
+				await this.#initializeFreshTranscriptAt(staged.stagedSessionFile, true);
+				this.adoptArtifactManager(attempt, parent);
+				staged.managedParentStore?.assertBound();
+				return this;
+			} catch (error) {
+				try {
+					// No successful handoff: never infer authority to delete a transcript
+					// from the fact that initialization started, even on a late error.
+					await attempt.discardAttemptStaging();
+				} catch (cleanupError) {
+					if (isAuthorizedPendingCleanup(toError(cleanupError))) throw error;
+					throw new AggregateError(
+						[toError(error), toError(cleanupError)],
+						"Staged session open and cleanup both failed.",
+					);
+				}
+				throw error;
 			}
+		} catch (error) {
+			this.#releaseStagedParentMoveLease();
 			throw error;
 		}
 	}
@@ -29207,15 +30390,19 @@ export class SessionManager {
 		let artifactsPublished = false;
 		let publication: "not_committed" | "unknown" | "published" = "not_committed";
 		try {
+			this.#assertStagedParentAuthority(parentArtifacts);
 			await parentArtifacts.commitAttemptStaging(stagedManager, staged.attemptId, {
 				beforePublish: async idMap => {
+					this.#assertStagedParentAuthority(parentArtifacts);
 					await this.remapStagedArtifactReferences(idMap);
+					this.#assertStagedParentAuthority(parentArtifacts);
 					staged.stagingSealed = true;
 				},
 			});
 			// Empty attempts skip beforePublish. Never write the staging name once the move can start.
 			staged.stagingSealed = true;
 			artifactsPublished = true;
+			this.#assertStagedParentAuthority(parentArtifacts);
 			const source = this.#captureIssuedTranscript();
 			if (!source) throw new Error("staged_session_missing");
 			staged.moveSource = source;
@@ -29255,6 +30442,7 @@ export class SessionManager {
 				: captureManagedFileNoFollow(staged.finalSessionFile);
 			if (!managedFileSnapshotEquals(current, staged.publishedFinalSnapshot))
 				throw new Error("staged_session_identity_changed");
+			this.#assertStagedParentAuthority(parentArtifacts);
 			if (staged.managedParentStore) this.#managedPersistExpectedIdentity = staged.publishedFinalSnapshot.identity;
 			this.sessionDir = path.dirname(staged.finalSessionFile);
 			this.destination = staged.finalDestination;
@@ -29264,10 +30452,15 @@ export class SessionManager {
 			this.#sessionFile = staged.finalSessionFile;
 			this.#artifactManager = parentArtifacts;
 			this.#artifactManagerSessionFile = staged.finalSessionFile;
-			this.#adoptedArtifactManager = parentArtifacts;
+			this.#replaceAdoptedArtifactManager(parentArtifacts);
 			this.#stagedCommitArtifacts = { parent: parentArtifacts, attempt: stagedManager };
 			staged.committed = true;
 			if (!staged.deferArtifactFinalize) {
+				try {
+					this.#installPromotedStagedRelocationResolver(parentArtifacts);
+				} finally {
+					this.#releaseStagedParentMoveLease();
+				}
 				writeTerminalBreadcrumb(this.cwd, staged.finalSessionFile);
 				parentArtifacts.finalizeLastAttemptCommit(stagedManager);
 			}
@@ -29310,8 +30503,30 @@ export class SessionManager {
 			}
 			if (cleanupErrors.length > 0)
 				throw new AggregateError([toError(error), ...cleanupErrors], "Staged publication and cleanup both failed.");
+			this.#clearManagedTranscriptRelocationResolver();
+			this.#stagedParentArtifactsResolver = undefined;
+			this.#releaseStagedParentMoveLease();
 			throw error;
 		}
+	}
+
+	#assertStagedParentAuthority(parentArtifacts: ArtifactManager): void {
+		const resolver = this.#stagedParentArtifactsResolver;
+		if (resolver && resolver() !== parentArtifacts)
+			throw new Error("managed_transcript_relocation_parent_authority_unavailable");
+		parentArtifacts.assertManagedBinding();
+	}
+
+	/** Validate the promoted parent authority before exposing child start visibility. */
+	assertStagedCommitAuthority(): void {
+		const staged = this.#stagedPublication;
+		if (!staged?.committed || staged.preservedUnproven || !staged.deferArtifactFinalize) return;
+		const artifacts = this.#stagedCommitArtifacts;
+		if (!artifacts) throw new Error("Staged session artifact root does not match the staged attempt.");
+		const resolver = this.#stagedParentArtifactsResolver;
+		if ((resolver && resolver() !== artifacts.parent) || this.#adoptedArtifactManager !== artifacts.parent)
+			throw new Error("managed_transcript_relocation_parent_authority_unavailable");
+		artifacts.parent.assertManagedBinding();
 	}
 
 	#stagedAuthorityRevoked(): boolean {
@@ -29325,6 +30540,7 @@ export class SessionManager {
 	}
 
 	#assertStagedWritable(): void {
+		if (this.#moveRecoveryRequired) throw new Error("session_move_recovery_required");
 		if (this.#stagedAuthorityRevoked()) throw new Error("staged_session_write_refused");
 	}
 
@@ -29333,9 +30549,14 @@ export class SessionManager {
 		const staged = this.#stagedPublication;
 		if (!staged?.committed || staged.preservedUnproven || !staged.deferArtifactFinalize) return;
 		const artifacts = this.#stagedCommitArtifacts;
+		try {
+			this.#installPromotedStagedRelocationResolver(artifacts?.parent);
+		} finally {
+			this.#releaseStagedParentMoveLease();
+		}
+		writeTerminalBreadcrumb(this.cwd, staged.finalSessionFile);
 		if (artifacts) artifacts.parent.finalizeLastAttemptCommit(artifacts.attempt);
 		staged.deferArtifactFinalize = false;
-		writeTerminalBreadcrumb(this.cwd, staged.finalSessionFile);
 	}
 
 	/** Only the recorded generation can authorize withdrawal and subsequent artifact rollback. */
@@ -29378,6 +30599,9 @@ export class SessionManager {
 		if (artifacts) await artifacts.parent.rollbackLastAttemptCommit(artifacts.attempt);
 		staged.committed = false;
 		staged.discarded = true;
+		this.#clearManagedTranscriptRelocationResolver();
+		this.#stagedParentArtifactsResolver = undefined;
+		this.#releaseStagedParentMoveLease();
 	}
 
 	/** Refresh the owned final snapshot after post-fence session metadata is appended. */
@@ -29495,6 +30719,8 @@ export class SessionManager {
 		}
 		if (cleanupErrors.length > 0) throw new AggregateError(cleanupErrors, "Staged session cleanup failed.");
 		staged.discarded = true;
+		this.#stagedParentArtifactsResolver = undefined;
+		this.#releaseStagedParentMoveLease();
 	}
 	#removeIssuedTranscript(): void {
 		const current = this.#captureIssuedTranscript();

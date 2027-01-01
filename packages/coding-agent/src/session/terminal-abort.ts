@@ -405,6 +405,29 @@ export function migrateOwnedAttemptSaturationsForEndpoint(
 	}
 }
 
+/** A provider-keyed cwd move changes only the routing prefix. Keep the exact
+ * registration objects held by enqueued completions and monitor notifications.
+ * The caller owns both endpoints for this synchronous handoff. */
+export function relocateOwnedEndpoint(previous: string, next: string): void {
+	if (previous === next) return;
+	const from = `${previous}\u0000`;
+	function moveKeys<T>(map: Map<string, T>, binding: (value: T) => { endpointId?: string }, marks?: Set<string>) {
+		for (const [key, value] of map) {
+			if (!key.startsWith(from)) continue;
+			const replacement = next + key.slice(previous.length);
+			binding(value).endpointId = next;
+			map.delete(key);
+			map.set(replacement, value);
+			if (marks?.delete(key)) marks.add(replacement);
+		}
+	}
+	moveKeys(ownedRegistrations, key => key, retentionBacklog);
+	moveKeys(retainedOwnershipTuples, key => key);
+	moveKeys(lineageByToolCall, binding => binding, settledToolCallLineages);
+	moveKeys(incompleteToolCallWindows, window => window.binding);
+	migrateOwnedAttemptSaturationsForEndpoint(previous, next);
+}
+
 /** Exact (jobId, jobGeneration) lookup for completion-origin classification. */
 export function lookupOwnedRegistration(
 	jobId: string,

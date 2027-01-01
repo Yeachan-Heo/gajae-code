@@ -693,7 +693,7 @@ export class SdkPreferenceControls {
 
 	async selectProfile(
 		input: SdkSelectProfileInput,
-		options?: { recordSessionScoped?: boolean },
+		options?: { recordSessionScoped?: boolean; projectSourcedDefault?: boolean },
 	): Promise<SdkSelectProfileResult> {
 		const value = record(input);
 		exactKeys(value, ["name", "scope"]);
@@ -726,6 +726,7 @@ export class SdkPreferenceControls {
 					...(options?.recordSessionScoped === undefined
 						? {}
 						: { recordSessionScoped: options.recordSessionScoped }),
+					...(options?.projectSourcedDefault ? { projectSourcedDefault: true } : {}),
 					onBeforeActivation: () => this.#assertIdentity(),
 				});
 				const applied = this.#sameIdentity() && this.#session.getActiveModelProfile() === result.id;
