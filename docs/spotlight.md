@@ -162,11 +162,17 @@ artifact byte cap is rejected rather than saved as an incomplete â€œfull outputâ
 missing secrets file is a valid empty configuration, while any read, parse, or
 validation failure refuses the Spotlight scorer and masked artifact save and
 withholds affected results. Background Bash/managed/monitor/PTY job labels are
-masked before registration and snapshots are redacted before storage or
-delivery; streamed background segments retain multiline-secret overlap, with
-oversized unterminated segments withheld, and PTY owner teardown publishes its
-masked failure synchronously before cancellation. Direct unwrapped foreground PTY
-and master-spawn results use the same completion redaction.
+masked before registration (after redacting the full value and before display
+truncation) and snapshots are redacted before storage or delivery; Monitor
+descriptions/commands and notifications reuse masked values, ACP cumulative
+polls are streamed through cross-poll masked batching, fallback foreground
+preview and awaiting-input frames use masked batchers, streamed background
+segments retain multiline-secret overlap and withhold oversized unterminated
+segments (including newline-prefixed tails and final flushes), and PTY owner
+teardown publishes its masked failure synchronously before cancellation while
+preserving masked retained output even when the agent id is undefined. Direct
+unwrapped foreground PTY and master-spawn results use the same completion
+redaction.
 **Outbound masking applies only when `secrets.enabled` is on**; with it off,
 HTTP scorer output is sent and artifacts are saved as-is. The built-in BM25
 scorer makes no outbound request.

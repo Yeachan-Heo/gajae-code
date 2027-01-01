@@ -65,7 +65,6 @@ import {
 	ORIGINAL_ARTIFACT_UNAVAILABLE,
 	OutputSink,
 	type OutputSummary,
-	streamTailUpdates,
 	TailBuffer,
 	type TerminalArtifactPublisher,
 	type TerminalArtifactPublishResult,
@@ -115,6 +114,7 @@ import { longSleepAdvisory } from "./bash-sleep-advisory";
 import { checkComposerBashPolicy } from "./composer-bash-policy";
 import {
 	bashArtifactSaveFailureNotice,
+	type CompletionTextRedaction,
 	exhaustivePageableTruncationOptions,
 	formatArtifactReference,
 	formatOutputNotice,
@@ -601,6 +601,10 @@ const BACKGROUND_STREAM_MAX_PENDING_CHARS = 64 * 1024;
 const BACKGROUND_STREAM_WITHHELD =
 	"[Output withheld because background output redaction failed or exceeded buffering limits.]";
 
+function truncateBackgroundLabel(label: string, max = 120): string {
+	return label.length > max ? `${label.slice(0, max - 3)}...` : label;
+}
+
 function indexAfterNthNewline(text: string, count: number): number {
 	if (count <= 0) return 0;
 	let seen = 0;
@@ -612,11 +616,12 @@ function indexAfterNthNewline(text: string, count: number): number {
 	return text.length;
 }
 
-function createMaskedStreamBatcher(options: {
+export function createMaskedStreamBatcher(options: {
 	settings: Settings;
 	redaction: BashAdmissionRedaction;
 	emit: (text: string) => void;
-}): { push: (chunk: string) => void; flush: () => Promise<void> } {
+	redact?: (text: string) => Promise<CompletionTextRedaction>;
+}): { push: (chunk: string) => void; flush: () => Promise<void>; idle: () => Promise<void> } {
 	const active =
 		options.redaction.admissionFailed === true ||
 		options.settings.get("secrets.enabled") === true ||
@@ -627,6 +632,7 @@ function createMaskedStreamBatcher(options: {
 				if (chunk) options.emit(chunk);
 			},
 			flush: async () => {},
+			idle: async () => {},
 		};
 	}
 	let holdAll = false;
@@ -643,12 +649,20 @@ function createMaskedStreamBatcher(options: {
 	let pending = "";
 	let withheld = false;
 	let chain = Promise.resolve();
-	const enqueue = (operation: () => Promise<void>): void => {
-		chain = chain.then(operation).catch(error => {
+	const enqueue = (operation: () => Promise<void>): Promise<void> => {
+		const next = chain.then(operation).catch(error => {
 			logger.warn("Background output redaction failed", {
 				error: error instanceof Error ? error.message : String(error),
 			});
 		});
+		chain = next;
+		return next;
+	};
+	const withhold = (message = BACKGROUND_STREAM_WITHHELD): void => {
+		if (withheld) return;
+		withheld = true;
+		pending = "";
+		options.emit(message);
 	};
 	const cutFor = (text: string, final: boolean): number => {
 		if (final) return text.length;
@@ -659,31 +673,37 @@ function createMaskedStreamBatcher(options: {
 	};
 	const processPending = async (final: boolean): Promise<void> => {
 		if (withheld || pending.length === 0) return;
-		const cut = cutFor(pending, final);
-		if (cut <= 0) {
-			if (pending.length > BACKGROUND_STREAM_MAX_PENDING_CHARS) {
-				withheld = true;
-				pending = "";
-				options.emit(BACKGROUND_STREAM_WITHHELD);
-			}
+		if (pending.length > BACKGROUND_STREAM_MAX_PENDING_CHARS) {
+			withhold();
 			return;
 		}
-		const rawPart = pending.slice(0, cut);
-		const redacted = await redactCompletionText(options.settings, pending, options.redaction);
+		const snapshot = pending;
+		const cut = cutFor(snapshot, final);
+		if (cut <= 0) return;
+		const rawPart = snapshot.slice(0, cut);
+		// Detach the raw prefix before awaiting redaction so chunks pushed during
+		// secret-file I/O are never overwritten; they remain after maskedTail.
+		pending = "";
+		const redacted = await (options.redact
+			? options.redact(snapshot)
+			: redactCompletionText(options.settings, snapshot, options.redaction));
+		if (withheld) return;
 		if (!redacted.ok) {
-			withheld = true;
-			pending = "";
-			options.emit(redacted.message);
+			withhold(redacted.message);
 			return;
 		}
 		if (final) {
-			pending = "";
 			if (redacted.text) options.emit(redacted.text);
 			return;
 		}
 		const maskedCut = indexAfterNthNewline(redacted.text, countNewlines(rawPart));
 		const emitPart = redacted.text.slice(0, maskedCut);
-		pending = redacted.text.slice(maskedCut);
+		const maskedTail = redacted.text.slice(maskedCut);
+		pending = maskedTail + pending;
+		if (pending.length > BACKGROUND_STREAM_MAX_PENDING_CHARS) {
+			withhold();
+			return;
+		}
 		if (emitPart) options.emit(emitPart);
 	};
 	return {
@@ -693,20 +713,27 @@ function createMaskedStreamBatcher(options: {
 			if (pending.length > BACKGROUND_STREAM_MAX_PENDING_CHARS && cutFor(pending, false) <= 0) {
 				withheld = true;
 				pending = "";
-				enqueue(async () => {
+				void enqueue(async () => {
 					options.emit(BACKGROUND_STREAM_WITHHELD);
 				});
 				return;
 			}
-			if (cutFor(pending, false) > 0) enqueue(() => processPending(false));
+			if (cutFor(pending, false) > 0) void enqueue(() => processPending(false));
 		},
 		async flush(): Promise<void> {
-			if (!withheld) enqueue(() => processPending(true));
+			while (!withheld) {
+				await enqueue(() => processPending(true));
+				if (withheld) break;
+				await chain;
+				if (pending.length === 0) break;
+			}
+			await chain;
+		},
+		async idle(): Promise<void> {
 			await chain;
 		},
 	};
 }
-
 interface BashAdmissionRedaction {
 	readonly snapshot?: OutboundSecretSnapshot;
 	readonly admissionFailed?: boolean;
@@ -1672,12 +1699,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			snapshot: options.spotlightSecretSnapshot,
 			admissionFailed: options.spotlightContextFailureReason === "redaction-failed",
 		};
-		const rawLabel = options.directMasterSpawn
-			? "gjc sdk spawn"
-			: options.command.length > 120
-				? `${options.command.slice(0, 117)}...`
-				: options.command;
-		const label = await redactBashAdmissionText(this.session.settings, rawLabel, jobRedaction);
+		const rawLabel = options.directMasterSpawn ? "gjc sdk spawn" : options.command;
+		const label = truncateBackgroundLabel(
+			await redactBashAdmissionText(this.session.settings, rawLabel, jobRedaction),
+		);
 		let latestText = "";
 		let backgrounded = options.startBackgrounded;
 		const activityDetails = options.activity === undefined ? {} : { activity: options.activity };
@@ -2402,6 +2427,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		opts: {
 			ownerId?: string;
 			label?: string;
+			description?: string;
 			ctx?: AgentToolContext;
 			signal?: AbortSignal;
 			toolCallId?: string;
@@ -2419,6 +2445,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	): Promise<{
 		jobId: string;
 		label: string;
+		description?: string;
+		command: string;
 		commandCwd: string;
 	}> {
 		const manager = this.#resolveOwnedJobManager();
@@ -2435,9 +2463,15 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			snapshot: monitorInvocation?.secretSnapshot,
 			admissionFailed: monitorInvocation?.contextFailureReason === "redaction-failed",
 		};
-		const rawMonitorLabel =
-			opts.label ?? (prepared.command.length > 120 ? `${prepared.command.slice(0, 117)}...` : prepared.command);
-		const label = await redactBashAdmissionText(this.session.settings, rawMonitorLabel, monitorRedaction);
+		const rawMonitorLabel = opts.label ?? prepared.command;
+		const label = truncateBackgroundLabel(
+			await redactBashAdmissionText(this.session.settings, rawMonitorLabel, monitorRedaction),
+		);
+		const description =
+			opts.description === undefined
+				? undefined
+				: await redactBashAdmissionText(this.session.settings, opts.description, monitorRedaction);
+		const command = await redactBashAdmissionText(this.session.settings, prepared.command, monitorRedaction);
 		const monitorTimeoutMs = input.timeout === undefined ? null : prepared.timeoutMs;
 		const onRawLine = opts.onRawLine;
 		let currentJobId = "";
@@ -2568,7 +2602,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			this.session.getAsyncEndpointId?.() ?? this.session.getSessionId?.() ?? undefined,
 		);
 		currentJobId = jobId;
-		return { jobId, label, commandCwd: prepared.commandCwd };
+		return {
+			jobId,
+			label,
+			...(description === undefined ? {} : { description }),
+			command,
+			commandCwd: prepared.commandCwd,
+		};
 	}
 
 	async execute(
@@ -2964,7 +3004,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				]);
 			} catch (error) {
 				if (clientAdmission) ownedManager?.releaseCapacity(clientAdmission);
-				throw error;
+				throw await redactAcpError(error);
 			} finally {
 				clearTimeout(createTimer);
 				signal?.removeEventListener("abort", onCreateAbort);
@@ -3024,31 +3064,54 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			let latestText = "";
 			let bridgeJobId!: string;
 			let bridgeBackgrounded = false;
+			let retainedAcpRawSnapshot = "";
 			let retainedAcpSnapshot = "";
 			let retainedAcpTruncated = false;
 			const ACP_RAW_OVERLAP_BYTES = 512 * 1024;
-			const appendAcpSnapshot = async (snapshot: string, upstreamTruncated = false): Promise<void> => {
-				retainedAcpTruncated ||= upstreamTruncated;
-				if (!snapshot) return;
-				const maskedSnapshot = await redactBashAdmissionText(this.session.settings, snapshot, {
+			const acpMaskedTail = new TailBuffer(resolveBashOutputSinkTailBytes(this.session.settings));
+			const acpOutputBatcher = createMaskedStreamBatcher({
+				settings: this.session.settings,
+				redaction: {
 					snapshot: spotlightInvocation?.secretSnapshot,
 					admissionFailed: spotlightInvocation?.contextFailureReason === "redaction-failed",
-				});
-				const snapshotBytes = Buffer.byteLength(maskedSnapshot, "utf8");
-				const retainedBytes = Buffer.byteLength(retainedAcpSnapshot, "utf8");
-				const boundedSnapshot =
-					snapshotBytes > ACP_RAW_OVERLAP_BYTES
-						? sliceTextAfterUtf8ByteOffset(maskedSnapshot, snapshotBytes - ACP_RAW_OVERLAP_BYTES)
-						: maskedSnapshot;
-				const boundedRetained =
-					retainedBytes > ACP_RAW_OVERLAP_BYTES
-						? sliceTextAfterUtf8ByteOffset(retainedAcpSnapshot, retainedBytes - ACP_RAW_OVERLAP_BYTES)
-						: retainedAcpSnapshot;
-				const overlap = suffixPrefixOverlap(boundedRetained, boundedSnapshot);
-				const delta = boundedSnapshot.slice(overlap);
-				if (bridgeJobId && delta) ownedManager?.appendOutput(bridgeJobId, delta);
-				retainedAcpSnapshot = boundedSnapshot;
-				retainedAcpTruncated ||= snapshotBytes > ACP_RAW_OVERLAP_BYTES;
+				},
+				emit: text => {
+					if (bridgeJobId) ownedManager?.appendOutput(bridgeJobId, text);
+					acpMaskedTail.append(text);
+					latestText = acpMaskedTail.text();
+					const combined = retainedAcpSnapshot + text;
+					const combinedBytes = Buffer.byteLength(combined, "utf8");
+					retainedAcpSnapshot =
+						combinedBytes > ACP_RAW_OVERLAP_BYTES
+							? sliceTextAfterUtf8ByteOffset(combined, combinedBytes - ACP_RAW_OVERLAP_BYTES)
+							: combined;
+				},
+			});
+			const appendAcpSnapshot = async (
+				snapshot: string,
+				upstreamTruncated = false,
+				terminal = false,
+			): Promise<void> => {
+				retainedAcpTruncated ||= upstreamTruncated;
+				if (snapshot && snapshot !== retainedAcpSnapshot) {
+					const snapshotBytes = Buffer.byteLength(snapshot, "utf8");
+					const retainedBytes = Buffer.byteLength(retainedAcpRawSnapshot, "utf8");
+					const boundedSnapshot =
+						snapshotBytes > ACP_RAW_OVERLAP_BYTES
+							? sliceTextAfterUtf8ByteOffset(snapshot, snapshotBytes - ACP_RAW_OVERLAP_BYTES)
+							: snapshot;
+					const boundedRetained =
+						retainedBytes > ACP_RAW_OVERLAP_BYTES
+							? sliceTextAfterUtf8ByteOffset(retainedAcpRawSnapshot, retainedBytes - ACP_RAW_OVERLAP_BYTES)
+							: retainedAcpRawSnapshot;
+					const overlap = suffixPrefixOverlap(boundedRetained, boundedSnapshot);
+					const delta = boundedSnapshot.slice(overlap);
+					if (delta) acpOutputBatcher.push(delta);
+					await acpOutputBatcher.idle();
+					retainedAcpRawSnapshot = boundedSnapshot;
+					retainedAcpTruncated ||= snapshotBytes > ACP_RAW_OVERLAP_BYTES;
+				}
+				if (terminal) await acpOutputBatcher.flush();
 			};
 			const retainedAcpOutput = (): ClientBridgeTerminalOutput => ({
 				output: retainedAcpSnapshot,
@@ -3114,7 +3177,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								error,
 							});
 						}
-						await appendAcpSnapshot(current.output, current.truncated);
+						await appendAcpSnapshot(current.output, current.truncated, true);
 						const prepared = await prepareAcpTerminalOutput(current, artifactPublication);
 						throw new ToolAbortError(
 							await redactAcpFailure(formatClientTerminalAbortFailure(prepared, readDiagnostic, pendingNotices)),
@@ -3148,7 +3211,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 									error,
 								});
 							}
-							await appendAcpSnapshot(current.output, current.truncated);
+							await appendAcpSnapshot(current.output, current.truncated, true);
 							const prepared = await prepareAcpTerminalOutput(current, artifactPublication);
 							throw new ToolAbortError(
 								await redactAcpFailure(
@@ -3171,7 +3234,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 									error,
 								});
 							}
-							await appendAcpSnapshot(current.output, current.truncated);
+							await appendAcpSnapshot(current.output, current.truncated, true);
 							const prepared = await prepareAcpTerminalOutput(current, artifactPublication);
 							throw new ToolError(
 								await redactAcpFailure(
@@ -3203,7 +3266,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 									error,
 								});
 							}
-							await appendAcpSnapshot(current.output, current.truncated);
+							await appendAcpSnapshot(current.output, current.truncated, true);
 							const prepared = await prepareAcpTerminalOutput(current, artifactPublication);
 							const timeoutNotices = await Promise.all([
 								...pendingNotices.map(notice => redactAcpFailure(notice)),
@@ -3240,7 +3303,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							await boundedKill();
 							const diagnostic = boundArtifactSaveDiagnostic(error);
 							const recoveredOutput = retainedAcpOutput();
-							await appendAcpSnapshot(recoveredOutput.output, recoveredOutput.truncated);
+							await appendAcpSnapshot(recoveredOutput.output, recoveredOutput.truncated, true);
 							const prepared = await prepareAcpTerminalOutput(recoveredOutput, artifactPublication);
 							logger.warn("ACP terminal poll output read failed", {
 								terminalId: handle.terminalId,
@@ -3255,22 +3318,17 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							// observe `runSignal?.aborted` and exit via the abort branch.
 							continue;
 						}
-						const { summary, locallyTruncated } = await boundClientTerminalOutput(
+						const { locallyTruncated } = await boundClientTerminalOutput(
 							pollOutput.output,
 							pollOutput.truncated,
 							this.session.settings,
 						);
-						const pollText =
-							pollOutput.truncated || locallyTruncated
-								? `${summary.output}${summary.output.endsWith("\n") ? "" : "\n"}(output truncated)`
-								: summary.output;
-						const pollRedacted = await redactCompletionText(this.session.settings, pollText, {
-							snapshot: spotlightInvocation?.secretSnapshot,
-							admissionFailed: spotlightInvocation?.contextFailureReason === "redaction-failed",
-						});
-						const maskedPollText = pollRedacted.ok ? pollRedacted.text : pollRedacted.message;
-						latestText = maskedPollText;
 						await appendAcpSnapshot(pollOutput.output, pollOutput.truncated);
+						const maskedPollText =
+							pollOutput.truncated || locallyTruncated
+								? `${latestText}${latestText.endsWith("\n") ? "" : "\n"}(output truncated)`
+								: latestText;
+						latestText = maskedPollText;
 						if (!bridgeBackgrounded) {
 							try {
 								onUpdate?.({
@@ -3279,6 +3337,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								});
 							} catch (error) {
 								await boundedKill();
+								await acpOutputBatcher.flush();
 								const diagnostic = boundArtifactSaveDiagnostic(error);
 								const recoveredOutput = retainedAcpOutput();
 								const prepared = await prepareAcpTerminalOutput(recoveredOutput, artifactPublication);
@@ -3308,7 +3367,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							error,
 						});
 					}
-					await appendAcpSnapshot(current.output, current.truncated);
+					await appendAcpSnapshot(current.output, current.truncated, true);
 					const prepared = await prepareAcpTerminalOutput(current, artifactPublication);
 					throw new ToolAbortError(
 						await redactAcpFailure(formatClientTerminalAbortFailure(prepared, readDiagnostic, pendingNotices)),
@@ -3336,7 +3395,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				}
 				if (runSignal?.aborted) {
 					await boundedKill();
-					await appendAcpSnapshot(finalOutput.output, finalOutput.truncated);
+					await appendAcpSnapshot(finalOutput.output, finalOutput.truncated, true);
 					const prepared = await prepareAcpTerminalOutput(finalOutput, artifactPublication);
 					throw new ToolAbortError(
 						await redactAcpFailure(
@@ -3350,7 +3409,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				const exitCode: number | undefined =
 					rawExitCode != null ? rawExitCode : exitStatus.signal ? 137 : undefined;
 
-				await appendAcpSnapshot(finalOutput.output, finalOutput.truncated);
+				await appendAcpSnapshot(finalOutput.output, finalOutput.truncated, true);
 				const prepared = await prepareAcpTerminalOutput(finalOutput, artifactPublication, {
 					captureProcessedOutput: true,
 				});
@@ -3698,8 +3757,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			// across the fold.
 			const bridgeManager = ownedManager;
 			const bridgeEndpointId = this.session.getAsyncEndpointId?.() ?? this.session.getSessionId?.() ?? "local";
-			const rawBridgeLabel = command.length > 120 ? `${command.slice(0, 117)}...` : command;
-			const bridgeLabel = await redactAcpFailure(rawBridgeLabel);
+			const bridgeLabel = truncateBackgroundLabel(await redactAcpFailure(command));
 			const bridgeCompletion = Promise.withResolvers<ManagedBashJobCompletion>();
 			const bridgeForeground = new BashForeground();
 
@@ -3889,12 +3947,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const spillThreshold = resolveBashOutputSinkTailBytes(this.session.settings);
 		const headBytes = resolveBashOutputSinkHeadBytes(this.session.settings);
 
-		// Track output for streaming updates (tail only)
-		const tailBuffer = new TailBuffer(spillThreshold);
+		// Track masked output for streaming previews (tail only)
+		let maskedPreviewText = "";
 		const awaitingInput = new AwaitingInputDetector({
 			onDetect: signal => {
 				void onUpdate?.({
-					content: [{ type: "text", text: tailBuffer.text() }],
+					content: [{ type: "text", text: maskedPreviewText }],
 					details: { ...(activity === undefined ? {} : { activity }), awaitingInput: signal },
 				});
 			},
@@ -3923,16 +3981,29 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			snapshot: spotlightInvocation?.secretSnapshot,
 			admissionFailed: spotlightInvocation?.contextFailureReason === "redaction-failed",
 		};
-		const ptyLabel = await redactBashAdmissionText(
-			this.session.settings,
-			command.length > 120 ? `${command.slice(0, 117)}...` : command,
-			ptyRedaction,
+		const ptyLabel = truncateBackgroundLabel(
+			await redactBashAdmissionText(this.session.settings, command, ptyRedaction),
 		);
 		const ptyOutputBatcher = createMaskedStreamBatcher({
 			settings: this.session.settings,
 			redaction: ptyRedaction,
 			emit: text => {
 				if (ptyJobId) ownedManager?.appendOutput(ptyJobId, text);
+			},
+		});
+		const previewTailBuffer = new TailBuffer(spillThreshold);
+		const previewBatcher = createMaskedStreamBatcher({
+			settings: this.session.settings,
+			redaction: ptyRedaction,
+			emit: text => {
+				previewTailBuffer.append(text);
+				maskedPreviewText = previewTailBuffer.text();
+				if (!interactiveUi) {
+					onUpdate?.({
+						content: [{ type: "text", text: maskedPreviewText }],
+						details: {} as BashToolDetails,
+					});
+				}
 			},
 		});
 		const artifactPublisher = createBashArtifactPublisher(artifactPublication, this.session.settings, ptyRedaction);
@@ -3951,7 +4022,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					onControls: controls => {
 						if (!ownedManager) return;
 						const ptyManager = ownedManager;
-						const ptyOwnerId = this.session.getAgentId?.() ?? "0-Main";
+						const ptyOwnerAgentId = this.session.getAgentId?.() ?? undefined;
+						const ptyOwnerId = ptyOwnerAgentId ?? "0-Main";
 						let ptyKillStarted = false;
 						const killPtyOnce = (): void => {
 							if (ptyKillStarted) return;
@@ -3966,9 +4038,17 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							}
 						};
 						const ownerTeardownText = (): string => {
-							const retained = ptyManager.readOutputSince(ptyJobId, 0, { ownerId: ptyOwnerId });
+							const retained = ptyManager.readOutputSince(
+								ptyJobId,
+								0,
+								ptyOwnerAgentId === undefined ? undefined : { ownerId: ptyOwnerAgentId },
+							);
 							const output = retained?.text ?? "";
-							if (!output) return "PTY job owner was torn down.";
+							if (!output) {
+								return ptyOutputSeen
+									? "[PTY output withheld because owner teardown interrupted background redaction.]"
+									: "PTY job owner was torn down.";
+							}
 							const summary = interactiveResultFromText(output);
 							const body = [output, ...(retained?.truncated ? ["(output truncated)"] : [])].join("\n");
 							return formatBashFailureMessage(summary, body, "PTY job owner was torn down.");
@@ -4006,7 +4086,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 									}
 								},
 								{
-									ownerId: this.session.getAgentId?.() ?? undefined,
+									ownerId: ptyOwnerAgentId,
 									admissionToken: ptyAdmission,
 									lifecycle: { onCancel: killPtyOnce },
 								},
@@ -4103,6 +4183,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					onOutput: chunk => {
 						ptyOutputSeen = true;
 						ptyOutputBatcher.push(chunk);
+						previewBatcher.push(chunk);
 						awaitingInput.push(chunk);
 					},
 				})
@@ -4126,7 +4207,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					artifactPublisher,
 					spillThreshold,
 					headBytes,
-					onChunk: streamTailUpdates(tailBuffer, onUpdate),
+					onChunk: chunk => previewBatcher.push(chunk),
 					// onChunk is throttled and drops chunks; the detector needs all of them.
 					onRawChunk: chunk => awaitingInput.push(chunk),
 					onMinimizedSave: originalText =>
