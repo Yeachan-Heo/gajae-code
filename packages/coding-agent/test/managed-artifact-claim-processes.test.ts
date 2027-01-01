@@ -185,14 +185,14 @@ it.skipIf(process.platform === "win32")(
 					const bytes = await Bun.file(path.join(dir, `${id}.ownership.log`)).bytes();
 					expect(Buffer.from(bytes).toString("utf8")).toBe(payloads[id]);
 					expect(digest(bytes)).toBe(expectedFiles[id].digest);
-					expect(await Bun.file(path.join(dir, `.artifact-id-${id}`)).bytes()).toEqual(new Uint8Array());
+					expect(await Bun.file(path.join(dir, `.artifact-id-${id}`)).text()).toBe(`${id}.ownership.log`);
 				}
 			};
 			gate("b", "save");
 			const ready = await wait("b", ["claim-ready", "saved"]);
 			expect(ready.event).toBe("claim-ready");
 			expect(ready.name).toBe(".artifact-id-0");
-			expect(ready.size).toBe(0);
+			expect(ready.size).toBe("0.ownership.log".length);
 			expect(
 				events
 					.filter(event => event.worker === "b" && event.event.startsWith("claim-"))
