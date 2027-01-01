@@ -564,6 +564,30 @@ async function maskArtifactForRedaction(
 	return { ok: true, text: masked };
 }
 
+async function maskAcpBridgeOutput(
+	result: BashResult,
+	settings: Settings,
+	snapshot: OutboundSecretSnapshot | undefined,
+): Promise<BashResult> {
+	if (settings.get("secrets.enabled") !== true && (snapshot?.entries.length ?? 0) === 0) return result;
+	const withhold = (message: string): BashResult => {
+		const { shaping: _shaping, ...rest } = result;
+		return { ...rest, output: message };
+	};
+	let masker: ((text: string) => string) | undefined;
+	try {
+		masker = (await createOutboundRedactor(settings, snapshot))?.redact;
+	} catch {
+		return withhold("[Output withheld because secret redaction failed.]");
+	}
+	if (!masker) return result;
+	const masked = masker(result.output);
+	if (countNewlines(masked) !== countNewlines(result.output)) {
+		return withhold("[Output withheld because secret redaction changed line layout.]");
+	}
+	return masked === result.output ? result : { ...result, output: masked };
+}
+
 function appendArtifactDetails(text: string, result: BashResult | BashInteractiveResult): string {
 	const suffixParts: string[] = [];
 	const reference = artifactReferenceForResult(result);
@@ -3226,6 +3250,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						},
 					};
 				}
+
+				bridgeResult = await maskAcpBridgeOutput(
+					bridgeResult,
+					this.session.settings,
+					spotlightInvocation?.secretSnapshot,
+				);
 
 				const bridgeNotices: string[] = [];
 				if (

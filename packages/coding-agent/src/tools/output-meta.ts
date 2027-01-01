@@ -2249,13 +2249,13 @@ async function wrappedExecute(
 			}
 		}
 
+		const secretsActiveForCall =
+			secretsLoadFailed ||
+			settings?.get("secrets.enabled") === true ||
+			(spotlightSecretSnapshot?.entries.length ?? 0) > 0;
 		let spillMasker = artifactMasker;
 		let spillSecretsFailed = secretsLoadFailed;
-		if (
-			settings &&
-			(settings.get("secrets.enabled") === true || (spotlightSecretSnapshot?.entries.length ?? 0) > 0) &&
-			!secretsLoadFailed
-		) {
+		if (settings && secretsActiveForCall && !secretsLoadFailed) {
 			try {
 				spillMasker = (await createOutboundRedactor(settings, spotlightSecretSnapshot))?.redact;
 				spillSecretsFailed = false;
@@ -2308,13 +2308,9 @@ async function wrappedExecute(
 			});
 			result = shaped.result;
 			spotlightDecision = shaped.decision;
-			if (
-				spotlightDecision.outcome === "skipped" &&
-				(spotlightDecision.reason === "column-truncated" || spotlightDecision.reason === "truncated-source") &&
-				(settings.get("secrets.enabled") === true || (spotlightSecretSnapshot?.entries.length ?? 0) > 0)
-			) {
-				result = maskResultForSecrets(result, spillMasker, spillSecretsFailed);
-			}
+		}
+		if (settings && secretsActiveForCall) {
+			result = maskResultForSecrets(result, spillMasker, spillSecretsFailed);
 		}
 		if (spotlightDecision?.outcome === "skipped") {
 			const finalMeta: OutputMeta | undefined = result.details?.meta;

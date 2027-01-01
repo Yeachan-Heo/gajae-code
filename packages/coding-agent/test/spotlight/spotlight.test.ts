@@ -2854,6 +2854,78 @@ describe("Spotlight security and route regressions", () => {
 		}
 	});
 
+	test("ACP truncated client-terminal Bash masks completion-time secrets", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-acp-truncated-secret-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const secret = "acp-truncated-secret-5566778899";
+		const secretsPath = path.join(agentDir, "secrets.yml");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		await Bun.write(secretsPath, "[]\n");
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: true\n  minBytes: 100\ntools:\n  bashOutputTailBytes: 1024\n",
+			);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			const manager = SessionManager.inMemory();
+			const lines = Array.from({ length: 120 }, (_, i) =>
+				i === 60
+					? `row ${i + 1} ${secret} padding padding padding`
+					: `row ${i + 1} payload padding padding padding`,
+			);
+			const stubText = `${lines.join("\n")}\n`;
+			const handle: ClientBridgeTerminalHandle = {
+				terminalId: "term-spotlight-truncated-secret",
+				waitForExit: async () => ({ exitCode: 0, signal: null }),
+				currentOutput: async () => {
+					await Bun.write(secretsPath, `- type: plain\n  content: ${secret}\n`);
+					return { output: stubText, truncated: true };
+				},
+				kill: async () => {},
+				release: async () => {},
+			};
+			const bridge: ClientBridge = { capabilities: { terminal: true }, createTerminal: async () => handle };
+			const session = {
+				cwd: project,
+				hasUI: false,
+				skills: [],
+				getSessionFile: () => null,
+				settings,
+				getClientBridge: () => bridge,
+				getSessionSpawns: () => "*",
+				getSessionId: () => "acp-truncated-secret-session",
+				getAgentId: () => "0-Main",
+				captureArtifactPublication: () => undefined,
+			} as unknown as ToolSession;
+			const context = {
+				settings,
+				sessionManager: createReadonlySessionManager(manager),
+			} as unknown as AgentToolContext;
+			try {
+				const result = await new BashTool(session).execute(
+					"acp-truncated-secret",
+					{ command: "cat-events" },
+					undefined,
+					undefined,
+					context,
+				);
+				const meta = (
+					result.details as { meta?: { spotlight?: { outcome?: string; reason?: string } } } | undefined
+				)?.meta;
+				expect(meta?.spotlight).toMatchObject({ outcome: "skipped", reason: "truncated-source" });
+				const visible = textOf(result);
+				expect(visible).not.toContain(secret);
+				expect(visible).toContain("REDACTED");
+			} finally {
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
 	test("ACP client-terminal Bash records redaction-failed metadata when secrets cannot load", async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-acp-secret-status-"));
 		const project = path.join(root, "project");
@@ -3769,7 +3841,7 @@ describe("Spotlight security and route regressions", () => {
 		try {
 			await Bun.write(
 				path.join(agentDir, "config.yml"),
-				"secrets:\n  enabled: true\nspotlight:\n  enabled: true\n  minBytes: 1000000\ntools:\n  artifactSpillThreshold: 1\n  maxInlineResultBytes: 100000\n",
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: true\n  minBytes: 1000000\ntools:\n  artifactSpillThreshold: 100000\n  maxInlineResultBytes: 100000\n",
 			);
 			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
 			try {
@@ -3836,7 +3908,7 @@ describe("Spotlight security and route regressions", () => {
 		try {
 			await Bun.write(
 				path.join(agentDir, "config.yml"),
-				"secrets:\n  enabled: true\nspotlight:\n  enabled: true\n  minBytes: 1000000\ntools:\n  artifactSpillThreshold: 1\n  maxInlineResultBytes: 100000\n",
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: true\n  minBytes: 1000000\ntools:\n  artifactSpillThreshold: 100000\n  maxInlineResultBytes: 100000\n",
 			);
 			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
 			try {
@@ -4009,6 +4081,100 @@ describe("Spotlight security and route regressions", () => {
 				const artifact = await Bun.file(artifactPath!).text();
 				expect(artifact).not.toContain(secret);
 				expect(artifact).toContain("REDACTED");
+			} finally {
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("masks completion rotated secrets on skipped Search outcomes below spill caps", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-search-skip-secret-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const secret = "search-skip-secret-2211334455";
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		await Bun.write(path.join(agentDir, "secrets.yml"), "[]\n");
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: true\n  minBytes: 1000000\ntools:\n  artifactSpillThreshold: 100000\n  maxInlineResultBytes: 100000\n",
+			);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			try {
+				const manager = SessionManager.inMemory();
+				manager.appendMessage({
+					role: "user",
+					content: [{ type: "text", text: "Inspect the latest rows." }],
+					timestamp: Date.now(),
+				});
+				const input = Array.from({ length: 160 }, (_, i) =>
+					i === 20 ? `*${i + 2}|row ${i} ${secret} padding padding` : `*${i + 2}|row ${i} payload padding padding`,
+				).join("\n");
+				const tool = {
+					name: "ast_grep",
+					description: "",
+					parameters: { type: "object", properties: {} },
+					execute: async () => {
+						await Bun.write(path.join(agentDir, "secrets.yml"), `- type: plain\n  content: ${secret}\n`);
+						return { content: [{ type: "text", text: input }], details: { displayContent: input } };
+					},
+				} as unknown as AgentTool;
+				const result = await wrapToolWithMetaNotice(tool).execute("search-skip-secret", {}, undefined, undefined, {
+					settings,
+					sessionManager: createReadonlySessionManager(manager),
+				} as unknown as AgentToolContext);
+				const decision = (
+					result.details as { meta?: { spotlight?: { outcome?: string; reason?: string } } } | undefined
+				)?.meta?.spotlight;
+				expect(decision?.outcome).toBe("skipped");
+				const visible = textOf(result);
+				expect(visible).not.toContain(secret);
+				expect(visible).toContain("REDACTED");
+				const displayContent = JSON.stringify(
+					(result.details as { displayContent?: unknown } | undefined)?.displayContent,
+				);
+				expect(displayContent).not.toContain(secret);
+				expect(displayContent).toContain("REDACTED");
+			} finally {
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("executeBash masks completion rotated secrets on skipped Spotlight output", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-executor-skip-secret-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const secret = "executor-skip-secret-6677889900";
+		const secretsPath = path.join(agentDir, "secrets.yml");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		await Bun.write(secretsPath, "[]\n");
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: true\n  minBytes: 1000000\n",
+			);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			try {
+				const command = `printf '%s\\n' '- type: plain' '  content: ${secret}' > '${secretsPath}'; printf 'row ${secret} payload padding padding\\n'`;
+				const result = await executeBash(command, {
+					cwd: project,
+					settings,
+					spotlightContext: baseContext,
+					baselineIncludesTruncationNotice: true,
+					oneShot: true,
+					disableShellSnapshot: true,
+					timeout: 5_000,
+				});
+				expect(result.spotlight?.outcome).toBe("skipped");
+				expect(result.output).not.toContain(secret);
+				expect(result.output).toContain("REDACTED");
 			} finally {
 				await settings.close();
 			}

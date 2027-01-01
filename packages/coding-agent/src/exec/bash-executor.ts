@@ -1477,6 +1477,33 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 					return rest;
 				})()
 			: summary;
+		let maskedFinalOutput: string | undefined;
+		if (
+			settings.get("secrets.enabled") === true ||
+			(spotlightSecretSnapshot?.entries.length ?? 0) > 0 ||
+			spotlightSecretSnapshotFailed
+		) {
+			let completionRedactor: ((text: string) => string) | undefined;
+			let completionRedactionFailed = spotlightSecretSnapshotFailed;
+			try {
+				completionRedactor = (await createOutboundRedactor(settings, spotlightSecretSnapshot))?.redact;
+			} catch {
+				completionRedactionFailed = true;
+			}
+			if (completionRedactionFailed) {
+				maskedFinalOutput = "[Output withheld because secret redaction failed.]";
+			} else if (completionRedactor) {
+				const finalOutput =
+					spotlightProjection?.text ??
+					spotlightShape?.text ??
+					(saveNotice ? appendModelNotice(summary.output, saveNotice) : summary.output);
+				const masked = completionRedactor(finalOutput);
+				maskedFinalOutput =
+					countSpotlightSourceNewlines(masked) === countSpotlightSourceNewlines(finalOutput)
+						? masked
+						: "[Output withheld because secret redaction changed line layout.]";
+			}
+		}
 		return {
 			exitCode: winner.result.exitCode,
 			...(winner.result.signal ? { signal: winner.result.signal } : {}),
@@ -1505,6 +1532,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				: {}),
 			...(artifactFailureDiagnostic !== undefined ? { artifactFailureDiagnostic } : {}),
 			...(saveNotice ? { output: appendModelNotice(summary.output, saveNotice) } : {}),
+			...(maskedFinalOutput === undefined ? {} : { output: maskedFinalOutput }),
 			spotlight: finalSpotlightDecision,
 		};
 	} catch (err) {
