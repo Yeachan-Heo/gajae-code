@@ -44,10 +44,17 @@ describe("AgentSession contended terminal assistant capture (#4565 finding)", ()
 			},
 		});
 		sessionManager = SessionManager.inMemory(tempDir.path());
-		(sessionManager as unknown as { saveArtifact: typeof sessionManager.saveArtifact }).saveArtifact = async () => {
-			await spillGate.promise;
-			return { uri: "artifact://1", bytes: 4, sha256: "0".repeat(64) } as never;
-		};
+		const capturePublication = sessionManager.captureArtifactPublication.bind(sessionManager);
+		vi.spyOn(sessionManager, "captureArtifactPublication").mockImplementation(() => {
+			const publish = capturePublication();
+			const gated = (async (content, toolType) => {
+				await spillGate.promise;
+				return publish(content, toolType);
+			}) as typeof publish;
+			gated.awaitMoveSettlement = publish.awaitMoveSettlement;
+			gated.withPublication = publish.withPublication;
+			return gated;
+		});
 		session = new AgentSession({
 			agent,
 			sessionManager,
@@ -119,6 +126,9 @@ describe("AgentSession contended terminal assistant capture (#4565 finding)", ()
 		// The deep-interview stop check runs async durable state reads; allow
 		// them, then release the gate and settle.
 		await Bun.sleep(50);
+		expect(
+			sessionManager.getBranch().some(entry => entry.type === "message" && entry.message.role === "toolResult"),
+		).toBe(false);
 		spillGate.resolve();
 		await withTimeout(session.awaitSessionSettlement(), 5_000, "gated admission deadlocked");
 		await session.waitForIdle();
