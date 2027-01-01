@@ -33847,6 +33847,7 @@ export class AgentSession {
 		const startSessionId = manager.getSessionId();
 		const startIdentityGeneration = manager.getSessionIdentityGeneration();
 		const startPromptGeneration = this.#promptGeneration;
+		const explicitActiveToolSelectionGeneration = this.#explicitActiveToolSelectionGeneration;
 		const isCurrent = () =>
 			!this.#isDisposed &&
 			!this.#sessionAdmissionClosing &&
@@ -33854,7 +33855,8 @@ export class AgentSession {
 			this.sessionManager === manager &&
 			manager.getSessionId() === startSessionId &&
 			manager.getSessionIdentityGeneration() === startIdentityGeneration &&
-			this.#promptGeneration === startPromptGeneration;
+			this.#promptGeneration === startPromptGeneration &&
+			this.#explicitActiveToolSelectionGeneration === explicitActiveToolSelectionGeneration;
 		if (!isCurrent()) return;
 		const tools = await getImageGenToolsWithRegistry(this.#modelRegistry, this.#effectiveModelRoleSettings(), {
 			sessionId: this.sessionId,
@@ -33910,6 +33912,7 @@ export class AgentSession {
 			applied = await this.#applyActiveToolsByName(nextActiveToolNames, {
 				fence,
 				persistMCPSelection: false,
+				explicitActiveToolSelectionGeneration,
 			});
 		} catch (error) {
 			if (!this.getActiveToolNames().some(name => insertedTools.has(name))) rollbackInsertedTools();

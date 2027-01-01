@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as crypto from "node:crypto";
 import * as path from "node:path";
-import { Agent, ThinkingLevel } from "@gajae-code/agent-core";
+import { Agent, type AgentTool, ThinkingLevel } from "@gajae-code/agent-core";
 import type { Model } from "@gajae-code/ai";
 import {
 	activateModelProfile,
@@ -4177,6 +4177,60 @@ describe("session-owned model profile state", () => {
 			await session.syncEagerDelegation();
 			expect(session.getAllToolNames()).toContain("generate_image");
 			expect(session.getActiveToolNames()).toContain("generate_image");
+		} finally {
+			await session.dispose();
+			await settings.close();
+		}
+	});
+
+	it("lets an explicit tool selection supersede in-flight image tool reconciliation", async () => {
+		const settings = isolatedSettings();
+		settings.setModelRole("image", "anthropic/claude-opus-5-6");
+		const readTool: AgentTool = {
+			name: "read",
+			label: "Read",
+			description: "Read tool",
+			parameters: z.object({ value: z.string() }),
+			strict: true,
+			async execute() {
+				return { content: [{ type: "text", text: "read executed" }] };
+			},
+		};
+		const toolRegistry = new Map<string, AgentTool>([["read", readTool]]);
+		const manager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "image-reconcile-race"));
+		let signalReconcileRebuild: (() => void) | undefined;
+		const reconcileRebuildStarted = new Promise<void>(resolve => {
+			signalReconcileRebuild = resolve;
+		});
+		let releaseReconcileRebuild: (() => void) | undefined;
+		let imageRebuilds = 0;
+		const session = new AgentSession({
+			agent: new Agent({
+				initialState: { model: resolveModel("claude-sonnet-4-5"), systemPrompt: ["Test"], tools: [], messages: [] },
+			}),
+			sessionManager: manager,
+			settings,
+			modelRegistry,
+			toolRegistry,
+			rebuildSystemPrompt: async toolNames => {
+				if (toolNames.includes("generate_image") && ++imageRebuilds === 1) {
+					signalReconcileRebuild?.();
+					await new Promise<void>(resolve => {
+						releaseReconcileRebuild = resolve;
+					});
+				}
+				return { systemPrompt: [`tools:${toolNames.join(",")}`] };
+			},
+		});
+		try {
+			const reconciliation = session.syncEagerDelegation().catch(error => error);
+			await reconcileRebuildStarted;
+			await session.setActiveToolsByName(["read"], { persistMCPSelection: false });
+			expect(session.getActiveToolNames()).toEqual(["read"]);
+			releaseReconcileRebuild?.();
+			expect(await reconciliation).toBeInstanceOf(Error);
+			expect(session.getActiveToolNames()).toEqual(["read"]);
+			expect(session.getAllToolNames()).not.toContain("generate_image");
 		} finally {
 			await session.dispose();
 			await settings.close();
