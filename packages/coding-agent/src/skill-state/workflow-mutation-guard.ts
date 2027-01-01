@@ -3338,10 +3338,12 @@ function interpreterCodeContainsWriteApi(
 			continue;
 		}
 		if (apiAtStart?.test(script.slice(index))) {
+			const prefix = script.slice(0, index);
 			const outputWrite =
 				!streamMutated &&
 				/^\.\s*write\s*\(/.test(script.slice(index)) &&
-				/\b(?:process|Bun)\s*\.\s*(?:stdout|stderr)\s*$/.test(script.slice(0, index));
+				(/\b(?:process|Bun)\s*\.\s*(?:stdout|stderr)\s*$/.test(prefix) ||
+					(language === "py" && /\bsys\s*\.\s*(?:stdout|stderr)\s*$/.test(prefix)));
 			if (!outputWrite) return true;
 		}
 		index += 1;
