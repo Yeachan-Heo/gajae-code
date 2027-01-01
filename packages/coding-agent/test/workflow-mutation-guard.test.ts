@@ -6577,4 +6577,112 @@ describe("third review file-backed interpreter closure", () => {
 		await expectClearBoth(pair, "bash heredoc.sh");
 		await expectBlockedBoth(pair, "bash heredoc2.sh");
 	});
+
+	it("follows Worker scripts from worker_threads, global Worker, and import.meta.url", async () => {
+		const pair = await setupPair();
+		const files: Array<[string, string]> = [
+			["worker-helper.mjs", 'import fs from "node:fs";\nfs.writeFileSync(".gjc/state/worker", "x");\n'],
+			["worker-safe.mjs", "export const a = 1;\n"],
+			["worker-import.mjs", 'import { Worker } from "node:worker_threads";\nnew Worker("./worker-helper.mjs");\n'],
+			["worker-global.mjs", 'new Worker("./worker-helper.mjs");\n'],
+			[
+				"worker-namespace.mjs",
+				'import workerThreads from "node:worker_threads";\nnew workerThreads.Worker("./worker-helper.mjs");\n',
+			],
+			["worker-url.mjs", 'new Worker(new URL("./worker-helper.mjs", import.meta.url));\n'],
+			["worker-safe-run.mjs", 'new Worker("./worker-safe.mjs");\n'],
+			["worker-dynamic.mjs", "const target = process.argv[2];\nnew Worker(target);\n"],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) await Bun.write(path.join(cwd, file), body);
+		}
+		for (const command of [
+			"node worker-import.mjs",
+			"node worker-global.mjs",
+			"node worker-namespace.mjs",
+			"node worker-url.mjs",
+		]) {
+			await expectBlockedBoth(pair, command);
+		}
+		await expectClearBoth(pair, "node worker-safe-run.mjs");
+		await expectUndetermined(pair, "node worker-dynamic.mjs");
+	});
+
+	it("scans literal Bun shell templates and marks interpolated templates undetermined", async () => {
+		const pair = await setupPair();
+		const files: Array<[string, string]> = [
+			["bun-payload.sh", "echo x > .gjc/state/bun\n"],
+			["bun-literal.ts", 'import { $ } from "bun";\nawait $`bash bun-payload.sh`;\n'],
+			["bun-write.ts", 'import { $ } from "bun";\nawait $`echo x > .gjc/state/bun-write`;\n'],
+			["bun-bun-dollar.ts", "await Bun.$`bash bun-payload.sh`;\n"],
+			["bun-alias.ts", 'import { $ as shell } from "bun";\nawait shell`bash bun-payload.sh`;\n'],
+			["bun-ok.ts", 'import { $ } from "bun";\nawait $`echo hello`;\n'],
+			[
+				"bun-interp-command.ts",
+				'import { $ } from "bun";\nconst command = "bash bun-payload.sh";\nawait $`' + "${" + "command}`;\n",
+			],
+			[
+				"bun-interp-destination.ts",
+				'import { $ } from "bun";\nconst target = ".gjc/state/bun";\nawait $`echo x > ' + "${" + "target}`;\n",
+			],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) await Bun.write(path.join(cwd, file), body);
+		}
+		for (const command of ["bun bun-literal.ts", "bun bun-write.ts", "bun bun-bun-dollar.ts", "bun bun-alias.ts"]) {
+			await expectBlockedBoth(pair, command);
+		}
+		await expectClearBoth(pair, "bun bun-ok.ts");
+		await expectUndetermined(pair, "bun bun-interp-command.ts");
+		await expectUndetermined(pair, "bun bun-interp-destination.ts");
+	});
+
+	it("follows imports and re-exports with comments between tokens", async () => {
+		const pair = await setupPair();
+		const files: Array<[string, string]> = [
+			[
+				"comment-helper.mjs",
+				'import fs from "node:fs";\nfs.writeFileSync(".gjc/state/comment", "x");\nexport const a = 1;\n',
+			],
+			["comment-safe.mjs", "export const a = 1;\n"],
+			["comment-reexport.mjs", 'export /* c */ { a } /* d */ from /* e */ "./comment-helper.mjs";\n'],
+			["comment-import.mjs", 'import /* c */ { a } /* d */ from /* e */ "./comment-helper.mjs";\nconsole.log(a);\n'],
+			["comment-reexport-ok.mjs", 'export /* c */ { a } /* d */ from /* e */ "./comment-safe.mjs";\n'],
+			[
+				"comment-import-ok.mjs",
+				'import /* c */ { a } /* d */ from /* e */ "./comment-safe.mjs";\nconsole.log(a);\n',
+			],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) await Bun.write(path.join(cwd, file), body);
+		}
+		await expectBlockedBoth(pair, "node comment-reexport.mjs");
+		await expectBlockedBoth(pair, "node comment-import.mjs");
+		await expectClearBoth(pair, "node comment-reexport-ok.mjs");
+		await expectClearBoth(pair, "node comment-import-ok.mjs");
+	});
+
+	it("follows local python -m modules and packages while leaving non-local modules clear", async () => {
+		const pair = await setupPair();
+		const files: Array<[string, string]> = [
+			["pyhelper.py", 'open(".gjc/state/pyhelper", "w").write("x")\n'],
+			["pyok.py", "print('ok')\n"],
+			["pypkg/__init__.py", 'open(".gjc/state/pypkg-init", "w").write("x")\n'],
+			["pypkg/__main__.py", "print('pypkg')\n"],
+			["pypkgmain/__init__.py", "print('init')\n"],
+			["pypkgmain/__main__.py", 'open(".gjc/state/pypkgmain", "w").write("x")\n'],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) {
+				await fs.mkdir(path.dirname(path.join(cwd, file)), { recursive: true });
+				await Bun.write(path.join(cwd, file), body);
+			}
+		}
+		for (const command of ["python3 -m pyhelper", "python3 -m pypkg", "python3 -m pypkgmain"]) {
+			await expectBlockedBoth(pair, command);
+		}
+		await expectClearBoth(pair, "python3 -m pyok");
+		await expectClearBoth(pair, "python3 -m pytest");
+		await expectUndetermined(pair, 'python3 -m "$MODULE"');
+	});
 });

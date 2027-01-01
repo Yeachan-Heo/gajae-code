@@ -260,7 +260,7 @@ async function recordStopRecoveryReceipt(
 	domain: string,
 	payload: string,
 	hostAuth: string,
-	keyId: string,
+	keyId: unknown,
 ): Promise<boolean> {
 	const digest = stopRecoveryDigest(domain, payload, hostAuth, keyId);
 	for (const directory of stopRecoveryDirectories()) {
@@ -425,7 +425,7 @@ async function markStopRecoveryReceiptPublished(
 	sessionId: string,
 	payload: string,
 	hostAuth: string,
-	keyId: string,
+	keyId: unknown,
 ): Promise<boolean> {
 	const digest = stopRecoveryDigest(domain, payload, hostAuth, keyId);
 	let marked = false;
@@ -456,6 +456,117 @@ async function markStopRecoveryReceiptPublished(
 		} catch {}
 	}
 	return marked;
+}
+
+function readRegularUtf8FileSync(file: string): string | undefined {
+	try {
+		const before = fsSync.lstatSync(file);
+		if (!before.isFile() || before.isSymbolicLink()) return undefined;
+		const fd = fsSync.openSync(file, fsSync.constants.O_RDONLY | (fsSync.constants.O_NOFOLLOW ?? 0));
+		try {
+			const stat = fsSync.fstatSync(fd);
+			if (!stat.isFile() || stat.dev !== before.dev || stat.ino !== before.ino) return undefined;
+			return fsSync.readFileSync(fd, "utf8");
+		} finally {
+			fsSync.closeSync(fd);
+		}
+	} catch {
+		return undefined;
+	}
+}
+
+function stopRecoveryReceiptMigrationState(
+	domain: string,
+	cwd: string,
+	sessionId: string,
+	digest: string,
+): "indexed" | "current" | "legacy" {
+	let foundBase = false;
+	let foundCurrent = false;
+	for (const directory of stopRecoveryDirectories()) {
+		try {
+			const directoryStat = fsSync.lstatSync(directory);
+			if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink()) continue;
+			if (
+				process.platform !== "win32" &&
+				typeof process.getuid === "function" &&
+				directoryStat.uid !== process.getuid()
+			) {
+				continue;
+			}
+		} catch {
+			continue;
+		}
+		const indexText = readRegularUtf8FileSync(stopRecoveryIndexPath(directory, domain, cwd, sessionId));
+		if (indexText?.split(/\r?\n/).some(line => line.trim() === digest)) return "indexed";
+		const receiptPath = path.join(directory, `${digest}.json`);
+		let stat: fsSync.Stats;
+		try {
+			stat = fsSync.lstatSync(receiptPath);
+		} catch {
+			continue;
+		}
+		if (
+			!stat.isFile() ||
+			stat.isSymbolicLink() ||
+			(process.platform !== "win32" && typeof process.getuid === "function" && stat.uid !== process.getuid()) ||
+			stat.size > MAX_LEGACY_RECOVERY_RECEIPT_BYTES
+		) {
+			foundCurrent = true;
+			continue;
+		}
+		const raw = readRegularUtf8FileSync(receiptPath);
+		if (!raw) {
+			foundCurrent = true;
+			continue;
+		}
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(raw);
+		} catch {
+			foundCurrent = true;
+			continue;
+		}
+		if (
+			isRecord(parsed) &&
+			parsed.version === 1 &&
+			parsed.digest === digest &&
+			parsed.domain === domain &&
+			typeof parsed.hmac === "string" &&
+			HOST_AUTH_PATTERN.test(parsed.hmac) &&
+			!("payload" in parsed) &&
+			!("hostAuth" in parsed) &&
+			!("hostAuthKeyId" in parsed)
+		) {
+			foundBase = true;
+		} else {
+			foundCurrent = true;
+		}
+	}
+	return !foundBase && foundCurrent ? "current" : "legacy";
+}
+
+/**
+ * Upgrade authenticated legacy evidence to a payload-bearing indexed receipt.
+ * Best effort: a failed migration must never throw from a read or change the
+ * result the read has already established.
+ */
+async function migrateStopRecoveryReceipt(
+	domain: string,
+	cwd: string,
+	sessionId: string,
+	payload: string,
+	hostAuth: string,
+	keyId: unknown,
+): Promise<void> {
+	try {
+		const digest = stopRecoveryDigest(domain, payload, hostAuth, keyId);
+		if (stopRecoveryReceiptMigrationState(domain, cwd, sessionId, digest) !== "legacy") return;
+		if (!(await recordStopRecoveryReceipt(domain, payload, hostAuth, keyId))) return;
+		await markStopRecoveryReceiptPublished(domain, cwd, sessionId, payload, hostAuth, keyId);
+	} catch {
+		// Migration is best effort; the verified read result stays authoritative.
+	}
 }
 
 export async function markHumanCancellationMarkerPublished(
@@ -682,10 +793,15 @@ async function readIndexedHostRecoveredReceiptPayloads(
 	return results;
 }
 
-const MAX_LEGACY_RECOVERY_SCAN_ENTRIES = 4096;
 const MAX_LEGACY_RECOVERY_RECEIPT_BYTES = 384;
 const MAX_LEGACY_CANDIDATE_VALUES = 64;
+const MAX_LEGACY_CANDIDATE_PAYLOADS = 256;
 const MAX_LEGACY_CANDIDATE_FILE_BYTES = 256 * 1024;
+const INDEXED_STOP_RECOVERY_DOMAINS = [
+	HUMAN_CANCELLATION_DOMAIN,
+	STOPPED_HISTORY_DOMAIN,
+	INLINE_CANCELLATION_DOMAIN,
+] as const;
 
 interface LegacyStopRecoveryReceipt {
 	digest: string;
@@ -755,7 +871,11 @@ async function readJsonlCandidates(
 	}
 }
 
-async function collectLegacyStopCandidateValues(cwd: string, sessionId: string): Promise<LegacyStopCandidateValues> {
+async function collectLegacyStopCandidateValues(
+	cwd: string,
+	sessionId: string,
+	preloadedIndexed?: Map<string, HostRecoveredReceiptPayload[]>,
+): Promise<LegacyStopCandidateValues> {
 	const candidates: LegacyStopCandidateValues = { stopValues: new Set(), goalValues: new Set() };
 	const addJson = async (file: string): Promise<void> => {
 		const text = await readBoundedRegularJsonText(file);
@@ -791,9 +911,11 @@ async function collectLegacyStopCandidateValues(cwd: string, sessionId: string):
 			paths.some(entry => typeof entry === "string" && entry.endsWith("human-cancellation.json"))
 		);
 	});
-	const indexedDomains = [HUMAN_CANCELLATION_DOMAIN, STOPPED_HISTORY_DOMAIN, INLINE_CANCELLATION_DOMAIN];
+	const indexedDomains = INDEXED_STOP_RECOVERY_DOMAINS;
 	const indexed = await Promise.all(
-		indexedDomains.map(domain => readIndexedHostRecoveredReceiptPayloads(domain, cwd, sessionId)),
+		indexedDomains.map(
+			domain => preloadedIndexed?.get(domain) ?? readIndexedHostRecoveredReceiptPayloads(domain, cwd, sessionId),
+		),
 	);
 	for (const list of indexed) {
 		for (const { parts } of list) {
@@ -810,88 +932,95 @@ async function collectLegacyStopCandidateValues(cwd: string, sessionId: string):
 	return candidates;
 }
 
-async function scanUnindexedLegacyStopRecoveryReceipts(domain: string): Promise<LegacyStopRecoveryReceipt[]> {
-	const receipts: LegacyStopRecoveryReceipt[] = [];
-	let scannedEntries = 0;
-	const processReceipt = async (
-		file: string,
-		digest: string,
-		usableKey: string | undefined,
-	): Promise<LegacyStopRecoveryReceipt | undefined> => {
-		const stat = await fs.lstat(file).catch(() => undefined);
-		if (!stat?.isFile() || stat.isSymbolicLink()) return undefined;
-		if (process.platform !== "win32" && typeof process.getuid === "function" && stat.uid !== process.getuid()) {
-			return undefined;
-		}
-		if (stat.size > MAX_LEGACY_RECOVERY_RECEIPT_BYTES) return undefined;
-		const raw = await readRegularUtf8File(file);
-		if (!raw) return undefined;
-		let parsed: unknown;
-		try {
-			parsed = JSON.parse(raw);
-		} catch {
-			return undefined;
-		}
-		if (!isRecord(parsed) || parsed.version !== 1 || parsed.digest !== digest || parsed.domain !== domain)
-			return undefined;
-		if (typeof parsed.hmac !== "string" || !HOST_AUTH_PATTERN.test(parsed.hmac)) return undefined;
-		// The base receipt format is exactly version, digest, domain, and HMAC.
-		if ("payload" in parsed || "hostAuth" in parsed || "hostAuthKeyId" in parsed) return undefined;
-		return { digest, hmac: parsed.hmac, ...(usableKey ? { usableKey } : {}), mtimeMs: stat.mtimeMs };
-	};
-	for (const directory of stopRecoveryDirectories()) {
-		if (!(await ensureStopRecoveryDirectory(directory, false))) continue;
-		let dirents: { name: string; isFile(): boolean }[];
-		try {
-			dirents = await fs.readdir(directory, { withFileTypes: true });
-		} catch {
-			continue;
-		}
-		const keyText = (await readRegularUtf8File(path.join(directory, STOP_RECOVERY_KEY_FILENAME)))?.trim();
-		const usableKey = keyText && STOP_RECOVERY_KEY_PATTERN.test(keyText) ? keyText : undefined;
-		const candidates: Array<{ file: string; digest: string }> = [];
-		let exhausted = false;
-		for (const entry of dirents) {
-			if (++scannedEntries > MAX_LEGACY_RECOVERY_SCAN_ENTRIES) {
-				exhausted = true;
-				break;
-			}
-			if (!entry.isFile()) continue;
-			const match = /^([0-9a-f]{64})\.json$/.exec(entry.name);
-			if (!match?.[1]) continue;
-			candidates.push({ file: path.join(directory, entry.name), digest: match[1] });
-		}
-		for (let offset = 0; offset < candidates.length; offset += 64) {
-			const batch = candidates.slice(offset, offset + 64);
-			const parsedBatch = await Promise.all(
-				batch.map(candidate => processReceipt(candidate.file, candidate.digest, usableKey)),
-			);
-			for (const receipt of parsedBatch) if (receipt) receipts.push(receipt);
-		}
-		if (exhausted) return receipts;
+async function readLegacyStopRecoveryReceipt(
+	directory: string,
+	digest: string,
+	domain: string,
+	usableKey: string | undefined,
+): Promise<LegacyStopRecoveryReceipt | undefined> {
+	const file = path.join(directory, `${digest}.json`);
+	const stat = await fs.lstat(file).catch(() => undefined);
+	if (!stat?.isFile() || stat.isSymbolicLink()) return undefined;
+	if (process.platform !== "win32" && typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+		return undefined;
 	}
-	return receipts;
+	if (stat.size > MAX_LEGACY_RECOVERY_RECEIPT_BYTES) return undefined;
+	const raw = await readRegularUtf8File(file);
+	if (!raw) return undefined;
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
+	} catch {
+		return undefined;
+	}
+	if (!isRecord(parsed) || parsed.version !== 1 || parsed.digest !== digest || parsed.domain !== domain)
+		return undefined;
+	if (typeof parsed.hmac !== "string" || !HOST_AUTH_PATTERN.test(parsed.hmac)) return undefined;
+	// The base receipt format is exactly version, digest, domain, and HMAC.
+	if ("payload" in parsed || "hostAuth" in parsed || "hostAuthKeyId" in parsed) return undefined;
+	return { digest, hmac: parsed.hmac, ...(usableKey ? { usableKey } : {}), mtimeMs: stat.mtimeMs };
+}
+
+interface LegacyStopLookupContext {
+	installationSecret: string;
+	directories: Array<{ directory: string; usableKey?: string }>;
+}
+
+async function prepareLegacyStopLookupContext(): Promise<LegacyStopLookupContext | undefined> {
+	const existingDirectories: string[] = [];
+	for (const directory of stopRecoveryDirectories()) {
+		try {
+			const stat = fsSync.lstatSync(directory);
+			if (!stat.isDirectory() || stat.isSymbolicLink()) continue;
+			if (process.platform !== "win32" && typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+				continue;
+			}
+			existingDirectories.push(directory);
+		} catch {}
+	}
+	if (existingDirectories.length === 0) return undefined;
+	const installationSecret = await readExistingHostEvidenceSecret();
+	if (!installationSecret) return undefined;
+	const directories: Array<{ directory: string; usableKey?: string }> = [];
+	for (const directory of existingDirectories) {
+		const keyText = readRegularUtf8FileSync(path.join(directory, STOP_RECOVERY_KEY_FILENAME))?.trim();
+		directories.push({
+			directory,
+			...(keyText && STOP_RECOVERY_KEY_PATTERN.test(keyText) ? { usableKey: keyText } : {}),
+		});
+	}
+	return { installationSecret, directories };
 }
 
 async function readLegacyStopRecoveredReceiptPayloads(
 	domain: string,
 	cwd: string,
 	sessionId: string,
-	receipts: readonly LegacyStopRecoveryReceipt[],
 	candidates: LegacyStopCandidateValues,
+	lookup: LegacyStopLookupContext,
 ): Promise<HostRecoveredReceiptPayload[]> {
-	if (receipts.length === 0) return [];
 	const payloads = new Set<string>();
+	const addPayload = (payload: string): void => {
+		if (payloads.size < MAX_LEGACY_CANDIDATE_PAYLOADS) payloads.add(payload);
+	};
 	const stopValues = [...candidates.stopValues];
 	if (domain === HUMAN_CANCELLATION_DOMAIN) {
 		const goalIds: Array<string | undefined> = [undefined, ...candidates.goalValues];
 		const stops: Array<string | undefined> = [undefined, ...stopValues];
+		// Prefer the common marker shapes before the cross-product of stored ids.
 		for (const goalId of goalIds) {
+			const marker: HumanCancellationMarker = goalId ? { held: true, goalId } : { held: true, scope: "run" };
+			addPayload(humanMarkerPayload(cwd, sessionId, marker));
+		}
+		for (const stopGeneration of stops) {
+			if (!stopGeneration) continue;
+			addPayload(humanMarkerPayload(cwd, sessionId, { held: true, scope: "run", stopGeneration }));
+		}
+		for (const goalId of goalIds) {
+			if (!goalId) continue;
 			for (const stopGeneration of stops) {
-				const marker: HumanCancellationMarker = goalId
-					? { held: true, goalId, ...(stopGeneration ? { stopGeneration } : {}) }
-					: { held: true, scope: "run", ...(stopGeneration ? { stopGeneration } : {}) };
-				payloads.add(humanMarkerPayload(cwd, sessionId, marker));
+				if (!stopGeneration) continue;
+				addPayload(humanMarkerPayload(cwd, sessionId, { held: true, goalId, stopGeneration }));
 			}
 		}
 	} else if (domain === STOPPED_HISTORY_DOMAIN) {
@@ -910,21 +1039,22 @@ async function readLegacyStopRecoveredReceiptPayloads(
 		for (const state of ["stopped", "resumed"] as const) {
 			for (const stopGenerations of generationSets) {
 				const marker: StoppedHistoryMarker = stopGenerations === undefined ? { state } : { state, stopGenerations };
-				payloads.add(stoppedHistoryMarkerPayload(cwd, sessionId, marker));
+				addPayload(stoppedHistoryMarkerPayload(cwd, sessionId, marker));
 			}
 		}
 	} else {
 		return [];
 	}
 	const results: HostRecoveredReceiptPayload[] = [];
-	const installationSecret = await readExistingHostEvidenceSecret();
-	if (!installationSecret) return results;
+	const { installationSecret, directories } = lookup;
 	for (const payload of payloads) {
 		const envelope = hostEvidenceEnvelopeForExistingSecret(installationSecret, domain, payload);
 		if (!envelope) continue;
 		const digest = stopRecoveryDigest(domain, payload, envelope.hostAuth, envelope.hostAuthKeyId);
-		for (const receipt of receipts) {
-			if (receipt.digest !== digest) continue;
+		let matched: LegacyStopRecoveryReceipt | undefined;
+		for (const { directory, usableKey } of directories) {
+			const receipt = await readLegacyStopRecoveryReceipt(directory, digest, domain, usableKey);
+			if (!receipt) continue;
 			if (receipt.usableKey) {
 				const expected = stopRecoveryHmac(
 					receipt.usableKey,
@@ -940,22 +1070,21 @@ async function readLegacyStopRecoveredReceiptPayloads(
 					continue;
 				}
 			}
-			let parts: unknown;
-			try {
-				parts = JSON.parse(payload);
-			} catch {
-				continue;
-			}
-			if (
-				!Array.isArray(parts) ||
-				parts.length < 3 ||
-				parts[1] !== markerCwdIdentity(cwd) ||
-				parts[2] !== sessionId
-			) {
-				continue;
-			}
-			results.push({ parts, mtimeMs: receipt.mtimeMs });
+			matched = receipt;
+			break;
 		}
+		if (!matched) continue;
+		let parts: unknown;
+		try {
+			parts = JSON.parse(payload);
+		} catch {
+			continue;
+		}
+		if (!Array.isArray(parts) || parts.length < 3 || parts[1] !== markerCwdIdentity(cwd) || parts[2] !== sessionId) {
+			continue;
+		}
+		results.push({ parts, mtimeMs: matched.mtimeMs });
+		await migrateStopRecoveryReceipt(domain, cwd, sessionId, payload, envelope.hostAuth, envelope.hostAuthKeyId);
 	}
 	return results;
 }
@@ -966,10 +1095,16 @@ async function readHostRecoveredReceiptPayloads(
 	sessionId: string,
 ): Promise<HostRecoveredReceiptPayload[]> {
 	const indexed = await readIndexedHostRecoveredReceiptPayloads(domain, cwd, sessionId);
-	const legacyReceipts = await scanUnindexedLegacyStopRecoveryReceipts(domain);
-	if (legacyReceipts.length === 0) return indexed;
-	const candidates = await collectLegacyStopCandidateValues(cwd, sessionId);
-	const legacy = await readLegacyStopRecoveredReceiptPayloads(domain, cwd, sessionId, legacyReceipts, candidates);
+	const lookup = await prepareLegacyStopLookupContext();
+	if (!lookup) return indexed;
+	const indexedByDomain = new Map<string, HostRecoveredReceiptPayload[]>([[domain, indexed]]);
+	for (const indexedDomain of INDEXED_STOP_RECOVERY_DOMAINS) {
+		if (indexedByDomain.has(indexedDomain)) continue;
+		indexedByDomain.set(indexedDomain, await readIndexedHostRecoveredReceiptPayloads(indexedDomain, cwd, sessionId));
+	}
+	const candidates = await collectLegacyStopCandidateValues(cwd, sessionId, indexedByDomain);
+	const legacy = await readLegacyStopRecoveredReceiptPayloads(domain, cwd, sessionId, candidates, lookup);
+	if (legacy.length === 0) return indexed;
 	return [...indexed, ...legacy];
 }
 
@@ -1076,13 +1211,12 @@ async function readWorkspaceHumanMarker(
 		return { state: "absent" };
 	}
 	if (stopGeneration !== undefined) marker.stopGeneration = stopGeneration;
-	return await verifyMarkerEvidence(
-		HUMAN_CANCELLATION_DOMAIN,
-		humanMarkerPayload(cwd, sessionId, marker),
-		hostAuth,
-		keyId,
-		marker,
-	);
+	const payload = humanMarkerPayload(cwd, sessionId, marker);
+	const result = await verifyMarkerEvidence(HUMAN_CANCELLATION_DOMAIN, payload, hostAuth, keyId, marker);
+	if (result.state !== "absent") {
+		await migrateStopRecoveryReceipt(HUMAN_CANCELLATION_DOMAIN, cwd, sessionId, payload, hostAuth, keyId);
+	}
+	return result;
 }
 
 async function readAuthenticatedHumanMarker(
@@ -1267,13 +1401,12 @@ async function readWorkspaceStoppedHistoryFence(
 	}
 	const marker: StoppedHistoryMarker =
 		stopGenerations === undefined ? { state: raw.state } : { state: raw.state, stopGenerations };
-	return verifyMarkerEvidence(
-		STOPPED_HISTORY_DOMAIN,
-		stoppedHistoryMarkerPayload(cwd, sessionId, marker),
-		hostAuth,
-		keyId,
-		marker,
-	);
+	const payload = stoppedHistoryMarkerPayload(cwd, sessionId, marker);
+	const result = await verifyMarkerEvidence(STOPPED_HISTORY_DOMAIN, payload, hostAuth, keyId, marker);
+	if (result.state !== "absent") {
+		await migrateStopRecoveryReceipt(STOPPED_HISTORY_DOMAIN, cwd, sessionId, payload, hostAuth, keyId);
+	}
+	return result;
 }
 
 function stoppedHistoryCovers(marker: StoppedHistoryMarker, generations: readonly string[]): boolean {

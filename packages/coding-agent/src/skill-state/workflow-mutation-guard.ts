@@ -3315,6 +3315,29 @@ function analyzeEarlierInterpreterWrites(
 	return context;
 }
 
+function localPythonModuleFiles(cwd: string, module: string): string[] {
+	const parts = module.split(".");
+	if (parts.length === 0 || parts.some(part => !/^[A-Za-z_]\w*$/.test(part))) return [];
+	const found: string[] = [];
+	const exists = (file: string): boolean => {
+		try {
+			fsSync.lstatSync(file);
+			return true;
+		} catch (error) {
+			return (error as NodeJS.ErrnoException).code !== "ENOENT";
+		}
+	};
+	for (let index = 1; index < parts.length; index++) {
+		const parentInit = path.join(cwd, ...parts.slice(0, index), "__init__.py");
+		if (exists(parentInit)) found.push(parentInit);
+	}
+	const base = path.join(cwd, ...parts);
+	for (const candidate of [`${base}.py`, path.join(base, "__init__.py"), path.join(base, "__main__.py")]) {
+		if (exists(candidate)) found.push(candidate);
+	}
+	return found;
+}
+
 function collectInterpreterOneLinerWrites(
 	command: string,
 	targets: ExtractedTargets,
@@ -3389,8 +3412,8 @@ function collectInterpreterOneLinerWrites(
 					targets.unknown = true;
 					continue;
 				}
-				scanInterpreterWrites(script, "js", targets);
-				if (interpreterCodeContainsWriteApi(script, "js", api)) {
+				scanInterpreterWrites(script, "js", targets, undefined, matchCwd);
+				if (interpreterCodeContainsWriteApi(script, "js", api) || javaScriptLoadsWorkerOrUndetermined(script)) {
 					targets.explicitMutation = true;
 					targets.unknown = true;
 				}
@@ -3405,6 +3428,7 @@ function collectInterpreterOneLinerWrites(
 		let sawUnmodeledOption = false;
 		let sawCodeOption = false;
 		let moduleMode = false;
+		let moduleSpecifier: string | undefined;
 		let scriptSeen = false;
 		let optionTerminator = false;
 		const positionals: string[] = [];
@@ -3435,7 +3459,12 @@ function collectInterpreterOneLinerWrites(
 				(flagWord === "-m" || flagWord.startsWith("-m"))
 			) {
 				moduleMode = true;
-				if (flagWord === "-m") index++;
+				if (flagWord === "-m") {
+					moduleSpecifier = words[index + 1];
+					index++;
+				} else {
+					moduleSpecifier = flagWord.slice(2);
+				}
 				continue;
 			}
 			// Node/Bun preload flags load a module the scanner never sees, so fail closed
@@ -3551,13 +3580,47 @@ function collectInterpreterOneLinerWrites(
 				collectPythonSystemWrites(script, targets, depth, perlStartupConfigured);
 				continue;
 			}
-			if (interpreterCodeContainsWriteApi(script, language, api)) {
+			if (language === "js") {
+				scanInterpreterWrites(script, "js", targets, undefined, matchCwd);
+			}
+			if (
+				interpreterCodeContainsWriteApi(script, language, api) ||
+				(language === "js" && javaScriptLoadsWorkerOrUndetermined(script))
+			) {
 				targets.explicitMutation = true;
 				targets.unknown = true;
 				return;
 			}
 		}
-		if (sawCodeOption || moduleMode || positionals.length === 0) continue;
+		if (moduleMode && !sawCodeOption) {
+			const rawModule = moduleSpecifier?.trim();
+			if (moduleSpecifier === undefined || rawModule === undefined || rawModule.length === 0) continue;
+			if (
+				(!moduleSpecifier.startsWith("$'") && shellWordHasExpansion(moduleSpecifier)) ||
+				hasUnquotedGlobCharacters(moduleSpecifier)
+			) {
+				targets.explicitMutation = true;
+				targets.unknown = true;
+				addUndeterminedDetail(targets, "a python -m module name is not a literal value");
+				continue;
+			}
+			const module = cleanShellWord(moduleSpecifier);
+			if (!module) continue;
+			if (matchCwd === null || matchCwd === undefined) {
+				targets.explicitMutation = true;
+				targets.unknown = true;
+				addUndeterminedDetail(
+					targets,
+					`The python -m module \`${module}\` could not be checked against the cwd because the working directory is unknown`,
+				);
+				continue;
+			}
+			for (const file of localPythonModuleFiles(matchCwd, module)) {
+				addFileBackedInterpreter(targets, file, "py", matchCwd, earlierForMatch());
+			}
+			continue;
+		}
+		if (sawCodeOption || positionals.length === 0) continue;
 		const first = cleanShellWord(positionals[0] ?? "") ?? "";
 		if (binary === "bun" || binary === "deno") {
 			const nonScriptSubcommands = binary === "bun" ? BUN_NON_SCRIPT_SUBCOMMANDS : DENO_NON_SCRIPT_SUBCOMMANDS;
@@ -3863,6 +3926,143 @@ function skipJavaScriptTrivia(script: string, index: number): number {
 	return index;
 }
 
+function readJavaScriptStringLiteralToken(
+	script: string,
+	index: number,
+): { raw: string; value: string; end: number } | undefined {
+	const quote = script[index];
+	if (quote !== '"' && quote !== "'") return undefined;
+	const end = skipNoise(script, index, "js");
+	if (end <= index + 1 || script[end - 1] !== quote) return undefined;
+	const raw = script.slice(index, end);
+	const value = simpleLiteral(raw);
+	if (value === null) return undefined;
+	return { raw, value, end };
+}
+
+function skipJavaScriptBalancedBraces(script: string, index: number): number | undefined {
+	if (script[index] !== "{") return undefined;
+	let cursor = index + 1;
+	let depth = 1;
+	while (cursor < script.length) {
+		const character = script[cursor];
+		if (character === "'") {
+			cursor = skipNoise(script, cursor, "js");
+			continue;
+		}
+		if (character === "`") {
+			const template = readJavaScriptTemplate(script, cursor);
+			if (!template) return undefined;
+			cursor = template.end;
+			continue;
+		}
+		const noise = skipNoise(script, cursor, "js");
+		if (noise !== cursor) {
+			cursor = noise;
+			continue;
+		}
+		if (character === "{") depth += 1;
+		else if (character === "}") {
+			depth -= 1;
+			if (depth === 0) return cursor;
+		}
+		cursor += 1;
+	}
+	return undefined;
+}
+
+interface JavaScriptImportBindings {
+	named: Array<{ imported: string; local: string }>;
+	namespaces: string[];
+	defaults: string[];
+}
+
+function parseJavaScriptImportBindings(clauseText: string): JavaScriptImportBindings {
+	let cleaned = "";
+	let cursor = 0;
+	while (cursor < clauseText.length) {
+		const next = skipNoise(clauseText, cursor, "js");
+		if (next !== cursor) {
+			const isComment = clauseText.startsWith("//", cursor) || clauseText.startsWith("/*", cursor);
+			cleaned += isComment ? " " : "";
+			cursor = next;
+			continue;
+		}
+		cleaned += clauseText[cursor];
+		cursor += 1;
+	}
+	const bindings: JavaScriptImportBindings = { named: [], namespaces: [], defaults: [] };
+	const braceStart = cleaned.indexOf("{");
+	let braceEnd = -1;
+	if (braceStart >= 0) {
+		braceEnd = cleaned.indexOf("}", braceStart);
+		if (braceEnd < 0) return bindings;
+		const entries = cleaned.slice(braceStart + 1, braceEnd);
+		for (const rawEntry of entries.split(",")) {
+			const entry = rawEntry.trim().replace(/^type\s+/, "");
+			if (!entry) continue;
+			const match = /^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(entry);
+			if (!match?.[1]) continue;
+			bindings.named.push({ imported: match[1], local: match[2] ?? match[1] });
+		}
+	}
+	let outside = braceStart >= 0 ? cleaned.slice(0, braceStart) + cleaned.slice(braceEnd + 1) : cleaned;
+	for (const match of outside.matchAll(/\*\s+as\s+([A-Za-z_$][\w$]*)/g)) {
+		if (match[1]) bindings.namespaces.push(match[1]);
+	}
+	outside = outside.replace(/\*\s+as\s+[A-Za-z_$][\w$]*/g, " ").replace(/\btype\b/g, " ");
+	for (const token of outside.split(/[\s,]+/)) {
+		if (/^[A-Za-z_$][\w$]*$/.test(token)) bindings.defaults.push(token);
+	}
+	return bindings;
+}
+
+interface JavaScriptImportClause {
+	source: string;
+	bindings: JavaScriptImportBindings;
+	end: number;
+}
+
+function readJavaScriptImportClause(script: string, cursor: number): JavaScriptImportClause | undefined {
+	let p = cursor;
+	while (p < script.length) {
+		p = skipJavaScriptTrivia(script, p);
+		const ch = script[p];
+		if (ch === undefined || ch === ";") return undefined;
+		if (ch === "{") {
+			const close = skipJavaScriptBalancedBraces(script, p);
+			if (close === undefined) return undefined;
+			p = close + 1;
+			continue;
+		}
+		if (ch === "*" || ch === ",") {
+			p += 1;
+			continue;
+		}
+		if (ch === "'" || ch === '"') return undefined;
+		if (ch === "`") {
+			const template = readJavaScriptTemplate(script, p);
+			if (!template) return undefined;
+			p = template.end;
+			continue;
+		}
+		if (!/[A-Za-z_$]/.test(ch)) return undefined;
+		const word = /^[A-Za-z_$][\w$]*/.exec(script.slice(p))?.[0];
+		if (!word) return undefined;
+		if (word === "from") {
+			const literal = readJavaScriptStringLiteralToken(script, skipJavaScriptTrivia(script, p + word.length));
+			if (!literal) return undefined;
+			return {
+				source: literal.value,
+				bindings: parseJavaScriptImportBindings(script.slice(cursor, p)),
+				end: literal.end,
+			};
+		}
+		p += word.length;
+	}
+	return undefined;
+}
+
 function javaScriptExposesConstructor(script: string, index: number): boolean {
 	if (script[index] === ".") {
 		const member = skipJavaScriptTrivia(script, index + 1);
@@ -3981,17 +4181,23 @@ function readJavaScriptTemplate(
 	script: string,
 	index: number,
 	depth = 0,
-): { end: number; expressions: string[] } | undefined {
+): { end: number; expressions: string[]; literals: string[] } | undefined {
 	if (depth >= 8) return undefined;
 	const expressions: string[] = [];
+	const literals: string[] = [];
+	let literalStart = index + 1;
 	let cursor = index + 1;
 	while (cursor < script.length) {
 		if (script[cursor] === "\\") {
 			cursor += 2;
 			continue;
 		}
-		if (script[cursor] === "`") return { end: cursor + 1, expressions };
+		if (script[cursor] === "`") {
+			literals.push(script.slice(literalStart, cursor));
+			return { end: cursor + 1, expressions, literals };
+		}
 		if (script.startsWith("${", cursor)) {
+			literals.push(script.slice(literalStart, cursor));
 			const start = cursor + 2;
 			cursor = start;
 			let braces = 1;
@@ -4021,6 +4227,7 @@ function readJavaScriptTemplate(
 			}
 			if (braces !== 0) return undefined;
 			expressions.push(script.slice(start, cursor - 1));
+			literalStart = cursor;
 			continue;
 		}
 		cursor += 1;
@@ -7314,17 +7521,51 @@ function scanInterpreterWrites(
 	language: "py" | "js",
 	targets: ExtractedTargets,
 	scriptDir?: string,
+	cwd?: string | null,
 ): void {
 	let index = 0;
 	const recognizedPathMethodIndexes = new Set<number>();
 	const pythonAliases = language === "py" ? collectPythonFileImportAliases(code) : undefined;
+	const bunShellBindings = language === "js" ? collectJavaScriptShellTemplateBindings(code) : new Set<string>();
 	const assignments = collectSimpleInterpreterAssignments(code, language);
 	const maskedCode = maskInterpreterExecutableCode(code, language);
 	while (index < code.length) {
+		if (language === "js") {
+			const bunTemplateAt = bunShellTemplateStart(code, index, bunShellBindings);
+			if (bunTemplateAt !== undefined) {
+				const template = readJavaScriptTemplate(code, bunTemplateAt);
+				if (!template) {
+					targets.explicitMutation = true;
+					targets.unknown = true;
+					return;
+				}
+				for (const expression of template.expressions) {
+					scanInterpreterWrites(expression, "js", targets, scriptDir, cwd);
+				}
+				const shellText =
+					template.expressions.length > 0 ? template.literals.join("") : (template.literals[0] ?? "");
+				if (shellText.trim().length > 0) {
+					const nested = extractBashTargets({ command: shellText }, 1, false, cwd, undefined, true);
+					mergeExtractedTargets(targets, nested);
+				}
+				if (template.expressions.length > 0) {
+					targets.explicitMutation = true;
+					targets.unknown = true;
+					addUndeterminedDetail(
+						targets,
+						"a Bun shell template contains an interpolated command, operand, or write destination",
+					);
+				}
+				index = template.end;
+				continue;
+			}
+		}
 		if (language === "js" && code[index] === "`") {
 			const template = readJavaScriptTemplate(code, index);
 			if (template) {
-				for (const expression of template.expressions) scanInterpreterWrites(expression, "js", targets, scriptDir);
+				for (const expression of template.expressions) {
+					scanInterpreterWrites(expression, "js", targets, scriptDir, cwd);
+				}
 				index = template.end;
 				continue;
 			}
@@ -7687,7 +7928,10 @@ function extractCodeToolTargets(toolName: string, args: unknown): ExtractedTarge
 		} else if (cellRecord.language === "js") {
 			collectGjcPathReferences(stripInterpreterNoiseForReferences(cellRecord.code, "js"), targets);
 			scanInterpreterWrites(cellRecord.code, "js", targets);
-			if (interpreterCodeContainsWriteApi(cellRecord.code, "js")) {
+			if (
+				interpreterCodeContainsWriteApi(cellRecord.code, "js") ||
+				javaScriptLoadsWorkerOrUndetermined(cellRecord.code)
+			) {
 				targets.unknown = true;
 				targets.explicitMutation = true;
 			}
@@ -8075,14 +8319,14 @@ function fileBackedJavaScriptIsOpaque(script: string): boolean {
 
 function collectJavaScriptRelativeImportSpecifiers(script: string): string[] {
 	const specs = new Set<string>();
-	const add = (raw: string | undefined): void => {
+	const addSource = (source: string | undefined): void => {
+		if (!source) return;
+		if (source.startsWith("./") || source.startsWith("../") || source.startsWith("/")) specs.add(source);
+	};
+	const addRaw = (raw: string | undefined): void => {
 		if (!raw) return;
 		const literal = simpleLiteral(raw.trim());
-		if (literal === null) return;
-		if (literal.startsWith("./") || literal.startsWith("../") || literal.startsWith("/")) specs.add(literal);
-	};
-	const addSpecifier = (specifier: string | undefined): void => {
-		if (specifier) specs.add(specifier);
+		if (literal !== null) addSource(literal);
 	};
 	let index = 0;
 	while (index < script.length) {
@@ -8116,29 +8360,258 @@ function collectJavaScriptRelativeImportSpecifiers(script: string): string[] {
 		}
 		const cursor = skipJavaScriptTrivia(script, index + loader[1].length);
 		if (loader[1] === "export") {
-			const reexport =
-				/^(?:type\s+)?(?:\*\s*(?:as\s+[A-Za-z_$][\w$]*\s*)?from|\{[^}]*\}\s*from)\s*(['"])((?:\.\.?\/|\/)[^'"\n]*)\1/.exec(
-					script.slice(cursor),
-				);
-			if (reexport) addSpecifier(reexport[2]);
+			let at = cursor;
+			const typeKeyword = /^type(?![\w$])/.exec(script.slice(at));
+			if (typeKeyword) at = skipJavaScriptTrivia(script, at + typeKeyword[0].length);
+			if (script[at] === "*" || script[at] === "{") {
+				const clause = readJavaScriptImportClause(script, at);
+				if (clause) addSource(clause.source);
+			}
 			index += loader[1].length;
 			continue;
 		}
-		if (loader[1] === "require" || script[cursor] === "(") {
-			if (script[cursor] === "(") add(readArg(script, cursor + 1)?.raw);
+		if (loader[1] === "require") {
+			if (script[cursor] === "(") addRaw(readArg(script, cursor + 1)?.raw);
 			index += loader[1].length;
 			continue;
 		}
-		const rest = script.slice(cursor);
-		const direct = /^(['"])((?:\.\.?\/|\/)[^'"\n]*)\1/.exec(rest);
-		if (direct) addSpecifier(direct[2]);
-		else {
-			const clause = /^[^;'"`]*?\bfrom\s*(['"])((?:\.\.?\/|\/)[^'"\n]*)\1/.exec(rest);
-			if (clause) addSpecifier(clause[2]);
+		if (script[cursor] === "(") {
+			addRaw(readArg(script, cursor + 1)?.raw);
+			index += loader[1].length;
+			continue;
+		}
+		if (script[cursor] === ".") {
+			index += loader[1].length;
+			continue;
+		}
+		const direct = readJavaScriptStringLiteralToken(script, cursor);
+		if (direct) {
+			addSource(direct.value);
+		} else {
+			const clause = readJavaScriptImportClause(script, cursor);
+			if (clause) addSource(clause.source);
 		}
 		index += loader[1].length;
 	}
 	return [...specs];
+}
+
+function collectJavaScriptModuleBindings(
+	script: string,
+	matchesSource: (source: string) => boolean,
+): JavaScriptImportBindings {
+	const result: JavaScriptImportBindings = { named: [], namespaces: [], defaults: [] };
+	let index = 0;
+	while (index < script.length) {
+		if (script[index] === "`") {
+			const template = readJavaScriptTemplate(script, index);
+			if (template) {
+				index = template.end;
+				continue;
+			}
+		}
+		if (script[index] === "/") {
+			const end = skipJavaScriptRegex(script, index);
+			if (end !== undefined && end > index) {
+				index = end;
+				continue;
+			}
+		}
+		const next = skipNoise(script, index, "js");
+		if (next !== index) {
+			index = next;
+			continue;
+		}
+		if (!/[A-Za-z_$]/.test(script[index] ?? "") || /[\w$]/.test(script[index - 1] ?? "")) {
+			index++;
+			continue;
+		}
+		const loader = /^import(?![\w$])/.exec(script.slice(index));
+		if (!loader) {
+			index++;
+			continue;
+		}
+		const cursor = skipJavaScriptTrivia(script, index + loader[0].length);
+		if (script[cursor] === "." || script[cursor] === "(" || script[cursor] === "'" || script[cursor] === '"') {
+			index += loader[0].length;
+			continue;
+		}
+		const clause = readJavaScriptImportClause(script, cursor);
+		if (clause && matchesSource(clause.source)) {
+			result.named.push(...clause.bindings.named);
+			result.namespaces.push(...clause.bindings.namespaces);
+			result.defaults.push(...clause.bindings.defaults);
+		}
+		index += loader[0].length;
+	}
+	return result;
+}
+
+function collectJavaScriptShellTemplateBindings(script: string): Set<string> {
+	const bindings = collectJavaScriptModuleBindings(script, source => source === "bun");
+	const names = new Set<string>();
+	for (const entry of bindings.named) {
+		if (entry.imported === "$") names.add(entry.local);
+	}
+	return names;
+}
+
+function bunShellTemplateStart(code: string, index: number, bindings: ReadonlySet<string>): number | undefined {
+	const character = code[index];
+	const previous = code[index - 1] ?? "";
+	if (/[\w$.]/.test(previous)) return undefined;
+	if (character === "$") {
+		if (!bindings.has("$")) return undefined;
+		const template = skipJavaScriptTrivia(code, index + 1);
+		return code[template] === "`" ? template : undefined;
+	}
+	if (!/[A-Za-z_$]/.test(character ?? "")) return undefined;
+	const identifier = /^[A-Za-z_$][\w$]*/.exec(code.slice(index))?.[0];
+	if (!identifier) return undefined;
+	if (identifier === "Bun") {
+		let cursor = skipJavaScriptTrivia(code, index + 3);
+		if (code[cursor] !== ".") return undefined;
+		cursor = skipJavaScriptTrivia(code, cursor + 1);
+		if (code[cursor] !== "$") return undefined;
+		cursor = skipJavaScriptTrivia(code, cursor + 1);
+		return code[cursor] === "`" ? cursor : undefined;
+	}
+	if (bindings.has(identifier)) {
+		const template = skipJavaScriptTrivia(code, index + identifier.length);
+		return code[template] === "`" ? template : undefined;
+	}
+	return undefined;
+}
+
+interface JavaScriptWorkerLoad {
+	specifier: string;
+	resolution: "cwd" | "module";
+}
+
+interface JavaScriptWorkerLoadAnalysis {
+	loads: JavaScriptWorkerLoad[];
+	undetermined: boolean;
+}
+
+function parseJavaScriptWorkerUrlArgument(raw: string): string | undefined {
+	let cursor = skipJavaScriptTrivia(raw, 0);
+	if (!/^new(?![\w$])/.test(raw.slice(cursor))) return undefined;
+	cursor = skipJavaScriptTrivia(raw, cursor + 3);
+	if (!/^URL(?![\w$])/.test(raw.slice(cursor))) return undefined;
+	cursor = skipJavaScriptTrivia(raw, cursor + 3);
+	if (raw[cursor] !== "(") return undefined;
+	const first = readArg(raw, cursor + 1);
+	if (!first) return undefined;
+	const second = nextCallArg(raw, first.end);
+	if (!second) return undefined;
+	if (second.raw.trim().replace(/\s+/g, "") !== "import.meta.url") return undefined;
+	let after = skipJavaScriptTrivia(raw, second.end);
+	if (raw[after] !== ")") return undefined;
+	after = skipJavaScriptTrivia(raw, after + 1);
+	const tail = raw.slice(after).trim();
+	if (tail !== "" && tail !== ".href") return undefined;
+	return simpleLiteral(first.raw) ?? undefined;
+}
+
+function analyzeJavaScriptWorkerLoads(script: string): JavaScriptWorkerLoadAnalysis {
+	const bindings = collectJavaScriptModuleBindings(script, source => /^(?:node:)?worker_threads$/.test(source));
+	const workerNames = new Set(["Worker"]);
+	for (const entry of bindings.named) {
+		if (entry.imported === "Worker") workerNames.add(entry.local);
+	}
+	const workerNamespaces = new Set([...bindings.namespaces, ...bindings.defaults]);
+	const analysis: JavaScriptWorkerLoadAnalysis = { loads: [], undetermined: false };
+	let index = 0;
+	while (index < script.length) {
+		if (script[index] === "`") {
+			const template = readJavaScriptTemplate(script, index);
+			if (!template) break;
+			for (const expression of template.expressions) {
+				const nested = analyzeJavaScriptWorkerLoads(expression);
+				analysis.loads.push(...nested.loads);
+				if (nested.undetermined) analysis.undetermined = true;
+			}
+			index = template.end;
+			continue;
+		}
+		if (script[index] === "/") {
+			const end = skipJavaScriptRegex(script, index);
+			if (end !== undefined && end > index) {
+				index = end;
+				continue;
+			}
+		}
+		const next = skipNoise(script, index, "js");
+		if (next !== index) {
+			index = next;
+			continue;
+		}
+		if (!/[A-Za-z_$]/.test(script[index] ?? "") || /[\w$]/.test(script[index - 1] ?? "")) {
+			index++;
+			continue;
+		}
+		const word = /^[A-Za-z_$][\w$]*/.exec(script.slice(index))?.[0];
+		if (!word) {
+			index++;
+			continue;
+		}
+		if (word !== "new") {
+			index += word.length;
+			continue;
+		}
+		let cursor = skipJavaScriptTrivia(script, index + 3);
+		const callee = /^[A-Za-z_$][\w$]*/.exec(script.slice(cursor))?.[0];
+		if (!callee) {
+			index += 3;
+			continue;
+		}
+		let afterCallee = skipJavaScriptTrivia(script, cursor + callee.length);
+		let isWorker = workerNames.has(callee);
+		if (!isWorker && script[afterCallee] === ".") {
+			const memberAt = skipJavaScriptTrivia(script, afterCallee + 1);
+			if (
+				/^Worker(?![\w$])/.test(script.slice(memberAt)) &&
+				(workerNamespaces.has(callee) || callee === "globalThis")
+			) {
+				isWorker = true;
+				afterCallee = skipJavaScriptTrivia(script, memberAt + "Worker".length);
+			}
+		}
+		if (!isWorker) {
+			index += 3;
+			continue;
+		}
+		cursor = skipJavaScriptTrivia(script, afterCallee);
+		if (script[cursor] !== "(") {
+			index += 3;
+			continue;
+		}
+		const arg = readArg(script, cursor + 1);
+		if (!arg) {
+			analysis.undetermined = true;
+			index = cursor + 1;
+			continue;
+		}
+		const literal = simpleLiteral(arg.raw);
+		const specifier = literal ?? parseJavaScriptWorkerUrlArgument(arg.raw);
+		if (
+			specifier === null ||
+			specifier === undefined ||
+			specifier.length === 0 ||
+			/^[A-Za-z][A-Za-z0-9+.-]*:/.test(specifier)
+		) {
+			analysis.undetermined = true;
+		} else {
+			analysis.loads.push({ specifier, resolution: literal !== null ? "cwd" : "module" });
+		}
+		index = Math.max(arg.end, cursor + 1);
+	}
+	return analysis;
+}
+
+function javaScriptLoadsWorkerOrUndetermined(script: string): boolean {
+	const analysis = analyzeJavaScriptWorkerLoads(script);
+	return analysis.undetermined || analysis.loads.length > 0;
 }
 
 interface PythonImportDirective {
@@ -9505,7 +9978,7 @@ function scanFileBackedScriptTargets(
 			...(nested.undeterminedDetails ? { undeterminedDetails: nested.undeterminedDetails } : {}),
 		};
 	}
-	scanInterpreterWrites(script, language, scanned, scriptDir);
+	scanInterpreterWrites(script, language, scanned, scriptDir, cwd);
 	if (language === "py") {
 		collectPythonSystemWrites(script, scanned, 0, false);
 		collectPythonSubprocessLiteralWrites(script, scanned);
@@ -9519,6 +9992,7 @@ function scanFileBackedScriptTargets(
 		...(scanned.aliasSources ? { aliasSources: scanned.aliasSources } : {}),
 		...(scanned.pathReferences ? { pathReferences: scanned.pathReferences } : {}),
 		...(scanned.fileBackedInterpreters ? { fileBackedInterpreters: scanned.fileBackedInterpreters } : {}),
+		...(scanned.undeterminedDetails ? { undeterminedDetails: scanned.undeterminedDetails } : {}),
 	};
 }
 
@@ -9685,6 +10159,52 @@ async function collectFileBackedInterpreterScriptTargets(
 					continue;
 				}
 				await visit({ operand: imported, language: "js", cwd: effectiveCwd, ...earlierContext });
+			}
+			const workerAnalysis = analyzeJavaScriptWorkerLoads(sourceText);
+			if (workerAnalysis.undetermined) {
+				markUndetermined(
+					`The file-backed script \`${fact.operand}\` starts a Worker whose script could not be resolved statically; its writes could not be verified statically.`,
+				);
+			}
+			for (const load of workerAnalysis.loads) {
+				const bases =
+					load.resolution === "module"
+						? [scriptDir]
+						: path.isAbsolute(load.specifier)
+							? [""]
+							: [...new Set([effectiveCwd, scriptDir])];
+				let found = false;
+				let unreadable = false;
+				const resolvedLoads = new Set<string>();
+				for (const base of bases) {
+					const basePath = base === "" ? load.specifier : path.resolve(base, load.specifier);
+					const candidates = [
+						basePath,
+						...FILE_BACKED_JS_IMPORT_EXTENSIONS.map(extension => `${basePath}${extension}`),
+						...FILE_BACKED_JS_IMPORT_EXTENSIONS.map(extension => path.join(basePath, `index${extension}`)),
+					];
+					for (const candidate of candidates) {
+						try {
+							const stat = await fs.lstat(candidate);
+							if (stat.isFile()) {
+								found = true;
+								resolvedLoads.add(candidate);
+								break;
+							}
+						} catch (error) {
+							if ((error as NodeJS.ErrnoException).code !== "ENOENT") unreadable = true;
+						}
+					}
+				}
+				if (!found) {
+					markUndetermined(
+						`The file-backed script \`${fact.operand}\` loads Worker \`${load.specifier}\`, which could not be read (${unreadable ? "unreadable" : "not found"}); its writes could not be verified statically.`,
+					);
+					continue;
+				}
+				for (const resolvedLoad of resolvedLoads) {
+					await visit({ operand: resolvedLoad, language: "js", cwd: effectiveCwd, ...earlierContext });
+				}
 			}
 		} else if (fact.language === "py") {
 			const tryVisitPythonFile = async (
