@@ -1122,7 +1122,7 @@ function validatePendingWorkParentComponents(value: unknown): readonly string[] 
 			component === ".." ||
 			component.includes("\0") ||
 			component.includes("/") ||
-			(process.platform === "win32" && component.includes("\\"))
+			(managedStoragePlatform() === "win32" && component.includes("\\"))
 		)
 			throw pendingWorkInvalid();
 		length += component.length + (components.length === 0 ? 0 : 1);
@@ -3706,7 +3706,17 @@ export class ManagedSessionDescendantStore {
 		)
 			return;
 		const stagingStat = lstatBigIntMaybeSync(staging);
-		if (!stagingStat?.isFile() || stagingStat.isSymbolicLink()) return;
+		if (!stagingStat) {
+			const destinationStat = lstatBigIntMaybeSync(destination);
+			if (destinationStat && matchesReplacementSuccessor(destinationStat, successor) && destinationStat.nlink > 1n) {
+				throw new ReplacementReceiptCaptureDeferredError(
+					receiptPath,
+					new Error("managed_replace_staging_missing_hard_link"),
+				);
+			}
+			return;
+		}
+		if (!stagingStat.isFile() || stagingStat.isSymbolicLink()) return;
 		if (!matchesReplacementSuccessor(stagingStat, successor)) return;
 		const destinationStat = lstatBigIntMaybeSync(destination);
 		if (!destinationStat?.isFile() || destinationStat.isSymbolicLink()) return;
@@ -3718,6 +3728,7 @@ export class ManagedSessionDescendantStore {
 			allowHardLink = false;
 		} else return;
 		const removed = exactReaperUnlinkSync(staging, stagingStat, successor.sha256, allowHardLink, this.#subtreeRoot);
+		reportNativeRemnantNames(this.#baseDir, names => this.#noteCreatedRemnantNames(names), removed);
 		if (removed.ok) {
 			try {
 				fsyncDirectory(this.#baseDir);
@@ -3728,6 +3739,18 @@ export class ManagedSessionDescendantStore {
 				);
 			}
 			return;
+		}
+		const uncertain =
+			removed.code === "cleanup_pending" ||
+			removed.detachedPath !== undefined ||
+			removed.retainedSuccessorPath !== undefined ||
+			removed.retainedPlaceholderPath !== undefined ||
+			removed.retainedUnknownPath !== undefined;
+		if (uncertain) {
+			throw new ReplacementReceiptCaptureDeferredError(
+				receiptPath,
+				new Error(removed.code ?? "managed_replace_cleanup_receipt_invalid"),
+			);
 		}
 		if (removed.code === "not_found") return;
 		const current = lstatBigIntMaybeSync(staging);

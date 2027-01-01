@@ -3,6 +3,8 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { NativeExactUnlinkResult } from "@gajae-code/natives";
+import * as native from "@gajae-code/natives";
 import { captureManagedFileNoFollow } from "../../src/sdk/session-readonly/inspection";
 import {
 	ManagedSessionDescendantStore,
@@ -689,6 +691,94 @@ describe("unindexed old-writer recovery and marker failures", () => {
 				delete ManagedSessionStorageTestHooks.afterReplaceStep;
 				store.close();
 			}
+		}
+	});
+
+	it("retains a cleanup receipt when staging removal reports detached cleanup_pending and retries repair", async () => {
+		const scope = createScope(root);
+		const destination = path.join(scope, "session.jsonl");
+		const store = openStore(root, scope);
+		try {
+			store.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
+			await interruptOldWriterAfterExchange();
+			const receiptName = fs.readdirSync(scope).find(name => name.startsWith(".gjc-replace-cleanup-"));
+			const stagingName = fs
+				.readdirSync(scope)
+				.find(name => name.startsWith(".session.jsonl.") && name.endsWith(".replacement"));
+			expect(receiptName).toBeDefined();
+			expect(stagingName).toBeDefined();
+			const stagingPath = path.join(scope, stagingName!);
+			const detachedPath = path.join(
+				scope,
+				`.gjc-remnant-reap-${Buffer.from("session.jsonl").toString("hex")}-${randomUUID()}`,
+			);
+			const realExactUnlinkDirect = native.exactUnlinkDirect;
+			let failuresRemaining = 2;
+			vi.spyOn(native, "exactUnlinkDirect").mockImplementation((pathname, expected) => {
+				if (failuresRemaining > 0 && pathname === stagingPath) {
+					failuresRemaining--;
+					return { ok: false, code: "cleanup_pending", detachedPath } as NativeExactUnlinkResult;
+				}
+				return realExactUnlinkDirect(pathname, expected);
+			});
+			expect(() => store.readExpected("session.jsonl")).toThrow("source_changed");
+			expect(fs.readFileSync(path.join(scope, receiptName!), "utf8")).toContain("successor");
+			expect(fs.lstatSync(destination, { bigint: true }).nlink).toBe(2n);
+			expect(markerFiles(root)).toHaveLength(1);
+			store.replaceSync("session.jsonl", Buffer.from("recovered after cleanup failure\n"));
+			expect(fs.readFileSync(destination, "utf8")).toBe("recovered after cleanup failure\n");
+			expect(fs.lstatSync(destination, { bigint: true }).nlink).toBe(1n);
+			expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-cleanup-"))).toEqual([]);
+			expect(
+				fs.readdirSync(scope).filter(name => name.startsWith(".session.jsonl.") && name.endsWith(".replacement")),
+			).toEqual([]);
+			expect(markerFiles(root)).toEqual([]);
+		} finally {
+			store.close();
+		}
+	});
+
+	it("keeps a cleanup receipt while a detached staging alias still pins the destination", async () => {
+		const scope = createScope(root);
+		const destination = path.join(scope, "session.jsonl");
+		const store = openStore(root, scope);
+		try {
+			store.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
+			await interruptOldWriterAfterExchange();
+			const stagingName = fs
+				.readdirSync(scope)
+				.find(name => name.startsWith(".session.jsonl.") && name.endsWith(".replacement"));
+			expect(stagingName).toBeDefined();
+			const stagingPath = path.join(scope, stagingName!);
+			const detachedPath = path.join(
+				scope,
+				`.gjc-remnant-reap-${Buffer.from("session.jsonl").toString("hex")}-${randomUUID()}`,
+			);
+			const realExactUnlinkDirect = native.exactUnlinkDirect;
+			let firstAttempt = true;
+			vi.spyOn(native, "exactUnlinkDirect").mockImplementation((pathname, expected) => {
+				if (firstAttempt && pathname === stagingPath) {
+					firstAttempt = false;
+					fs.renameSync(stagingPath, detachedPath);
+					return { ok: false, code: "cleanup_pending", detachedPath } as NativeExactUnlinkResult;
+				}
+				return realExactUnlinkDirect(pathname, expected);
+			});
+			expect(() => store.readExpected("session.jsonl")).toThrow("source_changed");
+			const receiptName = fs.readdirSync(scope).find(name => name.startsWith(".gjc-replace-cleanup-"));
+			expect(receiptName).toBeDefined();
+			expect(markerFiles(root)).toHaveLength(1);
+			expect(() => store.replaceSync("session.jsonl", Buffer.from("blocked\n"))).toThrow("source_changed");
+			expect(fs.readdirSync(scope).some(name => name.startsWith(".gjc-replace-cleanup-"))).toBe(true);
+			expect(markerFiles(root)).toHaveLength(1);
+			fs.unlinkSync(detachedPath);
+			expect(fs.lstatSync(destination, { bigint: true }).nlink).toBe(1n);
+			store.replaceSync("session.jsonl", Buffer.from("recovered after alias removal\n"));
+			expect(fs.readFileSync(destination, "utf8")).toBe("recovered after alias removal\n");
+			expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-cleanup-"))).toEqual([]);
+			expect(markerFiles(root)).toEqual([]);
+		} finally {
+			store.close();
 		}
 	});
 });
