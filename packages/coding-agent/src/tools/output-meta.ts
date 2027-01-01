@@ -1333,7 +1333,11 @@ function inlineExcerpt(
 	const headBudget = Math.max(0, Math.min(headBytes, Math.floor(budget / 2)));
 	const tailBudget = Math.max(0, Math.min(tailBytes, budget - headBudget));
 	const tailOnlyBytes = Math.min(maxInlineBytes, tailBytes);
-	const useMiddle = headBudget > 0 && (artifactId !== undefined || !fullText.includes(UNTRUSTED_FENCE_OPEN));
+	const preservePriorPartialLine = existingMeta?.truncation?.partialLine !== undefined;
+	const useMiddle =
+		!preservePriorPartialLine &&
+		headBudget > 0 &&
+		(artifactId !== undefined || !fullText.includes(UNTRUSTED_FENCE_OPEN));
 	let truncated = useMiddle
 		? truncateMiddle(fullText, {
 				maxBytes: headBudget + tailBudget,
@@ -1367,8 +1371,13 @@ function inlineExcerpt(
 		newContent.push({ type: "text", text: truncated.content });
 	}
 
-	const outputLines = truncated.outputLines ?? truncated.totalLines;
-	const outputBytes = truncated.outputBytes ?? truncated.totalBytes;
+	const fullTextIsFenced = hasOuterUntrustedFence(fullText);
+	const fullTextSource = fullTextIsFenced
+		? fullText.slice(UNTRUSTED_FENCE_OPEN.length, fullText.length - UNTRUSTED_FENCE_CLOSE.length)
+		: fullText;
+	const fenceOverheadLines = fullTextIsFenced
+		? Math.max(0, fenceLineCount(fullText) - (fullTextSource.length === 0 ? 0 : fullTextSource.split("\n").length))
+		: 0;
 	const retainedSourceContent = hasOuterUntrustedFence(truncated.content)
 		? truncated.content.slice(
 				UNTRUSTED_FENCE_OPEN.length,
@@ -1377,6 +1386,8 @@ function inlineExcerpt(
 		: truncated.content;
 	const retainedSourceLines = retainedSourceContent.length === 0 ? 0 : retainedSourceContent.split("\n").length;
 	const retainedSourceBytes = Buffer.byteLength(retainedSourceContent, "utf-8");
+	const outputLines = fullTextIsFenced ? retainedSourceLines : (truncated.outputLines ?? truncated.totalLines);
+	const outputBytes = truncated.outputBytes ?? truncated.totalBytes;
 
 	// If a prior truncation exists from spillLargeResultToArtifact (not from tool-owned window
 	// metadata like read with explicit ranges), preserve its totals instead of using the
@@ -1390,18 +1401,32 @@ function inlineExcerpt(
 	// The read tool produces nextOffset for pagination, which must survive the backstop.
 	const isToolOwnedWindow = priorTruncation?.nextOffset !== undefined;
 	const rangeBaseProp = priorTruncation?.rangeBase ? { rangeBase: priorTruncation.rangeBase } : {};
-	const priorStart =
+	const rawPriorStart =
 		priorTruncation?.shownRange?.start ??
 		priorTruncation?.tailRange?.start ??
 		priorTruncation?.headRange?.start;
-	const priorEnd =
+	const rawPriorEnd =
 		priorTruncation?.shownRange?.end ??
 		priorTruncation?.tailRange?.end ??
 		priorTruncation?.headRange?.end;
+	const hasValidPriorRange =
+		rawPriorEnd !== undefined &&
+		rawPriorEnd >= 1 &&
+		(rawPriorStart === undefined || rawPriorEnd >= rawPriorStart);
+	const priorStart = hasValidPriorRange ? rawPriorStart : undefined;
+	const priorEnd = hasValidPriorRange ? rawPriorEnd : undefined;
 	// Preserve prior totals when they exist (either from spill or tool-owned window).
 	// The backstop's truncated view has reduced totalLines/totalBytes that don't reflect
 	// the original full output or window.
-	const realTotalLines = priorTruncation?.totalLines ?? truncated.totalLines;
+	const priorTotalLines = priorTruncation?.totalLines;
+	const priorTotalIsFenceInclusive =
+		fullTextIsFenced && (priorTruncation?.rangeBase === undefined || priorTruncation?.rangeBase === "rendered");
+	const realTotalLines =
+		priorTotalLines !== undefined
+			? priorTotalIsFenceInclusive
+				? Math.max(0, priorTotalLines - fenceOverheadLines)
+				: priorTotalLines
+			: Math.max(0, truncated.totalLines - fenceOverheadLines);
 	const realTotalBytes = priorTruncation?.totalBytes ?? truncated.totalBytes;
 	const tailShownRange =
 		priorEnd !== undefined

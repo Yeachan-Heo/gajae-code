@@ -167,6 +167,22 @@ describe("read raw line ranges", () => {
 		expect(oversized.details?.truncation?.firstLineExceedsLimit).toBe(true);
 		expect(textOf(oversized)).toContain("[Raw read capped at");
 
+		const backstopSettings = Settings.isolated({
+			"read.summarize.enabled": false,
+			"tools.maxInlineResultBytes": 16,
+			"tools.artifactHeadBytes": 0,
+		});
+		const backstopWrapped = wrapToolWithMetaNotice(new ReadTool(createSession(tmpDir, backstopSettings)));
+		const backstop = await backstopWrapped.execute(
+			"first-line-huge-backstop",
+			{ path: `${firstLine}:1-1:raw` },
+			undefined,
+			undefined,
+			createContext(backstopSettings, tmpDir),
+		);
+		const backstopShown = backstop.details?.meta?.truncation?.shownRange;
+		expect(backstopShown?.end).toBeGreaterThanOrEqual(backstopShown?.start ?? 1);
+
 		const rangeScoped = path.join(tmpDir, "range-scoped.txt");
 		await fsp.writeFile(
 			rangeScoped,
@@ -265,8 +281,13 @@ describe("read raw line ranges", () => {
 		expect(local.details?.spillEligible).toBe(false);
 		const firstContentLine = (value: string): string => value.split("\n").find(line => line.length > 0) ?? "";
 		const diskNonRaw = await tool.execute("huge-first-multi-nonraw", { path: `${file}:1-1,3-3` });
-		expect(firstContentLine(textOf(diskNonRaw)).startsWith("h".repeat(100))).toBe(true);
+		const diskNonRawFirst = firstContentLine(textOf(diskNonRaw));
+		expect(diskNonRawFirst.startsWith("h".repeat(100))).toBe(true);
+		expect(diskNonRawFirst.length).toBeLessThan(1000);
 		expect(diskNonRaw.details?.spillEligible).toBe(false);
+		expect(
+			diskNonRaw.details?.meta?.limits?.columnTruncated?.maxColumn,
+		).toBeGreaterThan(0);
 		const acpNonRawSession = createSession(tmpDir);
 		acpNonRawSession.getClientBridge = () => ({
 			capabilities: { readTextFile: true },
@@ -275,7 +296,10 @@ describe("read raw line ranges", () => {
 		const acpNonRaw = await new ReadTool(acpNonRawSession).execute("huge-first-multi-acp-nonraw", {
 			path: `${file}:1-1,3-3`,
 		});
-		expect(firstContentLine(textOf(acpNonRaw)).startsWith("h".repeat(100))).toBe(true);
+		const acpNonRawFirst = firstContentLine(textOf(acpNonRaw));
+		expect(acpNonRawFirst.startsWith("h".repeat(100))).toBe(true);
+		expect(acpNonRawFirst.length).toBeLessThan(1000);
+		expect(acpNonRaw.details?.meta?.limits?.columnTruncated?.maxColumn).toBeGreaterThan(0);
 
 		const pdf = path.join(tmpDir, "huge-first.pdf");
 		await fsp.writeFile(pdf, "placeholder");
@@ -355,7 +379,10 @@ describe("read raw line ranges", () => {
 			const archiveNonRaw = await wrapped.execute("archive-huge-nonraw-multi", {
 				path: `${archive}:docs/huge.txt:2-2,4-4`,
 			});
-			expect(firstContentLine(textOf(archiveNonRaw)).startsWith("h".repeat(100))).toBe(true);
+			const archiveNonRawFirst = firstContentLine(textOf(archiveNonRaw));
+			expect(archiveNonRawFirst.startsWith("h".repeat(100))).toBe(true);
+			expect(archiveNonRawFirst.length).toBeLessThan(1000);
+			expect(archiveNonRaw.details?.meta?.limits?.columnTruncated?.maxColumn).toBeGreaterThan(0);
 		} finally {
 			convertFileSpy.mockRestore();
 			convertBufferSpy.mockRestore();
@@ -379,7 +406,19 @@ describe("read raw line ranges", () => {
 		expect(bridge.details?.truncation?.truncated).toBe(true);
 		expect(bridge.details?.truncation?.firstLineExceedsLimit).toBe(true);
 		expect(bridge.details?.truncation?.lastLinePartial).toBe(false);
+		expect(bridge.details?.spillEligible).toBe(false);
 		expect(formatOutputNotice(bridge.details?.meta)).toContain("2.0MB limit");
+
+		const disk = await new ReadTool(createSession(tmpDir)).execute("huge-single-disk", {
+			path: `${file}:1-1:raw`,
+			truncation: "both",
+		});
+		expect(textOf(disk).startsWith("L".repeat(100))).toBe(true);
+		expect(disk.details?.truncation?.truncated).toBe(true);
+		expect(disk.details?.truncation?.firstLineExceedsLimit).toBe(true);
+		expect(disk.details?.truncation?.lastLinePartial).toBe(false);
+		expect(disk.details?.spillEligible).toBe(false);
+		expect(formatOutputNotice(disk.details?.meta)).toContain("2.0MB limit");
 
 		const pdf = path.join(tmpDir, "huge-single.pdf");
 		await fsp.writeFile(pdf, "placeholder");
@@ -398,7 +437,10 @@ describe("read raw line ranges", () => {
 			expect(document.details?.truncation?.truncated).toBe(true);
 			expect(document.details?.truncation?.firstLineExceedsLimit).toBe(true);
 			expect(document.details?.truncation?.lastLinePartial).toBe(false);
+			expect(document.details?.spillEligible).toBe(false);
 			expect(formatOutputNotice(document.details?.meta)).toContain("2.0MB limit");
+
+
 		} finally {
 			convertFileSpy.mockRestore();
 			convertBufferSpy.mockRestore();
@@ -811,6 +853,30 @@ describe("read raw line ranges", () => {
 			}
 
 			const wrapped = wrapToolWithMetaNotice(new ReadTool(createSession(tmpDir)));
+			const multiInlineSettings = Settings.isolated({
+				"read.summarize.enabled": false,
+				"tools.maxInlineResultBytes": 16,
+				"tools.artifactHeadBytes": 0,
+			});
+			const multiInlineWrapped = wrapToolWithMetaNotice(new ReadTool(createSession(tmpDir, multiInlineSettings)));
+			const multiInlineBase = await new ReadTool(createSession(tmpDir)).execute("url-multi-raw-inline-base", {
+				path: `${wideUrl}:7-106,108-108:raw`,
+			});
+			const multiInlineSource = textOf(multiInlineBase).slice(
+				"<untrusted-content>\n".length,
+				-"\n</untrusted-content>".length,
+			);
+			const multiInlineSourceLines = multiInlineSource.split("\n").length;
+			const multiInline = await multiInlineWrapped.execute(
+				"url-multi-raw-inline-cap",
+				{ path: `${wideUrl}:7-106,108-108:raw` },
+				undefined,
+				undefined,
+				createContext(multiInlineSettings, tmpDir),
+			);
+			const multiInlineMeta = multiInline.details?.meta?.truncation;
+			expect(multiInlineMeta?.outputLines).toBeLessThanOrEqual(multiInlineSourceLines);
+			expect(multiInlineMeta?.shownRange?.end).toBe(multiInlineSourceLines);
 			const nonRawMulti = await wrapped.execute("url-multi-nonraw-cap", {
 				path: `${wideUrl}:7-106,108-108`,
 			});
