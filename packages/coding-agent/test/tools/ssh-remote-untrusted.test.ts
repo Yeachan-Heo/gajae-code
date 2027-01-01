@@ -62,6 +62,32 @@ function referenceFrame(text: string): string {
 	return `<untrusted-content>\n${escaped}\n</untrusted-content>`;
 }
 
+/** Remote output whose framed inline size is exactly `targetBytes`. */
+function exactWrappedRemote(targetBytes: number): string {
+	const build = (raw: string) => `<untrusted-content>\n${raw}\n</untrusted-content>`;
+	const overhead = Buffer.byteLength(build(""), "utf-8");
+	if (targetBytes <= overhead + 80) throw new Error("target too small");
+	const bodyBytes = targetBytes - overhead;
+	const lines: string[] = [];
+	let used = 0;
+	let index = 0;
+	while (true) {
+		const line = `row ${index} payload padding padding padding`;
+		const add = Buffer.byteLength(line, "utf-8") + (lines.length > 0 ? 1 : 0);
+		if (used + add > bodyBytes - 24) break;
+		lines.push(line);
+		used += add;
+		index++;
+	}
+	const remaining = bodyBytes - used - 1;
+	const base = "TAILMARK ";
+	if (remaining < base.length + 1) throw new Error("target too small for tail");
+	lines.push(base + "x".repeat(remaining - base.length));
+	const raw = lines.join("\n");
+	if (Buffer.byteLength(build(raw), "utf-8") !== targetBytes) throw new Error("wrapped byte length mismatch");
+	return raw;
+}
+
 function linuxHostInfo(): Awaited<ReturnType<typeof connectionManager.ensureHostInfo>> {
 	return { version: 2, os: "linux", shell: "bash", compatEnabled: false };
 }
@@ -713,6 +739,52 @@ describe("ssh remote output trust boundary", () => {
 		await Bun.sleep(0);
 		expect(JSON.stringify(result)).toBe(snapshot);
 	});
+
+	for (const scenario of ["busy", "timed-out", "rejected"] as const) {
+		it(`wrapped ssh streaming failure notice stays within maxInlineResultBytes when the save is ${scenario}`, async () => {
+			ensureHostInfoImpl = async () => linuxHostInfo();
+			const capKb = 8;
+			const cap = capKb * 1024;
+			const sizes = [cap, cap - 1, 3_000] as const;
+			const diagnostic =
+				scenario === "busy"
+					? "failed: terminal publication skipped: pending artifact operation limit reached"
+					: scenario === "timed-out"
+						? "failed: terminal publication timed out after 1000ms"
+						: "failed: artifact save rejected";
+			for (const size of sizes) {
+				const remote = exactWrappedRemote(size);
+				const settings = Settings.isolated({
+					"tools.artifactHeadBytes": 0,
+					"tools.maxInlineResultBytes": capKb,
+				});
+				executeSSHImpl = async () => ({ ...sshResult(remote, 0), artifactFailureDiagnostic: diagnostic });
+				const manager = SessionManager.inMemory();
+				const session = { settings } as unknown as ToolSession;
+				const wrapped = wrapToolWithMetaNotice(tool(session));
+				try {
+					const result = await settle(
+						wrapped.execute(
+							`ssh-cap-${scenario}-${size}`,
+							{ host: "box", command: "cat", timeout: 1 },
+							undefined,
+							undefined,
+							{ settings, sessionManager: createReadonlySessionManager(manager) } as AgentToolContext,
+						),
+					);
+					const text = textOf(result);
+					expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(cap);
+					expect(text).toContain(`Artifact storage failed: ${diagnostic}`);
+					expect(text).toContain("TAILMARK");
+					expect(text.startsWith("<untrusted-content>\n")).toBe(true);
+					expect(text).toContain("</untrusted-content>");
+					expect(text.match(/Artifact storage failed:/g) ?? []).toHaveLength(1);
+				} finally {
+					await manager.close();
+				}
+			}
+		});
+	}
 
 	it("ssh execute publishes an explicit SDK full-output fallback through the lifecycle publisher", async () => {
 		const remote = overlongRemote("HEADMARKER", "TAILMARKER");

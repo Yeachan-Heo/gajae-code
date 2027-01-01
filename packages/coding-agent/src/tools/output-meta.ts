@@ -852,25 +852,67 @@ export function stripOutputNotice(text: string, meta: OutputMeta | undefined): s
 // =============================================================================
 
 /**
+ * Append a suffix (carrying its own separator) while staying within `cap` bytes
+ * when possible. The suffix stays intact; only the body is tail-trimmed with
+ * UTF-8-safe truncation and untrusted-fence repair.
+ */
+function appendInlineSuffixWithinCap(text: string, suffix: string, cap: number, reservedSuffix = ""): string {
+	if (cap <= 0) return `${text}${suffix}`;
+	const fixedBytes = Buffer.byteLength(suffix, "utf-8") + Buffer.byteLength(reservedSuffix, "utf-8");
+	if (Buffer.byteLength(text, "utf-8") + fixedBytes <= cap) return `${text}${suffix}`;
+	if (text.length === 0 || fixedBytes >= cap) return suffix.trimStart();
+	const trimmed = truncateTailKeepingUntrustedFence(text, {
+		maxBytes: cap - fixedBytes,
+		maxLines: Number.MAX_SAFE_INTEGER,
+	});
+	if (trimmed.content.length === 0) return suffix.trimStart();
+	return `${trimmed.content}${suffix}`;
+}
+
+/**
  * Append output notice to tool result content if meta is present.
  */
 function appendOutputNotice(
 	content: (TextContent | ImageContent)[],
 	meta: OutputMeta | undefined,
+	settings?: Settings,
 ): (TextContent | ImageContent)[] {
 	const notice = formatOutputNotice(meta);
 	if (!notice) return content;
 
+	const cap = settings ? getSpillConfig(settings).maxInlineBytes : 0;
+	const failureDiagnostic = meta?.truncation?.artifactFailureDiagnostic;
 	const result = [...content];
+	let lastTextIndex = -1;
 	for (let i = result.length - 1; i >= 0; i--) {
-		const item = result[i];
-		if (item.type === "text") {
-			result[i] = { ...item, text: item.text + notice };
-			return result;
+		if (result[i]?.type === "text") {
+			lastTextIndex = i;
+			break;
 		}
 	}
+	if (lastTextIndex < 0) {
+		result.push({ type: "text", text: notice.trim() });
+		return result;
+	}
 
-	result.push({ type: "text", text: notice.trim() });
+	const last = result[lastTextIndex];
+	if (last?.type !== "text") return result;
+	const otherText = result
+		.slice(0, lastTextIndex)
+		.filter((block): block is TextContent => block.type === "text")
+		.map(block => block.text)
+		.join("\n");
+	const otherBytes = otherText.length > 0 ? Buffer.byteLength(otherText, "utf-8") + 1 : 0;
+	const capBound = cap > 0 && failureDiagnostic !== undefined;
+	if (capBound) {
+		const lastCap = otherBytes > 0 ? Math.max(0, cap - otherBytes) : cap;
+		result[lastTextIndex] = {
+			...last,
+			text: lastCap > 0 ? appendInlineSuffixWithinCap(last.text, notice, lastCap) : notice.trim(),
+		};
+		return result;
+	}
+	result[lastTextIndex] = { ...last, text: last.text + notice };
 	return result;
 }
 
@@ -1590,25 +1632,51 @@ export function spotlightShapedTruncationMeta(input: {
 	};
 }
 
-export interface SpotlightArtifactSaveResult {
+function prepareMaskedSpotlightArtifactText(
+	original: string,
+	artifactMasker: ((text: string) => string) | undefined,
+	maxBytes: number,
+): string | undefined {
+	const savedText = artifactMasker ? artifactMasker(original) : original;
+	if (artifactMasker && countNewlineCharacters(savedText) !== countNewlineCharacters(original)) {
+		return undefined;
+	}
+	// Never let saveArtifact truncate a masked copy while markers claim it is complete.
+	if (Buffer.byteLength(savedText, "utf-8") > maxBytes) return undefined;
+	return savedText;
+}
+
+export async function saveMaskedSpotlightArtifact(
+	capability: Pick<SessionArtifactCapability, "saveArtifact">,
+	original: string,
+	artifactMasker: ((text: string) => string) | undefined,
+	toolName: string,
+	maxBytes = DEFAULT_ARTIFACT_MAX_BYTES,
+): Promise<string | undefined> {
+	try {
+		const savedText = prepareMaskedSpotlightArtifactText(original, artifactMasker, maxBytes);
+		if (savedText === undefined) return undefined;
+		return await capability.saveArtifact(savedText, toolName);
+	} catch {
+		return undefined;
+	}
+}
+
+interface MaskedSpotlightPublication {
 	artifactId?: string;
 	failure?: string;
 }
 
-export async function saveMaskedSpotlightArtifact(
+async function publishMaskedSpotlightArtifact(
 	publication: SessionArtifactPublication | undefined,
 	original: string,
 	artifactMasker: ((text: string) => string) | undefined,
 	toolName: string,
 	maxBytes = DEFAULT_ARTIFACT_MAX_BYTES,
-): Promise<SpotlightArtifactSaveResult> {
+): Promise<MaskedSpotlightPublication> {
 	try {
-		const savedText = artifactMasker ? artifactMasker(original) : original;
-		if (artifactMasker && countNewlineCharacters(savedText) !== countNewlineCharacters(original)) {
-			return {};
-		}
-		// Never let saveArtifact truncate a masked copy while markers claim it is complete.
-		if (Buffer.byteLength(savedText, "utf-8") > maxBytes) return {};
+		const savedText = prepareMaskedSpotlightArtifactText(original, artifactMasker, maxBytes);
+		if (savedText === undefined) return {};
 		if (!publication) return { failure: "no artifact reference is available" };
 		const outcome = await awaitBoundedArtifactOperation(() => publication(savedText, toolName), "tool-result");
 		if (outcome.status === "settled") return outcome.value ? { artifactId: outcome.value } : {};
@@ -1623,13 +1691,23 @@ export async function saveMaskedSpotlightArtifact(
 	return { failure: "no artifact reference is available" };
 }
 
-function appendSpotlightArtifactFailure(result: AgentToolResult, failure: string): AgentToolResult {
+function appendSpotlightArtifactFailure(
+	result: AgentToolResult,
+	failure: string,
+	settings: Settings | undefined,
+	reservedSuffix = "",
+): AgentToolResult {
 	const notice = `Artifact storage failed: ${failure}`;
+	const suffix = `\n\n${notice}`;
+	const cap = getSpillConfig(settings).maxInlineBytes;
 	const content = [...result.content];
 	for (let i = content.length - 1; i >= 0; i--) {
 		const block = content[i];
 		if (block?.type === "text") {
-			content[i] = { ...block, text: `${block.text}\n\n${notice}` };
+			content[i] = {
+				...block,
+				text: appendInlineSuffixWithinCap(block.text, suffix, cap, reservedSuffix),
+			};
 			return { ...result, content };
 		}
 	}
@@ -1726,7 +1804,7 @@ async function shapeSearchResultWithSpotlight(args: {
 			existingId: artifactMasker ? undefined : existingArtifactId,
 			save: capability
 				? async original => {
-						const saved = await saveMaskedSpotlightArtifact(
+						const saved = await publishMaskedSpotlightArtifact(
 							spotlightPublication,
 							original,
 							artifactMasker,
@@ -1739,7 +1817,9 @@ async function shapeSearchResultWithSpotlight(args: {
 		},
 	});
 	if (!shaped) {
-		return spotlightSaveFailure ? appendSpotlightArtifactFailure(result, spotlightSaveFailure) : result;
+		return spotlightSaveFailure
+			? appendSpotlightArtifactFailure(result, spotlightSaveFailure, settings, formatOutputNotice(existingMeta))
+			: result;
 	}
 
 	const truncation = spotlightShapedTruncationMeta({
@@ -1858,7 +1938,7 @@ async function wrappedExecute(
 		if (meta) {
 			return {
 				...result,
-				content: appendOutputNotice(result.content, meta),
+				content: appendOutputNotice(result.content, meta, settings),
 			};
 		}
 		return result;
