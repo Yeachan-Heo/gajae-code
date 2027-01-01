@@ -384,6 +384,10 @@ interface ExtractedTargets {
 	fileBackedInterpreters?: FileBackedInterpreterFact[];
 	/** Path-like source references to `.gjc` (including dynamic assignments) for undetermined mutations. */
 	pathReferences?: string[];
+	/** Set when a file-backed script could not be inspected or contained an unresolved write. */
+	scriptUndetermined?: boolean;
+	/** Human-readable details for undetermined mutation evidence, kept visible even when allowed. */
+	undeterminedDetails?: string[];
 }
 
 export interface WorkflowMutationDecision {
@@ -392,6 +396,10 @@ export interface WorkflowMutationDecision {
 	targets: string[];
 	reason?: string;
 	command?: string;
+	/** True when mutation evidence could not be verified statically, even if this phase allows the command. */
+	undetermined?: boolean;
+	/** What could not be verified when `undetermined` is true. */
+	undeterminedDetail?: string;
 }
 
 export interface WorkflowGuardContext {
@@ -405,6 +413,8 @@ type FileBackedInterpreterLanguage = "py" | "js" | "shell" | "unknown";
 interface FileBackedInterpreterFact {
 	operand: string;
 	language: FileBackedInterpreterLanguage;
+	/** Effective shell cwd; undefined inherits the call cwd, null means unknown. */
+	cwd?: string | null;
 }
 
 interface ModeState {
@@ -813,11 +823,21 @@ function addFileBackedInterpreter(
 	targets: ExtractedTargets,
 	operand: string,
 	language: FileBackedInterpreterLanguage,
+	cwd?: string | null,
 ): void {
 	if (!targets.fileBackedInterpreters) targets.fileBackedInterpreters = [];
-	if (!targets.fileBackedInterpreters.some(entry => entry.operand === operand && entry.language === language)) {
-		targets.fileBackedInterpreters.push({ operand, language });
+	if (
+		!targets.fileBackedInterpreters.some(
+			entry => entry.operand === operand && entry.language === language && entry.cwd === cwd,
+		)
+	) {
+		targets.fileBackedInterpreters.push({ operand, language, ...(cwd === undefined ? {} : { cwd }) });
 	}
+}
+
+function addUndeterminedDetail(targets: ExtractedTargets, detail: string): void {
+	if (!targets.undeterminedDetails) targets.undeterminedDetails = [];
+	if (!targets.undeterminedDetails.includes(detail)) targets.undeterminedDetails.push(detail);
 }
 
 function addPathReference(targets: ExtractedTargets, reference: string): void {
@@ -987,9 +1007,11 @@ function mergeExtractedTargets(targets: ExtractedTargets, nested: ExtractedTarge
 	for (const aliasSource of nested.aliasSources ?? []) addAliasSource(targets, aliasSource);
 	for (const nestedCommand of nested.nestedCommands ?? []) addNestedCommand(targets, nestedCommand);
 	for (const operand of nested.fileBackedInterpreters ?? []) {
-		addFileBackedInterpreter(targets, operand.operand, operand.language);
+		addFileBackedInterpreter(targets, operand.operand, operand.language, operand.cwd);
 	}
 	for (const reference of nested.pathReferences ?? []) addPathReference(targets, reference);
+	if (nested.scriptUndetermined) targets.scriptUndetermined = true;
+	for (const detail of nested.undeterminedDetails ?? []) addUndeterminedDetail(targets, detail);
 }
 
 function extractFindMutationTargets(
@@ -3227,6 +3249,7 @@ function collectInterpreterOneLinerWrites(
 	targets: ExtractedTargets,
 	depth: number,
 	perlStartupConfigured: boolean,
+	cwdAt: (position: number) => string | null | undefined = () => undefined,
 ): void {
 	const api = new RegExp(BASH_INTERPRETER_WRITE_API, "i");
 	const names = new RegExp(
@@ -3235,9 +3258,20 @@ function collectInterpreterOneLinerWrites(
 	);
 	for (const match of command.matchAll(names)) {
 		const start = (match.index ?? 0) + match[0].length;
+		const matchCwd = cwdAt(match.index ?? 0);
 		const tail = command.slice(start, interpreterStatementEnd(command, start));
-		const words = shellWords(tail);
-		const parts = words.map(cleanShellWord);
+		const rawWords = shellWords(tail);
+		const words: string[] = [];
+		const parts: string[] = [];
+		for (let wordIndex = 0; wordIndex < rawWords.length; wordIndex++) {
+			const rawWord = rawWords[wordIndex] ?? "";
+			if (SHELL_REDIRECTION_TOKEN_RE.test(rawWord)) {
+				if (/^\d*[<>]+$/.test(rawWord)) wordIndex++;
+				continue;
+			}
+			words.push(rawWord);
+			parts.push(cleanShellWord(rawWord));
+		}
 		const binary = (match[1] ?? "").toLowerCase();
 		if (binary === "perl") {
 			if (perlStartupConfigured) {
@@ -3399,7 +3433,7 @@ function collectInterpreterOneLinerWrites(
 					targets.unknown = true;
 					return;
 				}
-				const nested = extractBashTargets({ command: script }, depth + 1, perlStartupConfigured);
+				const nested = extractBashTargets({ command: script }, depth + 1, perlStartupConfigured, matchCwd);
 				mergeExtractedTargets(targets, nested);
 				continue;
 			}
@@ -3446,8 +3480,9 @@ function collectInterpreterOneLinerWrites(
 			for (const rawOperand of operands) {
 				const operand = cleanShellWord(rawOperand);
 				if (!operand || operand === "run" || operand === "exec" || operand.startsWith("-")) continue;
+				if (isRunSubcommand && !/[./]/.test(operand)) continue;
 				if (sawUnmodeledOption && !scriptSeen && !isTestSubcommand && nonScriptSubcommands.has(operand)) continue;
-				addFileBackedInterpreter(targets, rawOperand, "js");
+				addFileBackedInterpreter(targets, rawOperand, "js", matchCwd);
 			}
 			continue;
 		}
@@ -3464,12 +3499,12 @@ function collectInterpreterOneLinerWrites(
 			// candidates are ignored when the files are scanned.
 			for (const rawOperand of positionals) {
 				const operand = cleanShellWord(rawOperand);
-				if (operand && !operand.startsWith("-")) addFileBackedInterpreter(targets, rawOperand, language);
+				if (operand && !operand.startsWith("-")) addFileBackedInterpreter(targets, rawOperand, language, matchCwd);
 			}
 			continue;
 		}
 		const scriptOperand = positionals[0];
-		if (scriptOperand) addFileBackedInterpreter(targets, scriptOperand, language);
+		if (scriptOperand) addFileBackedInterpreter(targets, scriptOperand, language, matchCwd);
 	}
 }
 
@@ -4729,6 +4764,29 @@ async function readPatchSourceFile(cwd: string, rawPath: string): Promise<string
 	}
 }
 
+/** Files read by a literal `cat <file>...` feeding this pipeline stage. */
+function pipelineProducerCatFiles(dequoted: string, matchIndex: number): string[] | undefined {
+	if (matchIndex <= 0 || dequoted[matchIndex] !== "|" || dequoted[matchIndex - 1] === "|") return undefined;
+	let start = matchIndex - 1;
+	while (start >= 0 && !";|&(\n)".includes(dequoted[start] ?? "")) start--;
+	const words = shellWords(dequoted.slice(start + 1, matchIndex))
+		.map(cleanShellWord)
+		.filter(Boolean);
+	let index = 0;
+	while (index < words.length && /^\w+=/.test(words[index] ?? "")) index++;
+	while (index < words.length && SHELL_RESERVED_PREFIX_WORDS.has((words[index] ?? "").toLowerCase())) index++;
+	if (((words[index] ?? "").split("/").pop()?.toLowerCase() ?? "") !== "cat") return undefined;
+	const files: string[] = [];
+	for (let cursor = index + 1; cursor < words.length; cursor++) {
+		const word = words[cursor] ?? "";
+		if (word === "--") continue;
+		if (word.startsWith("-") || !word || word === "-") return undefined;
+		if (hasUnresolvedShellExpansion(word) || /[*?[\]{}]/.test(word)) return undefined;
+		files.push(word);
+	}
+	return files.length > 0 ? files : undefined;
+}
+
 async function collectPatchSourceTargets(
 	command: string,
 	masked: string,
@@ -4738,7 +4796,11 @@ async function collectPatchSourceTargets(
 	stripCount: PatchStripCount,
 	files: string[],
 	readsStdin: boolean,
-	options?: { fileCwd?: string; targetCwd?: string },
+	options?: {
+		fileCwd?: string;
+		targetCwd?: string;
+		stdinProducer?: { files: string[]; cwd: string };
+	},
 ): Promise<void> {
 	const fileCwd = options?.fileCwd ?? cwd;
 	const targetCwd = options?.targetCwd ?? cwd;
@@ -4783,7 +4845,16 @@ async function collectPatchSourceTargets(
 		if (sourceKnown && !foundFileSource) {
 			// Inline heredoc/here-string patch content lives in the raw command.
 			if (command.includes("<<")) sources.push(command);
-			else sourceKnown = false;
+			else if (options?.stdinProducer) {
+				for (const file of options.stdinProducer.files) {
+					const text = await readPatchSourceFile(options.stdinProducer.cwd, file);
+					if (text === undefined) {
+						sourceKnown = false;
+						break;
+					}
+					sources.push(text);
+				}
+			} else sourceKnown = false;
 		}
 	}
 	if (!sourceKnown || sources.length === 0) {
@@ -4949,7 +5020,18 @@ async function collectPatchApplicationWrites(
 				readsStdin = false;
 			}
 		}
-		await collectPatchSourceTargets(command, masked, cwd, targets, directoryPrefix, stripCount, files, readsStdin);
+		const producer = pipelineProducerCatFiles(dequoted, match.index ?? 0);
+		await collectPatchSourceTargets(
+			command,
+			masked,
+			cwd,
+			targets,
+			directoryPrefix,
+			stripCount,
+			files,
+			readsStdin,
+			producer ? { stdinProducer: { files: producer, cwd } } : undefined,
+		);
 	}
 	for (const match of gitMatches) {
 		const words = shellWords(match[1] ?? "")
@@ -5126,6 +5208,7 @@ async function collectPatchApplicationWrites(
 			if (!appliesPatch) continue;
 			const files = patchFiles.filter(file => file !== "-");
 			const readsStdin = patchFiles.length === 0 || patchFiles.includes("-");
+			const producer = pipelineProducerCatFiles(dequoted, match.index ?? 0);
 			await collectPatchSourceTargets(
 				command,
 				masked,
@@ -5138,6 +5221,7 @@ async function collectPatchApplicationWrites(
 				{
 					fileCwd: effectiveCwd,
 					targetCwd: effectiveCwd,
+					...(producer ? { stdinProducer: { files: producer, cwd } } : {}),
 				},
 			);
 			continue;
@@ -5299,17 +5383,25 @@ function parseRsyncCommand(parts: string[]): RsyncCommandPlan {
 	return { operands, writePaths, dryRun, removeSourceFiles, malformed };
 }
 
-function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = false): ExtractedTargets {
+function extractBashTargets(
+	args: unknown,
+	depth = 0,
+	perlStartupConfigured = false,
+	cwd?: string | null,
+): ExtractedTargets {
 	const record = getRecord(args);
-	const command = safeString(record?.command);
+	const rawCommand = safeString(record?.command);
 	const env = getRecord(record?.env);
 	const targets: ExtractedTargets = { paths: [], unknown: false };
-	if (!command.trim()) {
+	if (!rawCommand.trim()) {
 		targets.unknown = true;
 		return targets;
 	}
+	const command = resolveSimpleShellVariables(rawCommand, shellEnvLiterals(env));
 	if (depth > 0) addNestedCommand(targets, command);
 	const heredoc = maskHeredocBodies(command);
+	const cwdForCommand = shellCwdResolver(command, cwd);
+	const cwdForMasked = heredoc.masked === command ? cwdForCommand : shellCwdResolver(heredoc.masked, cwd);
 	collectGjcPathReferences(stripShellCommentNoise(heredoc.masked), targets);
 	const scanned = maskQuotedSpans(heredoc.masked);
 	perlStartupConfigured ||=
@@ -5324,7 +5416,12 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 			targets.unknown = true;
 			break;
 		}
-		const nested = extractBashTargets({ command: match[2] ?? match[4] ?? "" }, depth + 1, perlStartupConfigured);
+		const nested = extractBashTargets(
+			{ command: match[2] ?? match[4] ?? "" },
+			depth + 1,
+			perlStartupConfigured,
+			cwdForCommand(match.index ?? 0),
+		);
 		mergeExtractedTargets(targets, nested);
 	}
 	// `$(...)` / backticks are a nested command list, exactly like `sh -c`: the
@@ -5338,7 +5435,7 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 			targets.unknown = true;
 			break;
 		}
-		const nested = extractBashTargets({ command: substitution.body }, depth + 1, perlStartupConfigured);
+		const nested = extractBashTargets({ command: substitution.body }, depth + 1, perlStartupConfigured, cwd);
 		mergeExtractedTargets(targets, nested);
 	}
 	// Heredoc bodies fed to data consumers are inert document payloads; mask them
@@ -5536,7 +5633,7 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 	collectDownloaderWrites(heredoc.masked, targets);
 	// `sed w file` and `s///w file` write without `-i`. `awk 'print > "file"'`
 	// writes inside the program, which is not a shell redirection.
-	collectInterpreterOneLinerWrites(heredoc.masked, targets, depth, perlStartupConfigured);
+	collectInterpreterOneLinerWrites(heredoc.masked, targets, depth, perlStartupConfigured, cwdForMasked);
 	collectSedScriptWrites(heredoc.masked, targets);
 	collectAwkProgramWrites(heredoc.masked, targets);
 	return targets;
@@ -6530,6 +6627,10 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 			continue;
 		}
 		if (!first) {
+			if (jsOpenCall) {
+				index = Math.max(argAt, index + name.length);
+				continue;
+			}
 			literalWrite(targets, undefined, null, assignments, index);
 			index = Math.max(argAt, index + 1);
 			continue;
@@ -6684,11 +6785,11 @@ function extractSubsessionTargets(args: unknown): ExtractedTargets {
 	return { paths: [], unknown: true, explicitMutation: true };
 }
 
-function extractTargets(tool: ToolWithEditMode, args: unknown): ExtractedTargets {
+function extractTargets(tool: ToolWithEditMode, args: unknown, cwd?: string): ExtractedTargets {
 	if (tool.name === "write") return extractWriteTargets(args);
 	if (tool.name === "ast_edit") return extractAstEditTargets(args);
 	if (tool.name === "edit") return extractEditTargets(args, tool);
-	if (tool.name === "bash") return extractBashTargets(args);
+	if (tool.name === "bash") return extractBashTargets(args, 0, false, cwd);
 	if (tool.name === "github") return extractGithubTargets(args);
 	if (tool.name === "python" || tool.name === "eval") return extractCodeToolTargets(tool.name, args);
 	if (tool.name === "subsession") return extractSubsessionTargets(args);
@@ -6891,20 +6992,25 @@ function allTargetsAllowlisted(cwd: string, targets: ExtractedTargets, sessionId
 
 const MAX_FILE_BACKED_INTERPRETER_SCRIPT_BYTES = 64 * 1024;
 
-/** Read a regular script file without executing it; any unreadable/too-large/odd file is inert. */
-async function readFileBackedScript(cwd: string, operand: string): Promise<string | undefined> {
-	if (shellWordHasExpansion(operand) || hasUnquotedGlobCharacters(operand)) return undefined;
+type FileBackedScriptRead = { ok: true; text: string } | { ok: false; reason: string };
+
+/** Read a regular script file without executing it; report why an incomplete scan could not read it. */
+async function readFileBackedScript(cwd: string, operand: string): Promise<FileBackedScriptRead> {
+	if (shellWordHasExpansion(operand) || hasUnquotedGlobCharacters(operand)) {
+		return { ok: false, reason: "operand could not be resolved" };
+	}
 	const cleaned = cleanShellWord(operand);
-	if (!cleaned || cleaned === "-") return undefined;
+	if (!cleaned || cleaned === "-") return { ok: false, reason: "operand does not name a script file" };
 	const { absolutePath, unknown } = resolveRawPath(cwd, cleaned);
-	if (unknown || !absolutePath) return undefined;
+	if (unknown || !absolutePath) return { ok: false, reason: "path could not be resolved" };
 	let before: fsSync.Stats;
 	try {
 		before = await fs.lstat(absolutePath);
 	} catch {
-		return undefined;
+		return { ok: false, reason: "unreadable" };
 	}
-	if (!before.isFile() || before.size > MAX_FILE_BACKED_INTERPRETER_SCRIPT_BYTES) return undefined;
+	if (!before.isFile()) return { ok: false, reason: "not a regular file" };
+	if (before.size > MAX_FILE_BACKED_INTERPRETER_SCRIPT_BYTES) return { ok: false, reason: "oversized" };
 	let handle: fs.FileHandle | undefined;
 	try {
 		handle = await fs.open(absolutePath, fsSync.constants.O_RDONLY | (fsSync.constants.O_NOFOLLOW ?? 0));
@@ -6915,13 +7021,16 @@ async function readFileBackedScript(cwd: string, operand: string): Promise<strin
 			stat.dev !== before.dev ||
 			stat.ino !== before.ino
 		) {
-			return undefined;
+			return {
+				ok: false,
+				reason: stat.size > MAX_FILE_BACKED_INTERPRETER_SCRIPT_BYTES ? "oversized" : "changed while reading",
+			};
 		}
 		const buffer = await handle.readFile();
-		if (buffer.byteLength > MAX_FILE_BACKED_INTERPRETER_SCRIPT_BYTES) return undefined;
-		return buffer.toString("utf8");
+		if (buffer.byteLength > MAX_FILE_BACKED_INTERPRETER_SCRIPT_BYTES) return { ok: false, reason: "oversized" };
+		return { ok: true, text: buffer.toString("utf8") };
 	} catch {
-		return undefined;
+		return { ok: false, reason: "unreadable" };
 	} finally {
 		await handle?.close().catch(() => undefined);
 	}
@@ -7236,11 +7345,37 @@ function shellBlockEndAt(frames: readonly ShellVariableBlockFrame[], position: n
 	return end;
 }
 
-function resolveSimpleShellVariables(script: string): string {
+function shellVariableLiteral(raw: string): string | null {
+	if (raw.length === 0) return null;
+	const literal = simpleLiteral(raw) ?? (/^[A-Za-z0-9_./-]+$/.test(raw) ? raw : null);
+	return literal && !/[$`*?[\]{}()\\]/.test(literal) ? literal : null;
+}
+
+/** Literal values from the same tool call's `env`; never reads the host process environment. */
+function shellEnvLiterals(env: unknown): Record<string, string> {
+	const values: Record<string, string> = {};
+	const record = getRecord(env);
+	if (!record) return values;
+	for (const [name, value] of Object.entries(record)) {
+		if (!/^[A-Za-z_]\w*$/.test(name)) continue;
+		const raw =
+			typeof value === "string"
+				? value
+				: typeof value === "number" || typeof value === "boolean"
+					? String(value)
+					: undefined;
+		if (raw === undefined || !/^[A-Za-z0-9_./-]+$/.test(raw)) continue;
+		values[name] = raw;
+	}
+	return values;
+}
+
+function resolveSimpleShellVariables(script: string, initialValues?: Readonly<Record<string, string>>): string {
 	const pattern = /(?:^|[;&\n]\s*)(?:export\s+)?([A-Za-z_]\w*)=((?:"[^"\n]*"|'[^'\n]*'|[^\s;&|]*))(?=$|\s|[;&\n])/g;
 	const matches = [...script.matchAll(pattern)];
-	if (matches.length === 0) return script;
-	const frames = shellVariableBlockFrames(script);
+	const initial = initialValues ?? {};
+	if (matches.length === 0 && Object.keys(initial).length === 0) return script;
+	const frames = matches.length > 0 ? shellVariableBlockFrames(script) : [];
 	interface ShellVariableAssignment {
 		name: string;
 		position: number;
@@ -7254,9 +7389,8 @@ function resolveSimpleShellVariables(script: string): string {
 		const start = match.index ?? 0;
 		const namePosition = start + Math.max(0, match[0].lastIndexOf(name, match[0].indexOf("=")));
 		const raw = match[2] ?? "";
-		const literal = raw.length > 0 ? (simpleLiteral(raw) ?? (/^[A-Za-z0-9_./-]+$/.test(raw) ? raw : null)) : null;
-		const bound = literal?.includes(".gjc") && !/[$`*?[\]{}()\\]/.test(literal) ? literal : null;
-		events.push({ name, position: namePosition, literal: bound, blockEnd: shellBlockEndAt(frames, namePosition) });
+		const literal = shellVariableLiteral(raw);
+		events.push({ name, position: namePosition, literal, blockEnd: shellBlockEndAt(frames, namePosition) });
 	}
 	const resolve = (name: string, position: number): string | undefined => {
 		for (let index = events.length - 1; index >= 0; index--) {
@@ -7266,7 +7400,7 @@ function resolveSimpleShellVariables(script: string): string {
 			if (position >= event.blockEnd) return undefined;
 			return event.literal ?? undefined;
 		}
-		return undefined;
+		return Object.hasOwn(initial, name) ? initial[name] : undefined;
 	};
 	const substitute = (startOffset: number, segment: string): string => {
 		return segment.replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g, (match, braced, plain, offset) => {
@@ -7286,18 +7420,146 @@ function resolveSimpleShellVariables(script: string): string {
 	return output;
 }
 
+interface ShellCwdUpdate {
+	changed: boolean;
+	cwd: string | null | undefined;
+}
+
+function applyLiteralCdCwd(rawSegment: string, currentCwd: string | null | undefined): ShellCwdUpdate {
+	const unchanged: ShellCwdUpdate = { changed: false, cwd: currentCwd };
+	const rawWords = shellWords(rawSegment);
+	const words = rawWords.map(cleanShellWord);
+	let index = 0;
+	while (index < words.length && /^\w+=/.test(words[index] ?? "")) index++;
+	while (index < words.length && SHELL_RESERVED_PREFIX_WORDS.has((words[index] ?? "").toLowerCase())) index++;
+	if (((words[index] ?? "").split("/").pop()?.toLowerCase() ?? "") !== "cd") return unchanged;
+	index++;
+	if (words[index] === "--") index++;
+	else if ((words[index] ?? "").startsWith("-")) return { changed: true, cwd: null };
+	const rawTarget = rawWords[index];
+	if (rawTarget === undefined || index + 1 < words.length) return { changed: true, cwd: null };
+	if (shellWordHasExpansion(rawTarget) || hasUnquotedGlobCharacters(rawTarget)) return { changed: true, cwd: null };
+	const target = cleanShellWord(rawTarget);
+	if (!target || target === "-" || target.startsWith("~") || target.startsWith("$")) {
+		return { changed: true, cwd: null };
+	}
+	if (currentCwd === null) return { changed: true, cwd: null };
+	if (currentCwd === undefined) {
+		return { changed: true, cwd: path.isAbsolute(target) ? path.resolve(target) : null };
+	}
+	const resolved = resolveRawPath(currentCwd, target);
+	return { changed: true, cwd: resolved.unknown || !resolved.absolutePath ? null : resolved.absolutePath };
+}
+
 /**
- * Apply the existing literal-write scanner for one script language. Dynamic
- * script destinations are deliberately discarded: only literal write targets
- * enter the outer mutation facts.
+ * Effective shell cwd at each byte offset for literal `cd <dir>` joined by `&&`,
+ * `;`, or a newline. Parentheses are subshell boundaries: a cd inside one ends
+ * with the subshell. Non-literal cd leaves the cwd unknown (null), so a later
+ * script operand is treated like an unreadable script instead of the old cwd.
  */
-function scanFileBackedScriptTargets(script: string, language: "py" | "js" | "shell"): ExtractedTargets {
+function shellCwdResolver(
+	command: string,
+	baseCwd: string | null | undefined,
+): (position: number) => string | null | undefined {
+	const syntax = shellSyntaxMask(command);
+	const events: Array<{ position: number; cwd: string | null | undefined }> = [];
+	const stack: Array<string | null | undefined> = [];
+	let current = baseCwd;
+	let segmentStart = 0;
+	let index = 0;
+	const finishSegment = (segmentEnd: number, separatorPosition: number | undefined, propagate: boolean): void => {
+		if (!propagate) return;
+		const update = applyLiteralCdCwd(command.slice(segmentStart, segmentEnd), current);
+		if (!update.changed) return;
+		current = update.cwd;
+		if (separatorPosition !== undefined) events.push({ position: separatorPosition, cwd: current });
+	};
+	while (index < syntax.length) {
+		const character = syntax[index] ?? "";
+		const next = syntax[index + 1] ?? "";
+		if (character === "(") {
+			finishSegment(index, undefined, false);
+			stack.push(current);
+			segmentStart = index + 1;
+			index++;
+			continue;
+		}
+		if (character === ")") {
+			finishSegment(index, undefined, false);
+			current = stack.length > 0 ? stack.pop() : baseCwd;
+			events.push({ position: index, cwd: current });
+			segmentStart = index + 1;
+			index++;
+			continue;
+		}
+		if (character === ";") {
+			finishSegment(index, index, true);
+			segmentStart = index + 1;
+			index++;
+			continue;
+		}
+		if (character === "\n") {
+			finishSegment(index, index, true);
+			segmentStart = index + 1;
+			index++;
+			continue;
+		}
+		if (character === "&") {
+			if (next === "&") {
+				finishSegment(index, index, true);
+				segmentStart = index + 2;
+				index += 2;
+				continue;
+			}
+			finishSegment(index, undefined, false);
+			segmentStart = index + 1;
+			index++;
+			continue;
+		}
+		if (character === "|") {
+			if (next === "|") {
+				finishSegment(index, undefined, false);
+				segmentStart = index + 2;
+				index += 2;
+				continue;
+			}
+			finishSegment(index, undefined, false);
+			segmentStart = index + 1;
+			index++;
+			continue;
+		}
+		index++;
+	}
+	finishSegment(syntax.length, undefined, false);
+	return (position: number) => {
+		let cwd = baseCwd;
+		for (const event of events) {
+			if (event.position > position) break;
+			cwd = event.cwd;
+		}
+		return cwd;
+	};
+}
+
+/**
+ * Apply the existing literal-write scanner for one script language. Literal
+ * destinations enter the outer facts; unresolved writes stay visible as
+ * uncertainty instead of being discarded.
+ */
+function scanFileBackedScriptTargets(
+	script: string,
+	language: "py" | "js" | "shell",
+	cwd?: string | null,
+	initialEnv?: Readonly<Record<string, string>>,
+): ExtractedTargets {
 	const scanned: ExtractedTargets = { paths: [], unknown: false };
 	if (language === "shell") {
-		const nested = extractBashTargets({ command: resolveSimpleShellVariables(script) });
+		const nested = extractBashTargets({ command: resolveSimpleShellVariables(script, initialEnv) }, 0, false, cwd);
 		return {
 			paths: nested.paths,
-			unknown: false,
+			unknown: nested.unknown === true && nested.explicitMutation === true,
+			...(nested.unresolved === true && nested.explicitMutation === true ? { unresolved: true } : {}),
+			...(nested.explicitMutation === true ? { explicitMutation: true } : {}),
 			...(nested.recursivePaths ? { recursivePaths: nested.recursivePaths } : {}),
 			...(nested.aliasSources ? { aliasSources: nested.aliasSources } : {}),
 			...(nested.fileBackedInterpreters ? { fileBackedInterpreters: nested.fileBackedInterpreters } : {}),
@@ -7310,7 +7572,9 @@ function scanFileBackedScriptTargets(script: string, language: "py" | "js" | "sh
 	}
 	return {
 		paths: scanned.paths,
-		unknown: false,
+		unknown: scanned.unknown === true && scanned.explicitMutation === true,
+		...(scanned.unresolved === true && scanned.explicitMutation === true ? { unresolved: true } : {}),
+		...(scanned.explicitMutation === true ? { explicitMutation: true } : {}),
 		...(scanned.recursivePaths ? { recursivePaths: scanned.recursivePaths } : {}),
 		...(scanned.aliasSources ? { aliasSources: scanned.aliasSources } : {}),
 		...(scanned.fileBackedInterpreters ? { fileBackedInterpreters: scanned.fileBackedInterpreters } : {}),
@@ -7320,31 +7584,76 @@ function scanFileBackedScriptTargets(script: string, language: "py" | "js" | "sh
 async function collectFileBackedInterpreterScriptTargets(
 	cwd: string,
 	facts: readonly FileBackedInterpreterFact[],
+	initialEnv?: Readonly<Record<string, string>>,
 ): Promise<ExtractedTargets> {
 	const merged: ExtractedTargets = { paths: [], unknown: false };
 	const visited = new Set<string>();
+	const markUndetermined = (detail: string): void => {
+		merged.scriptUndetermined = true;
+		addUndeterminedDetail(merged, detail);
+	};
 	const visit = async (fact: FileBackedInterpreterFact): Promise<void> => {
-		if (fact.language === "unknown") return;
+		if (fact.language === "unknown") {
+			markUndetermined(
+				`The file-backed script \`${fact.operand}\` was not inspected (unknown language); its writes could not be verified statically.`,
+			);
+			return;
+		}
+		if (fact.cwd === null) {
+			markUndetermined(
+				`The file-backed script \`${fact.operand}\` was not inspected (working directory could not be determined); its writes could not be verified statically.`,
+			);
+			return;
+		}
+		const effectiveCwd = fact.cwd ?? cwd;
 		const cleanedOperand = cleanShellWord(fact.operand);
-		const resolved = resolveRawPath(cwd, cleanedOperand || fact.operand);
-		const key = resolved.absolutePath ?? `${cwd}\0${fact.operand}`;
+		const resolved = resolveRawPath(effectiveCwd, cleanedOperand || fact.operand);
+		const key = `${effectiveCwd}\0${resolved.absolutePath ?? fact.operand}`;
 		if (visited.has(key)) return;
 		visited.add(key);
-		const script = await readFileBackedScript(cwd, fact.operand);
-		if (script === undefined) return;
-		const scanned = scanFileBackedScriptTargets(script, fact.language);
+		const read = await readFileBackedScript(effectiveCwd, fact.operand);
+		if (!read.ok) {
+			markUndetermined(
+				`The file-backed script \`${fact.operand}\` was not inspected (${read.reason}); its writes could not be verified statically.`,
+			);
+			return;
+		}
+		const scanned = scanFileBackedScriptTargets(read.text, fact.language, effectiveCwd, initialEnv);
+		if (scanned.unknown || scanned.unresolved) {
+			markUndetermined(
+				`The file-backed script \`${fact.operand}\` contains a write whose destination could not be resolved statically.`,
+			);
+		}
+		if (scanned.explicitMutation) merged.explicitMutation = true;
+		if (scanned.unknown) merged.unknown = true;
+		if (scanned.unresolved) merged.unresolved = true;
 		// Shell words can carry shell expansions; Python/JS literal strings keep
 		// their exact filename characters (`[`, `$`, `{`, etc.).
 		const literalScriptPath = (rawPath: string): boolean =>
 			rawPath.trim().length > 0 && !(fact.language === "shell" && hasUnresolvedShellExpansion(rawPath));
+		const mapScriptPath = (rawPath: string): string | undefined => {
+			if (!literalScriptPath(rawPath)) return undefined;
+			if (effectiveCwd === cwd) return rawPath;
+			const target = resolveRawPath(effectiveCwd, rawPath);
+			if (target.unknown || !target.absolutePath) {
+				markUndetermined(
+					`A write destination in the file-backed script \`${fact.operand}\` could not be resolved statically.`,
+				);
+				return undefined;
+			}
+			return target.absolutePath;
+		};
 		for (const nestedPath of scanned.paths) {
-			if (literalScriptPath(nestedPath)) addPath(merged, nestedPath);
+			const mapped = mapScriptPath(nestedPath);
+			if (mapped) addPath(merged, mapped);
 		}
 		for (const recursivePath of scanned.recursivePaths ?? []) {
-			if (literalScriptPath(recursivePath)) addRecursivePath(merged, recursivePath);
+			const mapped = mapScriptPath(recursivePath);
+			if (mapped) addRecursivePath(merged, mapped);
 		}
 		for (const aliasSource of scanned.aliasSources ?? []) {
-			if (literalScriptPath(aliasSource)) addAliasSource(merged, aliasSource);
+			const mapped = mapScriptPath(aliasSource);
+			if (mapped) addAliasSource(merged, mapped);
 		}
 		for (const nestedFact of scanned.fileBackedInterpreters ?? []) {
 			await visit(nestedFact);
@@ -7660,7 +7969,14 @@ async function decideWorkflowMutationPolicy(input: WorkflowMutationPolicyInput):
 				sessionId: guardContext.sessionId,
 			})
 		: [];
-	const undetermined = isUndeterminedMutation(toolName, targets);
+	const undetermined = isUndeterminedMutation(toolName, targets) || targets.scriptUndetermined === true;
+	const undeterminedDetail = undetermined
+		? targets.undeterminedDetails?.join(" ") ||
+			"The mutation destination could not be resolved statically (undetermined target)."
+		: undefined;
+	const undeterminedFields = undetermined
+		? { undetermined: true, ...(undeterminedDetail ? { undeterminedDetail } : {}) }
+		: {};
 	const blockedReferences =
 		undetermined && enforceWorkflowState && targets.pathReferences?.length
 			? (await blockedGjcReferences(cwd, targets.pathReferences)).filter(
@@ -7671,21 +7987,23 @@ async function decideWorkflowMutationPolicy(input: WorkflowMutationPolicyInput):
 		// A `.gjc` reference in dynamic source is a protected-path attempt once the
 		// command itself names it, even when the concrete destination is unresolved.
 		const blocked = [...blockedPaths, ...blockedReferences];
-		return protectedGjcDecision({
+		const protectedDecision = protectedGjcDecision({
 			cwd,
 			targets,
 			blockedPaths: blockedPaths.length > 0 ? blocked : blockedReferences,
 			planning,
 		});
+		return undetermined ? { ...protectedDecision, ...undeterminedFields } : protectedDecision;
 	}
 
 	if (undetermined) {
-		if (!planning || input.forceOverride) return { blocked: false, targets: targets.paths };
+		if (!planning || input.forceOverride) return { blocked: false, targets: targets.paths, ...undeterminedFields };
 		return {
 			blocked: true,
-			message: `${planningPhaseBlockMessage(planning.skill)}\nThe mutation destination could not be resolved statically (undetermined target). ${GUARD_REFUSAL_RESOLVABLE_NOTE}`,
+			message: `${planningPhaseBlockMessage(planning.skill)}\n${undeterminedDetail} ${GUARD_REFUSAL_RESOLVABLE_NOTE}`,
 			targets: targets.paths,
 			reason: "unknown-target",
+			...undeterminedFields,
 		};
 	}
 
@@ -7761,7 +8079,8 @@ export async function getWorkflowMutationDecision(
 	input: WorkflowMutationGuardInput,
 ): Promise<WorkflowMutationDecision> {
 	if (!BLOCKED_TOOL_NAMES.has(input.tool.name)) return { blocked: false, targets: [] };
-	const targets = extractTargets(input.tool, input.args);
+	const envLiterals = shellEnvLiterals(getRecord(input.args)?.env);
+	const targets = extractTargets(input.tool, input.args, input.cwd);
 	if (input.tool.name === "bash") {
 		const command = safeString(getRecord(input.args)?.command);
 		if (command.trim()) {
@@ -7785,10 +8104,12 @@ export async function getWorkflowMutationDecision(
 		}
 	}
 	if (targets.fileBackedInterpreters?.length) {
-		const scriptTargets = await collectFileBackedInterpreterScriptTargets(input.cwd, targets.fileBackedInterpreters);
-		for (const nestedPath of scriptTargets.paths) addPath(targets, nestedPath);
-		for (const recursivePath of scriptTargets.recursivePaths ?? []) addRecursivePath(targets, recursivePath);
-		for (const aliasSource of scriptTargets.aliasSources ?? []) addAliasSource(targets, aliasSource);
+		const scriptTargets = await collectFileBackedInterpreterScriptTargets(
+			input.cwd,
+			targets.fileBackedInterpreters,
+			envLiterals,
+		);
+		mergeExtractedTargets(targets, scriptTargets);
 	}
 	const guardContext =
 		input.guardContext ??

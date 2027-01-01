@@ -301,7 +301,7 @@ async function hasStopRecoveryReceipt(
 		}
 		if (!isRecord(parsed) || parsed.version !== 1 || parsed.digest !== digest || parsed.domain !== domain) continue;
 		const keyText = (await readRegularUtf8File(path.join(directory, STOP_RECOVERY_KEY_FILENAME)))?.trim();
-		if (!keyText || !STOP_RECOVERY_KEY_PATTERN.test(keyText)) continue;
+		if (!keyText || !STOP_RECOVERY_KEY_PATTERN.test(keyText)) return true;
 		const expected = stopRecoveryHmac(keyText, domain, payload, hostAuth, keyId);
 		if (
 			typeof parsed.hmac === "string" &&

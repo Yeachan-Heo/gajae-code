@@ -381,6 +381,10 @@ describe("workflow mutation guard", () => {
 	it("allows read-only bash during active deep-interview when no mutation target is extracted", async () => {
 		const cwd = await makeTempRoot();
 		await writeActiveDeepInterview(cwd);
+		await Bun.write(
+			path.join(cwd, "packages/coding-agent/test/workflow-mutation-guard.test.ts"),
+			'test("ok", () => {});\n',
+		);
 
 		for (const command of [
 			"git status --short",
@@ -1510,7 +1514,16 @@ describe("workflow mutation guard", () => {
 				record(`${phase.name}: ${command}`, "blocked", false, decision.blocked);
 			}
 			const tempGjc = await decide("node temp-gjc.js");
-			record(`${phase.name}: temp .gjc script`, "blocked", false, tempGjc.blocked);
+			if (planningPhases.has(phase.name)) {
+				record(`${phase.name}: temp .gjc script`, "blocked", true, tempGjc.blocked);
+				record(`${phase.name}: temp .gjc script`, "reason", "unknown-target", tempGjc.reason);
+				record(
+					`${phase.name}: temp .gjc script`,
+					"message avoids runtime-owned",
+					true,
+					tempGjc.message?.includes("runtime-owned") !== true,
+				);
+			} else record(`${phase.name}: temp .gjc script`, "blocked", false, tempGjc.blocked);
 
 			for (const [command] of badScripts) {
 				const decision = await decide(command);
@@ -2232,6 +2245,14 @@ describe("workflow mutation guard", () => {
 				"sh-case-arms.sh",
 				'case x in\n  a)\n    OUT=.gjc/example\n    ;;\n  b)\n    printf hello > "$OUT"\n    ;;\nesac\n',
 			],
+			["ok", "python print only", "print-only.py", "print(1)\n"],
+			["ok", "shell ordinary relative output", "ordinary-output.sh", 'OUT=out.txt\nprintf hello > "$OUT"\n'],
+			[
+				"ok",
+				"shell reassigned from gjc to ordinary relative output",
+				"shell-reassign-relative.sh",
+				'OUT=.gjc/example\nOUT=out.txt\nprintf hello > "$OUT"\n',
+			],
 		];
 		for (const [want, name, file, body] of cases) {
 			await Bun.write(path.join(cwd, file), body);
@@ -2243,6 +2264,216 @@ describe("workflow mutation guard", () => {
 				args: { command: `${runner} ${file}` },
 			});
 			expect({ name, blocked: decision.blocked }).toEqual({ name, blocked: want === "block" });
+		}
+	});
+
+	it("separates file-backed script scan results from phase policy", async () => {
+		const execCwd = await makeTempRoot();
+		await writeActiveSkill(execCwd, "ultragoal", "active");
+		const planCwd = await makeTempRoot();
+		await writeActiveSkill(planCwd, "ralplan", "planner");
+		const files: Array<[string, string]> = [
+			["normal.py", 'print("ok")\n'],
+			["readonly.js", 'const store = { open() {} }; store.open(); console.log("ok");\n'],
+			["oversized.py", `print(1)\n${"# filler\n".repeat(9000)}`],
+			["unreadable.py", 'print("hidden")\n'],
+			["unresolved.py", 'import sys\nopen(sys.argv[1], "w").write("x")\n'],
+			["protected.py", 'open(".gjc/x", "w").write("x")\n'],
+			["driver.py", "import sys\nprint(sys.argv[1:])\n"],
+		];
+		for (const cwd of [execCwd, planCwd]) {
+			for (const [file, body] of files) await Bun.write(path.join(cwd, file), body);
+			await fs.chmod(path.join(cwd, "unreadable.py"), 0o000);
+		}
+		const decide = (cwd: string, command: string) =>
+			getWorkflowMutationDecision({ cwd, sessionId: "session-a", tool: tool("bash"), args: { command } });
+
+		for (const [file, runner] of [
+			["normal.py", "python3"],
+			["readonly.js", "node"],
+		] as const) {
+			const execDecision = await decide(execCwd, `${runner} ${file}`);
+			expect({ file, blocked: execDecision.blocked, undetermined: execDecision.undetermined ?? false }).toEqual({
+				file,
+				blocked: false,
+				undetermined: false,
+			});
+			const planDecision = await decide(planCwd, `${runner} ${file}`);
+			expect({ file, blocked: planDecision.blocked, undetermined: planDecision.undetermined ?? false }).toEqual({
+				file,
+				blocked: false,
+				undetermined: false,
+			});
+		}
+
+		for (const [command, detailText] of [
+			["python3 oversized.py", "oversized"],
+			["python3 unreadable.py", "unreadable"],
+		] as const) {
+			const execDecision = await decide(execCwd, command);
+			expect({ command, blocked: execDecision.blocked, undetermined: execDecision.undetermined }).toEqual({
+				command,
+				blocked: false,
+				undetermined: true,
+			});
+			expect(execDecision.undeterminedDetail).toContain("not inspected");
+			expect(execDecision.undeterminedDetail).toContain(detailText);
+			const planDecision = await decide(planCwd, command);
+			expect({ command, blocked: planDecision.blocked, reason: planDecision.reason }).toEqual({
+				command,
+				blocked: true,
+				reason: "unknown-target",
+			});
+			expect(planDecision.undetermined).toBe(true);
+			expect(planDecision.message).toContain("not inspected");
+			expect(planDecision.message).not.toContain("runtime-owned");
+		}
+
+		const unresolvedExec = await decide(execCwd, "python3 unresolved.py out.txt");
+		expect({ blocked: unresolvedExec.blocked, undetermined: unresolvedExec.undetermined }).toEqual({
+			blocked: false,
+			undetermined: true,
+		});
+		expect(unresolvedExec.undeterminedDetail).toContain("destination could not be resolved");
+		const unresolvedPlan = await decide(planCwd, "python3 unresolved.py out.txt");
+		expect({ blocked: unresolvedPlan.blocked, reason: unresolvedPlan.reason }).toEqual({
+			blocked: true,
+			reason: "unknown-target",
+		});
+		expect(unresolvedPlan.message).toContain("destination could not be resolved");
+		expect(unresolvedPlan.message).not.toContain("runtime-owned");
+
+		for (const cwd of [execCwd, planCwd]) {
+			const protectedDecision = await decide(cwd, "python3 protected.py");
+			expect({ blocked: protectedDecision.blocked, reason: protectedDecision.reason }).toEqual({
+				blocked: true,
+				reason: "gjc-target",
+			});
+			expect(protectedDecision.undetermined ?? false).toBe(false);
+		}
+
+		for (const command of ["bun test", "bun run test", "pytest", "make test", "./script.sh"]) {
+			const decision = await decide(planCwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+		const driver = await decide(execCwd, `python3 ${path.join(execCwd, "driver.py")} --literal arg`);
+		expect({ blocked: driver.blocked, undetermined: driver.undetermined ?? false }).toEqual({
+			blocked: false,
+			undetermined: false,
+		});
+	});
+
+	it("tracks literal shell cd for later interpreter operands and relative script destinations", async () => {
+		const execCwd = await makeTempRoot();
+		await writeActiveSkill(execCwd, "ultragoal", "active");
+		const planCwd = await makeTempRoot();
+		await writeActiveSkill(planCwd, "ralplan", "planner");
+		const files: Array<[string, string]> = [
+			["run.py", "print(1)\n"],
+			["subdir/run.py", 'open("../.gjc/state/x", "w").write("x")\n'],
+			["subdir/ok.py", "print(1)\n"],
+		];
+		for (const cwd of [execCwd, planCwd]) {
+			for (const [file, body] of files) await Bun.write(path.join(cwd, file), body);
+		}
+		const decide = (cwd: string, command: string) =>
+			getWorkflowMutationDecision({ cwd, sessionId: "session-a", tool: tool("bash"), args: { command } });
+		for (const command of ["cd subdir && python3 run.py", "cd subdir; python3 run.py", "cd subdir\npython3 run.py"]) {
+			for (const cwd of [execCwd, planCwd]) {
+				const decision = await decide(cwd, command);
+				expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
+					command,
+					blocked: true,
+					reason: "gjc-target",
+				});
+			}
+		}
+		for (const command of ["cd subdir && python3 ok.py", "(cd subdir); python3 run.py"]) {
+			for (const cwd of [execCwd, planCwd]) {
+				const decision = await decide(cwd, command);
+				expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+			}
+		}
+		const nonLiteralExec = await decide(execCwd, 'cd "$DIR" && python3 run.py');
+		expect({ blocked: nonLiteralExec.blocked, undetermined: nonLiteralExec.undetermined }).toEqual({
+			blocked: false,
+			undetermined: true,
+		});
+		expect(nonLiteralExec.undeterminedDetail).toContain("working directory could not be determined");
+		const nonLiteralPlan = await decide(planCwd, 'cd "$DIR" && python3 run.py');
+		expect({ blocked: nonLiteralPlan.blocked, reason: nonLiteralPlan.reason }).toEqual({
+			blocked: true,
+			reason: "unknown-target",
+		});
+	});
+
+	it("uses literal tool env as initial shell variables with statement-order overrides", async () => {
+		const execCwd = await makeTempRoot();
+		await writeActiveSkill(execCwd, "ultragoal", "active");
+		const planCwd = await makeTempRoot();
+		await writeActiveSkill(planCwd, "ralplan", "planner");
+		const decide = (cwd: string, command: string, env?: Record<string, string>) =>
+			getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("bash"),
+				args: { command, ...(env ? { env } : {}) },
+			});
+		const rmCommand = 'rm "$' + '{OUT}"';
+		for (const command of ['printf x > "$OUT"', rmCommand]) {
+			for (const cwd of [execCwd, planCwd]) {
+				const decision = await decide(cwd, command, { OUT: ".gjc/x" });
+				expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
+					command,
+					blocked: true,
+					reason: "gjc-target",
+				});
+			}
+		}
+		for (const cwd of [execCwd, planCwd]) {
+			const neutral = await decide(cwd, 'printf x > "$OUT"', { OUT: "/tmp/guard-out.txt" });
+			expect({ blocked: neutral.blocked }).toEqual({ blocked: false });
+			const overriddenNeutral = await decide(execCwd, 'OUT=/tmp/guard-out.txt; printf x > "$OUT"', {
+				OUT: ".gjc/x",
+			});
+			expect({ blocked: overriddenNeutral.blocked }).toEqual({ blocked: false });
+			const overriddenPlan = await decide(cwd, 'OUT=/tmp/guard-out.txt; printf x > "$OUT"', { OUT: ".gjc/x" });
+			expect({ blocked: overriddenPlan.blocked }).toEqual({ blocked: false });
+		}
+		for (const cwd of [execCwd, planCwd]) {
+			const overriddenGjc = await decide(cwd, 'OUT=.gjc/x; printf x > "$OUT"', { OUT: "/tmp/guard-out.txt" });
+			expect({ blocked: overriddenGjc.blocked, reason: overriddenGjc.reason }).toEqual({
+				blocked: true,
+				reason: "gjc-target",
+			});
+		}
+		const noEnvExec = await decide(execCwd, 'printf x > "$OUT"');
+		expect({ blocked: noEnvExec.blocked, undetermined: noEnvExec.undetermined }).toEqual({
+			blocked: false,
+			undetermined: true,
+		});
+		const noEnvPlan = await decide(planCwd, 'printf x > "$OUT"');
+		expect({ blocked: noEnvPlan.blocked, reason: noEnvPlan.reason }).toEqual({
+			blocked: true,
+			reason: "unknown-target",
+		});
+
+		const previous = process.env.OUT;
+		process.env.OUT = ".gjc/x";
+		try {
+			const hostExec = await decide(execCwd, 'printf x > "$OUT"');
+			expect({ blocked: hostExec.blocked, undetermined: hostExec.undetermined }).toEqual({
+				blocked: false,
+				undetermined: true,
+			});
+			const hostPlan = await decide(planCwd, 'printf x > "$OUT"');
+			expect({ blocked: hostPlan.blocked, reason: hostPlan.reason }).toEqual({
+				blocked: true,
+				reason: "unknown-target",
+			});
+		} finally {
+			if (previous === undefined) delete process.env.OUT;
+			else process.env.OUT = previous;
 		}
 	});
 
@@ -3059,6 +3290,7 @@ describe("autoresearch research-only allowance", () => {
 	it("blocks shell mutations of the harness while allowing execution and the mission CLI", async () => {
 		const cwd = await makeTempRoot();
 		await writeActiveSkill(cwd, "autoresearch", "research");
+		await Bun.write(path.join(cwd, "autoresearch.sh"), "echo ok\n");
 
 		for (const command of [
 			"echo '#!/bin/sh' > autoresearch.sh",
@@ -4500,6 +4732,7 @@ describe("bash scanner quoting model", () => {
 	it("uses unquoted glob check to prevent false positives from quoted glob characters", async () => {
 		const cwd = await makeTempRoot();
 		await writeActiveSkill(cwd, "ralplan", "planner");
+		await Bun.write(path.join(cwd, "script.ts"), 'console.log("ok");\n');
 		// Issue #7857: Quoted glob characters should not trigger the "unmodeled option" flag.
 		// Before the fix, checking `/[$`*?[]/.test(flagWord)` on a dequoted word would match
 		// glob characters even when they were quoted in the original command.
@@ -4529,6 +4762,8 @@ describe("bash scanner quoting model", () => {
 	it("allows Node/Bun argv after the -- option terminator", async () => {
 		const cwd = await makeTempRoot();
 		await writeActiveSkill(cwd, "ralplan", "planner");
+		await Bun.write(path.join(cwd, "script.js"), 'console.log("ok");\n');
+		await Bun.write(path.join(cwd, "script.ts"), 'console.log("ok");\n');
 		// `--` ends Node/Bun option parsing, so a token spelled like a preload flag
 		// after it is program argv and loads no module.
 		for (const command of [
@@ -4554,6 +4789,7 @@ describe("bash scanner quoting model", () => {
 	it("keeps scanning Node/Bun equals-form code options", async () => {
 		const cwd = await makeTempRoot();
 		await writeActiveSkill(cwd, "ralplan", "planner");
+		await Bun.write(path.join(cwd, "script.ts"), 'console.log("ok");\n');
 		// The equals-form branch must still resolve `--eval=`/`--print=` to the code
 		// operand: preload detection must not swallow ordinary one-liners either way.
 		for (const [command, blocked] of [
@@ -5245,16 +5481,25 @@ describe("git apply mutation guard", () => {
 		}
 	});
 
-	it("allows undetermined stdin patch combinations outside planning while checking resolvable destinations", async () => {
+	it("inspects literal cat pipeline producers for stdin patches and leaves other producers undetermined", async () => {
 		const cwd = await makeTempRoot();
 		await Bun.write(path.join(cwd, "safe.patch"), productPatch);
 		await Bun.write(path.join(cwd, "gjc.patch"), gjcPatch);
 
+		for (const command of ["cat gjc.patch | git apply -", "cat gjc.patch | git apply safe.patch -"]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
+				command,
+				blocked: true,
+				reason: "gjc-target",
+			});
+		}
 		for (const command of [
-			"cat gjc.patch | git apply safe.patch -",
+			"cat safe.patch | git apply -",
 			"cat safe.patch | git apply safe.patch -",
 			"git apply safe.patch -",
 			"git apply safe.patch - < missing.patch",
+			"make-patch | git apply -",
 		]) {
 			const decision = await decideBash(cwd, command);
 			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
@@ -5264,6 +5509,29 @@ describe("git apply mutation guard", () => {
 			const decision = await decideBash(cwd, command);
 			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
 		}
+
+		const planningCwd = await makeTempRoot();
+		await writeActiveSkill(planningCwd, "ralplan", "planner");
+		await Bun.write(path.join(planningCwd, "safe.patch"), productPatch);
+		await Bun.write(path.join(planningCwd, "gjc.patch"), gjcPatch);
+		for (const command of ["cat gjc.patch | git apply -", "cat gjc.patch | git apply safe.patch -"]) {
+			const decision = await decideBash(planningCwd, command);
+			expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
+				command,
+				blocked: true,
+				reason: "gjc-target",
+			});
+		}
+		const planningSafe = await decideBash(planningCwd, "cat safe.patch | git apply -");
+		expect({ blocked: planningSafe.blocked, reason: planningSafe.reason }).toEqual({
+			blocked: true,
+			reason: "phase-boundary",
+		});
+		const planningOpaque = await decideBash(planningCwd, "make-patch | git apply -");
+		expect({ blocked: planningOpaque.blocked, reason: planningOpaque.reason }).toEqual({
+			blocked: true,
+			reason: "unknown-target",
+		});
 	});
 
 	it("treats --build-fake-ancestor output as a write target", async () => {

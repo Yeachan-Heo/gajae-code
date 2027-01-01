@@ -4915,6 +4915,74 @@ describe("human-authoritative Ultragoal stop", () => {
 		});
 	});
 
+	test("old-format stop recovery receipts stay held without a usable recovery key but reject a wrong HMAC", async () => {
+		await withTempHome(async () => {
+			const h = await harness("steer", true, true, { goal: "user" });
+			const cwd = h.manager.getCwd();
+			const sessionId = h.manager.getSessionId();
+			const saved = h.session.getGoalModeState()!;
+			await h.stop();
+			expect(await isUltragoalRunHeld(cwd, sessionId)).toBe(true);
+			const recoveryDirs = [
+				path.join(getAgentDir(), "ultragoal-stop-recovery"),
+				path.join(getTrustedHomeDir(), ".gjc-ultragoal-stop-recovery"),
+			];
+			const keys = new Map<string, string>();
+			const receiptDirs: string[] = [];
+			for (const directory of recoveryDirs) {
+				let entries: string[];
+				try {
+					entries = await fs.readdir(directory);
+				} catch {
+					continue;
+				}
+				receiptDirs.push(directory);
+				const keyText = await Bun.file(path.join(directory, "recovery.secret"))
+					.text()
+					.catch(() => "");
+				if (keyText.trim()) keys.set(directory, keyText.trim());
+				for (const entry of entries) {
+					if (!entry.endsWith(".json")) continue;
+					const file = path.join(directory, entry);
+					const raw = JSON.parse(await Bun.file(file).text()) as Record<string, unknown>;
+					if (typeof raw.digest !== "string" || typeof raw.domain !== "string" || typeof raw.hmac !== "string") {
+						continue;
+					}
+					await Bun.write(
+						file,
+						`${JSON.stringify({ version: 1, digest: raw.digest, domain: raw.domain, hmac: raw.hmac })}\n`,
+					);
+				}
+			}
+			expect(receiptDirs.length).toBeGreaterThan(0);
+			// Lose installation key material so the workspace marker cannot verify without a receipt.
+			await fs.rm(path.join(getConfigRootDir(), "machine-identity.secret"), { force: true });
+			await fs.rm(path.join(getAgentDir(), "host-evidence-keys"), { recursive: true, force: true });
+			await fs.rm(path.join(getTrustedHomeDir(), ".gjc-host-evidence-keys"), { recursive: true, force: true });
+			for (const directory of receiptDirs) {
+				await fs.rm(path.join(directory, "recovery.secret"), { force: true });
+			}
+			expect(await isUltragoalRunHeld(cwd, sessionId)).toBe(true);
+			expect(await humanCancellationHoldsGoal(cwd, sessionId, saved.goal.id)).toBe(true);
+			for (const directory of receiptDirs) {
+				await Bun.write(path.join(directory, "recovery.secret"), "not-a-valid-recovery-key\n");
+			}
+			expect(await isUltragoalRunHeld(cwd, sessionId)).toBe(true);
+			expect(await humanCancellationHoldsGoal(cwd, sessionId, saved.goal.id)).toBe(true);
+			for (const directory of receiptDirs) {
+				await Bun.write(path.join(directory, "recovery.secret"), `${keys.get(directory) ?? "ab".repeat(32)}\n`);
+				for (const entry of await fs.readdir(directory)) {
+					if (!entry.endsWith(".json")) continue;
+					const file = path.join(directory, entry);
+					const raw = JSON.parse(await Bun.file(file).text()) as Record<string, unknown>;
+					await Bun.write(file, `${JSON.stringify({ ...raw, hmac: "0".repeat(64) })}\n`);
+				}
+			}
+			expect(await isUltragoalRunHeld(cwd, sessionId)).toBe(false);
+			h.session.setGoalModeState(undefined);
+		});
+	});
+
 	test("a state write queued before force-stop rechecks the hold under the shared fence", async () => {
 		const h = await harness();
 		const cwd = h.root.path();
