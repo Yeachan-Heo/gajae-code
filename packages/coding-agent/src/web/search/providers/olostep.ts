@@ -25,7 +25,9 @@ const MAX_ERROR_MESSAGE_CHARS = 200;
 const UNSAFE_TEXT_RUN = /[\s\p{Cc}\p{Cf}]+/gu;
 const UNSAFE_URL_CHAR = /[\s\p{Cc}\p{Cf}]/u;
 const REDACTED_KEY = "[redacted]";
-/** Bound percent-decoding passes used to detect encoded key reflections. */
+/** Generic suffix for error shapes that must not echo provider-supplied text. */
+const GENERIC_ERROR_MESSAGE = "unexpected error response";
+/** Bound decode passes used to detect percent- or JSON-encoded key reflections. */
 const MAX_KEY_DECODE_DEPTH = 8;
 
 export interface OlostepSearchParams {
@@ -125,12 +127,39 @@ function decodePercentEscapes(text: string): string {
 	});
 }
 
-/** True when the text, or any percent-decoded form, contains the API key. */
+/** Decode one pass of valid JSON string escapes without throwing on malformed input. */
+function decodeJsonEscapes(text: string): string {
+	return text.replace(/\\(?:u([0-9a-fA-F]{4})|(["\\/bfnrt]))/g, (match, hex: string, simple: string) => {
+		if (hex !== undefined) return String.fromCharCode(parseInt(hex, 16));
+		switch (simple) {
+			case "b":
+				return "\b";
+			case "f":
+				return "\f";
+			case "n":
+				return "\n";
+			case "r":
+				return "\r";
+			case "t":
+				return "\t";
+			case '"':
+				return '"';
+			case "\\":
+				return "\\";
+			case "/":
+				return "/";
+			default:
+				return match;
+		}
+	});
+}
+
+/** True when the text, or any percent- or JSON-decoded form, contains the API key. */
 function containsEncodedApiKey(text: string, apiKey: string): boolean {
 	let current = text;
 	for (let pass = 0; pass < MAX_KEY_DECODE_DEPTH; pass++) {
 		if (current.includes(apiKey)) return true;
-		const decoded = decodePercentEscapes(current);
+		const decoded = decodeJsonEscapes(decodePercentEscapes(current));
 		if (decoded === current) return false;
 		current = decoded;
 	}
@@ -138,7 +167,7 @@ function containsEncodedApiKey(text: string, apiKey: string): boolean {
 	return current.includes(apiKey) || current.includes("%");
 }
 
-/** Replace exact and percent-encoded occurrences of the API key in provider-controlled text. */
+/** Replace exact, percent-encoded, and JSON-escaped occurrences of the API key in provider-controlled text. */
 function redactApiKey(text: string, apiKey: string): string {
 	let redacted = text.split(apiKey).join(REDACTED_KEY);
 	redacted = redacted.replace(encodedApiKeyPattern(apiKey), REDACTED_KEY);
@@ -243,12 +272,20 @@ async function callOlostepSearch(apiKey: string, params: OlostepSearchParams): P
 		if (classified) throw classified;
 		let message = errorText.trim();
 		if (message.length === 0) {
-			message = response.statusText;
+			message = response.statusText || GENERIC_ERROR_MESSAGE;
 		} else {
+			let parsed: unknown;
+			let isJson = true;
 			try {
-				message = getErrorMessage(JSON.parse(errorText)) ?? message;
+				parsed = JSON.parse(errorText);
 			} catch {
-				// Keep raw text fallback.
+				isJson = false;
+			}
+			if (isJson) {
+				// Never echo an unrecognized JSON shape: escape sequences in the raw
+				// body can hide a reflected credential from the redactor. Keep only a
+				// parsed recognized error field, otherwise fall back to a generic status.
+				message = getErrorMessage(parsed) || response.statusText || GENERIC_ERROR_MESSAGE;
 			}
 		}
 		// The body is remote text that ends up in model-facing output; a key reflected in it must not.

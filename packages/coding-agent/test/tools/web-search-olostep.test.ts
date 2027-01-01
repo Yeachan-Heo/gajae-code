@@ -552,6 +552,52 @@ describe("Olostep web search provider", () => {
 		}
 	});
 
+	it("discards unclassified JSON error bodies that may hide a JSON-escaped key", async () => {
+		// The unknown property carries `olostep_test\u005fkey`; JSON.parse decodes it
+		// to the real credential, but getErrorMessage ignores unknown fields.
+		const body = '{"unexpected_detail":"olostep_test\\u005fkey"}';
+		using _hook = hookFetch(
+			() =>
+				new Response(body, {
+					status: 503,
+					statusText: "Service Unavailable",
+					headers: { "Content-Type": "application/json" },
+				}),
+		);
+
+		expect(JSON.parse(body).unexpected_detail).toBe("olostep_test_key");
+		const error = (await searchOlostep(makeParams("escaped key")).catch(err => err)) as SearchProviderError;
+		expect(error.provider).toBe("olostep");
+		expect(error.status).toBe(503);
+		expect(error.message).toBe("Olostep API error (503): Service Unavailable");
+		expect(error.message).not.toContain("olostep_test");
+		expect(error.message).not.toContain("u005f");
+	});
+
+	it("uses a generic error for an unrecognized JSON shape without statusText", async () => {
+		const body = '{"unexpected_detail":"olostep_test\\u005fkey"}';
+		using _hook = hookFetch(() => new Response(body, { status: 503 }));
+
+		const error = (await searchOlostep(makeParams("escaped key")).catch(err => err)) as SearchProviderError;
+		expect(error.message).toBe("Olostep API error (503): unexpected error response");
+		expect(error.message).not.toContain("olostep_test");
+		expect(error.message).not.toContain("u005f");
+	});
+
+	it("redacts a JSON-escaped key retained from a recognized error field", async () => {
+		// Double-encoded so JSON.parse yields the literal `olostep_test\u005fkey`
+		// sequence in the recognized `message` field.
+		const body = '{"message":"key olostep_test\\\\u005fkey rejected"}';
+		using _hook = hookFetch(() => new Response(body, { status: 500 }));
+
+		const error = (await searchOlostep(makeParams("escaped recognized key")).catch(
+			err => err,
+		)) as SearchProviderError;
+		expect(error.message).toBe("Olostep API error (500): [redacted]");
+		expect(error.message).not.toContain("olostep_test");
+		expect(error.message).not.toContain("u005f");
+	});
+
 	it("flattens 422 detail[].msg messages and redacts the key exactly", async () => {
 		using _hook = hookFetch(() =>
 			Response.json(
