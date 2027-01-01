@@ -3,7 +3,7 @@ import type { AgentTool, AgentToolContext, AgentToolResult } from "@gajae-code/a
 import type { DecisionCredentialStore } from "@gajae-code/ai/decision-client";
 import { Settings } from "../../src/config/settings";
 import { Bm25GillScorer } from "../../src/gill/bm25";
-import { createGillScorer, resolveGillDecisionConfig } from "../../src/gill/config";
+import { createGillScorerDetailed, resolveGillDecisionConfig } from "../../src/gill/config";
 import {
 	Bm25DecisionFallbackScorer,
 	DecisionBlockGillScorer,
@@ -269,7 +269,7 @@ describe("opt-in decision-model fallback", () => {
 
 	test("is disabled by default and never wraps BM25 unless explicitly enabled", async () => {
 		expect(resolveGillDecisionConfig(Settings.isolated())).toBeUndefined();
-		const disabledScorer = await createGillScorer(Settings.isolated({ "gill.enabled": true }), {
+		const { scorer: disabledScorer } = await createGillScorerDetailed(Settings.isolated({ "gill.enabled": true }), {
 			timeoutMs: 2_000,
 			minBytes: 2_600,
 			previewEnabled: true,

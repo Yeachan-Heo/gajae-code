@@ -585,9 +585,11 @@ describe("SDK output artifact allocation", () => {
 			session.settings.set("gill.url", "http://127.0.0.1:1");
 			session.settings.set("gill.timeoutMs", 1_000);
 			session.settings.set("gill.minBytes", 100);
-			vi.spyOn(gillConfig, "createGillScorer").mockResolvedValue({
-				score: async (lines: readonly string[]) => lines.map(line => (line.includes("needle") ? 1 : 0)),
-				usesRegexRedaction: () => false,
+			vi.spyOn(gillConfig, "createGillScorerDetailed").mockResolvedValue({
+				scorer: {
+					score: async (lines: readonly string[]) => lines.map(line => (line.includes("needle") ? 1 : 0)),
+					usesRegexRedaction: () => false,
+				},
 			} as never);
 			const jobs = session.getAsyncJobManager();
 			const bash = session.getToolByName("bash");

@@ -89,6 +89,31 @@ test("long UTF-8 text whose sniff window splits a character still fails strict i
 	}
 });
 
+test(`docs/gill.md allows only the ${legacyToken.toUpperCase()} Spotlight attribution token`, () => {
+	const root = fixture();
+	try {
+		fs.mkdirSync(path.join(root, "docs"), { recursive: true });
+		fs.writeFileSync(
+			path.join(root, "docs", "gill.md"),
+			`Adapted from ${legacyToken.toUpperCase()} Spotlight at commit 0e29f2ba75 (MIT).\n`,
+		);
+		const allowed = inventory(root);
+		expect(allowed.exitCode).toBe(0);
+		expect(allowed.report.violations.unexpectedLegacyHitCount).toBe(0);
+		fs.writeFileSync(
+			path.join(root, "docs", "gill.md"),
+			`Adapted from ${legacyToken.toUpperCase()} Spotlight and legacy ${"oh-my" + "-pi"}.\n`,
+		);
+		const unexpected = inventory(root);
+		expect(unexpected.exitCode).toBe(1);
+		expect(unexpected.report.inventory.legacyHits.unexpected).toEqual([
+			{ line: 1, path: "docs/gill.md", token: "oh-my" + "-pi" },
+		]);
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test.each(["README.md", "docs/cheatsheet/src/content.py"])("legacy text in %s still fails strict inventory", file => {
 	const root = fixture();
 	try {

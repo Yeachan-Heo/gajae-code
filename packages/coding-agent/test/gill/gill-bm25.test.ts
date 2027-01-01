@@ -11,7 +11,7 @@ import { Settings } from "../../src/config/settings";
 import { executeBash } from "../../src/exec/bash-executor";
 import { Bm25GillScorer, buildBm25Query, GILL_BM25_MAX_CANDIDATES } from "../../src/gill/bm25";
 import { HttpGillScorer } from "../../src/gill/client";
-import { createGillScorer, resolveGillConfig } from "../../src/gill/config";
+import { createGillScorerDetailed, resolveGillConfig } from "../../src/gill/config";
 import { buildGillCallContext } from "../../src/gill/context";
 import { type ShapeGillSuccess, shapeGillResult } from "../../src/gill/shape";
 import type { GillCallContext } from "../../src/gill/types";
@@ -122,7 +122,7 @@ describe("Built-in BM25 scorer without a URL", () => {
 		const config = resolveGillConfig(settings)!;
 		expect(config.url).toBeUndefined();
 		expect(config.timeoutMs).toBe(2_000);
-		const scorer = await createGillScorer(settings, config);
+		const { scorer } = await createGillScorerDetailed(settings, config);
 		expect(scorer).toBeInstanceOf(Bm25GillScorer);
 	});
 
@@ -176,7 +176,7 @@ describe("Built-in BM25 scorer without a URL", () => {
 		});
 		const config = resolveGillConfig(settings)!;
 		expect(config.url).toBe("http://127.0.0.1:9/score");
-		const scorer = await createGillScorer(settings, config);
+		const { scorer } = await createGillScorerDetailed(settings, config);
 		expect(scorer).not.toBeInstanceOf(Bm25GillScorer);
 		expect(scorer?.constructor.name).toBe("HttpGillScorer");
 	});

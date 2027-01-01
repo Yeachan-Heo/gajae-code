@@ -55,6 +55,12 @@ const legacyAllowlist = [
 		rationale: "Historical attribution may mention upstream names.",
 	},
 	{
+		name: "gill-spotlight-attribution",
+		path: /^docs\/gill\.md$/,
+		token: "om" + "p",
+		rationale: "The Gill attribution section names the upstream Spotlight project (MIT attribution).",
+	},
+	{
 		name: "compatibility-docs",
 		path: /^docs\/(environment-variables|python-repl|task-agent-discovery|REBRANDING_PLAN_260525)\.md$/,
 		rationale: "Compatibility docs and the approved rebranding plan may describe retained legacy env/protocol names and historical boundaries.",

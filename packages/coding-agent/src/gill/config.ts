@@ -372,15 +372,6 @@ export async function createGillScorerDetailed(
 	}
 }
 
-export async function createGillScorer(
-	settings: Settings,
-	config: GillConfig,
-	secretSnapshot?: OutboundSecretSnapshot,
-	decisionAuth?: GillDecisionAuthContext,
-): Promise<GillScorer | undefined> {
-	return (await createGillScorerDetailed(settings, config, secretSnapshot, decisionAuth)).scorer;
-}
-
 /** True for a JSON object/array protocol payload; those results are left untouched. */
 export function isJsonProtocolText(text: string): boolean {
 	const trimmed = text.trim();

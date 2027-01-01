@@ -17,7 +17,7 @@ import { ExtensionRuntime } from "../../src/extensibility/extensions/loader";
 import { ExtensionRunner } from "../../src/extensibility/extensions/runner";
 import { HttpGillScorer, MAX_GILL_RESPONSE_BYTES } from "../../src/gill/client";
 import {
-	createGillScorer,
+	createGillScorerDetailed,
 	createOutboundRedactor,
 	GILL_MIN_BYTES_DEFAULT,
 	GILL_SEARCH_TOOLS,
@@ -2199,13 +2199,17 @@ describe("Gill security and route regressions", () => {
 			);
 			const settings = await Settings.loadReadonly({ cwd: project, agentDir: agent });
 			try {
-				expect(await createGillScorer(settings, config)).toBeDefined();
-				expect(await createGillScorer(settings, { ...config, url: undefined })).toBeDefined();
+				expect((await createGillScorerDetailed(settings, config)).scorer).toBeDefined();
+				expect((await createGillScorerDetailed(settings, { ...config, url: undefined })).scorer).toBeDefined();
 
 				await Bun.write(path.join(agent, "secrets.yml"), "broken: [yaml\n");
 				expect((await loadSecretsWithStatus(project, agent)).failed).toBe(true);
-				expect(await createGillScorer(settings, config)).toBeUndefined();
-				expect(await createGillScorer(settings, { ...config, url: undefined })).toBeUndefined();
+				const failedHttpSetup = await createGillScorerDetailed(settings, config);
+				expect(failedHttpSetup.scorer).toBeUndefined();
+				expect(failedHttpSetup.failure).toBe("redaction-failed");
+				const failedLocalSetup = await createGillScorerDetailed(settings, { ...config, url: undefined });
+				expect(failedLocalSetup.scorer).toBeUndefined();
+				expect(failedLocalSetup.failure).toBe("redaction-failed");
 
 				const manager = SessionManager.inMemory();
 				const context = {
@@ -2229,7 +2233,9 @@ describe("Gill security and route regressions", () => {
 
 				await Bun.write(path.join(agent, "secrets.yml"), '- type: regex\n  content: "[invalid"\n');
 				expect((await loadSecretsWithStatus(project, agent)).failed).toBe(true);
-				expect(await createGillScorer(settings, config)).toBeUndefined();
+				const failedRegexSetup = await createGillScorerDetailed(settings, config);
+				expect(failedRegexSetup.scorer).toBeUndefined();
+				expect(failedRegexSetup.failure).toBe("redaction-failed");
 			} finally {
 				await settings.close();
 			}
