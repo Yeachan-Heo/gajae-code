@@ -287,6 +287,7 @@ export class ExtensionRunner {
 
 	#getModel: () => Model | undefined = () => undefined;
 	#getCredentialSessionId: () => string = () => "";
+	#getCanonicalSessionId: () => string = () => "";
 	#isIdleFn: () => boolean = () => true;
 	#getActivePromptHandleFn: () => string | undefined = () => undefined;
 	#getSessionWorkLeaseFn: ExtensionContextActions["getSessionWorkLease"] = undefined;
@@ -371,10 +372,12 @@ export class ExtensionRunner {
 		private readonly sessionMetadata?: ExtensionContext["sessionMetadata"],
 		private readonly settings?: Settings,
 		credentialSessionIdGetter?: () => string,
+		canonicalSessionIdGetter?: () => string,
 	) {
 		this.#uiContext = noOpUIContext;
 		this.#getSessionManager = typeof sessionManager === "function" ? sessionManager : () => sessionManager;
 		this.#getCredentialSessionId = credentialSessionIdGetter ?? (() => "");
+		this.#getCanonicalSessionId = canonicalSessionIdGetter ?? (() => this.#getSessionManager().getSessionId());
 		this.#handlersByEvent = ExtensionRunner.#indexHandlers(extensions);
 	}
 
@@ -448,6 +451,7 @@ export class ExtensionRunner {
 		// Context actions (required)
 		this.#getModel = contextActions.getModel;
 		this.#getCredentialSessionId = contextActions.getCredentialSessionId ?? (() => "");
+		this.#getCanonicalSessionId = contextActions.getCanonicalSessionId ?? this.#getCanonicalSessionId;
 		this.#isIdleFn = contextActions.isIdle;
 		this.#getActivePromptHandleFn = contextActions.getActivePromptHandle ?? (() => undefined);
 		this.#getSessionWorkLeaseFn = contextActions.getSessionWorkLease;
@@ -855,6 +859,7 @@ export class ExtensionRunner {
 	createContext(): ExtensionContext {
 		const getModel = this.#getModel;
 		const getCredentialSessionId = this.#getCredentialSessionId;
+		const getCanonicalSessionId = this.#getCanonicalSessionId;
 		const sessionManager = this.#getSessionManager();
 		const cwd = sessionManager.getCwd();
 		return {
@@ -869,6 +874,9 @@ export class ExtensionRunner {
 			settings: this.settings ? createExtensionSettings(this.settings) : undefined,
 			get credentialSessionId() {
 				return getCredentialSessionId();
+			},
+			get canonicalSessionId() {
+				return getCanonicalSessionId();
 			},
 			get model() {
 				return getModel();

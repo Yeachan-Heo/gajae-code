@@ -2795,6 +2795,7 @@
 						"tinyfish",
 						"searchapi",
 						"serpapi",
+						"olostep",
 						"webrouter"
 					],
 					"default": "auto"
@@ -2828,6 +2829,7 @@
 							"tinyfish",
 							"searchapi",
 							"serpapi",
+							"olostep",
 							"webrouter"
 						]
 					},
@@ -3297,6 +3299,7 @@
 						"tinyfish",
 						"searchapi",
 						"serpapi",
+						"olostep",
 						"webrouter"
 					],
 					"description": "Provider for web search tool",

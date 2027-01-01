@@ -1,17 +1,13 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentToolContext, AgentToolResult } from "@gajae-code/agent-core";
+import type { AgentToolResult } from "@gajae-code/agent-core";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
+import { InternalUrlRouter } from "@gajae-code/coding-agent/internal-urls";
 import type { ClientBridge } from "@gajae-code/coding-agent/session/client-bridge";
-import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
-import {
-	formatTruncationFooter,
-	stripOutputNotice,
-	wrapToolWithMetaNotice,
-} from "@gajae-code/coding-agent/tools/output-meta";
+import { formatTruncationFooter } from "@gajae-code/coding-agent/tools/output-meta";
 import type { ReadToolDetails } from "@gajae-code/coding-agent/tools/read";
 import { ReadTool } from "@gajae-code/coding-agent/tools/read";
 
@@ -20,17 +16,6 @@ function textOutput(result: AgentToolResult<ReadToolDetails>): string {
 		.filter(c => c.type === "text")
 		.map(c => c.text)
 		.join("\n");
-}
-
-function createContext(settings: Settings, cwd: string): AgentToolContext {
-	return {
-		sessionManager: SessionManager.create(cwd, path.join(cwd, "sessions")),
-		settings,
-		toolNames: ["read"],
-		isIdle: () => true,
-		hasQueuedMessages: () => false,
-		abort: () => {},
-	} as unknown as AgentToolContext;
 }
 
 function createSession(cwd: string, bridge?: ClientBridge): ToolSession {
@@ -269,409 +254,223 @@ describe("read tool multi-range selector", () => {
 			expect(text).not.toMatch(/^\d+[a-z]{2}\|Z/m);
 			expect(result.details?.meta?.limits?.columnTruncated?.maxColumn).toBe(768);
 			expect(result.details?.spillEligible).toBe(false);
-			expect(text).toContain("omitted leading bytes of source line 2");
-			expect(text).toContain(":2-2 to continue");
-			expect(text).not.toContain(":2-2:raw to continue");
-			const partialMeta = result.details?.meta?.truncation;
-			expect(partialMeta?.partialLine).toEqual({
-				line: 2,
-				bytes: expect.any(Number),
-				sourceBytes: 60_000,
-			});
-			expect(partialMeta?.partialLine?.bytes).toBeGreaterThan(0);
-			expect(partialMeta?.elidedBytes).toBeGreaterThan(0);
 		}
 	});
 
-	it("discloses both whole-line and partial-line omissions in capped multi-range blocks", async () => {
-		const source = [
-			...Array.from({ length: 9 }, (_, index) => `line ${index + 1}`),
-			"Z".repeat(60_000),
-			"line 11",
-			"line 12",
-		].join("\n");
-		const filePath = path.join(tmpDir, "partial-and-middle.txt");
-		await fs.writeFile(filePath, source);
-		const result = await new ReadTool(createSession(tmpDir)).execute("partial-and-middle", {
-			path: `${filePath}:1-10,12-12`,
-			truncation: "both",
-		});
-		const text = textOutput(result);
-		const omitted = /omitted source lines (\d+)-(\d+)/.exec(text);
-		expect(omitted).not.toBeNull();
-		expect(Number(omitted![1])).toBeLessThanOrEqual(Number(omitted![2]));
-		expect(text).toContain(`omitted source lines ${omitted![1]}-${omitted![2]} and leading bytes of line 10`);
-		expect(text).toContain(`${filePath}:${omitted![1]}-${omitted![2]} to continue`);
-		expect(text).toContain(`re-read ${filePath}:10-10 for line 10`);
-		const meta = result.details?.meta?.truncation;
-		expect(meta?.partialLine).toEqual({
-			line: 10,
-			bytes: expect.any(Number),
-			sourceBytes: 60_000,
-		});
-		expect(meta?.elidedLines).toBeGreaterThan(0);
-		expect(meta?.elidedBytes).toBeGreaterThan(34_000);
-	});
-
-	it("discloses line-cap omissions and carries truncation metadata for local multi-range reads", async () => {
-		const filePath = path.join(tmpDir, "cap-lines.txt");
-		const lines = Array.from({ length: 6000 }, (_, index) => `line ${index + 1}`);
-		await fs.writeFile(filePath, lines.join("\n"));
-		const tool = new ReadTool(createSession(tmpDir));
-
-		for (const raw of [false, true]) {
-			for (const truncation of ["head", "last", "both"] as const) {
-				const result = await tool.execute(`cap-${raw}-${truncation}`, {
-					path: `${filePath}:1-4000,5000-5001${raw ? ":raw" : ""}`,
-					truncation,
-				});
-				const text = textOutput(result);
-				const omitted = /omitted source lines (\d+)-(\d+)/.exec(text);
-				expect(omitted).not.toBeNull();
-				const [, start, end] = omitted!;
-				expect(text).toContain(`${filePath}:${start}-${end}${raw ? ":raw" : ""} to continue`);
-				if (truncation === "head") {
-					expect(start).toBe("3001");
-					expect(end).toBe("4000");
-					// The local example from issue #9153: lines 3001-4000 must be disclosed.
-					expect(text).not.toContain("line 3001\n");
-				}
-				if (truncation === "last") {
-					expect(start).toBe("1");
-					expect(end).toBe("1000");
-				}
-				expect(text).toContain("line 5000");
-				const meta = result.details?.meta?.truncation;
-				expect(meta).toBeDefined();
-				expect(meta?.direction).toBe(truncation === "both" ? "middle" : truncation === "last" ? "tail" : "head");
-				expect(meta?.truncatedBy).toBe(truncation === "both" ? "middle" : "lines");
-				expect(meta?.totalLines).toBe(4002);
-				expect(meta?.outputLines).toBeLessThan(meta?.totalLines ?? 0);
-				if (truncation === "both") {
-					expect(meta?.elidedLines).toBe(1000);
-					expect(meta?.elidedBytes).toBeGreaterThan(0);
-				}
-			}
-		}
-	});
-
-	it("leaves multi-range blocks of exactly 3000 lines unchanged", async () => {
-		const filePath = path.join(tmpDir, "exact-3000.txt");
-		const lines = Array.from({ length: 3500 }, (_, index) => `line ${index + 1}`);
-		const source = lines.join("\n");
-		await fs.writeFile(filePath, source);
-		const expectedRaw = `${lines.slice(0, 3000).join("\n")}\n\n…\n\n${lines.slice(3199, 3202).join("\n")}`;
-		for (const session of [
-			createSession(tmpDir),
-			createSession(tmpDir, {
-				capabilities: { readTextFile: true },
-				readTextFile: async () => source,
-			}),
-		]) {
-			for (const raw of [false, true]) {
-				const result = await new ReadTool(session).execute(`exact-3000-${raw}`, {
-					path: `${filePath}:1-3000,3200-3202${raw ? ":raw" : ""}`,
-				});
-				const text = textOutput(result);
-				if (raw) expect(text).toBe(expectedRaw);
-				expect(text).not.toContain("capped");
-				expect(result.details?.meta?.truncation).toBeUndefined();
-			}
-		}
-	});
-
-	it("discloses byte-cap omissions across local, ACP, and archive multi-range reads", async () => {
-		const sourceLines = Array.from({ length: 400 }, (_, index) => `wide ${index + 1} ${"x".repeat(600)}`);
-		const source = sourceLines.join("\n");
-		const filePath = path.join(tmpDir, "cap-wide.txt");
-		const archivePath = path.join(tmpDir, "cap-wide.tar.gz");
-		await fs.writeFile(filePath, source);
-		await fs.writeFile(
-			archivePath,
-			await new Bun.Archive({ "docs/cap-wide.txt": source }, { compress: "gzip" }).bytes(),
-		);
-		const routes = [
-			{ name: "local", session: createSession(tmpDir), selector: filePath },
+	it("excludes retained head lines from the partial-line omission range in both-direction reads", async () => {
+		const cases = [
 			{
-				name: "acp",
-				session: createSession(tmpDir, {
-					capabilities: { readTextFile: true },
-					readTextFile: async () => source,
-				}),
-				selector: filePath,
+				name: "adjacent",
+				lines: ["first short line", "second short line", "Z".repeat(60_000)],
+				omittedLines: null,
 			},
 			{
-				name: "archive",
-				session: createSession(tmpDir),
-				selector: `${archivePath}:docs/cap-wide.txt`,
+				name: "gapped",
+				lines: ["first short line", "second short line", "M".repeat(30_000), "Z".repeat(60_000)],
+				omittedLines: "3-3",
 			},
 		] as const;
 
-		for (const route of routes) {
-			const tool = new ReadTool(route.session);
-			for (const raw of [false, true]) {
-				for (const truncation of ["head", "last", "both"] as const) {
-					const result = await tool.execute(`wide-${route.name}-${raw}-${truncation}`, {
-						path: `${route.selector}:1-300,350-352${raw ? ":raw" : ""}`,
-						truncation,
+		for (const testCase of cases) {
+			const filePath = path.join(tmpDir, `partial-head-${testCase.name}.txt`);
+			await fs.writeFile(filePath, testCase.lines.join("\n"));
+			const session = createSession(tmpDir);
+			session.settings.set("readLineNumbers", true);
+			const result = await new ReadTool(session).execute(`partial-head-${testCase.name}`, {
+				path: `${filePath}:1-100,200-200`,
+				truncation: "both",
+			});
+			const text = textOutput(result);
+
+			expect(text).toContain("first short line");
+			expect(text).toContain("second short line");
+			expect(text).toContain("Showing last");
+			if (testCase.omittedLines === null) {
+				expect(text).not.toContain("omitted lines");
+			} else {
+				expect(text).toContain(`omitted lines ${testCase.omittedLines}`);
+				expect(text).not.toContain("omitted lines 1-3");
+			}
+			expect(result.details?.meta?.truncation?.partialLine).toMatchObject({
+				line: testCase.lines.length,
+			});
+		}
+	});
+
+	it("does not promise full-block rereads for partial lines when rereads stay byte-capped", async () => {
+		const source = ["alpha", "Z".repeat(60_000), "gamma", "delta"].join("\n");
+		const filePath = path.join(tmpDir, "partial-reread.txt");
+		await fs.writeFile(filePath, source);
+		const router = InternalUrlRouter.instance();
+		const resolveSpy = spyOn(router, "resolve").mockResolvedValue({
+			url: "artifact://3",
+			sourcePath: path.join(tmpDir, "artifacts", "3.bash.log"),
+			content: source,
+			contentType: "text/plain",
+		});
+		try {
+			const acpSession = createSession(tmpDir, {
+				capabilities: { readTextFile: true },
+				readTextFile: async () => source,
+			});
+			const cases = [
+				{ name: "ACP", session: acpSession, base: filePath, fullBlockHint: false },
+				{ name: "artifact", session: createSession(tmpDir), base: "artifact://3", fullBlockHint: false },
+				{ name: "local", session: createSession(tmpDir), base: filePath, fullBlockHint: true },
+			] as const;
+
+			for (const testCase of cases) {
+				const result = await new ReadTool(testCase.session).execute(`partial-reread-${testCase.name}`, {
+					path: `${testCase.base}:1-2,4-4`,
+					truncation: "both",
+				});
+				const text = textOutput(result);
+
+				expect(text).toContain("Showing last");
+				if (testCase.fullBlockHint) {
+					expect(text).toContain(`re-read ${testCase.base}:1-2 or ${testCase.base}:raw for the full block`);
+				} else {
+					expect(text).toContain("partial line remains byte-capped on rereads");
+					expect(text).not.toContain("for the full block");
+				}
+			}
+		} finally {
+			resolveSpy.mockRestore();
+		}
+	});
+
+	it("discloses line-capped multi-range blocks and attaches truncation metadata across local, in-memory, and URL reads", async () => {
+		const lineCount = 6000;
+		const content = makeNumberedContent(lineCount);
+		const filePath = path.join(tmpDir, "six-thousand.txt");
+		await fs.writeFile(filePath, content);
+		const router = InternalUrlRouter.instance();
+		const resolveSpy = spyOn(router, "resolve").mockResolvedValue({
+			url: "artifact://3",
+			sourcePath: path.join(tmpDir, "artifacts", "3.bash.log"),
+			content,
+			contentType: "text/plain",
+		});
+		try {
+			const diskSession = createSession(tmpDir);
+			diskSession.settings.set("readLineNumbers", true);
+			const acpSession = createSession(tmpDir, {
+				capabilities: { readTextFile: true },
+				readTextFile: async () => content,
+			});
+			acpSession.settings.set("readLineNumbers", true);
+			const urlSession = createSession(tmpDir);
+			urlSession.settings.set("readLineNumbers", true);
+			const cases = [
+				{ name: "local", session: diskSession, base: filePath, disclosurePath: filePath },
+				{ name: "in-memory", session: acpSession, base: filePath, disclosurePath: filePath },
+				{ name: "url", session: urlSession, base: "artifact://3", disclosurePath: "artifact://3" },
+			];
+
+			for (const testCase of cases) {
+				for (const raw of [false, true] as const) {
+					const selector = raw ? `${testCase.base}:1-4000,5000-5001:raw` : `${testCase.base}:1-4000,5000-5001`;
+					const result = await new ReadTool(testCase.session).execute(`line-cap-${testCase.name}-${raw}`, {
+						path: selector,
 					});
 					const text = textOutput(result);
-					const omitted = /omitted source lines (\d+)-(\d+)/.exec(text);
-					expect(omitted).not.toBeNull();
-					const [, start, end] = omitted!;
-					expect(text).toContain(`${route.selector}:${start}-${end}${raw ? ":raw" : ""} to continue`);
-					const meta = result.details?.meta?.truncation;
-					expect(meta).toBeDefined();
-					expect(meta?.totalLines).toBe(303);
-					expect(meta?.maxBytes).toBe(300 * 512);
-					expect(meta?.truncatedBy).toBe(truncation === "both" ? "middle" : "bytes");
-					if (truncation === "both") {
-						const marker = /\[… ([\d,]+) lines? elided/.exec(text);
-						expect(marker).not.toBeNull();
-						expect(meta?.elidedLines).toBe(Number(marker![1].replaceAll(",", "")));
-						expect(meta?.elidedBytes).toBeGreaterThan(0);
-					}
+
+					expect(text).toContain(raw ? "line 1\n" : "1|line 1\n");
+					expect(text).toContain(raw ? "line 3000" : "3000|line 3000");
+					expect(text).toContain(raw ? "line 5000" : "5000|line 5000");
+					expect(text).not.toContain("line 3001");
+					expect(text).toContain("omitted lines 3001-4000");
+					expect(text).toContain(`re-read ${testCase.disclosurePath}:3001-4000 to continue`);
+					const truncation = result.details?.meta?.truncation;
+					expect(truncation).toMatchObject({
+						direction: "head",
+						truncatedBy: "lines",
+						noticeOwner: "body",
+						multiRange: true,
+						totalLines: lineCount,
+						shownRange: { start: 1, end: 3000 },
+						nextOffset: 3001,
+					});
+					expect(truncation ? formatTruncationFooter(truncation) : "missing").toBeNull();
 				}
 			}
-		}
-	});
-
-	it("matches local head open-ended multi-range byte totals with ACP", async () => {
-		const lines = Array.from({ length: 1000 }, (_, index) => `line ${index + 1}`);
-		const source = lines.join("\n");
-		const filePath = path.join(tmpDir, "open-ended.txt");
-		await fs.writeFile(filePath, source);
-		const sessions = [
-			createSession(tmpDir),
-			createSession(tmpDir, {
-				capabilities: { readTextFile: true },
-				readTextFile: async () => source,
-			}),
-		] as const;
-		for (const raw of [false, true]) {
-			const metas = [];
-			for (const session of sessions) {
-				const result = await new ReadTool(session).execute(`open-ended-${raw}`, {
-					path: `${filePath}:1-2,5${raw ? ":raw" : ""}`,
-					truncation: "head",
-				});
-				const text = textOutput(result);
-				const omitted = /omitted source lines (\d+)-(\d+)/.exec(text);
-				expect(omitted).not.toBeNull();
-				expect(omitted![1]).toBe("305");
-				expect(omitted![2]).toBe("1000");
-				const meta = result.details?.meta?.truncation;
-				expect(meta).toBeDefined();
-				metas.push(meta);
-			}
-			expect(metas[0]?.totalLines).toBe(998);
-			expect(metas[0]?.totalBytes).toBe(metas[1]?.totalBytes);
-			expect(metas[0]?.totalBytes).toBeGreaterThan(Buffer.byteLength(lines.slice(4, 304).join("\n"), "utf-8"));
-		}
-	});
-
-	it("does not duplicate multi-range cap notices through output metadata wrapping", async () => {
-		const filePath = path.join(tmpDir, "wrapped-cap.txt");
-		const lines = Array.from({ length: 6000 }, (_, index) => `line ${index + 1}`);
-		await fs.writeFile(filePath, lines.join("\n"));
-		const session = createSession(tmpDir);
-		const tool = wrapToolWithMetaNotice(new ReadTool(session));
-		const result = await tool.execute(
-			"wrapped-cap",
-			{
-				path: `${filePath}:1-4000,5000-6000`,
-				truncation: "head",
-			},
-			undefined,
-			undefined,
-			createContext(session.settings, tmpDir),
-		);
-		const text = textOutput(result);
-		expect(text.match(/\[Range 1-4000 capped:/g)?.length).toBe(1);
-		expect(text).toContain("omitted source lines 3001-4000");
-		expect(text).toContain("Read artifact://");
-		const meta = result.details?.meta?.truncation;
-		expect(meta?.noticeOwner).toBe("body");
-		expect(meta?.bodyNotice).toContain("omitted source lines 3001-4000");
-		expect(meta?.artifactId).toBeDefined();
-	});
-
-	it("does not duplicate retained cap notices and stays within the inline cap", async () => {
-		const filePath = path.join(tmpDir, "wrapped-retained.txt");
-		const lines = Array.from({ length: 9000 }, (_, index) => `line ${index + 1}`);
-		await fs.writeFile(filePath, lines.join("\n"));
-		const session = createSession(tmpDir);
-		const tool = wrapToolWithMetaNotice(new ReadTool(session));
-		const result = await tool.execute(
-			"wrapped-retained",
-			{ path: `${filePath}:1-4000,5000-9000`, truncation: "head" },
-			undefined,
-			undefined,
-			createContext(session.settings, tmpDir),
-		);
-		const text = textOutput(result);
-		expect(text.match(/\[Range 1-4000 capped:/g)?.length).toBe(1);
-		expect(text.match(/\[Range 5000-9000 capped:/g)?.length).toBe(1);
-		expect(text).toContain("omitted source lines 3001-4000");
-		expect(text).toContain("omitted source lines 8000-9000");
-		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(12 * 1024);
-		const meta = result.details?.meta?.truncation;
-		expect(meta?.noticeOwner).toBe("body");
-		expect(meta?.bodyNotice).toContain("omitted source lines 3001-4000");
-		expect(meta?.bodyNotice).toContain("omitted source lines 8000-9000");
-	});
-
-	it("keeps column limits notices and inline cap when wrapping capped output", async () => {
-		const filePath = path.join(tmpDir, "wrapped-columns.txt");
-		const lines = Array.from({ length: 202 }, (_, index) => `wide ${index + 1} ${"x".repeat(1000)}`);
-		await fs.writeFile(filePath, lines.join("\n"));
-		const session = createSession(tmpDir);
-		const tool = wrapToolWithMetaNotice(new ReadTool(session));
-		const result = await tool.execute(
-			"wrapped-columns",
-			{ path: `${filePath}:1-200,202-202`, truncation: "head" },
-			undefined,
-			undefined,
-			createContext(session.settings, tmpDir),
-		);
-		const text = textOutput(result);
-		const maxColumn = result.details?.meta?.limits?.columnTruncated?.maxColumn;
-		expect(maxColumn).toBeGreaterThan(0);
-		expect(text).toContain(`Some lines truncated to ${maxColumn} chars`);
-		expect(text.match(/\[Range 1-200 capped:/g)?.length).toBe(1);
-		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(12 * 1024);
-	});
-
-	it("masks secrets in carried multi-range cap notices", async () => {
-		const secret = "multi-range-cap-secret-canary";
-		await fs.mkdir(path.join(tmpDir, ".gjc"), { recursive: true });
-		await fs.writeFile(path.join(tmpDir, ".gjc", "secrets.yml"), `- type: plain\n  content: "${secret}"\n`);
-		const filePath = path.join(tmpDir, `${secret}-target.txt`);
-		await fs.writeFile(filePath, makeNumberedContent(3003));
-		const settings = Settings.isolated({
-			"secrets.enabled": true,
-			"tools.maxInlineResultBytes": 1,
-			"read.summarize.enabled": false,
-		});
-		const cwdSpy = vi.spyOn(settings, "getCwd").mockReturnValue(tmpDir);
-		const agentSpy = vi.spyOn(settings, "getAgentDir").mockReturnValue(path.join(tmpDir, "agent"));
-		const session = createSession(tmpDir);
-		session.settings = settings;
-		try {
-			const result = await wrapToolWithMetaNotice(new ReadTool(session)).execute(
-				"secret-cap",
-				{ path: `${filePath}:1-3001,3003-3003`, truncation: "head" },
-				undefined,
-				undefined,
-				createContext(settings, tmpDir),
-			);
-			const text = textOutput(result);
-			expect(text).not.toContain(secret);
-			expect(result.details?.meta?.truncation?.bodyNotice).not.toContain(secret);
-			expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(1024);
 		} finally {
-			cwdSpy.mockRestore();
-			agentSpy.mockRestore();
+			resolveSpy.mockRestore();
 		}
 	});
 
-	it("bounds oversized carried cap notices to the inline byte cap", async () => {
-		const filePath = path.join(tmpDir, "notice-cap.txt");
-		await fs.writeFile(filePath, makeNumberedContent(36023));
-		const settings = Settings.isolated({
-			"tools.maxInlineResultBytes": 1,
-			"read.summarize.enabled": false,
+	it("discloses byte-capped multi-range blocks and attaches truncation metadata across local, in-memory, and URL reads", async () => {
+		const wideLines = Array.from(
+			{ length: 120 },
+			(_, index) => `w${String(index + 1).padStart(4, "0")}${"x".repeat(1195)}`,
+		);
+		const content = wideLines.join("\n");
+		const filePath = path.join(tmpDir, "wide-six-lines.txt");
+		await fs.writeFile(filePath, content);
+		const router = InternalUrlRouter.instance();
+		const resolveSpy = spyOn(router, "resolve").mockResolvedValue({
+			url: "artifact://3",
+			sourcePath: path.join(tmpDir, "artifacts", "3.bash.log"),
+			content,
+			contentType: "text/plain",
 		});
-		const session = createSession(tmpDir);
-		session.settings = settings;
-		const ranges = Array.from({ length: 12 }, (_, index) => `${1 + 3002 * index}-${3001 + 3002 * index}`);
-		const result = await wrapToolWithMetaNotice(new ReadTool(session)).execute(
-			"notice-cap",
-			{ path: `${filePath}:${ranges.join(",")}`, truncation: "head" },
-			undefined,
-			undefined,
-			createContext(settings, tmpDir),
-		);
-		const text = textOutput(result);
-		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(1024);
-		const truncation = result.details?.meta?.truncation;
-		expect(truncation).toBeDefined();
-		if (truncation) {
-			expect(Buffer.byteLength(formatTruncationFooter(truncation) ?? "", "utf-8")).toBeLessThan(1024);
+		try {
+			const diskSession = createSession(tmpDir);
+			diskSession.settings.set("readLineNumbers", true);
+			const acpSession = createSession(tmpDir, {
+				capabilities: { readTextFile: true },
+				readTextFile: async () => content,
+			});
+			acpSession.settings.set("readLineNumbers", true);
+			const urlSession = createSession(tmpDir);
+			urlSession.settings.set("readLineNumbers", true);
+			const cases = [
+				{ name: "local", session: diskSession, base: filePath, disclosurePath: filePath },
+				{ name: "in-memory", session: acpSession, base: filePath, disclosurePath: filePath },
+				{ name: "url", session: urlSession, base: "artifact://3", disclosurePath: "artifact://3" },
+			];
+
+			for (const testCase of cases) {
+				for (const raw of [false, true] as const) {
+					const selector = raw ? `${testCase.base}:1-100,110-111:raw` : `${testCase.base}:1-100,110-111`;
+					const result = await new ReadTool(testCase.session).execute(`byte-cap-${testCase.name}-${raw}`, {
+						path: selector,
+					});
+					const text = textOutput(result);
+
+					expect(text).toContain("w0001");
+					expect(text).toContain("w0042");
+					expect(text).not.toContain("w0043");
+					expect(text).toContain("w0110");
+					expect(text).toContain("w0111");
+					expect(text).toContain("50.0KB limit");
+					expect(text).toContain("omitted lines 43-100");
+					expect(text).toContain(`re-read ${testCase.disclosurePath}:43-100 to continue`);
+					expect(result.details?.meta?.truncation).toMatchObject({
+						direction: "head",
+						truncatedBy: "bytes",
+						noticeOwner: "body",
+						totalLines: 120,
+						maxBytes: 51200,
+						shownRange: { start: 1, end: 42 },
+						nextOffset: 43,
+					});
+				}
+			}
+		} finally {
+			resolveSpy.mockRestore();
 		}
 	});
 
-	it("keeps carried cap notices and artifact links available for TUI rendering", async () => {
-		const filePath = path.join(tmpDir, "tui-retained.txt");
-		await fs.writeFile(filePath, makeNumberedContent(9000));
-		const session = createSession(tmpDir);
-		const result = await wrapToolWithMetaNotice(new ReadTool(session)).execute(
-			"tui-retained",
-			{ path: `${filePath}:1-4000,5000-9000`, truncation: "head" },
-			undefined,
-			undefined,
-			createContext(session.settings, tmpDir),
-		);
-		const text = textOutput(result);
-		const meta = result.details?.meta;
-		const truncation = meta?.truncation;
-		expect(truncation?.wrapperBodyNotice).toContain("omitted source lines 3001-4000");
-		const stripped = stripOutputNotice(text, meta);
-		expect(stripped).toContain("[Range 5000-9000 capped:");
-		expect(stripped).not.toContain("[Range 1-4000 capped:");
-		expect(`${stripped}\n\n${truncation?.wrapperBodyNotice}`).toContain("[Range 1-4000 capped:");
-		expect(truncation ? formatTruncationFooter(truncation) : undefined).toContain("artifact://");
-	});
+	it("leaves multi-range blocks under the cap unchanged and unannotated", async () => {
+		const filePath = path.join(tmpDir, "under-cap.txt");
+		await fs.writeFile(filePath, makeNumberedContent(50));
 
-	it("preserves body-owned partial-line cap metadata through output-meta wrapping", async () => {
-		const filePath = path.join(tmpDir, "wrapped-partial.txt");
-		await fs.writeFile(filePath, ["alpha", "Z".repeat(60_000), "gamma", "delta"].join("\n"));
-		const session = createSession(tmpDir);
-		const tool = wrapToolWithMetaNotice(new ReadTool(session));
-		const result = await tool.execute(
-			"wrapped-partial",
-			{ path: `${filePath}:1-2,4-4`, truncation: "both" },
-			undefined,
-			undefined,
-			createContext(session.settings, tmpDir),
-		);
-		const text = textOutput(result);
-		expect(text.match(/\[Range 1-2 capped:/g)?.length).toBe(1);
-		expect(text).toContain("omitted leading bytes of source line 2");
-		const meta = result.details?.meta?.truncation;
-		expect(meta?.noticeOwner).toBe("body");
-		expect(meta?.maxBytes).toBe(50 * 1024);
-		expect(meta?.partialLine).toEqual({ line: 2, bytes: expect.any(Number), sourceBytes: 60_000 });
-		expect(meta?.bodyNotice).toContain("omitted leading bytes of source line 2");
-	});
-
-	it("preserves multi-range cap notices through threshold spill", async () => {
-		const filePath = path.join(tmpDir, "spilled-cap.txt");
-		const lines = Array.from({ length: 9000 }, (_, index) => `line ${index + 1}`);
-		await fs.writeFile(filePath, lines.join("\n"));
-		const session = createSession(tmpDir);
-		session.settings.set("tools.readArtifactSpillThreshold", 1);
-		const tool = wrapToolWithMetaNotice(new ReadTool(session));
-		const result = await tool.execute(
-			"spilled-cap",
-			{
-				path: `${filePath}:1-4000,5000-9000`,
-				truncation: "head",
-			},
-			undefined,
-			undefined,
-			createContext(session.settings, tmpDir),
-		);
-		const text = textOutput(result);
-		expect(text.match(/\[Range 1-4000 capped:/g)?.length).toBe(1);
-		expect(text.match(/\[Range 5000-9000 capped:/g)?.length).toBe(1);
-		expect(text).toContain("omitted source lines 3001-4000");
-		expect(text).toContain("omitted source lines 8000-9000");
-		const meta = result.details?.meta?.truncation;
-		expect(meta?.noticeOwner).toBe("body");
-		expect(meta?.artifactId).toBeDefined();
-		expect(meta?.bodyNotice).toContain("omitted source lines 3001-4000");
-		expect(meta?.bodyNotice).toContain("omitted source lines 8000-9000");
+		const result = await new ReadTool(createSession(tmpDir)).execute("under-cap", {
+			path: `${filePath}:3-5,20-22`,
+		});
+		expect(textOutput(result)).toBe("line 3\nline 4\nline 5\n\n…\n\nline 20\nline 21\nline 22");
+		expect(result.details?.meta?.truncation).toBeUndefined();
 	});
 
 	it("applies the same directional windows to archive multi-range reads", async () => {

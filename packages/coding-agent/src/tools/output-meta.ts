@@ -59,6 +59,8 @@ export interface TruncationMeta {
 	/** Rendered excerpts include tool notices and cannot be mapped to original line numbers. */
 	rangeBase?: "file" | "window" | "rendered";
 	noticeOwner?: "body";
+	/** Multi-range result whose per-block disclosures are already rendered in the body. */
+	multiRange?: boolean;
 	truncatedBy: "lines" | "bytes" | "middle";
 	totalLines: number;
 	totalBytes: number;
@@ -88,10 +90,6 @@ export interface TruncationMeta {
 	artifactFailureNoticeOwner?: "body";
 	/** Exact generated failure notice rendered in the body, used to preserve it without scanning output. */
 	artifactFailureNoticeText?: string;
-	/** Body-owned cap notices that must survive wrapper truncation. */
-	bodyNotice?: string;
-	/** Missing body cap notices carried only in the wrapper notice override. */
-	wrapperBodyNotice?: string;
 	/** Next offset for pagination (head truncation only) */
 	nextOffset?: number;
 }
@@ -824,13 +822,13 @@ export function formatStyledTruncationWarning(meta: OutputMeta | undefined, them
 export function formatTruncationFooter(truncation: TruncationMeta): string | null {
 	if (
 		truncation.noticeOwner === "body" &&
-		truncation.totalBytes === truncation.outputBytes &&
-		truncation.totalLines === truncation.outputLines
+		(truncation.multiRange ||
+			(truncation.totalBytes === truncation.outputBytes && truncation.totalLines === truncation.outputLines))
 	) {
 		return null;
 	}
 	const warningMeta =
-		truncation.noticeOwner === "body" && truncation.bodyNotice === undefined
+		truncation.noticeOwner === "body"
 			? {
 					...truncation,
 					artifactId: undefined,
@@ -1511,52 +1509,10 @@ async function spillLargeResultToArtifact(
 	}
 
 	const { noticeOverride: _noticeOverride, ...existingBaseMeta } = existingMeta ?? {};
-	const carried = carryBodyCapNotice(truncationMeta, existingMeta, truncated.content, plainSecrets);
-	const newMeta: OutputMeta = {
-		...existingBaseMeta,
-		truncation: carried.truncation,
-		...(carried.noticeOverride !== undefined ? { noticeOverride: carried.noticeOverride } : {}),
-	};
+	const newMeta: OutputMeta = { ...existingBaseMeta, truncation: truncationMeta };
 	const newDetails = { ...(result.details ?? {}), meta: newMeta };
 
 	return { ...result, content: newContent, details: newDetails };
-}
-
-function carryBodyCapNotice(
-	truncation: TruncationMeta,
-	existingMeta: OutputMeta | undefined,
-	retainedContent: string,
-	plainSecrets?: readonly string[],
-): { truncation: TruncationMeta; noticeOverride?: string } {
-	const prior = existingMeta?.truncation;
-	if (!prior?.bodyNotice) return { truncation };
-	const maskedBodyNotice = plainSecrets ? maskExcerptSecrets(prior.bodyNotice, plainSecrets) : prior.bodyNotice;
-	const missingNotices = maskedBodyNotice
-		.split("\n\n")
-		.filter(notice => notice.length > 0 && !retainedContent.includes(notice));
-	const wrapperBodyNotice = missingNotices.length > 0 ? missingNotices.join("\n\n") : undefined;
-	const carried: TruncationMeta = {
-		...truncation,
-		noticeOwner: "body",
-		bodyNotice: maskedBodyNotice,
-		...(wrapperBodyNotice !== undefined ? { wrapperBodyNotice } : {}),
-		...(prior.maxBytes !== undefined ? { maxBytes: prior.maxBytes } : {}),
-		...(prior.partialLine !== undefined ? { partialLine: prior.partialLine } : {}),
-		...(prior.elidedLines !== undefined ? { elidedLines: prior.elidedLines } : {}),
-		...(prior.elidedBytes !== undefined ? { elidedBytes: prior.elidedBytes } : {}),
-		...(prior.rangeBase !== undefined ? { rangeBase: prior.rangeBase } : {}),
-	};
-	const wrapperNotice = formatTruncationMetaNotice(truncation);
-	const { noticeOverride: _priorOverride, truncation: _priorTruncation, ...otherBase } = existingMeta ?? {};
-	const otherNotice = formatOutputNotice({ ...otherBase, truncation: carried });
-	const sections: string[] = [];
-	if (wrapperBodyNotice !== undefined) sections.push(wrapperBodyNotice);
-	if (wrapperNotice.length > 0) sections.push(`[${wrapperNotice}]`);
-	const noticeOverride = sections.map(section => `\n\n${section}`).join("") + otherNotice;
-	return {
-		truncation: carried,
-		...(noticeOverride.length > 0 ? { noticeOverride } : {}),
-	};
 }
 
 const BODY_TRUNCATION_FOOTER_KEY = "__bodyTruncationFooter";
@@ -1653,8 +1609,6 @@ function inlineExcerpt(
 	artifactId: string | undefined,
 	plainSecrets?: readonly string[],
 	failure?: string,
-	noticeReserve = 0,
-	pass = 0,
 ): AgentToolResult {
 	const existingMeta: OutputMeta | undefined = result.details?.meta;
 	const { maxInlineBytes: configuredCap, tailLines } = getSpillConfig(settings);
@@ -1669,20 +1623,16 @@ function inlineExcerpt(
 		// Include the failure notice in the budget, even for a tail-only excerpt.
 		maxInlineBytes = Math.max(0, Math.min(cap || Infinity, headBytes + tailBytes) - 256);
 	}
-	const contentCap =
-		existingMeta?.truncation?.bodyNotice !== undefined && cap > 0
-			? Math.max(0, maxInlineBytes - noticeReserve)
-			: maxInlineBytes;
 
 	// Budget head+tail below the cap, reserving room for the elision marker so the
 	// composed `<head>\n<marker>\n<tail>` view never exceeds the configured cap.
 	// Each side is also capped by the result's own retention budget, so the shared
 	// cap only ever shrinks an excerpt, never widens it past what the tool keeps.
 	const MARKER_RESERVE = 256;
-	const budget = contentCap - MARKER_RESERVE;
+	const budget = maxInlineBytes - MARKER_RESERVE;
 	const headBudget = Math.max(0, Math.min(headBytes, Math.floor(budget / 2)));
 	const tailBudget = Math.max(0, Math.min(tailBytes, budget - headBudget));
-	const tailOnlyBytes = Math.min(contentCap, tailBytes);
+	const tailOnlyBytes = Math.min(maxInlineBytes, tailBytes);
 	const useMiddle = headBudget > 0 && (artifactId !== undefined || !fullText.includes(UNTRUSTED_FENCE_OPEN));
 	let truncated = useMiddle
 		? truncateMiddle(fullText, {
@@ -1694,7 +1644,7 @@ function inlineExcerpt(
 		: truncateTailKeepingUntrustedFence(fullText, { maxBytes: tailOnlyBytes, maxLines: tailLines });
 
 	// Defensive clamp: guarantee the contract even for pathological marker sizes.
-	if (Buffer.byteLength(truncated.content, "utf-8") > contentCap) {
+	if (Buffer.byteLength(truncated.content, "utf-8") > maxInlineBytes) {
 		truncated = truncateTailKeepingUntrustedFence(fullText, { maxBytes: tailOnlyBytes, maxLines: tailLines });
 	}
 
@@ -1836,62 +1786,8 @@ function inlineExcerpt(
 			: priorArtifactFailureDiagnostic;
 	if (artifactFailureDiagnostic !== undefined) truncationMeta.artifactFailureDiagnostic = artifactFailureDiagnostic;
 	const { noticeOverride: _noticeOverride, ...existingBaseMeta } = existingMeta ?? {};
-	const carried = carryBodyCapNotice(truncationMeta, existingMeta, truncated.content, plainSecrets);
-	const newMeta: OutputMeta = {
-		...existingBaseMeta,
-		truncation: carried.truncation,
-		...(carried.noticeOverride !== undefined ? { noticeOverride: carried.noticeOverride } : {}),
-	};
+	const newMeta: OutputMeta = { ...existingBaseMeta, truncation: truncationMeta };
 	const newDetails = { ...(result.details ?? {}), meta: newMeta };
-	if (existingMeta?.truncation?.bodyNotice !== undefined && cap > 0) {
-		const contentBytes = newContent.reduce(
-			(total, block) => total + (block.type === "text" ? Buffer.byteLength(block.text, "utf-8") : 0),
-			0,
-		);
-		const notice = formatOutputNotice(newMeta) ?? "";
-		const noticeBytes = Buffer.byteLength(notice, "utf-8");
-		const excess = contentBytes + noticeBytes - cap;
-		if (excess > 0) {
-			if (noticeBytes >= cap) {
-				newMeta.noticeOverride = truncateHeadBytes(notice, Math.floor(cap)).text;
-				for (let i = 0; i < newContent.length; i++) {
-					const block = newContent[i];
-					if (block?.type === "text") {
-						newContent[i] = { ...block, text: "" };
-						break;
-					}
-				}
-				return { ...result, content: newContent, details: newDetails };
-			}
-			if (pass < 3) {
-				return inlineExcerpt(
-					result,
-					text,
-					settings,
-					artifactId,
-					plainSecrets,
-					failure,
-					noticeReserve + excess + 64,
-					pass + 1,
-				);
-			}
-			const allowedContent = Math.max(0, Math.floor(cap - noticeBytes));
-			for (let i = 0; i < newContent.length; i++) {
-				const block = newContent[i];
-				if (block?.type === "text") {
-					const clipped =
-						allowedContent > 0
-							? truncateTailKeepingUntrustedFence(block.text, {
-									maxBytes: allowedContent,
-									maxLines: Number.MAX_SAFE_INTEGER,
-								}).content
-							: "";
-					newContent[i] = { ...block, text: clipped };
-					break;
-				}
-			}
-		}
-	}
 	return { ...result, content: newContent, details: newDetails };
 }
 

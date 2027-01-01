@@ -934,12 +934,20 @@ export function googleImageApiKeyFromEnvForTest(): string | undefined {
 async function findImageApiKey(
 	modelRegistry: ModelRegistry,
 	settings: ModelRoleSettings,
-	sessionId?: string,
-	credentialSessionId?: string,
+	options: {
+		sessionId?: string;
+		credentialSessionId?: string;
+		credentialLookupSessionId?: string;
+	},
 ): Promise<(ImageApiKey & { model: Model }) | null> {
-	const imageModel = resolveImageRoleModel(settings, modelRegistry, { sessionId, credentialSessionId });
+	const imageModel = resolveImageRoleModel(settings, modelRegistry, {
+		sessionId: options.sessionId,
+		credentialSessionId: options.credentialSessionId,
+	});
 	if (!imageModel) return null;
-	const credentials = await resolveCredentialsForImageModel(imageModel, modelRegistry, sessionId);
+	const credentialLookupSessionId =
+		options.credentialLookupSessionId ?? options.credentialSessionId ?? options.sessionId;
+	const credentials = await resolveCredentialsForImageModel(imageModel, modelRegistry, credentialLookupSessionId);
 	return credentials ? { ...credentials, model: imageModel } : null;
 }
 
@@ -1669,16 +1677,30 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 	async execute(_toolCallId, params, _onUpdate, ctx, signal) {
 		return untilAborted(signal, async () => {
 			const sessionId = ctx.credentialSessionId ?? ctx.sessionManager.getSessionId();
+			const canonicalSessionId = ctx.canonicalSessionId ?? ctx.sessionManager.getSessionId();
 			const settings = ctx.settings;
 			if (!settings) {
 				throw new Error("Image generation requires session settings to resolve the image model role.");
 			}
-			const apiKey = await findImageApiKey(ctx.modelRegistry, settings, sessionId, ctx.credentialSessionId);
+			const assertInputImagesAllowed = (inputImageCount: number): void => {
+				if (inputImageCount > 0 && settings.get("images.blockImages")) {
+					throw new Error("Input image uploads are disabled by images.blockImages.");
+				}
+			};
+			assertInputImagesAllowed(params.input?.length ?? 0);
+			const apiKey = await findImageApiKey(ctx.modelRegistry, settings, {
+				sessionId: canonicalSessionId,
+				credentialSessionId: ctx.credentialSessionId,
+				credentialLookupSessionId: sessionId,
+			});
 			if (!apiKey) {
 				throw new Error(
 					"No image model configured. Set an image-capable model via /model (image role) to enable image generation.",
 				);
 			}
+			// Re-check after the credential lookup yields: images.blockImages may have
+			// been enabled while the role was resolving.
+			assertInputImagesAllowed(params.input?.length ?? 0);
 
 			const provider = apiKey.provider;
 			const model = apiKey.model.id;
@@ -1705,10 +1727,14 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 					resolvedImages.push(await resolveInputImage(input, cwd));
 				}
 			}
+			// Re-check after input-image resolution yields as well, then immediately before
+			// each provider dispatch below with no intervening asynchronous gap.
+			assertInputImagesAllowed(resolvedImages.length);
 
 			const requestSignal = ptree.combineSignals(signal, IMAGE_TIMEOUT);
 
 			if (provider === "openai" || provider === "openai-codex") {
+				assertInputImagesAllowed(resolvedImages.length);
 				const parsed = await generateOpenAIHostedImage(
 					apiKey.apiKey,
 					apiKey.model,
@@ -1765,6 +1791,7 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 					messages: [{ role: "user" as const, content: contentParts }],
 				};
 
+				assertInputImagesAllowed(resolvedImages.length);
 				const response = await fetchImageProvider(
 					"https://openrouter.ai/api/v1/chat/completions",
 					{
@@ -1839,6 +1866,7 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 					params.image_size,
 				);
 
+				assertInputImagesAllowed(resolvedImages.length);
 				const response = await fetchImageProvider(
 					ALIBABA_IMAGE_GENERATION_URL,
 					{
@@ -1931,6 +1959,7 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 				generationConfig,
 			};
 
+			assertInputImagesAllowed(resolvedImages.length);
 			const response = await fetchImageProvider(
 				`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
 				{
@@ -2011,8 +2040,9 @@ export async function getImageGenTools(
 export async function getImageGenToolsWithRegistry(
 	modelRegistry: ModelRegistry,
 	settings: ModelRoleSettings,
+	options?: { sessionId?: string; credentialSessionId?: string },
 ): Promise<Array<CustomTool<typeof imageGenSchema, ImageGenToolDetails>>> {
-	const imageModel = resolveImageRoleModel(settings, modelRegistry);
+	const imageModel = resolveImageRoleModel(settings, modelRegistry, options);
 	if (!imageModel) return [];
 	return [imageGenTool];
 }

@@ -645,6 +645,7 @@ export class ExtensionUiController {
 		const contextActions: ExtensionContextActions = {
 			getModel: () => this.ctx.session.model,
 			getCredentialSessionId: () => this.ctx.session.credentialSessionId,
+			getCanonicalSessionId: () => this.ctx.session.sessionId,
 			isIdle: () => !this.ctx.session.isStreaming,
 			getActivePromptHandle: () => this.ctx.session.activePromptHandle,
 			getSessionWorkLease: () => this.ctx.session.sessionWorkLease,
@@ -889,6 +890,7 @@ export class ExtensionUiController {
 		const contextActions: ExtensionContextActions = {
 			getModel: () => this.ctx.session.model,
 			getCredentialSessionId: () => this.ctx.session.credentialSessionId,
+			getCanonicalSessionId: () => this.ctx.session.sessionId,
 			isIdle: () => !this.ctx.session.isStreaming,
 			getActivePromptHandle: () => this.ctx.session.activePromptHandle,
 			getSessionWorkLease: () => this.ctx.session.sessionWorkLease,

@@ -153,6 +153,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 		{
 			getModel: () => session.model,
 			getCredentialSessionId: () => session.credentialSessionId,
+			getCanonicalSessionId: () => session.sessionId,
 			isIdle: () => !session.isStreaming,
 			getActivePromptHandle: () => session.activePromptHandle,
 			getSessionWorkLease: () => session.sessionWorkLease,

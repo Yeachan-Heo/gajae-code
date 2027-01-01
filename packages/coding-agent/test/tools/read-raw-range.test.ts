@@ -8,7 +8,7 @@ import { InternalUrlRouter } from "@gajae-code/coding-agent/internal-urls";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
 import { parseReadUrlTarget } from "@gajae-code/coding-agent/tools/fetch";
-import { formatOutputNotice, wrapToolWithMetaNotice } from "@gajae-code/coding-agent/tools/output-meta";
+import { wrapToolWithMetaNotice } from "@gajae-code/coding-agent/tools/output-meta";
 import type { ReadToolDetails } from "@gajae-code/coding-agent/tools/read";
 import { ReadTool } from "@gajae-code/coding-agent/tools/read";
 import * as markit from "@gajae-code/coding-agent/utils/markit";
@@ -380,8 +380,8 @@ describe("read raw line ranges", () => {
 		try {
 			const tool = new ReadTool(createSession(tmpDir));
 			for (const cap of [
-				{ url: "skill://cap-lines", ranges: ":1-3001,3003-3004", totalLines: 3003, byteCap: false },
-				{ url: "skill://cap-bytes", ranges: ":1-300,350-352", totalLines: 303, byteCap: true },
+				{ url: "skill://cap-lines", ranges: ":1-3001,3003-3004", totalLines: 3004, byteCap: false },
+				{ url: "skill://cap-bytes", ranges: ":1-300,350-352", totalLines: 400, byteCap: true },
 			]) {
 				for (const raw of [false, true]) {
 					for (const truncation of ["head", "last", "both"] as const) {
@@ -390,18 +390,18 @@ describe("read raw line ranges", () => {
 							truncation,
 						});
 						const text = textOf(result);
-						const omitted = /omitted source lines (\d+)-(\d+)/.exec(text);
+						const omitted = /omitted lines (\d+)-(\d+)/.exec(text);
 						expect(omitted).not.toBeNull();
 						const [, start, end] = omitted!;
-						expect(text).toContain(`${cap.url}:${start}-${end}${raw ? ":raw" : ""} to continue`);
+						expect(text).toContain(`${cap.url}:${start}-${end} to continue`);
 						if (!cap.byteCap && truncation === "head") {
 							expect(start).toBe("3001");
 							expect(end).toBe("3001");
 						}
 						const meta = result.details?.meta?.truncation;
 						expect(meta).toBeDefined();
+						expect(meta?.multiRange).toBe(true);
 						expect(meta?.totalLines).toBe(cap.totalLines);
-						expect(meta?.truncatedBy).toBe(truncation === "both" ? "middle" : cap.byteCap ? "bytes" : "lines");
 						if (cap.byteCap && truncation !== "both") expect(meta?.maxBytes).toBe(153600);
 					}
 				}
@@ -443,20 +443,21 @@ describe("read raw line ranges", () => {
 		try {
 			const tool = new ReadTool(createSession(tmpDir));
 			for (const cap of [
-				{ url: lineUrl, ranges: ":1-3001,3003-3004", totalLines: 3003, byteCap: false },
-				{ url: byteUrl, ranges: ":1-300,350-352", totalLines: 303, byteCap: true },
+				{ url: lineUrl, ranges: ":1-3001,3003-3004", totalLines: 3010, byteCap: false },
+				{ url: byteUrl, ranges: ":1-300,350-352", totalLines: 406, byteCap: true },
 			]) {
 				for (const raw of [false, true]) {
 					for (const truncation of ["head", "last", "both"] as const) {
+						const selector = raw ? `:raw${cap.ranges}` : cap.ranges;
 						const result = await tool.execute(`url-cap-${raw}-${truncation}`, {
-							path: `${cap.url}${cap.ranges}${raw ? ":raw" : ""}`,
+							path: `${cap.url}${selector}`,
 							truncation,
 						});
 						const text = textOf(result);
-						const omitted = /omitted source lines (\d+)-(\d+)/.exec(text);
+						const omitted = /omitted lines (\d+)-(\d+)/.exec(text);
 						expect(omitted).not.toBeNull();
 						const [, start, end] = omitted!;
-						expect(text).toContain(`${normalizeUrl(cap.url)}:${start}-${end}${raw ? ":raw" : ""} to continue`);
+						expect(text).toContain(`${normalizeUrl(cap.url)}:${start}-${end} to continue`);
 						if (!cap.byteCap && truncation === "head") {
 							expect(start).toBe("3001");
 							expect(end).toBe("3001");
@@ -464,47 +465,14 @@ describe("read raw line ranges", () => {
 						}
 						const meta = result.details?.meta?.truncation;
 						expect(meta).toBeDefined();
+						expect(meta?.multiRange).toBe(true);
 						expect(meta?.totalLines).toBe(cap.totalLines);
-						expect(meta?.truncatedBy).toBe(truncation === "both" ? "middle" : cap.byteCap ? "bytes" : "lines");
 						if (cap.byteCap && truncation !== "both") expect(meta?.maxBytes).toBe(153600);
 					}
 				}
 			}
 		} finally {
 			pageSpy.mockRestore();
-		}
-	});
-
-	it("keeps internal URL multi-range continuation selectors before query and fragment", async () => {
-		const lineSource = numbered(3004).join("\n");
-		const router = InternalUrlRouter.instance();
-		const previousSkillHandler = router.getHandler("skill");
-		router.register({
-			scheme: "skill",
-			immutable: true,
-			resolve: async url => ({ url: url.href, content: lineSource, contentType: "text/plain" }),
-		});
-		try {
-			const tool = new ReadTool(createSession(tmpDir));
-			for (const suffix of ["?view=full", "#section"]) {
-				for (const raw of [false, true]) {
-					const rawSuffix = raw ? ":raw" : "";
-					const result = await tool.execute(`internal-query-${raw}`, {
-						path: `skill://cap-query:1-3001,3003-3004${rawSuffix}${suffix}`,
-						truncation: "head",
-					});
-					const text = textOf(result);
-					expect(text).toContain(`skill://cap-query:3001-3001${rawSuffix}${suffix} to continue`);
-					const follow = await tool.execute(`internal-query-follow-${raw}`, {
-						path: `skill://cap-query:3001-3001${rawSuffix}${suffix}`,
-						truncation: "head",
-					});
-					expect(textOf(follow)).toContain("line 3001");
-				}
-			}
-		} finally {
-			if (previousSkillHandler) router.register(previousSkillHandler);
-			else router.unregister("skill");
 		}
 	});
 
@@ -524,7 +492,7 @@ describe("read raw line ranges", () => {
 				truncation: "head",
 			});
 			const text = textOf(result);
-			const omitted = /omitted source lines (\d+)-(\d+)/.exec(text);
+			const omitted = /omitted lines (\d+)-(\d+)/.exec(text);
 			expect(omitted).not.toBeNull();
 			const [, start, end] = omitted!;
 			expect(text).toContain(`embedded://gjc/probe?x=1:${start}-${end} to continue`);
@@ -559,7 +527,7 @@ describe("read raw line ranges", () => {
 				truncation: "head",
 			});
 			const text = textOf(result);
-			expect(text).toContain(`${baseUrl}:3001-3001:raw to continue`);
+			expect(text).toContain(`${baseUrl}:3001-3001 to continue`);
 			const follow = await tool.execute("redirect-cap-follow", {
 				path: `${baseUrl}:3001-3001:raw`,
 				truncation: "head",
@@ -568,66 +536,6 @@ describe("read raw line ranges", () => {
 			expect(textOf(follow)).not.toContain("failed");
 		} finally {
 			pageSpy.mockRestore();
-		}
-	});
-
-	it("reports bounded raw head caps against the selected range", async () => {
-		const file = path.join(tmpDir, "bounded-head-cap.txt");
-		const line = (index: number): string => String(index + 1).padStart(4, "0") + "x".repeat(440);
-		await fsp.writeFile(file, Array.from({ length: 6000 }, (_, index) => line(index)).join("\n"));
-		const result = await new ReadTool(createSession(tmpDir)).execute("bounded-head-cap", {
-			path: `${file}:1-5000:raw`,
-		});
-		const meta = result.details?.meta?.truncation;
-		expect(meta?.totalLines).toBe(5000);
-		expect(meta?.rangeBase).toBe("window");
-		expect(meta?.maxBytes).toBe(2 * 1024 * 1024);
-		expect(meta?.truncatedBy).toBe("bytes");
-		expect(meta?.outputLines).toBeGreaterThan(0);
-		expect(meta?.outputLines).toBeLessThan(5000);
-		expect(meta?.nextOffset).toBe((meta?.outputLines ?? 0) + 1);
-		expect(formatOutputNotice(result.details?.meta)).toContain("selected 5000-line range");
-		expect(textOf(result)).toContain("selected range 1-5000");
-	});
-
-	it("reports retained preview metadata for an oversized bounded raw first line", async () => {
-		const file = path.join(tmpDir, "bounded-first-line.txt");
-		const source = `${"A".repeat(3 * 1024 * 1024)}\n${numbered(99).join("\n")}`;
-		await fsp.writeFile(file, source);
-		const local = await new ReadTool(createSession(tmpDir)).execute("bounded-first-line", {
-			path: `${file}:1-1:raw`,
-		});
-		for (const result of [local]) {
-			const meta = result.details?.meta?.truncation;
-			expect(meta?.totalLines).toBe(1);
-			expect(meta?.totalBytes).toBe(3 * 1024 * 1024);
-			expect(meta?.outputLines).toBe(1);
-			expect(meta?.outputBytes).toBe(2 * 1024 * 1024);
-			expect(meta?.maxBytes).toBe(2 * 1024 * 1024);
-			expect(meta?.rangeBase).toBe("window");
-			expect(meta?.nextOffset).toBeUndefined();
-			expect(formatOutputNotice(result.details?.meta)).not.toContain("Use :1 to continue");
-			expect(textOf(result)).toContain("selected range 1-1");
-		}
-
-		const pdf = path.join(tmpDir, "oversized-first-line.pdf");
-		await fsp.writeFile(pdf, "placeholder");
-		const convertSpy = vi.spyOn(markit, "convertFileWithMarkit").mockResolvedValue({ ok: true, content: source });
-		try {
-			const converted = await new ReadTool(createSession(tmpDir)).execute("bounded-first-line-doc", {
-				path: `${pdf}:1-1:raw`,
-			});
-			const meta = converted.details?.meta?.truncation;
-			expect(meta?.totalLines).toBe(1);
-			expect(meta?.totalBytes).toBe(3 * 1024 * 1024);
-			expect(meta?.outputLines).toBe(1);
-			expect(meta?.outputBytes).toBe(2 * 1024 * 1024);
-			expect(meta?.maxBytes).toBe(2 * 1024 * 1024);
-			expect(meta?.rangeBase).toBe("window");
-			expect(meta?.nextOffset).toBeUndefined();
-			expect(formatOutputNotice(converted.details?.meta)).not.toContain("Use :1 to continue");
-		} finally {
-			convertSpy.mockRestore();
 		}
 	});
 

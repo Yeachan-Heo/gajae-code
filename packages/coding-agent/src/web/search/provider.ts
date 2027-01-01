@@ -114,6 +114,11 @@ const PROVIDER_META: Record<SearchProviderId, ProviderMeta> = {
 		label: "SerpApi",
 		load: async () => new (await import("./providers/serpapi")).SerpApiProvider(),
 	},
+	olostep: {
+		id: "olostep",
+		label: "Olostep",
+		load: async () => new (await import("./providers/olostep")).OlostepProvider(),
+	},
 	webrouter: {
 		id: "webrouter",
 		label: "WebRouter",
@@ -177,6 +182,7 @@ export const SEARCH_PROVIDER_ORDER: SearchProviderId[] = [
 	"tinyfish",
 	"searchapi",
 	"serpapi",
+	"olostep",
 	"webrouter",
 ];
 

@@ -2715,6 +2715,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					{
 						getModel: () => session.model,
 						getCredentialSessionId: () => session.credentialSessionId,
+						getCanonicalSessionId: () => session.sessionId,
 						isIdle: () => !session.isStreaming,
 						getActivePromptHandle: () => session.activePromptHandle,
 						abort: () => session.abort(),
