@@ -4470,10 +4470,7 @@ describe("git apply mutation guard", () => {
 	it("allows unresolved commands when sibling sessions have no protected workflow state", async () => {
 		const cwd = await makeTempRoot();
 		await fs.mkdir(sessionStateDir(cwd, "session-b"), { recursive: true });
-		for (const command of [
-			'git merge --no-ff -m "merge dev" 39c73e80e7',
-			"git restore bun.lock",
-		]) {
+		for (const command of ['git merge --no-ff -m "merge dev" 39c73e80e7', "git restore bun.lock"]) {
 			const decision = await decideBash(cwd, command);
 			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
 		}
