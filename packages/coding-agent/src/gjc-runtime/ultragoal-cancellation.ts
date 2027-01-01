@@ -236,6 +236,7 @@ async function writeStopRecoveryReceipt(
 			await handle.close();
 		}
 		await fs.rename(temporary, file);
+		await syncStopRecoveryDirectory(file);
 		return true;
 	} catch {
 		return false;
@@ -445,6 +446,7 @@ async function markStopRecoveryReceiptPublished(
 			} finally {
 				await handle.close();
 			}
+			await syncStopRecoveryDirectory(stopRecoveryIndexPath(directory, domain, cwd, sessionId));
 			marked = true;
 		} catch {}
 	}

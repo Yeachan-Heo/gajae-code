@@ -195,6 +195,8 @@ const BASH_INTERPRETER_WRITE_API_PATTERNS = [
 	"symlink(?:Sync)?\\s*\\(",
 	"link(?:Sync)?\\s*\\(",
 	"rm(?:Sync)?\\s*\\(",
+	"Deno\\s*\\.\\s*remove(?:Sync)?\\s*\\(",
+	"Deno\\s*\\.\\s*writeTextFile(?:Sync)?\\s*\\(",
 	"move_uploaded_file\\s*\\(",
 	"truncate\\s*\\(",
 	"touch\\s*\\(",
@@ -3627,7 +3629,8 @@ function interpreterCodeContainsWriteApi(
 			index += perlOpen[0].length;
 			continue;
 		}
-		if (apiAtStart?.test(script.slice(index))) {
+		const apiBlockedBySuffix = /[\w$]/.test(script[index] ?? "") && /[\w$]/.test(script[index - 1] ?? "");
+		if (apiAtStart?.test(script.slice(index)) && !apiBlockedBySuffix) {
 			const outputWrite =
 				!streamMutated &&
 				/^\.\s*write\s*\(/.test(script.slice(index)) &&
@@ -5557,6 +5560,11 @@ function simpleLiteral(raw: string): string | null {
 		return /[\\\n]/.test(body) ? null : body;
 	}
 	const quote = trimmed[0];
+	if (quote === "`") {
+		if (trimmed.length < 2 || trimmed[trimmed.length - 1] !== "`") return null;
+		const body = trimmed.slice(1, -1);
+		return /[\\\n]|\$\{/.test(body) || body.includes("`") ? null : body;
+	}
 	if ((quote !== "'" && quote !== '"') || trimmed.length < 2 || trimmed[trimmed.length - 1] !== quote) return null;
 	const body = trimmed.slice(1, -1);
 	// Single/double quoted interpreter strings treat `$`, `{`, `[`, and glob
@@ -5614,9 +5622,9 @@ function readArg(code: string, index: number): { raw: string; end: number } | nu
 		else if (character === "]") bracketDepth = Math.max(0, bracketDepth - 1);
 		else if ((character === "," || character === ")") && depth === 0 && braceDepth === 0 && bracketDepth === 0) break;
 		else if (character === ")") depth -= 1;
-		else if (character === "'" || character === '"') {
+		else if (character === "'" || character === '"' || character === "`") {
 			const quote = character;
-			if (code.startsWith(quote.repeat(3), cursor)) {
+			if (quote !== "`" && code.startsWith(quote.repeat(3), cursor)) {
 				cursor = pythonTripleQuoteEnd(code, cursor, quote.repeat(3));
 				continue;
 			}
@@ -5641,6 +5649,7 @@ const PY_OS_MUTATORS = new Set(
 		" ",
 	),
 );
+const COPY_SOURCE_MUTATORS = new Set(["copy", "copy2", "copyfile", "copyFile", "copyFileSync"]);
 /** Copy and rename write the destination, not only the source. */
 const TWO_ARG_MUTATORS = new Set(
 	"rename replace move copy copy2 copyfile symlink link renameSync copyFileSync rename copyFile symlinkSync symlink linkSync link".split(
@@ -5648,16 +5657,73 @@ const TWO_ARG_MUTATORS = new Set(
 	),
 );
 const JS_FS_MUTATORS = new Set(
-	"writeFileSync writeFile appendFileSync appendFile rmSync rm rmdirSync rmdir unlinkSync unlink renameSync rename copyFileSync copyFile mkdirSync mkdir symlinkSync symlink linkSync link".split(
+	"writeFileSync writeFile appendFileSync appendFile rmSync rm rmdirSync rmdir unlinkSync unlink renameSync rename copyFileSync copyFile mkdirSync mkdir symlinkSync symlink linkSync link writeTextFileSync removeSync".split(
 		" ",
 	),
 );
+const DENO_WRITE_APIS = new Set(["writeTextFile", "writeTextFileSync", "remove", "removeSync"]);
 const JS_CHILD_PROCESS_COMMANDS = new Set(["execSync", "exec", "execFileSync", "execFile", "spawnSync", "spawn"]);
+const JS_CHILD_PROCESS_ARGV_COMMANDS = new Set(["execFileSync", "execFile", "spawnSync", "spawn"]);
+
+function parseLiteralStringArray(raw: string): string[] | null {
+	const trimmed = raw.trim();
+	if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return null;
+	const inner = trimmed.slice(1, -1);
+	const items: string[] = [];
+	let cursor = 0;
+	while (cursor < inner.length) {
+		while (/[\s,]/.test(inner[cursor] ?? "")) cursor += 1;
+		if (cursor >= inner.length) break;
+		const argument = readArg(inner, cursor);
+		if (!argument) return null;
+		const literal = simpleLiteral(argument.raw);
+		if (literal === null) return null;
+		items.push(literal);
+		cursor = argument.end;
+	}
+	return items;
+}
 
 /** pathlib methods that mutate the receiver path or its parent entry. */
 const PYTHON_PATH_MUTATING_METHODS = new Set(
 	"unlink rmdir mkdir chmod lchmod rename symlink_to hardlink_to".split(" "),
 );
+
+function pythonOsOpenWrites(code: string, first: { raw: string; end: number }): boolean | null {
+	let cursor = first.end;
+	let positionalIndex = 1;
+	let flags: string | undefined;
+	let unknown = false;
+	while (cursor < code.length) {
+		while (/\s/.test(code[cursor] ?? "")) cursor += 1;
+		if (code[cursor] !== ",") break;
+		const argument = readArg(code, cursor + 1);
+		if (!argument) break;
+		const raw = argument.raw.trim();
+		if (raw.startsWith("*") || raw.startsWith("**")) {
+			unknown = true;
+		} else {
+			const keyword = /^([A-Za-z_]\w*)\s*=\s*([\s\S]*)$/.exec(raw);
+			if (keyword?.[1] === "flags") {
+				if (flags !== undefined) unknown = true;
+				else flags = keyword[2];
+			} else if (!keyword && positionalIndex === 1) {
+				if (flags !== undefined) unknown = true;
+				else flags = raw;
+			}
+		}
+		positionalIndex += 1;
+		cursor = argument.end;
+	}
+	if (unknown || flags === undefined) return null;
+	const raw = flags
+		.trim()
+		.replace(/^\(([\s\S]*)\)$/, "$1")
+		.replace(/\s+/g, "");
+	if (/^(?:os\.|posix\.)?O_RDONLY$/.test(raw) || /^(?:0|0x0|0o0|0b0)$/.test(raw)) return false;
+	if (/\bO_(?:WRONLY|RDWR|CREAT|TRUNC|APPEND)\b/.test(flags)) return true;
+	return null;
+}
 
 function nextCallArg(code: string, end: number): { raw: string; end: number } | null {
 	let cursor = end;
@@ -5733,13 +5799,13 @@ function collectSimpleInterpreterAssignments(code: string, language: "py" | "js"
 	};
 	if (language === "py") {
 		for (const match of code.matchAll(
-			/(?:^|\n)\s*([A-Za-z_]\w*)\s*=\s*((?:'[^'\n]*'|"[^"\n]*"|"""[\s\S]*?"""|'''[\s\S]*?'''))\s*(?:#.*)?(?=$|\n)/g,
+			/(?:^|[\n;])\s*([A-Za-z_]\w*)\s*=\s*((?:'[^'\n]*'|"[^"\n]*"|"""[\s\S]*?"""|'''[\s\S]*?'''))\s*(?:#.*)?(?=$|[\n;])/g,
 		)) {
 			if (match[1] && match[2]) record(match[1], match[2]);
 		}
 	} else {
 		for (const match of code.matchAll(
-			/(?:^|[;\n]\s*)(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*((?:'[^'\n]*'|"[^"\n]*"))\s*(?:;|$)/g,
+			/(?:^|[;\n]\s*)(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*((?:'[^'\n]*'|"[^"\n]*"|`[^`\n\\]*`))\s*(?=;|\n|$|\/\/)/g,
 		)) {
 			if (match[1] && match[2]) record(match[1], match[2]);
 		}
@@ -5800,6 +5866,34 @@ function literalPathReceiver(parts: string[]): string | null {
 		else joined = joined ? path.join(joined, literal) : literal;
 	}
 	return joined.length === 0 ? "." : joined;
+}
+
+function jsOpenModeWrites(code: string, first: { raw: string; end: number }): boolean | null {
+	let cursor = first.end;
+	while (/\s/.test(code[cursor] ?? "")) cursor += 1;
+	if (code[cursor] !== ",") return false;
+	const argument = readArg(code, cursor + 1);
+	if (!argument) return false;
+	const raw = argument.raw.trim();
+	if (raw.startsWith("{") && raw.endsWith("}")) {
+		let writes = false;
+		let unknown = false;
+		for (const property of raw.slice(1, -1).matchAll(/([A-Za-z_$][\w$]*)\s*:\s*([^,}]+)/g)) {
+			const name = property[1] ?? "";
+			const value = (property[2] ?? "").trim();
+			if (name === "flags" || name === "mode") {
+				const literal = simpleLiteral(value);
+				if (literal === null) unknown = true;
+				else if (/[wax+]/.test(literal)) writes = true;
+			} else if (name === "write" || name === "append" || name === "create" || name === "truncate") {
+				if (value === "true") writes = true;
+				else if (value !== "false") unknown = true;
+			}
+		}
+		if (unknown) return null;
+		return writes;
+	}
+	return modeWrites(raw);
 }
 
 /** `Path.open()` defaults to read mode; a dynamic mode cannot be proven read-only. */
@@ -6018,15 +6112,19 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 				starMutator);
 		const jsOpenCall =
 			language === "js" && ((dotted === "" && name === "openSync") || dotted === "openSync" || dotted === "open");
+		const pythonOsOpen =
+			language === "py" && osCall && (dotted === "open" || (dotted === "" && effectiveName === "open"));
 		const jsShellCall =
 			language === "js" &&
 			/\bchild_process\b/.test(code) &&
 			((dotted === "" && JS_CHILD_PROCESS_COMMANDS.has(name)) || JS_CHILD_PROCESS_COMMANDS.has(dotted));
+		const jsDenoCall = language === "js" && name === "Deno" && DENO_WRITE_APIS.has(dotted);
 		const jsCall =
 			language === "js" &&
 			((JS_FS_MUTATORS.has(name) && dotted === "") ||
 				JS_FS_MUTATORS.has(dotted) ||
-				(name === "Bun" && dotted === "write"));
+				(name === "Bun" && dotted === "write") ||
+				jsDenoCall);
 		if (
 			!paren ||
 			(!helper && !(open && dotted === "") && !jsOpenCall && !pathCtor && !osCall && !jsCall && !jsShellCall)
@@ -6085,7 +6183,19 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 		if (jsShellCall) {
 			const command = simpleLiteral(first.raw);
 			if (command !== null) {
-				mergeExtractedTargets(targets, extractBashTargets({ command }, 1, false));
+				let shellCommand = command;
+				if (JS_CHILD_PROCESS_ARGV_COMMANDS.has(dotted || effectiveName)) {
+					const argv = nextCallArg(code, first.end);
+					if (argv?.raw.trim().startsWith("[")) {
+						const parsed = parseLiteralStringArray(argv.raw);
+						if (parsed) shellCommand = [command, ...parsed].join(" ");
+						else {
+							targets.explicitMutation = true;
+							targets.unknown = true;
+						}
+					}
+				}
+				mergeExtractedTargets(targets, extractBashTargets({ command: shellCommand }, 1, false));
 			} else {
 				targets.explicitMutation = true;
 				targets.unknown = true;
@@ -6093,8 +6203,18 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 			index = Math.max(first.end, index + 1);
 			continue;
 		}
+		if (pythonOsOpen) {
+			literalWrite(targets, first.raw, pythonOsOpenWrites(code, first), assignments);
+			index = Math.max(first.end, index + 1);
+			continue;
+		}
 		if ((open && dotted === "") || jsOpenCall) {
-			literalWrite(targets, first.raw, openModeWrites(code, first), assignments);
+			literalWrite(
+				targets,
+				first.raw,
+				jsOpenCall ? jsOpenModeWrites(code, first) : openModeWrites(code, first),
+				assignments,
+			);
 			index = Math.max(first.end, index + 1);
 			continue;
 		}
@@ -6105,7 +6225,7 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 					dotted === "rm" ||
 					(dotted === "" && (effectiveName === "rmSync" || effectiveName === "rm"))) &&
 				hasRecursiveOptionAfter(code, first.end));
-		literalWrite(targets, first.raw, true, assignments);
+		if (!COPY_SOURCE_MUTATORS.has(dotted || effectiveName)) literalWrite(targets, first.raw, true, assignments);
 		if (recursiveDelete) {
 			let literal = simpleLiteral(first.raw);
 			if (literal === null) {
@@ -6425,43 +6545,76 @@ async function readFileBackedScript(cwd: string, operand: string): Promise<strin
 	}
 }
 
-function collectPythonSubprocessLiteralWrites(script: string, targets: ExtractedTargets): void {
-	const pattern = /\bsubprocess\s*\.\s*(?:run|call|check_call|check_output|Popen|getoutput|getstatusoutput)\s*\(\s*/g;
-	for (const match of script.matchAll(pattern)) {
-		const start = (match.index ?? 0) + match[0].length;
-		const first = script[start];
-		let command: string | null = null;
-		if (first === "'" || first === '"') {
-			const arg = readArg(script, start);
-			command = arg ? simpleLiteral(arg.raw) : null;
-		} else if (first === "[") {
-			let cursor = start + 1;
-			let depth = 1;
-			while (cursor < script.length && depth > 0) {
-				const character = script[cursor];
-				if (character === "[") depth++;
-				else if (character === "]") depth--;
-				else if (character === "'" || character === '"') {
-					cursor++;
-					while (cursor < script.length && script[cursor] !== character) {
-						cursor += script[cursor] === "\\" ? 2 : 1;
-					}
-				}
+function mergePythonSubprocessCommand(script: string, start: number, targets: ExtractedTargets): void {
+	const first = script[start];
+	let command: string | null = null;
+	if (first === "'" || first === '"') {
+		const arg = readArg(script, start);
+		command = arg ? simpleLiteral(arg.raw) : null;
+	} else if (first === "[") {
+		let cursor = start + 1;
+		let depth = 1;
+		while (cursor < script.length && depth > 0) {
+			const character = script[cursor];
+			if (character === "[") depth++;
+			else if (character === "]") depth--;
+			else if (character === "'" || character === '"') {
 				cursor++;
+				while (cursor < script.length && script[cursor] !== character) {
+					cursor += script[cursor] === "\\" ? 2 : 1;
+				}
 			}
-			const list = script.slice(start, cursor);
-			const tokens = [...list.matchAll(/['"]([^'"]*)['"]/g)].map(token => token[1] ?? "");
-			if (tokens.length > 0) command = tokens.join(" ");
+			cursor++;
 		}
-		if (command !== null) {
-			mergeExtractedTargets(targets, extractBashTargets({ command }, 1, false));
+		const list = script.slice(start, cursor);
+		const tokens = [...list.matchAll(/['"]([^'"]*)['"]/g)].map(token => token[1] ?? "");
+		if (tokens.length > 0) command = tokens.join(" ");
+	}
+	if (command !== null) mergeExtractedTargets(targets, extractBashTargets({ command }, 1, false));
+}
+
+function collectPythonSubprocessLiteralWrites(script: string, targets: ExtractedTargets): void {
+	const functions = new Set(["run", "call", "check_call", "check_output", "Popen", "getoutput", "getstatusoutput"]);
+	const moduleAliases = new Set(["subprocess"]);
+	for (const match of script.matchAll(/(?:^|[;\n])\s*import\s+subprocess\s+as\s+([A-Za-z_]\w*)/g)) {
+		if (match[1]) moduleAliases.add(match[1]);
+	}
+	const directAliases = new Set<string>();
+	for (const match of script.matchAll(/(?:^|[;\n])\s*from\s+subprocess\s+import\s+([^\n;#]+)/g)) {
+		for (const item of (match[1] ?? "").split(",")) {
+			if (item.trim() === "*") {
+				for (const name of functions) directAliases.add(name);
+				continue;
+			}
+			const itemMatch = /^\s*([A-Za-z_]\w*)(?:\s+as\s+([A-Za-z_]\w*))?\s*$/.exec(item);
+			if (!itemMatch) continue;
+			const original = itemMatch[1] ?? "";
+			if (functions.has(original)) directAliases.add(itemMatch[2] ?? original);
+		}
+	}
+	const modulePattern = new RegExp(
+		`(?:^|[^\\w.])(${[...moduleAliases].map(name => name.replace(/[.*+?^${}()|[\\]\\]/g, "\\$&")).join("|")})\\s*\\.\\s*(?:${[...functions].join("|")})\\s*\\(\\s*`,
+		"g",
+	);
+	for (const match of script.matchAll(modulePattern)) {
+		mergePythonSubprocessCommand(script, (match.index ?? 0) + match[0].length, targets);
+	}
+	if (directAliases.size > 0) {
+		const directPattern = new RegExp(
+			`(?:^|[^\\w.])(${[...directAliases].map(name => name.replace(/[.*+?^${}()|[\\]\\]/g, "\\$&")).join("|")})\\s*\\(\\s*`,
+			"g",
+		);
+		for (const match of script.matchAll(directPattern)) {
+			const prefix = script.slice(Math.max(0, (match.index ?? 0) - 12), match.index ?? 0);
+			if (/\bdef\s+$/.test(prefix)) continue;
+			mergePythonSubprocessCommand(script, (match.index ?? 0) + match[0].length, targets);
 		}
 	}
 }
 
 function resolveSimpleShellVariables(script: string): string {
 	const variables = new Map<string, string>();
-	const pattern = /(?:^|[;\n]\s*)(?:export\s+)?([A-Za-z_]\w*)=((?:"[^"\n]*"|'[^'\n]*'|[^\s;&|]+))(?=$|[;\n])/g;
+	const pattern = /(?:^|[;&\n]\s*)(?:export\s+)?([A-Za-z_]\w*)=((?:"[^"\n]*"|'[^'\n]*'|[^\s;&|]+))(?=$|\s|[;&\n])/g;
 	for (const match of script.matchAll(pattern)) {
 		const name = match[1];
 		const raw = match[2];

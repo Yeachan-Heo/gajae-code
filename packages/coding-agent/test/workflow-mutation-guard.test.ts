@@ -1615,6 +1615,29 @@ describe("workflow mutation guard", () => {
 			'const cp = require("node:child_process"); cp.execSync("printf x > .gjc/x");\n',
 		);
 		await Bun.write(path.join(cwd, "sh-var.sh"), 'marker=".gjc/x"\nprintf x > "$marker"\n');
+		await Bun.write(path.join(cwd, "copy-dest.py"), 'import shutil\nshutil.copy("a.txt", ".gjc/x")\n');
+		await Bun.write(
+			path.join(cwd, "template-write.js"),
+			'const fs = require("node:fs"); fs.writeFileSync(`.gjc/x`, "x");\n',
+		);
+		await Bun.write(
+			path.join(cwd, "child-argv.js"),
+			'const cp = require("node:child_process"); cp.execFileSync("rm", ["-f", ".gjc/x"]);\n',
+		);
+		await Bun.write(path.join(cwd, "py-sub-alias.py"), 'import subprocess as sp\nsp.run(["rm", "-f", ".gjc/x"])\n');
+		await Bun.write(
+			path.join(cwd, "py-sub-direct.py"),
+			'from subprocess import run as run_cmd\nrun_cmd(["rm", "-f", ".gjc/x"])\n',
+		);
+		await Bun.write(path.join(cwd, "py-inline-var.py"), 'p = ".gjc/x"; open(p, "w").write("x")\n');
+		await Bun.write(
+			path.join(cwd, "js-asi-var.js"),
+			'const p = ".gjc/x"\nrequire("node:fs").writeFileSync(p, "x");\n',
+		);
+		await Bun.write(path.join(cwd, "sh-var2.sh"), 'p=.gjc/x && rm "$p"\nq=.gjc/y   \nrm "$q"\n');
+		await Bun.write(path.join(cwd, "deno-file-write.ts"), 'Deno.writeTextFileSync(".gjc/x", "x");\n');
+		await Bun.write(path.join(cwd, "deno-file-remove.ts"), 'Deno.removeSync(".gjc/x");\n');
+		await Bun.write(path.join(cwd, "deno-open-write.ts"), 'Deno.openSync(".gjc/x", { write: true });\n');
 		await Bun.write(path.join(cwd, "bad.sh"), "printf x > .gjc/x\n");
 		await Bun.write(path.join(cwd, "nested.sh"), "python3 bad.py\n");
 		await Bun.write(
@@ -1658,7 +1681,19 @@ describe("workflow mutation guard", () => {
 			"python3 py-subprocess.py",
 			"node js-child.js",
 			"sh sh-var.sh",
+			"python3 copy-dest.py",
+			"node template-write.js",
+			"node child-argv.js",
+			"python3 py-sub-alias.py",
+			"python3 py-sub-direct.py",
+			"python3 py-inline-var.py",
+			"node js-asi-var.js",
+			"sh sh-var2.sh",
+			"deno run deno-file-write.ts",
+			"deno run deno-file-remove.ts",
+			"deno run deno-open-write.ts",
 			'deno eval --no-check \'Deno.writeTextFileSync(".gjc/x", "x")\'',
+			"deno eval --no-check 'Deno.removeSync(\".gjc/x\")'",
 		]) {
 			const decision = await decideBash(command);
 			expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
@@ -1712,7 +1747,20 @@ describe("workflow mutation guard", () => {
 			path.join(cwd, "mention.sh"),
 			"printf '%s\\n' \".gjc/state/x\"\nprintf ok > out.txt\npython3 mention.py\n",
 		);
-		for (const command of ["bun mention.ts", "python3 mention.py", "sh mention.sh"]) {
+		await Bun.write(
+			path.join(cwd, "copy.js"),
+			'const fs = require("node:fs"); fs.copyFileSync(".gjc/state/x", "out-copy.txt");\n',
+		);
+		await Bun.write(path.join(cwd, "copy.py"), 'import shutil\nshutil.copy(".gjc/state/x", "out-copy.txt")\n');
+		await Bun.write(path.join(cwd, "osopen.py"), 'import os\nos.open(".gjc/state/x", os.O_RDONLY)\n');
+		for (const command of [
+			"bun mention.ts",
+			"python3 mention.py",
+			"sh mention.sh",
+			"node copy.js",
+			"python3 copy.py",
+			"python3 osopen.py",
+		]) {
 			const decision = await getWorkflowMutationDecision({
 				cwd,
 				sessionId: "session-a",
@@ -1744,6 +1792,7 @@ describe("workflow mutation guard", () => {
 			"node --inspect -e 'console.log(1)' bad.js",
 			"bun safe.js --foo bad.js",
 			"node safe.js --require harmless",
+			"node -e 'console.log(confirm(\".gjc/state\"))'",
 		]) {
 			const decision = await getWorkflowMutationDecision({
 				cwd,
