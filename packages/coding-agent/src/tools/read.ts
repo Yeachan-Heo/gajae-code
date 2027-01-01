@@ -544,7 +544,11 @@ function describeCappedMultiRangeWindow(
 }
 
 /** Inline disclosure appended to a capped multi-range block. */
-function formatMultiRangeBlockDisclosure(readPath: string, block: CappedMultiRangeBlock): string {
+function formatMultiRangeBlockDisclosure(
+	readPath: string,
+	block: CappedMultiRangeBlock,
+	rereadBypassesByteCap: boolean,
+): string {
 	const rangeLabel =
 		block.blockStart === block.blockEnd ? `${block.blockStart}` : `${block.blockStart}-${block.blockEnd}`;
 	const byteLimit =
@@ -559,8 +563,15 @@ function formatMultiRangeBlockDisclosure(readPath: string, block: CappedMultiRan
 		if (block.omittedStart !== undefined && block.omittedEnd !== undefined) {
 			notice += `; omitted lines ${block.omittedStart}-${block.omittedEnd}`;
 		}
-		notice += `; re-read ${readPath}:${rangeLabel} or ${readPath}:raw for the full block]`;
-		return notice;
+		if (rereadBypassesByteCap) {
+			notice += `; re-read ${readPath}:${rangeLabel} or ${readPath}:raw for the full block`;
+		} else {
+			notice += "; partial line remains byte-capped on rereads";
+			if (block.omittedStart !== undefined && block.omittedEnd !== undefined) {
+				notice += `; re-read ${readPath}:${block.omittedStart}-${block.omittedEnd} to continue`;
+			}
+		}
+		return `${notice}]`;
 	}
 
 	if (
@@ -608,6 +619,7 @@ function buildMultiRangeTruncationMeta(
 		direction,
 		truncatedBy,
 		noticeOwner: "body",
+		multiRange: true,
 		totalLines,
 		totalBytes,
 		outputLines,
@@ -2185,6 +2197,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			immutable?: boolean;
 			wrapUntrusted?: boolean;
 			truncationDirection?: TruncationDirection;
+			/** True when `:raw` on this route returns the full source without the per-block byte cap. */
+			rereadBypassesByteCap?: boolean;
 		},
 	): AgentToolResult<ReadToolDetails> {
 		const displayMode = resolveFileDisplayMode(this.session, { raw: options.raw, immutable: options.immutable });
@@ -2260,7 +2274,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			const rendered = renderBlockWindow(window);
 			let blockOutput = rendered.text;
 			if (capped) {
-				const disclosure = formatMultiRangeBlockDisclosure(disclosurePath, capped);
+				const disclosure = formatMultiRangeBlockDisclosure(
+					disclosurePath,
+					capped,
+					options.rereadBypassesByteCap === true,
+				);
 				blockOutput = blockOutput ? `${blockOutput}\n\n${disclosure}` : disclosure;
 			}
 			parts.push(blockOutput);
@@ -2347,6 +2365,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				entityLabel: "file",
 				raw: rawSelector,
 				truncationDirection: direction,
+				rereadBypassesByteCap: true,
 			});
 			const firstText = result.content.find((content): content is TextContent => content.type === "text");
 			if (suffixResolution && firstText) {
@@ -2440,7 +2459,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				const cappedBlock = describeCappedMultiRangeWindow(window, range.startLine, blockEnd, maxBytesForRead);
 				if (cappedBlock) {
 					cappedBlocks.push(cappedBlock);
-					const disclosure = formatMultiRangeBlockDisclosure(absolutePath, cappedBlock);
+					const disclosure = formatMultiRangeBlockDisclosure(absolutePath, cappedBlock, true);
 					blockOutput = blockOutput ? `${blockOutput}\n\n${disclosure}` : disclosure;
 				}
 			}
@@ -4192,6 +4211,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				raw,
 				wrapUntrusted,
 				truncationDirection: direction,
+				rereadBypassesByteCap: scheme === "skill" || scheme === "embedded",
 			});
 		}
 

@@ -7,6 +7,7 @@ import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { InternalUrlRouter } from "@gajae-code/coding-agent/internal-urls";
 import type { ClientBridge } from "@gajae-code/coding-agent/session/client-bridge";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
+import { formatTruncationFooter } from "@gajae-code/coding-agent/tools/output-meta";
 import type { ReadToolDetails } from "@gajae-code/coding-agent/tools/read";
 import { ReadTool } from "@gajae-code/coding-agent/tools/read";
 
@@ -296,6 +297,48 @@ describe("read tool multi-range selector", () => {
 		}
 	});
 
+	it("does not promise full-block rereads for partial lines when rereads stay byte-capped", async () => {
+		const source = ["alpha", "Z".repeat(60_000), "gamma", "delta"].join("\n");
+		const filePath = path.join(tmpDir, "partial-reread.txt");
+		await fs.writeFile(filePath, source);
+		const router = InternalUrlRouter.instance();
+		const resolveSpy = spyOn(router, "resolve").mockResolvedValue({
+			url: "artifact://3",
+			sourcePath: path.join(tmpDir, "artifacts", "3.bash.log"),
+			content: source,
+			contentType: "text/plain",
+		});
+		try {
+			const acpSession = createSession(tmpDir, {
+				capabilities: { readTextFile: true },
+				readTextFile: async () => source,
+			});
+			const cases = [
+				{ name: "ACP", session: acpSession, base: filePath, fullBlockHint: false },
+				{ name: "artifact", session: createSession(tmpDir), base: "artifact://3", fullBlockHint: false },
+				{ name: "local", session: createSession(tmpDir), base: filePath, fullBlockHint: true },
+			] as const;
+
+			for (const testCase of cases) {
+				const result = await new ReadTool(testCase.session).execute(`partial-reread-${testCase.name}`, {
+					path: `${testCase.base}:1-2,4-4`,
+					truncation: "both",
+				});
+				const text = textOutput(result);
+
+				expect(text).toContain("Showing last");
+				if (testCase.fullBlockHint) {
+					expect(text).toContain(`re-read ${testCase.base}:1-2 or ${testCase.base}:raw for the full block`);
+				} else {
+					expect(text).toContain("partial line remains byte-capped on rereads");
+					expect(text).not.toContain("for the full block");
+				}
+			}
+		} finally {
+			resolveSpy.mockRestore();
+		}
+	});
+
 	it("discloses line-capped multi-range blocks and attaches truncation metadata across local, in-memory, and URL reads", async () => {
 		const lineCount = 6000;
 		const content = makeNumberedContent(lineCount);
@@ -338,14 +381,17 @@ describe("read tool multi-range selector", () => {
 					expect(text).not.toContain("line 3001");
 					expect(text).toContain("omitted lines 3001-4000");
 					expect(text).toContain(`re-read ${testCase.disclosurePath}:3001-4000 to continue`);
-					expect(result.details?.meta?.truncation).toMatchObject({
+					const truncation = result.details?.meta?.truncation;
+					expect(truncation).toMatchObject({
 						direction: "head",
 						truncatedBy: "lines",
 						noticeOwner: "body",
+						multiRange: true,
 						totalLines: lineCount,
 						shownRange: { start: 1, end: 3000 },
 						nextOffset: 3001,
 					});
+					expect(truncation ? formatTruncationFooter(truncation) : "missing").toBeNull();
 				}
 			}
 		} finally {
