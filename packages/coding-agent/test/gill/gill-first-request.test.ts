@@ -262,6 +262,11 @@ describe("Gill first-request preview contributor", () => {
 			expect(policyChanged?.details.policyHash).not.toBe(first?.details.policyHash);
 			expect(policyChanged?.content).toContain("All source lines are represented");
 
+			settings.set("readLineNumbers", true);
+			const readPolicyChanged = await contributor({ prompt: "Why is logs/app.log failing?" });
+			expect(readPolicyChanged?.details.reused).toBe(false);
+			expect(readPolicyChanged?.details.policyHash).not.toBe(policyChanged?.details.policyHash);
+
 			const otherScope = makeContributor(root, settings, { sessionId: "session-b" });
 			const scopeChanged = await otherScope.contributor({ prompt: "Why is logs/app.log failing?" });
 			expect(scopeChanged?.details.reused).toBe(false);
@@ -285,6 +290,8 @@ describe("Gill first-request preview contributor", () => {
 			expect(await contributor({ prompt: "Why do logs/a.log and logs/b.log both fail?" })).toBeUndefined();
 			expect(await contributor({ prompt: "Fix the errors in logs/a.log and explain them" })).toBeUndefined();
 			expect(await contributor({ prompt: "Edit logs/a.log to remove the failure" })).toBeUndefined();
+			expect(await contributor({ prompt: "Why is logs/a.log:1-5 failing?" })).toBeUndefined();
+			expect(await contributor({ prompt: "Why is logs/a.log:raw failing?" })).toBeUndefined();
 
 			const manager = SessionManager.inMemory();
 			manager.appendMessage({
@@ -420,6 +427,57 @@ describe("Gill first-request preview contributor", () => {
 			);
 			expect(textOf(truncation)).not.toContain("[Gill first-request preview deduplicated]");
 			expect(textOf(truncation)).toContain("request id=1");
+		} finally {
+			await settings.close();
+		}
+	});
+
+	test("suppresses the exact-preview notice for verification prompts during preflight", async () => {
+		const root = await makeTemp("gill-first-request-verify-notice-");
+		await fs.mkdir(path.join(root, "logs"), { recursive: true });
+		await fs.writeFile(path.join(root, "logs/app.log"), numberedLog("verification marker"));
+		const settings = Settings.isolated({
+			"gill.enabled": true,
+			"gill.preview.notice.enabled": true,
+			"gill.preview.firstRequest.enabled": true,
+		});
+		try {
+			const { contributor } = makeContributor(root, settings);
+			const verification = await contributor({ prompt: "Verify why logs/app.log failed" });
+			expect(verification?.content).toContain("[Gill first-request preview]");
+			expect(verification?.content).not.toContain("All source lines are represented");
+		} finally {
+			await settings.close();
+		}
+	});
+
+	test("does not deduplicate after preflight cancellation aborts a stored preview", async () => {
+		const root = await makeTemp("gill-first-request-abort-");
+		await fs.mkdir(path.join(root, "logs"), { recursive: true });
+		await fs.writeFile(path.join(root, "logs/app.log"), numberedLog("abort marker"));
+		const settings = Settings.isolated({
+			"gill.enabled": true,
+			"gill.preview.firstRequest.enabled": true,
+		});
+		try {
+			const { contributor, toolSession } = makeContributor(root, settings);
+			const controller = new AbortController();
+			const preview = await contributor({ prompt: "Why is logs/app.log failing?", signal: controller.signal });
+			expect(preview).toBeDefined();
+			controller.abort();
+			const result = await demoReadTool(toolSession).execute(
+				"read-after-abort",
+				{ path: "logs/app.log" },
+				undefined,
+				undefined,
+				{ settings } as AgentToolContext,
+			);
+			expect(textOf(result)).not.toContain("[Gill first-request preview deduplicated]");
+			expect(textOf(result)).toContain("abort marker");
+
+			const aborted = new AbortController();
+			aborted.abort();
+			expect(await contributor({ prompt: "Why is logs/app.log failing?", signal: aborted.signal })).toBeUndefined();
 		} finally {
 			await settings.close();
 		}

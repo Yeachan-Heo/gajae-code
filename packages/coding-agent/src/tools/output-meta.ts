@@ -161,6 +161,8 @@ export interface OutputMeta {
 	retention?: "bash";
 	/** Tail budget this call requested; replaces the settings budgets for its excerpt. */
 	retentionBytes?: number;
+	/** Fail-closed marker when outbound secret masking withheld this result. */
+	redactionFailed?: boolean;
 }
 
 // =============================================================================
@@ -1171,9 +1173,10 @@ function countTextLines(text: string): number {
 	return newlines + (text.endsWith("\n") ? 0 : 1);
 }
 
+type SecretMaskReason = "redaction-failed" | "layout-change" | "too-large";
 type SecretMaskOutcome =
 	| { readonly ok: true; readonly text: string }
-	| { readonly ok: false; readonly reason: "redaction-failed" | "layout-change" | "too-large" };
+	| { readonly ok: false; readonly reason: SecretMaskReason };
 
 function maskResultTextForSecrets(
 	text: string,
@@ -1184,7 +1187,7 @@ function maskResultTextForSecrets(
 	if (!artifactMasker) return { ok: true, text };
 	try {
 		const masked = artifactMasker(text);
-		if (countNewlineCharacters(masked) !== countNewlineCharacters(text)) {
+		if (lineBreakLayout(masked) !== lineBreakLayout(text)) {
 			return { ok: false, reason: "layout-change" };
 		}
 		if (Buffer.byteLength(masked, "utf-8") > DEFAULT_ARTIFACT_MAX_BYTES) {
@@ -1194,6 +1197,142 @@ function maskResultTextForSecrets(
 	} catch {
 		return { ok: false, reason: "redaction-failed" };
 	}
+}
+
+function maskStructuredValueForSecrets(
+	value: unknown,
+	masker: ((text: string) => string) | undefined,
+	seen: WeakSet<object>,
+): SecretMaskOutcome & { readonly value?: unknown } {
+	if (masker === undefined) return { ok: true, text: "", value };
+	if (typeof value === "string") {
+		const masked = maskResultTextForSecrets(value, masker, false);
+		return masked.ok ? { ok: true, text: masked.text, value: masked.text } : masked;
+	}
+	if (value === null || typeof value !== "object") {
+		return { ok: true, text: "", value };
+	}
+	if (seen.has(value)) return { ok: true, text: "", value };
+	seen.add(value);
+	try {
+		if (Array.isArray(value)) {
+			let changed = false;
+			const masked: unknown[] = [];
+			for (const item of value) {
+				const result = maskStructuredValueForSecrets(item, masker, seen);
+				if (!result.ok) return result;
+				if (result.value !== item) changed = true;
+				masked.push(result.value);
+			}
+			return { ok: true, text: "", value: changed ? masked : value };
+		}
+		const entries: Array<[string, unknown]> = [];
+		let changed = false;
+		for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+			const result = maskStructuredValueForSecrets(item, masker, seen);
+			if (!result.ok) return result;
+			if (result.value !== item) changed = true;
+			entries.push([key, result.value]);
+		}
+		return { ok: true, text: "", value: changed ? Object.fromEntries(entries) : value };
+	} finally {
+		seen.delete(value);
+	}
+}
+
+function maskStructuredDetailsForSecrets(
+	details: unknown,
+	masker: ((text: string) => string) | undefined,
+): SecretMaskOutcome & { readonly details?: unknown } {
+	if (masker === undefined) return { ok: true, text: "", details };
+	const result = maskStructuredValueForSecrets(details, masker, new WeakSet<object>());
+	if (!result.ok) return result;
+	return { ok: true, text: "", details: result.value };
+}
+
+function maskProgressValueForSecrets(
+	value: unknown,
+	masker: ((text: string) => string) | undefined,
+	plainSecrets: readonly string[],
+	seen: WeakSet<object>,
+): { ok: true; value: unknown } | { ok: false; reason: SecretMaskReason } {
+	if (masker === undefined) return { ok: true, value };
+	if (typeof value === "string") {
+		if (plainSecrets.some(secret => secret.length > 0 && value.includes(secret))) {
+			return { ok: false, reason: "redaction-failed" };
+		}
+		if (hasSecretPrefixSuffix(value, plainSecrets)) return { ok: false, reason: "redaction-failed" };
+		try {
+			const masked = masker(value);
+			if (lineBreakLayout(masked) !== lineBreakLayout(value)) return { ok: false, reason: "layout-change" };
+			if (plainSecrets.some(secret => secret.length > 0 && masked.includes(secret))) {
+				return { ok: false, reason: "redaction-failed" };
+			}
+			if (hasSecretPrefixSuffix(masked, plainSecrets)) return { ok: false, reason: "redaction-failed" };
+			return { ok: true, value: masked };
+		} catch {
+			return { ok: false, reason: "redaction-failed" };
+		}
+	}
+	if (value === null || typeof value !== "object") return { ok: true, value };
+	if (seen.has(value)) return { ok: true, value };
+	seen.add(value);
+	try {
+		if (Array.isArray(value)) {
+			let changed = false;
+			const masked: unknown[] = [];
+			for (const item of value) {
+				const result = maskProgressValueForSecrets(item, masker, plainSecrets, seen);
+				if (!result.ok) return result;
+				if (result.value !== item) changed = true;
+				masked.push(result.value);
+			}
+			return { ok: true, value: changed ? masked : value };
+		}
+		const entries: Array<[string, unknown]> = [];
+		let changed = false;
+		for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+			const result = maskProgressValueForSecrets(item, masker, plainSecrets, seen);
+			if (!result.ok) return result;
+			if (result.value !== item) changed = true;
+			entries.push([key, result.value]);
+		}
+		return { ok: true, value: changed ? Object.fromEntries(entries) : value };
+	} finally {
+		seen.delete(value);
+	}
+}
+
+function hasSecretPrefixSuffix(text: string, secrets: readonly string[]): boolean {
+	if (text.length === 0) return false;
+	for (const secret of secrets) {
+		if (secret.length <= 1) continue;
+		const maxPrefix = Math.min(secret.length - 1, text.length);
+		for (let length = maxPrefix; length >= 1; length -= 1) {
+			if (secret.startsWith(text.slice(-length))) return true;
+		}
+	}
+	return false;
+}
+
+function withheldProgressUpdate(update: AgentToolResult): AgentToolResult {
+	return {
+		...update,
+		content: [{ type: "text", text: "[output withheld: secret redaction failed]" }],
+		details: undefined,
+	};
+}
+
+function maskProgressUpdateForSecrets(
+	update: AgentToolResult,
+	masker: ((text: string) => string) | undefined,
+	plainSecrets: readonly string[],
+	failClosedProgress: boolean,
+): AgentToolResult {
+	if (failClosedProgress || masker === undefined) return withheldProgressUpdate(update);
+	const masked = maskProgressValueForSecrets(update, masker, plainSecrets, new WeakSet<object>());
+	if (!masked.ok) return withheldProgressUpdate(update);
+	return masked.value as AgentToolResult;
 }
 
 function stripDisplayContent(details: Record<string, unknown>): Record<string, unknown> {
@@ -1215,29 +1354,9 @@ function replaceDisplayContent(details: unknown, text: string): unknown {
 }
 
 function maskDisplayContentDetails(details: unknown, masker: ((text: string) => string) | undefined): unknown {
-	if (!details || typeof details !== "object") return details;
-	const record = details as Record<string, unknown>;
-	if (!("displayContent" in record) || record.displayContent === undefined) return details;
-	if (!masker) return details;
-	const display = record.displayContent;
-	try {
-		if (typeof display === "string") {
-			const masked = masker(display);
-			if (countNewlineCharacters(masked) !== countNewlineCharacters(display)) return stripDisplayContent(record);
-			return { ...record, displayContent: masked };
-		}
-		if (display && typeof display === "object" && typeof (display as { text?: unknown }).text === "string") {
-			const structured = display as { text: string } & Record<string, unknown>;
-			const masked = masker(structured.text);
-			if (countNewlineCharacters(masked) !== countNewlineCharacters(structured.text)) {
-				return stripDisplayContent(record);
-			}
-			return { ...record, displayContent: { ...structured, text: masked } };
-		}
-	} catch {
-		return stripDisplayContent(record);
-	}
-	return stripDisplayContent(record);
+	const masked = maskStructuredDetailsForSecrets(details, masker);
+	if (!masked.ok || masked.details === details) return details;
+	return masked.details;
 }
 
 export type CompletionTextRedaction = { ok: true; text: string } | { ok: false; message: string };
@@ -1288,7 +1407,7 @@ export async function redactCompletionText(
 	if (!resolution.plan.redact) return { ok: true, text };
 	try {
 		const masked = resolution.plan.redact(text);
-		if (countNewlineCharacters(masked) !== countNewlineCharacters(text)) {
+		if (lineBreakLayout(masked) !== lineBreakLayout(text)) {
 			return { ok: false, message: "[output withheld: secret redaction changed line layout]" };
 		}
 		return { ok: true, text: masked };
@@ -1336,18 +1455,31 @@ function maskResultForSecrets(
 		if (!masked.ok) return withheldSecretResult(result, masked.reason);
 		content.push({ ...block, text: masked.text });
 	}
-	const details = maskDisplayContentDetails(result.details, masker);
+	const details = maskStructuredDetailsForSecrets(result.details, masker);
+	if (!details.ok) return withheldSecretResult(result, details.reason);
 	return {
 		...result,
 		content,
-		...(details === result.details ? {} : { details: details as AgentToolResult["details"] }),
+		...(details.details === result.details ? {} : { details: details.details as AgentToolResult["details"] }),
 	};
 }
 
-function withheldSecretResult(
-	result: AgentToolResult,
-	reason: "redaction-failed" | "layout-change" | "too-large",
-): AgentToolResult {
+function scrubWithheldValue(value: unknown, seen: WeakSet<object>): unknown {
+	if (typeof value === "string") return value.length > 0 ? "[withheld]" : value;
+	if (value === null || typeof value !== "object") return value;
+	if (seen.has(value)) return "[withheld]";
+	seen.add(value);
+	try {
+		if (Array.isArray(value)) return value.map(item => scrubWithheldValue(item, seen));
+		return Object.fromEntries(
+			Object.entries(value as Record<string, unknown>).map(([key, item]) => [key, scrubWithheldValue(item, seen)]),
+		);
+	} finally {
+		seen.delete(value);
+	}
+}
+
+function withheldSecretResult(result: AgentToolResult, reason: SecretMaskReason): AgentToolResult {
 	const message =
 		reason === "layout-change"
 			? "[output withheld: secret redaction changed line layout]"
@@ -1355,12 +1487,43 @@ function withheldSecretResult(
 				? "[output withheld: secret-redacted output exceeds the artifact size limit]"
 				: "[output withheld: secret redaction failed]";
 	const base = replaceResultText(result, message);
-	const details = result.details as { meta?: OutputMeta } | undefined;
-	if (!details?.meta) return base;
-	const replacedDetails = base.details as Record<string, unknown> | undefined;
-	if (!replacedDetails) return base;
-	const { truncation: _truncation, ...restMeta } = details.meta;
-	return { ...base, details: { ...replacedDetails, meta: restMeta } };
+	const originalDetails = result.details as Record<string, unknown> | undefined;
+	const originalMeta = originalDetails?.meta as OutputMeta | undefined;
+	const cleanMeta: OutputMeta = { redactionFailed: true };
+	if (originalMeta && typeof originalMeta === "object") {
+		for (const [key, value] of Object.entries(originalMeta)) {
+			if (key === "truncation" || key === "shaping" || key === "gill" || key === "spotlight") continue;
+			(cleanMeta as Record<string, unknown>)[key] = scrubWithheldValue(value, new WeakSet<object>());
+		}
+		const originalGill = originalMeta.gill as unknown;
+		if (originalGill && typeof originalGill === "object") {
+			const gillRecord = originalGill as Record<string, unknown>;
+			if (gillRecord.reason === "redaction-failed" && gillRecord.outcome === "skipped") {
+				cleanMeta.gill = originalGill as OutputMeta["gill"];
+			} else {
+				cleanMeta.gill = {
+					version: 1,
+					enabled: gillRecord.enabled === false ? false : true,
+					stage: gillRecord.stage === "exhaustive" ? "exhaustive" : "shaping",
+					outcome: "skipped",
+					reason: "redaction-failed",
+					...(typeof gillRecord.sourceBytes === "number" ? { sourceBytes: gillRecord.sourceBytes } : {}),
+					tokensBefore: typeof gillRecord.tokensBefore === "number" ? gillRecord.tokensBefore : 0,
+					tokensAfter: typeof gillRecord.tokensAfter === "number" ? gillRecord.tokensAfter : 0,
+				} as OutputMeta["gill"];
+			}
+		}
+	}
+	const nextDetails: Record<string, unknown> = {};
+	const baseDetails = base.details as Record<string, unknown> | undefined;
+	if (baseDetails && "displayContent" in baseDetails) {
+		nextDetails.displayContent = baseDetails.displayContent;
+	}
+	if (originalMeta) nextDetails.meta = cleanMeta;
+	return {
+		...base,
+		details: nextDetails as AgentToolResult["details"],
+	};
 }
 
 async function spillLargeResultToArtifact(
@@ -1877,10 +2040,8 @@ export async function outputRedactionFor(settings: Settings): Promise<OutputReda
 	};
 }
 
-function countNewlineCharacters(text: string): number {
-	let count = 0;
-	for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) count++;
-	return count;
+function lineBreakLayout(text: string): string {
+	return text.match(/\r\n|[\r\n\u2028\u2029]/gu)?.join("\u0000") ?? "";
 }
 
 function singleShapeableText(content: readonly (TextContent | ImageContent)[]): string | undefined {
@@ -1923,7 +2084,7 @@ export async function saveMaskedGillArtifact(
 ): Promise<string | undefined> {
 	try {
 		const savedText = artifactMasker ? artifactMasker(original) : original;
-		if (artifactMasker && countNewlineCharacters(savedText) !== countNewlineCharacters(original)) {
+		if (artifactMasker && lineBreakLayout(savedText) !== lineBreakLayout(original)) {
 			return undefined;
 		}
 		// Never let saveArtifact truncate a masked copy while markers claim it is complete.
@@ -2043,8 +2204,7 @@ async function shapeSearchResultWithGill(args: {
 		let projectionSourceText = sourceText;
 		if (exhaustiveMasker) {
 			const masked = exhaustiveMasker(sourceText);
-			if (countNewlineCharacters(masked) !== countNewlineCharacters(sourceText))
-				return skip("redaction-layout-change");
+			if (lineBreakLayout(masked) !== lineBreakLayout(sourceText)) return skip("redaction-layout-change");
 			if (Buffer.byteLength(masked, "utf-8") > DEFAULT_ARTIFACT_MAX_BYTES) return skip("too-large");
 			projectionSourceText = masked;
 		}
@@ -2053,7 +2213,7 @@ async function shapeSearchResultWithGill(args: {
 		let projectionDisplayContent = existingDisplayContent;
 		if (exhaustiveMasker && typeof existingDisplayContent === "string") {
 			const maskedDisplay = exhaustiveMasker(existingDisplayContent);
-			if (countNewlineCharacters(maskedDisplay) !== countNewlineCharacters(existingDisplayContent)) {
+			if (lineBreakLayout(maskedDisplay) !== lineBreakLayout(existingDisplayContent)) {
 				return skip("redaction-layout-change");
 			}
 			projectionDisplayContent = maskedDisplay;
@@ -2065,7 +2225,7 @@ async function shapeSearchResultWithGill(args: {
 		) {
 			const structured = existingDisplayContent as { text: string } & Record<string, unknown>;
 			const maskedDisplayText = exhaustiveMasker(structured.text);
-			if (countNewlineCharacters(maskedDisplayText) !== countNewlineCharacters(structured.text)) {
+			if (lineBreakLayout(maskedDisplayText) !== lineBreakLayout(structured.text)) {
 				return skip("redaction-layout-change");
 			}
 			projectionDisplayContent = { ...structured, text: maskedDisplayText };
@@ -2235,7 +2395,28 @@ async function wrappedExecute(
 			secretsLoadFailed = outputRedaction.secretsLoadFailed;
 			throwIfAborted(signal);
 		}
-		const run = () => originalExecute.call(this, toolCallId, params, signal, onUpdate, context);
+		const secretsActiveForCall =
+			secretsLoadFailed ||
+			redactionIncomplete ||
+			settings?.get("secrets.enabled") === true ||
+			(gillSecretSnapshot?.entries.length ?? 0) > 0 ||
+			artifactMasker !== undefined;
+		const failClosedProgress =
+			secretsLoadFailed ||
+			redactionIncomplete ||
+			hasRegex ||
+			(gillSecretSnapshot?.entries ?? []).some(
+				entry => entry.type === "plain" && /[\r\n\u2028\u2029]/u.test(entry.content),
+			);
+		const progressPlainSecrets = plainSecrets ?? [];
+		const progressUpdater: AgentToolUpdateCallback | undefined =
+			onUpdate && secretsActiveForCall && (artifactMasker !== undefined || failClosedProgress)
+				? update =>
+						onUpdate(
+							maskProgressUpdateForSecrets(update, artifactMasker, progressPlainSecrets, failClosedProgress),
+						)
+				: onUpdate;
+		const run = () => originalExecute.call(this, toolCallId, params, signal, progressUpdater, context);
 		let result =
 			plainSecrets || artifactMasker || secretsLoadFailed || redactionIncomplete
 				? await runWithOutputRedaction(
@@ -2339,10 +2520,6 @@ async function wrappedExecute(
 			}
 		}
 
-		const secretsActiveForCall =
-			secretsLoadFailed ||
-			settings?.get("secrets.enabled") === true ||
-			(gillSecretSnapshot?.entries.length ?? 0) > 0;
 		let spillMasker = artifactMasker;
 		let spillSecretsFailed = secretsLoadFailed;
 		if (settings && secretsActiveForCall && !secretsLoadFailed) {
@@ -2399,9 +2576,6 @@ async function wrappedExecute(
 			result = shaped.result;
 			gillDecision = shaped.decision;
 		}
-		if (settings && secretsActiveForCall) {
-			result = maskResultForSecrets(result, spillMasker, spillSecretsFailed);
-		}
 		if (gillDecision?.outcome === "skipped") {
 			const finalMeta: OutputMeta | undefined = result.details?.meta;
 			const finalBody = singleShapeableText(result.content);
@@ -2415,6 +2589,9 @@ async function wrappedExecute(
 			}
 		}
 		if (gillDecision) result = attachGillDecision(result, gillDecision);
+		if (settings && secretsActiveForCall) {
+			result = maskResultForSecrets(result, spillMasker, spillSecretsFailed || redactionIncomplete);
+		}
 
 		if (checkDiscovery) {
 			if (!checkDiscovery()) throw new ToolError("Approved artifact discovery is no longer available");

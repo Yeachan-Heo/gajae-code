@@ -11,6 +11,7 @@
 
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { collectEnvSecrets, loadSecretsWithStatus, secretEntryKey } from "../secrets";
 import type { ToolSession } from "../tools";
 import {
 	getActiveCredentialBoundary,
@@ -26,6 +27,8 @@ export interface CachedGillFirstRequestPreview {
 	readonly policyHash: string;
 	readonly scope: string;
 	readonly content: string;
+	/** Preflight cancellation token: an aborted entry is never reusable/deduplicated. */
+	readonly signal?: AbortSignal;
 }
 
 export interface ConsumeGillFirstRequestPreviewInput {
@@ -65,7 +68,13 @@ export function getGillFirstRequestPreview(
 	scope: string,
 	sourcePath: string,
 ): CachedGillFirstRequestPreview | undefined {
-	return firstRequestPreviewCache.get(firstRequestPreviewCacheKey(scope, sourcePath));
+	const key = firstRequestPreviewCacheKey(scope, sourcePath);
+	const entry = firstRequestPreviewCache.get(key);
+	if (entry?.signal?.aborted) {
+		firstRequestPreviewCache.delete(key);
+		return undefined;
+	}
+	return entry;
 }
 
 export function storeGillFirstRequestPreview(
@@ -73,6 +82,7 @@ export function storeGillFirstRequestPreview(
 	sourcePath: string,
 	entry: CachedGillFirstRequestPreview,
 ): void {
+	if (entry.signal?.aborted) return;
 	const key = firstRequestPreviewCacheKey(scope, sourcePath);
 	if (firstRequestPreviewCache.has(key)) firstRequestPreviewCache.delete(key);
 	if (firstRequestPreviewCache.size >= MAX_FIRST_REQUEST_PREVIEW_CACHE) {
@@ -120,7 +130,19 @@ export async function computeGillFirstRequestPolicyHash(
 ): Promise<string> {
 	const config = resolveGillConfig(settings);
 	const secretFileVersions: Array<{ path: string; size: number; mtimeMs: number } | null> = [];
+	let secretsDigest = "disabled";
+	let secretsLoadFailed = false;
 	if (settings.get("secrets.enabled") === true) {
+		try {
+			const loaded = await loadSecretsWithStatus(cwd, settings.getAgentDir());
+			secretsLoadFailed = loaded.failed;
+			const entries = [...loaded.entries, ...collectEnvSecrets()];
+			const keys = entries.map(entry => secretEntryKey(entry)).sort();
+			secretsDigest = Bun.hash.xxHash64(JSON.stringify(keys)).toString(16);
+		} catch {
+			secretsLoadFailed = true;
+			secretsDigest = "error";
+		}
 		for (const candidate of [
 			path.join(cwd, ".gjc", "secrets.yml"),
 			path.join(settings.getAgentDir(), "secrets.yml"),
@@ -148,10 +170,23 @@ export async function computeGillFirstRequestPolicyHash(
 				}
 			: null,
 		secrets: settings.get("secrets.enabled"),
+		secretsDigest,
+		secretsLoadFailed,
 		fetch: settings.get("fetch.enabled"),
+		readLineNumbers: settings.get("readLineNumbers"),
+		readDefaultLimit: settings.get("read.defaultLimit"),
+		readReceiptBudgetLines: settings.get("read.receiptBudgetLines"),
+		readReceiptBudgetBytes: settings.get("read.receiptBudgetBytes"),
+		readTruncation: settings.get("read.truncation"),
 		outputMaxColumns: settings.get("tools.outputMaxColumns"),
 		maxInlineResultBytes: settings.get("tools.maxInlineResultBytes"),
 		artifactSpillThreshold: settings.get("tools.readArtifactSpillThreshold"),
+		artifactRetention: {
+			spillThreshold: settings.get("tools.artifactSpillThreshold"),
+			tailBytes: settings.get("tools.artifactTailBytes"),
+			tailLines: settings.get("tools.artifactTailLines"),
+			headBytes: settings.get("tools.artifactHeadBytes"),
+		},
 		cwd,
 		confinementRoot: confinementRoot ?? null,
 		filesystemRoot: toolSession.filesystemRoot ?? null,
@@ -174,9 +209,8 @@ export async function consumeGillFirstRequestPreview(
 	const key = firstRequestPreviewCacheKey(scope, input.absolutePath);
 	const cached = firstRequestPreviewCache.get(key);
 	if (!cached) return undefined;
-	// Consume the entry synchronously before any await so concurrent reads cannot
-	// both receive the deduplicated receipt.
 	firstRequestPreviewCache.delete(key);
+	if (cached.signal?.aborted) return undefined;
 	const policyHash = await computeGillFirstRequestPolicyHash(
 		input.settings,
 		input.cwd,

@@ -3188,6 +3188,8 @@ export type BeforeAgentStartContributor = (event: {
 	prompt: string;
 	images?: ImageContent[];
 	sessionId: string | undefined;
+	/** Preflight cancellation token; contributors must not store delivery state after abort. */
+	signal?: AbortSignal;
 }) => Promise<BeforeAgentStartInternalMessage | undefined>;
 
 const AGENT_END_WORKER_INTEGRATION_TIMEOUT_MS = 5_000;
@@ -25051,6 +25053,7 @@ export class AgentSession {
 										prompt: effectivePrompt,
 										images: effectiveImages,
 										sessionId: this.sessionId,
+										signal: preflightSignal,
 									}),
 								);
 								if (msg) contributedMessages.push(msg);

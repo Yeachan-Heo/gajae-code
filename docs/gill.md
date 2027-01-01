@@ -62,7 +62,7 @@ and runtime overrides cannot turn it on or off for a project.
 | `gill.decision.timeoutMs` | `10000` | Time cap for the fallback decision request (maximum `30000`). |
 | `gill.preview.enabled` | `true` | Exact reversible log preview on the first plain bare `.log` read when Gill is enabled (512 KiB, 10,000 lines and 120-record bounds). |
 | `gill.preview.notice.enabled` | `false` | Add the local completeness notice to successful exact previews only when preview plus notice remains shorter than today's output; omitted on lossy/full/exhaustive/enumerative/verification requests. |
-| `gill.preview.firstRequest.enabled` | `false` | Attach a versioned, masked, untrusted exact preview before the first model request when a read-only question explicitly names exactly one authorized `.log` file; uses the normal read checks/masking and never prefetches unnamed paths. |
+| `gill.preview.firstRequest.enabled` | `false` | Attach a versioned, masked, untrusted exact preview before the first model request when a read-only question explicitly names exactly one authorized `.log` file; uses the normal read checks/masking, skips explicit range/`:raw` selectors, and never prefetches unnamed paths. |
 | `gill.preview.lossy` | `false` | Experimental lossy high-variation log preview; never used for full, explicit-range or count requests. |
 | `gill.guards.enabled` | `true` | Narrowed Bash status guard; `false` restores the prior blanket status-line protection for ON-only ablation. Error/failure lines stay protected either way. |
 | `gill.exhaustive.enabled` | `true` | Exhaustive count/list requests bypass shaping and return an exact count plus a complete list or pageable original. `false` restores normal shaping for ablation. |
@@ -477,9 +477,11 @@ instead of a truncated receipt or preview. Matching is plain substring (never a
 regex), preserves numeric fields, duplicates, CRLF line endings and UTF-8 text,
 reports zero matches explicitly, and rejects empty literals. The source goes
 through the normal read authorization, masking, layout check and column-cap
-checks; any failure or redaction uncertainty falls back to the normal read path.
-More than one named source, an implicit request, or a non-list/count request
-keeps the normal read behavior.
+checks; sources over 4 MiB or 100,000 lines and results over the exhaustive
+inline budget fall back to the normal bounded read path. Any failure or
+redaction uncertainty also falls back to the normal read path. More than one
+named source, an implicit request, or a non-list/count request keeps the normal
+read behavior.
 
 ## Exhaustive requests
 

@@ -27,7 +27,18 @@ export interface DeterministicLiteralResult {
 	readonly matchCount: number;
 }
 
-export type DeterministicLiteralFailure = { readonly ok: false; readonly reason: "empty-literal" | "invalid-utf8" };
+export const GILL_DETERMINISTIC_MAX_SOURCE_BYTES = 4 * 1024 * 1024;
+export const GILL_DETERMINISTIC_MAX_SOURCE_LINES = 100_000;
+
+export interface DeterministicLiteralLimits {
+	readonly maxSourceBytes?: number;
+	readonly maxLines?: number;
+}
+
+export type DeterministicLiteralFailure = {
+	readonly ok: false;
+	readonly reason: "empty-literal" | "invalid-utf8" | "too-large";
+};
 
 const COUNT_PATTERN =
 	/\b(?:exact\s+count|count(?:ing|s)?|how\s+many|number\s+of|total\s+(?:number|count)|tally|tallies)\b|(?:몇\s*개|개수|총\s*개수|세어|카운트)|(?:いくつ|件数|数えて)/iu;
@@ -237,8 +248,12 @@ function splitSourceLines(source: string): string[] {
 export function computeDeterministicLiteralMatches(
 	source: string | Uint8Array,
 	literal: string,
+	limits?: DeterministicLiteralLimits,
 ): DeterministicLiteralResult | DeterministicLiteralFailure {
 	if (literal.length === 0) return { ok: false, reason: "empty-literal" };
+	const sourceBytes = typeof source === "string" ? Buffer.byteLength(source, "utf-8") : source.byteLength;
+	const maxSourceBytes = limits?.maxSourceBytes ?? GILL_DETERMINISTIC_MAX_SOURCE_BYTES;
+	if (sourceBytes > maxSourceBytes) return { ok: false, reason: "too-large" };
 	let text: string;
 	if (typeof source === "string") {
 		text = source;
@@ -249,7 +264,14 @@ export function computeDeterministicLiteralMatches(
 			return { ok: false, reason: "invalid-utf8" };
 		}
 	}
+	const maxLines = limits?.maxLines ?? GILL_DETERMINISTIC_MAX_SOURCE_LINES;
+	let roughLines = 1;
+	for (let i = 0; i < text.length; i++) {
+		if (text.charCodeAt(i) === 10) roughLines++;
+		if (roughLines > maxLines) return { ok: false, reason: "too-large" };
+	}
 	const lines = splitSourceLines(text);
+	if (lines.length > maxLines) return { ok: false, reason: "too-large" };
 	const matchedLines: DeterministicLiteralMatch[] = [];
 	for (let index = 0; index < lines.length; index++) {
 		const line = lines[index]!;

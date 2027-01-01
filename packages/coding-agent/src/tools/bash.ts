@@ -4272,6 +4272,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					headBytes,
 					outputView,
 					matchSourceBudget: matchSourceBudgetForSession(this.session),
+					observerRedaction: ptyRedaction,
 					onControls: controls => {
 						if (!ownedManager) return;
 						const ptyManager = ownedManager;

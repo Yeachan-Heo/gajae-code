@@ -784,3 +784,41 @@ describe("Gill live runner fake-server harness", () => {
 		).toBe(false);
 	});
 });
+
+describe("live runner redaction failure proof", () => {
+	test("rejects any run containing withheld output or redaction-failure metadata", () => {
+		const analysis = {
+			lines: [],
+			usage: {
+				uncachedInputTokens: 0,
+				cachedInputTokens: 0,
+				cacheWriteInputTokens: 0,
+				outputTokens: 0,
+				totalTokens: 0,
+			},
+			toolCalls: 0,
+			finalAnswer: "",
+			providerErrors: [],
+			gillStates: [
+				{
+					enabled: true,
+					scorer: "bm25",
+					urlConfigured: false,
+					previewEnabled: true,
+					exactPreviewNoticeEnabled: false,
+					firstRequestPreviewEnabled: false,
+					lossyPreviewEnabled: false,
+					guardsEnabled: true,
+					exhaustiveEnabled: true,
+					decisionFallbackEnabled: false,
+				},
+			],
+			toolGill: [],
+			followUpReads: 0,
+			reopenedResults: 0,
+			reopenCalls: 0,
+			redactionFailure: true,
+		};
+		expect(proofValidation(analysis, "on")).toEqual({ ok: false, reason: "redaction-failure" });
+	});
+});

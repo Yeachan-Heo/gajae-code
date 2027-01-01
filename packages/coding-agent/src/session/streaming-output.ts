@@ -2279,7 +2279,7 @@ export class OutputSink {
 		} else {
 			this.#retainVisible(sanitizedChunk);
 		}
-		if (this.#columnDroppedBytes > 0) this.#createFileSink();
+		if (this.#columnDroppedBytes > 0 && !this.#hasActiveSecretMasking()) this.#createFileSink();
 	}
 
 	#retainVisible(
@@ -2578,7 +2578,12 @@ export class OutputSink {
 		this.#artifactBytes += capped.bytes;
 		if (!this.#fileReady || !this.#file) {
 			this.#queuePendingFileWrite(capped.chunk, capped.bytes);
-			if (this.#willOverflow(bytes) || this.#pendingFileWriteBytes > this.#spillThreshold) this.#createFileSink();
+			if (
+				!this.#hasActiveSecretMasking() &&
+				(this.#willOverflow(bytes) || this.#pendingFileWriteBytes > this.#spillThreshold)
+			) {
+				this.#createFileSink();
+			}
 			return;
 		}
 
@@ -3072,9 +3077,10 @@ export class OutputSink {
 				else artifactId = published;
 			}
 			if (!this.#artifactFinalizationFailed && this.#artifactPath) {
-				if (view?.omitted && this.#hasActiveSecretMasking()) {
+				const masked = this.#hasActiveSecretMasking();
+				if (masked && (this.#truncated || view?.omitted || this.#artifactTruncatedBytes > 0)) {
 					if (this.#prepareMaskedFileArtifact()) this.#createFileSink();
-				} else if (view?.omitted || this.#artifactTruncatedBytes > 0) {
+				} else if (!masked && (view?.omitted || this.#artifactTruncatedBytes > 0)) {
 					this.#createFileSink();
 				}
 				if (this.#artifactFinalizationFailed) await this.#discardFileSink();

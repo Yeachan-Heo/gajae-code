@@ -29,6 +29,7 @@ import {
 	extractDeterministicLiteralRequest,
 	extractDeterministicSourcePaths,
 	formatDeterministicLiteralResult,
+	GILL_DETERMINISTIC_MAX_SOURCE_BYTES,
 } from "../gill/deterministic";
 import { consumeGillFirstRequestPreview, renderGillFirstRequestDedupReceipt } from "../gill/first-request-cache";
 import { isEnumerativeRequest, isExhaustiveRequest, isVerificationRequest } from "../gill/intent";
@@ -109,6 +110,7 @@ import {
 	formatFullOutputReference,
 	formatStyledTruncationWarning,
 	type OutputMeta,
+	resolveGillExhaustiveMaxInlineBytes,
 	resolveOutputMaxColumns,
 	stripOutputNotice,
 } from "./output-meta";
@@ -1791,6 +1793,37 @@ function transcriptionUnavailableReason(error: unknown): string {
 		}
 	}
 	return "Transcription failed. Check local Whisper with `gjc setup stt --check`.";
+}
+
+interface GillCurrentPromptContext {
+	__gjcCurrentPrompt?: string;
+}
+
+function gillBranchForCall(_toolContext?: AgentToolContext): SessionEntry[] {
+	let branch: SessionEntry[] = [];
+	try {
+		branch = _toolContext?.sessionManager?.getBranch() ?? [];
+	} catch {
+		branch = [];
+	}
+	const currentPrompt = (_toolContext as unknown as GillCurrentPromptContext | undefined)?.__gjcCurrentPrompt;
+	if (typeof currentPrompt === "string" && currentPrompt.length > 0) {
+		return [
+			...branch,
+			{
+				type: "message",
+				id: "gill-current-prompt",
+				parentId: branch[branch.length - 1]?.id ?? null,
+				timestamp: new Date().toISOString(),
+				message: {
+					role: "user",
+					content: [{ type: "text", text: currentPrompt }],
+					timestamp: Date.now(),
+				},
+			},
+		];
+	}
+	return branch;
 }
 
 export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
@@ -3695,12 +3728,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						previewConfig !== undefined &&
 						previewConfig.exhaustiveEnabled
 					) {
-						let deterministicBranch: SessionEntry[] = [];
-						try {
-							deterministicBranch = _toolContext?.sessionManager?.getBranch() ?? [];
-						} catch {
-							deterministicBranch = [];
-						}
+						const deterministicBranch = gillBranchForCall(_toolContext);
 						const deterministicContext = buildGillCallContext({
 							branch: deterministicBranch,
 							toolName: "read",
@@ -3720,7 +3748,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 									sourceMatches = false;
 								}
 							}
-							if (sourceMatches && !activeOutputRedactionFailed()) {
+							if (
+								sourceMatches &&
+								fileSize <= GILL_DETERMINISTIC_MAX_SOURCE_BYTES &&
+								!activeOutputRedactionFailed()
+							) {
 								try {
 									const rawBytes = await readFileBytesInsideActiveWorkspace(absolutePath);
 									let sourceText: string | undefined;
@@ -3753,15 +3785,20 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 											computed.matchedLines.some(match => match.text.length > maxColumns);
 										if (computed.ok && !exceedsColumns) {
 											const outputText = formatDeterministicLiteralResult(absolutePath, computed);
-											const details: ReadToolDetails = {
-												resolvedPath: absolutePath,
-												suffixResolution,
-												displayContent: { text: outputText, startLine: 1 },
-											};
-											return toolResult<ReadToolDetails>(details)
-												.text(outputText)
-												.sourcePath(absolutePath)
-												.done();
+											if (
+												Buffer.byteLength(outputText, "utf-8") <=
+												resolveGillExhaustiveMaxInlineBytes(this.session.settings)
+											) {
+												const details: ReadToolDetails = {
+													resolvedPath: absolutePath,
+													suffixResolution,
+													displayContent: { text: outputText, startLine: 1 },
+												};
+												return toolResult<ReadToolDetails>(details)
+													.text(outputText)
+													.sourcePath(absolutePath)
+													.done();
+											}
 										}
 									}
 								} catch {
@@ -3835,12 +3872,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						: undefined;
 					let logPreviewCallContext: GillCallContext | undefined;
 					if (logPreviewCandidate) {
-						let branch: SessionEntry[] = [];
-						try {
-							branch = _toolContext?.sessionManager?.getBranch() ?? [];
-						} catch {
-							branch = [];
-						}
+						const branch = gillBranchForCall(_toolContext);
 						logPreviewCallContext = buildGillCallContext({
 							branch,
 							toolName: "read",

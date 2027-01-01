@@ -153,6 +153,14 @@ describe("deterministic literal list-all/count requests", () => {
 			ok: false,
 			reason: "empty-literal",
 		});
+		expect(computeDeterministicLiteralMatches("one\ntwo\n", "one", { maxLines: 1 })).toEqual({
+			ok: false,
+			reason: "too-large",
+		});
+		expect(computeDeterministicLiteralMatches("one\ntwo\n", "one", { maxSourceBytes: 2 })).toEqual({
+			ok: false,
+			reason: "too-large",
+		});
 	});
 
 	test("preserves all 137 ordered rows from a 5,000-line source with numeric prefixes", () => {
@@ -207,6 +215,29 @@ describe("read tool deterministic literal route", () => {
 			);
 			// No bare log preview decision was emitted for this route.
 			expect((result.details as ReadToolDetails | undefined)?.meta?.gill).toBeUndefined();
+		} finally {
+			await settings.close();
+		}
+	});
+
+	test("falls back to the normal bounded read path when the deterministic result is oversized", async () => {
+		const root = await makeTemp("gill-read-deterministic-oversized-");
+		const lines = Array.from(
+			{ length: 500 },
+			(_, index) => `${index + 1} EVENT_APPLY ordinal=${index + 1} status=ok padding padding`,
+		);
+		await fs.writeFile(path.join(root, "events.log"), `${lines.join("\n")}\n`);
+		const settings = Settings.isolated({ "gill.enabled": true });
+		try {
+			const request = "Inspect events.log, list every line containing EVENT_APPLY, and report the exact count.";
+			const result = await wrappedRead(root, settings).execute(
+				"deterministic-oversized",
+				{ path: "events.log" },
+				undefined,
+				undefined,
+				requestContext(settings, request),
+			);
+			expect(textOf(result)).not.toContain("[Gill exact literal result]");
 		} finally {
 			await settings.close();
 		}

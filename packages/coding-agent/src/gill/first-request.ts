@@ -90,11 +90,24 @@ function buildMinimalCallContext(prompt: string): GillCallContext {
 	return { task: prompt, recentTask: prompt, said: "", intent: "", searchTerms: "", commands: [], source: prompt };
 }
 
+function hasExplicitSelectorForPath(prompt: string, candidate: string): boolean {
+	let cursor = 0;
+	while (cursor < prompt.length) {
+		const index = prompt.indexOf(candidate, cursor);
+		if (index < 0) break;
+		const tail = prompt.slice(index + candidate.length);
+		if (tail.startsWith(":") && tail.length > 1 && !/^\s/u.test(tail.slice(1))) return true;
+		cursor = index + candidate.length;
+	}
+	return false;
+}
+
 function extractSingleNamedLog(prompt: string): string | undefined {
 	const paths = extractDeterministicSourcePaths(prompt);
 	if (paths.length !== 1) return undefined;
 	const candidate = paths[0]!;
 	if (!candidate.toLowerCase().endsWith(".log")) return undefined;
+	if (hasExplicitSelectorForPath(prompt, candidate)) return undefined;
 	return candidate;
 }
 
@@ -121,9 +134,10 @@ function renderFirstRequestPreview(
  */
 export function createGillFirstRequestPreviewContributor(
 	input: GillFirstRequestPreviewContributorInput,
-): (event: { prompt: string }) => Promise<GillFirstRequestPreviewMessage | undefined> {
+): (event: { prompt: string; signal?: AbortSignal }) => Promise<GillFirstRequestPreviewMessage | undefined> {
 	return async (event): Promise<GillFirstRequestPreviewMessage | undefined> => {
 		try {
+			if (event.signal?.aborted) return undefined;
 			const config = resolveGillConfig(input.settings);
 			if (!config || !config.firstRequestPreviewEnabled) return undefined;
 			// First-request preview is part of the exact preview family; require the
@@ -176,6 +190,7 @@ export function createGillFirstRequestPreviewContributor(
 				cached.policyHash === policyHash &&
 				cached.scope === scope
 			) {
+				if (event.signal?.aborted) return undefined;
 				return {
 					customType: GILL_FIRST_REQUEST_PREVIEW_CUSTOM_TYPE,
 					content: cached.content,
@@ -193,9 +208,10 @@ export function createGillFirstRequestPreviewContributor(
 
 			const readTool = wrapToolWithMetaNotice(new ReadTool(input.toolSession));
 			const result = await runGillFirstRequestScoped(input.toolSession, confinement, () =>
-				readTool.execute("gill-first-request-preview", { path: namedLog }, undefined, undefined, {
+				readTool.execute("gill-first-request-preview", { path: namedLog }, event.signal, undefined, {
 					settings: input.settings,
 					sessionManager: input.sessionManager,
+					__gjcCurrentPrompt: prompt,
 				} as never),
 			);
 			const details = result.details as ReadToolDetails | undefined;
@@ -210,14 +226,16 @@ export function createGillFirstRequestPreviewContributor(
 			const versionAfter = await runGillFirstRequestScoped(input.toolSession, confinement, () =>
 				fileVersionInsideCursor(resolvedPath),
 			);
-			if (!versionAfter || versionAfter !== currentVersion) return undefined;
+			if (event.signal?.aborted || !versionAfter || versionAfter !== currentVersion) return undefined;
 			const content = renderFirstRequestPreview(previewText, resolvedPath, versionAfter, policyHash);
 			storeGillFirstRequestPreview(scope, resolvedPath, {
 				version: versionAfter,
 				policyHash,
 				scope,
 				content,
+				signal: event.signal,
 			});
+			if (event.signal?.aborted) return undefined;
 			return {
 				customType: GILL_FIRST_REQUEST_PREVIEW_CUSTOM_TYPE,
 				content,

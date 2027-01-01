@@ -271,6 +271,7 @@ interface SessionAnalysis {
 	readonly followUpReads: number;
 	readonly reopenedResults: number;
 	readonly reopenCalls: number;
+	readonly redactionFailure?: boolean;
 }
 
 interface RawRunResult {
@@ -289,6 +290,11 @@ class RunnerStopError extends Error {}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function containsWithheldRedactionMarker(text: string): boolean {
+	const lower = text.toLowerCase();
+	return lower.includes("[output withheld") || lower.includes("[pty output withheld") || lower.includes("[progress withheld");
 }
 
 function finiteNumber(value: unknown): number {
@@ -963,6 +969,7 @@ function parseSessionLines(lines: readonly string[]): SessionAnalysis {
 	const providerErrors: string[] = [];
 	const gillStates: GillStateEntry[] = [];
 	const toolGill: ToolGillEvidence[] = [];
+	let redactionFailure = false;
 
 	for (const raw of lines) {
 		const trimmed = raw.trim();
@@ -1003,6 +1010,15 @@ function parseSessionLines(lines: readonly string[]): SessionAnalysis {
 			const details = isRecord(message.details) ? message.details : undefined;
 			const detailsMeta = details && isRecord(details.meta) ? details.meta : undefined;
 			const messageMeta = isRecord(message.meta) ? message.meta : undefined;
+			if (detailsMeta?.redactionFailed === true || messageMeta?.redactionFailed === true) redactionFailure = true;
+			if (typeof message.output === "string" && containsWithheldRedactionMarker(message.output)) {
+				redactionFailure = true;
+			}
+			const content = Array.isArray(message.content) ? message.content : [];
+			for (const block of content) {
+				if (!isRecord(block) || block.type !== "text" || typeof block.text !== "string") continue;
+				if (containsWithheldRedactionMarker(block.text)) redactionFailure = true;
+			}
 			const evidence = parseToolGill(detailsMeta) ?? parseToolGill(messageMeta);
 			if (evidence) toolGill.push({ ...evidence, ...(typeof message.toolName === "string" ? { toolName: message.toolName } : {}) });
 		}
@@ -1023,6 +1039,7 @@ function parseSessionLines(lines: readonly string[]): SessionAnalysis {
 		followUpReads,
 		reopenedResults: analysis.reopenedResults,
 		reopenCalls: analysis.reopenCalls,
+		redactionFailure,
 	};
 }
 
@@ -1102,6 +1119,7 @@ export function proofValidation(
 ): { ok: true } | { ok: false; reason: string } {
 	const settings: ArmSettings = ARM_SETTINGS[arm];
 	if (analysis.gillStates.length === 0) return { ok: false, reason: "missing-gill-state" };
+	if (analysis.redactionFailure === true) return { ok: false, reason: "redaction-failure" };
 	for (const state of analysis.gillStates) {
 		if (arm === "off") {
 			if (state.enabled !== false) return { ok: false, reason: "gill-enabled-in-off-run" };
