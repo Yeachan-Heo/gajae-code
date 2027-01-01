@@ -30,7 +30,7 @@ import { renderStatusLine } from "../tui";
 import { CachedOutputBlock } from "../tui/output-block";
 import type { ToolSession } from ".";
 import { captureToolArtifactOwner } from "./artifact-owner";
-import { wrapUntrustedContent } from "./fetch";
+import { publishExplicitArtifactText, wrapUntrustedContent } from "./fetch";
 import {
 	formatArtifactReference,
 	formatStyledTruncationWarning,
@@ -217,6 +217,28 @@ interface StoredRemoteOutput {
 	failure?: string;
 }
 
+/** Map a bounded save outcome to the failure text shared by both SSH artifact routes. */
+function storedFailureForOutcome(outcome: { status: "settled" | "timed-out" | "busy" | "failed" }): string | undefined {
+	if (outcome.status === "timed-out") {
+		return `save timed out after ${DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS}ms; no artifact reference is available`;
+	}
+	if (outcome.status === "busy") return "save capacity exhausted; no artifact reference is available";
+	if (outcome.status === "failed") return "no artifact reference is available";
+	return undefined;
+}
+
+async function storeBoundedArtifact(factory: () => Promise<string | undefined>): Promise<StoredRemoteOutput> {
+	try {
+		const outcome = await awaitBoundedArtifactOperation(factory, "publication");
+		const failure = storedFailureForOutcome(outcome);
+		if (failure) return { failure };
+		if (outcome.status !== "settled" || !outcome.value) return {};
+		return { artifactId: outcome.value };
+	} catch {
+		return { failure: "no artifact reference is available" };
+	}
+}
+
 /** Store the full remote text. Never write an already-shortened excerpt.
  * The command has already finished, so a rejected reservation must not discard it.
  * Session-owned publication takes precedence over a preallocated path.
@@ -228,43 +250,24 @@ async function storeFullRemoteOutput(
 	assertOwner: () => void,
 ): Promise<StoredRemoteOutput> {
 	if (artifactPublication) {
-		try {
+		return storeBoundedArtifact(async () => {
 			assertOwner();
-			const timeoutMs = DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS;
-			const outcome = await awaitBoundedArtifactOperation(() => artifactPublication(output, "ssh"), "publication");
-			if (outcome.status === "timed-out") {
-				return { failure: `save timed out after ${timeoutMs}ms; no artifact reference is available` };
-			}
-			if (outcome.status === "busy") {
-				return { failure: "save capacity exhausted; no artifact reference is available" };
-			}
-			if (outcome.status === "failed") {
-				return { failure: "no artifact reference is available" };
-			}
-			if (!outcome.value) return {};
+			const artifactId = await artifactPublication(output, "ssh");
 			assertOwner();
-			return { artifactId: outcome.value };
-		} catch {
-			return { failure: "no artifact reference is available" };
-		}
+			return artifactId;
+		});
 	}
-	let allocated: { id?: string; path?: string } | undefined;
-	try {
+	const allocateOutputArtifact = session.allocateOutputArtifact;
+	if (!allocateOutputArtifact) return {};
+	return storeBoundedArtifact(async () => {
 		assertOwner();
-		allocated = await session.allocateOutputArtifact?.("ssh");
+		const allocated = await allocateOutputArtifact("ssh");
 		assertOwner();
-	} catch {
-		allocated = undefined;
-	}
-	if (allocated?.path && allocated.id) {
-		try {
-			await Bun.write(allocated.path, output);
-			return { artifactId: allocated.id };
-		} catch {
-			// Writable-path callers keep their path-backed fallback.
-		}
-	}
-	return {};
+		if (!allocated?.path || !allocated.id) return undefined;
+		await Bun.write(allocated.path, output);
+		assertOwner();
+		return allocated.id;
+	});
 }
 
 function createSshArtifactPublisher(
@@ -407,14 +410,23 @@ export class SshTool implements AgentTool<typeof sshSchema, SSHToolDetails> {
 		const artifactPublication = this.session.captureArtifactPublication?.();
 
 		const tailBuffer = new TailBuffer(DEFAULT_MAX_BYTES);
-		let artifactPath: string | undefined;
-		let artifactId: string | undefined;
 		// SDK sessions bind publication to the current artifact owner, so never
-		// reserve a writable path before execution. Path-only callers keep their path.
+		// reserve a writable path before execution. Path-only callers keep their
+		// reserved path, but publish through the bounded terminal publisher instead
+		// of an unbounded file sink after the command finishes.
+		let artifactPublisher = withSshArtifactOwner(createSshArtifactPublisher(artifactPublication), assertOwner);
 		if (!artifactPublication) {
 			const allocated = (await this.session.allocateOutputArtifact?.("ssh")) ?? {};
-			artifactPath = allocated.path;
-			artifactId = allocated.id;
+			const { path: artifactPath, id: artifactId } = allocated;
+			if (artifactPath && artifactId) {
+				artifactPublisher = withSshArtifactOwner(
+					createSshArtifactPublisher(async content => {
+						await publishExplicitArtifactText(artifactPath, content, assertOwner);
+						return artifactId;
+					}),
+					assertOwner,
+				);
+			}
 		}
 		assertOwner();
 
@@ -423,9 +435,7 @@ export class SshTool implements AgentTool<typeof sshSchema, SSHToolDetails> {
 			timeout: timeoutMs,
 			signal,
 			compatEnabled: hostInfo.compatEnabled,
-			artifactPath,
-			artifactId,
-			artifactPublisher: withSshArtifactOwner(createSshArtifactPublisher(artifactPublication), assertOwner),
+			artifactPublisher,
 			onChunk: streamTailUpdates(tailBuffer, onUpdate),
 		});
 
