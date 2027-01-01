@@ -455,6 +455,8 @@ export interface BashResult {
 	artifactId?: string;
 	artifactTruncatedBytes?: number;
 	artifactFailureDiagnostic?: string;
+	/** Exact generated failure notice already rendered in output by the executor. */
+	artifactFailureNoticeText?: string;
 	/** Present when Spotlight rank-based shaping produced this output. */
 	shaping?: SpotlightShapingMeta;
 	/** Inline byte budget requested by the caller's output view. */
@@ -1173,7 +1175,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 					}
 				: {}),
 			...(artifactFailureDiagnostic !== undefined ? { artifactFailureDiagnostic } : {}),
-			...(saveNotice ? { output: appendModelNotice(summary.output, saveNotice) } : {}),
+			...(saveNotice
+				? { output: appendModelNotice(summary.output, saveNotice), artifactFailureNoticeText: saveNotice }
+				: {}),
 		};
 	} catch (err) {
 		resetSession = true;

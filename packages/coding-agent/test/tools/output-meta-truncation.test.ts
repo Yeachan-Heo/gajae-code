@@ -153,14 +153,15 @@ describe("inline backstop excerpt follows the result's retention policy", () => 
 		overrides: Record<string, number>,
 	): Promise<{ text: string; bodyBytes: number }> {
 		const manager = SessionManager.inMemory();
-		const save = vi.spyOn(manager, "saveArtifact").mockImplementation(async () => "art-backstop");
+		const publish = vi.fn(async () => "art-backstop");
+		const save = vi.spyOn(manager, "captureArtifactPublication").mockImplementation(() => publish);
 		try {
 			const context = {
 				settings: Settings.isolated(overrides),
 				sessionManager: createReadonlySessionManager(manager),
 			} as AgentToolContext;
 			const result = await wrapToolWithMetaNotice(subject).execute("c", {}, undefined, undefined, context);
-			expect(save).toHaveBeenCalledTimes(1);
+			expect(publish).toHaveBeenCalledTimes(1);
 			const text = result.content
 				.filter((block): block is { type: "text"; text: string } => block.type === "text")
 				.map(block => block.text)

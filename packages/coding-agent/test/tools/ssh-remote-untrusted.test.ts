@@ -1,11 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { AgentToolContext } from "@gajae-code/agent-core";
 import fc from "fast-check";
 import type { SSHHost } from "../../src/capability/ssh";
 import { Settings } from "../../src/config/settings";
 import type { ToolSession } from "../../src/sdk";
-import { createReadonlySessionManager, SessionManager } from "../../src/session/session-manager";
-import { OutputSink } from "../../src/session/streaming-output";
+import {
+	createReadonlySessionManager,
+	type SessionArtifactPublication,
+	SessionManager,
+} from "../../src/session/session-manager";
+import {
+	awaitBoundedArtifactOperation,
+	MAX_PENDING_ARTIFACT_OPERATIONS,
+	OutputSink,
+} from "../../src/session/streaming-output";
 import * as connectionManager from "../../src/ssh/connection-manager";
 import type { SSHResult } from "../../src/ssh/ssh-executor";
 import * as sshExecutor from "../../src/ssh/ssh-executor";
@@ -52,6 +63,33 @@ function referenceFrame(text: string): string {
 		.replace(/<\/untrusted-content>/gi, "&lt;/untrusted-content>")
 		.replace(/<\/untrusted-content[ \t\n\r\f]+>/gi, "&lt;/untrusted-content>");
 	return `<untrusted-content>\n${escaped}\n</untrusted-content>`;
+}
+
+/** Remote output whose framed inline size is exactly `targetBytes`. */
+function exactWrappedRemote(targetBytes: number, firstLine?: string): string {
+	const build = (raw: string) => `<untrusted-content>\n${raw}\n</untrusted-content>`;
+	const overhead = Buffer.byteLength(build(""), "utf-8");
+	if (targetBytes <= overhead + 80) throw new Error("target too small");
+	const bodyBytes = targetBytes - overhead;
+	const lines: string[] = [];
+	let used = 0;
+	let index = 0;
+	while (true) {
+		const line =
+			lines.length === 0 && firstLine !== undefined ? firstLine : `row ${index} payload padding padding padding`;
+		const add = Buffer.byteLength(line, "utf-8") + (lines.length > 0 ? 1 : 0);
+		if (used + add > bodyBytes - 24) break;
+		lines.push(line);
+		used += add;
+		index++;
+	}
+	const remaining = bodyBytes - used - 1;
+	const base = "TAILMARK ";
+	if (remaining < base.length + 1) throw new Error("target too small for tail");
+	lines.push(base + "x".repeat(remaining - base.length));
+	const raw = lines.join("\n");
+	if (Buffer.byteLength(build(raw), "utf-8") !== targetBytes) throw new Error("wrapped byte length mismatch");
+	return raw;
 }
 
 function linuxHostInfo(): Awaited<ReturnType<typeof connectionManager.ensureHostInfo>> {
@@ -107,6 +145,47 @@ function stubRemote(output: string, exitCode: number | undefined = 0, cancelled 
 		return sshResult(output, exitCode, cancelled);
 	};
 	return { command: () => command };
+}
+
+const INLINE_ERROR_CAP = 12 * 1024;
+
+function expectBoundedSshError(
+	message: string,
+	options: {
+		remote: string;
+		failure?: string;
+		exitCode?: number;
+		cancelText?: string;
+		cap?: number;
+		tailOnly?: boolean;
+	},
+): void {
+	const cap = options.cap ?? INLINE_ERROR_CAP;
+	expect(Buffer.byteLength(message, "utf-8")).toBeLessThanOrEqual(cap);
+	expect(message.startsWith("<untrusted-content>\n")).toBe(true);
+	expect(message).toContain("\n</untrusted-content>");
+	expect(message.match(/<\/untrusted-content>/gi)).toHaveLength(1);
+	const match =
+		/SSH output excerpt truncated: retained (\d+) of (\d+) bytes; (\d+) bytes omitted; no artifact is available/u.exec(
+			message,
+		);
+	expect(match).not.toBeNull();
+	const retained = Number(match![1]);
+	const total = Number(match![2]);
+	const omitted = Number(match![3]);
+	expect(total).toBe(Buffer.byteLength(options.remote, "utf-8"));
+	expect(retained).toBeGreaterThan(0);
+	expect(omitted).toBe(total - retained);
+	if (options.failure !== undefined) {
+		expect(message).toContain(`SSH output artifact storage failed: ${options.failure}`);
+	}
+	if (options.exitCode !== undefined) {
+		expect(message.endsWith(`\n\nCommand exited with code ${options.exitCode}`)).toBe(true);
+	}
+	if (options.cancelText !== undefined) expect(message).toContain(options.cancelText);
+	expect(message).not.toContain("artifact://");
+	if (options.tailOnly) expect(message).not.toContain("HEADMARKER");
+	expect(message).toContain("TAILMARKER");
 }
 
 describe("ssh remote output trust boundary", () => {
@@ -271,7 +350,9 @@ describe("ssh remote output trust boundary", () => {
 			stubRemote(output, 0);
 		}
 		const manager = SessionManager.inMemory();
-		const saveArtifact = vi.spyOn(manager, "saveArtifact").mockImplementation(async () => "art-ssh");
+		const capturePublication = vi
+			.spyOn(manager, "captureArtifactPublication")
+			.mockImplementation(() => (async () => "art-ssh") as SessionArtifactPublication);
 		const context = {
 			settings: Settings.isolated(overrides),
 			sessionManager: createReadonlySessionManager(manager),
@@ -282,7 +363,7 @@ describe("ssh remote output trust boundary", () => {
 				wrapped.execute("ssh-trunc", { host: "box", command: "cat", timeout: 1 }, undefined, undefined, context),
 			);
 		} finally {
-			saveArtifact.mockRestore();
+			capturePublication.mockRestore();
 		}
 	}
 
@@ -329,6 +410,8 @@ describe("ssh remote output trust boundary", () => {
 	it("ssh execute returns completed output and exit status when the post-command artifact allocation rejects", async () => {
 		const remote = overlongRemote("HEADMARKER", "TAILMARKER");
 		const framed = referenceFrame(remote);
+		const failure = "no artifact reference is available";
+		const failureNotice = `\n\nSSH output artifact storage failed: ${failure}`;
 		const run = async (exitCode: number) => {
 			let calls = 0;
 			let ran = false;
@@ -353,6 +436,7 @@ describe("ssh remote output trust boundary", () => {
 					calls,
 					ran,
 					artifactId: result.details?.meta?.truncation?.artifactId,
+					diagnostic: result.details?.meta?.truncation?.artifactFailureDiagnostic,
 				};
 			} catch (error) {
 				return {
@@ -361,6 +445,7 @@ describe("ssh remote output trust boundary", () => {
 					calls,
 					ran,
 					artifactId: undefined,
+					diagnostic: undefined,
 				};
 			}
 		};
@@ -369,20 +454,206 @@ describe("ssh remote output trust boundary", () => {
 		expect(success.ran).toBe(true);
 		expect(success.calls).toBe(2);
 		expect(success.error).toBeUndefined();
-		expect(success.text).toBe(framed);
+		expect(success.text).toBe(`${framed}${failureNotice}`);
 		expect(success.text.startsWith("<untrusted-content>\n")).toBe(true);
-		expect(success.text.endsWith(`\n${CLOSE}`)).toBe(true);
+		expect(success.text).toContain(`</untrusted-content>\n\nSSH output artifact storage failed:`);
 		expect(success.artifactId).toBeUndefined();
+		expect(success.diagnostic).toBe(failure);
 		expect(success.text).not.toContain("post-command allocation rejected");
 
 		const failed = await run(7);
 		expect(failed.ran).toBe(true);
 		expect(failed.calls).toBe(2);
 		expect(failed.error).toBeInstanceOf(ToolError);
-		expect(failed.text).toContain(framed);
-		expect(failed.text).toContain("Command exited with code 7");
+		expectBoundedSshError(failed.text, { remote, failure, exitCode: 7 });
 		expect(failed.text).not.toContain("post-command allocation rejected");
 		expect(failed.text).not.toContain("Read artifact://");
+	});
+
+	it("ssh execute bounds a stalled path-only full-output write and withholds the artifact id", async () => {
+		const remote = overlongRemote("HEADMARKER", "TAILMARKER");
+		let allocations = 0;
+		const allocateOutputArtifact = vi.fn(async () => {
+			allocations += 1;
+			return allocations === 1
+				? { id: "ssh-pre", path: "ssh-pre.log" }
+				: { id: "ssh-full-stalled", path: "ssh-full-stalled.log" };
+		});
+		const session = {
+			settings: Settings.isolated({ "tools.artifactHeadBytes": 0 }),
+			allocateOutputArtifact,
+		} as unknown as ToolSession;
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async () => sshResult(remote, 0);
+		const writeGate = Promise.withResolvers<number>();
+		const written: string[] = [];
+		const write = vi.spyOn(Bun, "write").mockImplementation((_path, data) => {
+			written.push(String(data));
+			return writeGate.promise;
+		});
+		try {
+			const begin = Date.now();
+			const result = await settle(
+				tool(session).execute("ssh-path-stalled", { host: "box", command: "cat", timeout: 1 }),
+			);
+			expect(Date.now() - begin).toBeGreaterThanOrEqual(900);
+			const failure = "save timed out after 1000ms; no artifact reference is available";
+			const text = textOf(result);
+			expect(allocations).toBe(2);
+			expect(written).toEqual([remote]);
+			expect(text).toBe(`${referenceFrame(remote)}\n\nSSH output artifact storage failed: ${failure}`);
+			expect(text).toContain("HEADMARKER");
+			expect(text).toContain("TAILMARKER");
+			expect(text).not.toContain("artifact://");
+			expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
+			expect(result.details?.meta?.truncation?.artifactFailureDiagnostic).toBe(failure);
+		} finally {
+			writeGate.resolve(0);
+			await Bun.sleep(1);
+			write.mockRestore();
+		}
+	});
+
+	it("ssh execute bounds a stalled path-only full-output allocation", async () => {
+		const remote = overlongRemote("HEADMARKER", "TAILMARKER");
+		let allocations = 0;
+		const stalledAllocation = Promise.withResolvers<{ id?: string; path?: string }>();
+		const allocateOutputArtifact = vi.fn(() => {
+			allocations += 1;
+			return allocations === 1 ? Promise.resolve({ id: "ssh-pre", path: "ssh-pre.log" }) : stalledAllocation.promise;
+		});
+		const session = {
+			settings: Settings.isolated({ "tools.artifactHeadBytes": 0 }),
+			allocateOutputArtifact,
+		} as unknown as ToolSession;
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async () => sshResult(remote, 0);
+		const write = vi.spyOn(Bun, "write").mockImplementation(async () => 0);
+		try {
+			const begin = Date.now();
+			const result = await settle(
+				tool(session).execute("ssh-alloc-stalled", { host: "box", command: "cat", timeout: 1 }),
+			);
+			expect(Date.now() - begin).toBeGreaterThanOrEqual(900);
+			const failure = "save timed out after 1000ms; no artifact reference is available";
+			const text = textOf(result);
+			expect(allocations).toBe(2);
+			expect(write).not.toHaveBeenCalled();
+			expect(text).toBe(`${referenceFrame(remote)}\n\nSSH output artifact storage failed: ${failure}`);
+			expect(text).not.toContain("artifact://");
+			expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
+			expect(result.details?.meta?.truncation?.artifactFailureDiagnostic).toBe(failure);
+		} finally {
+			stalledAllocation.resolve({});
+			await Bun.sleep(1);
+			write.mockRestore();
+		}
+	});
+
+	it("ssh execute reports all artifact save slots busy on the path-only route", async () => {
+		const remote = overlongRemote("HEADMARKER", "TAILMARKER");
+		const allocateOutputArtifact = vi.fn(async () => ({ id: "ssh-busy", path: "ssh-busy.log" }));
+		const session = {
+			settings: Settings.isolated({ "tools.artifactHeadBytes": 0 }),
+			allocateOutputArtifact,
+		} as unknown as ToolSession;
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async () => sshResult(remote, 0);
+		const write = vi.spyOn(Bun, "write").mockImplementation(async () => 0);
+		const releases: Array<() => void> = [];
+		try {
+			for (let index = 0; index < MAX_PENDING_ARTIFACT_OPERATIONS; index++) {
+				const gate = Promise.withResolvers<string>();
+				releases.push(() => gate.resolve("held-publication"));
+				void awaitBoundedArtifactOperation(() => gate.promise, "publication");
+			}
+			const result = await settle(
+				tool(session).execute("ssh-path-busy", { host: "box", command: "cat", timeout: 1 }),
+			);
+			const failure = "save capacity exhausted; no artifact reference is available";
+			const text = textOf(result);
+			expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+			expect(write).not.toHaveBeenCalled();
+			expect(text).toBe(`${referenceFrame(remote)}\n\nSSH output artifact storage failed: ${failure}`);
+			expect(text).not.toContain("artifact://");
+			expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
+			expect(result.details?.meta?.truncation?.artifactFailureDiagnostic).toBe(failure);
+		} finally {
+			for (const release of releases) release();
+			await Bun.sleep(1);
+			write.mockRestore();
+		}
+	});
+
+	it("ssh execute reports a rejected path-only full-output write without private details", async () => {
+		const remote = overlongRemote("HEADMARKER", "TAILMARKER");
+		let allocations = 0;
+		const allocateOutputArtifact = vi.fn(async () => {
+			allocations += 1;
+			return allocations === 1
+				? { id: "ssh-pre", path: "ssh-pre.log" }
+				: { id: "ssh-full-rejected", path: "ssh-full-rejected.log" };
+		});
+		const session = {
+			settings: Settings.isolated({ "tools.artifactHeadBytes": 0 }),
+			allocateOutputArtifact,
+		} as unknown as ToolSession;
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async () => sshResult(remote, 0);
+		const write = vi.spyOn(Bun, "write").mockRejectedValue(new Error("/private/session artifact://bogus"));
+		try {
+			const result = await settle(
+				tool(session).execute("ssh-path-write-rejected", { host: "box", command: "cat", timeout: 1 }),
+			);
+			const failure = "no artifact reference is available";
+			const text = textOf(result);
+			expect(allocations).toBe(2);
+			expect(text).toBe(`${referenceFrame(remote)}\n\nSSH output artifact storage failed: ${failure}`);
+			expect(text).not.toContain("artifact://");
+			expect(text).not.toContain("/private/session");
+			expect(JSON.stringify(result)).not.toContain("/private/session");
+			expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
+			expect(result.details?.meta?.truncation?.artifactFailureDiagnostic).toBe(failure);
+		} finally {
+			write.mockRestore();
+		}
+	});
+
+	it("ssh execute keeps its result unchanged when a timed-out path-only write finishes late", async () => {
+		const remote = overlongRemote("HEADMARKER", "TAILMARKER");
+		let allocations = 0;
+		const allocateOutputArtifact = vi.fn(async () => {
+			allocations += 1;
+			return allocations === 1
+				? { id: "ssh-pre", path: "ssh-pre.log" }
+				: { id: "ssh-full-late", path: "ssh-full-late.log" };
+		});
+		const session = {
+			settings: Settings.isolated({ "tools.artifactHeadBytes": 0 }),
+			allocateOutputArtifact,
+		} as unknown as ToolSession;
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async () => sshResult(remote, 0);
+		const writeGate = Promise.withResolvers<number>();
+		const write = vi.spyOn(Bun, "write").mockImplementation(() => writeGate.promise);
+		try {
+			const result = await settle(
+				tool(session).execute("ssh-path-late-write", { host: "box", command: "cat", timeout: 1 }),
+			);
+			const snapshot = JSON.stringify(result);
+			expect(textOf(result)).toContain("save timed out after 1000ms; no artifact reference is available");
+			expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
+
+			writeGate.resolve(remote.length);
+			await Bun.sleep(1);
+			expect(JSON.stringify(result)).toBe(snapshot);
+			expect(textOf(result)).not.toContain("artifact://");
+			expect(write).toHaveBeenCalledTimes(1);
+		} finally {
+			writeGate.resolve(remote.length);
+			await Bun.sleep(1);
+			write.mockRestore();
+		}
 	});
 
 	it("ssh execute stores the full remote output before a shorter inline frame", async () => {
@@ -418,6 +689,39 @@ describe("ssh remote output trust boundary", () => {
 			expect(Buffer.byteLength(fenced, "utf-8")).toBeLessThan(Buffer.byteLength(remote, "utf-8"));
 		} finally {
 			write.mockRestore();
+		}
+	});
+
+	it("ssh execute routes a path-only streaming save through the bounded publisher", async () => {
+		const remote = overlongRemote("HEADMARKER", "TAILMARKER");
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-ssh-path-"));
+		const artifactPath = path.join(dir, "ssh-stream.log");
+		const allocateOutputArtifact = vi.fn(async () => ({ id: "ssh-stream-path", path: artifactPath }));
+		const session = {
+			settings: Settings.isolated({ "tools.artifactHeadBytes": 0 }),
+			allocateOutputArtifact,
+		} as unknown as ToolSession;
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async (_host, _command, options) => {
+			expect(options?.artifactPath).toBeUndefined();
+			expect(options?.artifactId).toBeUndefined();
+			expect(options?.artifactPublisher).toBeDefined();
+			const sink = new OutputSink({
+				artifactPublisher: options?.artifactPublisher,
+				spillThreshold: 128,
+			});
+			sink.push(remote);
+			return { exitCode: 0, cancelled: false, ...(await sink.dump()) };
+		};
+		try {
+			const result = await settle(
+				tool(session).execute("ssh-path-publisher", { host: "box", command: "cat", timeout: 1 }),
+			);
+			expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+			expect(await fs.readFile(artifactPath, "utf-8")).toBe(remote);
+			expect(result.details?.meta?.truncation?.artifactId).toBe("ssh-stream-path");
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
 		}
 	});
 
@@ -510,6 +814,286 @@ describe("ssh remote output trust boundary", () => {
 		expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
 	});
 
+	it("ssh execute bounds a stalled pathless publisher and reports the failure", async () => {
+		const remote = overlongRemote("HEADMARKER", "TAILMARKER");
+		const started = Promise.withResolvers<void>();
+		const stalled = Promise.withResolvers<string | undefined>();
+		const publishArtifact = vi.fn(async (content: string, toolType: string) => {
+			expect(content).toBe(remote);
+			expect(toolType).toBe("ssh");
+			started.resolve();
+			return stalled.promise;
+		});
+		const allocateOutputArtifact = vi.fn(async () => ({
+			id: "ssh-path",
+			path: "/tmp/ssh-path.log",
+		}));
+		const { session } = ownerBoundSession(publishArtifact, { allocateOutputArtifact });
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async () => sshResult(remote, 0);
+		const begin = Date.now();
+		const result = await settle(
+			tool(session).execute("ssh-stalled-publisher", { host: "box", command: "cat", timeout: 1 }),
+		);
+		expect(Date.now() - begin).toBeGreaterThanOrEqual(900);
+		expect(allocateOutputArtifact).not.toHaveBeenCalled();
+		expect(publishArtifact).toHaveBeenCalledTimes(1);
+		await started.promise;
+		const text = textOf(result);
+		expect(text).toContain(
+			"SSH output artifact storage failed: save timed out after 1000ms; no artifact reference is available",
+		);
+		expect(text).toContain("TAILMARKER");
+		expect(text).not.toContain("artifact://");
+		expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
+		expect(result.details?.meta?.truncation?.artifactFailureDiagnostic).toBe(
+			"save timed out after 1000ms; no artifact reference is available",
+		);
+		try {
+			stalled.resolve("late-ssh-artifact");
+			await Bun.sleep(0);
+			expect(publishArtifact).toHaveBeenCalledTimes(1);
+			expect(textOf(result)).not.toContain("late-ssh-artifact");
+		} finally {
+			stalled.resolve("late-ssh-artifact");
+		}
+	});
+
+	it("wrapped ssh execute does not retry a failed pathless publication", async () => {
+		const remote = overlongRemote("HEADMARKER", "TAILMARKER");
+		const settings = Settings.isolated({ "tools.artifactHeadBytes": 0 });
+		const cases = [
+			{
+				name: "stalled",
+				expected:
+					"SSH output artifact storage failed: save timed out after 1000ms; no artifact reference is available",
+				diagnostic: "save timed out after 1000ms; no artifact reference is available",
+				calls: 1,
+				minimumMs: 900,
+			},
+			{
+				name: "busy",
+				expected: "SSH output artifact storage failed: save capacity exhausted; no artifact reference is available",
+				diagnostic: "save capacity exhausted; no artifact reference is available",
+				calls: 0,
+				minimumMs: 0,
+			},
+			{
+				name: "rejected",
+				expected: "SSH output artifact storage failed: no artifact reference is available",
+				diagnostic: "no artifact reference is available",
+				calls: 1,
+				minimumMs: 0,
+			},
+		] as const;
+
+		for (const scenario of cases) {
+			const started = Promise.withResolvers<void>();
+			const stalled = Promise.withResolvers<string | undefined>();
+			const publishArtifact = vi.fn(async (content: string, toolType: string) => {
+				expect(content).toBe(remote);
+				expect(toolType).toBe("ssh");
+				started.resolve();
+				if (scenario.name === "stalled") return stalled.promise;
+				if (scenario.name === "rejected") throw new Error("/private/session artifact://bogus");
+				return "unexpected-busy-publication";
+			});
+			const allocateOutputArtifact = vi.fn(async () => ({
+				id: "ssh-path",
+				path: "/tmp/ssh-path.log",
+			}));
+			const { session } = ownerBoundSession(publishArtifact, { allocateOutputArtifact, settings });
+			ensureHostInfoImpl = async () => linuxHostInfo();
+			executeSSHImpl = async () => sshResult(remote, 0);
+			const manager = SessionManager.inMemory();
+			const managerPublish = vi.fn(async () => "wrapper-retry-artifact");
+			const managerCapture = vi
+				.spyOn(manager, "captureArtifactPublication")
+				.mockImplementation(() => managerPublish as unknown as SessionArtifactPublication);
+			const releases: Array<() => void> = [];
+			try {
+				if (scenario.name === "busy") {
+					for (let index = 0; index < MAX_PENDING_ARTIFACT_OPERATIONS; index++) {
+						const gate = Promise.withResolvers<string>();
+						releases.push(() => gate.resolve("held-publication"));
+						void awaitBoundedArtifactOperation(() => gate.promise, "publication");
+					}
+				}
+				const wrapped = wrapToolWithMetaNotice(tool(session));
+				const begin = Date.now();
+				const result = await settle(
+					wrapped.execute(
+						`ssh-wrap-${scenario.name}`,
+						{ host: "box", command: "cat", timeout: 1 },
+						undefined,
+						undefined,
+						{ settings, sessionManager: createReadonlySessionManager(manager) } as AgentToolContext,
+					),
+				);
+				const elapsed = Date.now() - begin;
+				expect(elapsed).toBeGreaterThanOrEqual(scenario.minimumMs);
+				expect(publishArtifact).toHaveBeenCalledTimes(scenario.calls);
+				if (scenario.calls > 0) await started.promise;
+				expect(managerCapture).not.toHaveBeenCalled();
+				expect(managerPublish).not.toHaveBeenCalled();
+				expect(allocateOutputArtifact).not.toHaveBeenCalled();
+				const text = textOf(result);
+				expect(text).toContain(scenario.expected);
+				expect(text).toContain("TAILMARKER");
+				expect(text).not.toContain("artifact://");
+				expect(text).not.toContain("wrapper-retry-artifact");
+				expect(text).not.toContain("/private/session");
+				expect(text.match(/SSH output artifact storage failed:/g) ?? []).toHaveLength(1);
+				expect(text).not.toContain(`Artifact storage failed: ${scenario.diagnostic}`);
+				expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
+				expect(result.details?.meta?.truncation?.artifactFailureDiagnostic).toBe(scenario.diagnostic);
+				if (scenario.name === "stalled") {
+					stalled.resolve("late-ssh-artifact");
+					await Bun.sleep(0);
+					expect(publishArtifact).toHaveBeenCalledTimes(1);
+					expect(textOf(result)).not.toContain("late-ssh-artifact");
+				}
+			} finally {
+				stalled.resolve("late-ssh-artifact");
+				for (const release of releases) release();
+				await Bun.sleep(1);
+				managerCapture.mockRestore();
+				await manager.close();
+			}
+		}
+	});
+
+	it("ssh execute hides a rejected streaming publisher error and preserves the diagnostic", async () => {
+		const remote = overlongRemote("HEADMARKER", "TAILMARKER");
+		const privateMessage = "/private/session artifact://bogus";
+		const publishArtifact = vi.fn(async () => {
+			throw new Error(privateMessage);
+		});
+		const session = {
+			settings: Settings.isolated({ "tools.artifactHeadBytes": 0, "tools.maxInlineResultBytes": 12 }),
+			allocateOutputArtifact: vi.fn(async () => ({})),
+			captureArtifactPublication: () => publishArtifact,
+		} as unknown as ToolSession;
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async (_host, _command, options) => {
+			const sink = new OutputSink({
+				artifactPublisher: options?.artifactPublisher,
+				artifactMaxBytes: 1024,
+				spillThreshold: 128,
+			});
+			sink.push(remote);
+			return { exitCode: 0, cancelled: false, ...(await sink.dump()) };
+		};
+		const manager = SessionManager.inMemory();
+		const wrapped = wrapToolWithMetaNotice(tool(session));
+		const result = await settle(
+			wrapped.execute("ssh-stream-rejected", { host: "box", command: "cat", timeout: 1 }, undefined, undefined, {
+				settings: session.settings,
+				sessionManager: createReadonlySessionManager(manager),
+			} as AgentToolContext),
+		);
+		expect(publishArtifact).toHaveBeenCalledTimes(1);
+		const text = textOf(result);
+		expect(text).toContain("Artifact storage failed: failed: artifact save rejected");
+		expect(text).not.toContain(privateMessage);
+		expect(text).not.toContain("/private/session");
+		expect(JSON.stringify(result)).not.toContain(privateMessage);
+		expect(JSON.stringify(result)).not.toContain("/private/session");
+		expect(text).not.toContain("artifact://");
+		expect(text.match(/Artifact storage failed:/g) ?? []).toHaveLength(1);
+		expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
+		expect(result.details?.meta?.truncation?.artifactFailureDiagnostic).toBe("failed: artifact save rejected");
+		const snapshot = JSON.stringify(result);
+		await Bun.sleep(0);
+		expect(JSON.stringify(result)).toBe(snapshot);
+	});
+
+	for (const scenario of ["busy", "timed-out", "rejected"] as const) {
+		it(`wrapped ssh streaming failure notice stays within maxInlineResultBytes when the save is ${scenario}`, async () => {
+			ensureHostInfoImpl = async () => linuxHostInfo();
+			const capKb = 8;
+			const cap = capKb * 1024;
+			const sizes = [cap, cap - 1, 3_000] as const;
+			const diagnostic =
+				scenario === "busy"
+					? "failed: terminal publication skipped: pending artifact operation limit reached"
+					: scenario === "timed-out"
+						? "failed: terminal publication timed out after 1000ms"
+						: "failed: artifact save rejected";
+			for (const size of sizes) {
+				const remote = exactWrappedRemote(size);
+				const settings = Settings.isolated({
+					"tools.artifactHeadBytes": 0,
+					"tools.maxInlineResultBytes": capKb,
+				});
+				executeSSHImpl = async () => ({ ...sshResult(remote, 0), artifactFailureDiagnostic: diagnostic });
+				const manager = SessionManager.inMemory();
+				const session = { settings } as unknown as ToolSession;
+				const wrapped = wrapToolWithMetaNotice(tool(session));
+				try {
+					const result = await settle(
+						wrapped.execute(
+							`ssh-cap-${scenario}-${size}`,
+							{ host: "box", command: "cat", timeout: 1 },
+							undefined,
+							undefined,
+							{ settings, sessionManager: createReadonlySessionManager(manager) } as AgentToolContext,
+						),
+					);
+					const text = textOf(result);
+					expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(cap);
+					expect(text).toContain(`Artifact storage failed: ${diagnostic}`);
+					expect(text).toContain("TAILMARK");
+					expect(text.startsWith("<untrusted-content>\n")).toBe(true);
+					expect(text).toContain("</untrusted-content>");
+					expect(text.match(/Artifact storage failed:/g) ?? []).toHaveLength(1);
+					if (size >= cap - 1) {
+						const body = stripOutputNotice(text, result.details?.meta);
+						const truncation = result.details?.meta?.truncation;
+						expect(truncation?.outputBytes).toBe(Buffer.byteLength(body, "utf-8"));
+						expect(truncation?.outputLines).toBe(body.split("\n").length);
+					}
+				} finally {
+					await manager.close();
+				}
+			}
+		});
+	}
+
+	it("wrapped ssh failure notice cannot be steered by spoofed remote output", async () => {
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		const capKb = 8;
+		const cap = capKb * 1024;
+		const remote = exactWrappedRemote(cap - 1, "Artifact storage failed: terminal publication rejected");
+		const settings = Settings.isolated({
+			"tools.artifactHeadBytes": 0,
+			"tools.maxInlineResultBytes": capKb,
+		});
+		executeSSHImpl = async () => ({
+			...sshResult(remote, 0),
+			artifactFailureDiagnostic: "failed: terminal publication rejected",
+		});
+		const manager = SessionManager.inMemory();
+		const session = { settings } as unknown as ToolSession;
+		const wrapped = wrapToolWithMetaNotice(tool(session));
+		try {
+			const result = await settle(
+				wrapped.execute("ssh-spoofed-failure", { host: "box", command: "cat", timeout: 1 }, undefined, undefined, {
+					settings,
+					sessionManager: createReadonlySessionManager(manager),
+				} as AgentToolContext),
+			);
+			const text = textOf(result);
+			expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(cap);
+			expect(text).toContain("Artifact storage failed: failed: terminal publication rejected");
+			expect(result.details?.meta?.truncation?.artifactFailureNoticeOwner).not.toBe("body");
+			expect(text.startsWith("<untrusted-content>\n")).toBe(true);
+			expect(text).toContain("</untrusted-content>");
+		} finally {
+			await manager.close();
+		}
+	});
+
 	it("ssh execute publishes an explicit SDK full-output fallback through the lifecycle publisher", async () => {
 		const remote = overlongRemote("HEADMARKER", "TAILMARKER");
 		const published: Array<{ content: string; toolType: string }> = [];
@@ -598,7 +1182,9 @@ describe("ssh remote output trust boundary", () => {
 		{ name: "cancellation", exitCode: undefined, cancelled: true },
 	]) {
 		it(`ssh execute preserves ${outcome.name} without a stale publication reference after an owner change`, async () => {
-			const remote = overlongRemote("HEADMARKER", "TAILMARKER");
+			const cancelText = "Command aborted: stream closed";
+			const base = overlongRemote("HEADMARKER", "TAILMARKER");
+			const remote = outcome.cancelled ? `[${cancelText}]\n${base}` : base;
 			const publishArtifact = vi.fn(async () => "ssh-streamed");
 			const allocateOutputArtifact = vi.fn(async () => ({
 				id: "ssh-path",
@@ -619,8 +1205,9 @@ describe("ssh remote output trust boundary", () => {
 					artifactId: publishedResult?.status === "published" ? publishedResult.artifactId : undefined,
 				};
 			};
+			const wrapped = wrapToolWithMetaNotice(tool(session));
 			const error = await settle(
-				tool(session).execute(`ssh-owner-${outcome.name}`, { host: "box", command: "cat", timeout: 1 }),
+				wrapped.execute(`ssh-owner-${outcome.name}`, { host: "box", command: "cat", timeout: 1 }),
 			).then(
 				() => {
 					throw new Error("expected ToolError");
@@ -631,10 +1218,13 @@ describe("ssh remote output trust boundary", () => {
 			expect(executions).toBe(1);
 			expect(publishArtifact).toHaveBeenCalledTimes(1);
 			const message = error instanceof Error ? error.message : String(error);
-			expect(message).toContain(referenceFrame(remote));
-			expect(message).not.toContain("artifact://");
+			expectBoundedSshError(message, {
+				remote,
+				...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}),
+				...(outcome.cancelled ? { cancelText } : {}),
+				tailOnly: true,
+			});
 			expect(message).not.toContain("ssh-streamed");
-			if (outcome.exitCode !== undefined) expect(message).toContain("Command exited with code 7");
 		});
 	}
 
@@ -658,7 +1248,7 @@ describe("ssh remote output trust boundary", () => {
 		};
 
 		const manager = SessionManager.inMemory();
-		const saveArtifact = vi.spyOn(manager, "saveArtifact");
+		const capturePublication = vi.spyOn(manager, "captureArtifactPublication");
 		const wrapped = wrapToolWithMetaNotice(tool(session));
 		try {
 			const result = await settle(
@@ -669,11 +1259,11 @@ describe("ssh remote output trust boundary", () => {
 			);
 			expect(published).toEqual([{ content: remote, toolType: "ssh" }]);
 			expect(result.details?.meta?.truncation?.artifactId).toBe("ssh-raw");
-			expect(saveArtifact).not.toHaveBeenCalled();
+			expect(capturePublication).not.toHaveBeenCalled();
 			expect(textOf(result)).toContain("TAILMARKER");
 			expect(textOf(result)).not.toContain("HEADMARKER");
 		} finally {
-			saveArtifact.mockRestore();
+			capturePublication.mockRestore();
 		}
 	});
 
@@ -754,6 +1344,384 @@ describe("ssh remote output trust boundary", () => {
 			}
 		});
 	}
+
+	for (const outcome of [
+		{ name: "nonzero exit", exitCode: 7, cancelled: false },
+		{ name: "cancellation", exitCode: undefined, cancelled: true },
+	]) {
+		it(`ssh error stays within the inline cap with no storage configured after ${outcome.name}`, async () => {
+			const cancelText = "Command aborted: stream closed";
+			const base = overlongRemote("HEADMARKER", "TAILMARKER");
+			const remote = outcome.cancelled ? `[${cancelText}]\n${base}` : base;
+			const session = {
+				settings: Settings.isolated({ "tools.artifactHeadBytes": 0 }),
+			} as unknown as ToolSession;
+			ensureHostInfoImpl = async () => linuxHostInfo();
+			executeSSHImpl = async () => sshResult(remote, outcome.exitCode, outcome.cancelled);
+			const wrapped = wrapToolWithMetaNotice(tool(session));
+			const error = await settle(
+				wrapped.execute(`ssh-no-storage-${outcome.name}`, { host: "box", command: "cat", timeout: 1 }),
+			).then(
+				() => {
+					throw new Error("expected ToolError");
+				},
+				(error: unknown) => error,
+			);
+			expect(error).toBeInstanceOf(ToolError);
+			const message = error instanceof Error ? error.message : String(error);
+			expectBoundedSshError(message, {
+				remote,
+				tailOnly: true,
+				...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}),
+				...(outcome.cancelled ? { cancelText } : {}),
+			});
+		});
+	}
+
+	for (const outcome of [
+		{ name: "nonzero exit", exitCode: 7, cancelled: false },
+		{ name: "cancellation", exitCode: undefined, cancelled: true },
+	]) {
+		for (const scenario of ["timed-out", "busy", "rejected"] as const) {
+			it(`ssh error stays within the inline cap when a fallback save is ${scenario} after ${outcome.name}`, async () => {
+				const cancelText = "Command aborted: stream closed";
+				const base = overlongRemote("HEADMARKER", "TAILMARKER");
+				const remote = outcome.cancelled ? `[${cancelText}]\n${base}` : base;
+				const failure =
+					scenario === "timed-out"
+						? "save timed out after 1000ms; no artifact reference is available"
+						: scenario === "busy"
+							? "save capacity exhausted; no artifact reference is available"
+							: "no artifact reference is available";
+				const settings = Settings.isolated({ "tools.artifactHeadBytes": 0 });
+				const releases: Array<() => void> = [];
+				const stalledAllocation = Promise.withResolvers<{ id?: string; path?: string }>();
+				let allocations = 0;
+				const allocateOutputArtifact = vi.fn(async () => {
+					allocations += 1;
+					if (allocations === 1) return { id: "ssh-pre", path: "ssh-pre.log" };
+					if (scenario === "timed-out") return stalledAllocation.promise;
+					return { id: "ssh-full-rejected", path: "ssh-full-rejected.log" };
+				});
+				const session = { settings, allocateOutputArtifact } as unknown as ToolSession;
+				ensureHostInfoImpl = async () => linuxHostInfo();
+				executeSSHImpl = async () => sshResult(remote, outcome.exitCode, outcome.cancelled);
+				const write =
+					scenario === "rejected"
+						? vi.spyOn(Bun, "write").mockRejectedValue(new Error("/private/session artifact://bogus"))
+						: vi.spyOn(Bun, "write").mockImplementation(async () => 0);
+				try {
+					if (scenario === "busy") {
+						for (let index = 0; index < MAX_PENDING_ARTIFACT_OPERATIONS; index++) {
+							const gate = Promise.withResolvers<string>();
+							releases.push(() => gate.resolve("held-publication"));
+							void awaitBoundedArtifactOperation(() => gate.promise, "publication");
+						}
+					}
+					const wrapped = wrapToolWithMetaNotice(tool(session));
+					const error = await settle(
+						wrapped.execute(`ssh-cap-${scenario}-${outcome.name}`, {
+							host: "box",
+							command: "cat",
+							timeout: 1,
+						}),
+					).then(
+						() => {
+							throw new Error("expected ToolError");
+						},
+						(error: unknown) => error,
+					);
+					expect(error).toBeInstanceOf(ToolError);
+					const message = error instanceof Error ? error.message : String(error);
+					expectBoundedSshError(message, {
+						remote,
+						failure,
+						tailOnly: true,
+						...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}),
+						...(outcome.cancelled ? { cancelText } : {}),
+					});
+					expect(message).not.toContain("/private/session");
+					if (scenario === "timed-out") expect(allocations).toBe(2);
+					if (scenario === "busy") {
+						expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+						expect(write).not.toHaveBeenCalled();
+					}
+					if (scenario === "rejected") expect(write).toHaveBeenCalledTimes(1);
+				} finally {
+					stalledAllocation.resolve({});
+					for (const release of releases) release();
+					await Bun.sleep(1);
+					write.mockRestore();
+				}
+			});
+		}
+	}
+
+	it("ssh error cuts multi-byte remote output without splitting a character", async () => {
+		const remote = `${("界").repeat(5000)}😀終端マーカー`;
+		const session = {
+			settings: Settings.isolated({ "tools.artifactHeadBytes": 0 }),
+		} as unknown as ToolSession;
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async () => sshResult(remote, 7);
+		const wrapped = wrapToolWithMetaNotice(tool(session));
+		const error = await settle(wrapped.execute("ssh-multibyte", { host: "box", command: "cat", timeout: 1 })).then(
+			() => {
+				throw new Error("expected ToolError");
+			},
+			(error: unknown) => error,
+		);
+		expect(error).toBeInstanceOf(ToolError);
+		const message = error instanceof Error ? error.message : String(error);
+		expect(Buffer.byteLength(message, "utf-8")).toBeLessThanOrEqual(INLINE_ERROR_CAP);
+		expect(message.startsWith("<untrusted-content>\n")).toBe(true);
+		expect(message).toContain("\n</untrusted-content>");
+		expect(message.match(/<\/untrusted-content>/gi)).toHaveLength(1);
+		expect(message).toContain("終端マーカー");
+		expect(message).toContain("SSH output excerpt truncated: retained");
+		expect(message).toContain("no artifact is available");
+		expect(message).not.toContain("artifact://");
+		expect(message).not.toContain("�");
+		expect(Buffer.from(message, "utf-8").toString("utf-8")).toBe(message);
+		expect(message.endsWith("\n\nCommand exited with code 7")).toBe(true);
+	});
+
+	it("ssh error preserves an executor SSH timeout prefix at the head of a cut excerpt", async () => {
+		const notice = "[SSH: Command timed out after 1000ms]";
+		const remote = `${notice}\n${overlongRemote("HEADMARKER", "TAILMARKER")}`;
+		const session = {
+			settings: Settings.isolated({ "tools.artifactHeadBytes": 0 }),
+		} as unknown as ToolSession;
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async () => sshResult(remote, undefined, true);
+		const wrapped = wrapToolWithMetaNotice(tool(session));
+		const error = await settle(
+			wrapped.execute("ssh-timeout-prefix", { host: "box", command: "cat", timeout: 1 }),
+		).then(
+			() => {
+				throw new Error("expected ToolError");
+			},
+			(error: unknown) => error,
+		);
+		expect(error).toBeInstanceOf(ToolError);
+		const message = error instanceof Error ? error.message : String(error);
+		expectBoundedSshError(message, {
+			remote,
+			cancelText: notice,
+			tailOnly: true,
+		});
+	});
+
+	it("ssh error keeps cancel text and failure notices when the cap cannot fit them", async () => {
+		const notice = "[Command aborted: stream closed]";
+		const remote = `${notice}\n${overlongRemote("HEADMARKER", "TAILMARKER")}`;
+		const diagnostic = "x".repeat(1200);
+		const result: SSHResult = {
+			...truncatedRemoteResult(remote, 0),
+			exitCode: undefined,
+			cancelled: true,
+			artifactFailureDiagnostic: diagnostic,
+		};
+		const session = {
+			settings: Settings.isolated({ "tools.artifactHeadBytes": 0, "tools.maxInlineResultBytes": 1 }),
+		} as unknown as ToolSession;
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async () => result;
+		const wrapped = wrapToolWithMetaNotice(tool(session));
+		const error = await settle(
+			wrapped.execute("ssh-cancel-tiny-cap", { host: "box", command: "cat", timeout: 1 }),
+		).then(
+			() => {
+				throw new Error("expected ToolError");
+			},
+			(error: unknown) => error,
+		);
+		expect(error).toBeInstanceOf(ToolError);
+		const message = error instanceof Error ? error.message : String(error);
+		const incomplete = `SSH output is incomplete: retained ${result.outputBytes} of ${result.totalBytes} bytes; no complete output artifact is available; Artifact storage failed: ${diagnostic}`;
+		expect(message).toBe(`${notice}\n\n${incomplete}`);
+		expect(Buffer.byteLength(message, "utf-8")).toBeGreaterThan(1024);
+		expect(message).not.toContain("<untrusted-content>");
+		expect(message).not.toContain("TAILMARKER");
+		expect(message).not.toContain("artifact://");
+	});
+
+	it("ssh execute keeps a nonzero-exit message at exactly the inline cap unchanged", async () => {
+		const suffix = "\n\nCommand exited with code 7";
+		const remote = exactWrappedRemote(INLINE_ERROR_CAP - Buffer.byteLength(suffix, "utf-8"));
+		const session = {
+			settings: Settings.isolated({ "tools.artifactHeadBytes": 0 }),
+		} as unknown as ToolSession;
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async () => sshResult(remote, 7);
+		const wrapped = wrapToolWithMetaNotice(tool(session));
+		const error = await settle(wrapped.execute("ssh-exact-cap", { host: "box", command: "cat", timeout: 1 })).then(
+			() => {
+				throw new Error("expected ToolError");
+			},
+			(error: unknown) => error,
+		);
+		expect(error).toBeInstanceOf(ToolError);
+		const message = error instanceof Error ? error.message : String(error);
+		expect(Buffer.byteLength(message, "utf-8")).toBe(INLINE_ERROR_CAP);
+		expect(message).toBe(`${referenceFrame(remote)}${suffix}`);
+		expect(message).not.toContain("SSH output excerpt truncated");
+	});
+
+	it("ssh error leaves the full framed output when tools.maxInlineResultBytes is 0", async () => {
+		const remote = overlongRemote("HEADMARKER", "TAILMARKER");
+		const session = {
+			settings: Settings.isolated({ "tools.artifactHeadBytes": 0, "tools.maxInlineResultBytes": 0 }),
+		} as unknown as ToolSession;
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async () => sshResult(remote, 7);
+		const wrapped = wrapToolWithMetaNotice(tool(session));
+		const error = await settle(wrapped.execute("ssh-zero-cap", { host: "box", command: "cat", timeout: 1 })).then(
+			() => {
+				throw new Error("expected ToolError");
+			},
+			(error: unknown) => error,
+		);
+		expect(error).toBeInstanceOf(ToolError);
+		const message = error instanceof Error ? error.message : String(error);
+		expect(message).toBe(`${referenceFrame(remote)}\n\nCommand exited with code 7`);
+	});
+
+	it("ssh error keeps failure and exit notices intact when the cap is smaller than the notices", async () => {
+		const retained = overlongRemote("HEADMARKER", "TAILMARKER");
+		const diagnostic = "x".repeat(1200);
+		const result: SSHResult = {
+			...truncatedRemoteResult(retained, 7),
+			artifactFailureDiagnostic: diagnostic,
+		};
+		const session = {
+			settings: Settings.isolated({ "tools.artifactHeadBytes": 0, "tools.maxInlineResultBytes": 1 }),
+		} as unknown as ToolSession;
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async () => result;
+		const wrapped = wrapToolWithMetaNotice(tool(session));
+		const error = await settle(wrapped.execute("ssh-tiny-cap", { host: "box", command: "cat", timeout: 1 })).then(
+			() => {
+				throw new Error("expected ToolError");
+			},
+			(error: unknown) => error,
+		);
+		expect(error).toBeInstanceOf(ToolError);
+		const message = error instanceof Error ? error.message : String(error);
+		const incomplete = `SSH output is incomplete: retained ${result.outputBytes} of ${result.totalBytes} bytes; no complete output artifact is available; Artifact storage failed: ${diagnostic}`;
+		expect(Buffer.byteLength(message, "utf-8")).toBeGreaterThan(1024);
+		expect(message).toBe(`${incomplete}\n\nCommand exited with code 7`);
+		expect(message).not.toContain("<untrusted-content>");
+		expect(message).not.toContain("TAILMARKER");
+		expect(message).not.toContain("SSH output excerpt truncated");
+		expect(message).not.toContain("artifact://");
+	});
+
+	it("ssh error with a saved artifact stays within the cap when the failure notice pushes it over", async () => {
+		const capKb = 4;
+		const cap = capKb * 1024;
+		const remote = overlongRemote("HEADMARKER", "TAILMARKER");
+		const diagnostic = `end: ${"x".repeat(1500)}`;
+		let allocations = 0;
+		const allocateOutputArtifact = vi.fn(async () => {
+			allocations += 1;
+			return allocations === 1
+				? { id: "ssh-pre", path: "ssh-pre.log" }
+				: { id: "ssh-fallback", path: "ssh-fallback.log" };
+		});
+		const settings = Settings.isolated({
+			"tools.artifactHeadBytes": 0,
+			"tools.maxInlineResultBytes": capKb,
+		});
+		const session = { settings, allocateOutputArtifact } as unknown as ToolSession;
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async () => ({
+			...sshResult(remote, 7),
+			artifactFailureDiagnostic: diagnostic,
+		});
+		const writes: string[] = [];
+		const write = vi.spyOn(Bun, "write").mockImplementation(async (_path, data) => {
+			writes.push(String(data));
+			return writes[writes.length - 1]?.length ?? 0;
+		});
+		try {
+			const wrapped = wrapToolWithMetaNotice(tool(session));
+			const error = await settle(
+				wrapped.execute("ssh-saved-over-cap", { host: "box", command: "cat", timeout: 1 }),
+			).then(
+				() => {
+					throw new Error("expected ToolError");
+				},
+				(error: unknown) => error,
+			);
+			expect(error).toBeInstanceOf(ToolError);
+			const message = error instanceof Error ? error.message : String(error);
+			expect(writes).toEqual([remote]);
+			expect(Buffer.byteLength(message, "utf-8")).toBeLessThanOrEqual(cap);
+			expect(message.startsWith("<untrusted-content>\n")).toBe(true);
+			expect(message).toContain("\n</untrusted-content>");
+			expect(message.match(/<\/untrusted-content>/gi)).toHaveLength(1);
+			expect(message).toContain("Read artifact://ssh-fallback for full output");
+			expect(message).toContain(`SSH streaming artifact storage failed: ${diagnostic}`);
+			expect(message).toContain("SSH output excerpt truncated: retained");
+			expect(message).not.toContain("no artifact is available");
+			expect(message.endsWith("\n\nCommand exited with code 7")).toBe(true);
+			expect(message).not.toContain("HEADMARKER");
+			expect(message).toContain("TAILMARKER");
+		} finally {
+			write.mockRestore();
+		}
+	});
+
+	it("ssh error with a saved artifact preserves an executor cancel prefix after tail truncation", async () => {
+		const capKb = 4;
+		const cap = capKb * 1024;
+		const cancelNotice = "[Command aborted: stream closed]";
+		const remote = `${cancelNotice}\n${overlongRemote("HEADMARKER", "TAILMARKER")}`;
+		let allocations = 0;
+		const allocateOutputArtifact = vi.fn(async () => {
+			allocations += 1;
+			return allocations === 1
+				? { id: "ssh-pre", path: "ssh-pre.log" }
+				: { id: "ssh-fallback-cancel", path: "ssh-fallback-cancel.log" };
+		});
+		const settings = Settings.isolated({
+			"tools.artifactHeadBytes": 0,
+			"tools.maxInlineResultBytes": capKb,
+		});
+		const session = { settings, allocateOutputArtifact } as unknown as ToolSession;
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async () => sshResult(remote, undefined, true);
+		const writes: string[] = [];
+		const write = vi.spyOn(Bun, "write").mockImplementation(async (_path, data) => {
+			writes.push(String(data));
+			return writes[writes.length - 1]?.length ?? 0;
+		});
+		try {
+			const wrapped = wrapToolWithMetaNotice(tool(session));
+			const error = await settle(
+				wrapped.execute("ssh-saved-cancel-prefix", { host: "box", command: "cat", timeout: 1 }),
+			).then(
+				() => {
+					throw new Error("expected ToolError");
+				},
+				(error: unknown) => error,
+			);
+			expect(error).toBeInstanceOf(ToolError);
+			const message = error instanceof Error ? error.message : String(error);
+			expect(writes).toEqual([remote]);
+			expect(Buffer.byteLength(message, "utf-8")).toBeLessThanOrEqual(cap);
+			expect(message.startsWith("<untrusted-content>\n")).toBe(true);
+			expect(message).toContain("\n</untrusted-content>");
+			expect(message.match(/<\/untrusted-content>/gi)).toHaveLength(1);
+			expect(message).toContain(cancelNotice);
+			expect(message).toContain("Read artifact://ssh-fallback-cancel for full output");
+			expect(message).not.toContain("HEADMARKER");
+			expect(message).toContain("TAILMARKER");
+		} finally {
+			write.mockRestore();
+		}
+	});
 
 	it("ssh execute uses session output limits when a direct call omits context", async () => {
 		const remote = "x".repeat(16 * 1024);
@@ -845,6 +1813,18 @@ describe("ssh remote output trust boundary", () => {
 			expect(error).toBeInstanceOf(ToolError);
 			const message = error instanceof Error ? error.message : String(error);
 			const result = truncatedRemoteResult(retained, 7);
+			expect(Buffer.byteLength(message, "utf-8")).toBeLessThanOrEqual(INLINE_ERROR_CAP);
+			expect(message.startsWith("<untrusted-content>\n")).toBe(true);
+			expect(message).toContain("\n</untrusted-content>");
+			expect(message.match(/<\/untrusted-content>/gi)).toHaveLength(1);
+			const omission =
+				/SSH output excerpt truncated: retained (\d+) of (\d+) bytes; (\d+) bytes omitted; no artifact is available/u.exec(
+					message,
+				);
+			expect(omission).not.toBeNull();
+			expect(Number(omission![2])).toBe(Buffer.byteLength(retained, "utf-8"));
+			expect(Number(omission![3])).toBe(Number(omission![2]) - Number(omission![1]));
+			expect(message).not.toContain("artifact://");
 			expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
 			expect(writes).toEqual([]);
 			expect(message).not.toContain("Read artifact://ssh-sink for full output");
