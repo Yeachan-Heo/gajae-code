@@ -3490,7 +3490,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 											reason: safeBranchCleanupReason(entry.reason),
 										})),
 								];
-								const refs = remaining.map(entry => `${entry.branchName} (${entry.reason})`).join(", ");
+								const refs = remaining
+									.map(entry => `${entry.branchName} (${safeBranchCleanupReason(entry.reason)})`)
+									.join(", ");
 								mergeSummary += `\n\n<system-notification>Applied task branches remain in the repository because cleanup did not remove them: ${refs}.</system-notification>`;
 							} else if (cleanupError) {
 								if (safeEffectReceipt.publishedBranches?.length) {
