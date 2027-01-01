@@ -120,10 +120,6 @@ class BashInteractiveOverlayComponent implements Component {
 	#session: PtySession | null = null;
 	#lastCols = 0;
 	#lastRows = 0;
-	#writeQueue: string[] = [];
-	#writeOffset = 0;
-	#flushResolvers: Array<() => void> = [];
-	#writing = false;
 	#onFoldKey: () => boolean = () => false;
 
 	constructor(
@@ -154,47 +150,9 @@ class BashInteractiveOverlayComponent implements Component {
 	}
 
 	appendOutput(chunk: string): void {
-		this.#writeQueue.push(chunk);
-		this.#drainQueue();
-	}
-
-	#drainQueue(): void {
-		if (this.#writing) return;
-		if (this.#writeOffset >= this.#writeQueue.length) {
-			this.#resolveFlushWaiters();
-			return;
-		}
-		this.#writing = true;
-		const data = this.#writeQueue[this.#writeOffset]!;
-		this.#terminal.write(data, () => {
-			this.#writing = false;
-			this.#writeOffset += 1;
-			if (this.#writeOffset >= this.#writeQueue.length) {
-				this.#writeQueue = [];
-				this.#writeOffset = 0;
-				this.#resolveFlushWaiters();
-			}
-			this.#drainQueue();
-		});
-	}
-
-	#resolveFlushWaiters(): void {
-		if (this.#writing || this.#writeOffset < this.#writeQueue.length) return;
-		if (this.#flushResolvers.length === 0) return;
-		const resolvers = this.#flushResolvers;
-		this.#flushResolvers = [];
-		for (const resolve of resolvers) {
-			resolve();
-		}
-	}
-
-	flushOutput(): Promise<void> {
-		if (!this.#writing && this.#writeOffset >= this.#writeQueue.length) {
-			return Promise.resolve();
-		}
-		const { promise, resolve } = Promise.withResolvers<void>();
-		this.#flushResolvers.push(resolve);
-		return promise;
+		// xterm queues writes itself. Never start another write from a delayed
+		// parser callback outside the runner's display-error boundary.
+		this.#terminal.write(chunk);
 	}
 
 	setSession(session: PtySession): void {
@@ -307,8 +265,8 @@ class BashInteractiveOverlayComponent implements Component {
 	invalidate(): void {}
 
 	dispose(): void {
-		this.#terminal.dispose();
 		this.#onDispose();
+		this.#terminal.dispose();
 	}
 }
 
@@ -397,25 +355,46 @@ export async function runInteractiveBashPty(
 	const observerBatcher = createMaskedStreamBatcher({
 		settings,
 		redaction: options.observerRedaction ?? {},
-		emit: text => observer?.appendOutput(text),
+		emit: text => {
+			try {
+				observer?.appendOutput(text);
+			} catch {
+				displayFailed();
+			}
+		},
 	});
 	const processAbortController = new AbortController();
 	const forwardForegroundAbort = () => processAbortController.abort();
 	if (options.signal?.aborted) processAbortController.abort();
 	else options.signal?.addEventListener("abort", forwardForegroundAbort, { once: true });
-	let settleForeground: ((result: BashInteractiveResult) => void) | undefined;
 	let settled = false;
 	let inputAttached = true;
 	const foreground = Promise.withResolvers<BashInteractiveResult>();
 	const terminal = Promise.withResolvers<BashInteractiveResult>();
 
+	const detachView = () => {
+		inputAttached = false;
+		observer = undefined;
+	};
+	const displayFailed = () => {
+		// A focused view can still forward stdin, Escape and fold keys when
+		// rendering fails. Only host teardown or settlement detaches input.
+		observer = undefined;
+		try {
+			logger.warn("Interactive PTY overlay unavailable; continuing without the view");
+		} catch {
+			// Neither display nor diagnostics own the process result.
+		}
+	};
+	const viewFailed = () => {
+		detachView();
+		displayFailed();
+	};
 	const settle = (result: BashInteractiveResult): "resolved" | "already-settled" => {
 		if (settled) return "already-settled";
 		settled = true;
-		// Prefer ui.custom's own `done` so the overlay tears down through its normal
-		// path; fall back to the outer promise when no overlay was ever attached.
-		if (settleForeground) settleForeground(result);
-		else foreground.resolve(result);
+		detachView();
+		foreground.resolve(result);
 		return "resolved";
 	};
 
@@ -423,10 +402,16 @@ export async function runInteractiveBashPty(
 	const finalize = (run: PtyRunResult): void => {
 		if (finished) return;
 		finished = true;
-		observer?.setComplete({ exitCode: run.exitCode, cancelled: run.cancelled, timedOut: run.timedOut });
+		inputAttached = false;
+		try {
+			observer?.setComplete({ exitCode: run.exitCode, cancelled: run.cancelled, timedOut: run.timedOut });
+		} catch {
+			viewFailed();
+		}
 		void (async () => {
-			await observerBatcher.flush();
-			await observer?.flushOutput();
+			void observerBatcher.flush();
+			// The sink already owns every chunk. Rendering can stall or be disposed
+			// without another xterm write callback, even after the child has exited.
 			const summary = await sink.dump();
 			const outcome: BashInteractiveResult = {
 				exitCode: run.exitCode,
@@ -491,10 +476,7 @@ export async function runInteractiveBashPty(
 			// Stop accepting bytes synchronously at the ownership-transfer boundary.
 			// Overlay teardown may be deferred by the host, so disposal alone is not
 			// a sufficient input fence for a folded, output-only PTY.
-			inputAttached = false;
-			const outcome = settle(foldResult);
-			if (outcome === "resolved") observer = undefined;
-			return outcome;
+			return settle(foldResult);
 		},
 	});
 
@@ -503,11 +485,12 @@ export async function runInteractiveBashPty(
 	if (settled) return await foreground.promise;
 
 	try {
-		const overlayResult = await Promise.race([
-			foreground.promise,
-			ui.custom<BashInteractiveResult>(
+		// The host may close early, or never resolve even after done. It can
+		// observe the foreground outcome but cannot supply or delay that outcome.
+		void ui
+			.custom<BashInteractiveResult>(
 				(tui, uiTheme, _keybindings, done) => {
-					settleForeground = done;
+					void foreground.promise.then(result => done({ ...result })).catch(viewFailed);
 					const component = new BashInteractiveOverlayComponent(
 						options.command,
 						uiTheme,
@@ -530,25 +513,17 @@ export async function runInteractiveBashPty(
 							if (!inputAttached) return;
 							(options.onDismiss ?? (() => session.kill()))();
 						},
-						() => {},
+						detachView,
 						() => inputAttached && (options.onFoldKey?.() ?? false),
 					);
-					observer = component;
+					if (inputAttached) observer = component;
 					return component;
 				},
 				{ overlay: true },
-			),
-		]);
-		return overlayResult;
-	} catch (error) {
-		// Overlay creation or view init failed. The process is already running and
-		// owned here, so surface the failure without orphaning it: the run keeps
-		// writing to the sink and settles the foreground on its own.
-		logger.warn("Interactive PTY overlay unavailable; continuing without the view", {
-			error: error instanceof Error ? error.message : String(error),
-		});
-		observer = undefined;
-		settleForeground = undefined;
-		return await foreground.promise;
+			)
+			.then(detachView, viewFailed);
+	} catch {
+		viewFailed();
 	}
+	return await foreground.promise;
 }

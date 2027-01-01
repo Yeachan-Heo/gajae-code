@@ -20,7 +20,11 @@ function createSession(cwd: string): ToolSession {
 		hasUI: false,
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
-		settings: Settings.isolated({ "search.contextBefore": 0, "search.contextAfter": 0 }),
+		settings: Settings.isolated({
+			"search.contextBefore": 0,
+			"search.contextAfter": 0,
+			"gill.enabled": false,
+		}),
 	};
 }
 
@@ -153,14 +157,15 @@ function spillContext(overrides: Record<string, number>): {
 } {
 	const manager = SessionManager.inMemory();
 	const saved: Array<{ content: string; toolType: string }> = [];
-	vi.spyOn(manager, "saveArtifact").mockImplementation(async (content: string, toolType: string) => {
+	const publish = async (content: string, toolType: string) => {
 		saved.push({ content, toolType });
 		return `art-${saved.length}`;
-	});
+	};
+	vi.spyOn(manager, "captureArtifactPublication").mockImplementation(() => publish);
 	return {
 		saved,
 		context: {
-			settings: Settings.isolated(overrides),
+			settings: Settings.isolated({ ...overrides, "gill.enabled": false }),
 			sessionManager: createReadonlySessionManager(manager),
 		} as AgentToolContext,
 	};

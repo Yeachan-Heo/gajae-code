@@ -123,7 +123,6 @@ import {
 	formatOutputNotice,
 	formatStyledTruncationWarning,
 	gillShapedTruncationMeta,
-	hasBashArtifactFailureNotice,
 	type OutputMeta,
 	OutputMetaBuilder,
 	redactCompletionText,
@@ -330,6 +329,12 @@ function artifactFailureDiagnosticForResult(result: BashResult | BashInteractive
 	return typeof diagnostic === "string" && diagnostic.length > 0 ? diagnostic : undefined;
 }
 
+function structuredArtifactFailureNotice(result: BashResult | BashInteractiveResult): string | undefined {
+	if (artifactFailureDiagnosticForResult(result) === undefined) return undefined;
+	const notice = (result as { artifactFailureNoticeText?: unknown }).artifactFailureNoticeText;
+	return typeof notice === "string" && notice.length > 0 ? notice : undefined;
+}
+
 function artifactWriterFailureNotice(result: BashResult | BashInteractiveResult): string | undefined {
 	const diagnostic = artifactFailureDiagnosticForResult(result);
 	if (!diagnostic) return undefined;
@@ -338,10 +343,6 @@ function artifactWriterFailureNotice(result: BashResult | BashInteractiveResult)
 	}
 	const normalized = diagnostic.startsWith("failed:") ? diagnostic.slice("failed:".length).trim() : diagnostic;
 	return `Bash output artifact writer failed: ${normalized}`;
-}
-
-function hasArtifactFailureNotice(text: string, result: BashResult | BashInteractiveResult): boolean {
-	return hasBashArtifactFailureNotice(text, artifactFailureDiagnosticForResult(result));
 }
 
 function completeOutputArtifactAvailable(
@@ -394,6 +395,7 @@ function formatBashFailureMessage(
 	result: BashResult | BashInteractiveResult,
 	text: string,
 	explicitCause?: string,
+	artifactFailureNoticeInText = false,
 ): string {
 	const statusCause = failureStatusCause(result, text, explicitCause);
 	const bodyText = removeTrailingFailureCause(text, statusCause);
@@ -401,7 +403,7 @@ function formatBashFailureMessage(
 	const reference = artifactReferenceForResult(result);
 	if (reference && !artifactReferenceIsReachable(text, result)) suffixParts.push(reference);
 	const writerNotice = artifactWriterFailureNotice(result);
-	if (writerNotice && !hasArtifactFailureNotice(bodyText, result)) suffixParts.push(writerNotice);
+	if (writerNotice && !artifactFailureNoticeInText) suffixParts.push(writerNotice);
 	if (statusCause) suffixParts.push(statusCause);
 	const suffix = suffixParts.join("\n\n");
 	const separator = bodyText.length > 0 && suffix.length > 0 ? "\n\n" : "";
@@ -550,7 +552,7 @@ function formatClientTerminalAbortFailure(
 		exitCode: undefined,
 		cancelled: true,
 	};
-	return formatBashFailureMessage(result, outputText, "Command aborted");
+	return formatBashFailureMessage(result, outputText, "Command aborted", prepared.artifactSaveNotice !== undefined);
 }
 
 function formatClientTerminalReadFailure(
@@ -570,7 +572,12 @@ function formatClientTerminalReadFailure(
 		exitCode: undefined,
 		cancelled: false,
 	};
-	return formatBashFailureMessage(result, outputText, "Terminal output read failed");
+	return formatBashFailureMessage(
+		result,
+		outputText,
+		"Terminal output read failed",
+		prepared.artifactSaveNotice !== undefined,
+	);
 }
 
 function formatClientTerminalWaitFailure(
@@ -592,7 +599,12 @@ function formatClientTerminalWaitFailure(
 		exitCode: undefined,
 		cancelled: false,
 	};
-	return formatBashFailureMessage(result, outputText, "Terminal wait failed");
+	return formatBashFailureMessage(
+		result,
+		outputText,
+		"Terminal wait failed",
+		prepared.artifactSaveNotice !== undefined,
+	);
 }
 
 function formatBashNoticeReserve(notices: readonly string[] | undefined): string {
@@ -779,13 +791,20 @@ function rememberBashOutputNotice(job: AsyncJob | undefined, result: BashResult 
 	if (!artifactReferenceIsReachable(result.output, result)) rememberAsyncOutputNotice(job, reference);
 }
 
-function appendArtifactDetails(text: string, result: BashResult | BashInteractiveResult): string {
+function appendArtifactDetails(
+	text: string,
+	result: BashResult | BashInteractiveResult,
+): { text: string; failureNotice?: string } {
 	const suffixParts: string[] = [];
 	const reference = artifactReferenceForResult(result);
 	if (reference && !artifactReferenceIsReachable(text, result)) suffixParts.push(reference);
-	const writerNotice = artifactWriterFailureNotice(result);
-	if (writerNotice && !hasArtifactFailureNotice(text, result)) suffixParts.push(writerNotice);
-	return suffixParts.length > 0 ? `${text}${text.endsWith("\n") ? "" : "\n"}${suffixParts.join("\n\n")}` : text;
+	const existingFailureNotice = structuredArtifactFailureNotice(result);
+	const writerNotice = existingFailureNotice ? undefined : artifactWriterFailureNotice(result);
+	if (writerNotice) suffixParts.push(writerNotice);
+	const failureNotice = existingFailureNotice ?? writerNotice;
+	const rendered =
+		suffixParts.length > 0 ? `${text}${text.endsWith("\n") ? "" : "\n"}${suffixParts.join("\n\n")}` : text;
+	return failureNotice ? { text: rendered, failureNotice } : { text: rendered };
 }
 
 /**
@@ -1199,7 +1218,12 @@ function formatManagedAbortFailure(
 ): string {
 	if (result) {
 		const output = normalizeResultOutput(result).replace(/\[Command (?:cancelled|aborted)\]\n?/gu, "");
-		return formatBashFailureMessage(result, output || "Command aborted", "Command aborted");
+		return formatBashFailureMessage(
+			result,
+			output || "Command aborted",
+			"Command aborted",
+			structuredArtifactFailureNotice(result) !== undefined,
+		);
 	}
 	const raw = error instanceof Error ? error.message : String(error);
 	const bodyText = raw.replace(/Command cancelled(?: after \d+ seconds?)?/gu, "").trim() || latestText.trim();
@@ -1514,24 +1538,45 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		return outputText || "(no output)";
 	}
 
-	#buildResultText(result: BashResult | BashInteractiveResult, timeoutSec: number, outputText: string): string {
+	#buildResultText(
+		result: BashResult | BashInteractiveResult,
+		timeoutSec: number,
+		outputText: string,
+		artifactFailureNoticeInText = false,
+	): string {
 		const trimmedOutput = outputText.trim();
 		const renderedOutput =
 			trimmedOutput && trimmedOutput !== "(no output)" ? outputText : normalizeResultOutput(result);
 		if (result.cancelled) {
-			throw new ToolError(formatBashFailureMessage(result, renderedOutput || "Command aborted"));
+			throw new ToolError(
+				formatBashFailureMessage(
+					result,
+					renderedOutput || "Command aborted",
+					undefined,
+					artifactFailureNoticeInText,
+				),
+			);
 		}
 		if (isInteractiveResult(result) && result.timedOut) {
 			const timeoutMessage = `Command timed out after ${timeoutSec} seconds`;
 			const message = renderedOutput ? `${renderedOutput}\n\n${timeoutMessage}` : timeoutMessage;
-			throw new ToolError(formatBashFailureMessage(result, message));
+			throw new ToolError(formatBashFailureMessage(result, message, undefined, artifactFailureNoticeInText));
 		}
 		if (result.exitCode === undefined) {
-			throw new ToolError(formatBashFailureMessage(result, `${outputText}\n\nCommand failed: missing exit status`));
+			throw new ToolError(
+				formatBashFailureMessage(
+					result,
+					`${outputText}\n\nCommand failed: missing exit status`,
+					undefined,
+					artifactFailureNoticeInText,
+				),
+			);
 		}
 		if (result.exitCode !== 0) {
 			const cause = nonZeroExitCause(result);
-			throw new ToolError(formatBashFailureMessage(result, `${outputText}\n\n${cause}`));
+			throw new ToolError(
+				formatBashFailureMessage(result, `${outputText}\n\n${cause}`, undefined, artifactFailureNoticeInText),
+			);
 		}
 		return outputText;
 	}
@@ -1545,25 +1590,34 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			terminalId?: string;
 			artifactReferenceInBody?: boolean;
 			activity?: BashActivityDeclaration;
+			artifactFailureNoticeInText?: string;
 		} = {},
 	): AgentToolResult<BashToolDetails> {
 		const shortArtifactInBody = !result.truncated && result.artifactId !== undefined;
-		const baseBody =
-			options.artifactReferenceInBody || shortArtifactInBody
-				? appendArtifactDetails(this.#formatResultOutput(result), result)
-				: this.#formatResultOutput(result);
+		let baseBody: string;
+		let appendedFailureNotice: string | undefined;
+		if (options.artifactReferenceInBody || shortArtifactInBody) {
+			const appended = appendArtifactDetails(this.#formatResultOutput(result), result);
+			baseBody = appended.text;
+			appendedFailureNotice = appended.failureNotice;
+		} else {
+			baseBody = this.#formatResultOutput(result);
+		}
 		const notices = options.notices?.filter(Boolean) ?? [];
-		const preliminaryText = [baseBody, ...(notices.length > 0 ? ["", ...notices] : [])].join("\n");
-		const writerNotice = artifactWriterFailureNotice(result);
+		const existingFailureNotice =
+			appendedFailureNotice ?? structuredArtifactFailureNotice(result) ?? options.artifactFailureNoticeInText;
+		const writerNotice = existingFailureNotice ? undefined : artifactWriterFailureNotice(result);
+		let bodyFailureNotice = existingFailureNotice;
 		const body =
-			writerNotice && !hasArtifactFailureNotice(preliminaryText, result)
+			writerNotice && bodyFailureNotice === undefined
 				? `${baseBody}${baseBody.endsWith("\n") ? "" : "\n"}${writerNotice}`
 				: baseBody;
+		if (writerNotice && bodyFailureNotice === undefined) bodyFailureNotice = writerNotice;
 		const outputLines = [body];
 		if (notices.length > 0) outputLines.push("", ...notices);
 		const outputText = outputLines.join("\n");
 		const artifactFailureOwnedByBody =
-			artifactFailureDiagnosticForResult(result) !== undefined && hasArtifactFailureNotice(outputText, result);
+			artifactFailureDiagnosticForResult(result) !== undefined && bodyFailureNotice !== undefined;
 		const details: BashToolDetails = { timeoutSeconds: timeoutSec };
 		if (options.requestedTimeoutSec !== undefined && options.requestedTimeoutSec !== timeoutSec) {
 			details.requestedTimeoutSeconds = options.requestedTimeoutSec;
@@ -1596,11 +1650,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			resultBuilder.truncationFromSummary(result, {
 				direction: exhaustiveTruncation ? "head" : "tail",
 				...(shortArtifactInBody || exhaustiveTruncation ? { noticeOwner: "body" } : {}),
-				...(artifactFailureOwnedByBody ? { artifactFailureNoticeOwner: "body" } : {}),
+				...(artifactFailureOwnedByBody
+					? { artifactFailureNoticeOwner: "body" as const, artifactFailureNoticeText: bodyFailureNotice }
+					: {}),
 				...(exhaustiveTruncation ?? {}),
 			});
 		}
-		this.#buildResultText(result, timeoutSec, outputText);
+		this.#buildResultText(result, timeoutSec, outputText, bodyFailureNotice !== undefined);
 		const built = resultBuilder.done();
 		if (!gillMeta || (gillMeta.outcome !== "skipped" && gillMeta.stage !== undefined)) {
 			return built;
@@ -2680,8 +2736,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					flushTrailingLine();
 					const maskedResult = await maskBashResultForAdmission(result, this.session.settings, monitorRedaction);
 					rememberBashOutputNotice(job, maskedResult);
-					const resultText = appendArtifactDetails(maskedResult.output || "(no output)", maskedResult);
-					this.#buildResultText(maskedResult, prepared.timeoutSec, resultText);
+					const appendedDetails = appendArtifactDetails(maskedResult.output || "(no output)", maskedResult);
+					const resultText = appendedDetails.text;
+					this.#buildResultText(
+						maskedResult,
+						prepared.timeoutSec,
+						resultText,
+						appendedDetails.failureNotice !== undefined,
+					);
 					const redactedResultText = await redactBashAdmissionText(
 						this.session.settings,
 						resultText,
@@ -3487,6 +3549,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								notices: timeoutNotices,
 								terminalId: handle.terminalId,
 								activity,
+								...(prepared.artifactSaveNotice
+									? { artifactFailureNoticeInText: prepared.artifactSaveNotice }
+									: {}),
 							});
 						}
 
@@ -3954,6 +4019,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					notices: bridgeNotices,
 					terminalId: handle.terminalId,
 					activity,
+					...(prepared.artifactSaveNotice ? { artifactFailureNoticeInText: prepared.artifactSaveNotice } : {}),
 				});
 			};
 
@@ -4317,7 +4383,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							}
 							const summary = interactiveResultFromText(output);
 							const body = [output, ...(retained?.truncated ? ["(output truncated)"] : [])].join("\n");
-							return formatBashFailureMessage(summary, body, "PTY job owner was torn down.");
+							return formatBashFailureMessage(
+								summary,
+								body,
+								"PTY job owner was torn down.",
+								structuredArtifactFailureNotice(summary) !== undefined,
+							);
 						};
 						// The job's runner simply awaits the run that is ALREADY executing,
 						// so registering never re-executes the command.
@@ -4525,14 +4596,28 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			const baseCancelledText = normalizeResultOutput(maskedResult) || "Command aborted";
 			if (signal?.aborted) {
 				throw await redactBashErrorForAdmission(
-					new ToolAbortError(formatBashFailureMessage(maskedResult, baseCancelledText, "Command aborted")),
+					new ToolAbortError(
+						formatBashFailureMessage(
+							maskedResult,
+							baseCancelledText,
+							"Command aborted",
+							structuredArtifactFailureNotice(maskedResult) !== undefined,
+						),
+					),
 					this.session.settings,
 					ptyRedaction,
 				);
 			}
 			const failureText = `${baseCancelledText}${noticeSuffix}`;
 			throw await redactBashErrorForAdmission(
-				new ToolError(formatBashFailureMessage(maskedResult, failureText)),
+				new ToolError(
+					formatBashFailureMessage(
+						maskedResult,
+						failureText,
+						undefined,
+						structuredArtifactFailureNotice(maskedResult) !== undefined,
+					),
+				),
 				this.session.settings,
 				ptyRedaction,
 			);
@@ -4544,7 +4629,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			const baseText = output ? `${output}\n\n${timeoutMessage}` : timeoutMessage;
 			const failureText = `${baseText}${noticeSuffix}`;
 			throw await redactBashErrorForAdmission(
-				new ToolError(formatBashFailureMessage(maskedResult, failureText, timeoutMessage)),
+				new ToolError(
+					formatBashFailureMessage(
+						maskedResult,
+						failureText,
+						timeoutMessage,
+						structuredArtifactFailureNotice(maskedResult) !== undefined,
+					),
+				),
 				this.session.settings,
 				ptyRedaction,
 			);

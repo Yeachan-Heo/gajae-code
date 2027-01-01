@@ -99,7 +99,7 @@ test("switch commits while predecessor awaited output is formatting", async () =
 	const target = path.join(manager.getCwd(), "successor.jsonl");
 	const started = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<string>();
-	const save = vi.spyOn(manager, "saveArtifact").mockImplementation(async () => {
+	const save = vi.spyOn(manager, "captureArtifactPublication").mockImplementation(() => async () => {
 		started.resolve();
 		return release.promise;
 	});
@@ -133,7 +133,7 @@ test("queued awaited result generation appears only once delayed artifact format
 	const manager = h.session.sessionManager;
 	const started = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<string>();
-	const save = vi.spyOn(manager, "saveArtifact").mockImplementation(async () => {
+	const save = vi.spyOn(manager, "captureArtifactPublication").mockImplementation(() => async () => {
 		started.resolve();
 		return release.promise;
 	});

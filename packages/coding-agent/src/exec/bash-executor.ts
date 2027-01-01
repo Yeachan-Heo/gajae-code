@@ -481,6 +481,8 @@ export interface BashResult {
 	artifactId?: string;
 	artifactTruncatedBytes?: number;
 	artifactFailureDiagnostic?: string;
+	/** Exact generated failure notice already rendered in output by the executor. */
+	artifactFailureNoticeText?: string;
 	/** Present when Gill rank-based shaping produced this output. */
 	shaping?: GillShapingMeta;
 	/** Local-only Gill shaped/skipped decision metadata. */
@@ -1571,7 +1573,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 					}
 				: {}),
 			...(artifactFailureDiagnostic !== undefined ? { artifactFailureDiagnostic } : {}),
-			...(saveNotice ? { output: appendModelNotice(summary.output, saveNotice) } : {}),
+			...(saveNotice
+				? { output: appendModelNotice(summary.output, saveNotice), artifactFailureNoticeText: saveNotice }
+				: {}),
 			gill: finalGillDecision,
 		};
 		return maskExitResult(finalResult);

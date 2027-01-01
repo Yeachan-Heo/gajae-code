@@ -516,7 +516,7 @@ describe("SDK output artifact allocation", () => {
 			});
 			await enableColdRetirement(session);
 			const prior = jobs.register("bash", "predecessor", () => release.promise);
-			vi.spyOn(session.sessionManager, "saveArtifact").mockImplementationOnce(() => {
+			vi.spyOn(session.sessionManager, "captureArtifactPublication").mockImplementationOnce(() => async () => {
 				started.resolve();
 				return saved.promise;
 			});
@@ -524,7 +524,10 @@ describe("SDK output artifact allocation", () => {
 			await withTimeout(started.promise, 3_000, "Missing predecessor save");
 			expect(await session.fork()).toBe(true);
 			saved.resolve("12345");
-			const save = vi.spyOn(session.sessionManager, "saveArtifact");
+			const ownerManager = session.sessionManager;
+			const originalPublication = ownerManager.captureArtifactPublication();
+			const publish = vi.fn((content: string, toolType: string) => originalPublication(content, toolType));
+			const save = vi.spyOn(ownerManager, "captureArtifactPublication").mockImplementation(() => publish);
 			const output = "fresh output\n".repeat(1_200);
 			const fresh = jobs.register("bash", "successor", async () => output);
 			release.resolve("earlier output\n".repeat(1_200));
@@ -534,7 +537,7 @@ describe("SDK output artifact allocation", () => {
 			expect(results.get(prior)).toContain("earlier output");
 			expect(results.get(prior)).not.toContain("artifact://");
 			expect(save).toHaveBeenCalledTimes(1);
-			expect(save).toHaveBeenCalledWith(output, "async");
+			expect(publish).toHaveBeenCalledWith(output, "async");
 			const id = results.get(fresh)?.match(/artifact:\/\/(\d+)/)?.[1];
 			if (!id) throw new Error("Expected async artifact");
 			expect(await session.sessionManager.getArtifactManager()?.readRange(id)).toBe(output);
@@ -1056,7 +1059,7 @@ describe("SDK output artifact allocation", () => {
 			const job = jobs.getJob(id);
 			if (!job) throw new Error("Missing pending job");
 			expect(await session.fork()).toBe(true);
-			const save = vi.spyOn(session.sessionManager, "saveArtifact");
+			const save = vi.spyOn(session.sessionManager, "captureArtifactPublication");
 			const delivered = captureAsyncDelivery(session, jobs);
 			const folding = session.foldCoordinator.requestFold({
 				kind: "bash-managed",
@@ -1313,7 +1316,7 @@ describe("SDK output artifact allocation", () => {
 			const file = target.getSessionFile();
 			await target.close();
 			if (!file) throw new Error("Missing target transcript");
-			const save = vi.spyOn(sessionManager, "saveArtifact");
+			const save = vi.spyOn(sessionManager, "captureArtifactPublication");
 			const priorId = sessionManager.getSessionId();
 			let text: string | undefined;
 			SessionManagerTestHooks.eagerHydrationMaxBytesOverride = 1;
@@ -1347,7 +1350,8 @@ describe("SDK output artifact allocation", () => {
 			await interceptMcpRetirement(session, async () => {
 				expect(session.toolSessionManager).toBe(sessionManager);
 				expect(session.sessionManager).not.toBe(sessionManager);
-				const save = vi.spyOn(sessionManager, "saveArtifact");
+				const publish = vi.fn(async (_content: string, _toolType: string) => "queued-artifact");
+				vi.spyOn(sessionManager, "captureArtifactPublication").mockImplementation(() => publish);
 				const queued = Promise.withResolvers<void>();
 				const stop = jobs.onChange(() => {
 					if (session.yieldQueue.has("async-result")) queued.resolve();
@@ -1358,7 +1362,7 @@ describe("SDK output artifact allocation", () => {
 				} finally {
 					stop();
 				}
-				expect(save).toHaveBeenCalledWith(output, "async");
+				expect(publish).toHaveBeenCalledWith(output, "async");
 			});
 			expect(await session.fork()).toBe(true);
 			const batch = session.yieldQueue.drainStepBoundary();
@@ -1756,7 +1760,8 @@ describe("SDK output artifact allocation", () => {
 			expect(await session.switchSession(copy)).toBe(true);
 			expect(owner.getSessionId()).toBe(id);
 			expect(owner.getSessionFile()).toBe(copy);
-			const save = vi.spyOn(owner, "saveArtifact");
+			const publish = vi.fn(async (_content: string, _toolType: string) => "fresh-artifact");
+			vi.spyOn(owner, "captureArtifactPublication").mockImplementation(() => publish);
 			const fresh = "current transcript\n".repeat(1_000);
 			const deliveries: string[] = [];
 			const delivered = Promise.withResolvers<void>();
@@ -1770,8 +1775,8 @@ describe("SDK output artifact allocation", () => {
 			release.resolve("prior transcript\n".repeat(1_000));
 			jobs.register("bash", "fresh", async () => fresh);
 			await withTimeout(delivered.promise, 3_000, "Missing async results");
-			expect(save).toHaveBeenCalledTimes(1);
-			expect(save).toHaveBeenCalledWith(fresh, "async");
+			expect(publish).toHaveBeenCalledTimes(1);
+			expect(publish).toHaveBeenCalledWith(fresh, "async");
 			expect(deliveries.find(text => text.startsWith("prior transcript"))).not.toContain("artifact://");
 		} finally {
 			release.resolve("closing");

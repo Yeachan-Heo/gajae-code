@@ -1482,6 +1482,13 @@ export class CommandController {
 			if (this.ctx.bashComponent) {
 				const shaping = result.shaping;
 				const exhaustiveTruncation = exhaustivePageableTruncationOptions(result.gill, result.totalLines);
+				const artifactFailureNotice =
+					result.artifactFailureDiagnostic !== undefined && result.artifactFailureNoticeText !== undefined
+						? {
+								artifactFailureNoticeOwner: "body" as const,
+								artifactFailureNoticeText: result.artifactFailureNoticeText,
+							}
+						: {};
 				const meta = shaping
 					? outputMeta()
 							.shaping(shaping)
@@ -1498,6 +1505,7 @@ export class CommandController {
 							.truncationFromSummary(result, {
 								direction: exhaustiveTruncation ? "head" : "tail",
 								...(exhaustiveTruncation ?? {}),
+								...artifactFailureNotice,
 							})
 							.get();
 				this.ctx.bashComponent.setComplete(result.exitCode, result.cancelled, {
