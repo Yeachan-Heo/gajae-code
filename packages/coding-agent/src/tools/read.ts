@@ -4523,18 +4523,24 @@ export const readToolRenderer = {
 		}
 		const details = result.details;
 		const rawText = result.content?.find(c => c.type === "text")?.text ?? "";
+		const truncation = details?.meta?.truncation;
 		// Prefer structured `displayContent` from details when available so the TUI
 		// shows clean file content without parsing the formatted text.
 		// Fall back to the raw text, but strip the LLM-facing notice so it doesn't
-		// echo next to the styled warning line below.
-		const contentText = details?.displayContent?.text ?? stripOutputNotice(rawText, details?.meta);
+		// echo next to the styled warning line below, restoring any body cap
+		// notices that survived only through the wrapper notice override.
+		const strippedText = stripOutputNotice(rawText, details?.meta);
+		const contentText =
+			details?.displayContent?.text ??
+			(truncation?.wrapperBodyNotice
+				? `${strippedText ? `${strippedText}\n\n` : ""}${truncation.wrapperBodyNotice}`
+				: strippedText);
 		const imageContent = result.content?.find(c => c.type === "image");
 		const rawPath = args?.file_path || args?.path || "";
 		const filePath = shortenPath(rawPath);
 		const lang = getLanguageFromPath(splitPathAndSel(rawPath).path);
 
 		const warningLines: string[] = [];
-		const truncation = details?.meta?.truncation;
 		const fallback = details?.truncation;
 		if (details?.resolvedPath) {
 			warningLines.push(uiTheme.fg("dim", wrapBrackets(`Resolved path: ${details.resolvedPath}`, uiTheme)));

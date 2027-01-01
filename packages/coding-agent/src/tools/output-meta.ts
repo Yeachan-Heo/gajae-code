@@ -90,6 +90,8 @@ export interface TruncationMeta {
 	artifactFailureNoticeText?: string;
 	/** Body-owned cap notices that must survive wrapper truncation. */
 	bodyNotice?: string;
+	/** Missing body cap notices carried only in the wrapper notice override. */
+	wrapperBodyNotice?: string;
 	/** Next offset for pagination (head truncation only) */
 	nextOffset?: number;
 }
@@ -828,7 +830,7 @@ export function formatTruncationFooter(truncation: TruncationMeta): string | nul
 		return null;
 	}
 	const warningMeta =
-		truncation.noticeOwner === "body"
+		truncation.noticeOwner === "body" && truncation.bodyNotice === undefined
 			? {
 					...truncation,
 					artifactId: undefined,
@@ -1509,7 +1511,7 @@ async function spillLargeResultToArtifact(
 	}
 
 	const { noticeOverride: _noticeOverride, ...existingBaseMeta } = existingMeta ?? {};
-	const carried = carryBodyCapNotice(truncationMeta, existingMeta, truncated.content);
+	const carried = carryBodyCapNotice(truncationMeta, existingMeta, truncated.content, plainSecrets);
 	const newMeta: OutputMeta = {
 		...existingBaseMeta,
 		truncation: carried.truncation,
@@ -1524,27 +1526,31 @@ function carryBodyCapNotice(
 	truncation: TruncationMeta,
 	existingMeta: OutputMeta | undefined,
 	retainedContent: string,
+	plainSecrets?: readonly string[],
 ): { truncation: TruncationMeta; noticeOverride?: string } {
 	const prior = existingMeta?.truncation;
 	if (!prior?.bodyNotice) return { truncation };
+	const maskedBodyNotice = plainSecrets ? maskExcerptSecrets(prior.bodyNotice, plainSecrets) : prior.bodyNotice;
+	const missingNotices = maskedBodyNotice
+		.split("\n\n")
+		.filter(notice => notice.length > 0 && !retainedContent.includes(notice));
+	const wrapperBodyNotice = missingNotices.length > 0 ? missingNotices.join("\n\n") : undefined;
 	const carried: TruncationMeta = {
 		...truncation,
 		noticeOwner: "body",
-		bodyNotice: prior.bodyNotice,
+		bodyNotice: maskedBodyNotice,
+		...(wrapperBodyNotice !== undefined ? { wrapperBodyNotice } : {}),
 		...(prior.maxBytes !== undefined ? { maxBytes: prior.maxBytes } : {}),
 		...(prior.partialLine !== undefined ? { partialLine: prior.partialLine } : {}),
 		...(prior.elidedLines !== undefined ? { elidedLines: prior.elidedLines } : {}),
 		...(prior.elidedBytes !== undefined ? { elidedBytes: prior.elidedBytes } : {}),
 		...(prior.rangeBase !== undefined ? { rangeBase: prior.rangeBase } : {}),
 	};
-	const missingNotices = prior.bodyNotice
-		.split("\n\n")
-		.filter(notice => notice.length > 0 && !retainedContent.includes(notice));
 	const wrapperNotice = formatTruncationMetaNotice(truncation);
 	const { noticeOverride: _priorOverride, truncation: _priorTruncation, ...otherBase } = existingMeta ?? {};
 	const otherNotice = formatOutputNotice({ ...otherBase, truncation: carried });
 	const sections: string[] = [];
-	if (missingNotices.length > 0) sections.push(missingNotices.join("\n\n"));
+	if (wrapperBodyNotice !== undefined) sections.push(wrapperBodyNotice);
 	if (wrapperNotice.length > 0) sections.push(`[${wrapperNotice}]`);
 	const noticeOverride = sections.map(section => `\n\n${section}`).join("") + otherNotice;
 	return {
@@ -1830,31 +1836,60 @@ function inlineExcerpt(
 			: priorArtifactFailureDiagnostic;
 	if (artifactFailureDiagnostic !== undefined) truncationMeta.artifactFailureDiagnostic = artifactFailureDiagnostic;
 	const { noticeOverride: _noticeOverride, ...existingBaseMeta } = existingMeta ?? {};
-	const carried = carryBodyCapNotice(truncationMeta, existingMeta, truncated.content);
+	const carried = carryBodyCapNotice(truncationMeta, existingMeta, truncated.content, plainSecrets);
 	const newMeta: OutputMeta = {
 		...existingBaseMeta,
 		truncation: carried.truncation,
 		...(carried.noticeOverride !== undefined ? { noticeOverride: carried.noticeOverride } : {}),
 	};
 	const newDetails = { ...(result.details ?? {}), meta: newMeta };
-	if (existingMeta?.truncation?.bodyNotice !== undefined && cap > 0 && pass < 3) {
+	if (existingMeta?.truncation?.bodyNotice !== undefined && cap > 0) {
 		const contentBytes = newContent.reduce(
 			(total, block) => total + (block.type === "text" ? Buffer.byteLength(block.text, "utf-8") : 0),
 			0,
 		);
-		const noticeBytes = Buffer.byteLength(formatOutputNotice(newMeta), "utf-8");
+		const notice = formatOutputNotice(newMeta) ?? "";
+		const noticeBytes = Buffer.byteLength(notice, "utf-8");
 		const excess = contentBytes + noticeBytes - cap;
 		if (excess > 0) {
-			return inlineExcerpt(
-				result,
-				text,
-				settings,
-				artifactId,
-				plainSecrets,
-				failure,
-				noticeReserve + excess + 64,
-				pass + 1,
-			);
+			if (noticeBytes >= cap) {
+				newMeta.noticeOverride = truncateHeadBytes(notice, Math.floor(cap)).text;
+				for (let i = 0; i < newContent.length; i++) {
+					const block = newContent[i];
+					if (block?.type === "text") {
+						newContent[i] = { ...block, text: "" };
+						break;
+					}
+				}
+				return { ...result, content: newContent, details: newDetails };
+			}
+			if (pass < 3) {
+				return inlineExcerpt(
+					result,
+					text,
+					settings,
+					artifactId,
+					plainSecrets,
+					failure,
+					noticeReserve + excess + 64,
+					pass + 1,
+				);
+			}
+			const allowedContent = Math.max(0, Math.floor(cap - noticeBytes));
+			for (let i = 0; i < newContent.length; i++) {
+				const block = newContent[i];
+				if (block?.type === "text") {
+					const clipped =
+						allowedContent > 0
+							? truncateTailKeepingUntrustedFence(block.text, {
+									maxBytes: allowedContent,
+									maxLines: Number.MAX_SAFE_INTEGER,
+								}).content
+							: "";
+					newContent[i] = { ...block, text: clipped };
+					break;
+				}
+			}
 		}
 	}
 	return { ...result, content: newContent, details: newDetails };

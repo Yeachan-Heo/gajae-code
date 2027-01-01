@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -7,7 +7,11 @@ import { Settings } from "@gajae-code/coding-agent/config/settings";
 import type { ClientBridge } from "@gajae-code/coding-agent/session/client-bridge";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
-import { wrapToolWithMetaNotice } from "@gajae-code/coding-agent/tools/output-meta";
+import {
+	formatTruncationFooter,
+	stripOutputNotice,
+	wrapToolWithMetaNotice,
+} from "@gajae-code/coding-agent/tools/output-meta";
 import type { ReadToolDetails } from "@gajae-code/coding-agent/tools/read";
 import { ReadTool } from "@gajae-code/coding-agent/tools/read";
 
@@ -536,6 +540,87 @@ describe("read tool multi-range selector", () => {
 		expect(text).toContain(`Some lines truncated to ${maxColumn} chars`);
 		expect(text.match(/\[Range 1-200 capped:/g)?.length).toBe(1);
 		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(12 * 1024);
+	});
+
+	it("masks secrets in carried multi-range cap notices", async () => {
+		const secret = "multi-range-cap-secret-canary";
+		await fs.mkdir(path.join(tmpDir, ".gjc"), { recursive: true });
+		await fs.writeFile(path.join(tmpDir, ".gjc", "secrets.yml"), `- type: plain\n  content: "${secret}"\n`);
+		const filePath = path.join(tmpDir, `${secret}-target.txt`);
+		await fs.writeFile(filePath, makeNumberedContent(3003));
+		const settings = Settings.isolated({
+			"secrets.enabled": true,
+			"tools.maxInlineResultBytes": 1,
+			"read.summarize.enabled": false,
+		});
+		const cwdSpy = vi.spyOn(settings, "getCwd").mockReturnValue(tmpDir);
+		const agentSpy = vi.spyOn(settings, "getAgentDir").mockReturnValue(path.join(tmpDir, "agent"));
+		const session = createSession(tmpDir);
+		session.settings = settings;
+		try {
+			const result = await wrapToolWithMetaNotice(new ReadTool(session)).execute(
+				"secret-cap",
+				{ path: `${filePath}:1-3001,3003-3003`, truncation: "head" },
+				undefined,
+				undefined,
+				createContext(settings, tmpDir),
+			);
+			const text = textOutput(result);
+			expect(text).not.toContain(secret);
+			expect(result.details?.meta?.truncation?.bodyNotice).not.toContain(secret);
+			expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(1024);
+		} finally {
+			cwdSpy.mockRestore();
+			agentSpy.mockRestore();
+		}
+	});
+
+	it("bounds oversized carried cap notices to the inline byte cap", async () => {
+		const filePath = path.join(tmpDir, "notice-cap.txt");
+		await fs.writeFile(filePath, makeNumberedContent(36023));
+		const settings = Settings.isolated({
+			"tools.maxInlineResultBytes": 1,
+			"read.summarize.enabled": false,
+		});
+		const session = createSession(tmpDir);
+		session.settings = settings;
+		const ranges = Array.from({ length: 12 }, (_, index) => `${1 + 3002 * index}-${3001 + 3002 * index}`);
+		const result = await wrapToolWithMetaNotice(new ReadTool(session)).execute(
+			"notice-cap",
+			{ path: `${filePath}:${ranges.join(",")}`, truncation: "head" },
+			undefined,
+			undefined,
+			createContext(settings, tmpDir),
+		);
+		const text = textOutput(result);
+		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(1024);
+		const truncation = result.details?.meta?.truncation;
+		expect(truncation).toBeDefined();
+		if (truncation) {
+			expect(Buffer.byteLength(formatTruncationFooter(truncation) ?? "", "utf-8")).toBeLessThan(1024);
+		}
+	});
+
+	it("keeps carried cap notices and artifact links available for TUI rendering", async () => {
+		const filePath = path.join(tmpDir, "tui-retained.txt");
+		await fs.writeFile(filePath, makeNumberedContent(9000));
+		const session = createSession(tmpDir);
+		const result = await wrapToolWithMetaNotice(new ReadTool(session)).execute(
+			"tui-retained",
+			{ path: `${filePath}:1-4000,5000-9000`, truncation: "head" },
+			undefined,
+			undefined,
+			createContext(session.settings, tmpDir),
+		);
+		const text = textOutput(result);
+		const meta = result.details?.meta;
+		const truncation = meta?.truncation;
+		expect(truncation?.wrapperBodyNotice).toContain("omitted source lines 3001-4000");
+		const stripped = stripOutputNotice(text, meta);
+		expect(stripped).toContain("[Range 5000-9000 capped:");
+		expect(stripped).not.toContain("[Range 1-4000 capped:");
+		expect(`${stripped}\n\n${truncation?.wrapperBodyNotice}`).toContain("[Range 1-4000 capped:");
+		expect(truncation ? formatTruncationFooter(truncation) : undefined).toContain("artifact://");
 	});
 
 	it("preserves body-owned partial-line cap metadata through output-meta wrapping", async () => {
