@@ -367,12 +367,20 @@ describe("EvalTool path-only artifact saves", () => {
 		}
 	});
 
-	it("does not retry a stalled path-only eval reservation through wrapper spill", async () => {
-		for (const overrides of [
-			{ "tools.artifactSpillThreshold": 10 },
-			{ "tools.artifactSpillThreshold": 10, "tools.maxInlineResultBytes": 0 },
-		]) {
-			const settings = Settings.isolated(overrides);
+	it("does not retry a stalled path-only eval reservation through wrapper or pre-admission spill", async () => {
+		const cases = [
+			{ overrides: { "tools.artifactSpillThreshold": 10 }, outputBytes: 11 * 1024 },
+			{
+				overrides: { "tools.artifactSpillThreshold": 10, "tools.maxInlineResultBytes": 0 },
+				outputBytes: 11 * 1024,
+			},
+			{
+				overrides: { "tools.artifactSpillThreshold": 50, "tools.maxInlineResultBytes": 0 },
+				outputBytes: 40 * 1024,
+			},
+		];
+		for (const entry of cases) {
+			const settings = Settings.isolated(entry.overrides);
 			const manager = SessionManager.inMemory();
 			const saved: Array<{ content: string; toolType: string }> = [];
 			vi.spyOn(manager, "captureArtifactPublication").mockImplementation(() => async (content, toolType) => {
@@ -383,7 +391,7 @@ describe("EvalTool path-only artifact saves", () => {
 			const allocateOutputArtifact = vi.fn(() => stalled.promise);
 			vi.spyOn(evalIndex.jsBackend, "execute").mockResolvedValue({
 				...mockResult,
-				output: "w".repeat(11 * 1024),
+				output: "w".repeat(entry.outputBytes),
 			});
 			const session = artifactSession(allocateOutputArtifact, settings);
 			const context = {
@@ -399,6 +407,7 @@ describe("EvalTool path-only artifact saves", () => {
 				expect(text).toContain(
 					"Artifact storage failed: save timed out after 1000ms; no artifact reference is available",
 				);
+				expect(text).not.toContain("Showing");
 				expect(text).not.toContain("artifact://");
 				expect(result.details?.meta?.truncation?.artifactFailureDiagnostic).toBe(
 					"save timed out after 1000ms; no artifact reference is available",

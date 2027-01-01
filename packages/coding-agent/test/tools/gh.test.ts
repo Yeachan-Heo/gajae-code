@@ -1716,12 +1716,37 @@ describe("github tool", () => {
 			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 			expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
 			expect(text).toContain("Artifact storage failed: no artifact reference is available");
-			expect(text).toMatch(/Full failed-job logs omitted from inline output: \d+ lines? \(.+\) across \d+ jobs?\./);
+			expect(text).toContain("Full failed-job logs omitted from inline output: 1 line (6B) across 1 job.");
 			expect(text).not.toContain("artifact://");
 			expect(text).not.toContain("/private/session");
 			expect(JSON.stringify(result)).not.toContain("/private/session");
 			expect(result.details?.artifactId).toBeUndefined();
 			expect(await fs.readdir(artifactsDir)).toEqual([]);
+		} finally {
+			await safeRm(artifactsDir, { recursive: true, force: true });
+		}
+	});
+
+	it("omits the omission detail when the requested tail already contains the full failed-job logs", async () => {
+		const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "gh-run-watch-full-tail-"));
+		stubRunWatchFailure();
+		const allocateOutputArtifact = vi.fn(async () => {
+			throw new Error("/private/session artifact://bogus");
+		});
+		const session = {
+			...createSession("/tmp/test", Settings.isolated({ "github.enabled": true }), artifactsDir),
+			allocateOutputArtifact,
+		} as ToolSession;
+		try {
+			const result = await new GithubTool(session).execute("run-watch-full-tail", {
+				op: "run_watch",
+				run: "https://github.com/owner/repo/actions/runs/77",
+				tail: 5,
+			});
+			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+			expect(text).toContain("Artifact storage failed: no artifact reference is available");
+			expect(text).not.toContain("Full failed-job logs omitted");
+			expect(text).not.toContain("artifact://");
 		} finally {
 			await safeRm(artifactsDir, { recursive: true, force: true });
 		}

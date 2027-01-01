@@ -3,7 +3,6 @@ import type { ImageContent } from "@gajae-code/ai/core";
 import type { Component } from "@gajae-code/tui";
 import { Markdown, Text } from "@gajae-code/tui";
 import * as z from "zod/v4";
-import { getDefault } from "../config/settings";
 import { jsBackend, pythonBackend } from "../eval";
 import type { ExecutorBackend } from "../eval/backend";
 import type { EvalCellResult, EvalDisplayOutput, EvalLanguage, EvalStatusEvent, EvalToolDetails } from "../eval/types";
@@ -26,7 +25,6 @@ import { captureToolArtifactOwner } from "./artifact-owner";
 import { publishExplicitArtifactText } from "./fetch";
 import {
 	formatStyledTruncationWarning,
-	resolveArtifactSpillThreshold,
 	resolveOutputMaxColumns,
 	resolveOutputSinkHeadBytes,
 	stripOutputNotice,
@@ -329,10 +327,6 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		let outputSink: OutputSink | undefined;
 		let outputSummary: OutputSummary | undefined;
 		let reservationFailure: string | undefined;
-		const maxInlineResultBytes = Math.floor(
-			(settings.get("tools.maxInlineResultBytes") ?? getDefault("tools.maxInlineResultBytes")) * 1024,
-		);
-		const artifactSpillThreshold = resolveArtifactSpillThreshold(settings);
 		let outputDumped = false;
 		const finalizeOutput = async (): Promise<OutputSummary | undefined> => {
 			if (outputDumped || !outputSink) return outputSummary;
@@ -341,7 +335,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			return outputSummary;
 		};
 
-		const summarizeFinalResult = async (combinedOutput: string, outputText: string): Promise<OutputSummary> => {
+		const summarizeFinalResult = async (combinedOutput: string): Promise<OutputSummary> => {
 			const rawSummary = (await finalizeOutput()) ?? {
 				output: "",
 				truncated: false,
@@ -354,15 +348,8 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			const outputBytes = Buffer.byteLength(combinedOutput, "utf-8");
 			const missingLines = Math.max(0, rawSummary.totalLines - rawSummary.outputLines);
 			const missingBytes = Math.max(0, rawSummary.totalBytes - rawSummary.outputBytes);
-			const finalOutputBytes = Buffer.byteLength(outputText, "utf-8");
-			const wrapperMaySave =
-				(artifactSpillThreshold > 0 && finalOutputBytes > artifactSpillThreshold) ||
-				(maxInlineResultBytes > 0 && finalOutputBytes > maxInlineResultBytes);
 			const failureDiagnostic =
-				reservationFailure &&
-				!rawSummary.artifactId &&
-				!rawSummary.artifactFailureDiagnostic &&
-				(rawSummary.truncated || wrapperMaySave)
+				reservationFailure && !rawSummary.artifactId && !rawSummary.artifactFailureDiagnostic
 					? reservationFailure
 					: rawSummary.artifactFailureDiagnostic;
 			return {
@@ -378,6 +365,31 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			};
 		};
 
+		const buildEvalResult = (
+			outputText: string,
+			images: ImageContent[],
+			summaryForMeta: OutputSummary,
+			details: EvalToolDetails,
+		): AgentToolResult<EvalToolDetails | undefined> => {
+			const failureNotice =
+				summaryForMeta.artifactFailureDiagnostic && !summaryForMeta.truncated
+					? `Artifact storage failed: ${summaryForMeta.artifactFailureDiagnostic}`
+					: undefined;
+			const text = failureNotice ? `${outputText}\n\n${failureNotice}` : outputText;
+			return toolResult(details)
+				.content([{ type: "text", text }, ...images])
+				.truncationFromSummary(summaryForMeta, {
+					direction: "tail",
+					...(failureNotice
+						? {
+								artifactFailureNoticeOwner: "body" as const,
+								artifactFailureNoticeText: failureNotice,
+								noticeOwner: "body" as const,
+							}
+						: {}),
+				})
+				.done();
+		};
 		const assertActive = (): void => {
 			throwIfAborted(sessionAbortController.signal);
 			session.assertEvalExecutionAllowed?.();
@@ -616,7 +628,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 								? `${combinedOutput}\n\nCell ${i + 1} aborted: ${errorMsg}`
 								: combinedOutput || errorMsg;
 
-						const summaryForMeta = await summarizeFinalResult(combinedOutput, outputText);
+						const summaryForMeta = await summarizeFinalResult(combinedOutput);
 						const details: EvalToolDetails = {
 							language: languages[0],
 							languages,
@@ -627,10 +639,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 						};
 						if (notice) details.notice = notice;
 
-						return toolResult(details)
-							.content([{ type: "text", text: outputText }, ...images])
-							.truncationFromSummary(summaryForMeta, { direction: "tail" })
-							.done();
+						return buildEvalResult(outputText, images, summaryForMeta, details);
 					}
 
 					if (result.exitCode !== 0 && result.exitCode !== undefined) {
@@ -644,7 +653,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 									? `${combinedOutput}\n\nCommand exited with code ${result.exitCode}`
 									: `Command exited with code ${result.exitCode}`;
 
-						const summaryForMeta = await summarizeFinalResult(combinedOutput, outputText);
+						const summaryForMeta = await summarizeFinalResult(combinedOutput);
 						const details: EvalToolDetails = {
 							language: languages[0],
 							languages,
@@ -655,10 +664,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 						};
 						if (notice) details.notice = notice;
 
-						return toolResult(details)
-							.content([{ type: "text", text: outputText }, ...images])
-							.truncationFromSummary(summaryForMeta, { direction: "tail" })
-							.done();
+						return buildEvalResult(outputText, images, summaryForMeta, details);
 					}
 
 					cellResult.status = "complete";
@@ -672,7 +678,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					(hasImages
 						? `(displayed ${images.length} image${images.length === 1 ? "" : "s"}; no text output)`
 						: "(no output)");
-				const summaryForMeta = await summarizeFinalResult(combinedOutput, outputText);
+				const summaryForMeta = await summarizeFinalResult(combinedOutput);
 
 				const details: EvalToolDetails = {
 					language: languages[0],
@@ -683,10 +689,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				};
 				if (notice) details.notice = notice;
 
-				return toolResult(details)
-					.content([{ type: "text", text: outputText }, ...images])
-					.truncationFromSummary(summaryForMeta, { direction: "tail" })
-					.done();
+				return buildEvalResult(outputText, images, summaryForMeta, details);
 			} finally {
 				if (!outputDumped) {
 					try {

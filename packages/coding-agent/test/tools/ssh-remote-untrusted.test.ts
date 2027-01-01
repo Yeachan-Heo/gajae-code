@@ -799,13 +799,32 @@ describe("ssh remote output trust boundary", () => {
 		expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
 	});
 
-	it("does not retry a failed path-only SSH reservation through wrapper spill", async () => {
-		const remote = exactWrappedRemote(11 * 1024);
-		for (const overrides of [
-			{ "tools.artifactHeadBytes": 0, "tools.artifactSpillThreshold": 10 },
-			{ "tools.artifactHeadBytes": 0, "tools.artifactSpillThreshold": 10, "tools.maxInlineResultBytes": 0 },
-		]) {
-			const settings = Settings.isolated(overrides);
+	it("does not retry a failed path-only SSH reservation through wrapper or pre-admission spill", async () => {
+		const cases = [
+			{
+				overrides: { "tools.artifactHeadBytes": 0, "tools.artifactSpillThreshold": 10 },
+				targetBytes: 11 * 1024,
+			},
+			{
+				overrides: {
+					"tools.artifactHeadBytes": 0,
+					"tools.artifactSpillThreshold": 10,
+					"tools.maxInlineResultBytes": 0,
+				},
+				targetBytes: 11 * 1024,
+			},
+			{
+				overrides: {
+					"tools.artifactHeadBytes": 0,
+					"tools.artifactSpillThreshold": 50,
+					"tools.maxInlineResultBytes": 0,
+				},
+				targetBytes: 40 * 1024,
+			},
+		];
+		for (const entry of cases) {
+			const remote = exactWrappedRemote(entry.targetBytes);
+			const settings = Settings.isolated(entry.overrides);
 			const manager = SessionManager.inMemory();
 			const saved: Array<{ content: string; toolType: string }> = [];
 			vi.spyOn(manager, "captureArtifactPublication").mockImplementation(() => async (content, toolType) => {
@@ -837,9 +856,11 @@ describe("ssh remote output trust boundary", () => {
 			expect(runs).toBe(1);
 			expect(saved).toHaveLength(0);
 			expect(text).toContain("SSH output artifact storage failed: no artifact reference is available");
+			expect(text).not.toContain("Showing");
 			expect(text).not.toContain("artifact://");
 			expect(text).not.toContain("/private/session");
 			expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
+			expect(result.details?.meta?.truncation?.artifactFailureDiagnostic).toBe("no artifact reference is available");
 		}
 	});
 
