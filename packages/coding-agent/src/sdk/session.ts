@@ -61,9 +61,15 @@ import {
 	providerSupportsAppendOnlyAuto,
 	resolveAppendOnlyMode,
 } from "../append-only-mode";
-import { type AsyncJob, AsyncJobManager, isBackgroundJobSupportEnabled, jobElapsedMs } from "../async";
+import {
+	type AsyncJob,
+	AsyncJobManager,
+	attachTaskOwnerTranscript,
+	isBackgroundJobSupportEnabled,
+	jobElapsedMs,
+} from "../async";
 import { asyncJobEndpointId as deriveAsyncJobEndpointId } from "../async/endpoint-id";
-import { formatAsyncResultForFollowUp } from "../async/result-formatting";
+import { prepareAsyncDeliveryText } from "../async/result-formatting";
 import { resolveBrowserBackend } from "../browser-backend";
 import { loadCapability, reset as resetCapabilities } from "../capability";
 import { type Rule, ruleCapability, setActiveRules } from "../capability/rule";
@@ -387,6 +393,8 @@ type AsyncResultEntry = {
 	jobId: string;
 	generation: string;
 	result: string;
+	/** The queue may be held across a fork after storage succeeded. */
+	preview?: string;
 	job: AsyncJob | undefined;
 	durationMs: number | undefined;
 	/** Exact owned-completion origin when the job is registered left-running work of a terminal turn. */
@@ -2288,7 +2296,7 @@ async function createRegisteredSession(
 		// capturing the launch root. Before the manager exists the launch cwd is the
 		// only truth available, and it is also the manager's initial cwd.
 		let liveSessionManager: SessionManager | undefined;
-		const getLiveCwd = (): string => liveSessionManager?.getCwd() ?? cwd;
+		const getLiveCwd = (): string => (session?.toolSessionManager ?? liveSessionManager)?.getCwd() ?? cwd;
 		const runtimeServices = createOptionalRuntimeServices(settings, options.runtimeServices, { cwd: getLiveCwd });
 		modelRegistry.applyConfiguredModelBindings(settings);
 		logger.time("initializeWithSettings", initializeWithSettings, settings);
@@ -3659,6 +3667,23 @@ async function createRegisteredSession(
 		let liveWorkspaceTree: WorkspaceTree | undefined = resolvedWorkspaceTree;
 		const discoveredContextFileWarnings = contextFilesResult.warnings;
 
+		// Tools outlive a cold fork. Capture the committed owner per operation, not at SDK startup.
+		const getToolSessionManager = () => session?.toolSessionManager ?? sessionManager;
+		const getArtifactOwnerToken = () => getToolSessionManager().getArtifactOwnerToken();
+		const captureArtifactOwner = () => {
+			// In-place adoption can precede MCP retirement and endpoint rotation.
+			const manager = getToolSessionManager();
+			if (manager.requiresMoveRecovery() || manager.hasStagedTranscriptAdoption()) return () => false;
+			const token = manager.getArtifactOwnerToken();
+			const id = manager.getSessionId();
+			const generation = manager.getSessionIdentityGeneration();
+			return () =>
+				getToolSessionManager() === manager &&
+				!manager.hasStagedTranscriptAdoption() &&
+				manager.getArtifactOwnerToken() === token &&
+				manager.getSessionId() === id &&
+				manager.getSessionIdentityGeneration() === generation;
+		};
 		const backgroundJobsEnabled = isBackgroundJobSupportEnabled(settings);
 		const asyncMaxJobs = Math.min(100, Math.max(1, settings.get("async.maxJobs") ?? 100));
 		// Only top-level sessions own an AsyncJobManager. Subagents reach the
@@ -3669,6 +3694,11 @@ async function createRegisteredSession(
 			backgroundJobsEnabled && !options.parentTaskPrefix
 				? new AsyncJobManager({
 						maxRunningJobs: asyncMaxJobs,
+						captureArtifactOwner,
+						captureTaskOwnerTranscript: () => {
+							const manager = getToolSessionManager();
+							return manager.isManagedDestination() ? undefined : (manager.getSessionFile() ?? undefined);
+						},
 						onJobComplete: async (jobId, result, job) => {
 							if (!session) return;
 							// Mandated boundary comment (corrected turn semantics):
@@ -3718,8 +3748,12 @@ async function createRegisteredSession(
 								if (job) asyncJobManager?.retainParkedDelivery(job, result);
 								return;
 							}
-							const formattedResult = await formatAsyncResultForFollowUp(
-								sessionManager,
+							// An unowned job may survive a fork. Keep its ordinary preview, but
+							// never write it into the successor or attach a predecessor reference.
+							const deliveryText = await prepareAsyncDeliveryText(
+								getToolSessionManager(),
+								asyncJobManager,
+								job,
 								result,
 								!deniedOwnedDelivery,
 							);
@@ -3731,10 +3765,8 @@ async function createRegisteredSession(
 								return;
 							// A folded job's result must arrive with its receipt so the wake turn
 							// completes the original task rather than merely reporting output.
-							const deliveredResult =
-								foldDisposition.kind === "receipt"
-									? `${formattedResult}\n\n${describeFoldReceipt(foldDisposition.receipt)}`
-									: formattedResult;
+							const suffix =
+								foldDisposition.kind === "receipt" ? `\n\n${describeFoldReceipt(foldDisposition.receipt)}` : "";
 							// Exactly one transcript notice per completion: a retried delivery
 							// reuses the same job object, so the claim guards against repeats.
 							if (
@@ -3753,7 +3785,7 @@ async function createRegisteredSession(
 							session.yieldQueue.enqueue<AsyncResultEntry>("async-result", {
 								jobId,
 								generation: job?.generation ?? "",
-								result: deliveredResult,
+								...deliveryText(suffix),
 								job,
 								durationMs,
 								...(foldDisposition.kind === "receipt" ? { foldReceipt: true } : {}),
@@ -4097,14 +4129,14 @@ async function createRegisteredSession(
 			}
 		};
 
-		const getArtifactsDir = () => sessionManager.getArtifactsDir();
+		const getArtifactsDir = () => getToolSessionManager().getArtifactsDir();
 		const getLocalProtocolOptions = (): LocalProtocolOptions =>
 			options.localProtocolOptions ?? {
 				getAgentDir: () => session?.getSessionAgentDir() ?? options.agentDir ?? settings.getAgentDir(),
 				getArtifactsDir,
-				isManagedDestination: () => sessionManager.isManagedDestination(),
-				getManagedLegacyLocalMigrationSource: () => sessionManager.getManagedLegacyLocalMigrationSource(),
-				getSessionId: () => sessionManager.getSessionId(),
+				isManagedDestination: () => getToolSessionManager().isManagedDestination(),
+				getManagedLegacyLocalMigrationSource: () => getToolSessionManager().getManagedLegacyLocalMigrationSource(),
+				getSessionId: () => getToolSessionManager().getSessionId(),
 				getCredentialSessionId: () => credentialSessionId,
 			};
 
@@ -4168,13 +4200,13 @@ async function createRegisteredSession(
 				: undefined;
 		const toolSession: ToolSession = {
 			get cwd() {
-				return sessionManager.getCwd();
+				return getLiveCwd();
 			},
 			get filesystemRoot() {
-				return sessionManager.isFilesystemConfined() ? sessionManager.getCwd() : undefined;
+				return getToolSessionManager().isFilesystemConfined() ? getLiveCwd() : undefined;
 			},
 			get confineNetworkMode() {
-				return sessionManager.isFilesystemConfined() ? (options.confineNetwork ?? "none") : undefined;
+				return getToolSessionManager().isFilesystemConfined() ? (options.confineNetwork ?? "none") : undefined;
 			},
 			hasUI: options.hasUI ?? false,
 			profileAuthority,
@@ -4251,7 +4283,8 @@ async function createRegisteredSession(
 										"Cannot rescope a session with caller-owned MCP authority; recreate the session at the target cwd.",
 									);
 								}
-								return sessionManager.runExclusiveCwdMoveTransition(async () => {
+								const moveManager = getToolSessionManager();
+								return moveManager.runExclusiveCwdMoveTransition(async () => {
 									if (moveConsumed) {
 										throw new Error(
 											"This session has already been rescoped; only one agent-invoked move is allowed per session.",
@@ -4262,7 +4295,7 @@ async function createRegisteredSession(
 											"A workflow skill is active in this session; finish or exit it before rescoping.",
 										);
 									}
-									const from = sessionManager.getCwd();
+									const from = moveManager.getCwd();
 									const sourceHandle = await SessionManager.openNoFollowDirectory(from);
 									const sourceOpened = await sourceHandle.stat({ bigint: true });
 									if (!sourceOpened.isDirectory()) {
@@ -4364,7 +4397,7 @@ async function createRegisteredSession(
 										// `process.cwd() === from`: sibling sessions launched at the same
 										// root both satisfy that, so acting on it would chdir the process
 										// and clear process-global caches underneath the sibling.
-										const ownsProcessCwd = SessionManager.isProcessCwdOwner(sessionManager);
+										const ownsProcessCwd = SessionManager.isProcessCwdOwner(moveManager);
 										const restoreLaunchRoot = async (failure: unknown): Promise<never> => {
 											const restoreErrors: Error[] = [];
 											if (ownsProcessCwd) {
@@ -4445,18 +4478,23 @@ async function createRegisteredSession(
 												await restoreLaunchRoot(rescopeFailure);
 											}
 											try {
-												await sessionManager.flush();
+												await moveManager.flush();
 												// Commit last: `moveTo` re-validates the pinned identity through
 												// the still-open handle at the state-changing boundary.
-												await sessionManager.moveTo(canonicalTarget, {
+												await moveManager.moveTo(canonicalTarget, {
 													expectedIdentity,
 													targetHandle,
 													expectedSourceIdentity: { dev: sourceOpened.dev, ino: sourceOpened.ino },
 													sourceHandle,
 												});
 											} catch (error) {
-												const committedCwd = sessionManager.getCwd();
+												const committedCwd = moveManager.getCwd();
 												const stayedAtLaunchRoot = path.resolve(committedCwd) === path.resolve(from);
+												if (moveManager.requiresMoveRecovery()) {
+													moveConsumed = true;
+													await restoreLaunchRoot(error);
+													throw error;
+												}
 												if (stayedAtLaunchRoot) await restoreLaunchRoot(error);
 												// SessionManager can publish the durable move before a later metadata
 												// write fails. Treat that state as committed rather than reporting a
@@ -4480,7 +4518,7 @@ async function createRegisteredSession(
 											// Cwd-derived read-only state the prompt and subagents consume.
 											// Best-effort by design: the move is committed, and a failed
 											// re-discovery must not present a committed move as a failure.
-											await applyRescopedReadState(sessionManager.getCwd());
+											await applyRescopedReadState(moveManager.getCwd());
 											try {
 												await session?.refreshSshTool({ activateIfAvailable: true });
 											} catch (error) {
@@ -4488,10 +4526,10 @@ async function createRegisteredSession(
 												// on its next activation attempt.
 												logger.warn("Committed session rescope could not refresh the SSH tool", {
 													error: safeErrorForLog(error),
-													cwd: sessionManager.getCwd(),
+													cwd: moveManager.getCwd(),
 												});
 											}
-											return { from, to: sessionManager.getCwd() };
+											return { from, to: moveManager.getCwd() };
 										} finally {
 											await targetHandle.close().catch(() => {});
 										}
@@ -4503,8 +4541,8 @@ async function createRegisteredSession(
 						})(),
 					}
 				: {}),
-			getSessionFile: () => sessionManager.getSessionFile() ?? null,
-			getHostSessionStorage: () => sessionManager.getHostSessionStorage(),
+			getSessionFile: () => getToolSessionManager().getSessionFile() ?? null,
+			getHostSessionStorage: () => getToolSessionManager().getHostSessionStorage(),
 			getSessionAgentDir: () => session?.getSessionAgentDir() ?? options.agentDir ?? settings.getAgentDir(),
 			getEvalKernelOwnerId: () => evalKernelOwnerId,
 			assertEvalExecutionAllowed: () => {
@@ -4534,8 +4572,41 @@ async function createRegisteredSession(
 				else signal.addEventListener("abort", () => resolve(), { once: true });
 				return promise;
 			},
-			getSessionId: () => (session?.sessionManager ?? sessionManager).getSessionId(),
-			getSessionIdentityGeneration: () => (session?.sessionManager ?? sessionManager).getSessionIdentityGeneration(),
+			getSessionId: () => getToolSessionManager().getSessionId(),
+			getSessionIdentityGeneration: () => getToolSessionManager().getSessionIdentityGeneration(),
+			getCwdGeneration: () => getToolSessionManager().getCwdGeneration(),
+			getArtifactOwnerToken,
+			captureInheritedArtifactOwner: asyncJobManagerOwned
+				? undefined
+				: () => {
+						const current = captureArtifactOwner();
+						const producer = getToolSessionManager();
+						const ownerTranscriptFile = producer.isManagedDestination()
+							? undefined
+							: (producer.getSessionFile() ?? undefined);
+						const predicate = (receiver?: SessionManager | symbol) => {
+							if (!current()) return false;
+							if (typeof receiver === "symbol") return receiver === producer.getArtifactOwnerToken();
+							if (!receiver || receiver === producer) return true;
+							// A shared job endpoint alone cannot make a child's artifact IDs
+							// resolvable by the session that receives ordinary completions.
+							const store = producer.getArtifactManager();
+							return store !== null && receiver.isArtifactManagerAuthorized(store);
+						};
+						return attachTaskOwnerTranscript(predicate, ownerTranscriptFile);
+					},
+			captureTaskArtifactOwner: asyncJobManager
+				? () => {
+						const owner = getToolSessionManager();
+						const path = owner.isManagedDestination() ? undefined : owner.getSessionFile();
+						const current = asyncJobManagerOwned
+							? asyncJobManager!.captureTaskArtifactOwner()
+							: captureArtifactOwner();
+						// Explicit paths cannot follow a relocation that completed during admission.
+						// A child borrowing the manager keeps its own owner/path fence.
+						return () => current() && (!path || owner.getSessionFile() === path);
+					}
+				: undefined,
 			// Subagents inherit the parent's manager; its registered endpoint is
 			// authoritative for owned-registration keying and endpoint-first
 			// manager lookup (the child's own id is never registered), so tools
@@ -4551,7 +4622,7 @@ async function createRegisteredSession(
 
 			getCredentialSessionId: () => session?.credentialSessionId ?? credentialSessionId,
 			getMcpManager: () => mcpManager ?? parentMcpManager,
-			isManagedSessionDestination: () => sessionManager.isManagedDestination(),
+			isManagedSessionDestination: () => getToolSessionManager().isManagedDestination(),
 			getActiveSkillState: () => session?.getActiveSkillState(),
 			getActiveSkillPhase: () => session?.getActiveSkillPhase(),
 			getDeepInterviewAskStage: () => session?.getDeepInterviewAskStage(),
@@ -4634,18 +4705,18 @@ async function createRegisteredSession(
 			peekQueueInvoker: () => session.peekQueueInvoker(),
 			peekStandingResolveHandler: () => session.peekStandingResolveHandler(),
 			setStandingResolveHandler: handler => session.setStandingResolveHandler(handler),
-			allocateOutputArtifact: toolType => sessionManager.allocateArtifactPath(toolType),
+			allocateOutputArtifact: toolType => getToolSessionManager().allocateArtifactPath(toolType),
 			captureArtifactPublication: () => {
-				const capability = sessionArtifactCapability(sessionManager);
+				const capability = sessionArtifactCapability(getToolSessionManager());
 				if (!capability) throw new Error("Session artifact publication authority is unavailable.");
 				return capability.captureArtifactPublication();
 			},
-			getArtifactManager: () => sessionManager.getArtifactManager(),
-			getSnapshotArtifactsDir: () => sessionManager.getSnapshotArtifactsDir(),
-			isArtifactManagerAuthorized: manager => sessionManager.isArtifactManagerAuthorized(manager),
-			adoptArtifactManager: manager => sessionManager.adoptArtifactManager(manager),
-			releaseArtifactManager: manager => sessionManager.releaseArtifactManager(manager),
-			ensureArtifactManager: () => sessionManager.ensureArtifactManager(),
+			getArtifactManager: () => getToolSessionManager().getArtifactManager(),
+			getSnapshotArtifactsDir: () => getToolSessionManager().getSnapshotArtifactsDir(),
+			isArtifactManagerAuthorized: manager => getToolSessionManager().isArtifactManagerAuthorized(manager),
+			adoptArtifactManager: manager => getToolSessionManager().adoptArtifactManager(manager),
+			releaseArtifactManager: manager => getToolSessionManager().releaseArtifactManager(manager),
+			ensureArtifactManager: () => getToolSessionManager().ensureArtifactManager(),
 			registerSessionCleanup: cleanup => {
 				if (!session) throw new Error("Cannot register session cleanup before session initialization completes");
 				return session.registerToolSessionTransitionCleanup(cleanup);
@@ -4719,13 +4790,15 @@ async function createRegisteredSession(
 		(toolSession as ToolSession & { getActiveModelProfile?: () => string | undefined }).getActiveModelProfile = () =>
 			session?.getActiveModelProfile();
 		toolSession.getAuthorizedArtifactsDirs = () => {
-			const manager = sessionManager.getArtifactManager();
+			const manager = getToolSessionManager().getArtifactManager();
 			return manager ? [manager.dir] : [];
 		};
-		toolSession.agentOutputManager = new AgentOutputManager(
-			getArtifactsDir,
-			options.parentTaskPrefix ? { parentPrefix: options.parentTaskPrefix } : undefined,
-		);
+		toolSession.agentOutputManager = new AgentOutputManager(getArtifactsDir, {
+			parentPrefix: options.parentTaskPrefix,
+			getArtifactOwnerToken,
+			getSessionIdentityGeneration: () => getToolSessionManager().getSessionIdentityGeneration(),
+			getAuthorizedArtifactsDirs: toolSession.getAuthorizedArtifactsDirs,
+		});
 		toolSession.getTaskPool = () => taskPool;
 
 		// Create built-in tools (already wrapped with meta notice formatting)
@@ -6007,8 +6080,9 @@ async function createRegisteredSession(
 									registerHumanGoalStopAbortHost(session, abort);
 								},
 								getReconciliationStore: () => {
-									const sessionId = sessionManager.getSessionId();
-									const sessionFile = sessionManager.getSessionFile();
+									const owner = getToolSessionManager();
+									const sessionId = owner.getSessionId();
+									const sessionFile = owner.getSessionFile();
 									// session_switch/session_branch may move to a DIFFERENT transcript
 									// that retains the same copied session id: the store must be
 									// recreated (keyed by session id AND file path, including a
@@ -6711,7 +6785,7 @@ async function createRegisteredSession(
 				extensionsResult.extensions,
 				extensionsResult.runtime,
 				cwd,
-				sessionManager,
+				getToolSessionManager,
 				modelRegistry,
 				{
 					kind: isCanonicalSubSession ? "sub" : "main",
@@ -6739,7 +6813,7 @@ async function createRegisteredSession(
 		}
 
 		const getSessionContext = () => ({
-			sessionManager: createReadonlySessionManager(sessionManager),
+			sessionManager: createReadonlySessionManager(getToolSessionManager()),
 			modelRegistry,
 			get credentialSessionId() {
 				return session.credentialSessionId;
@@ -6773,7 +6847,7 @@ async function createRegisteredSession(
 			// Without extension runner: wrap CustomTools directly with CustomToolAdapter
 			// ToolDefinition items require ExtensionContext and cannot be used without a runner
 			const customToolContext = (): CustomToolContext => ({
-				sessionManager: createReadonlySessionManager(sessionManager),
+				sessionManager: createReadonlySessionManager(getToolSessionManager()),
 				modelRegistry,
 				get credentialSessionId() {
 					return session?.credentialSessionId ?? credentialSessionId;
@@ -6901,7 +6975,7 @@ async function createRegisteredSession(
 			const { loadSshTool } = await import("../tools/ssh");
 			const sshTool = (await loadSshTool({
 				...toolSession,
-				cwd: sessionManager.getCwd(),
+				cwd: getLiveCwd(),
 			})) as unknown as AgentTool | null;
 			if (!sshTool) return null;
 			const wrapped = wrapToolWithMetaNotice(sshTool);
@@ -6930,7 +7004,7 @@ async function createRegisteredSession(
 					getToolContext: () => toolContextStore.getContext(),
 					emitEvent: event => cursorEventEmitter?.(event),
 					createEventEmitter: () => agent.createExternalEventEmitterForCurrentRun(),
-					filesystemRoot: () => (sessionManager.isFilesystemConfined() ? sessionManager.getCwd() : undefined),
+					filesystemRoot: () => toolSession.filesystemRoot,
 					imagesBlocked: () => settings.get("images.blockImages") === true,
 				});
 			}
@@ -7482,11 +7556,12 @@ async function createRegisteredSession(
 				.map(tool =>
 					guardToolForUltragoalAsk(
 						tool,
-						() => sessionManager.getCwd(),
+						getLiveCwd,
 						// AgentSession reuses this proxy rather than installing a second ask guard.
 						() => ({
-							sessionId: sessionManager.getSessionId?.() ?? null,
-							skipProjectSettings: sessionManager.isFilesystemConfined() || settings.skipsProjectSettings,
+							sessionId: getToolSessionManager().getSessionId(),
+							skipProjectSettings:
+								getToolSessionManager().isFilesystemConfined() || settings.skipsProjectSettings,
 						}),
 						toolSession.getSessionAgentDir,
 					),
@@ -8544,6 +8619,7 @@ async function createRegisteredSession(
 				await session?.refreshBaseSystemPrompt();
 			},
 			reloadSshTool,
+			invalidateTaskForMove: taskFacade ? cwd => taskFacade.invalidateForSessionMove(cwd) : undefined,
 			requestedToolNames: requestedToolNameSet,
 			strictToolAllowlist: options.strictToolAllowlist,
 			explicitEmptyToolSelection: hasExplicitEmptyToolSelection,
@@ -8925,12 +9001,6 @@ async function createRegisteredSession(
 				unregisterSubsessionMoveListener = undefined;
 			});
 		}
-		if (taskFacade) {
-			const unregisterTaskMoveListener = sessionManager.registerAfterMoveListener(move =>
-				taskFacade.invalidateForSessionMove(move.newCwd),
-			);
-			session.registerToolSessionCleanup(unregisterTaskMoveListener);
-		}
 		const cleanupOwnedManager = cleanupOwnedMcpManager;
 		const sessionOwnedMcpManager = ownsMcpManager ? mcpManager : undefined;
 		if (cleanupOwnedManager && cleanupOwnedMcpManagerOwner !== sessionOwnedMcpManager) {
@@ -8945,7 +9015,7 @@ async function createRegisteredSession(
 				createMasterPeerSnapshotContributor({
 					lifecycle: createSessionLifecycleService(agentDir),
 					ownerSessionId: masterModeContext.ownerSessionId,
-					getSessionId: () => sessionManager.getSessionId(),
+					getSessionId: () => getToolSessionManager().getSessionId(),
 					getOwnerEndpointGeneration: ownerEndpointGeneration?.get,
 					scope: masterModeContext.scope,
 					getCwd: getLiveCwd,
@@ -8990,7 +9060,17 @@ async function createRegisteredSession(
 					(entry.ownedCompletion === undefined || classifyOwnedEnvelope(entry.ownedCompletion) === "ordinary"),
 				build: entries => {
 					try {
-						return buildAsyncResultBatchMessage(entries);
+						// Revalidate on every build (including retries), not just when the
+						// saved reference first entered a held transition queue.
+						return buildAsyncResultBatchMessage(
+							entries.map(entry =>
+								entry.preview !== undefined &&
+								entry.job &&
+								!sessionAsyncJobManager.isCurrentEndpointJob(entry.job, getToolSessionManager())
+									? { ...entry, result: entry.preview }
+									: entry,
+							),
+						);
 					} finally {
 						for (const entry of entries) sessionAsyncJobManager.releaseDeliveryClaim(entry.generation);
 					}

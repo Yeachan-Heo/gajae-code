@@ -3,6 +3,7 @@ import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallb
 import { formatDuration, logger, prompt } from "@gajae-code/utils";
 import * as z from "zod/v4";
 import { type AsyncJob, AsyncJobManager, jobElapsedMs, type SubagentRecord } from "../async";
+import { withoutOutputNotice } from "../async/result-formatting";
 import subagentDescription from "../prompts/tools/subagent.md" with { type: "text" };
 import { modelFallbackLabel } from "../task/provider-retry-status";
 import type { AgentProgress, AgentSource, LocalErrorSummary } from "../task/types";
@@ -661,8 +662,8 @@ export class SubagentTool implements AgentTool<typeof subagentSchema, SubagentTo
 			merged.push(this.#jobToRecord(job));
 		}
 		merged.sort((a, b) => {
-			const aJob = a.currentJobId ? manager.getJob(a.currentJobId) : undefined;
-			const bJob = b.currentJobId ? manager.getJob(b.currentJobId) : undefined;
+			const aJob = this.#recordJob(manager, a).job;
+			const bJob = this.#recordJob(manager, b).job;
 			return (bJob?.startTime ?? 0) - (aJob?.startTime ?? 0);
 		});
 		return merged.slice(0, limit);
@@ -886,6 +887,15 @@ export class SubagentTool implements AgentTool<typeof subagentSchema, SubagentTo
 		};
 	}
 
+	#recordJob(manager: AsyncJobManager, record: SubagentRecord): { job?: AsyncJob; staleGeneration: boolean } {
+		const job = record.currentJobId ? manager.getJob(record.currentJobId) : undefined;
+		if (!job) return { staleGeneration: false };
+		if (record.currentJobGeneration && job.generation !== record.currentJobGeneration) {
+			return { staleGeneration: true };
+		}
+		return { job, staleGeneration: false };
+	}
+
 	#recordSnapshot(
 		manager: AsyncJobManager,
 		record: SubagentRecord,
@@ -895,10 +905,10 @@ export class SubagentTool implements AgentTool<typeof subagentSchema, SubagentTo
 		attachLiveProgress = false,
 	): SubagentSnapshot {
 		const liveFields = this.#liveProgressFields(manager, record, attachLiveProgress);
-		const job = record.currentJobId ? manager.getJob(record.currentJobId) : undefined;
+		const { job, staleGeneration } = this.#recordJob(manager, record);
 		if (job) {
 			return {
-				...this.#snapshot(job, timedOut, verbosity, verifiedOutputIds, record),
+				...this.#snapshot(manager, job, timedOut, verbosity, verifiedOutputIds, record),
 				id: record.subagentId,
 				jobId: record.currentJobId ?? job.id,
 				status: record.status,
@@ -913,7 +923,11 @@ export class SubagentTool implements AgentTool<typeof subagentSchema, SubagentTo
 			agent: "unknown",
 			agentSource: "bundled",
 			durationMs: 0,
-			...(verifiedOutputIds.has(record.subagentId) ? { outputRef: `agent://${record.subagentId}` } : {}),
+			...(!staleGeneration &&
+			verifiedOutputIds.has(record.subagentId) &&
+			manager.isRecordOutputCurrent(record, this.session.getArtifactOwnerToken?.())
+				? { outputRef: `agent://${record.subagentId}` }
+				: {}),
 			...liveFields,
 			...this.#modelFields(record),
 		};
@@ -931,6 +945,7 @@ export class SubagentTool implements AgentTool<typeof subagentSchema, SubagentTo
 	}
 
 	#snapshot(
+		manager: AsyncJobManager,
 		job: AsyncJob,
 		timedOut = false,
 		verbosity: SubagentParams["verbosity"] = "receipt",
@@ -942,8 +957,13 @@ export class SubagentTool implements AgentTool<typeof subagentSchema, SubagentTo
 			timedOut && job.status === "running"
 				? "Still running after the await timeout; timeout only bounded this wait and is not a failure. Inspect progress, continue independent work, and never cancel just because an await timed out; cancel only if the subagent has actually failed, gone off-track, or become unrecoverably wrong."
 				: undefined;
-		const output = previewJobOutput(job, verbosity);
-		const outputRef = record && verifiedOutputIds.has(record.subagentId) ? `agent://${record.subagentId}` : undefined;
+		// A job that outlived its artifact-owning endpoint keeps its raw output,
+		// but generated artifact references become portable notices. Restored
+		// rollback jobs stay current and keep their references.
+		const portable = !manager.isCurrentEndpointJob(job, this.session.getArtifactOwnerToken?.());
+		const output = previewJobOutput(job, verbosity, portable);
+		const outputRef =
+			record && !portable && verifiedOutputIds.has(record.subagentId) ? `agent://${record.subagentId}` : undefined;
 		return {
 			id: subagent?.id ?? job.id,
 			jobId: job.id,
@@ -1106,6 +1126,7 @@ export function capCodePointsAndBytes(text: string, maxCodePoints: number, maxBy
 function previewJobOutput(
 	job: AsyncJob,
 	verbosity: SubagentParams["verbosity"] = "receipt",
+	portable = false,
 ): { type: "result" | "error"; preview: string; truncated: boolean } | undefined {
 	const source = job.errorText
 		? { type: "error" as const, text: job.errorText }
@@ -1113,9 +1134,10 @@ function previewJobOutput(
 			? { type: "result" as const, text: job.resultText }
 			: undefined;
 	if (!source) return undefined;
+	const text = portable ? withoutOutputNotice(job, source.text) : source.text;
 	const width =
 		verbosity === "full" ? FULL_PREVIEW_WIDTH : verbosity === "preview" ? PREVIEW_WIDTH : RECEIPT_PREVIEW_WIDTH;
-	const normalized = replaceTabs(source.text);
+	const normalized = replaceTabs(text);
 	const preview = capCodePointsAndBytes(
 		truncateToWidth(normalized, width, Ellipsis.Unicode),
 		width,
