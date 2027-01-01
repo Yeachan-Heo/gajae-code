@@ -608,32 +608,28 @@ export async function tryLogReadPreview(args: {
 					text = withNotice;
 					outputBytes = withNoticeBytes;
 					noticeIncluded = true;
-				} else {
-					exactReason = "not-shorter";
 				}
 			}
-			if (!noticeAllowed || noticeIncluded) {
-				const decision = stamp({
-					version: 1,
-					enabled: true,
-					stage: "preview",
-					outcome: "previewed",
-					reason: "exact-reversible",
-					sourceBytes,
-					tokensBefore,
-					tokensAfter: estimateTextTokensHeuristic(text),
-					preview: {
-						kind: "exact",
-						inputBytes: raw.byteLength,
-						outputBytes,
-						inputLines: preview.inputLines,
-						outputRecords: preview.outputRecords,
-						collapsedRuns: preview.collapsedRuns,
-						...(noticeIncluded ? { notice: true } : {}),
-					},
-				});
-				return { text, decision };
-			}
+			const decision = stamp({
+				version: 1,
+				enabled: true,
+				stage: "preview",
+				outcome: "previewed",
+				reason: "exact-reversible",
+				sourceBytes,
+				tokensBefore,
+				tokensAfter: estimateTextTokensHeuristic(text),
+				preview: {
+					kind: "exact",
+					inputBytes: raw.byteLength,
+					outputBytes,
+					inputLines: preview.inputLines,
+					outputRecords: preview.outputRecords,
+					collapsedRuns: preview.collapsedRuns,
+					...(noticeIncluded ? { notice: true } : {}),
+				},
+			});
+			return { text, decision };
 		} else {
 			exactReason = exact.reason;
 		}

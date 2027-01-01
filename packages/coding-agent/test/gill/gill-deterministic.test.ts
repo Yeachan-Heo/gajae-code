@@ -84,6 +84,20 @@ describe("deterministic literal list-all/count requests", () => {
 			wantsList: true,
 			wantsCount: true,
 		});
+		expect(extractDeterministicLiteralRequest("Count lines in data/events.log containing the word ERROR.")).toEqual({
+			literal: "ERROR",
+			wantsList: false,
+			wantsCount: true,
+		});
+		expect(extractDeterministicLiteralRequest("List all lines in data/events.log containing it")).toBeUndefined();
+		expect(extractDeterministicLiteralRequest('List all lines in data/events.log containing ""')).toBeUndefined();
+		expect(
+			extractDeterministicLiteralRequest('List all lines in data/events.log containing "  padded  " and count them'),
+		).toEqual({
+			literal: "  padded  ",
+			wantsList: true,
+			wantsCount: true,
+		});
 		expect(extractDeterministicLiteralRequest("Debug why data/events.log stalls")).toBeUndefined();
 		expect(extractDeterministicLiteralRequest("List all lines in data/events.log")).toBeUndefined();
 	});
@@ -123,6 +137,12 @@ describe("deterministic literal list-all/count requests", () => {
 	});
 
 	test("handles zero matches and rejects empty literals", () => {
+		const padded = computeDeterministicLiteralMatches("x  padded  y\nother\n", "  padded  ");
+		expect(padded).toMatchObject({
+			ok: true,
+			matchCount: 1,
+			matchedLines: [{ lineNumber: 1, text: "x  padded  y" }],
+		});
 		const none = computeDeterministicLiteralMatches("one\ntwo\n", "missing");
 		expect(none.ok).toBe(true);
 		if (!none.ok) return;

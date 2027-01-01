@@ -729,7 +729,7 @@ describe("read tool log preview integration", () => {
 		}
 	});
 
-	test("exact preview notice is refused when preview plus notice is not shorter than baseline", async () => {
+	test("exact preview notice is omitted but exact preview still returns when preview plus notice is not shorter", async () => {
 		const settings = Settings.isolated({ "gill.enabled": true, "gill.preview.notice.enabled": true });
 		try {
 			const content = Buffer.from(lineNumberedLog(100), "utf8");
@@ -753,8 +753,11 @@ describe("read tool log preview integration", () => {
 				callContext: { task: "", recentTask: "", said: "", intent: "", searchTerms: "", commands: [], source: "" },
 				columnTruncated: 0,
 			});
-			expect(applied?.decision.outcome).toBe("skipped");
-			expect(applied?.decision.reason).toBe("not-shorter");
+			expect(applied?.decision.outcome).toBe("previewed");
+			expect(applied?.decision.reason).toBe("exact-reversible");
+			expect(applied?.decision.preview?.kind).toBe("exact");
+			expect(applied?.decision.preview?.notice).toBeUndefined();
+			expect(applied?.text).toBe(preview.preview.text);
 		} finally {
 			await settings.close();
 		}

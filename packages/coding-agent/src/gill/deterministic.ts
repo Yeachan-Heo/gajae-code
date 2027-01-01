@@ -36,7 +36,58 @@ const LIST_ALL_PATTERN =
 
 const QUOTED_LITERAL_PATTERN = /`([^`]*)`|"((?:[^"\\]|\\.)*)"|'([^']*)'/g;
 const KEYWORD_LITERAL_PATTERN =
-	/(?:containing|contains?|matching|matches?(?:\s+for)?|occurrences?\s+of|instances?\s+of|lines?\s+(?:with|containing)|rows?\s+(?:with|containing)|for)\s+(?:the\s+)?(?:literal\s+)?(?:`([^`]*)`|"((?:[^"\\]|\\.)*)"|'([^']*)'|([^\s,;]+))/i;
+	/(?:containing|contains?|matching|matches?(?:\s+for)?|occurrences?\s+of|instances?\s+of|lines?\s+(?:with|containing)|rows?\s+(?:with|containing)|for)\s+(?:the\s+)?(?:(?:literal|word|string|text|token|phrase|keyword|term)\s+)?(?:`([^`]*)`|"((?:[^"\\]|\\.)*)"|'([^']*)'|([^\s,;]+))/i;
+const STOPWORD_LITERALS = new Set([
+	"all",
+	"any",
+	"anything",
+	"each",
+	"entries",
+	"entry",
+	"everything",
+	"every",
+	"it",
+	"item",
+	"items",
+	"keyword",
+	"keywords",
+	"line",
+	"lines",
+	"match",
+	"matches",
+	"nothing",
+	"occurrence",
+	"occurrences",
+	"one",
+	"ones",
+	"pattern",
+	"patterns",
+	"row",
+	"rows",
+	"some",
+	"something",
+	"string",
+	"strings",
+	"term",
+	"terms",
+	"text",
+	"that",
+	"them",
+	"these",
+	"this",
+	"those",
+	"token",
+	"tokens",
+	"value",
+	"values",
+	"what",
+	"when",
+	"where",
+	"which",
+	"who",
+	"word",
+	"words",
+]);
 const SOURCE_PATH_PATTERN =
 	/(?:^|[\s"'`(=<>])((?:[A-Za-z0-9_.@~/-]*\/)?[A-Za-z0-9_.@-]+\.(?:log|txt|jsonl|json|csv|tsv|md|ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|c|cc|cpp|h|hpp|sql|yml|yaml|xml|html|css|sh|toml|ini|conf))(?=$|[\s"'`),.;:!?\]])/g;
 const SOURCE_EXTENSIONS = new Set([
@@ -75,14 +126,19 @@ const SOURCE_EXTENSIONS = new Set([
 	"conf",
 ]);
 
-function cleanLiteralCandidate(value: string): string | undefined {
-	const trimmed = value.trim();
-	if (trimmed.length === 0) return undefined;
-	return trimmed;
+function normalizeQuotedLiteral(value: string): string | undefined {
+	return value.length === 0 ? undefined : value;
 }
 
 function stripTrailingPunctuation(value: string): string {
 	return value.replace(/[.,;:!?]+$/u, "");
+}
+
+function normalizeUnquotedLiteral(value: string): string | undefined {
+	const cleaned = stripTrailingPunctuation(value.trim());
+	if (cleaned.length === 0) return undefined;
+	if (STOPWORD_LITERALS.has(cleaned.toLowerCase())) return undefined;
+	return cleaned;
 }
 
 function looksLikeSourcePath(value: string): boolean {
@@ -127,7 +183,7 @@ function extractLiteral(requestText: string): string | undefined {
 	if (keyword) {
 		const quoted = keyword[1] ?? keyword[2] ?? keyword[3];
 		if (quoted !== undefined) {
-			const cleaned = cleanLiteralCandidate(
+			const decoded =
 				keyword[2] !== undefined
 					? (() => {
 							try {
@@ -136,12 +192,12 @@ function extractLiteral(requestText: string): string | undefined {
 								return keyword[2]!;
 							}
 						})()
-					: quoted,
-			);
+					: quoted;
+			const cleaned = normalizeQuotedLiteral(decoded);
 			if (cleaned !== undefined) return cleaned;
 		}
 		if (keyword[4] !== undefined) {
-			const cleaned = cleanLiteralCandidate(stripTrailingPunctuation(keyword[4]));
+			const cleaned = normalizeUnquotedLiteral(keyword[4]);
 			if (cleaned !== undefined && !looksLikeSourcePath(cleaned) && !sourcePaths.has(cleaned)) return cleaned;
 		}
 	}
@@ -149,7 +205,7 @@ function extractLiteral(requestText: string): string | undefined {
 	for (const match of requestText.matchAll(QUOTED_LITERAL_PATTERN)) {
 		const literal = literalFromQuotedMatch(match);
 		if (literal === undefined) continue;
-		if (literal.length === 0) return "";
+		if (normalizeQuotedLiteral(literal) === undefined) continue;
 		if (looksLikeSourcePath(literal) || sourcePaths.has(literal)) continue;
 		return literal;
 	}
