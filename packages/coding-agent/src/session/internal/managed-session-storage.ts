@@ -3705,10 +3705,10 @@ export class ManagedSessionDescendantStore {
 			replacementStagingDestination(path.basename(staging)) !== path.basename(destination)
 		)
 			return;
-		const stagingStat = fs.lstatSync(staging, { bigint: true, throwIfNoEntry: false });
+		const stagingStat = lstatBigIntMaybeSync(staging);
 		if (!stagingStat?.isFile() || stagingStat.isSymbolicLink()) return;
 		if (!matchesReplacementSuccessor(stagingStat, successor)) return;
-		const destinationStat = fs.lstatSync(destination, { bigint: true, throwIfNoEntry: false });
+		const destinationStat = lstatBigIntMaybeSync(destination);
 		if (!destinationStat?.isFile() || destinationStat.isSymbolicLink()) return;
 		let allowHardLink: boolean;
 		if (destinationStat.dev === stagingStat.dev && destinationStat.ino === stagingStat.ino) {
@@ -3730,7 +3730,7 @@ export class ManagedSessionDescendantStore {
 			return;
 		}
 		if (removed.code === "not_found") return;
-		const current = fs.lstatSync(staging, { bigint: true, throwIfNoEntry: false });
+		const current = lstatBigIntMaybeSync(staging);
 		if (!current || current.dev !== stagingStat.dev || current.ino !== stagingStat.ino) return;
 		throw new ReplacementReceiptCaptureDeferredError(
 			receiptPath,
@@ -4486,8 +4486,8 @@ export class ManagedSessionDescendantStore {
 				replacementStagingDestination(path.basename(staging)) !== path.basename(targetResolved)
 			)
 				continue;
-			const targetStat = fs.lstatSync(targetResolved, { bigint: true, throwIfNoEntry: false });
-			const stagingStat = fs.lstatSync(staging, { bigint: true, throwIfNoEntry: false });
+			const targetStat = lstatBigIntMaybeSync(targetResolved);
+			const stagingStat = lstatBigIntMaybeSync(staging);
 			if (
 				!targetStat?.isFile() ||
 				targetStat.isSymbolicLink() ||
@@ -4517,7 +4517,7 @@ export class ManagedSessionDescendantStore {
 	#recoverUnexplainedHardLink(relativePath: string, error: unknown): boolean {
 		if (this.#access !== "read-write" || !isHardLinkEvidenceError(error)) return false;
 		const resolved = this.#resolve(relativePath);
-		const named = fs.lstatSync(resolved, { bigint: true, throwIfNoEntry: false });
+		const named = lstatBigIntMaybeSync(resolved);
 		if (!named?.isFile() || named.isSymbolicLink() || named.nlink <= 1n) return false;
 		const key = this.#hardLinkAttemptKey(named);
 		if (this.#unindexedHardLinkAttempts.get(resolved) === key) return false;
@@ -4534,7 +4534,7 @@ export class ManagedSessionDescendantStore {
 		} else {
 			this.#forceColdReconcileReplacementCleanupReceipts();
 		}
-		const after = fs.lstatSync(resolved, { bigint: true, throwIfNoEntry: false });
+		const after = lstatBigIntMaybeSync(resolved);
 		if (after?.isFile()) this.#unindexedHardLinkAttempts.set(resolved, this.#hardLinkAttemptKey(after));
 		this.#assertBound();
 		return true;
