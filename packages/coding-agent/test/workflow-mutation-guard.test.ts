@@ -3231,6 +3231,194 @@ describe("workflow mutation guard", () => {
 		}
 	});
 
+	it("resolves interpreter variable and script-directory bases through assignment tracking", async () => {
+		const execCwd = await makeTempRoot();
+		await writeActiveSkill(execCwd, "ultragoal", "active");
+		const planCwd = await makeTempRoot();
+		await writeActiveSkill(planCwd, "ralplan", "planner");
+		const protectedFiles: Array<[string, string]> = [
+			[
+				"cwdvar.js",
+				'const fs=require("fs"),path=require("path");\nconst root=process.cwd();\nfs.writeFileSync(path.join(root, ".gjc/state/a"), "x");\n',
+			],
+			[
+				"cwdvartmpl.js",
+				'const fs=require("fs");\nconst root=process.cwd();\nfs.writeFileSync(`$' +
+					"{" +
+					'root}/.gjc/state/a`, "x");\n',
+			],
+			["cwdvar.py", 'import os\nroot=os.getcwd()\nopen(os.path.join(root, ".gjc/state/a"), "w").write("x")\n'],
+			["pathvar.py", 'from pathlib import Path\nroot=Path.cwd()\n(root / ".gjc/state/a").write_text("x")\n'],
+			[
+				"dotvar.js",
+				'const fs=require("fs"),path=require("path");\nconst root=".";\nfs.writeFileSync(path.join(root, ".gjc/state/a"), "x");\n',
+			],
+			[
+				"dirname.js",
+				'const fs=require("fs"),path=require("path");\nfs.writeFileSync(path.join(__dirname, ".gjc/state/a"), "x");\n',
+			],
+			[
+				"dirnamevar.js",
+				'const fs=require("fs"),path=require("path");\nconst out=path.join(__dirname, ".gjc/state/a");\nfs.writeFileSync(out, "x");\n',
+			],
+			[
+				"scripts/dirup.js",
+				'const fs=require("fs"),path=require("path");\nfs.writeFileSync(path.join(__dirname, "..", ".gjc/state/a"), "x");\n',
+			],
+			[
+				"metadir.ts",
+				'import * as fs from "node:fs"; import * as path from "node:path";\nfs.writeFileSync(path.join(import.meta.dir, ".gjc/state/a"), "x");\n',
+			],
+			[
+				"metadname.ts",
+				'import * as fs from "node:fs"; import * as path from "node:path";\nfs.writeFileSync(path.join(import.meta.dirname, ".gjc/state/a"), "x");\n',
+			],
+			[
+				"pyfile.py",
+				'import os\nroot=os.path.dirname(__file__)\nopen(os.path.join(root, ".gjc/state/a"), "w").write("x")\n',
+			],
+			[
+				"scripts/pyfileup.py",
+				'import os\nroot=os.path.dirname(__file__)\nopen(os.path.join(root, "..", ".gjc/state/a"), "w").write("x")\n',
+			],
+			["pypathfile.py", 'from pathlib import Path\n(Path(__file__).parent / ".gjc/state/a").write_text("x")\n'],
+			[
+				"scripts/pypathup.py",
+				'from pathlib import Path\n(Path(__file__).parent / ".." / ".gjc/state/a").write_text("x")\n',
+			],
+			[
+				"chain.js",
+				'const fs=require("fs"),path=require("path");\nconst a=process.cwd();\nconst b=path.join(a, "sub");\nfs.writeFileSync(path.join(b, "..", ".gjc/state/a"), "x");\n',
+			],
+			[
+				"chain.py",
+				'from pathlib import Path\na=Path.cwd()\nb=a / "sub"\n(b / ".." / ".gjc/state/a").write_text("x")\n',
+			],
+			[
+				"chain-hold.js",
+				'const fs=require("fs"),path=require("path");\nconst a=process.cwd();\nconst b=path.join(a, ".gjc/state");\nfs.writeFileSync(path.join(b, "a"), "x");\n',
+			],
+			[
+				"template-var.js",
+				'const fs=require("fs"),path=require("path");\nconst out=path.join(process.cwd(), ".gjc/state/a");\nfs.writeFileSync(`$' +
+					"{" +
+					'out}`, "x");\n',
+			],
+		];
+		for (const cwd of [execCwd, planCwd]) {
+			for (const [name, body] of protectedFiles) {
+				const filePath = path.join(cwd, name);
+				await fs.mkdir(path.dirname(filePath), { recursive: true });
+				await Bun.write(filePath, body);
+			}
+		}
+		const decide = (cwd: string, command: string) =>
+			getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("bash"),
+				args: { command },
+			});
+		const runner = (name: string): string =>
+			name.endsWith(".py") ? "python3" : name.endsWith(".ts") ? "bun" : "node";
+		for (const [name] of protectedFiles) {
+			for (const cwd of [execCwd, planCwd]) {
+				const decision = await decide(cwd, `${runner(name)} ${name}`);
+				expect({ name, blocked: decision.blocked, reason: decision.reason }).toEqual({
+					name,
+					blocked: true,
+					reason: "gjc-target",
+				});
+			}
+		}
+
+		const undeterminedFiles: Array<[string, string]> = [
+			[
+				"tmpvar.js",
+				'const fs=require("fs"),os=require("os"),path=require("path");\nconst root=os.tmpdir();\nfs.writeFileSync(path.join(root, ".gjc/state/a"), "x");\n',
+			],
+			[
+				"mkdtemp.js",
+				'const fs=require("fs"),os=require("os"),path=require("path");\nconst root=fs.mkdtempSync(path.join(os.tmpdir(), "x-"));\nfs.writeFileSync(path.join(root, ".gjc/state/a"), "x");\n',
+			],
+			[
+				"argv.js",
+				'const fs=require("fs"),path=require("path");\nconst root=process.argv[2];\nfs.writeFileSync(path.join(root, ".gjc/state/a"), "x");\n',
+			],
+			[
+				"tmpvar.py",
+				'import os,tempfile\nroot=tempfile.mkdtemp()\nopen(os.path.join(root, ".gjc/state/a"), "w").write("x")\n',
+			],
+			[
+				"cycle.js",
+				'const fs=require("fs"),path=require("path");\nconst a=b;\nconst b=a;\nfs.writeFileSync(path.join(a, ".gjc/state/a"), "x");\n',
+			],
+			[
+				"reassign-unknown.js",
+				'const fs=require("fs"),os=require("os"),path=require("path");\nlet root=process.cwd();\nroot=os.tmpdir();\nfs.writeFileSync(path.join(root, ".gjc/state/a"), "x");\n',
+			],
+			[
+				"conditional.js",
+				'const fs=require("fs"),path=require("path");\nconst root=process.argv[2] ? process.cwd() : "/tmp/other";\nfs.writeFileSync(path.join(root, ".gjc/state/a"), "x");\n',
+			],
+		];
+		for (const cwd of [execCwd, planCwd]) {
+			for (const [name, body] of undeterminedFiles) await Bun.write(path.join(cwd, name), body);
+		}
+		for (const [name] of undeterminedFiles) {
+			const executing = await decide(execCwd, `${runner(name)} ${name}`);
+			expect({ name, blocked: executing.blocked, undetermined: executing.undetermined }).toEqual({
+				name,
+				blocked: false,
+				undetermined: true,
+			});
+			const planning = await decide(planCwd, `${runner(name)} ${name}`);
+			expect({
+				name,
+				blocked: planning.blocked,
+				reason: planning.reason,
+				undetermined: planning.undetermined,
+			}).toEqual({
+				name,
+				blocked: true,
+				reason: "unknown-target",
+				undetermined: true,
+			});
+		}
+
+		const safeVarBody =
+			'const fs=require("fs"),path=require("path");\nconst out=path.join(process.cwd(), "src/product.ts");\nfs.writeFileSync(out, "x");\n';
+		for (const cwd of [execCwd, planCwd]) await Bun.write(path.join(cwd, "safevar.js"), safeVarBody);
+		const safeExec = await decide(execCwd, "node safevar.js");
+		expect({ blocked: safeExec.blocked, reason: safeExec.reason }).toEqual({ blocked: false, reason: undefined });
+		const safePlan = await decide(planCwd, "node safevar.js");
+		expect({ blocked: safePlan.blocked, reason: safePlan.reason }).toEqual({
+			blocked: true,
+			reason: "phase-boundary",
+		});
+
+		const outside = await makeNonNeutralDir();
+		try {
+			const outsideScript = path.join(outside, "outside.js");
+			await Bun.write(
+				outsideScript,
+				'const fs=require("fs"),path=require("path");\nconst out=path.join(__dirname, ".gjc/state/a");\nfs.writeFileSync(out, "x");\n',
+			);
+			const outsideExec = await decide(execCwd, `node ${outsideScript}`);
+			expect({ blocked: outsideExec.blocked, reason: outsideExec.reason }).toEqual({
+				blocked: false,
+				reason: undefined,
+			});
+			const outsidePlan = await decide(planCwd, `node ${outsideScript}`);
+			expect({ blocked: outsidePlan.blocked, reason: outsidePlan.reason }).toEqual({
+				blocked: true,
+				reason: "phase-boundary",
+			});
+		} finally {
+			await removeDirLeafFirst(outside);
+		}
+	});
+
 	it("selects the most-recently-updated workflow skill when several are momentarily active", async () => {
 		const cwd = await makeTempRoot();
 		const sessionId = "session-a";

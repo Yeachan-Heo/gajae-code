@@ -6161,12 +6161,19 @@ interface SimpleInterpreterAssignmentEvent {
 	name: string;
 	position: number;
 	literal: string | null;
+	expression: string | null;
 	blockEnd: number;
 	shadowOnly?: boolean;
 }
 
+interface SimpleInterpreterAssignmentExpression {
+	expression: string;
+	position: number;
+}
+
 interface SimpleInterpreterAssignmentResolver {
 	resolve(name: string, position: number): string | undefined;
+	resolveExpression(name: string, position: number): SimpleInterpreterAssignmentExpression | undefined;
 }
 
 function maskedStatementRhs(code: string, masked: string, rhsStart: number): string {
@@ -6304,7 +6311,7 @@ function pythonParameterEvents(
 		if (bodyLine < 0) continue;
 		const blockEnd = blockEnds[bodyLine] ?? code.length;
 		for (const name of params) {
-			events.push({ name, position: defPosition, literal: null, blockEnd, shadowOnly: true });
+			events.push({ name, position: defPosition, literal: null, expression: null, blockEnd, shadowOnly: true });
 		}
 	}
 	return events;
@@ -6343,7 +6350,7 @@ function javascriptParameterEvents(masked: string, scopes: CodeBraceScopeIndex):
 	const addParams = (names: string[], position: number, bodyOpen: number): void => {
 		const blockEnd = scopes.blockEndByOpen[bodyOpen] ?? masked.length;
 		for (const name of names) {
-			events.push({ name, position, literal: null, blockEnd, shadowOnly: true });
+			events.push({ name, position, literal: null, expression: null, blockEnd, shadowOnly: true });
 		}
 	};
 	for (const match of masked.matchAll(/\bfunction\b\s*\*?\s*(?:[A-Za-z_$][\w$]*\s*)?\(([^)]*)\)\s*\{/g)) {
@@ -6378,7 +6385,9 @@ function collectSimpleInterpreterAssignments(code: string, language: "py" | "js"
 		const namePosition = (match.index ?? 0) + match[0].lastIndexOf(name);
 		const rhsStart = (match.index ?? 0) + match[0].length;
 		const rhs = maskedStatementRhs(code, masked, rhsStart);
-		const literal = operator === undefined || operator === "" ? simpleLiteral(rhs) : null;
+		const simpleAssignment = operator === undefined || operator === "";
+		const literal = simpleAssignment ? simpleLiteral(rhs) : null;
+		const expression = simpleAssignment && rhs.length > 0 ? rhs : null;
 		let blockEnd = code.length;
 		if (python) {
 			const lineIndex = pythonCodeLineIndex(python.lines, namePosition);
@@ -6388,24 +6397,32 @@ function collectSimpleInterpreterAssignments(code: string, language: "py" | "js"
 		} else if (javascript) {
 			blockEnd = javascript.blockEndAt[namePosition] ?? code.length;
 		}
-		events.push({ name, position: namePosition, literal, blockEnd });
+		events.push({ name, position: namePosition, literal, expression, blockEnd });
 	}
 	if (python) events.push(...pythonParameterEvents(code, masked, python.lines, python.blockEnds));
 	else if (javascript) events.push(...javascriptParameterEvents(masked, javascript));
 	events.sort((left, right) => left.position - right.position);
+	const findEvent = (name: string, position: number): SimpleInterpreterAssignmentEvent | undefined => {
+		for (let index = events.length - 1; index >= 0; index--) {
+			const event = events[index]!;
+			if (event.position >= position) continue;
+			if (event.name !== name) continue;
+			if (position >= event.blockEnd) {
+				if (event.shadowOnly) continue;
+				return undefined;
+			}
+			return event;
+		}
+		return undefined;
+	};
 	return {
 		resolve(name, position) {
-			for (let index = events.length - 1; index >= 0; index--) {
-				const event = events[index]!;
-				if (event.position >= position) continue;
-				if (event.name !== name) continue;
-				if (position >= event.blockEnd) {
-					if (event.shadowOnly) continue;
-					return undefined;
-				}
-				return event.literal ?? undefined;
-			}
-			return undefined;
+			return findEvent(name, position)?.literal ?? undefined;
+		},
+		resolveExpression(name, position) {
+			const event = findEvent(name, position);
+			if (!event?.expression) return undefined;
+			return { expression: event.expression, position: event.position };
 		},
 	};
 }
@@ -6419,6 +6436,21 @@ type DestinationLiteralPart = { kind: "static" | "expression"; value: string };
 interface DestinationCallExpression {
 	callee: string;
 	args: string[];
+}
+
+interface DestinationEvaluationContext {
+	assignments: SimpleInterpreterAssignmentResolver;
+	position: number;
+	scriptDir?: string;
+	resolving: Set<string>;
+}
+
+function destinationEvaluationContext(
+	assignments: SimpleInterpreterAssignmentResolver,
+	position: number,
+	scriptDir?: string,
+): DestinationEvaluationContext {
+	return { assignments, position, scriptDir, resolving: new Set() };
 }
 
 function knownDestinationPathBase(value: string): DestinationPathBase {
@@ -6442,6 +6474,34 @@ function appendDestinationPathBase(base: DestinationPathBase, value: string, sep
 function isKnownDestinationCwdExpression(text: string): boolean {
 	const compact = text.replace(/\s+/g, "");
 	return /^(?:process\.cwd|os\.getcwd|pathlib\.Path\.cwd|Path\.cwd)\(\)$/.test(compact);
+}
+
+function isKnownDestinationScriptDirExpression(text: string): boolean {
+	const compact = text.replace(/\s+/g, "");
+	return (
+		compact === "__dirname" ||
+		compact === "import.meta.dir" ||
+		compact === "import.meta.dirname" ||
+		compact === "os.path.dirname(__file__)" ||
+		compact === "posixpath.dirname(__file__)" ||
+		compact === "Path(__file__).parent" ||
+		compact === "pathlib.Path(__file__).parent"
+	);
+}
+
+const DESTINATION_PATH_JOIN_METHODS = new Set(["join", "resolve", "normalize", "abspath", "realpath", "normpath"]);
+const DESTINATION_PATH_JOIN_MODULE_RE =
+	/^(?:(?:os\.)?path|posixpath|path\.(?:posix|win32)|require\(["'](?:node:)?path["']\))$/;
+
+/** Only path-composing helpers keep an expression anchored; other calls (tmpdir, mkdtemp, argv, ...) are unknown bases. */
+function isKnownDestinationJoinCallee(callee: string): boolean {
+	const compact = callee.replace(/\s+/g, "");
+	if (compact === "Path" || compact === "pathlib.Path") return true;
+	const lastDot = compact.lastIndexOf(".");
+	if (lastDot <= 0) return false;
+	const prefix = compact.slice(0, lastDot);
+	const method = compact.slice(lastDot + 1);
+	return DESTINATION_PATH_JOIN_METHODS.has(method) && DESTINATION_PATH_JOIN_MODULE_RE.test(prefix);
 }
 
 function destinationQuotedEnd(text: string, index: number): number {
@@ -6782,6 +6842,7 @@ function evaluateDestinationLiteralParts(
 	base: DestinationPathBase,
 	separator: "/" | "",
 	targets: ExtractedTargets,
+	context: DestinationEvaluationContext,
 ): DestinationPathBase {
 	let current = base;
 	let nextSeparator = separator;
@@ -6789,7 +6850,7 @@ function evaluateDestinationLiteralParts(
 		if (part.kind === "static") {
 			current = addDestinationLiteralReferences(part.value, current, nextSeparator, targets);
 		} else {
-			current = evaluateDestinationExpression(part.value, current, targets, nextSeparator);
+			current = evaluateDestinationExpression(part.value, current, targets, nextSeparator, context);
 		}
 		nextSeparator = "";
 	}
@@ -6807,18 +6868,10 @@ function evaluateDestinationCall(
 	base: DestinationPathBase,
 	separator: "/" | "",
 	targets: ExtractedTargets,
+	context: DestinationEvaluationContext,
 ): DestinationPathBase {
+	if (!isKnownDestinationJoinCallee(call.callee)) return UNKNOWN_DESTINATION_PATH_BASE;
 	let current = base;
-	const callee = call.callee;
-	const lastDot = callee.lastIndexOf(".");
-	if (lastDot >= 0) {
-		const prefix = callee.slice(0, lastDot).trim();
-		const method = callee.slice(lastDot + 1).trim();
-		const simpleModulePath = /^[A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*$/.test(prefix);
-		if (!simpleModulePath && method.length > 0) {
-			current = evaluateDestinationExpression(prefix, base, targets, separator);
-		}
-	}
 	let nextSeparator = separator;
 	for (const rawArgument of call.args) {
 		if (current.unknown) break;
@@ -6827,10 +6880,41 @@ function evaluateDestinationCall(
 			current,
 			targets,
 			nextSeparator,
+			context,
 		);
 		nextSeparator = "/";
 	}
 	return current;
+}
+
+function resolveDestinationIdentifier(
+	name: string,
+	base: DestinationPathBase,
+	separator: "/" | "",
+	context: DestinationEvaluationContext,
+): DestinationPathBase {
+	if (context.resolving.has(name)) return UNKNOWN_DESTINATION_PATH_BASE;
+	const resolution = context.assignments.resolveExpression(name, context.position);
+	if (!resolution) return UNKNOWN_DESTINATION_PATH_BASE;
+	context.resolving.add(name);
+	try {
+		const value = evaluateDestinationExpression(
+			resolution.expression,
+			knownDestinationPathBase(""),
+			{ paths: [], unknown: false },
+			"",
+			{
+				assignments: context.assignments,
+				position: resolution.position,
+				scriptDir: context.scriptDir,
+				resolving: context.resolving,
+			},
+		);
+		if (value.unknown) return UNKNOWN_DESTINATION_PATH_BASE;
+		return appendDestinationPathBase(base, value.value, separator);
+	} finally {
+		context.resolving.delete(name);
+	}
 }
 
 function evaluateDestinationExpression(
@@ -6838,16 +6922,20 @@ function evaluateDestinationExpression(
 	base: DestinationPathBase,
 	targets: ExtractedTargets,
 	separator: "/" | "",
+	context: DestinationEvaluationContext,
 ): DestinationPathBase {
 	const text = stripDestinationOuterParens(raw.trim());
 	if (!text) return base;
 	if (text.startsWith("`")) {
 		const parts = parseBacktickDestinationTemplate(text);
-		if (parts) return evaluateDestinationLiteralParts(parts, base, separator, targets);
+		if (parts) return evaluateDestinationLiteralParts(parts, base, separator, targets, context);
 	}
 	const fstringParts = parsePythonFStringParts(text);
-	if (fstringParts) return evaluateDestinationLiteralParts(fstringParts, base, separator, targets);
+	if (fstringParts) return evaluateDestinationLiteralParts(fstringParts, base, separator, targets, context);
 	if (isKnownDestinationCwdExpression(text)) return knownDestinationPathBase("");
+	if (isKnownDestinationScriptDirExpression(text)) {
+		return context.scriptDir ? knownDestinationPathBase(context.scriptDir) : UNKNOWN_DESTINATION_PATH_BASE;
+	}
 	const literal = destinationQuotedLiteralContent(text);
 	if (literal !== null) return addDestinationLiteralReferences(literal, base, separator, targets);
 	const plusParts = splitTopLevelDestinationExpression(text, "+");
@@ -6855,7 +6943,7 @@ function evaluateDestinationExpression(
 		let current = base;
 		let nextSeparator = separator;
 		for (const part of plusParts) {
-			current = evaluateDestinationExpression(part, current, targets, nextSeparator);
+			current = evaluateDestinationExpression(part, current, targets, nextSeparator, context);
 			nextSeparator = "";
 		}
 		return current;
@@ -6865,29 +6953,40 @@ function evaluateDestinationExpression(
 		let current = base;
 		let nextSeparator = separator;
 		for (const part of slashParts) {
-			current = evaluateDestinationExpression(part, current, targets, nextSeparator);
+			current = evaluateDestinationExpression(part, current, targets, nextSeparator, context);
 			nextSeparator = "/";
 		}
 		return current;
 	}
 	const call = parseDestinationCallExpression(text);
-	if (call) return evaluateDestinationCall(call, base, separator, targets);
+	if (call) return evaluateDestinationCall(call, base, separator, targets, context);
+	if (/^[A-Za-z_$][\w$]*$/.test(text)) {
+		return resolveDestinationIdentifier(text, base, separator, context);
+	}
 	return UNKNOWN_DESTINATION_PATH_BASE;
 }
 
-function addDestinationGjcReferences(raw: string | undefined, targets: ExtractedTargets): void {
+function addDestinationGjcReferences(
+	raw: string | undefined,
+	targets: ExtractedTargets,
+	context: DestinationEvaluationContext,
+): void {
 	if (raw === undefined || !raw.includes(".gjc")) return;
-	evaluateDestinationExpression(raw, knownDestinationPathBase(""), targets, "");
+	evaluateDestinationExpression(raw, knownDestinationPathBase(""), targets, "", context);
 }
 
-function addDestinationGjcReferencesForPathParts(parts: readonly string[], targets: ExtractedTargets): void {
+function addDestinationGjcReferencesForPathParts(
+	parts: readonly string[],
+	targets: ExtractedTargets,
+	context: DestinationEvaluationContext,
+): void {
 	if (!parts.some(part => part.includes(".gjc"))) return;
 	let base = knownDestinationPathBase("");
 	let separator: "/" | "" = "";
 	for (const part of parts) {
 		const raw = part.trim();
 		if (!raw) continue;
-		base = evaluateDestinationExpression(raw, base, targets, separator);
+		base = evaluateDestinationExpression(raw, base, targets, separator, context);
 		separator = "/";
 	}
 }
@@ -6898,14 +6997,45 @@ function literalWrite(
 	write: boolean | null,
 	assignments: SimpleInterpreterAssignmentResolver,
 	position: number,
+	scriptDir?: string,
 ): void {
 	if (write === false) return;
 	targets.explicitMutation = true;
-	addDestinationGjcReferences(raw, targets);
+	const context = destinationEvaluationContext(assignments, position, scriptDir);
+	addDestinationGjcReferences(raw, targets, context);
 	let literal = raw === undefined ? null : simpleLiteral(raw);
 	if (literal === null && raw !== undefined) {
 		const identifier = raw.trim();
-		if (/^[A-Za-z_$][\w$]*$/.test(identifier)) literal = assignments.resolve(identifier, position) ?? null;
+		if (/^[A-Za-z_$][\w$]*$/.test(identifier)) {
+			literal = assignments.resolve(identifier, position) ?? null;
+			if (literal === null) {
+				const resolved = evaluateDestinationExpression(
+					identifier,
+					knownDestinationPathBase(""),
+					targets,
+					"",
+					context,
+				);
+				if (!resolved.unknown && resolved.value.length > 0) {
+					if (write === null) targets.unknown = true;
+					else addPath(targets, resolved.value);
+					return;
+				}
+			}
+		} else if (!raw.includes(".gjc")) {
+			const resolved = evaluateDestinationExpression(
+				raw,
+				knownDestinationPathBase(""),
+				{ paths: [], unknown: false },
+				"",
+				context,
+			);
+			if (!resolved.unknown && resolved.value.replace(/\\/g, "/").split("/").includes(".gjc")) {
+				if (write === null) targets.unknown = true;
+				else addPath(targets, resolved.value);
+				return;
+			}
+		}
 	}
 	if (write === null || literal === null || literal.length === 0) {
 		targets.unknown = true;
@@ -6936,13 +7066,21 @@ function readPathConstructor(code: string, argAt: number): { parts: string[]; af
 	return null;
 }
 
-/** pathlib keeps the last absolute segment. A non-literal segment is an unresolved receiver. */
-function literalPathReceiver(parts: string[]): string | null {
+/** pathlib keeps the last absolute segment. A non-literal segment resolves through this script's known bases. */
+function literalPathReceiver(
+	parts: string[],
+	targets: ExtractedTargets,
+	context: DestinationEvaluationContext,
+): string | null {
 	if (parts.length === 0) return ".";
 	let joined = "";
 	for (const part of parts) {
-		const literal = simpleLiteral(part);
-		if (literal === null) return null;
+		let literal = simpleLiteral(part);
+		if (literal === null) {
+			const evaluated = evaluateDestinationExpression(part, knownDestinationPathBase(""), targets, "", context);
+			if (evaluated.unknown) return null;
+			literal = evaluated.value;
+		}
 		if (path.isAbsolute(literal)) joined = literal;
 		else joined = joined ? path.join(joined, literal) : literal;
 	}
@@ -7103,17 +7241,64 @@ function collectPythonFileImportAliases(code: string): PythonFileImportAliases {
 	return { direct, modules, star };
 }
 
+/** Text of the primary/postfix expression immediately left of an attribute dot. */
+function interpreterReceiverExpression(code: string, masked: string, dotIndex: number): string | null {
+	let end = dotIndex - 1;
+	while (end >= 0 && /[ \t]/.test(code[end] ?? "")) end -= 1;
+	if (end < 0) return null;
+	let start = end;
+	let depth = 0;
+	let cursor = end;
+	while (cursor >= 0) {
+		const character = masked[cursor]!;
+		if (character === ")" || character === "]" || character === "}") {
+			depth += 1;
+			start = cursor;
+			cursor -= 1;
+			continue;
+		}
+		if (character === "(" || character === "[" || character === "{") {
+			if (depth > 0) {
+				depth -= 1;
+				start = cursor;
+				cursor -= 1;
+				continue;
+			}
+			break;
+		}
+		if (depth > 0) {
+			start = cursor;
+			cursor -= 1;
+			continue;
+		}
+		if (/[A-Za-z0-9_$.\u0001]/.test(character)) {
+			start = cursor;
+			cursor -= 1;
+			continue;
+		}
+		break;
+	}
+	const raw = code.slice(start, end + 1).trim();
+	return raw.length > 0 ? raw : null;
+}
+
 /** Calls inside strings or comments are skipped. A non-literal write path fails closed. */
-function scanInterpreterWrites(code: string, language: "py" | "js", targets: ExtractedTargets): void {
+function scanInterpreterWrites(
+	code: string,
+	language: "py" | "js",
+	targets: ExtractedTargets,
+	scriptDir?: string,
+): void {
 	let index = 0;
 	const recognizedPathMethodIndexes = new Set<number>();
 	const pythonAliases = language === "py" ? collectPythonFileImportAliases(code) : undefined;
 	const assignments = collectSimpleInterpreterAssignments(code, language);
+	const maskedCode = maskInterpreterExecutableCode(code, language);
 	while (index < code.length) {
 		if (language === "js" && code[index] === "`") {
 			const template = readJavaScriptTemplate(code, index);
 			if (template) {
-				for (const expression of template.expressions) scanInterpreterWrites(expression, "js", targets);
+				for (const expression of template.expressions) scanInterpreterWrites(expression, "js", targets, scriptDir);
 				index = template.end;
 				continue;
 			}
@@ -7184,14 +7369,14 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 						: undefined;
 					if (receiverModule === "io" || receiverModule === "codecs") {
 						const details = pythonOpenDetails(code, callAt + 1);
-						if (details) literalWrite(targets, details.file, details.writes, assignments, index);
+						if (details) literalWrite(targets, details.file, details.writes, assignments, index, scriptDir);
 						else {
 							targets.explicitMutation = true;
 							targets.unknown = true;
 						}
 					} else if (receiverModule === "os") {
 						const details = pythonOsOpenDetails(code, callAt + 1);
-						if (details) literalWrite(targets, details.path, details.writes, assignments, index);
+						if (details) literalWrite(targets, details.path, details.writes, assignments, index, scriptDir);
 						else {
 							targets.explicitMutation = true;
 							targets.unknown = true;
@@ -7202,12 +7387,29 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 							targets.explicitMutation = true;
 							targets.unknown = true;
 							const first = readArg(code, callAt + 1);
-							if (first) addDestinationGjcReferences(first.raw, targets);
+							if (first) {
+								addDestinationGjcReferences(
+									first.raw,
+									targets,
+									destinationEvaluationContext(assignments, index, scriptDir),
+								);
+							}
 						}
 					}
 				} else {
 					targets.explicitMutation = true;
-					targets.unknown = true;
+					const receiverRaw = interpreterReceiverExpression(code, maskedCode, receiverDot);
+					const receiver = receiverRaw
+						? evaluateDestinationExpression(
+								receiverRaw,
+								knownDestinationPathBase(""),
+								targets,
+								"",
+								destinationEvaluationContext(assignments, index, scriptDir),
+							)
+						: UNKNOWN_DESTINATION_PATH_BASE;
+					if (!receiver.unknown && receiver.value.trim().length > 0) addPath(targets, receiver.value.trim());
+					else targets.unknown = true;
 				}
 				index = Math.max(callAt + 1, index + name.length);
 				continue;
@@ -7292,16 +7494,17 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 				const writes = method[1] === "open" ? pathlibOpenModeWrites(code, ctor.after) : true;
 				if (writes !== false) {
 					targets.explicitMutation = true;
-					const receiver = literalPathReceiver(ctor.parts);
+					const context = destinationEvaluationContext(assignments, index, scriptDir);
+					const receiver = literalPathReceiver(ctor.parts, targets, context);
 					if (writes === null || receiver === null || receiver.length === 0) {
 						targets.unknown = true;
-						addDestinationGjcReferencesForPathParts(ctor.parts, targets);
+						addDestinationGjcReferencesForPathParts(ctor.parts, targets, context);
 					} else addPath(targets, receiver);
 					if (method[1] === "rename" || method[1] === "replace") {
 						const callAt = ctor.after + method[0].indexOf("(");
 						const destination = readArg(code, callAt + 1);
 						if (!destination) targets.unknown = true;
-						else literalWrite(targets, destination.raw, true, assignments, index);
+						else literalWrite(targets, destination.raw, true, assignments, index, scriptDir);
 					} else if (method[1] === "symlink_to" || method[1] === "hardlink_to") {
 						// The link receiver aliases its target operand; a later write through
 						// the fresh link reaches runtime-owned `.gjc/**` when the target does.
@@ -7323,7 +7526,7 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 				index = Math.max(argAt, index + name.length);
 				continue;
 			}
-			literalWrite(targets, undefined, null, assignments, index);
+			literalWrite(targets, undefined, null, assignments, index, scriptDir);
 			index = Math.max(argAt, index + 1);
 			continue;
 		}
@@ -7353,7 +7556,7 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 		}
 		if (pythonOsOpen) {
 			const details = pythonOsOpenDetails(code, argAt);
-			if (details) literalWrite(targets, details.path, details.writes, assignments, index);
+			if (details) literalWrite(targets, details.path, details.writes, assignments, index, scriptDir);
 			else {
 				targets.explicitMutation = true;
 				targets.unknown = true;
@@ -7364,13 +7567,13 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 		if ((open && dotted === "") || jsOpenCall) {
 			if (language === "py" && open && dotted === "") {
 				const details = pythonOpenDetails(code, argAt);
-				if (details) literalWrite(targets, details.file, details.writes, assignments, index);
+				if (details) literalWrite(targets, details.file, details.writes, assignments, index, scriptDir);
 				else {
 					targets.explicitMutation = true;
 					targets.unknown = true;
 				}
 			} else {
-				literalWrite(targets, first.raw, jsOpenModeWrites(code, first), assignments, index);
+				literalWrite(targets, first.raw, jsOpenModeWrites(code, first), assignments, index, scriptDir);
 			}
 			index = Math.max(first.end, index + 1);
 			continue;
@@ -7387,8 +7590,8 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 				if (secondArg.name === null || PYTHON_DESTINATION_KEYWORDS.has(secondArg.name))
 					destination = secondArg.value;
 			}
-			if (destination !== undefined) literalWrite(targets, destination, true, assignments, index);
-			else literalWrite(targets, undefined, null, assignments, index);
+			if (destination !== undefined) literalWrite(targets, destination, true, assignments, index, scriptDir);
+			else literalWrite(targets, undefined, null, assignments, index, scriptDir);
 			index = Math.max(second?.end ?? first.end, index + 1);
 			continue;
 		}
@@ -7399,7 +7602,8 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 					dotted === "rm" ||
 					(dotted === "" && (effectiveName === "rmSync" || effectiveName === "rm"))) &&
 				hasRecursiveOptionAfter(code, first.end));
-		if (!COPY_SOURCE_MUTATORS.has(mutatorName)) literalWrite(targets, firstValue, true, assignments, index);
+		if (!COPY_SOURCE_MUTATORS.has(mutatorName))
+			literalWrite(targets, firstValue, true, assignments, index, scriptDir);
 		if (recursiveDelete) {
 			let literal = simpleLiteral(firstValue);
 			if (literal === null) {
@@ -7411,10 +7615,10 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 		let end = first.end;
 		if (TWO_ARG_MUTATORS.has(mutatorName)) {
 			const second = nextCallArg(code, first.end);
-			if (!second) literalWrite(targets, undefined, null, assignments, index);
+			if (!second) literalWrite(targets, undefined, null, assignments, index, scriptDir);
 			else {
 				const secondValue = language === "py" ? pythonArgument(second.raw).value : second.raw;
-				literalWrite(targets, secondValue, true, assignments, index);
+				literalWrite(targets, secondValue, true, assignments, index, scriptDir);
 				end = second.end;
 			}
 		}
@@ -8807,6 +9011,7 @@ function scanFileBackedScriptTargets(
 	language: "py" | "js" | "shell",
 	cwd?: string | null,
 	initialEnv?: Readonly<Record<string, string>>,
+	scriptDir?: string,
 ): ExtractedTargets {
 	const scanned: ExtractedTargets = { paths: [], unknown: false };
 	if (language === "shell") {
@@ -8821,7 +9026,7 @@ function scanFileBackedScriptTargets(
 			...(nested.fileBackedInterpreters ? { fileBackedInterpreters: nested.fileBackedInterpreters } : {}),
 		};
 	}
-	scanInterpreterWrites(script, language, scanned);
+	scanInterpreterWrites(script, language, scanned, scriptDir);
 	if (language === "py") {
 		collectPythonSystemWrites(script, scanned, 0, false);
 		collectPythonSubprocessLiteralWrites(script, scanned);
@@ -8876,6 +9081,7 @@ async function collectFileBackedInterpreterScriptTargets(
 			return;
 		}
 		const scriptDir = resolved.absolutePath ? path.dirname(resolved.absolutePath) : effectiveCwd;
+		const scriptBaseDir = resolved.absolutePath ? path.dirname(resolved.absolutePath) : undefined;
 		const operandMatchesPath = (rawPath: string): boolean => {
 			const target = resolveRawPath(effectiveCwd, rawPath);
 			if (target.unknown || !target.absolutePath || !resolved.absolutePath) return false;
@@ -8913,7 +9119,7 @@ async function collectFileBackedInterpreterScriptTargets(
 				`The file-backed script \`${fact.operand}\` uses opaque JavaScript execution (eval, Function, dynamic require/import, or reflective module loading); its writes could not be verified statically.`,
 			);
 		}
-		const scanned = scanFileBackedScriptTargets(sourceText, fact.language, effectiveCwd, initialEnv);
+		const scanned = scanFileBackedScriptTargets(sourceText, fact.language, effectiveCwd, initialEnv, scriptBaseDir);
 		if (scanned.unknown || scanned.unresolved) {
 			markUndetermined(
 				`The file-backed script \`${fact.operand}\` contains a write whose destination could not be resolved statically.`,
