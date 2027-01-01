@@ -9,6 +9,7 @@ import {
 	ManagedSessionStorageTestHooks,
 	managedDirectoryRoot,
 	replaceManagedFileSync,
+	SCRUBBED_REMNANT_MIN_AGE_MS,
 } from "../../src/session/internal/managed-session-storage";
 
 const killFixture = path.join(import.meta.dir, "../fixtures/managed-receipt-step-kill.ts");
@@ -92,6 +93,19 @@ async function waitFor(predicate: () => boolean, timeoutMs = 10_000): Promise<vo
 		await Bun.sleep(20);
 	}
 	throw new Error("waitFor timed out");
+}
+
+/** Yield the real event loop under fake timers, where Bun.sleep never resolves. */
+async function waitForRealIo(predicate: () => boolean, attempts = 500): Promise<void> {
+	for (let attempt = 0; attempt < attempts; attempt++) {
+		if (predicate()) return;
+		await fs.promises.lstat(root);
+	}
+	throw new Error("waitForRealIo timed out");
+}
+
+async function yieldRealIo(attempts = 20): Promise<void> {
+	for (let attempt = 0; attempt < attempts; attempt++) await fs.promises.lstat(root);
 }
 
 function markerFiles(targetRoot: string): string[] {
@@ -755,6 +769,73 @@ describe("pending-work bounded root accounting", () => {
 			expect(JSON.stringify(store.captureTree(""))).not.toContain(".gjc-pending-work");
 		} finally {
 			store.close();
+		}
+	});
+});
+
+describe("pending-work delayed remnant reaping", () => {
+	it("reaps a cold-discovered fresh remnant after the minimum age without listing the root", async () => {
+		vi.useFakeTimers();
+		const scope = createScope(root);
+		const remnant = path.join(scope, ".gjc-exact-unlink-placeholder-fresh");
+		fs.writeFileSync(remnant, "", { mode: 0o600 });
+		const store = openStore(root, scope);
+		const counter = installRootEntryCounter(scope);
+		try {
+			store.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
+			counter.reset();
+			await yieldRealIo();
+			expect(fs.existsSync(remnant)).toBe(true);
+			expect(counter.entries).toBe(0);
+
+			vi.advanceTimersByTime(SCRUBBED_REMNANT_MIN_AGE_MS + 1_000);
+			await waitForRealIo(() => !fs.existsSync(remnant));
+			expect(counter.entries).toBe(0);
+		} finally {
+			counter.restore();
+			store.close();
+			vi.useRealTimers();
+		}
+	});
+
+	it("cancels the delayed remnant pass when the store closes first", async () => {
+		vi.useFakeTimers();
+		const scope = createScope(root);
+		const remnant = path.join(scope, ".gjc-exact-unlink-placeholder-close");
+		fs.writeFileSync(remnant, "", { mode: 0o600 });
+		const store = openStore(root, scope);
+		const counter = installRootEntryCounter(scope);
+		try {
+			store.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
+			counter.reset();
+			store.close();
+			vi.advanceTimersByTime(SCRUBBED_REMNANT_MIN_AGE_MS + 1_000);
+			await yieldRealIo();
+			expect(fs.existsSync(remnant)).toBe(true);
+			expect(counter.entries).toBe(0);
+		} finally {
+			counter.restore();
+			vi.useRealTimers();
+		}
+	});
+
+	it("does not postpone a tracked fresh remnant across markerless cold passes", async () => {
+		vi.useFakeTimers();
+		const scope = createScope(root);
+		const remnant = path.join(scope, ".gjc-exact-unlink-placeholder-markerless");
+		fs.writeFileSync(remnant, "", { mode: 0o600 });
+		const store = new ManagedSessionDescendantStore(managedDirectoryRoot(scope), scope);
+		try {
+			store.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
+			await yieldRealIo();
+			vi.advanceTimersByTime(5 * 60_000);
+			store.publishNoReplaceSync("warm-2.log", Buffer.from("warm again\n"));
+			await yieldRealIo();
+			vi.advanceTimersByTime(SCRUBBED_REMNANT_MIN_AGE_MS + 1_000 - 5 * 60_000);
+			await waitForRealIo(() => !fs.existsSync(remnant));
+		} finally {
+			store.close();
+			vi.useRealTimers();
 		}
 	});
 });

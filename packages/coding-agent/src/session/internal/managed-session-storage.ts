@@ -113,6 +113,8 @@ export function exactReplaceTransientRetryLimitForTests(): number | undefined {
 
 const REPLACEMENT_CLEANUP_RECEIPT_MAX_BYTES = 64 * 1024;
 const REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT = MANAGED_ARTIFACT_MAX_FILES;
+const KNOWN_REMNANT_LIMIT = REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT * 2;
+const KNOWN_REMNANT_SLOT_LIMIT = REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT;
 export const MANAGED_ARTIFACT_COPY_BATCH_SIZE = 256;
 const LOCK_LEASE_MS = 60_000;
 const LOCK_HEARTBEAT_MS = 10_000;
@@ -2701,6 +2703,7 @@ export class ManagedSessionDescendantStore {
 	#remnantReapInFlight = false;
 	#remnantReapTimer: NodeJS.Timeout | undefined;
 	#knownRemnants = new Map<string, number>();
+	#knownRemnantPendingSlots = new Set<string>();
 	#deferredRemnantNames = new Set<string>();
 	readonly #authorityBaseDir: string;
 	/** Logical profile root inherited by nested managed session destinations. */
@@ -3047,6 +3050,7 @@ export class ManagedSessionDescendantStore {
 			this.#remnantReapTimer = undefined;
 		}
 		this.#knownRemnants.clear();
+		this.#knownRemnantPendingSlots.clear();
 		this.#deferredRemnantNames.clear();
 		try {
 			this.#sweepOrphanPendingWorkMarkers();
@@ -4237,7 +4241,10 @@ export class ManagedSessionDescendantStore {
 		// it was needed: a scope over the limit failed every mutation forever and
 		// could never reclaim the inert remnants blocking eviction. Reaping is
 		// asynchronous and never fails the triggering mutation.
-		if (reapCandidates.length > 0) this.#scheduleRemnantReap([...reapCandidates, ...pendingSlotNames]);
+		if (reapCandidates.length > 0) {
+			this.#noteColdRemnantNames(reapCandidates, pendingSlotNames);
+			this.#scheduleRemnantReap([...reapCandidates, ...pendingSlotNames]);
+		}
 		if (examined > REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT)
 			throw new Error("managed_replace_cleanup_receipt_limit_exceeded");
 		if (!markerAuthority) {
@@ -4319,7 +4326,11 @@ export class ManagedSessionDescendantStore {
 			this.#knownRemnants.delete(name);
 			due.push(name);
 		}
-		if (due.length > 0) this.#scheduleRemnantReap(due);
+		if (due.length > 0) {
+			const pendingSlots = [...this.#knownRemnantPendingSlots];
+			this.#scheduleRemnantReap(pendingSlots.length > 0 ? [...due, ...pendingSlots] : due);
+		}
+		if (this.#knownRemnants.size === 0) this.#knownRemnantPendingSlots.clear();
 		this.#armRemnantReapTimer();
 	}
 
@@ -4328,7 +4339,28 @@ export class ManagedSessionDescendantStore {
 		const dueAt = Date.now() + SCRUBBED_REMNANT_MIN_AGE_MS + 1_000;
 		for (const name of names) {
 			if (!isRemnantReapCandidateName(name) || name !== path.basename(name)) continue;
-			if (!this.#knownRemnants.has(name)) this.#knownRemnants.set(name, dueAt);
+			if (this.#knownRemnants.has(name)) continue;
+			if (this.#knownRemnants.size >= KNOWN_REMNANT_LIMIT) break;
+			this.#knownRemnants.set(name, dueAt);
+		}
+		this.#armRemnantReapTimer();
+	}
+
+	#noteColdRemnantNames(candidates: readonly string[], pendingSlotNames: readonly string[]): void {
+		if (this.#closed || candidates.length === 0) return;
+		const dueAt = Date.now() + SCRUBBED_REMNANT_MIN_AGE_MS + 1_000;
+		const newSlots = new Set<string>();
+		for (const name of pendingSlotNames) {
+			if (name !== path.basename(name) || this.#knownRemnantPendingSlots.has(name) || newSlots.has(name)) continue;
+			if (this.#knownRemnantPendingSlots.size + newSlots.size >= KNOWN_REMNANT_SLOT_LIMIT) return;
+			newSlots.add(name);
+		}
+		for (const name of newSlots) this.#knownRemnantPendingSlots.add(name);
+		for (const name of candidates) {
+			if (!isRemnantReapCandidateName(name) || name !== path.basename(name)) continue;
+			if (this.#knownRemnants.has(name)) continue;
+			if (this.#knownRemnants.size >= KNOWN_REMNANT_LIMIT) break;
+			this.#knownRemnants.set(name, dueAt);
 		}
 		this.#armRemnantReapTimer();
 	}
