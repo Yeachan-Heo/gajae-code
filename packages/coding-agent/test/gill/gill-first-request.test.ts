@@ -309,6 +309,9 @@ describe("Gill first-request preview contributor", () => {
 			expect(await contributor({ prompt: "Edit logs/a.log to remove the failure" })).toBeUndefined();
 			expect(await contributor({ prompt: "Why is logs/a.log:1-5 failing?" })).toBeUndefined();
 			expect(await contributor({ prompt: "Why is logs/a.log:raw failing?" })).toBeUndefined();
+			expect(await contributor({ prompt: "Why is `logs/a.log`:raw failing?" })).toBeUndefined();
+			expect(await contributor({ prompt: 'Why is "logs/a.log":1-5 failing?' })).toBeUndefined();
+			expect(await contributor({ prompt: "Why is `logs/a.log:raw` failing?" })).toBeUndefined();
 
 			const manager = SessionManager.inMemory();
 			manager.appendMessage({

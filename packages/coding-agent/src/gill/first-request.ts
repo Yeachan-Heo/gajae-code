@@ -94,7 +94,7 @@ function hasExplicitSelectorForPath(prompt: string, candidate: string): boolean 
 	while (cursor < prompt.length) {
 		const index = prompt.indexOf(candidate, cursor);
 		if (index < 0) break;
-		const tail = prompt.slice(index + candidate.length);
+		const tail = prompt.slice(index + candidate.length).replace(/^[`"')}]+/u, "");
 		if (tail.startsWith(":") && tail.length > 1 && !/^\s/u.test(tail.slice(1))) return true;
 		cursor = index + candidate.length;
 	}

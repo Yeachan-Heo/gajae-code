@@ -45,7 +45,6 @@ const COUNT_PATTERN =
 const LIST_ALL_PATTERN =
 	/\b(?:list|enumerate|show|give|report|return|print|output)\b[\s\S]*\b(?:all|every|each)\b|\b(?:all|every|each)\s+(?:matching\s+)?(?:lines?|rows?|matches?|occurrences?|entries|items?)\b|(?:모두|모든|전부|나열|목록)|(?:すべて|全て|全部|列挙|一覧)/iu;
 
-const QUOTED_LITERAL_PATTERN = /`([^`]*)`|"((?:[^"\\]|\\.)*)"|'([^']*)'/g;
 const KEYWORD_LITERAL_PATTERN =
 	/(?:containing|contains?|matching|matches?(?:\s+for)?|occurrences?\s+of|instances?\s+of|lines?\s+(?:with|containing)|rows?\s+(?:with|containing))\s+(?:the\s+)?(?:(?:literal|word|string|text|token|phrase|keyword|term)\s+)?(?:`([^`]*)`|"((?:[^"\\]|\\.)*)"|'([^']*)'|([^\s,;]+))/i;
 const STOPWORD_LITERALS = new Set([
@@ -173,25 +172,22 @@ export function extractDeterministicSourcePaths(requestText: string): string[] {
 	return paths;
 }
 
-function literalFromQuotedMatch(match: RegExpExecArray): string | undefined {
-	const raw = match[1] ?? match[2] ?? match[3];
-	if (raw === undefined) return undefined;
-	if (match[2] !== undefined) {
-		try {
-			return JSON.parse(`"${raw}"`) as string;
-		} catch {
-			return raw;
-		}
-	}
-	return raw;
+function isExplicitClauseAction(text: string): boolean {
+	return /^(?:(?:and|or|then)\s+)?(?:also\s+)?(?:count|report|list|show|give|print|output|return|include|tally|enumerate|total|tell|explain|verify|check|describe|state|provide|fetch|find|compute|calculate)\b/iu.test(
+		text,
+	);
 }
 
 function unquotedLiteralEndsClause(after: string): boolean {
-	if (after.trim().length === 0) return true;
-	if (/^[\s]*[.,;:!?)\]}]/u.test(after)) return true;
-	return /^[\s]+(?:and|or|then)\b[\s]+(?:also\s+)?(?:count|report|list|show|give|print|output|return|include|tally|enumerate|total|tell|explain|verify|check|describe|state|provide|fetch|find|compute|calculate)\b/iu.test(
-		after,
-	);
+	const trimmed = after.trimStart();
+	if (trimmed.length === 0) return true;
+	const punctuation = /^[.,;:!?)\]}]/u.exec(trimmed);
+	if (punctuation) {
+		const remainder = trimmed.slice(punctuation[0].length).trimStart();
+		return remainder.length === 0 || isExplicitClauseAction(remainder);
+	}
+	if (after.length === trimmed.length) return false;
+	return /^(?:and|or|then)\b/iu.test(trimmed) && isExplicitClauseAction(trimmed);
 }
 
 function extractLiteral(requestText: string): string | undefined {
@@ -200,8 +196,10 @@ function extractLiteral(requestText: string): string | undefined {
 	// skip rejected candidates (such as a quoted source path) and keep scanning.
 	const keywordPattern = new RegExp(KEYWORD_LITERAL_PATTERN.source, `${KEYWORD_LITERAL_PATTERN.flags}g`);
 	for (const keyword of requestText.matchAll(keywordPattern)) {
+		const after = requestText.slice((keyword.index ?? 0) + keyword[0].length);
 		const quoted = keyword[1] ?? keyword[2] ?? keyword[3];
 		if (quoted !== undefined) {
+			if (!unquotedLiteralEndsClause(after)) continue;
 			const decoded =
 				keyword[2] !== undefined
 					? (() => {
@@ -217,19 +215,10 @@ function extractLiteral(requestText: string): string | undefined {
 			continue;
 		}
 		if (keyword[4] !== undefined) {
-			const after = requestText.slice((keyword.index ?? 0) + keyword[0].length);
 			if (!unquotedLiteralEndsClause(after)) continue;
 			const cleaned = normalizeUnquotedLiteral(keyword[4]);
 			if (cleaned !== undefined && !looksLikeSourcePath(cleaned) && !sourcePaths.has(cleaned)) return cleaned;
 		}
-	}
-	// Fall back to a quoted/backticked literal that is not a source path.
-	for (const match of requestText.matchAll(QUOTED_LITERAL_PATTERN)) {
-		const literal = literalFromQuotedMatch(match);
-		if (literal === undefined) continue;
-		if (normalizeQuotedLiteral(literal) === undefined) continue;
-		if (looksLikeSourcePath(literal) || sourcePaths.has(literal)) continue;
-		return literal;
 	}
 	return undefined;
 }

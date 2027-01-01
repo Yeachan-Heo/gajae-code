@@ -4192,8 +4192,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// Track masked output for streaming previews (tail only)
 		let maskedPreviewText = "";
 		const previewTailBuffer = new TailBuffer(spillThreshold);
-		const previewRawTail = new TailBuffer(2048);
 		let previewBatcher: ReturnType<typeof createMaskedStreamBatcher> | undefined;
+		let awaitingPreviewTail: TailBuffer | undefined;
+		let awaitingPreviewBatcher: ReturnType<typeof createMaskedStreamBatcher> | undefined;
 		const pushMaskedPreview = (text: string): void => {
 			previewTailBuffer.append(text);
 			maskedPreviewText = previewTailBuffer.text();
@@ -4210,15 +4211,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					try {
 						if (previewBatcher) {
 							await previewBatcher.flush();
-						} else {
-							const rawTail = previewRawTail.text();
-							if (rawTail) {
-								const redacted = await redactCompletionText(this.session.settings, rawTail, {
-									snapshot: ptyRedaction.snapshot,
-									admissionFailed: ptyRedaction.admissionFailed,
-								});
-								maskedPreviewText = redacted.ok ? redacted.text : redacted.message;
-							}
+						} else if (awaitingPreviewBatcher) {
+							await awaitingPreviewBatcher.flush();
+							const maskedTail = awaitingPreviewTail?.text() ?? "";
+							if (maskedTail) maskedPreviewText = maskedTail;
 						}
 					} catch {
 						maskedPreviewText = "[output withheld: secret redaction failed]";
@@ -4256,6 +4252,15 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				settings: this.session.settings,
 				redaction: ptyRedaction,
 				emit: pushMaskedPreview,
+			});
+		} else {
+			awaitingPreviewTail = new TailBuffer(2048);
+			awaitingPreviewBatcher = createMaskedStreamBatcher({
+				settings: this.session.settings,
+				redaction: ptyRedaction,
+				emit: text => {
+					awaitingPreviewTail?.append(text);
+				},
 			});
 		}
 		const artifactPublisher = createBashArtifactPublisher(artifactPublication, this.session.settings, ptyRedaction);
@@ -4449,7 +4454,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						ptyOutputSeen = true;
 						ptyOutputBatcher.push(chunk);
 						previewBatcher?.push(chunk);
-						previewRawTail.append(chunk);
 						awaitingInput.push(chunk);
 					},
 				})
@@ -4460,6 +4464,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					// Completion, error, and a fold all settle this foreground wait.
 					.finally(async () => {
 						await previewBatcher?.flush();
+						await awaitingPreviewBatcher?.flush();
 						awaitingInput.dispose();
 					})
 			: await executeBash(command, {
@@ -4482,7 +4487,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					// onChunk is throttled and drops chunks; the detector needs all of them.
 					internalRawChunk: true,
 					onRawChunk: chunk => {
-						previewRawTail.append(chunk);
+						awaitingPreviewBatcher?.push(chunk);
 						awaitingInput.push(chunk);
 					},
 					onMinimizedSave: originalText =>
@@ -4506,6 +4511,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					})
 					.finally(async () => {
 						await previewBatcher?.flush();
+						await awaitingPreviewBatcher?.flush();
 						awaitingInput.dispose();
 					});
 		ptyFoldUnregister?.();

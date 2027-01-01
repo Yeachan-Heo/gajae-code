@@ -476,9 +476,12 @@ the exact computed count and the complete ordered matching rows directly,
 instead of a truncated receipt or preview. Matching is plain substring (never a
 regex), preserves numeric fields, duplicates, CRLF line endings and UTF-8 text,
 reports zero matches explicitly, rejects empty literals, and requires quoted or
-clause-terminated single-word unquoted literals (punctuation or an explicit
-count/report/list clause, not another literal; quoted keyword candidates reject
-source paths and scan later introducers). The source goes
+clause-terminated single-word unquoted literals (end punctuation or an explicit
+count/report/list clause, never another literal after a comma/semicolon/conjunction).
+Only literals introduced by a containing/matching phrase qualify; quoted
+candidates reject source paths and trailing alternatives, and later introducers
+are scanned before giving up. Leading topic quotes such as `For "login failures"`
+fall back to the normal read path. The source goes
 through the normal read authorization, masking, layout check and column-cap
 checks; sources over 4 MiB or 100,000 lines and results over the exhaustive
 inline budget fall back to the normal bounded read path. Any failure or

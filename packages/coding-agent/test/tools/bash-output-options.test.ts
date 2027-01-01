@@ -16,7 +16,7 @@ import {
 } from "@gajae-code/coding-agent/session/streaming-output";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
 import { withheldGillDecision } from "../../src/gill/withheld";
-import { BashTool, type BashToolInput } from "../../src/tools/bash";
+import { BashTool, type BashToolDetails, type BashToolInput } from "../../src/tools/bash";
 import { OutputMetaBuilder, wrapToolWithMetaNotice } from "../../src/tools/output-meta";
 
 async function dumpView(chunks: string[], view: OutputView, maxColumns = 0) {
@@ -615,6 +615,39 @@ describe("bash output option", () => {
 		} as unknown as AgentToolContext);
 		return result.content.map(block => (block.type === "text" ? block.text : "")).join("");
 	}
+
+	it("masks awaiting-input previews when a long plain secret starts before the raw tail window", async () => {
+		const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "bash-output-options-awaiting-secret-"));
+		const secret = `SECRETPREFIX-${"S".repeat(3000)}-LEAKSUFFIX`;
+		try {
+			await Bun.write(path.join(agentDir, "secrets.yml"), `- type: plain\n  content: ${secret}\n`);
+			settings.override("secrets.enabled", true);
+			const cwdSpy = spyOn(settings, "getCwd").mockReturnValue(dir);
+			const agentDirSpy = spyOn(settings, "getAgentDir").mockReturnValue(agentDir);
+			try {
+				const updates: string[] = [];
+				const command = `printf '%s\\n' '${secret}'; printf 'To authenticate, visit:\\n\\n\\thttps://login.tailscale.com/a/abc123\\n'; sleep 4.2`;
+				await wrapToolWithMetaNotice(createTool()).execute(
+					"awaiting-secret",
+					{ command, timeout: 20 },
+					undefined,
+					(partial: AgentToolResult<BashToolDetails>) => {
+						if (!partial.details?.awaitingInput) return;
+						updates.push(partial.content.map(block => (block.type === "text" ? block.text : "")).join("\n"));
+					},
+					{ settings } as unknown as AgentToolContext,
+				);
+				expect(updates.length).toBe(1);
+				expect(updates[0]).not.toContain("LEAKSUFFIX");
+				expect(updates[0]).not.toContain("S".repeat(128));
+			} finally {
+				cwdSpy.mockRestore();
+				agentDirSpy.mockRestore();
+			}
+		} finally {
+			await fs.rm(agentDir, { recursive: true, force: true });
+		}
+	}, 15_000);
 
 	it("fails closed for a match view when secret loading partially fails", async () => {
 		const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "bash-output-options-agent-"));
