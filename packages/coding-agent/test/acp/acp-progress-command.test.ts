@@ -223,6 +223,7 @@ describe("ACP /progress builtin", () => {
 			expect(progressText()).toBe(1);
 			// No model turn ran at any point.
 			expect(updates.map(update => update.update.sessionUpdate)).not.toContain("user_message_chunk");
+			await agent.closeSession({ sessionId });
 		} finally {
 			abort.abort();
 		}
