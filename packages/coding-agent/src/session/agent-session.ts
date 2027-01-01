@@ -33985,7 +33985,9 @@ export class AgentSession {
 			rollbackInsertedTools();
 			throw new Error("Image-generation tool availability sync was superseded");
 		}
-		if (!shouldActivate) removeOwnedRegisteredImageTool();
+		// A resolvable role keeps its adapter registered even when an explicit empty
+		// tool selection leaves it inactive, so a later explicit selection can adopt it.
+		if (!resolvable) removeOwnedRegisteredImageTool();
 	}
 	async #applySwitchedGlobalProfile(
 		profileName: string | undefined,

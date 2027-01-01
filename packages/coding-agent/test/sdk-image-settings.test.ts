@@ -133,4 +133,40 @@ describe("direct SDK image tool settings", () => {
 		expect(session.getAllToolNames()).not.toContain("generate_image");
 		expect(session.getActiveToolNames()).not.toContain("generate_image");
 	}, 30_000);
+
+	it("keeps generate_image registered for explicit selection when toolNames is empty", async () => {
+		const imageModel = getBundledModel("openai", "gpt-image-2");
+		if (!imageModel) throw new Error("Expected bundled OpenAI image model");
+
+		tempDir = TempDir.createSync("@sdk-image-empty-tools-");
+		const cwd = tempDir.path();
+		authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
+		const modelRegistry = new ModelRegistry(authStorage);
+		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([imageModel]);
+
+		const created = await createAgentSession({
+			cwd,
+			agentDir: cwd,
+			authStorage,
+			modelRegistry,
+			settings: Settings.isolated({ modelRoles: { image: `${imageModel.provider}/${imageModel.id}` } }),
+			model: imageModel,
+			sessionManager: SessionManager.inMemory(cwd),
+			toolNames: [],
+			disableExtensionDiscovery: true,
+			extensions: [],
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			enableMCP: false,
+			enableLsp: false,
+		});
+		session = created.session;
+
+		expect(session.getActiveToolNames()).not.toContain("generate_image");
+		expect(session.getAllToolNames()).toContain("generate_image");
+		await session.setActiveToolsByName(["generate_image"], { persistMCPSelection: false });
+		expect(session.getActiveToolNames()).toEqual(["generate_image"]);
+	}, 30_000);
 });
