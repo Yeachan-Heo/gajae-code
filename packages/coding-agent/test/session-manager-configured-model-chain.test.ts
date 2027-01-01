@@ -386,10 +386,7 @@ describe("SessionManager configured model chain persistence", () => {
 
 			// Simulate an interrupted write that left only the chain record carrying High,
 			// without the standalone thinking entry or the model-change receipt.
-			const persistedLines = fs
-				.readFileSync(sessionFile, "utf8")
-				.split("\n")
-				.filter(line => line.length > 0);
+			const persistedLines = (await Bun.file(sessionFile).text()).split("\n").filter(line => line.length > 0);
 			const firstChainIndex = persistedLines.findIndex(line => {
 				try {
 					return (JSON.parse(line) as { type?: unknown }).type === "configured_model_chain";
@@ -492,10 +489,7 @@ describe("SessionManager configured model chain persistence", () => {
 
 			// Simulate an interrupted write that left only the chain record carrying High,
 			// without the standalone thinking entry or the model-change receipt.
-			const persistedLines = fs
-				.readFileSync(sessionFile, "utf8")
-				.split("\n")
-				.filter(line => line.length > 0);
+			const persistedLines = (await Bun.file(sessionFile).text()).split("\n").filter(line => line.length > 0);
 			const firstChainIndex = persistedLines.findIndex(line => {
 				try {
 					return (JSON.parse(line) as { type?: unknown }).type === "configured_model_chain";
@@ -725,7 +719,7 @@ describe("SessionManager configured model chain persistence", () => {
 
 			const markerPath = findSidecarCommit(root);
 			if (!markerPath) throw new Error("Expected a sidecar commit marker");
-			const marker = JSON.parse(fs.readFileSync(markerPath, "utf8"));
+			const marker = JSON.parse(await Bun.file(markerPath).text());
 			expect(marker.providerStateKeyVersion).toBe(2);
 			delete marker.providerStateKeyVersion;
 			const lastModelChange = [...marker.providerStateEntries]
@@ -735,7 +729,7 @@ describe("SessionManager configured model chain persistence", () => {
 				(entry: { type?: string; id?: string }) =>
 					entry.type !== "model_change" || entry.id === lastModelChange?.id,
 			);
-			fs.writeFileSync(markerPath, `${JSON.stringify(marker)}\n`);
+			await Bun.write(markerPath, `${JSON.stringify(marker)}\n`);
 
 			const cold = await SessionManager.open(sessionFile, destination, storage, "copy-retain", "enabled");
 			let coldContext: SessionContext;
@@ -757,7 +751,7 @@ describe("SessionManager configured model chain persistence", () => {
 				await eager.close();
 			}
 
-			const rebuilt = JSON.parse(fs.readFileSync(markerPath, "utf8"));
+			const rebuilt = JSON.parse(await Bun.file(markerPath).text());
 			expect(rebuilt.providerStateKeyVersion).toBe(2);
 			expect(
 				rebuilt.providerStateEntries.filter((entry: { type?: string }) => entry.type === "model_change"),
