@@ -585,6 +585,92 @@ describe("pending-work receipt migration and crash recovery", () => {
 		expect(fs.existsSync(preparedPath)).toBe(true);
 		expect(await Bun.file(preparedPath).text()).toBe("unrelated\n");
 	});
+
+	it("retains a prepared receipt and marker when staging repair fails transiently, then retries", async () => {
+		const scope = createScope(root);
+		const child = spawnKillFixture("marker-before-receipt");
+		await child.exited;
+		if (child.exitCode !== null) {
+			throw new Error(
+				`Fixture exited ${child.exitCode} without killing: ${await new Response(child.stderr).text()}`,
+			);
+		}
+		const entries = fs.readdirSync(scope);
+		const prepared = entries.find(name => name.startsWith(".gjc-replace-receipt-prepared-"));
+		const staging = entries.find(name => name.startsWith(".session.jsonl.") && name.endsWith(".replacement"));
+		expect(prepared).toBeDefined();
+		expect(staging).toBeDefined();
+		const preparedPath = path.join(scope, prepared!);
+		const stagingPath = path.join(scope, staging!);
+		const markers = markerFiles(root);
+		expect(markers).toHaveLength(1);
+		const aged = new Date(Date.now() - SCRUBBED_REMNANT_MIN_AGE_MS - 5_000);
+		fs.utimesSync(markers[0]!, aged, aged);
+
+		const realExactUnlinkDirect = native.exactUnlinkDirect;
+		let failuresRemaining = 20;
+		vi.spyOn(native, "exactUnlinkDirect").mockImplementation((pathname, expected) => {
+			if (failuresRemaining > 0 && pathname === stagingPath) {
+				failuresRemaining--;
+				return {
+					ok: false,
+					code: "cleanup_pending",
+					detachedPath: path.join(scope, ".gjc-remnant-reap-deferred-staging"),
+				} as NativeExactUnlinkResult;
+			}
+			return realExactUnlinkDirect(pathname, expected);
+		});
+		const store = openStore(root, scope);
+		try {
+			store.publishNoReplaceSync("attempt.log", Buffer.from("attempt\n"));
+			expect(markerFiles(root)).toEqual(markers);
+			expect(fs.existsSync(preparedPath)).toBe(true);
+			expect(fs.existsSync(stagingPath)).toBe(true);
+			vi.restoreAllMocks();
+			store.publishNoReplaceSync("retry.log", Buffer.from("retry\n"));
+			expect(markerFiles(root)).toEqual([]);
+			expect(fs.existsSync(preparedPath)).toBe(false);
+			expect(fs.existsSync(stagingPath)).toBe(false);
+		} finally {
+			vi.restoreAllMocks();
+			store.close();
+		}
+	});
+
+	it("repairs a sibling scope's prepared staging during a cross-parent orphan sweep", async () => {
+		const scopeA = createScope(root);
+		const child = spawnKillFixture("marker-before-receipt");
+		await child.exited;
+		if (child.exitCode !== null) {
+			throw new Error(
+				`Fixture exited ${child.exitCode} without killing: ${await new Response(child.stderr).text()}`,
+			);
+		}
+		const entries = fs.readdirSync(scopeA);
+		const prepared = entries.find(name => name.startsWith(".gjc-replace-receipt-prepared-"));
+		const staging = entries.find(name => name.startsWith(".session.jsonl.") && name.endsWith(".replacement"));
+		expect(prepared).toBeDefined();
+		expect(staging).toBeDefined();
+		const markers = markerFiles(root);
+		expect(markers).toHaveLength(1);
+		const aged = new Date(Date.now() - SCRUBBED_REMNANT_MIN_AGE_MS - 5_000);
+		fs.utimesSync(markers[0]!, aged, aged);
+
+		const scopeB = path.join(root, "other-scope");
+		fs.mkdirSync(scopeB, { recursive: true, mode: 0o700 });
+		const sweeper = openStore(root, scopeB);
+		try {
+			sweeper.publishNoReplaceSync("sweep.log", Buffer.from("sweep\n"));
+		} finally {
+			sweeper.close();
+		}
+		expect(markerFiles(root)).toEqual([]);
+		expect(fs.existsSync(path.join(scopeA, prepared!))).toBe(false);
+		expect(
+			fs.readdirSync(scopeA).filter(name => name.startsWith(".session.jsonl.") && name.endsWith(".replacement")),
+		).toEqual([]);
+		expect(await Bun.file(path.join(scopeA, "session.jsonl")).text()).toBe("predecessor\n");
+	});
 });
 
 describe("unindexed old-writer recovery and marker failures", () => {
@@ -750,7 +836,13 @@ describe("unindexed old-writer recovery and marker failures", () => {
 			expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-"))).toEqual([]);
 			fs.unlinkSync(path.join(root, ".gjc-pending-work"));
 			expect(markerFiles(root)).toEqual([]);
-			store.replaceSync("session.jsonl", Buffer.from("recovered\n"));
+			const counter = installRootEntryCounter(scope);
+			try {
+				store.replaceSync("session.jsonl", Buffer.from("recovered\n"));
+				expect(counter.entries).toBe(0);
+			} finally {
+				counter.restore();
+			}
 			expect(await Bun.file(destination).text()).toBe("recovered\n");
 			expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-"))).toEqual([]);
 			expect(

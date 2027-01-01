@@ -3867,7 +3867,12 @@ export class ManagedSessionDescendantStore {
 	 * is left untouched and a failed removal keeps the receipt for a later
 	 * reconciliation.
 	 */
-	#repairReplacementReceiptStaging(bytes: Uint8Array, receiptPath: string): void {
+	#repairReplacementReceiptStaging(
+		bytes: Uint8Array,
+		receiptPath: string,
+		parentDir: string = this.#baseDir,
+		parentIdentity: ReaperParentIdentity = this.#subtreeRoot,
+	): void {
 		const parsed = parseReplacementCleanupReceipt(bytes);
 		const successor = parsed ? parseReplacementIdentity(parsed.successor) : undefined;
 		const predecessor = parsed ? parseReplacementIdentity(parsed.predecessor) : undefined;
@@ -3875,8 +3880,8 @@ export class ManagedSessionDescendantStore {
 		const destination = path.resolve(parsed.destination);
 		const staging = path.resolve(parsed.staging);
 		if (
-			path.dirname(destination) !== this.#baseDir ||
-			path.dirname(staging) !== this.#baseDir ||
+			path.dirname(destination) !== parentDir ||
+			path.dirname(staging) !== parentDir ||
 			replacementStagingDestination(path.basename(staging)) !== path.basename(destination)
 		)
 			return;
@@ -3902,11 +3907,15 @@ export class ManagedSessionDescendantStore {
 		} else if (stagingStat.nlink === 1n) {
 			allowHardLink = false;
 		} else return;
-		const removed = exactReaperUnlinkSync(staging, stagingStat, successor.sha256, allowHardLink, this.#subtreeRoot);
-		reportNativeRemnantNames(this.#baseDir, names => this.#noteCreatedRemnantNames(names), removed);
+		const removed = exactReaperUnlinkSync(staging, stagingStat, successor.sha256, allowHardLink, parentIdentity);
+		reportNativeRemnantNames(
+			parentDir,
+			parentDir === this.#baseDir ? names => this.#noteCreatedRemnantNames(names) : undefined,
+			removed,
+		);
 		if (removed.ok) {
 			try {
-				fsyncDirectory(this.#baseDir);
+				fsyncDirectory(parentDir);
 			} catch (error) {
 				throw new ReplacementReceiptCaptureDeferredError(
 					receiptPath,
@@ -4204,39 +4213,54 @@ export class ManagedSessionDescendantStore {
 		throw publishFailure(outcome);
 	}
 
-	#removePreparedPendingReceipt(parentPath: string, markerPath: string, marker: PendingWorkMarkerNames): void {
-		if (!marker.preparedName) return;
+	#removePreparedPendingReceipt(parentPath: string, markerPath: string, marker: PendingWorkMarkerNames): boolean {
+		if (!marker.preparedName) return true;
 		const preparedPath = path.join(parentPath, marker.preparedName);
 		const named = lstatBigIntMaybeSync(preparedPath);
-		if (!named?.isFile() || named.isSymbolicLink() || named.nlink !== 1n) return;
+		if (!named) return true;
+		if (!named.isFile() || named.isSymbolicLink() || named.nlink !== 1n) return false;
 		const match = PENDING_WORK_MARKER_NAME.exec(path.basename(markerPath));
 		const markerIdentity = match?.[1]?.split("-");
-		if (markerIdentity?.length !== 2) return;
+		if (markerIdentity?.length !== 2) return false;
 		const expectedDev = BigInt(`0x${markerIdentity[0]}`);
 		const expectedIno = BigInt(`0x${markerIdentity[1]}`);
 		if (
 			canonicalDeviceId(named.dev, managedStoragePlatform()) !== expectedDev ||
 			canonicalFileId(named.ino) !== expectedIno
 		)
-			return;
+			return true;
 		let prepared: ManagedFileSnapshot;
 		try {
 			prepared = captureManagedFilePrefixNoFollow(preparedPath, REPLACEMENT_CLEANUP_RECEIPT_MAX_BYTES);
 		} catch (error) {
-			if (isEnoent(error)) return;
+			if (isEnoent(error)) return true;
 			throw error;
 		}
 		if (
 			canonicalDeviceId(prepared.identity.dev, managedStoragePlatform()) !== expectedDev ||
 			canonicalFileId(prepared.identity.ino) !== expectedIno
 		)
-			return;
-		this.#repairReplacementReceiptStaging(prepared.bytes, preparedPath);
+			return false;
+		let parentIdentity: ReaperParentIdentity;
+		if (parentPath === this.#baseDir) {
+			parentIdentity = this.#subtreeRoot;
+		} else {
+			const parentStat = lstatBigIntMaybeSync(parentPath);
+			if (!parentStat?.isDirectory() || parentStat.isSymbolicLink()) return false;
+			parentIdentity = { dev: parentStat.dev, ino: parentStat.ino };
+		}
+		try {
+			this.#repairReplacementReceiptStaging(prepared.bytes, preparedPath, parentPath, parentIdentity);
+		} catch (error) {
+			if (isRetryableReplacementReceiptCleanupError(error)) return false;
+			throw error;
+		}
 		removeOwnEntry(
 			preparedPath,
 			{ dev: canonicalDeviceId(prepared.identity.dev), ino: canonicalFileId(prepared.identity.ino) },
 			"orphaned pending-work prepared receipt",
 		);
+		return true;
 	}
 
 	#removeOrphanPendingWorkMarker(
@@ -4244,9 +4268,10 @@ export class ManagedSessionDescendantStore {
 		markerPath: string,
 		identity: { readonly dev: bigint; readonly ino: bigint },
 		marker: PendingWorkMarkerNames,
-	): void {
-		this.#removePreparedPendingReceipt(parentPath, markerPath, marker);
+	): boolean {
+		if (!this.#removePreparedPendingReceipt(parentPath, markerPath, marker)) return false;
 		removeOwnEntry(markerPath, identity, "orphaned pending-work marker");
+		return true;
 	}
 
 	#isFreshReservedPendingWorkMarker(
@@ -4385,7 +4410,10 @@ export class ManagedSessionDescendantStore {
 					keep = true;
 					continue;
 				}
-				this.#removeOrphanPendingWorkMarker(parentPath, markerPath, snapshot.identity, marker);
+				if (!this.#removeOrphanPendingWorkMarker(parentPath, markerPath, snapshot.identity, marker)) {
+					keep = true;
+					continue;
+				}
 				if (lstatBigIntMaybeSync(markerPath)) keep = true;
 			}
 			complete = true;
@@ -4469,7 +4497,11 @@ export class ManagedSessionDescendantStore {
 							throw new Error("managed_replace_cleanup_receipt_limit_exceeded");
 						continue;
 					}
-					this.#removeOrphanPendingWorkMarker(this.#baseDir, markerPath, snapshot.identity, marker);
+					if (!this.#removeOrphanPendingWorkMarker(this.#baseDir, markerPath, snapshot.identity, marker)) {
+						occupied++;
+						if (occupied > REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT)
+							throw new Error("managed_replace_cleanup_receipt_limit_exceeded");
+					}
 					continue;
 				}
 				occupied++;
@@ -4528,7 +4560,7 @@ export class ManagedSessionDescendantStore {
 			return;
 		}
 		if (!pendingExists() && !cleanupExists()) {
-			this.#removePreparedPendingReceipt(this.#baseDir, entry.markerPath, marker);
+			if (!this.#removePreparedPendingReceipt(this.#baseDir, entry.markerPath, marker)) return;
 			unregisterPendingWorkMarker(entry.markerPath, entry.keyDir, entry.identity);
 		}
 	}
@@ -4715,7 +4747,8 @@ export class ManagedSessionDescendantStore {
 	}
 
 	#markPendingWorkRegistrationFailed(): void {
-		this.#replacementCleanupReconciled = false;
+		// Marker registration now precedes receipt publication; failure removes staged
+		// files without publishing a receipt, so no cold root pass is needed later.
 	}
 
 	#withUnindexedHardLinkRecovery<T>(relativePath: string, operation: () => T): T {
