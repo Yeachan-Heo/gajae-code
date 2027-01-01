@@ -934,11 +934,15 @@ function replacementReceiptPath(
 const PENDING_WORK_ROOT_NAME = ".gjc-pending-work";
 const PENDING_WORK_MARKER_MAX_BYTES = 4 * 1024;
 const PENDING_WORK_MARKER_NAME = /^\.marker-([0-9a-f]{1,16}-[0-9a-f]{1,16})\.json$/;
+const PENDING_WORK_KEY_DIR_NAME = /^[0-9a-f]{64}$/;
 const PENDING_WORK_TEMP_NAME = /^\.tmp-[1-9][0-9]*-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const PENDING_WORK_ORPHAN_SWEEP_ROOTS = 64;
+const PENDING_WORK_ORPHAN_SWEEP_ENTRIES = 512;
 
 interface PendingWorkMarkerNames {
 	readonly pendingName?: string;
 	readonly cleanupName?: string;
+	readonly parentRelative?: string;
 }
 
 type PendingWorkReceiptIdentity = { readonly dev: bigint; readonly ino: bigint };
@@ -979,6 +983,41 @@ function lstatBigIntMaybeSync(pathname: string): fs.BigIntStats | undefined {
 		if (isEnoent(error)) return undefined;
 		throw error;
 	}
+}
+
+function pendingWorkMarkerAuthorityUnsafe(authority: ManagedDirectoryRoot, baseDir: string): boolean {
+	if (authority.canonicalPath === baseDir) return true;
+	if (lstatMaybeSync(path.join(authority.canonicalPath, ".gjc-managed-session-internal")) !== undefined) return true;
+	return false;
+}
+
+/** Choose one out-of-tree marker authority shared by a configured root and its nested destinations. */
+function selectPendingWorkRoot(
+	root: ManagedDirectoryRoot,
+	profileAgentDir: string | undefined,
+	baseDir: string,
+): ManagedDirectoryRoot | undefined {
+	const candidates: ManagedDirectoryRoot[] = [];
+	if (profileAgentDir) {
+		try {
+			candidates.push(
+				path.resolve(profileAgentDir) === root.canonicalPath ? root : managedDirectoryRoot(profileAgentDir),
+			);
+		} catch {
+			// A missing profile directory leaves only the supplied store root candidate.
+		}
+	}
+	candidates.push(root);
+	for (const candidate of candidates) {
+		try {
+			if (relativeWithinManagedRoot(candidate.canonicalPath, baseDir).length === 0) continue;
+			if (pendingWorkMarkerAuthorityUnsafe(candidate, baseDir)) continue;
+			return candidate;
+		} catch {
+			// Candidates that do not contain the bound parent cannot key this parent safely.
+		}
+	}
+	return undefined;
 }
 
 function pendingWorkReceiptKey(receipt: PendingWorkReceiptIdentity): string {
@@ -1026,7 +1065,21 @@ function isSafeCleanupReceiptBasename(value: unknown): value is string {
 	);
 }
 
+function validatePendingWorkParentRelative(value: unknown): string {
+	if (
+		typeof value !== "string" ||
+		value.length === 0 ||
+		value.length > 1024 ||
+		path.isAbsolute(value) ||
+		value.includes("\\") ||
+		value.split("/").some(part => part === "" || part === "." || part === "..")
+	)
+		throw pendingWorkInvalid();
+	return value;
+}
+
 function validatePendingWorkMarkerNames(names: PendingWorkMarkerNames): PendingWorkMarkerNames {
+	if (names.parentRelative !== undefined) validatePendingWorkParentRelative(names.parentRelative);
 	if (names.pendingName !== undefined && !isSafePendingReceiptBasename(names.pendingName)) throw pendingWorkInvalid();
 	if (names.cleanupName !== undefined && !isSafeCleanupReceiptBasename(names.cleanupName)) throw pendingWorkInvalid();
 	if (names.pendingName === undefined && names.cleanupName === undefined) throw pendingWorkInvalid();
@@ -1052,6 +1105,7 @@ function serializePendingWorkMarker(names: PendingWorkMarkerNames): Buffer {
 			version: 1,
 			...(names.pendingName === undefined ? {} : { pendingName: names.pendingName }),
 			...(names.cleanupName === undefined ? {} : { cleanupName: names.cleanupName }),
+			...(names.parentRelative === undefined ? {} : { parentRelative: names.parentRelative }),
 		}),
 	);
 }
@@ -1066,11 +1120,15 @@ function parsePendingWorkMarker(bytes: Uint8Array): PendingWorkMarkerNames {
 	if (!value || typeof value !== "object" || Array.isArray(value)) throw pendingWorkInvalid();
 	const record = value as Record<string, unknown>;
 	const keys = Object.keys(record);
-	if (record.version !== 1 || keys.some(key => key !== "version" && key !== "pendingName" && key !== "cleanupName"))
+	if (
+		record.version !== 1 ||
+		keys.some(key => key !== "version" && key !== "pendingName" && key !== "cleanupName" && key !== "parentRelative")
+	)
 		throw pendingWorkInvalid();
 	return validatePendingWorkMarkerNames({
 		...(record.pendingName === undefined ? {} : { pendingName: record.pendingName as string }),
 		...(record.cleanupName === undefined ? {} : { cleanupName: record.cleanupName as string }),
+		...(record.parentRelative === undefined ? {} : { parentRelative: record.parentRelative as string }),
 	});
 }
 
@@ -1095,7 +1153,11 @@ function capturePendingWorkMarkerStrict(pathname: string): ManagedFileSnapshot |
 }
 
 function samePendingWorkMarkerNames(left: PendingWorkMarkerNames, right: PendingWorkMarkerNames): boolean {
-	return left.pendingName === right.pendingName && left.cleanupName === right.cleanupName;
+	return (
+		left.pendingName === right.pendingName &&
+		left.cleanupName === right.cleanupName &&
+		left.parentRelative === right.parentRelative
+	);
 }
 
 function pendingWorkPathExists(baseDir: string, name: string): boolean {
@@ -1143,6 +1205,7 @@ function registerPendingWorkMarker(input: {
 	const names = validatePendingWorkMarkerNames({
 		...(input.pendingName === undefined ? {} : { pendingName: input.pendingName }),
 		...(input.cleanupName === undefined ? {} : { cleanupName: input.cleanupName }),
+		parentRelative: validatePendingWorkParentRelative(managedRelativePath(input.root, input.parent).join("/")),
 	});
 	const receiptKey = pendingWorkReceiptKey(input.receiptIdentity);
 	const markerName = `.marker-${receiptKey}.json`;
@@ -2653,6 +2716,7 @@ export class ManagedSessionDescendantStore {
 	readonly #authorityBaseDir: string;
 	/** Logical profile root inherited by nested managed session destinations. */
 	readonly #profileAgentDir: string;
+	readonly #pendingWorkRoot: ManagedDirectoryRoot | undefined;
 	#subtreeRoot: ManagedDirectoryRoot;
 	readonly #verifiedSerialRebindings: Array<{ previousDev: bigint; currentDev: bigint }> = [];
 
@@ -2706,6 +2770,7 @@ export class ManagedSessionDescendantStore {
 		this.#policy = policy ?? "default";
 		this.#access = access;
 		this.#profileAgentDir = profileAgentDir ?? root.canonicalPath;
+		this.#pendingWorkRoot = selectPendingWorkRoot(root, this.#profileAgentDir, this.#baseDir);
 		this.#authorityBaseDir = canonicalAuthorityBaseDir;
 		this.#directRecoveryRoot = !retained;
 		if (retained) {
@@ -2994,6 +3059,11 @@ export class ManagedSessionDescendantStore {
 		}
 		this.#knownRemnants.clear();
 		this.#deferredRemnantNames.clear();
+		try {
+			this.#sweepOrphanPendingWorkMarkers();
+		} catch {
+			// Closing never fails on best-effort marker hygiene.
+		}
 		if (!this.#ownsAuthority || !this.#authority) return;
 		this.#authority.close();
 	}
@@ -3816,14 +3886,165 @@ export class ManagedSessionDescendantStore {
 		throw publishFailure(outcome);
 	}
 
-	#loadPendingWorkMarkers(): { readonly entries: LoadedPendingWorkMarker[]; readonly keyDir: string } {
-		const markerRoot = pendingWorkRootPath(this.#root);
+	#sweepOrphanPendingWorkMarkers(): void {
+		const markerAuthority = this.#pendingWorkRoot;
+		if (!markerAuthority) return;
+		const markerRoot = pendingWorkRootPath(markerAuthority);
 		const rootStat = lstatMaybeSync(markerRoot);
-		if (!rootStat) {
-			return { entries: [], keyDir: pendingWorkKeyDir(this.#root, this.#baseDir) };
+		if (!rootStat) return;
+		if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return;
+		let directory: fs.Dir;
+		try {
+			directory = fs.opendirSync(markerRoot);
+		} catch {
+			return;
 		}
+		try {
+			let inspected = 0;
+			for (; inspected < PENDING_WORK_ORPHAN_SWEEP_ROOTS; ) {
+				let entry: fs.Dirent | null;
+				try {
+					entry = directory.readSync();
+				} catch {
+					return;
+				}
+				if (!entry) return;
+				inspected++;
+				if (!PENDING_WORK_KEY_DIR_NAME.test(entry.name)) continue;
+				this.#sweepOrphanPendingWorkKeyDir(markerAuthority, path.join(markerRoot, entry.name));
+			}
+		} finally {
+			try {
+				directory.closeSync();
+			} catch {
+				// Best-effort orphan sweep never blocks a mutation or close.
+			}
+		}
+	}
+
+	#sweepOrphanPendingWorkKeyDir(markerAuthority: ManagedDirectoryRoot, keyDir: string): void {
+		const keyStat = lstatBigIntMaybeSync(keyDir);
+		if (!keyStat) return;
+		if (!keyStat.isDirectory() || keyStat.isSymbolicLink()) return;
+		let directory: fs.Dir;
+		try {
+			directory = fs.opendirSync(keyDir);
+		} catch {
+			return;
+		}
+		let complete = false;
+		let keep = false;
+		try {
+			let inspected = 0;
+			for (;;) {
+				if (inspected >= PENDING_WORK_ORPHAN_SWEEP_ENTRIES) {
+					keep = true;
+					return;
+				}
+				const entry = directory.readSync();
+				if (!entry) break;
+				inspected++;
+				if (PENDING_WORK_TEMP_NAME.test(entry.name)) {
+					const tempPath = path.join(keyDir, entry.name);
+					const named = lstatBigIntMaybeSync(tempPath);
+					if (!named) continue;
+					if (!named.isFile() || named.isSymbolicLink()) {
+						keep = true;
+						continue;
+					}
+					if (Number(named.mtimeNs / 1_000_000n) > Date.now() - SCRUBBED_REMNANT_MIN_AGE_MS) {
+						keep = true;
+						continue;
+					}
+					removeOwnEntry(
+						tempPath,
+						{ dev: canonicalDeviceId(named.dev), ino: canonicalFileId(named.ino) },
+						"orphaned pending-work marker staging",
+					);
+					if (lstatBigIntMaybeSync(tempPath)) keep = true;
+					continue;
+				}
+				if (!PENDING_WORK_MARKER_NAME.test(entry.name)) {
+					keep = true;
+					continue;
+				}
+				const markerPath = path.join(keyDir, entry.name);
+				let snapshot: ManagedFileSnapshot | undefined;
+				try {
+					snapshot = capturePendingWorkMarkerStrict(markerPath);
+				} catch {
+					keep = true;
+					continue;
+				}
+				if (!snapshot) continue;
+				let marker: PendingWorkMarkerNames;
+				try {
+					marker = parsePendingWorkMarker(snapshot.bytes);
+				} catch {
+					keep = true;
+					continue;
+				}
+				if (!marker.parentRelative) {
+					keep = true;
+					continue;
+				}
+				const parentPath = path.join(markerAuthority.canonicalPath, ...marker.parentRelative.split("/"));
+				try {
+					relativeWithinManagedRoot(markerAuthority.canonicalPath, parentPath);
+				} catch {
+					keep = true;
+					continue;
+				}
+				const parentStat = lstatMaybeSync(parentPath);
+				if (parentStat && (!parentStat.isDirectory() || parentStat.isSymbolicLink())) {
+					keep = true;
+					continue;
+				}
+				const pendingExists =
+					parentStat && marker.pendingName ? pendingWorkPathExists(parentPath, marker.pendingName) : false;
+				const cleanupExists =
+					parentStat && marker.cleanupName ? pendingWorkPathExists(parentPath, marker.cleanupName) : false;
+				if (pendingExists || cleanupExists) {
+					keep = true;
+					continue;
+				}
+				removeOwnEntry(markerPath, snapshot.identity, "orphaned pending-work marker");
+				if (lstatBigIntMaybeSync(markerPath)) keep = true;
+			}
+			complete = true;
+		} catch {
+			keep = true;
+		} finally {
+			try {
+				directory.closeSync();
+			} catch {
+				// Best-effort orphan sweep never blocks a mutation or close.
+			}
+		}
+		if (!complete || keep) return;
+		try {
+			fs.rmdirSync(keyDir);
+		} catch (error) {
+			if (
+				!isEnoent(error) &&
+				(error as NodeJS.ErrnoException).code !== "ENOTEMPTY" &&
+				(error as NodeJS.ErrnoException).code !== "EEXIST"
+			)
+				logger.warn("Managed orphan pending-work key directory cleanup failed", { keyDir, error: String(error) });
+		}
+	}
+
+	#loadPendingWorkMarkers(): {
+		readonly entries: LoadedPendingWorkMarker[];
+		readonly keyDir: string | undefined;
+	} {
+		const markerAuthority = this.#pendingWorkRoot;
+		if (!markerAuthority) return { entries: [], keyDir: undefined };
+		const markerRoot = pendingWorkRootPath(markerAuthority);
+		const rootStat = lstatMaybeSync(markerRoot);
+		if (!rootStat) return { entries: [], keyDir: undefined };
 		if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw pendingWorkInvalid();
-		const keyDir = pendingWorkKeyDir(this.#root, this.#baseDir);
+		const keyDir = pendingWorkKeyDir(markerAuthority, this.#baseDir);
 		const keyStat = lstatMaybeSync(keyDir);
 		if (!keyStat) return { entries: [], keyDir };
 		if (!keyStat.isDirectory() || keyStat.isSymbolicLink()) throw pendingWorkInvalid();
@@ -3933,8 +4154,10 @@ export class ManagedSessionDescendantStore {
 			const named = lstatBigIntMaybeSync(receiptPath);
 			if (!named) return false;
 			if (!named.isFile() || named.isSymbolicLink() || named.nlink !== 1n) return false;
+			const markerAuthority = this.#pendingWorkRoot;
+			if (!markerAuthority) return false;
 			registerPendingWorkMarker({
-				root: this.#root,
+				root: markerAuthority,
 				parent: this.#baseDir,
 				policy: this.#policy,
 				cleanupName: name,
@@ -3950,9 +4173,50 @@ export class ManagedSessionDescendantStore {
 		}
 	}
 
+	#reconcileRootReplacementReceipt(name: string, markerAuthority?: ManagedDirectoryRoot): void {
+		if (name.startsWith(".gjc-replace-receipt-pending-")) {
+			const result = this.#reconcilePendingReplacementReceipt(path.join(this.#baseDir, name));
+			if (!result || !markerAuthority) return;
+			const pendingExists = pendingWorkPathExists(this.#baseDir, name);
+			const cleanupName = path.basename(
+				replacementReceiptPath(this.#baseDir, result.predecessor, result.receiptIdentity),
+			);
+			if (!pendingExists && !pendingWorkPathExists(this.#baseDir, cleanupName)) return;
+			registerPendingWorkMarker({
+				root: markerAuthority,
+				parent: this.#baseDir,
+				policy: this.#policy,
+				pendingName: name,
+				cleanupName,
+				receiptIdentity: result.receiptIdentity,
+			});
+			return;
+		}
+		if (replacementCleanupReceiptBinding(name)) {
+			try {
+				this.#detachReplacementCleanupReceipt(path.join(this.#baseDir, name));
+			} catch (error) {
+				if (error instanceof RefusedReplacementCleanupPendingError) {
+					if (markerAuthority) this.#registerExistingCleanupReceiptMarker(name, true);
+					throw error;
+				}
+				if (!isRetryableReplacementReceiptCleanupError(error)) throw error;
+			}
+			if (markerAuthority) this.#registerExistingCleanupReceiptMarker(name, false);
+			return;
+		}
+		if (legacyReplacementCleanupReceiptBinding(name)) {
+			this.#reconcileLegacyReplacementCleanupReceipt(path.join(this.#baseDir, name), name);
+			return;
+		}
+		throw new Error("managed_replace_cleanup_receipt_invalid");
+	}
+
 	#coldMigrateReplacementCleanupReceipts(): void {
+		const markerAuthority = this.#pendingWorkRoot;
 		const receiptNames: string[] = [];
-		const reapNames: string[] = [];
+		const reapCandidates: string[] = [];
+		const pendingSlotNames: string[] = [];
 		let examined = 0;
 		const directory = fs.opendirSync(this.#baseDir);
 		try {
@@ -3962,7 +4226,14 @@ export class ManagedSessionDescendantStore {
 			// has many files"; inert siblings must not abort a healthy scope.
 			for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
 				const name = entry.name;
-				if (isColdReapPrelistName(name)) reapNames.push(name);
+				if (isRemnantReapCandidateName(name)) {
+					if (reapCandidates.length < REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT * 2) reapCandidates.push(name);
+				} else if (
+					isColdReapPrelistName(name) &&
+					pendingSlotNames.length < REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT
+				) {
+					pendingSlotNames.push(name);
+				}
 				if (!name.startsWith(".gjc-replace-receipt-pending-") && !name.startsWith(".gjc-replace-cleanup-"))
 					continue;
 				examined++;
@@ -3971,9 +4242,18 @@ export class ManagedSessionDescendantStore {
 		} finally {
 			directory.closeSync();
 		}
-		if (reapNames.some(isRemnantReapCandidateName)) this.#scheduleRemnantReap(reapNames);
 		if (examined > REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT)
 			throw new Error("managed_replace_cleanup_receipt_limit_exceeded");
+		if (reapCandidates.length > 0) this.#scheduleRemnantReap([...reapCandidates, ...pendingSlotNames]);
+		if (!markerAuthority) {
+			for (const name of receiptNames) this.#reconcileRootReplacementReceipt(name);
+			return;
+		}
+		try {
+			this.#sweepOrphanPendingWorkMarkers();
+		} catch {
+			// The orphan sweep is a best-effort hygiene pass and never blocks reconciliation.
+		}
 		const snapshot = this.#loadPendingWorkMarkers();
 		const covered = new Set<string>();
 		for (const entry of snapshot.entries) {
@@ -3982,59 +4262,28 @@ export class ManagedSessionDescendantStore {
 		}
 		for (const name of receiptNames) {
 			if (covered.has(name)) continue;
-			if (name.startsWith(".gjc-replace-receipt-pending-")) {
-				const result = this.#reconcilePendingReplacementReceipt(path.join(this.#baseDir, name));
-				if (!result) continue;
-				const pendingExists = pendingWorkPathExists(this.#baseDir, name);
-				const cleanupName = path.basename(
-					replacementReceiptPath(this.#baseDir, result.predecessor, result.receiptIdentity),
-				);
-				if (!pendingExists && !pendingWorkPathExists(this.#baseDir, cleanupName)) continue;
-				registerPendingWorkMarker({
-					root: this.#root,
-					parent: this.#baseDir,
-					policy: this.#policy,
-					pendingName: name,
-					cleanupName,
-					receiptIdentity: result.receiptIdentity,
-				});
-				continue;
-			}
-			if (replacementCleanupReceiptBinding(name)) {
-				try {
-					this.#detachReplacementCleanupReceipt(path.join(this.#baseDir, name));
-				} catch (error) {
-					if (error instanceof RefusedReplacementCleanupPendingError) {
-						this.#registerExistingCleanupReceiptMarker(name, true);
-						throw error;
-					}
-					if (!isRetryableReplacementReceiptCleanupError(error)) throw error;
-				}
-				this.#registerExistingCleanupReceiptMarker(name, false);
-				continue;
-			}
-			if (legacyReplacementCleanupReceiptBinding(name)) {
-				this.#reconcileLegacyReplacementCleanupReceipt(path.join(this.#baseDir, name), name);
-				continue;
-			}
-			throw new Error("managed_replace_cleanup_receipt_invalid");
+			this.#reconcileRootReplacementReceipt(name, markerAuthority);
 		}
 		this.#replacementCleanupReconciled = true;
 		for (const entry of snapshot.entries) this.#processLoadedPendingWorkMarker(entry);
-		this.#removeEmptyPendingWorkKeyDir(snapshot.keyDir);
+		if (snapshot.keyDir) this.#removeEmptyPendingWorkKeyDir(snapshot.keyDir);
 	}
 
 	#reconcileReplacementCleanupReceipts(): void {
 		if (this.#reconcilingReplacementCleanup) return;
 		this.#reconcilingReplacementCleanup = true;
 		try {
+			if (!this.#pendingWorkRoot) {
+				this.#coldMigrateReplacementCleanupReceipts();
+				return;
+			}
 			if (!this.#replacementCleanupReconciled) {
 				this.#coldMigrateReplacementCleanupReceipts();
 				return;
 			}
 			const snapshot = this.#loadPendingWorkMarkers();
 			for (const entry of snapshot.entries) this.#processLoadedPendingWorkMarker(entry);
-			this.#removeEmptyPendingWorkKeyDir(snapshot.keyDir);
+			if (snapshot.keyDir) this.#removeEmptyPendingWorkKeyDir(snapshot.keyDir);
 		} finally {
 			this.#reconcilingReplacementCleanup = false;
 		}
@@ -4280,7 +4529,7 @@ export class ManagedSessionDescendantStore {
 					expected.identity,
 					undefined,
 					{
-						pendingWorkRoot: this.#root,
+						pendingWorkRoot: this.#pendingWorkRoot,
 						onRemnantNames: names => this.#noteCreatedRemnantNames(names),
 					},
 				);
@@ -4318,7 +4567,7 @@ export class ManagedSessionDescendantStore {
 				current,
 				mode,
 				{
-					pendingWorkRoot: this.#root,
+					pendingWorkRoot: this.#pendingWorkRoot,
 					onRemnantNames: names => this.#noteCreatedRemnantNames(names),
 				},
 			);
@@ -4416,7 +4665,7 @@ export class ManagedSessionDescendantStore {
 				expected.identity,
 				control,
 				{
-					pendingWorkRoot: this.#root,
+					pendingWorkRoot: this.#pendingWorkRoot,
 					onRemnantNames: names => this.#noteCreatedRemnantNames(names),
 				},
 			);
@@ -4457,7 +4706,7 @@ export class ManagedSessionDescendantStore {
 					expected.identity,
 					undefined,
 					{
-						pendingWorkRoot: this.#root,
+						pendingWorkRoot: this.#pendingWorkRoot,
 						onRemnantNames: names => this.#noteCreatedRemnantNames(names),
 					},
 				);
@@ -4523,7 +4772,7 @@ export class ManagedSessionDescendantStore {
 				this.#policy,
 				current,
 				mode,
-				this.#root,
+				this.#pendingWorkRoot,
 				names => this.#noteCreatedRemnantNames(names),
 			);
 			this.#assertBound();
@@ -4651,7 +4900,7 @@ export class ManagedSessionDescendantStore {
 			this.#policy,
 			undefined,
 			undefined,
-			this.#root,
+			this.#pendingWorkRoot,
 			names => this.#noteCreatedRemnantNames(names),
 		);
 		const receipt = managedAppendReceiptFromIdentity(successor);
@@ -5345,6 +5594,7 @@ export class ManagedSessionDescendantStore {
 				this.#subtreeRoot,
 				alias === first ? second : first,
 			);
+			reportNativeRemnantNames(this.#baseDir, names => this.#noteCreatedRemnantNames(names), result);
 			if (!result.ok) throw new Error(result.code ?? "artifact_id_control_changed");
 			fsyncDirectory(this.#baseDir);
 			this.#assertBound();
@@ -5355,11 +5605,13 @@ export class ManagedSessionDescendantStore {
 	}
 
 	#prepareArtifactCounterReadFromMarkers(destination: string, named: fs.BigIntStats, recordBytes: number): boolean {
-		const markerRoot = pendingWorkRootPath(this.#root);
+		const markerAuthority = this.#pendingWorkRoot;
+		if (!markerAuthority) return false;
+		const markerRoot = pendingWorkRootPath(markerAuthority);
 		const rootStat = lstatMaybeSync(markerRoot);
 		if (!rootStat) return false;
 		if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw pendingWorkInvalid();
-		const keyDir = pendingWorkKeyDir(this.#root, this.#baseDir);
+		const keyDir = pendingWorkKeyDir(markerAuthority, this.#baseDir);
 		const keyStat = lstatMaybeSync(keyDir);
 		if (!keyStat) return false;
 		if (!keyStat.isDirectory() || keyStat.isSymbolicLink()) throw pendingWorkInvalid();
@@ -5371,8 +5623,11 @@ export class ManagedSessionDescendantStore {
 			throw error;
 		}
 		try {
+			let inspected = 0;
 			let examined = 0;
 			for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
+				if (++inspected > REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT)
+					throw new Error("managed_replace_cleanup_receipt_limit_exceeded");
 				if (!PENDING_WORK_MARKER_NAME.test(entry.name)) continue;
 				let snapshot: ManagedFileSnapshot | undefined;
 				try {
@@ -6713,7 +6968,7 @@ function replaceManagedFileGeneratedSync(
 	acceptCommittedCleanupFailure = false,
 	operation: "replace" | "append" = "replace",
 	control?: "artifact-id-control" | "staged",
-	pendingWorkRoot: ManagedDirectoryRoot = root,
+	pendingWorkRoot?: ManagedDirectoryRoot,
 	onRemnantNames?: (names: readonly string[]) => void,
 ): ManagedFileSnapshot["identity"] {
 	const parent = path.dirname(destination);
@@ -6815,21 +7070,23 @@ function replaceManagedFileGeneratedSync(
 			);
 			const receiptPath = replacementReceiptPath(parent, expectedDestination, publishedReceiptIdentity);
 			ManagedSessionStorageTestHooks.afterReplaceStep?.("receipt-pending", destination);
-			const marker = registerPendingWorkMarker({
-				root: pendingWorkRoot,
-				parent,
-				policy,
-				pendingName: path.basename(receiptStagingPath),
-				cleanupName: path.basename(receiptPath),
-				receiptIdentity: { dev: publishedReceiptIdentity.dev, ino: publishedReceiptIdentity.ino },
-			});
-			pendingWorkMarker = {
-				keyDir: marker.keyDir,
-				markerPath: marker.markerPath,
-				pendingPath: receiptStagingPath,
-				cleanupPath: receiptPath,
-			};
-			ManagedSessionStorageTestHooks.afterReplaceStep?.("pending-work", destination);
+			if (pendingWorkRoot) {
+				const marker = registerPendingWorkMarker({
+					root: pendingWorkRoot,
+					parent,
+					policy,
+					pendingName: path.basename(receiptStagingPath),
+					cleanupName: path.basename(receiptPath),
+					receiptIdentity: { dev: publishedReceiptIdentity.dev, ino: publishedReceiptIdentity.ino },
+				});
+				pendingWorkMarker = {
+					keyDir: marker.keyDir,
+					markerPath: marker.markerPath,
+					pendingPath: receiptStagingPath,
+					cleanupPath: receiptPath,
+				};
+				ManagedSessionStorageTestHooks.afterReplaceStep?.("pending-work", destination);
+			}
 			const receiptPublish = classifyNativePublishOutcome(
 				nativeSessionStorage().renameNoReplacePath(receiptStagingPath, receiptPath),
 			);
@@ -7098,7 +7355,7 @@ export function replaceManagedFileSync(
 		false,
 		"replace",
 		control,
-		options.pendingWorkRoot ?? root,
+		options.pendingWorkRoot,
 		options.onRemnantNames,
 	);
 }
@@ -7110,7 +7367,7 @@ function appendManagedFileStreamingSync(
 	policy: ManagedSessionSecurityPolicy,
 	predecessor = captureManagedFileIdentityStreamingNoFollow(destination),
 	mode?: "staged",
-	pendingWorkRoot: ManagedDirectoryRoot = root,
+	pendingWorkRoot?: ManagedDirectoryRoot,
 	onRemnantNames?: (names: readonly string[]) => void,
 ): ManagedFileSnapshot["identity"] {
 	if (predecessor.size > MANAGED_ARTIFACT_MAX_FILE_BYTES - appendedBytes.byteLength)

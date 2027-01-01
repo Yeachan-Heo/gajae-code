@@ -3,10 +3,12 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { captureManagedFileNoFollow } from "../../src/sdk/session-readonly/inspection";
 import {
 	ManagedSessionDescendantStore,
 	ManagedSessionStorageTestHooks,
 	managedDirectoryRoot,
+	replaceManagedFileSync,
 } from "../../src/session/internal/managed-session-storage";
 
 const killFixture = path.join(import.meta.dir, "../fixtures/managed-receipt-step-kill.ts");
@@ -386,6 +388,225 @@ describe("pending-work receipt migration and crash recovery", () => {
 		} finally {
 			reopened.close();
 		}
+	});
+});
+
+describe("pending-work placement and orphan reclamation", () => {
+	it("shares the configured-root marker namespace with a nested destination store", () => {
+		const configuredRoot = path.join(root, "agent");
+		fs.mkdirSync(configuredRoot, { mode: 0o700 });
+		const sessionsDir = path.join(configuredRoot, "sessions");
+		fs.mkdirSync(sessionsDir, { mode: 0o700 });
+		const scope = path.join(sessionsDir, "nested");
+		fs.mkdirSync(scope, { mode: 0o700 });
+		const artifactsDir = path.join(scope, "artifacts");
+		fs.mkdirSync(artifactsDir, { mode: 0o700 });
+		const destination = path.join(artifactsDir, "session.jsonl");
+		fs.writeFileSync(destination, "predecessor\n", { mode: 0o600 });
+		const parent = new ManagedSessionDescendantStore(
+			managedDirectoryRoot(configuredRoot),
+			artifactsDir,
+			undefined,
+			undefined,
+			configuredRoot,
+		);
+		const nested = new ManagedSessionDescendantStore(
+			managedDirectoryRoot(artifactsDir),
+			artifactsDir,
+			undefined,
+			undefined,
+			configuredRoot,
+		);
+		try {
+			parent.publishNoReplaceSync("parent-warm.log", Buffer.from("warm\n"));
+			ManagedSessionStorageTestHooks.afterReplaceStep = (step, target) => {
+				if (step === "pending-work" && target === destination) throw new Error("nested stop");
+			};
+			expect(() => nested.replaceSync("session.jsonl", Buffer.from("interrupted\n"))).toThrow("nested stop");
+			delete ManagedSessionStorageTestHooks.afterReplaceStep;
+			expect(markerFiles(configuredRoot)).toHaveLength(1);
+			expect(fs.existsSync(path.join(artifactsDir, ".gjc-pending-work"))).toBe(false);
+			const counter = installRootEntryCounter(artifactsDir);
+			try {
+				parent.replaceSync("session.jsonl", Buffer.from("nested recovered\n"));
+				expect(counter.entries).toBe(0);
+			} finally {
+				counter.restore();
+			}
+			vi.restoreAllMocks();
+			expect(fs.readFileSync(destination, "utf8")).toBe("nested recovered\n");
+			expect(markerFiles(configuredRoot)).toEqual([]);
+		} finally {
+			nested.close();
+			parent.close();
+		}
+	});
+
+	it("delays marker discovery across different configured roots safely and reclaims both key directories", () => {
+		const sharedRoot = path.join(root, "sharedRoot");
+		fs.mkdirSync(sharedRoot, { mode: 0o700 });
+		const artifactsDir = path.join(sharedRoot, "artifacts");
+		fs.mkdirSync(artifactsDir, { mode: 0o700 });
+		const destination = path.join(artifactsDir, "session.jsonl");
+		fs.writeFileSync(destination, "predecessor\n", { mode: 0o600 });
+		const narrowStore = new ManagedSessionDescendantStore(managedDirectoryRoot(sharedRoot), artifactsDir);
+		const broadStore = new ManagedSessionDescendantStore(managedDirectoryRoot(root), artifactsDir);
+		try {
+			broadStore.publishNoReplaceSync("broad-warm.log", Buffer.from("warm\n"));
+			ManagedSessionStorageTestHooks.afterReplaceStep = (step, target) => {
+				if (step === "pending-work" && target === destination) throw new Error("leave alternate-root marker");
+			};
+			expect(() => narrowStore.replaceSync("session.jsonl", Buffer.from("interrupted\n"))).toThrow(
+				"leave alternate-root marker",
+			);
+			delete ManagedSessionStorageTestHooks.afterReplaceStep;
+			expect(markerFiles(sharedRoot)).toHaveLength(1);
+			const counter = installRootEntryCounter(artifactsDir);
+			try {
+				broadStore.replaceSync("session.jsonl", Buffer.from("broad save\n"));
+				expect(counter.entries).toBe(0);
+			} finally {
+				counter.restore();
+			}
+			expect(fs.readFileSync(destination, "utf8")).toBe("broad save\n");
+			expect(markerFiles(sharedRoot)).toHaveLength(1);
+		} finally {
+			broadStore.close();
+			narrowStore.close();
+		}
+		const reopened = new ManagedSessionDescendantStore(managedDirectoryRoot(root), artifactsDir);
+		try {
+			reopened.replaceSync("session.jsonl", Buffer.from("reopened save\n"));
+			reopened.replaceSync("session.jsonl", Buffer.from("reopened drained\n"));
+			expect(fs.readFileSync(destination, "utf8")).toBe("reopened drained\n");
+			expect(markerFiles(root)).toEqual([]);
+		} finally {
+			reopened.close();
+		}
+		const sweeper = new ManagedSessionDescendantStore(managedDirectoryRoot(sharedRoot), artifactsDir);
+		try {
+			sweeper.publishNoReplaceSync("sweep.log", Buffer.from("sweep\n"));
+			expect(markerFiles(sharedRoot)).toEqual([]);
+		} finally {
+			sweeper.close();
+		}
+	});
+
+	it("never places a marker under a session-rooted picker-style store", () => {
+		const sessionDir = path.join(root, "session");
+		fs.mkdirSync(sessionDir, { mode: 0o700 });
+		const destination = path.join(sessionDir, "session.jsonl");
+		fs.writeFileSync(destination, "predecessor\n", { mode: 0o600 });
+		const store = new ManagedSessionDescendantStore(managedDirectoryRoot(sessionDir), sessionDir);
+		try {
+			store.replaceSync("session.jsonl", Buffer.from("picker updated\n"));
+			expect(fs.readFileSync(destination, "utf8")).toBe("picker updated\n");
+			expect(fs.existsSync(path.join(sessionDir, ".gjc-pending-work"))).toBe(false);
+			expect(fs.readdirSync(sessionDir).filter(name => name.startsWith(".gjc-replace-"))).toEqual([]);
+		} finally {
+			store.close();
+		}
+	});
+
+	it("does not create markers for direct staged file replacements", () => {
+		const stagingDir = path.join(root, ".staging");
+		fs.mkdirSync(stagingDir, { mode: 0o700 });
+		const destination = path.join(stagingDir, "session.jsonl");
+		fs.writeFileSync(destination, "predecessor\n", { mode: 0o600 });
+		const expected = captureManagedFileNoFollow(destination).identity;
+		const steps: string[] = [];
+		ManagedSessionStorageTestHooks.afterReplaceStep = step => steps.push(step);
+		try {
+			replaceManagedFileSync(
+				destination,
+				Buffer.from("staged replacement\n"),
+				managedDirectoryRoot(stagingDir),
+				"default",
+				undefined,
+				expected,
+				"staged",
+			);
+			expect(fs.readFileSync(destination, "utf8")).toBe("staged replacement\n");
+			expect(fs.existsSync(path.join(stagingDir, ".gjc-pending-work"))).toBe(false);
+			expect(steps).not.toContain("pending-work");
+		} finally {
+			delete ManagedSessionStorageTestHooks.afterReplaceStep;
+		}
+	});
+
+	it("reclaims a key directory when its parent directory is deleted", () => {
+		const scope = createScope(root);
+		const destination = path.join(scope, "session.jsonl");
+		fs.writeFileSync(destination, "predecessor\n", { mode: 0o600 });
+		const owner = openStore(root, scope);
+		try {
+			ManagedSessionStorageTestHooks.afterReplaceStep = (step, target) => {
+				if (step === "pending-work" && target === destination) throw new Error("leave orphan");
+			};
+			expect(() => owner.replaceSync("session.jsonl", Buffer.from("interrupted\n"))).toThrow("leave orphan");
+			delete ManagedSessionStorageTestHooks.afterReplaceStep;
+		} finally {
+			owner.close();
+		}
+		expect(markerFiles(root)).toHaveLength(1);
+		fs.rmSync(scope, { recursive: true, force: true });
+		const otherScope = createScope(root);
+		const other = openStore(root, otherScope);
+		try {
+			other.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
+			expect(markerFiles(root)).toEqual([]);
+		} finally {
+			other.close();
+		}
+	});
+
+	it("reclaims a key directory after the parent is renamed", () => {
+		const scope = createScope(root);
+		const destination = path.join(scope, "session.jsonl");
+		fs.writeFileSync(destination, "predecessor\n", { mode: 0o600 });
+		const owner = openStore(root, scope);
+		try {
+			ManagedSessionStorageTestHooks.afterReplaceStep = (step, target) => {
+				if (step === "pending-work" && target === destination) throw new Error("leave moved orphan");
+			};
+			expect(() => owner.replaceSync("session.jsonl", Buffer.from("interrupted\n"))).toThrow("leave moved orphan");
+			delete ManagedSessionStorageTestHooks.afterReplaceStep;
+			expect(markerFiles(root)).toHaveLength(1);
+			const pendingName = fs.readdirSync(scope).find(name => name.startsWith(".gjc-replace-receipt-pending-"));
+			if (!pendingName) throw new Error("pending receipt missing");
+			fs.unlinkSync(path.join(scope, pendingName));
+			const moved = path.join(root, "moved");
+			fs.renameSync(scope, moved);
+			const movedStore = openStore(root, moved);
+			try {
+				movedStore.publishNoReplaceSync("new.log", Buffer.from("new\n"));
+				expect(markerFiles(root)).toEqual([]);
+				expect(fs.readFileSync(path.join(moved, "session.jsonl"), "utf8")).toBe("predecessor\n");
+			} finally {
+				movedStore.close();
+			}
+		} finally {
+			owner.close();
+		}
+	});
+
+	it("reclaims a marker when close observes its parent already deleted", () => {
+		const scope = createScope(root);
+		const destination = path.join(scope, "session.jsonl");
+		fs.writeFileSync(destination, "predecessor\n", { mode: 0o600 });
+		const owner = openStore(root, scope);
+		try {
+			ManagedSessionStorageTestHooks.afterReplaceStep = (step, target) => {
+				if (step === "pending-work" && target === destination) throw new Error("close orphan");
+			};
+			expect(() => owner.replaceSync("session.jsonl", Buffer.from("interrupted\n"))).toThrow("close orphan");
+			delete ManagedSessionStorageTestHooks.afterReplaceStep;
+			expect(markerFiles(root)).toHaveLength(1);
+			fs.rmSync(scope, { recursive: true, force: true });
+		} finally {
+			owner.close();
+		}
+		expect(markerFiles(root)).toEqual([]);
 	});
 });
 
