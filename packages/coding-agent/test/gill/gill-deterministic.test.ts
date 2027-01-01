@@ -111,6 +111,28 @@ describe("deterministic literal list-all/count requests", () => {
 			wantsList: true,
 			wantsCount: true,
 		});
+		expect(
+			extractDeterministicLiteralRequest('For "data/events.log", list all lines containing EVENT_APPLY'),
+		).toEqual({
+			literal: "EVENT_APPLY",
+			wantsList: true,
+			wantsCount: false,
+		});
+		expect(
+			extractDeterministicLiteralRequest(
+				'For "login failures", list every line in data/events.log containing EVENT_APPLY',
+			),
+		).toEqual({
+			literal: "EVENT_APPLY",
+			wantsList: true,
+			wantsCount: false,
+		});
+		expect(
+			extractDeterministicLiteralRequest("List all lines in data/events.log containing error or warning"),
+		).toBeUndefined();
+		expect(
+			extractDeterministicLiteralRequest("List all lines in data/events.log containing foo and bar"),
+		).toBeUndefined();
 		expect(extractDeterministicLiteralRequest("Debug why data/events.log stalls")).toBeUndefined();
 		expect(extractDeterministicLiteralRequest("List all lines in data/events.log")).toBeUndefined();
 	});

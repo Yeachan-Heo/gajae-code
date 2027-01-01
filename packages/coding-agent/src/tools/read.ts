@@ -31,11 +31,7 @@ import {
 	formatDeterministicLiteralResult,
 	GILL_DETERMINISTIC_MAX_SOURCE_BYTES,
 } from "../gill/deterministic";
-import {
-	consumeGillFirstRequestPreview,
-	GILL_FIRST_REQUEST_PREVIEW_CUSTOM_TYPE,
-	renderGillFirstRequestDedupReceipt,
-} from "../gill/first-request-cache";
+import { consumeGillFirstRequestPreview, renderGillFirstRequestDedupReceipt } from "../gill/first-request-cache";
 import { isEnumerativeRequest, isExhaustiveRequest, isVerificationRequest } from "../gill/intent";
 import {
 	buildExactLogPreview,
@@ -1803,30 +1799,16 @@ interface GillCurrentPromptContext {
 	__gjcCurrentPrompt?: string;
 }
 
-function hasDeliveredFirstRequestPreview(_toolContext?: AgentToolContext): boolean {
-	let branch: SessionEntry[] = [];
+function sessionBranchForCall(_toolContext?: AgentToolContext): SessionEntry[] {
 	try {
-		branch = _toolContext?.sessionManager?.getBranch() ?? [];
+		return _toolContext?.sessionManager?.getBranch() ?? [];
 	} catch {
-		return false;
+		return [];
 	}
-	return branch.some(entry => {
-		if (entry.type === "custom_message") {
-			return (entry as { customType?: unknown }).customType === GILL_FIRST_REQUEST_PREVIEW_CUSTOM_TYPE;
-		}
-		if (entry.type !== "message" || !entry.message) return false;
-		const message = entry.message as { role?: unknown; customType?: unknown };
-		return message.role === "custom" && message.customType === GILL_FIRST_REQUEST_PREVIEW_CUSTOM_TYPE;
-	});
 }
 
 function gillBranchForCall(_toolContext?: AgentToolContext): SessionEntry[] {
-	let branch: SessionEntry[] = [];
-	try {
-		branch = _toolContext?.sessionManager?.getBranch() ?? [];
-	} catch {
-		branch = [];
-	}
+	const branch = sessionBranchForCall(_toolContext);
 	const currentPrompt = (_toolContext as unknown as GillCurrentPromptContext | undefined)?.__gjcCurrentPrompt;
 	if (typeof currentPrompt === "string" && currentPrompt.length > 0) {
 		return [
@@ -3861,7 +3843,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 							confinementRoot,
 							sessionId: this.session.getSessionId?.() ?? undefined,
 							absolutePath,
-							previewDelivered: hasDeliveredFirstRequestPreview(_toolContext),
+							branchEntries: sessionBranchForCall(_toolContext),
 						});
 						if (dedup) {
 							const receipt = renderGillFirstRequestDedupReceipt(absolutePath, dedup.version, dedup.policyHash);

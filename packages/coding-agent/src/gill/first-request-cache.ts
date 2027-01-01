@@ -40,7 +40,7 @@ export interface ConsumeGillFirstRequestPreviewInput {
 	readonly confinementRoot: string | undefined;
 	readonly sessionId: string | undefined;
 	readonly absolutePath: string;
-	readonly previewDelivered?: boolean;
+	readonly branchEntries?: readonly unknown[];
 }
 
 export interface ConsumedGillFirstRequestPreview extends CachedGillFirstRequestPreview {
@@ -204,6 +204,44 @@ export async function computeGillFirstRequestPolicyHash(
  * call, if the feature, policy, scope, and current file version still match.
  * Stale entries are dropped so the file falls back to the normal read path.
  */
+function branchPreviewDetails(entry: unknown): Record<string, unknown> | undefined {
+	if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return undefined;
+	const record = entry as Record<string, unknown>;
+	if (record.type === "custom_message" && record.customType === GILL_FIRST_REQUEST_PREVIEW_CUSTOM_TYPE) {
+		return typeof record.details === "object" && record.details !== null && !Array.isArray(record.details)
+			? (record.details as Record<string, unknown>)
+			: undefined;
+	}
+	if (record.type !== "message") return undefined;
+	const message = record.message;
+	if (typeof message !== "object" || message === null || Array.isArray(message)) return undefined;
+	const messageRecord = message as Record<string, unknown>;
+	if (messageRecord.role !== "custom" || messageRecord.customType !== GILL_FIRST_REQUEST_PREVIEW_CUSTOM_TYPE)
+		return undefined;
+	return typeof messageRecord.details === "object" &&
+		messageRecord.details !== null &&
+		!Array.isArray(messageRecord.details)
+		? (messageRecord.details as Record<string, unknown>)
+		: undefined;
+}
+
+function branchContainsDeliveredPreview(
+	branch: readonly unknown[] | undefined,
+	sourcePath: string,
+	cached: CachedGillFirstRequestPreview,
+): boolean {
+	if (!branch) return false;
+	return branch.some(entry => {
+		const details = branchPreviewDetails(entry);
+		return (
+			details?.sourcePath === sourcePath &&
+			details.version === cached.version &&
+			details.policyHash === cached.policyHash &&
+			details.scope === cached.scope
+		);
+	});
+}
+
 export async function consumeGillFirstRequestPreview(
 	input: ConsumeGillFirstRequestPreviewInput,
 ): Promise<ConsumedGillFirstRequestPreview | undefined> {
@@ -215,7 +253,8 @@ export async function consumeGillFirstRequestPreview(
 	const cached = firstRequestPreviewCache.get(key);
 	if (!cached) return undefined;
 	firstRequestPreviewCache.delete(key);
-	if (cached.signal?.aborted && input.previewDelivered !== true) return undefined;
+	if (cached.signal?.aborted && !branchContainsDeliveredPreview(input.branchEntries, input.absolutePath, cached))
+		return undefined;
 	const policyHash = await computeGillFirstRequestPolicyHash(
 		input.settings,
 		input.cwd,

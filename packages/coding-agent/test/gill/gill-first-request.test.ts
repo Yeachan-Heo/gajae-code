@@ -504,6 +504,49 @@ describe("Gill first-request preview contributor", () => {
 		}
 	});
 
+	test("does not reuse an aborted undelivered entry when another log's preview was delivered", async () => {
+		const root = await makeTemp("gill-first-request-other-delivery-");
+		await fs.mkdir(path.join(root, "logs"), { recursive: true });
+		await fs.writeFile(path.join(root, "logs/a.log"), numberedLog("aborted undelivered marker"));
+		await fs.writeFile(path.join(root, "logs/b.log"), numberedLog("delivered b marker"));
+		const settings = Settings.isolated({
+			"gill.enabled": true,
+			"gill.preview.firstRequest.enabled": true,
+		});
+		try {
+			const { contributor, toolSession, manager } = makeContributor(root, settings);
+			const controllerA = new AbortController();
+			const previewA = await contributor({
+				prompt: "Why is logs/a.log failing?",
+				signal: controllerA.signal,
+			});
+			expect(previewA).toBeDefined();
+			// Preflight cancellation before persistence leaves A cached but undelivered.
+			controllerA.abort();
+			const previewB = await contributor({ prompt: "Why is logs/b.log failing?" });
+			expect(previewB).toBeDefined();
+			if (!previewB) return;
+			manager.appendCustomMessageEntry(
+				GILL_FIRST_REQUEST_PREVIEW_CUSTOM_TYPE,
+				previewB.content,
+				previewB.display,
+				previewB.details,
+				previewB.attribution,
+			);
+			const result = await demoReadTool(toolSession).execute(
+				"read-aborted-undelivered",
+				{ path: "logs/a.log" },
+				undefined,
+				undefined,
+				{ settings, sessionManager: createReadonlySessionManager(manager) } as AgentToolContext,
+			);
+			expect(textOf(result)).not.toContain("[Gill first-request preview deduplicated]");
+			expect(textOf(result)).toContain("aborted undelivered marker");
+		} finally {
+			await settings.close();
+		}
+	});
+
 	test("does not deduplicate after preflight cancellation aborts a stored preview", async () => {
 		const root = await makeTemp("gill-first-request-abort-");
 		await fs.mkdir(path.join(root, "logs"), { recursive: true });

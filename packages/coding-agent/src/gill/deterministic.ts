@@ -47,7 +47,7 @@ const LIST_ALL_PATTERN =
 
 const QUOTED_LITERAL_PATTERN = /`([^`]*)`|"((?:[^"\\]|\\.)*)"|'([^']*)'/g;
 const KEYWORD_LITERAL_PATTERN =
-	/(?:containing|contains?|matching|matches?(?:\s+for)?|occurrences?\s+of|instances?\s+of|lines?\s+(?:with|containing)|rows?\s+(?:with|containing)|for)\s+(?:the\s+)?(?:(?:literal|word|string|text|token|phrase|keyword|term)\s+)?(?:`([^`]*)`|"((?:[^"\\]|\\.)*)"|'([^']*)'|([^\s,;]+))/i;
+	/(?:containing|contains?|matching|matches?(?:\s+for)?|occurrences?\s+of|instances?\s+of|lines?\s+(?:with|containing)|rows?\s+(?:with|containing))\s+(?:the\s+)?(?:(?:literal|word|string|text|token|phrase|keyword|term)\s+)?(?:`([^`]*)`|"((?:[^"\\]|\\.)*)"|'([^']*)'|([^\s,;]+))/i;
 const STOPWORD_LITERALS = new Set([
 	"all",
 	"any",
@@ -189,15 +189,17 @@ function literalFromQuotedMatch(match: RegExpExecArray): string | undefined {
 function unquotedLiteralEndsClause(after: string): boolean {
 	if (after.trim().length === 0) return true;
 	if (/^[\s]*[.,;:!?)\]}]/u.test(after)) return true;
-	return /^[\s]+(?:and|or|then|in|from|on|to)\b/iu.test(after);
+	return /^[\s]+(?:and|or|then)\b[\s]+(?:also\s+)?(?:count|report|list|show|give|print|output|return|include|tally|enumerate|total|tell|explain|verify|check|describe|state|provide|fetch|find|compute|calculate)\b/iu.test(
+		after,
+	);
 }
 
 function extractLiteral(requestText: string): string | undefined {
 	const sourcePaths = new Set(extractDeterministicSourcePaths(requestText));
-	// Prefer a literal explicitly introduced by a containing/matching/for phrase.
-	KEYWORD_LITERAL_PATTERN.lastIndex = 0;
-	const keyword = KEYWORD_LITERAL_PATTERN.exec(requestText);
-	if (keyword) {
+	// Prefer a literal explicitly introduced by a containing/matching phrase;
+	// skip rejected candidates (such as a quoted source path) and keep scanning.
+	const keywordPattern = new RegExp(KEYWORD_LITERAL_PATTERN.source, `${KEYWORD_LITERAL_PATTERN.flags}g`);
+	for (const keyword of requestText.matchAll(keywordPattern)) {
 		const quoted = keyword[1] ?? keyword[2] ?? keyword[3];
 		if (quoted !== undefined) {
 			const decoded =
@@ -211,11 +213,12 @@ function extractLiteral(requestText: string): string | undefined {
 						})()
 					: quoted;
 			const cleaned = normalizeQuotedLiteral(decoded);
-			if (cleaned !== undefined) return cleaned;
+			if (cleaned !== undefined && !looksLikeSourcePath(cleaned) && !sourcePaths.has(cleaned)) return cleaned;
+			continue;
 		}
 		if (keyword[4] !== undefined) {
 			const after = requestText.slice((keyword.index ?? 0) + keyword[0].length);
-			if (!unquotedLiteralEndsClause(after)) return undefined;
+			if (!unquotedLiteralEndsClause(after)) continue;
 			const cleaned = normalizeUnquotedLiteral(keyword[4]);
 			if (cleaned !== undefined && !looksLikeSourcePath(cleaned) && !sourcePaths.has(cleaned)) return cleaned;
 		}
