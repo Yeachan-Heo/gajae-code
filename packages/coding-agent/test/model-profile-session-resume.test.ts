@@ -886,6 +886,37 @@ describe("session-owned model profile state", () => {
 		}
 	});
 
+	it("retires a saved ordered selector list after an unpaired legacy model_change selects a different member", async () => {
+		const saved = await createSavedSession("session-a");
+		let resumed: AgentSession | undefined;
+		const settings = isolatedSettings();
+		try {
+			const first = "anthropic/claude-sonnet-4-6";
+			const selected = "anthropic/claude-opus-5-6";
+			saved.session.setSessionModelRoleAssignments(new Map([["executor", [first, selected]]]));
+			// Simulate a base-version selection of the second chain member interrupted between
+			// its model_change append and its later model_selection chain append.
+			saved.session.sessionManager.appendModelChange(selected, "executor");
+			await saveFile(saved.session);
+			const context = saved.session.sessionManager.buildSessionContext();
+			expect(context.sessionModelProfileState?.roleOverrides.agentModelOverrides.executor).toBeUndefined();
+			expect(context.configuredModelChains.executor).toMatchObject({
+				entries: [selected],
+				origin: "legacy_session",
+			});
+			await saved.session.dispose();
+			settings.set("task.agentModelOverrides", { executor: selected });
+			resumed = await cold(settings, saved.file);
+			expect(resumed.getAgentModelOverrides().executor).toBe(selected);
+			expect(resumed.resolveRoleModel("executor")?.id).toBe("claude-opus-5-6");
+		} finally {
+			await resumed?.dispose();
+			await saved.session.dispose();
+			await saved.settings.close();
+			await settings.close();
+		}
+	});
+
 	it("reconciles a later legacy non-default model_selection chain with the saved session role override", async () => {
 		const saved = await createSavedSession("session-a");
 		let resumed: AgentSession | undefined;
@@ -3821,6 +3852,34 @@ describe("session-owned model profile state", () => {
 			expect(session.resolveConfiguredDefaultModel()).toBeUndefined();
 		} finally {
 			await session.dispose();
+			await settings.close();
+		}
+	});
+
+	it("registers generate_image after restoring a session-only IMAGE role override without a global role", async () => {
+		const saved = await createSavedSession("session-a");
+		let resumed: AgentSession | undefined;
+		const settings = isolatedSettings();
+		try {
+			const selectedImage = "anthropic/claude-opus-5-6";
+			expect(saved.settings.getModelRole("image")).toBeUndefined();
+			expect(saved.session.setSessionModelRoleAssignments(new Map([["image", selectedImage]]))).toBe(true);
+			expect(
+				saved.session.sessionManager.buildSessionContext().sessionModelProfileState?.roleOverrides.modelRoles.image,
+			).toBe(selectedImage);
+			await saveFile(saved.session);
+			await saved.session.dispose();
+			expect(settings.getModelRole("image")).toBeUndefined();
+			resumed = await cold(settings, saved.file);
+			expect(resumed.getEffectiveModelRole("image")).toBe(selectedImage);
+			expect(resumed.resolveRoleModel("image")?.id).toBe("claude-opus-5-6");
+			const imageTool = resumed.agent.state.tools.find(tool => tool.name === "generate_image");
+			expect(imageTool).toBeDefined();
+			expect(resumed.getActiveToolNames()).toContain("generate_image");
+		} finally {
+			await resumed?.dispose();
+			await saved.session.dispose();
+			await saved.settings.close();
 			await settings.close();
 		}
 	});

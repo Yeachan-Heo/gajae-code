@@ -4060,15 +4060,24 @@ function projectSessionContext(
 			selector => typeof selector === "string" && (selector === model || selector.startsWith(`${model}:`)),
 		);
 	};
-	const reconcileModelChangeRoleOverride = (role: string, model: string | undefined): void => {
+	const reconcileModelChangeRoleOverride = (
+		role: string,
+		model: string | undefined,
+		pairedHeadNativeRoleSelection: boolean,
+	): void => {
 		if (!sessionModelProfileState) return;
 		const overrides = sessionModelProfileState.roleOverrides;
 		const hasModelRole = Object.hasOwn(overrides.modelRoles, role);
 		const hasAgentRole = Object.hasOwn(overrides.agentModelOverrides, role);
 		if (!hasModelRole && !hasAgentRole) return;
-		// A head-native role selection already committed in the same state payload as its
-		// model_change; an older saved override naming another model is a legacy selection.
+		// Only a head-native staged role selection carries operation-specific provenance:
+		// its updated state payload lives in the preceding configured default chain and the
+		// role model_change is appended in the same atomic group. An unpaired legacy
+		// model_change (for example a base setModel write interrupted before its
+		// model_selection chain) must retire the saved override even when its model occurs
+		// in a saved ordered selector list.
 		if (
+			pairedHeadNativeRoleSelection &&
 			model &&
 			(selectorMatchesModelChange(overrides.modelRoles[role], model) ||
 				selectorMatchesModelChange(overrides.agentModelOverrides[role], model))
@@ -4101,12 +4110,29 @@ function projectSessionContext(
 	// inference into `models.default`. This flag never feeds `getLastModelChangeRole`,
 	// which is keyed solely on the nearest `model_change` entry (R1).
 	let hasExplicitDefaultModel = false;
+	// A head-native staged role selection writes its updated profile state into a
+	// configured default chain and then appends [optional thinking, default
+	// model_change, role model_change] in one atomic group. Track that exact durable
+	// sequence so unrelated legacy model_change entries cannot inherit its provenance.
+	let headNativeRoleSelection: { sawDefaultModelChange: boolean; model?: string } | undefined;
 
 	for (const entry of path) {
+		const pendingRoleSelection = headNativeRoleSelection;
+		headNativeRoleSelection = undefined;
 		if (entry.type === "thinking_level_change") {
+			if (pendingRoleSelection && !pendingRoleSelection.sawDefaultModelChange)
+				headNativeRoleSelection = pendingRoleSelection;
 			thinkingLevel = entry.thinkingLevel ?? "off";
 		} else if (entry.type === "model_change") {
 			const role = entry.role ?? "default";
+			if (
+				role === "default" &&
+				pendingRoleSelection &&
+				!pendingRoleSelection.sawDefaultModelChange &&
+				!entry.cleared &&
+				entry.model
+			)
+				headNativeRoleSelection = { sawDefaultModelChange: true, model: entry.model };
 			if (entry.cleared) {
 				delete models[role];
 				if (role === "default") hasExplicitDefaultModel = true;
@@ -4114,7 +4140,13 @@ function projectSessionContext(
 				models[role] = entry.model;
 				if (role === "default") hasExplicitDefaultModel = true;
 			}
-			if (role !== "default") reconcileModelChangeRoleOverride(role, entry.model);
+			if (role !== "default") {
+				const pairedHeadNativeRoleSelection =
+					pendingRoleSelection?.sawDefaultModelChange === true &&
+					!entry.cleared &&
+					pendingRoleSelection.model === entry.model;
+				reconcileModelChangeRoleOverride(role, entry.model, pairedHeadNativeRoleSelection);
+			}
 		} else if (entry.type === "configured_model_chain") {
 			const selectionThinkingLevel = configuredModelChainSelectionThinkingLevel(entry);
 			if (selectionThinkingLevel !== undefined) thinkingLevel = selectionThinkingLevel ?? "off";
@@ -4128,8 +4160,11 @@ function projectSessionContext(
 				if (configuredChain.sessionModelProfileState === null) sessionModelProfileState = undefined;
 				else {
 					const validated = ps.validateSessionModelProfileState(configuredChain.sessionModelProfileState);
-					if (validated) sessionModelProfileState = validated;
-					else {
+					if (validated) {
+						sessionModelProfileState = validated;
+						if (configuredChain.role === "default" && configuredChain.origin === "profile-activation")
+							headNativeRoleSelection = { sawDefaultModelChange: false };
+					} else {
 						logger.warn("Ignored unreadable embedded session_model_profile_state chain payload", {
 							entryId: entry.id,
 						});

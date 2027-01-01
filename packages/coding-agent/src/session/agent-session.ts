@@ -720,6 +720,7 @@ import type { CheckpointState } from "../tools/checkpoint";
 import type { ConfineNetworkMode } from "../tools/confine-sandbox";
 import { type CredentialBoundary, createHostedChildCredentialBoundary } from "../tools/credential-boundary";
 import { githubPermissionIntent } from "../tools/github-side-effect";
+import { getImageGenToolsWithRegistry } from "../tools/image-gen";
 import { outputMeta, spotlightShapedTruncationMeta, wrapToolWithMetaNotice } from "../tools/output-meta";
 import {
 	normalizeLocalScheme,
@@ -33558,8 +33559,56 @@ export class AgentSession {
 				error: error instanceof Error ? error.message : String(error),
 			});
 		}
+		// The factory evaluated image-tool eligibility against shared Settings before saved
+		// session-only IMAGE role overrides existed; re-evaluate once they are effective.
+		try {
+			await this.#syncRestoredImageGenTool();
+		} catch (error) {
+			logger.warn("Failed to register image-generation tool after restoring saved session profile roles", {
+				profile: resolved,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
 		this.#restoredPersistentSessionProfileName = resolved;
 		return { restored: true, profileName: rawPreset };
+	}
+
+	async #syncRestoredImageGenTool(): Promise<void> {
+		if (this.#trustedPromptOnly || this.#isDisposed) return;
+		if (!this.#isStrictToolNameAllowed("generate_image")) return;
+		if (this.#toolRegistry.has("generate_image")) return;
+		const manager = this.sessionManager;
+		const startSessionId = manager.getSessionId();
+		const startIdentityGeneration = manager.getSessionIdentityGeneration();
+		const startPromptGeneration = this.#promptGeneration;
+		const isCurrent = () =>
+			!this.#isDisposed &&
+			!this.#sessionAdmissionClosing &&
+			!this.#sessionAdmissionClosed &&
+			this.sessionManager === manager &&
+			manager.getSessionId() === startSessionId &&
+			manager.getSessionIdentityGeneration() === startIdentityGeneration &&
+			this.#promptGeneration === startPromptGeneration;
+		const fence: SessionViewRestoreFence = { isCurrent, onApplied: () => {} };
+		const tools = await getImageGenToolsWithRegistry(this.#modelRegistry, this.#effectiveModelRoleSettings());
+		if (tools.length === 0 || !isCurrent()) return;
+		const previousActiveToolNames = this.getActiveToolNames();
+		const getCustomToolContext = () => this.#getCustomToolContext();
+		const addedToolNames: string[] = [];
+		for (const customTool of tools) {
+			if (!this.#isStrictToolNameAllowed(customTool.name) || this.#toolRegistry.has(customTool.name)) continue;
+			const wrapped = CustomToolAdapter.wrap(customTool, getCustomToolContext) as AgentTool;
+			const finalTool = (
+				this.#extensionRunner ? new ExtensionToolWrapper(wrapped, this.#extensionRunner) : wrapped
+			) as AgentTool;
+			this.#toolRegistry.set(finalTool.name, finalTool);
+			addedToolNames.push(finalTool.name);
+		}
+		if (addedToolNames.length === 0) return;
+		await this.#applyActiveToolsByName([...previousActiveToolNames, ...addedToolNames], {
+			fence,
+			persistMCPSelection: false,
+		});
 	}
 	async #applySwitchedGlobalProfile(
 		profileName: string | undefined,
