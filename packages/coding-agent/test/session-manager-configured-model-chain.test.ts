@@ -634,7 +634,7 @@ describe("SessionManager configured model chain persistence", () => {
 		60_000,
 	);
 
-	it("preserves an unchanged ordered role override after a completed base-format role cycle", async () => {
+	it("retires an ambiguous unchanged ordered role override after a base-format role cycle", async () => {
 		const root = makeTempDir();
 		const session = SessionManager.create(root, path.join(root, "sessions"));
 		const imageSelector = "anthropic/claude-opus-5-6";
@@ -651,9 +651,10 @@ describe("SessionManager configured model chain persistence", () => {
 			session.appendSessionModelProfileState(profileState);
 			await session.ensureOnDisk();
 			await session.flush();
-			// Base-format completed role cycle: the staged profile state repeats the
-			// already-configured role override unchanged, followed by the role cycle's
-			// thinking, default model_change and role model_change entries.
+			// Base-format role cycle that restaged the already-configured override unchanged,
+			// followed by thinking, default model_change and role model_change entries. Without
+			// an operation id or a role-state delta this is indistinguishable from a base
+			// default-only stage followed by an interrupted role write; replay retires the override.
 			session.appendConfiguredModelChain({
 				role: "default",
 				entries: orderedImageChain,
@@ -667,47 +668,49 @@ describe("SessionManager configured model chain persistence", () => {
 			session.appendModelChange(imageSelector, "default");
 			session.appendModelChange(imageSelector, "image");
 			const context = session.buildSessionContext();
-			expect(context.sessionModelProfileState?.roleOverrides.modelRoles.image).toEqual(orderedImageChain);
+			expect(context.sessionModelProfileState?.roleOverrides.modelRoles.image).toBeUndefined();
 		} finally {
 			await session.close();
 		}
 	});
 
-	it("preserves an unchanged override when ambiguous base-format role-cycle evidence matches", async () => {
+	it("retires an ambiguous unchanged override when staged chain/model evidence matches an interrupted role write", async () => {
 		const root = makeTempDir();
 		const session = SessionManager.create(root, path.join(root, "sessions"));
 		const imageSelector = "anthropic/claude-opus-5-6";
+		const staleHighSelector = `${imageSelector}:high`;
 		const profileState = {
 			version: 1 as const,
 			preset: "session-a",
 			sessionScoped: true,
 			presetRoles: { defaultSelector: "anthropic/claude-sonnet-4-5", modelRoles: {}, agentModelOverrides: {} },
-			roleOverrides: { modelRoles: { image: imageSelector }, agentModelOverrides: {} },
+			roleOverrides: { modelRoles: { image: staleHighSelector }, agentModelOverrides: {} },
 		};
 		try {
 			session.appendMessage({ role: "user", content: "before selection", timestamp: Date.now() });
 			session.appendSessionModelProfileState(profileState);
 			await session.ensureOnDisk();
 			await session.flush();
-			// Ambiguous predecessor-format write: a default-only profile stage followed
-			// by an interrupted legacy role write is indistinguishable from a completed
-			// role cycle when the staged chain, override and both model changes match.
-			// Replay preserves the override rather than losing its selection evidence.
+			// Ambiguous predecessor-format write: a default-only profile stage restaged the
+			// existing B:high image override followed by an interrupted legacy role selection
+			// of B:low (role model_change appends the shared model B before its role chain).
+			// No independent durable evidence proves the role cycle completed, so replay
+			// retires the override instead of restoring the stale B:high selector.
 			session.appendConfiguredModelChain({
 				role: "default",
-				entries: [imageSelector],
+				entries: [staleHighSelector],
 				origin: "profile-activation",
 				identity: "session-a",
 				explicitHead: true,
 				cleared: false,
 				sessionModelProfileState: profileState,
 			});
-			session.appendThinkingLevelChange("off");
+			session.appendThinkingLevelChange("high");
 			session.appendModelChange(imageSelector, "default");
 			// Interrupted base setModel(model, role): role model_change without its role chain.
 			session.appendModelChange(imageSelector, "image");
 			const context = session.buildSessionContext();
-			expect(context.sessionModelProfileState?.roleOverrides.modelRoles.image).toBe(imageSelector);
+			expect(context.sessionModelProfileState?.roleOverrides.modelRoles.image).toBeUndefined();
 		} finally {
 			await session.close();
 		}
@@ -806,7 +809,7 @@ describe("SessionManager configured model chain persistence", () => {
 			const markerPath = await findSidecarCommit(root);
 			if (!markerPath) throw new Error("Expected a sidecar commit marker");
 			const marker = JSON.parse(await Bun.file(markerPath).text());
-			expect(marker.providerStateKeyVersion).toBe(2);
+			expect(marker.providerStateKeyVersion).toBe(3);
 			delete marker.providerStateKeyVersion;
 			const lastModelChange = [...marker.providerStateEntries]
 				.reverse()
@@ -838,10 +841,96 @@ describe("SessionManager configured model chain persistence", () => {
 			}
 
 			const rebuilt = JSON.parse(await Bun.file(markerPath).text());
-			expect(rebuilt.providerStateKeyVersion).toBe(2);
+			expect(rebuilt.providerStateKeyVersion).toBe(3);
 			expect(
 				rebuilt.providerStateEntries.filter((entry: { type?: string }) => entry.type === "model_change"),
 			).toHaveLength(2);
+		},
+		60_000,
+	);
+
+	itPosix(
+		"preserves predecessor role staging provenance across bounded reduction after a later default write",
+		async () => {
+			const root = makeTempDir();
+			const cwd = path.join(root, "project");
+			const agentDir = path.join(root, "agent");
+			await fsPromises.mkdir(cwd, { recursive: true });
+			const storage = new FileSessionStorage();
+			const destination = SessionManager.managedDestination(cwd, agentDir, storage);
+			const imageSelector = "anthropic/claude-opus-5-6";
+			const previousProfileState = {
+				version: 1 as const,
+				preset: "session-a",
+				sessionScoped: true,
+				presetRoles: { defaultSelector: "anthropic/claude-sonnet-4-5", modelRoles: {}, agentModelOverrides: {} },
+				roleOverrides: { modelRoles: {}, agentModelOverrides: {} },
+			};
+			const profileState = {
+				...previousProfileState,
+				roleOverrides: {
+					modelRoles: { image: imageSelector },
+					agentModelOverrides: {},
+				},
+			};
+
+			const initial = SessionManager.create(cwd, destination, storage);
+			let sessionFile = "";
+			try {
+				initial.appendMessage({ role: "user", content: "before role selection", timestamp: Date.now() });
+				initial.appendSessionModelProfileState(previousProfileState);
+				await initial.ensureOnDisk();
+				await initial.flush();
+				// Predecessor-format completed role cycle without correlation metadata. The
+				// staged chain introduces the image override relative to the prior state.
+				initial.appendConfiguredModelChain({
+					role: "default",
+					entries: [imageSelector],
+					origin: "profile-activation",
+					identity: "session-a",
+					explicitHead: true,
+					cleared: false,
+					sessionModelProfileState: profileState,
+				});
+				initial.appendThinkingLevelChange("off");
+				initial.appendModelChange(imageSelector, "default");
+				initial.appendModelChange(imageSelector, "image");
+				// A later default-only write must not evict the paired default model_change
+				// from bounded provider state.
+				initial.appendModelChange("anthropic/claude-sonnet-4-5", "default");
+				const keptId = initial.appendMessage({
+					role: "user",
+					content: "kept after role selection",
+					timestamp: Date.now(),
+				});
+				initial.appendMessage({ role: "user", content: "kept tail", timestamp: Date.now() });
+				initial.appendCompaction("summary", undefined, keptId, 10_000);
+				initial.setSessionMemoryMode("enabled");
+				sessionFile = initial.getSessionFile() ?? "";
+				expect(sessionFile).not.toBe("");
+			} finally {
+				await initial.close();
+			}
+
+			const cold = await SessionManager.open(sessionFile, destination, storage, "copy-retain", "enabled");
+			let coldContext: SessionContext;
+			try {
+				expect(cold.getSessionMemoryStats().coldRetirementActive).toBe(true);
+				coldContext = cold.buildSessionContext();
+				expect(coldContext.sessionModelProfileState?.roleOverrides.modelRoles.image).toBe(imageSelector);
+			} finally {
+				await cold.close();
+			}
+
+			const eager = await SessionManager.open(sessionFile, destination, storage, "copy-retain", "off");
+			try {
+				expect(eager.buildSessionContext().sessionModelProfileState?.roleOverrides.modelRoles.image).toBe(
+					imageSelector,
+				);
+				expect(eager.buildSessionContext()).toEqual(coldContext);
+			} finally {
+				await eager.close();
+			}
 		},
 		60_000,
 	);
