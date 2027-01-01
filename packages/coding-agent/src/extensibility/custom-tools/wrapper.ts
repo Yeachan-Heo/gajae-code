@@ -38,6 +38,10 @@ export class CustomToolAdapter<TParams extends TSchema = TSchema, TDetails = any
 		return this.tool.execute(toolCallId, params, onUpdate, context ?? this.getContext(), signal);
 	}
 
+	getCustomTool(): CustomTool<TParams, TDetails> {
+		return this.tool;
+	}
+
 	/**
 	 * Backward-compatible export of factory function for existing callers.
 	 * Prefer CustomToolAdapter constructor directly.
