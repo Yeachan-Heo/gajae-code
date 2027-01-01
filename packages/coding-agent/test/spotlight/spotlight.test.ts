@@ -16,8 +16,14 @@ import { loadSecretsWithStatus } from "../../src/secrets";
 import { AgentSession } from "../../src/session/agent-session";
 import { AuthStorage } from "../../src/session/auth-storage";
 import type { ClientBridge, ClientBridgeTerminalHandle } from "../../src/session/client-bridge";
-import { createReadonlySessionManager, SessionManager } from "../../src/session/session-manager";
+import {
+	createReadonlySessionManager,
+	type SessionArtifactPublication,
+	SessionManager,
+} from "../../src/session/session-manager";
+import { awaitBoundedArtifactOperation, MAX_PENDING_ARTIFACT_OPERATIONS } from "../../src/session/streaming-output";
 import { HttpSpotlightScorer, MAX_SPOTLIGHT_RESPONSE_BYTES } from "../../src/spotlight/client";
+import * as spotlightConfig from "../../src/spotlight/config";
 import {
 	createSpotlightScorer,
 	resolveSpotlightConfig,
@@ -41,6 +47,7 @@ import {
 	resolveBashOutputSinkHeadBytes,
 	resolveBashOutputSinkTailBytes,
 	saveMaskedSpotlightArtifact,
+	stripOutputNotice,
 	wrapToolWithMetaNotice,
 } from "../../src/tools/output-meta";
 import { SearchTool } from "../../src/tools/search";
@@ -169,6 +176,28 @@ function textOf(result: AgentToolResult): string {
 		.filter((block): block is { type: "text"; text: string } => block.type === "text")
 		.map(block => block.text)
 		.join("\n");
+}
+
+/** Search output with an exact UTF-8 byte length, above the Spotlight window budget. */
+function spotlightExactPayload(bytes: number): string {
+	const lines: string[] = [];
+	let used = 0;
+	let index = 0;
+	while (true) {
+		const line = index === 0 ? "needle head padding padding padding" : `needle row ${index} padding padding padding`;
+		const add = Buffer.byteLength(line, "utf-8") + (lines.length > 0 ? 1 : 0);
+		if (used + add > bytes - 40) break;
+		lines.push(line);
+		used += add;
+		index++;
+	}
+	const remaining = bytes - used - 1;
+	const base = "needle tail ";
+	if (remaining < base.length + 1) throw new Error("payload too small");
+	lines.push(base + "x".repeat(remaining - base.length));
+	const text = lines.join("\n");
+	if (Buffer.byteLength(text, "utf-8") !== bytes) throw new Error("payload byte length mismatch");
+	return text;
 }
 
 function makeSearchTool(name: string, content: AgentToolResult["content"], details?: unknown): AgentTool {
@@ -757,6 +786,7 @@ describe("Spotlight tool-result integration", () => {
 				"spotlight.url": server.url,
 				"spotlight.timeoutMs": 1_000,
 				"spotlight.minBytes": 256,
+				"tools.maxInlineResultBytes": 100,
 			}),
 			sessionManager: createReadonlySessionManager(manager),
 		} as unknown as AgentToolContext;
@@ -789,9 +819,13 @@ describe("Spotlight tool-result integration", () => {
 		);
 		const originalText = `<untrusted-content>\n${bodyLines.join("\n")}\n</untrusted-content>`;
 		const result = await wrapToolWithMetaNotice(
-			makeSearchTool("search", [{ type: "text", text: originalText }]),
+			makeSearchTool("search", [{ type: "text", text: originalText }], {
+				meta: { noticeOverride: "[stale override]" },
+			}),
 		).execute("call-search", {}, undefined, undefined, context);
 		const text = textOf(result);
+		expect(text).not.toContain("[stale override]");
+		expect(formatOutputNotice(result.details?.meta)).not.toContain("[stale override]");
 		expect(text).toContain("needle match in line 11");
 		expect(text).toContain("needle match in line 201");
 		expect(text).toContain("needle match in line 391");
@@ -904,7 +938,7 @@ describe("Spotlight tool-result integration", () => {
 		const input = Array.from({ length: 260 }, (_, i) => `row ${i} padding padding padding`).join("\n");
 		const tool = makeSearchTool("search", [{ type: "text", text: input }]);
 		const manager = SessionManager.inMemory();
-		const save = vi.spyOn(manager, "saveArtifact").mockResolvedValue("art-fixed");
+		const capture = vi.spyOn(manager, "captureArtifactPublication").mockImplementation(() => async () => "art-fixed");
 		try {
 			const defaultContext = {
 				settings: Settings.isolated(),
@@ -949,7 +983,7 @@ describe("Spotlight tool-result integration", () => {
 			expect(truncatingDisabled).not.toContain("omitted · full output");
 			expect(server.requests).toHaveLength(0);
 		} finally {
-			save.mockRestore();
+			capture.mockRestore();
 		}
 	});
 
@@ -1012,11 +1046,204 @@ describe("Spotlight tool-result integration", () => {
 		expect(server.requests).toHaveLength(0);
 	});
 
+	test("bounds a stalled Spotlight search artifact save and reports the failure", async () => {
+		const server = scoringServer();
+		const input = Array.from({ length: 200 }, (_, i) => `needle row ${i} padding padding padding`).join("\n");
+		const manager = SessionManager.inMemory();
+		const stalled = Promise.withResolvers<string | undefined>();
+		const publishArtifact = vi.fn(() => stalled.promise);
+		const saveArtifact = vi.spyOn(manager, "saveArtifact").mockImplementation(() => stalled.promise);
+		const captureArtifactPublication = vi
+			.spyOn(manager, "captureArtifactPublication")
+			.mockImplementation(() => publishArtifact as unknown as SessionArtifactPublication);
+		const scorerGate = Promise.withResolvers<void>();
+		const scorerStarted = Promise.withResolvers<void>();
+		let capturesAtScorerStart = -1;
+		const originalCreateScorer = spotlightConfig.createSpotlightScorer;
+		const createScorerSpy = vi.spyOn(spotlightConfig, "createSpotlightScorer").mockImplementation(async (...args) => {
+			capturesAtScorerStart = captureArtifactPublication.mock.calls.length;
+			scorerStarted.resolve();
+			await scorerGate.promise;
+			return await originalCreateScorer(...args);
+		});
+		const started = Date.now();
+		try {
+			const context = {
+				settings: Settings.isolated({
+					"spotlight.enabled": true,
+					"spotlight.url": server.url,
+					"spotlight.minBytes": 100,
+					"tools.artifactSpillThreshold": 100_000,
+					"tools.maxInlineResultBytes": 100_000,
+				}),
+				sessionManager: createReadonlySessionManager(manager),
+			} as unknown as AgentToolContext;
+			const execution = wrapToolWithMetaNotice(makeSearchTool("search", [{ type: "text", text: input }])).execute(
+				"stalled-spotlight-save",
+				{},
+				undefined,
+				undefined,
+				context,
+			);
+			await scorerStarted.promise;
+			expect(capturesAtScorerStart).toBe(1);
+			scorerGate.resolve();
+			const result = await execution;
+			const elapsed = Date.now() - started;
+			expect(elapsed).toBeGreaterThanOrEqual(900);
+			expect(elapsed).toBeLessThan(4_000);
+			expect(server.requests.length).toBeGreaterThan(0);
+			expect(textOf(result)).toBe(
+				`${input}\n\nArtifact storage failed: save timed out after 1000ms; no artifact reference is available`,
+			);
+			expect(textOf(result)).not.toContain("artifact://");
+			expect((result.details as { meta?: { shaping?: unknown } } | undefined)?.meta?.shaping).toBeUndefined();
+			expect(saveArtifact).not.toHaveBeenCalled();
+			expect(publishArtifact).toHaveBeenCalledTimes(1);
+			stalled.resolve("late-spotlight-artifact");
+			await Bun.sleep(0);
+			expect(publishArtifact).toHaveBeenCalledTimes(1);
+			expect(textOf(result)).not.toContain("late-spotlight-artifact");
+		} finally {
+			scorerGate.resolve();
+			stalled.resolve(undefined);
+			createScorerSpy.mockRestore();
+			saveArtifact.mockRestore();
+			captureArtifactPublication.mockRestore();
+		}
+	}, 10_000);
+
+	test("Spotlight save-failure notice stays within cap with oversized existing metadata notices", async () => {
+		const server = scoringServer();
+		const capKb = 8;
+		const cap = capKb * 1024;
+		const input = spotlightExactPayload(cap - 200);
+		const manager = SessionManager.inMemory();
+		const publishArtifact = vi.fn(async () => {
+			throw new Error("/private/session artifact://bogus");
+		});
+		const capture = vi
+			.spyOn(manager, "captureArtifactPublication")
+			.mockImplementation(() => publishArtifact as unknown as SessionArtifactPublication);
+		const save = vi.spyOn(manager, "saveArtifact");
+		const diagnostics = Array.from({ length: 2 }, (_, i) => `diag${i} ${"d".repeat(300)}`);
+		try {
+			const context = {
+				settings: Settings.isolated({
+					"spotlight.enabled": true,
+					"spotlight.url": server.url,
+					"spotlight.minBytes": 100,
+					"tools.artifactSpillThreshold": 100_000,
+					"tools.maxInlineResultBytes": capKb,
+				}),
+				sessionManager: createReadonlySessionManager(manager),
+			} as unknown as AgentToolContext;
+			const result = await wrapToolWithMetaNotice(
+				makeSearchTool("search", [{ type: "text", text: input }], {
+					meta: { diagnostics: { summary: "2 diagnostics", messages: diagnostics } },
+				}),
+			).execute("capped-spotlight-oversized-meta", {}, undefined, undefined, context);
+			const text = textOf(result);
+			expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(cap);
+			expect(text).toContain("Artifact storage failed: no artifact reference is available");
+			expect(text).not.toContain("/private/session");
+			expect(publishArtifact).toHaveBeenCalledTimes(1);
+			expect(save).not.toHaveBeenCalled();
+			expect(result.details?.meta?.truncation?.outputBytes).toBeLessThanOrEqual(cap);
+			expect(result.details?.meta?.truncation?.totalBytes).toBeGreaterThan(
+				result.details?.meta?.truncation?.outputBytes ?? 0,
+			);
+			expect(result.details?.meta?.truncation?.rangeBase).toBe("rendered");
+			expect(result.details?.meta?.truncation?.shownRange).toBeUndefined();
+			expect(formatOutputNotice(result.details?.meta)).toContain("rendered output after truncation");
+		} finally {
+			save.mockRestore();
+			capture.mockRestore();
+			await manager.close();
+		}
+	});
+
+	test("Spotlight failure suffix refreshes existing truncation metadata without fabricating source ranges", async () => {
+		const server = scoringServer();
+		const capKb = 8;
+		const cap = capKb * 1024;
+		const input = spotlightExactPayload(cap + 500);
+		const manager = SessionManager.inMemory();
+		let captureCalls = 0;
+		const capture = vi.spyOn(manager, "captureArtifactPublication").mockImplementation(() => {
+			captureCalls++;
+			if (captureCalls === 1) return async () => "baseline-artifact";
+			return async () => {
+				throw new Error("/private/session artifact://bogus");
+			};
+		});
+		const save = vi.spyOn(manager, "saveArtifact");
+		const previousSecret = process.env.SPOTLIGHT_TEST_SECRET;
+		const previousAgentDir = process.env.GJC_CODING_AGENT_DIR;
+		const tempAgentDir = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-suffix-agent-"));
+		process.env.SPOTLIGHT_TEST_SECRET = "sk-spotlight-suffix-secret-123456789";
+		process.env.GJC_CODING_AGENT_DIR = tempAgentDir;
+		try {
+			const context = {
+				settings: Settings.isolated({
+					"secrets.enabled": true,
+					"spotlight.enabled": true,
+					"spotlight.url": server.url,
+					"spotlight.minBytes": 100,
+					"tools.artifactSpillThreshold": 100_000,
+					"tools.maxInlineResultBytes": capKb,
+				}),
+				sessionManager: createReadonlySessionManager(manager),
+			} as unknown as AgentToolContext;
+			const result = await wrapToolWithMetaNotice(makeSearchTool("search", [{ type: "text", text: input }])).execute(
+				"suffix-fit-previous-truncation",
+				{},
+				undefined,
+				undefined,
+				context,
+			);
+			const text = textOf(result);
+			expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(cap);
+			expect(text).toContain("Artifact storage failed: no artifact reference is available");
+			const truncation = result.details?.meta?.truncation;
+			const body = stripOutputNotice(text, result.details?.meta);
+			expect(body).toContain("Artifact storage failed: no artifact reference is available");
+			expect(truncation?.rangeBase).toBe("rendered");
+			expect(truncation?.shownRange).toBeUndefined();
+			expect(truncation?.headRange).toBeUndefined();
+			expect(truncation?.tailRange).toBeUndefined();
+			expect(truncation?.elidedLines).toBeUndefined();
+			expect(truncation?.elidedBytes).toBeUndefined();
+			expect(truncation?.nextOffset).toBeUndefined();
+			expect(truncation?.maxBytes).toBeUndefined();
+			expect(truncation?.outputBytes).toBe(Buffer.byteLength(body, "utf-8"));
+			expect(truncation?.outputLines).toBe(body.length === 0 ? 0 : body.split("\n").length);
+			expect(truncation?.outputLines).toBeLessThanOrEqual(truncation?.totalLines ?? 0);
+			expect(truncation?.outputBytes).toBeLessThanOrEqual(truncation?.totalBytes ?? 0);
+			expect(truncation?.totalBytes).toBe(
+				Buffer.byteLength(input, "utf-8") +
+					Buffer.byteLength("\n\nArtifact storage failed: no artifact reference is available", "utf-8"),
+			);
+			expect(formatOutputNotice(result.details?.meta)).toContain("rendered output after truncation");
+			expect(captureCalls).toBeGreaterThanOrEqual(2);
+			expect(save).not.toHaveBeenCalled();
+		} finally {
+			if (previousSecret === undefined) delete process.env.SPOTLIGHT_TEST_SECRET;
+			else process.env.SPOTLIGHT_TEST_SECRET = previousSecret;
+			if (previousAgentDir === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+			else process.env.GJC_CODING_AGENT_DIR = previousAgentDir;
+			await fs.rm(tempAgentDir, { recursive: true, force: true });
+			save.mockRestore();
+			capture.mockRestore();
+			await manager.close();
+		}
+	});
+
 	test("does not cut when the artifact cannot be saved", async () => {
 		const server = scoringServer();
 		const input = Array.from({ length: 200 }, (_, i) => `needle row ${i} padding padding padding`).join("\n");
 		const manager = SessionManager.inMemory();
-		const save = vi.spyOn(manager, "saveArtifact").mockResolvedValue(undefined);
+		const capture = vi.spyOn(manager, "captureArtifactPublication").mockImplementation(() => async () => undefined);
 		try {
 			const context = {
 				settings: Settings.isolated({
@@ -1038,7 +1265,7 @@ describe("Spotlight tool-result integration", () => {
 			expect(textOf(result)).toBe(input);
 			expect((result.details as { meta?: { shaping?: unknown } } | undefined)?.meta?.shaping).toBeUndefined();
 		} finally {
-			save.mockRestore();
+			capture.mockRestore();
 		}
 	});
 
@@ -2034,6 +2261,35 @@ describe("Spotlight security and route regressions", () => {
 		}
 	});
 
+	test("saveMaskedSpotlightArtifact keeps the capability contract returning the id or undefined", async () => {
+		const saved: Array<{ content: string; toolName: string }> = [];
+		const result = await saveMaskedSpotlightArtifact(
+			{
+				saveArtifact: async (content: string, toolName: string) => {
+					saved.push({ content, toolName });
+					return "saved-id";
+				},
+			},
+			"line-one\nline-two",
+			text => text.replace("line-one", "[REDACTED]"),
+			"search",
+		);
+		expect(result).toBe("saved-id");
+		expect(saved).toEqual([{ content: "[REDACTED]\nline-two", toolName: "search" }]);
+
+		const rejected = await saveMaskedSpotlightArtifact(
+			{
+				saveArtifact: async () => {
+					throw new Error("publisher rejected");
+				},
+			},
+			"line-one\nline-two",
+			undefined,
+			"search",
+		);
+		expect(rejected).toBeUndefined();
+	});
+
 	test("rejects a masked Spotlight artifact that exceeds the artifact byte cap", async () => {
 		let saveCalled = false;
 		const result = await saveMaskedSpotlightArtifact(
@@ -2051,6 +2307,91 @@ describe("Spotlight security and route regressions", () => {
 		expect(result).toBeUndefined();
 		expect(saveCalled).toBe(false);
 	});
+
+	for (const scenario of ["busy", "timed-out", "rejected"] as const) {
+		test(`Spotlight save-failure notice stays within maxInlineResultBytes when the save is ${scenario}`, async () => {
+			const server = scoringServer();
+			const capKb = 8;
+			const cap = capKb * 1024;
+			const sizes = [cap, cap - 1, 3_000] as const;
+			const expectedFailure =
+				scenario === "busy"
+					? "save capacity exhausted; no artifact reference is available"
+					: scenario === "timed-out"
+						? "save timed out after 1000ms; no artifact reference is available"
+						: "no artifact reference is available";
+			const gate = Promise.withResolvers<string>();
+			const held: Array<Promise<unknown>> = [];
+			if (scenario === "busy") {
+				for (let i = 0; i < MAX_PENDING_ARTIFACT_OPERATIONS; i++) {
+					held.push(awaitBoundedArtifactOperation(() => gate.promise, "publication"));
+				}
+			}
+			try {
+				for (const size of sizes) {
+					const input = spotlightExactPayload(size);
+					const manager = SessionManager.inMemory();
+					const stalled = Promise.withResolvers<string | undefined>();
+					const publishArtifact = vi.fn(async () => {
+						if (scenario === "rejected") throw new Error("/private/session artifact://bogus");
+						if (scenario === "timed-out") return stalled.promise;
+						return "should-not-publish";
+					});
+					const capture = vi
+						.spyOn(manager, "captureArtifactPublication")
+						.mockImplementation(() => publishArtifact as unknown as SessionArtifactPublication);
+					const save = vi.spyOn(manager, "saveArtifact");
+					const started = Date.now();
+					try {
+						const context = {
+							settings: Settings.isolated({
+								"spotlight.enabled": true,
+								"spotlight.url": server.url,
+								"spotlight.minBytes": 100,
+								"tools.artifactSpillThreshold": 100_000,
+								"tools.maxInlineResultBytes": capKb,
+							}),
+							sessionManager: createReadonlySessionManager(manager),
+						} as unknown as AgentToolContext;
+						const result = await wrapToolWithMetaNotice(
+							makeSearchTool("search", [{ type: "text", text: input }]),
+						).execute(`capped-spotlight-${scenario}-${size}`, {}, undefined, undefined, context);
+						if (scenario === "timed-out") expect(Date.now() - started).toBeGreaterThanOrEqual(900);
+						const text = textOf(result);
+						expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(cap);
+						expect(text).toContain(`Artifact storage failed: ${expectedFailure}`);
+						const truncation = result.details?.meta?.truncation;
+						if (size === 3_000) {
+							expect(truncation).toBeUndefined();
+						} else {
+							expect(truncation).toBeDefined();
+							expect(truncation?.rangeBase).toBe("rendered");
+							expect(truncation?.shownRange).toBeUndefined();
+							expect(truncation?.outputLines).toBeLessThanOrEqual(truncation?.totalLines ?? 0);
+							expect(truncation?.outputBytes).toBeLessThanOrEqual(truncation?.totalBytes ?? 0);
+							expect(formatOutputNotice(result.details?.meta)).toContain("rendered output after truncation");
+						}
+						expect(text).not.toContain("artifact://");
+						expect(text).not.toContain("/private/session");
+						expect(
+							(result.details as { meta?: { shaping?: unknown } } | undefined)?.meta?.shaping,
+						).toBeUndefined();
+						expect(publishArtifact).toHaveBeenCalledTimes(scenario === "busy" ? 0 : 1);
+						expect(save).not.toHaveBeenCalled();
+					} finally {
+						stalled.resolve("late-spotlight-artifact");
+						await Bun.sleep(0);
+						save.mockRestore();
+						capture.mockRestore();
+						await manager.close();
+					}
+				}
+			} finally {
+				gate.resolve("released");
+				await Promise.all(held);
+			}
+		}, 15_000);
+	}
 
 	test("shapes eligible ACP client-terminal Bash output", async () => {
 		const server = scoringServer();

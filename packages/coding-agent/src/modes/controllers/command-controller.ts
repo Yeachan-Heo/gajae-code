@@ -1480,7 +1480,17 @@ export class CommandController {
 			);
 
 			if (this.ctx.bashComponent) {
-				const meta = outputMeta().truncationFromSummary(result, { direction: "tail" }).get();
+				const meta = outputMeta()
+					.truncationFromSummary(result, {
+						direction: "tail",
+						...(result.artifactFailureDiagnostic !== undefined && result.artifactFailureNoticeText !== undefined
+							? {
+									artifactFailureNoticeOwner: "body" as const,
+									artifactFailureNoticeText: result.artifactFailureNoticeText,
+								}
+							: {}),
+					})
+					.get();
 				this.ctx.bashComponent.setComplete(result.exitCode, result.cancelled, {
 					output: result.output,
 					signal: result.signal,

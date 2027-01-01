@@ -12036,7 +12036,8 @@ export class AgentSession {
 				detailRecord.meta && typeof detailRecord.meta === "object"
 					? (detailRecord.meta as Record<string, unknown>)
 					: {};
-			message.details = { ...detailRecord, meta: { ...existingMeta, ...spillMeta } };
+			const { noticeOverride: _noticeOverride, ...existingMetaWithoutOverride } = existingMeta;
+			message.details = { ...detailRecord, meta: { ...existingMetaWithoutOverride, ...spillMeta } };
 			message.content = [
 				...message.content.filter((block): block is ImageContent => block.type === "image"),
 				{ type: "text", text: preview },
@@ -44110,7 +44111,17 @@ export class AgentSession {
 						}),
 					)
 					.get()
-			: outputMeta().truncationFromSummary(result, { direction: "tail" }).get();
+			: outputMeta()
+					.truncationFromSummary(result, {
+						direction: "tail",
+						...(result.artifactFailureDiagnostic !== undefined && result.artifactFailureNoticeText !== undefined
+							? {
+									artifactFailureNoticeOwner: "body" as const,
+									artifactFailureNoticeText: result.artifactFailureNoticeText,
+								}
+							: {}),
+					})
+					.get();
 		const bashMessage: BashExecutionMessage = {
 			role: "bashExecution",
 			command,
