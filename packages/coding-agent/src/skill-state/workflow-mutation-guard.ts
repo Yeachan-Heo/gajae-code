@@ -5897,6 +5897,8 @@ interface SimpleInterpreterAssignmentEvent {
 	name: string;
 	position: number;
 	literal: string | null;
+	blockEnd: number;
+	shadowOnly?: boolean;
 }
 
 interface SimpleInterpreterAssignmentResolver {
@@ -5910,27 +5912,196 @@ function maskedStatementRhs(code: string, masked: string, rhsStart: number): str
 	return code.slice(rhsStart, end).trim();
 }
 
-function codeBraceDepths(masked: string): number[] {
-	const depths: number[] = new Array<number>(masked.length);
+function parameterListParts(raw: string): string[] {
+	const parts: string[] = [];
 	let depth = 0;
-	for (let index = 0; index < masked.length; index++) {
-		const character = masked[index]!;
-		depths[index] = depth;
-		if (character === "{") depth += 1;
-		else if (character === "}") depth = Math.max(0, depth - 1);
+	let start = 0;
+	for (let index = 0; index < raw.length; index++) {
+		const character = raw[index]!;
+		if (character === "(" || character === "[" || character === "{") depth += 1;
+		else if (character === ")" || character === "]" || character === "}") depth = Math.max(0, depth - 1);
+		else if (character === "," && depth === 0) {
+			parts.push(raw.slice(start, index));
+			start = index + 1;
+		}
 	}
-	return depths;
+	parts.push(raw.slice(start));
+	return parts;
 }
 
-function isIndentedPythonStatement(code: string, position: number): boolean {
-	const lineStart = code.lastIndexOf("\n", position - 1) + 1;
-	return (/^[ \t]*/.exec(code.slice(lineStart))?.[0].length ?? 0) > 0;
+function parameterNames(raw: string): string[] {
+	const names: string[] = [];
+	for (const part of parameterListParts(raw)) {
+		const cleaned = part.trim().replace(/^(?:\.\.\.|\*+)/, "");
+		const match = /^([A-Za-z_$][\w$]*)/.exec(cleaned);
+		if (match?.[1]) names.push(match[1]);
+	}
+	return names;
 }
 
-/** Resolve each use to the latest earlier straight-line assignment; nested-block assignments do not bind. */
+interface PythonCodeLine {
+	start: number;
+	indent: number | null;
+}
+
+function pythonCodeLineIndex(lines: readonly PythonCodeLine[], position: number): number {
+	let low = 0;
+	let high = lines.length - 1;
+	while (low < high) {
+		const middle = (low + high + 1) >> 1;
+		if ((lines[middle]?.start ?? 0) <= position) low = middle;
+		else high = middle - 1;
+	}
+	return low;
+}
+
+/** Code lines with meaningful indentation, ignoring blank/comment/string lines and open-bracket continuations. */
+function pythonCodeLines(code: string): { lines: PythonCodeLine[]; blockEnds: number[] } {
+	const blanked: string[] = [];
+	let index = 0;
+	while (index < code.length) {
+		const noiseEnd = skipNoise(code, index, "py");
+		if (noiseEnd !== index) {
+			for (let cursor = index; cursor < noiseEnd; cursor++) {
+				const character = code[cursor]!;
+				blanked.push(character === "\n" || character === "\r" ? character : " ");
+			}
+			index = noiseEnd;
+			continue;
+		}
+		blanked.push(code[index]!);
+		index++;
+	}
+	const lines: PythonCodeLine[] = [];
+	let lineStart = 0;
+	let bracketDepth = 0;
+	let continued = false;
+	while (lineStart <= blanked.length) {
+		let lineEnd = lineStart;
+		while (lineEnd < blanked.length && blanked[lineEnd] !== "\n") lineEnd++;
+		let contentEnd = lineEnd;
+		if (contentEnd > lineStart && blanked[contentEnd - 1] === "\r") contentEnd--;
+		let indent = 0;
+		while (
+			lineStart + indent < contentEnd &&
+			(blanked[lineStart + indent] === " " || blanked[lineStart + indent] === "\t")
+		)
+			indent++;
+		const hasContent = lineStart + indent < contentEnd;
+		lines.push({ start: lineStart, indent: hasContent && bracketDepth === 0 && !continued ? indent : null });
+		let lastNonSpace = -1;
+		for (let cursor = lineStart; cursor < contentEnd; cursor++) {
+			const character = blanked[cursor]!;
+			if (character !== " " && character !== "\t") lastNonSpace = cursor;
+			if (character === "(" || character === "[" || character === "{") bracketDepth += 1;
+			else if (character === ")" || character === "]" || character === "}") {
+				bracketDepth = Math.max(0, bracketDepth - 1);
+			}
+		}
+		continued = lastNonSpace >= lineStart && blanked[lastNonSpace] === "\\";
+		if (lineEnd >= blanked.length) break;
+		lineStart = lineEnd + 1;
+	}
+	const blockEnds: number[] = new Array<number>(lines.length).fill(code.length);
+	const stack: number[] = [];
+	for (let line = lines.length - 1; line >= 0; line--) {
+		const indent = lines[line]?.indent;
+		if (indent === null || indent === undefined) continue;
+		while (stack.length > 0 && (lines[stack[stack.length - 1]!]?.indent ?? 0) >= indent) stack.pop();
+		blockEnds[line] = stack.length > 0 ? (lines[stack[stack.length - 1]!]?.start ?? code.length) : code.length;
+		stack.push(line);
+	}
+	return { lines, blockEnds };
+}
+
+function pythonParameterEvents(
+	code: string,
+	masked: string,
+	lines: PythonCodeLine[],
+	blockEnds: number[],
+): SimpleInterpreterAssignmentEvent[] {
+	const events: SimpleInterpreterAssignmentEvent[] = [];
+	for (const match of masked.matchAll(/\bdef\s+[A-Za-z_]\w*\s*\(([^)]*)\)\s*(?:->[^:\n]+)?:/g)) {
+		const params = parameterNames(match[1] ?? "");
+		if (params.length === 0) continue;
+		const defPosition = match.index ?? 0;
+		const defLineIndex = pythonCodeLineIndex(lines, defPosition);
+		const defLine = lines[defLineIndex];
+		if (!defLine) continue;
+		const defIndent = defLine.indent ?? /^[ \t]*/.exec(code.slice(defLine.start))?.[0].length ?? 0;
+		let bodyLine = -1;
+		for (let line = defLineIndex + 1; line < lines.length; line++) {
+			const indent = lines[line]?.indent;
+			if (indent === null || indent === undefined) continue;
+			if (indent <= defIndent) break;
+			bodyLine = line;
+			break;
+		}
+		if (bodyLine < 0) continue;
+		const blockEnd = blockEnds[bodyLine] ?? code.length;
+		for (const name of params) {
+			events.push({ name, position: defPosition, literal: null, blockEnd, shadowOnly: true });
+		}
+	}
+	return events;
+}
+
+interface CodeBraceScopeIndex {
+	blockEndAt: number[];
+	blockEndByOpen: number[];
+}
+
+function codeBraceScopeIndex(masked: string): CodeBraceScopeIndex {
+	const blockEndByOpen = new Array<number>(masked.length).fill(masked.length);
+	const stack: number[] = [];
+	for (let index = 0; index < masked.length; index++) {
+		const character = masked[index];
+		if (character === "{") stack.push(index);
+		else if (character === "}") {
+			const open = stack.pop();
+			if (open !== undefined) blockEndByOpen[open] = index;
+		}
+	}
+	const blockEndAt = new Array<number>(masked.length).fill(masked.length);
+	const active: number[] = [];
+	for (let index = 0; index < masked.length; index++) {
+		const character = masked[index];
+		if (character === "}") active.pop();
+		const open = active[active.length - 1];
+		blockEndAt[index] = open === undefined ? masked.length : (blockEndByOpen[open] ?? masked.length);
+		if (character === "{") active.push(index);
+	}
+	return { blockEndAt, blockEndByOpen };
+}
+
+function javascriptParameterEvents(masked: string, scopes: CodeBraceScopeIndex): SimpleInterpreterAssignmentEvent[] {
+	const events: SimpleInterpreterAssignmentEvent[] = [];
+	const addParams = (names: string[], position: number, bodyOpen: number): void => {
+		const blockEnd = scopes.blockEndByOpen[bodyOpen] ?? masked.length;
+		for (const name of names) {
+			events.push({ name, position, literal: null, blockEnd, shadowOnly: true });
+		}
+	};
+	for (const match of masked.matchAll(/\bfunction\b\s*\*?\s*(?:[A-Za-z_$][\w$]*\s*)?\(([^)]*)\)\s*\{/g)) {
+		const bodyOpen = (match.index ?? 0) + match[0].lastIndexOf("{");
+		addParams(parameterNames(match[1] ?? ""), match.index ?? 0, bodyOpen);
+	}
+	for (const match of masked.matchAll(/\(([^()]*)\)\s*=>\s*\{/g)) {
+		const bodyOpen = (match.index ?? 0) + match[0].lastIndexOf("{");
+		addParams(parameterNames(match[1] ?? ""), match.index ?? 0, bodyOpen);
+	}
+	for (const match of masked.matchAll(/([A-Za-z_$][\w$]*)\s*=>\s*\{/g)) {
+		const bodyOpen = (match.index ?? 0) + match[0].lastIndexOf("{");
+		addParams([match[1] ?? ""].filter(Boolean), match.index ?? 0, bodyOpen);
+	}
+	return events;
+}
+
+/** Resolve each use to the latest earlier assignment whose block still contains it. */
 function collectSimpleInterpreterAssignments(code: string, language: "py" | "js"): SimpleInterpreterAssignmentResolver {
 	const masked = maskInterpreterExecutableCode(code, language);
-	const depths = language === "js" ? codeBraceDepths(masked) : undefined;
+	const python = language === "py" ? pythonCodeLines(code) : undefined;
+	const javascript = language === "js" ? codeBraceScopeIndex(masked) : undefined;
 	const events: SimpleInterpreterAssignmentEvent[] = [];
 	const pattern =
 		language === "py"
@@ -5940,25 +6111,37 @@ function collectSimpleInterpreterAssignments(code: string, language: "py" | "js"
 		const name = match[1];
 		if (!name) continue;
 		const operator = match[2];
+		const namePosition = (match.index ?? 0) + match[0].lastIndexOf(name);
 		const rhsStart = (match.index ?? 0) + match[0].length;
 		const rhs = maskedStatementRhs(code, masked, rhsStart);
-		const namePosition = (match.index ?? 0) + match[0].lastIndexOf(name);
-		let literal = operator === undefined || operator === "" ? simpleLiteral(rhs) : null;
-		if (literal !== null) {
-			const nested =
-				language === "py" ? isIndentedPythonStatement(code, namePosition) : (depths?.[namePosition] ?? 0) > 0;
-			if (nested) literal = null;
+		const literal = operator === undefined || operator === "" ? simpleLiteral(rhs) : null;
+		let blockEnd = code.length;
+		if (python) {
+			const lineIndex = pythonCodeLineIndex(python.lines, namePosition);
+			const indent = python.lines[lineIndex]?.indent;
+			if (indent === null || indent === undefined) continue;
+			blockEnd = python.blockEnds[lineIndex] ?? code.length;
+		} else if (javascript) {
+			blockEnd = javascript.blockEndAt[namePosition] ?? code.length;
 		}
-		events.push({ name, position: namePosition, literal });
+		events.push({ name, position: namePosition, literal, blockEnd });
 	}
+	if (python) events.push(...pythonParameterEvents(code, masked, python.lines, python.blockEnds));
+	else if (javascript) events.push(...javascriptParameterEvents(masked, javascript));
+	events.sort((left, right) => left.position - right.position);
 	return {
 		resolve(name, position) {
-			let literal: string | undefined;
-			for (const event of events) {
-				if (event.position >= position) break;
-				if (event.name === name) literal = event.literal ?? undefined;
+			for (let index = events.length - 1; index >= 0; index--) {
+				const event = events[index]!;
+				if (event.position >= position) continue;
+				if (event.name !== name) continue;
+				if (position >= event.blockEnd) {
+					if (event.shadowOnly) continue;
+					return undefined;
+				}
+				return event.literal ?? undefined;
 			}
-			return literal;
+			return undefined;
 		},
 	};
 }
@@ -6881,15 +7064,43 @@ function shellSyntaxMask(script: string): string {
 	return masked.join("");
 }
 
-function shellCompoundDepths(script: string): number[] {
+interface ShellVariableBlockFrame {
+	kind: "root" | "if" | "branch" | "case" | "arm" | "compound" | "brace";
+	start: number;
+	end: number;
+	casePhase?: "header" | "pattern" | "arm";
+}
+
+/** Var bindings end at their own shell block (compound, branch, case arm, or brace). */
+function shellVariableBlockFrames(script: string): ShellVariableBlockFrame[] {
 	const masked = shellSyntaxMask(script);
-	const depths: number[] = new Array<number>(script.length).fill(0);
-	let depth = 0;
-	let commandStart = true;
+	const root: ShellVariableBlockFrame = { kind: "root", start: 0, end: script.length };
+	const frames: ShellVariableBlockFrame[] = [root];
+	const stack: ShellVariableBlockFrame[] = [root];
+	const push = (kind: ShellVariableBlockFrame["kind"], start: number): ShellVariableBlockFrame => {
+		const frame: ShellVariableBlockFrame = { kind, start, end: script.length };
+		frames.push(frame);
+		stack.push(frame);
+		return frame;
+	};
+	const close = (kind: ShellVariableBlockFrame["kind"], end: number): void => {
+		for (let depth = stack.length - 1; depth > 0; depth--) {
+			if (stack[depth]!.kind !== kind) continue;
+			for (let closing = stack.length - 1; closing >= depth; closing--) stack[closing]!.end = end;
+			stack.length = depth;
+			return;
+		}
+	};
+	const findCase = (): ShellVariableBlockFrame | undefined => {
+		for (let depth = stack.length - 1; depth > 0; depth--) {
+			if (stack[depth]!.kind === "case") return stack[depth];
+		}
+		return undefined;
+	};
+	let commandStart: boolean = true;
 	let index = 0;
 	while (index < masked.length) {
 		const character = masked[index]!;
-		depths[index] = depth;
 		if (
 			character === "\n" ||
 			character === ";" ||
@@ -6898,6 +7109,26 @@ function shellCompoundDepths(script: string): number[] {
 			character === "(" ||
 			character === ")"
 		) {
+			if (character === ")" && findCase()?.casePhase === "pattern") {
+				push("arm", index + 1);
+				const caseFrame = findCase();
+				if (caseFrame) caseFrame.casePhase = "arm";
+				commandStart = true;
+				index += 1;
+				continue;
+			}
+			if (
+				character === ";" &&
+				(masked[index + 1] === ";" || (masked[index + 1] === "&" && masked[index + 2] !== "&"))
+			) {
+				const length = masked[index + 1] === ";" && masked[index + 2] === "&" ? 3 : 2;
+				close("arm", index);
+				const caseFrame = findCase();
+				if (caseFrame) caseFrame.casePhase = "pattern";
+				commandStart = true;
+				index += length;
+				continue;
+			}
 			commandStart = true;
 			index += 1;
 			continue;
@@ -6907,13 +7138,13 @@ function shellCompoundDepths(script: string): number[] {
 			continue;
 		}
 		if (character === "{") {
-			if (commandStart && masked[index - 1] !== "$") depth += 1;
+			if (commandStart && masked[index - 1] !== "$") push("brace", index);
 			commandStart = true;
 			index += 1;
 			continue;
 		}
 		if (character === "}") {
-			if (commandStart) depth = Math.max(0, depth - 1);
+			if (commandStart) close("brace", index);
 			commandStart = true;
 			index += 1;
 			continue;
@@ -6927,76 +7158,131 @@ function shellCompoundDepths(script: string): number[] {
 			index += 1;
 			continue;
 		}
-		if (commandStart && /[A-Za-z_]/.test(character)) {
+		if (/[A-Za-z_]/.test(character)) {
 			const word = /^[A-Za-z_]\w*/.exec(masked.slice(index))?.[0] ?? "";
-			if (
-				word === "if" ||
-				word === "for" ||
-				word === "while" ||
-				word === "until" ||
-				word === "case" ||
-				word === "select"
-			) {
-				depth += 1;
-				commandStart = false;
-			} else if (word === "fi" || word === "done" || word === "esac") {
-				depth = Math.max(0, depth - 1);
-				commandStart = false;
-			} else if (
-				word === "then" ||
-				word === "else" ||
-				word === "elif" ||
-				word === "do" ||
-				word === "in" ||
-				word === "time"
-			) {
-				commandStart = true;
-			} else {
-				commandStart = false;
+			const wordEnd = index + word.length;
+			const atCommand: boolean = commandStart;
+			const afterDollar = masked[index - 1] === "$";
+			if (!afterDollar && word === "in") {
+				const caseFrame = findCase();
+				if (caseFrame?.casePhase === "header") {
+					caseFrame.casePhase = "pattern";
+					commandStart = true;
+				} else {
+					commandStart = atCommand;
+				}
+				index = wordEnd;
+				continue;
 			}
-			for (let cursor = index; cursor < index + word.length; cursor++) depths[cursor] = depth;
-			index += word.length;
+			if (!afterDollar && atCommand) {
+				if (word === "if") {
+					push("if", index);
+					commandStart = false;
+				} else if (word === "case") {
+					const frame = push("case", index);
+					frame.casePhase = "header";
+					commandStart = false;
+				} else if (word === "for" || word === "while" || word === "until" || word === "select") {
+					push("compound", index);
+					commandStart = false;
+				} else if (word === "fi") {
+					close("branch", index);
+					close("if", index);
+					commandStart = false;
+				} else if (word === "done") {
+					close("compound", index);
+					commandStart = false;
+				} else if (word === "esac") {
+					close("arm", index);
+					close("case", index);
+					commandStart = false;
+				} else if (word === "then") {
+					push("branch", wordEnd);
+					commandStart = true;
+				} else if (word === "elif") {
+					close("branch", index);
+					commandStart = true;
+				} else if (word === "else") {
+					close("branch", index);
+					push("branch", wordEnd);
+					commandStart = true;
+				} else if (word === "do" || word === "time") {
+					commandStart = true;
+				} else {
+					commandStart = false;
+				}
+				index = wordEnd;
+				continue;
+			}
+			commandStart = false;
+			index = wordEnd;
 			continue;
 		}
 		commandStart = false;
 		index += 1;
 	}
-	return depths;
+	return frames;
+}
+
+function shellBlockEndAt(frames: readonly ShellVariableBlockFrame[], position: number): number {
+	let end = frames[0]?.end ?? position;
+	let start = -1;
+	for (const frame of frames) {
+		if (frame.start <= position && position < frame.end && frame.start >= start) {
+			start = frame.start;
+			end = frame.end;
+		}
+	}
+	return end;
 }
 
 function resolveSimpleShellVariables(script: string): string {
 	const pattern = /(?:^|[;&\n]\s*)(?:export\s+)?([A-Za-z_]\w*)=((?:"[^"\n]*"|'[^'\n]*'|[^\s;&|]*))(?=$|\s|[;&\n])/g;
 	const matches = [...script.matchAll(pattern)];
 	if (matches.length === 0) return script;
-	const compoundDepths = shellCompoundDepths(script);
-	const variables = new Map<string, string>();
-	const substitute = (segment: string): string => {
-		if (variables.size === 0) return segment;
-		return segment.replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g, (match, braced, plain) => {
+	const frames = shellVariableBlockFrames(script);
+	interface ShellVariableAssignment {
+		name: string;
+		position: number;
+		literal: string | null;
+		blockEnd: number;
+	}
+	const events: ShellVariableAssignment[] = [];
+	for (const match of matches) {
+		const name = match[1];
+		if (!name) continue;
+		const start = match.index ?? 0;
+		const namePosition = start + Math.max(0, match[0].lastIndexOf(name, match[0].indexOf("=")));
+		const raw = match[2] ?? "";
+		const literal = raw.length > 0 ? (simpleLiteral(raw) ?? (/^[A-Za-z0-9_./-]+$/.test(raw) ? raw : null)) : null;
+		const bound = literal?.includes(".gjc") && !/[$`*?[\]{}()\\]/.test(literal) ? literal : null;
+		events.push({ name, position: namePosition, literal: bound, blockEnd: shellBlockEndAt(frames, namePosition) });
+	}
+	const resolve = (name: string, position: number): string | undefined => {
+		for (let index = events.length - 1; index >= 0; index--) {
+			const event = events[index]!;
+			if (event.position >= position) continue;
+			if (event.name !== name) continue;
+			if (position >= event.blockEnd) return undefined;
+			return event.literal ?? undefined;
+		}
+		return undefined;
+	};
+	const substitute = (startOffset: number, segment: string): string => {
+		return segment.replace(/\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g, (match, braced, plain, offset) => {
 			const name = braced ?? plain;
-			return variables.get(name) ?? match;
+			return resolve(name, startOffset + offset) ?? match;
 		});
 	};
 	let output = "";
 	let cursor = 0;
 	for (const match of matches) {
-		const name = match[1];
-		if (!name) continue;
 		const start = match.index ?? 0;
-		output += substitute(script.slice(cursor, start));
+		output += substitute(cursor, script.slice(cursor, start));
 		output += match[0];
-		const namePosition = start + Math.max(0, match[0].lastIndexOf(name, match[0].indexOf("=")));
-		const raw = match[2] ?? "";
-		const literal = raw.length > 0 ? (simpleLiteral(raw) ?? (/^[A-Za-z0-9_./-]+$/.test(raw) ? raw : null)) : null;
-		const nested = (compoundDepths[namePosition] ?? 0) > 0;
-		if (!nested && literal?.includes(".gjc") && !/[$`*?[\]{}()\\]/.test(literal)) {
-			variables.set(name, literal);
-		} else {
-			variables.delete(name);
-		}
 		cursor = start + match[0].length;
 	}
-	output += substitute(script.slice(cursor));
+	output += substitute(cursor, script.slice(cursor));
 	return output;
 }
 

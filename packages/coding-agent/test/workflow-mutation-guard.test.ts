@@ -2103,6 +2103,149 @@ describe("workflow mutation guard", () => {
 		}
 	});
 
+	it("scopes file-backed script assignments to their own block", async () => {
+		const cwd = await makeTempRoot();
+		const cases: Array<[want: "ok" | "block", name: string, file: string, body: string]> = [
+			[
+				"block",
+				"python function-local write refused",
+				"py-fn-write.py",
+				'def main():\n    p = ".gjc/example"\n    open(p, "w").write("x")\n\nmain()\n',
+			],
+			[
+				"block",
+				"js function-local write refused",
+				"js-fn-write.js",
+				'const fs = require("fs");\nfunction main() {\n  const p = ".gjc/example";\n  fs.writeFileSync(p, "x");\n}\nmain();\n',
+			],
+			[
+				"block",
+				"shell function-local write refused",
+				"sh-fn-write.sh",
+				'main() {\n  OUT=.gjc/example\n  printf hello > "$OUT"\n}\nmain\n',
+			],
+			[
+				"block",
+				"python nested block still sees function binding",
+				"py-nested-fn.py",
+				'def main():\n    p = ".gjc/example"\n    if True:\n        open(p, "w").write("x")\n\nmain()\n',
+			],
+			[
+				"block",
+				"js nested block still sees function binding",
+				"js-nested-fn.js",
+				'const fs = require("fs");\nfunction main() {\n  const p = ".gjc/example";\n  if (true) {\n    fs.writeFileSync(p, "x");\n  }\n}\nmain();\n',
+			],
+			[
+				"block",
+				"shell nested block still sees function binding",
+				"sh-nested-fn.sh",
+				'main() {\n  OUT=.gjc/example\n  if true; then\n    printf hello > "$OUT"\n  fi\n}\nmain\n',
+			],
+			[
+				"ok",
+				"python branch assignment ends at dedent",
+				"py-branch-outside.py",
+				'p = "/tmp/example"\nif False:\n    p = ".gjc/example"\nopen(p, "w").write("x")\n',
+			],
+			[
+				"ok",
+				"js branch assignment ends at closing brace",
+				"js-branch-outside.js",
+				'const fs = require("fs");\nlet p = "/tmp/example";\nif (false) {\n  p = ".gjc/example";\n}\nfs.writeFileSync(p, "x");\n',
+			],
+			[
+				"ok",
+				"shell branch assignment ends at fi",
+				"sh-branch-outside.sh",
+				'OUT=/tmp/example\nif false; then\n  OUT=.gjc/example\nfi\nprintf hello > "$OUT"\n',
+			],
+			[
+				"ok",
+				"python dropped branch binding does not fall back to older gjc",
+				"py-branch-no-fallback.py",
+				'p = ".gjc/outer"\nif False:\n    p = "/tmp/example"\nopen(p, "w").write("x")\n',
+			],
+			[
+				"ok",
+				"js dropped branch binding does not fall back to older gjc",
+				"js-branch-no-fallback.js",
+				'const fs = require("fs");\nlet p = ".gjc/outer";\nif (false) {\n  p = "/tmp/example";\n}\nfs.writeFileSync(p, "x");\n',
+			],
+			[
+				"ok",
+				"shell dropped branch binding does not fall back to older gjc",
+				"sh-branch-no-fallback.sh",
+				'OUT=.gjc/outer\nif false; then\n  OUT=/tmp/example\nfi\nprintf hello > "$OUT"\n',
+			],
+			[
+				"ok",
+				"python same name in another function",
+				"py-other-function.py",
+				'def a():\n    p = ".gjc/example"\n\ndef b():\n    open(p, "w").write("x")\n\nb()\n',
+			],
+			[
+				"ok",
+				"js same name in another function",
+				"js-other-function.js",
+				'const fs = require("fs");\nfunction a() {\n  const p = ".gjc/example";\n  console.log(p);\n}\nfunction b() {\n  const p = "/tmp/example";\n  fs.writeFileSync(p, "x");\n}\nb();\n',
+			],
+			[
+				"ok",
+				"shell same name in another function",
+				"sh-other-function.sh",
+				'a() {\n  OUT=.gjc/example\n}\nb() {\n  OUT=/tmp/example\n  printf hello > "$OUT"\n}\nb\n',
+			],
+			[
+				"ok",
+				"python function parameter shadows outer binding",
+				"py-param-shadows.py",
+				'p = ".gjc/example"\ndef main(p):\n    open(p, "w").write("x")\n\nmain("/tmp/example")\n',
+			],
+			[
+				"ok",
+				"js function parameter shadows outer binding",
+				"js-param-shadows.js",
+				'const fs = require("fs");\nconst p = ".gjc/example";\nfunction main(p) {\n  fs.writeFileSync(p, "x");\n}\nmain("/tmp/example");\n',
+			],
+			[
+				"ok",
+				"python if and else branches are separate blocks",
+				"py-if-else.py",
+				'if False:\n    p = ".gjc/example"\nelse:\n    open(p, "w").write("x")\n',
+			],
+			[
+				"ok",
+				"js if and else branches are separate blocks",
+				"js-if-else.js",
+				'const fs = require("fs");\nif (false) {\n  const p = ".gjc/example";\n} else {\n  fs.writeFileSync(p, "x");\n}\n',
+			],
+			[
+				"ok",
+				"shell then and else branches are separate blocks",
+				"sh-if-else.sh",
+				'if false; then\n  OUT=.gjc/example\nelse\n  printf hello > "$OUT"\nfi\n',
+			],
+			[
+				"ok",
+				"shell case arms are separate blocks",
+				"sh-case-arms.sh",
+				'case x in\n  a)\n    OUT=.gjc/example\n    ;;\n  b)\n    printf hello > "$OUT"\n    ;;\nesac\n',
+			],
+		];
+		for (const [want, name, file, body] of cases) {
+			await Bun.write(path.join(cwd, file), body);
+			const runner = file.endsWith(".py") ? "python3" : file.endsWith(".sh") ? "bash" : "node";
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("bash"),
+				args: { command: `${runner} ${file}` },
+			});
+			expect({ name, blocked: decision.blocked }).toEqual({ name, blocked: want === "block" });
+		}
+	});
+
 	it("blocks dynamically constructed python and eval writes outside planning", async () => {
 		const cwd = await makeTempRoot();
 		await writeActiveSkill(cwd, "ultragoal", "active");
