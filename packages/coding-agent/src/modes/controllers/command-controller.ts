@@ -39,7 +39,7 @@ import { ContextClearDeliveryError } from "../../session/context-clear";
 import { operatorErrorMessage } from "../../session/operator-error-message";
 import type { NewSessionOptions } from "../../session/session-manager";
 import type { UsageDeniedAccount } from "../../slash-commands/helpers/usage-report";
-import { outputMeta } from "../../tools/output-meta";
+import { exhaustivePageableTruncationOptions, outputMeta } from "../../tools/output-meta";
 import { resolveToCwd, stripOuterDoubleQuotes } from "../../tools/path-utils";
 import { replaceTabs } from "../../tools/render-utils";
 import { WorkspaceConfinement } from "../../tools/workspace-confine";
@@ -1480,7 +1480,13 @@ export class CommandController {
 			);
 
 			if (this.ctx.bashComponent) {
-				const meta = outputMeta().truncationFromSummary(result, { direction: "tail" }).get();
+				const exhaustiveTruncation = exhaustivePageableTruncationOptions(result.spotlight, result.totalLines);
+				const meta = outputMeta()
+					.truncationFromSummary(result, {
+						direction: exhaustiveTruncation ? "head" : "tail",
+						...(exhaustiveTruncation ?? {}),
+					})
+					.get();
 				this.ctx.bashComponent.setComplete(result.exitCode, result.cancelled, {
 					output: result.output,
 					signal: result.signal,

@@ -115,6 +115,7 @@ import { longSleepAdvisory } from "./bash-sleep-advisory";
 import { checkComposerBashPolicy } from "./composer-bash-policy";
 import {
 	bashArtifactSaveFailureNotice,
+	exhaustivePageableTruncationOptions,
 	formatArtifactReference,
 	formatOutputNotice,
 	formatStyledTruncationWarning,
@@ -538,9 +539,10 @@ function countNewlines(text: string): number {
 
 async function maskArtifactForRedaction(
 	text: string,
-	settings: Settings,
+	settings?: Settings,
 ): Promise<{ ok: true; text: string } | { ok: false; diagnostic: string }> {
-	if (settings.get("secrets.enabled") === true) {
+	if (activeOutputRedactionFailed()) return { ok: false, diagnostic: "failed: secret redaction failed" };
+	if (settings?.get("secrets.enabled") === true) {
 		try {
 			const redactor = await createOutboundRedactor(settings, activeOutputSecretSnapshot());
 			if (!redactor) return { ok: true, text };
@@ -553,7 +555,6 @@ async function maskArtifactForRedaction(
 			return { ok: false, diagnostic: "failed: secret redaction failed" };
 		}
 	}
-	if (activeOutputRedactionFailed()) return { ok: false, diagnostic: "failed: secret redaction failed" };
 	const redactor = activeOutputRedactor();
 	if (!redactor) return { ok: true, text };
 	const masked = redactor(text);
@@ -582,7 +583,7 @@ async function publishBashOriginalArtifact(
 		const masked = await maskArtifactForRedaction(originalText, settings);
 		if (!masked.ok) return { status: "failed", diagnostic: masked.diagnostic };
 		const artifactId = await artifactPublication(masked.text, "bash-original");
-		return artifactId ? summarizeOriginalArtifactSave(artifactId, originalText) : { status: "unavailable" };
+		return artifactId ? summarizeOriginalArtifactSave(artifactId, masked.text) : { status: "unavailable" };
 	} catch (error) {
 		return { status: "failed", diagnostic: boundArtifactSaveDiagnostic(error) };
 	}
@@ -608,7 +609,7 @@ async function saveBashOriginalArtifact(
 		return { status: "failed", diagnostic: boundArtifactSaveDiagnostic(outcome.error) };
 	}
 	const artifactId = outcome.value;
-	return artifactId ? summarizeOriginalArtifactSave(artifactId, originalText) : { status: "unavailable" };
+	return artifactId ? summarizeOriginalArtifactSave(artifactId, masked.text) : { status: "unavailable" };
 }
 
 function createBashArtifactPublisher(
@@ -621,7 +622,15 @@ function createBashArtifactPublisher(
 			const masked = await maskArtifactForRedaction(content, settings);
 			if (!masked.ok) return { status: "failed", diagnostic: masked.diagnostic };
 			const artifactId = await artifactPublication(masked.text, "bash");
-			return artifactId ? { status: "published", artifactId } : { status: "unavailable" };
+			if (!artifactId) return { status: "unavailable" };
+			const maskedBytes = Buffer.byteLength(masked.text, "utf-8");
+			if (maskedBytes <= DEFAULT_ARTIFACT_MAX_BYTES) return { status: "published", artifactId };
+			const retainedBytes = truncateHeadBytes(masked.text, DEFAULT_ARTIFACT_MAX_BYTES).bytes;
+			return {
+				status: "published",
+				artifactId,
+				omittedBytes: maskedBytes - retainedBytes,
+			};
 		} catch (error) {
 			return { status: "failed", diagnostic: boundArtifactSaveDiagnostic(error) };
 		}
@@ -1220,30 +1229,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				}),
 			);
 		} else {
-			const exhaustivePageable =
-				spotlightMeta?.stage === "exhaustive" && spotlightMeta.exhaustive?.pageable === true;
-			const exhaustiveShownRange =
-				exhaustivePageable &&
-				spotlightMeta.exhaustive?.shownStartLine !== undefined &&
-				spotlightMeta.exhaustive?.shownEndLine !== undefined
-					? {
-							start: spotlightMeta.exhaustive.shownStartLine,
-							end: spotlightMeta.exhaustive.shownEndLine,
-						}
-					: null;
+			const exhaustiveTruncation = exhaustivePageableTruncationOptions(spotlightMeta, result.totalLines);
 			resultBuilder.truncationFromSummary(result, {
-				direction: exhaustivePageable ? "head" : "tail",
-				...(shortArtifactInBody || exhaustivePageable ? { noticeOwner: "body" } : {}),
+				direction: exhaustiveTruncation ? "head" : "tail",
+				...(shortArtifactInBody || exhaustiveTruncation ? { noticeOwner: "body" } : {}),
 				...(artifactFailureOwnedByBody ? { artifactFailureNoticeOwner: "body" } : {}),
-				...(exhaustivePageable
-					? {
-							shownRange: exhaustiveShownRange,
-							nextOffset:
-								exhaustiveShownRange && exhaustiveShownRange.end < result.totalLines
-									? exhaustiveShownRange.end + 1
-									: null,
-						}
-					: {}),
+				...(exhaustiveTruncation ?? {}),
 			});
 		}
 		this.#buildResultText(result, timeoutSec, outputText);

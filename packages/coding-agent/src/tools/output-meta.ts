@@ -179,6 +179,34 @@ export interface TruncationSummaryOptions {
 	shownRange?: { start: number; end: number } | null;
 	/** Override pagination offset; null omits it. */
 	nextOffset?: number | null;
+	/** Override the automatic truncation classification. */
+	truncatedBy?: "lines" | "bytes" | "middle";
+}
+
+/** One shared truncation-options mapping for pageable exhaustive Bash results. */
+export interface ExhaustivePageableTruncationOptions {
+	direction: "head";
+	noticeOwner: "body";
+	truncatedBy: "lines";
+	shownRange: { start: number; end: number } | null;
+	nextOffset: number | null;
+}
+
+export function exhaustivePageableTruncationOptions(
+	spotlight: SpotlightDecisionMeta | undefined,
+	totalLines: number,
+): ExhaustivePageableTruncationOptions | undefined {
+	if (spotlight?.stage !== "exhaustive" || spotlight.exhaustive?.pageable !== true) return undefined;
+	const start = spotlight.exhaustive.shownStartLine;
+	const end = spotlight.exhaustive.shownEndLine;
+	const shownRange = start === undefined || end === undefined ? null : { start, end };
+	return {
+		direction: "head",
+		noticeOwner: "body",
+		truncatedBy: "lines",
+		shownRange,
+		nextOffset: shownRange !== null && shownRange.end < totalLines ? shownRange.end + 1 : null,
+	};
 }
 
 export interface TruncationTextOptions {
@@ -468,11 +496,13 @@ export class OutputMetaBuilder {
 		}
 
 		const truncatedBy: "lines" | "bytes" =
-			summary.outputBytes < summary.totalBytes
-				? "bytes"
-				: summary.outputLines < summary.totalLines
-					? "lines"
-					: "bytes";
+			options.truncatedBy === "lines" || options.truncatedBy === "bytes"
+				? options.truncatedBy
+				: summary.outputBytes < summary.totalBytes
+					? "bytes"
+					: summary.outputLines < summary.totalLines
+						? "lines"
+						: "bytes";
 
 		let shownStart: number;
 		let shownEnd: number;
@@ -1151,6 +1181,50 @@ function maskResultTextForSecrets(
 	}
 }
 
+function stripDisplayContent(details: Record<string, unknown>): Record<string, unknown> {
+	const { displayContent: _discarded, ...rest } = details;
+	return rest;
+}
+
+function replaceDisplayContent(details: unknown, text: string): unknown {
+	if (!details || typeof details !== "object") return details;
+	const record = details as Record<string, unknown>;
+	if (!("displayContent" in record) || record.displayContent === undefined) return details;
+	if (typeof record.displayContent === "string") {
+		return { ...record, displayContent: text };
+	}
+	// Structured display shapes (for example read's {text,startLine}) cannot be
+	// reconstructed from replacement text; drop them so renderers fall back to
+	// the replaced content instead of showing stale raw source.
+	return stripDisplayContent(record);
+}
+
+function maskDisplayContentDetails(details: unknown, masker: ((text: string) => string) | undefined): unknown {
+	if (!details || typeof details !== "object") return details;
+	const record = details as Record<string, unknown>;
+	if (!("displayContent" in record) || record.displayContent === undefined) return details;
+	if (!masker) return details;
+	const display = record.displayContent;
+	try {
+		if (typeof display === "string") {
+			const masked = masker(display);
+			if (countNewlineCharacters(masked) !== countNewlineCharacters(display)) return stripDisplayContent(record);
+			return { ...record, displayContent: masked };
+		}
+		if (display && typeof display === "object" && typeof (display as { text?: unknown }).text === "string") {
+			const structured = display as { text: string } & Record<string, unknown>;
+			const masked = masker(structured.text);
+			if (countNewlineCharacters(masked) !== countNewlineCharacters(structured.text)) {
+				return stripDisplayContent(record);
+			}
+			return { ...record, displayContent: { ...structured, text: masked } };
+		}
+	} catch {
+		return stripDisplayContent(record);
+	}
+	return stripDisplayContent(record);
+}
+
 function replaceResultText(result: AgentToolResult, text: string): AgentToolResult {
 	const content: (TextContent | ImageContent)[] = [];
 	let replaced = false;
@@ -1165,7 +1239,12 @@ function replaceResultText(result: AgentToolResult, text: string): AgentToolResu
 		}
 	}
 	if (!replaced) content.push({ type: "text", text });
-	return { ...result, content };
+	const details = replaceDisplayContent(result.details, text);
+	return {
+		...result,
+		content,
+		...(details === result.details ? {} : { details: details as AgentToolResult["details"] }),
+	};
 }
 
 function withheldSecretResult(
@@ -1326,7 +1405,11 @@ async function spillLargeResultToArtifact(
 	const newMeta: OutputMeta = { ...(existingMeta ?? {}), truncation: truncationMeta };
 	const newDetails = { ...(result.details ?? {}), meta: newMeta };
 
-	return { ...result, content: newContent, details: newDetails };
+	return {
+		...result,
+		content: newContent,
+		details: maskDisplayContentDetails(newDetails, artifactMasker) as AgentToolResult["details"],
+	};
 }
 
 const BODY_TRUNCATION_FOOTER_KEY = "__bodyTruncationFooter";
@@ -1630,7 +1713,11 @@ function inlineExcerpt(
 	if (artifactFailureDiagnostic !== undefined) truncationMeta.artifactFailureDiagnostic = artifactFailureDiagnostic;
 	const newMeta: OutputMeta = { ...(existingMeta ?? {}), truncation: truncationMeta };
 	const newDetails = { ...(result.details ?? {}), meta: newMeta };
-	return { ...result, content: newContent, details: newDetails };
+	return {
+		...result,
+		content: newContent,
+		details: maskDisplayContentDetails(newDetails, artifactMasker) as AgentToolResult["details"],
+	};
 }
 
 // =============================================================================
@@ -1852,6 +1939,27 @@ async function shapeSearchResultWithSpotlight(args: {
 			projectionSourceText = masked;
 		}
 		const projectionMasker = exhaustiveMasker ?? artifactMasker;
+		const existingDisplayContent = (result.details as { displayContent?: unknown } | undefined)?.displayContent;
+		let projectionDisplayContent = existingDisplayContent;
+		if (exhaustiveMasker && typeof existingDisplayContent === "string") {
+			const maskedDisplay = exhaustiveMasker(existingDisplayContent);
+			if (countNewlineCharacters(maskedDisplay) !== countNewlineCharacters(existingDisplayContent)) {
+				return skip("redaction-layout-change");
+			}
+			projectionDisplayContent = maskedDisplay;
+		} else if (
+			exhaustiveMasker &&
+			existingDisplayContent &&
+			typeof existingDisplayContent === "object" &&
+			typeof (existingDisplayContent as { text?: unknown }).text === "string"
+		) {
+			const structured = existingDisplayContent as { text: string } & Record<string, unknown>;
+			const maskedDisplayText = exhaustiveMasker(structured.text);
+			if (countNewlineCharacters(maskedDisplayText) !== countNewlineCharacters(structured.text)) {
+				return skip("redaction-layout-change");
+			}
+			projectionDisplayContent = { ...structured, text: maskedDisplayText };
+		}
 		const projectionResult = await buildExhaustiveProjection({
 			sourceText: projectionSourceText,
 			matchMode:
@@ -1919,14 +2027,15 @@ async function shapeSearchResultWithSpotlight(args: {
 			const newContent = result.content.map(block =>
 				block.type === "text" ? { ...block, text: projection.text } : block,
 			);
+			const projectedDetails: Record<string, unknown> = { ...(result.details ?? {}), meta: newMeta };
+			if (existingDisplayContent !== undefined) {
+				projectedDetails.displayContent = projectionDisplayContent;
+			}
 			return {
 				result: {
 					...result,
 					content: newContent,
-					details: {
-						...(result.details ?? {}),
-						meta: newMeta,
-					},
+					details: projectedDetails as AgentToolResult["details"],
 				},
 				decision,
 			};
@@ -1979,13 +2088,10 @@ async function shapeSearchResultWithSpotlight(args: {
 		result: {
 			...result,
 			content: newContent,
-			details: {
-				...(result.details ?? {}),
-				meta: newMeta,
-				...(typeof (result.details as { displayContent?: unknown } | undefined)?.displayContent === "string"
-					? { displayContent: shaped.text }
-					: {}),
-			},
+			details: replaceDisplayContent(
+				{ ...(result.details ?? {}), meta: newMeta },
+				shaped.text,
+			) as AgentToolResult["details"],
 		},
 		decision: stamp(outcome.decision),
 	};
@@ -2118,7 +2224,7 @@ async function wrappedExecute(
 
 		let spillMasker = artifactMasker;
 		let spillSecretsFailed = secretsLoadFailed;
-		if (settings?.get("secrets.enabled") === true) {
+		if (settings?.get("secrets.enabled") === true && !secretsLoadFailed) {
 			try {
 				spillMasker = (await createOutboundRedactor(settings, spotlightSecretSnapshot))?.redact;
 				spillSecretsFailed = false;
@@ -2149,7 +2255,7 @@ async function wrappedExecute(
 			spillSecretsFailed,
 		);
 
-		if (spotlightConfig && spotlightSource && settings) {
+		if (spotlightConfig && spotlightSource && settings && !secretsLoadFailed) {
 			const shaped = await shapeSearchResultWithSpotlight({
 				result,
 				sourceText: spotlightSource,
@@ -2162,7 +2268,8 @@ async function wrappedExecute(
 				artifactMasker,
 				sourceAlreadyTruncated: searchSourceAlreadyTruncated,
 				columnTruncated: searchColumnTruncated,
-				secretsActive: plainSecrets !== undefined || artifactMasker !== undefined,
+				secretsActive:
+					settings.get("secrets.enabled") === true || plainSecrets !== undefined || artifactMasker !== undefined,
 				secretSnapshot: spotlightSecretSnapshot,
 			});
 			result = shaped.result;

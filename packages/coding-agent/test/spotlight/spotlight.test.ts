@@ -17,6 +17,11 @@ import { AgentSession } from "../../src/session/agent-session";
 import { AuthStorage } from "../../src/session/auth-storage";
 import type { ClientBridge, ClientBridgeTerminalHandle } from "../../src/session/client-bridge";
 import { createReadonlySessionManager, SessionManager } from "../../src/session/session-manager";
+import {
+	DEFAULT_ARTIFACT_MAX_BYTES,
+	runWithOutputRedaction,
+	truncateHeadBytes,
+} from "../../src/session/streaming-output";
 import { HttpSpotlightScorer, MAX_SPOTLIGHT_RESPONSE_BYTES } from "../../src/spotlight/client";
 import {
 	createSpotlightScorer,
@@ -34,7 +39,7 @@ import {
 } from "../../src/spotlight/shape";
 import type { SpotlightCallContext, SpotlightScorer, SpotlightShapingMeta } from "../../src/spotlight/types";
 import type { ToolSession } from "../../src/tools";
-import { BashTool } from "../../src/tools/bash";
+import { BashTool, saveBashOriginalArtifactForTests } from "../../src/tools/bash";
 import {
 	formatOutputNotice,
 	OutputMetaBuilder,
@@ -3225,7 +3230,7 @@ describe("Spotlight security and route regressions", () => {
 				modelRegistry,
 			});
 			try {
-				const command = `seq 1 400 | awk '{printf "%d EVENT_APPLY payload padding padding\\n", $1}'`;
+				const command = `printf '\\n\\n'; seq 1 400 | awk '{printf "%d EVENT_APPLY payload padding padding\\n", $1}'`;
 				const result = await session.executeBash(command);
 				expect(result.spotlight).toMatchObject({
 					stage: "exhaustive",
@@ -3237,11 +3242,19 @@ describe("Spotlight security and route regressions", () => {
 					| {
 							role?: string;
 							meta?: {
-								spotlight?: { stage?: string; exhaustive?: { pageable?: boolean } };
+								spotlight?: {
+									stage?: string;
+									exhaustive?: {
+										pageable?: boolean;
+										shownStartLine?: number;
+										shownEndLine?: number;
+									};
+								};
 								truncation?: {
 									direction?: string;
 									noticeOwner?: string;
 									shownRange?: { start?: number; end?: number };
+									truncatedBy?: string;
 									nextOffset?: number;
 								};
 							};
@@ -3249,10 +3262,16 @@ describe("Spotlight security and route regressions", () => {
 					| undefined;
 				expect(message?.role).toBe("bashExecution");
 				expect(message?.meta?.spotlight).toMatchObject({ stage: "exhaustive" });
-				expect(message?.meta?.truncation).toMatchObject({ direction: "head", noticeOwner: "body" });
+				expect(message?.meta?.truncation).toMatchObject({
+					direction: "head",
+					noticeOwner: "body",
+					truncatedBy: "lines",
+				});
 				const shown = message?.meta?.truncation?.shownRange;
-				expect(shown?.start).toBe(1);
-				expect(shown?.end).toBeGreaterThan(0);
+				const exhaustiveShown = message?.meta?.spotlight?.exhaustive;
+				expect(exhaustiveShown?.shownStartLine).toBeGreaterThan(1);
+				expect(shown?.start).toBe(exhaustiveShown?.shownStartLine);
+				expect(shown?.end).toBe(exhaustiveShown?.shownEndLine);
 				expect(shown?.end).toBeLessThan(400);
 				expect(message?.meta?.truncation?.nextOffset).toBe((shown?.end ?? 0) + 1);
 			} finally {
@@ -3302,7 +3321,7 @@ describe("Spotlight security and route regressions", () => {
 						sessionManager: createReadonlySessionManager(manager),
 					} as unknown as AgentToolContext;
 					const result = await wrapToolWithMetaNotice(
-						makeSearchTool(toolName, [{ type: "text", text: input }]),
+						makeSearchTool(toolName, [{ type: "text", text: input }], { displayContent: input }),
 					).execute(`${toolName}-exhaustive-secret`, {}, undefined, undefined, context);
 					const decision = (
 						result.details as
@@ -3326,6 +3345,10 @@ describe("Spotlight security and route regressions", () => {
 					const artifact = await Bun.file(artifactPath!).text();
 					expect(artifact).not.toContain(secret);
 					expect(artifact).toContain("REDACTED");
+					const displayContent = (result.details as { displayContent?: string } | undefined)?.displayContent;
+					expect(displayContent).toBeDefined();
+					expect(displayContent).not.toContain(secret);
+					expect(displayContent).toContain("REDACTED");
 				}
 			} finally {
 				await settings.close();
@@ -3520,6 +3543,69 @@ describe("Spotlight security and route regressions", () => {
 		}
 	}, 30_000);
 
+	test("refuses Search exhaustive projection when completion-time secrets meet a column-truncated source", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-column-completion-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const secret = "completion-column-secret-5544332211";
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		await Bun.write(path.join(agentDir, "secrets.yml"), "[]\n");
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: true\n  minBytes: 100\ntools:\n  artifactSpillThreshold: 100000\n  maxInlineResultBytes: 1\n",
+			);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			try {
+				const manager = SessionManager.inMemory();
+				manager.appendMessage({
+					role: "user",
+					content: [{ type: "text", text: "List every matching line and report the exact count." }],
+					timestamp: Date.now(),
+				});
+				const input = Array.from({ length: 200 }, (_, i) =>
+					i === 40 ? `*${i + 2}|row ${i} ${secret} padding padding` : `*${i + 2}|row ${i} padding padding padding`,
+				).join("\n");
+				const tool = {
+					name: "ast_grep",
+					description: "",
+					parameters: { type: "object", properties: {} },
+					execute: async () => {
+						await Bun.write(path.join(agentDir, "secrets.yml"), `- type: plain\n  content: ${secret}\n`);
+						return { content: [{ type: "text", text: input }], details: { linesTruncated: true } };
+					},
+				} as unknown as AgentTool;
+				const result = await wrapToolWithMetaNotice(tool).execute(
+					"completion-column-secret",
+					{},
+					undefined,
+					undefined,
+					{
+						settings,
+						sessionManager: createReadonlySessionManager(manager),
+					} as unknown as AgentToolContext,
+				);
+				const decision = (
+					result.details as
+						| {
+								meta?: {
+									spotlight?: { stage?: string; outcome?: string; reason?: string; exhaustive?: unknown };
+								};
+						  }
+						| undefined
+				)?.meta?.spotlight;
+				expect(decision).toMatchObject({ outcome: "skipped", reason: "column-truncated" });
+				expect(decision?.stage).not.toBe("exhaustive");
+				expect(decision?.exhaustive).toBeUndefined();
+			} finally {
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
 	test("masks completion-time rotated secrets in Search exhaustive projections and artifacts", async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-exhaustive-rotated-"));
 		const project = path.join(root, "project");
@@ -3623,7 +3709,10 @@ describe("Spotlight security and route regressions", () => {
 								path.join(agentDir, "secrets.yml"),
 								`- type: plain\n  content: ${oldSecret}\n- type: plain\n  content: ${rotatedSecret}\n`,
 							);
-							return { content: [{ type: "text", text: input }] };
+							return {
+								content: [{ type: "text", text: input }],
+								details: { displayContent: mode === "spill" ? input : { text: input, startLine: 1 } },
+							};
 						},
 					} as unknown as AgentTool;
 					const result = await wrapToolWithMetaNotice(tool).execute(`${mode}-secret`, {}, undefined, undefined, {
@@ -3633,6 +3722,12 @@ describe("Spotlight security and route regressions", () => {
 					const visible = textOf(result);
 					expect(visible).not.toContain(rotatedSecret);
 					expect(visible).not.toContain(oldSecret);
+					const displayContent = (result.details as { displayContent?: unknown } | undefined)?.displayContent;
+					if (mode === "spill") expect(typeof displayContent).toBe("string");
+					const serializedDisplay = JSON.stringify(displayContent);
+					expect(serializedDisplay).not.toContain(rotatedSecret);
+					expect(serializedDisplay).not.toContain(oldSecret);
+					expect(serializedDisplay).toContain("REDACTED");
 					const artifactId = (result.details as { meta?: { truncation?: { artifactId?: string } } } | undefined)
 						?.meta?.truncation?.artifactId;
 					expect(artifactId).toBeTruthy();
@@ -3645,6 +3740,180 @@ describe("Spotlight security and route regressions", () => {
 				} finally {
 					await settings.close();
 				}
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("withholds stale displayContent when completion secret load fails", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-withheld-display-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const secret = "withheld-secret-1029384756";
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		await Bun.write(path.join(agentDir, "secrets.yml"), "[]\n");
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: true\n  minBytes: 1000000\ntools:\n  artifactSpillThreshold: 1\n  maxInlineResultBytes: 100000\n",
+			);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			try {
+				const lines = Array.from({ length: 80 }, (_, i) =>
+					i === 20
+						? `row ${i} needle ${secret} padding padding padding padding`
+						: `row ${i} payload padding padding padding padding padding`,
+				);
+				const input = lines.join("\n");
+				const manager = SessionManager.inMemory();
+				const tool = {
+					name: "ast_grep",
+					description: "",
+					parameters: { type: "object", properties: {} },
+					execute: async () => {
+						await Bun.write(path.join(agentDir, "secrets.yml"), "broken: [yaml\n");
+						return {
+							content: [{ type: "text", text: input }],
+							details: { displayContent: input },
+						};
+					},
+				} as unknown as AgentTool;
+				const result = await wrapToolWithMetaNotice(tool).execute(
+					"withheld-display-secret",
+					{},
+					undefined,
+					undefined,
+					{
+						settings,
+						sessionManager: createReadonlySessionManager(manager),
+					} as unknown as AgentToolContext,
+				);
+				const visible = textOf(result);
+				expect(visible).not.toContain(secret);
+				expect(visible).toContain("withheld");
+				const displayContent = (result.details as { displayContent?: string } | undefined)?.displayContent;
+				expect(displayContent).toBeDefined();
+				expect(displayContent).not.toContain(secret);
+			} finally {
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("admission secret load failure stays failed after completion file deletion", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-admission-fail-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		await Bun.write(path.join(agentDir, "secrets.yml"), "broken: [yaml\n");
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: true\n  minBytes: 1000000\ntools:\n  artifactSpillThreshold: 1\n  maxInlineResultBytes: 100000\n",
+			);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			try {
+				const input = Array.from(
+					{ length: 160 },
+					(_, i) => `row ${i} payload padding padding padding padding`,
+				).join("\n");
+				const manager = SessionManager.inMemory();
+				const tool = {
+					name: "ast_grep",
+					description: "",
+					parameters: { type: "object", properties: {} },
+					execute: async () => {
+						await fs.rm(path.join(agentDir, "secrets.yml"), { force: true });
+						return { content: [{ type: "text", text: input }], details: { displayContent: input } };
+					},
+				} as unknown as AgentTool;
+				const result = await wrapToolWithMetaNotice(tool).execute(
+					"admission-failure-persists",
+					{},
+					undefined,
+					undefined,
+					{
+						settings,
+						sessionManager: createReadonlySessionManager(manager),
+					} as unknown as AgentToolContext,
+				);
+				const visible = textOf(result);
+				expect(visible).toContain("withheld");
+				expect(visible).not.toContain("row 159");
+				const displayContent = (result.details as { displayContent?: string } | undefined)?.displayContent;
+				expect(displayContent).toBeDefined();
+				expect(displayContent).not.toContain("row 159");
+				const artifactId = (result.details as { meta?: { truncation?: { artifactId?: string } } } | undefined)?.meta
+					?.truncation?.artifactId;
+				expect(artifactId).toBeUndefined();
+
+				let captured: { status?: string; diagnostic?: string } | undefined;
+				const publication = async () => "unexpected-artifact";
+				const bashSession = {
+					settings,
+					captureArtifactPublication: () => publication,
+				} as unknown as ToolSession;
+				await runWithOutputRedaction(
+					[],
+					async () => {
+						const savedId = await saveBashOriginalArtifactForTests(bashSession, "hello", value => {
+							captured = value as { status?: string; diagnostic?: string };
+						});
+						expect(savedId).toBeUndefined();
+					},
+					undefined,
+					true,
+					undefined,
+				);
+				expect(captured?.status).toBe("failed");
+				expect(captured?.diagnostic).toContain("secret redaction failed");
+			} finally {
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("accounts for masked artifact bytes past the artifact cap", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-masked-cap-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		await Bun.write(path.join(agentDir, "secrets.yml"), "- type: plain\n  content: ab\n");
+		try {
+			await Bun.write(path.join(agentDir, "config.yml"), "secrets:\n  enabled: true\n");
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			try {
+				const original = "ab".repeat(1_100_000);
+				let published = "";
+				let captured: { status?: string; complete?: boolean; omittedBytes?: number } | undefined;
+				const bashSession = {
+					settings,
+					captureArtifactPublication: () => async (content: string) => {
+						published = content;
+						return "masked-cap";
+					},
+				} as unknown as ToolSession;
+				const savedId = await saveBashOriginalArtifactForTests(bashSession, original, value => {
+					captured = value as { status?: string; complete?: boolean; omittedBytes?: number };
+				});
+				expect(savedId).toBe("masked-cap");
+				const maskedBytes = Buffer.byteLength(published, "utf-8");
+				expect(maskedBytes).toBeGreaterThan(DEFAULT_ARTIFACT_MAX_BYTES);
+				expect(published).toContain("REDACTED");
+				expect(captured?.status).toBe("saved");
+				expect(captured?.complete).toBe(false);
+				const retained = truncateHeadBytes(published, DEFAULT_ARTIFACT_MAX_BYTES).bytes;
+				expect(captured?.omittedBytes).toBe(maskedBytes - retained);
+			} finally {
+				await settings.close();
 			}
 		} finally {
 			await fs.rm(root, { recursive: true, force: true });

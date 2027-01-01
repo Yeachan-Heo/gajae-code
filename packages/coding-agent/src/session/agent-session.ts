@@ -710,6 +710,7 @@ import type { ConfineNetworkMode } from "../tools/confine-sandbox";
 import { type CredentialBoundary, createHostedChildCredentialBoundary } from "../tools/credential-boundary";
 import { githubPermissionIntent } from "../tools/github-side-effect";
 import {
+	exhaustivePageableTruncationOptions,
 	outputMeta,
 	outputRedactionFor,
 	spotlightShapedTruncationMeta,
@@ -42920,7 +42921,11 @@ export class AgentSession {
 				for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) count++;
 				return count;
 			};
-			const publishRedactedArtifact = async (content: string, toolType: string): Promise<string | undefined> => {
+			const publishMaskedArtifact = async (
+				content: string,
+				toolType: string,
+			): Promise<{ artifactId: string; omittedBytes?: number } | undefined> => {
+				if (secretsLoadFailed) throw new Error("secret redaction failed");
 				let masker: ((text: string) => string) | undefined;
 				if (secretsEnabled) {
 					try {
@@ -42936,7 +42941,12 @@ export class AgentSession {
 				if (masker && countLineBreaks(masked) !== countLineBreaks(content)) {
 					throw new Error("artifact redaction changed line layout");
 				}
-				return publishArtifact(masked, toolType);
+				const artifactId = await publishArtifact(masked, toolType);
+				if (!artifactId) return undefined;
+				const maskedBytes = Buffer.byteLength(masked, "utf-8");
+				if (maskedBytes <= DEFAULT_ARTIFACT_MAX_BYTES) return { artifactId };
+				const retainedBytes = truncateHeadBytes(masked, DEFAULT_ARTIFACT_MAX_BYTES).bytes;
+				return { artifactId, omittedBytes: maskedBytes - retainedBytes };
 			};
 			let result: BashResult | undefined;
 			if (!signal.aborted && ownsSession() && this.#extensionRunner?.hasHandlers("user_bash")) {
@@ -42995,8 +43005,13 @@ export class AgentSession {
 				const artifactPublisher: TerminalArtifactPublisher | undefined = spotlightContext
 					? async content => {
 							try {
-								const artifactId = await publishRedactedArtifact(content, "bash");
-								return artifactId ? { status: "published", artifactId } : { status: "unavailable" };
+								const published = await publishMaskedArtifact(content, "bash");
+								if (!published) return { status: "unavailable" };
+								return {
+									status: "published",
+									artifactId: published.artifactId,
+									...(published.omittedBytes === undefined ? {} : { omittedBytes: published.omittedBytes }),
+								};
 							} catch (error) {
 								return { status: "failed", diagnostic: boundArtifactSaveDiagnostic(error) };
 							}
@@ -43021,7 +43036,22 @@ export class AgentSession {
 							}),
 							GJC_CODING_AGENT_DIR: this.getSessionAgentDir(),
 						},
-						onMinimizedSave: originalText => saveAgentBashOriginalArtifact(publishRedactedArtifact, originalText),
+						onMinimizedSave: async originalText => {
+							try {
+								const published = await publishMaskedArtifact(originalText, "bash-original");
+								if (!published) return { status: "unavailable" };
+								return published.omittedBytes === undefined
+									? { status: "saved", artifactId: published.artifactId, complete: true }
+									: {
+											status: "saved",
+											artifactId: published.artifactId,
+											complete: false,
+											omittedBytes: published.omittedBytes,
+										};
+							} catch (error) {
+								return { status: "failed", diagnostic: boundArtifactSaveDiagnostic(error) };
+							}
+						},
 						...(artifactPublisher ? { artifactPublisher } : {}),
 						...(spotlightContext
 							? {
@@ -43071,6 +43101,7 @@ export class AgentSession {
 		options?: { excludeFromContext?: boolean; onPersisted?: () => void },
 	): void {
 		this.#assertRestartAllowsPublication();
+		const exhaustiveTruncation = exhaustivePageableTruncationOptions(result.spotlight, result.totalLines);
 		const rawMeta = result.shaping
 			? outputMeta()
 					.shaping(result.shaping)
@@ -43085,13 +43116,8 @@ export class AgentSession {
 					.get()
 			: outputMeta()
 					.truncationFromSummary(result, {
-						direction:
-							result.spotlight?.stage === "exhaustive" && result.spotlight.exhaustive?.pageable === true
-								? "head"
-								: "tail",
-						...(result.spotlight?.stage === "exhaustive" && result.spotlight.exhaustive?.pageable === true
-							? { noticeOwner: "body" as const }
-							: {}),
+						direction: exhaustiveTruncation ? "head" : "tail",
+						...(exhaustiveTruncation ?? {}),
 					})
 					.get();
 		const meta = result.spotlight ? { ...(rawMeta ?? {}), spotlight: result.spotlight } : rawMeta;
