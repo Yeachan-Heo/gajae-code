@@ -143,6 +143,47 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")("
 		await expect(inventoryArtifactIds(store)).rejects.toThrow("artifact_inventory_duplicate");
 	});
 
+	it("refuses exact namespace markers without changing them and accepts lookalikes", async () => {
+		const store = openStore();
+		for (const marker of [
+			"artifact-generation",
+			"artifacts-v2",
+			"next-id",
+			"artifact-issuance",
+			"+0.shards",
+			"artifact-checkpoint",
+			"artifact-binding",
+			"artifact-work",
+		] as const) {
+			const file = leaf(store, marker);
+			const before = fs.readdirSync(store.dir).sort();
+			await expect(inventoryArtifactIds(store)).rejects.toThrow("artifact_namespace_present");
+			expect(fs.readdirSync(store.dir).sort()).toEqual(before);
+			fs.unlinkSync(file);
+		}
+		for (const similar of [
+			"artifact-generation.log",
+			"artifacts-v2.log",
+			"next-id.log",
+			"artifact-issuance.log",
+			"+0shards",
+			"artifact-checkpoint.log",
+			"artifact-binding.log",
+			"artifact-work.log",
+		])
+			leaf(store, similar);
+		const before = fs.readdirSync(store.dir).sort();
+		expect(await inventoryArtifactIds(store)).toEqual({
+			distinctIdCount: 0,
+			claimCount: 0,
+			payloadCount: 0,
+			missingClaimCount: 0,
+			missingPayloadCount: 0,
+			observedNextIdLowerBound: 0n,
+		});
+		expect(fs.readdirSync(store.dir).sort()).toEqual(before);
+	});
+
 	it.skipIf(process.platform !== "linux")("rejects undecodable unrelated names", async () => {
 		const store = openStore();
 		const file = Buffer.concat([Buffer.from(`${store.dir}/other`), Buffer.from([0xff])]);

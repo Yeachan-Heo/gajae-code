@@ -9,6 +9,7 @@ import {
 	createHostedArtifactSession,
 	type HostedArtifactTarget,
 	inspectHostedArtifactSession,
+	openHostedWorkerReservations,
 	reserveHostedArtifactIds,
 } from "../src/session/internal/artifact-host-checkpoint";
 import { readArtifactSessionReceipt } from "../src/session/internal/artifact-issuance-receipt";
@@ -161,6 +162,86 @@ afterEach(() => {
 });
 
 describe.skipIf(process.platform !== "linux")("hosted artifact checkpoint", () => {
+	it("keeps the counter warm until close, fences pending ranges and resumes cold recovery on reopen", async () => {
+		const fixture = await issuedFixture();
+		const { target } = fixture;
+		const control = path.dirname(counterPaths(fixture).local);
+		const expired = Math.floor(Date.now() / 1000) - 3 * 60 * 60;
+		const candidate = path.join(
+			control,
+			".gjc-recovery",
+			`.gjc-managed-replace-complete-${process.pid}-0-${expired}`,
+		);
+		const worker = openHostedWorkerReservations(target);
+		try {
+			expect(worker.prepare(1).reserve().start).toBe(0);
+			// A new writable recovery root would immediately sweep this predecessor.
+			await Bun.write(candidate, "expired", { createPath: false });
+			fs.chmodSync(candidate, 0o600);
+			expect(worker.prepare(2).reserve().start).toBe(1);
+			expect(await Bun.file(candidate).text()).toBe("expired");
+			const pending = worker.prepare(4);
+			worker.close();
+			const before = await fixtureDigest(fixture);
+			expect(() => pending.reserve()).toThrow("artifact_writer_closed");
+			expect(() => worker.prepare(4)).toThrow("artifact_writer_closed");
+			expect(await fixtureDigest(fixture)).toBe(before);
+		} finally {
+			worker.close();
+		}
+		expect(await reserveHostedArtifactIds(target, 1)).toBe(3);
+		expect(await Bun.file(candidate).exists()).toBe(false);
+		expect(await inspectHostedArtifactSession(target)).toBe("verified");
+	});
+
+	it("rejects reservation exchanges outside the active record, role and direct owner", async () => {
+		const fixture = await issuedFixture();
+		const { host, parent } = fixture.target;
+		const leaf = "artifact-checkpoint";
+		const prior = host.readExpected(leaf)!;
+		const next = Buffer.from(prior.bytes);
+		next.writeBigUInt64BE(1n, 4);
+		const wrongRole = Buffer.from(next);
+		wrongRole.write("AIW3");
+		const beyond = Buffer.from(next);
+		beyond.writeBigUInt64BE(BigInt(Number.MAX_SAFE_INTEGER) + 2n, 4);
+		const root = host.subtreeRootAuthority;
+		const reader = new ManagedSessionDescendantStore(
+			root,
+			host.dir,
+			undefined,
+			undefined,
+			undefined,
+			root,
+			"read-only",
+		);
+		const binding = readArtifactSessionReceipt(parent, fixture.target.witness, fixture.sessionId);
+		const derived = parent.retainExistingSubtree("artifacts-v2/control", binding.control);
+		stores.push(reader, derived);
+		const before = await fixtureDigest(fixture);
+		const mode = "witnessed-reservation";
+		const invalid = "invalid_artifact_reservation_exchange";
+		for (const bytes of [
+			next.subarray(0, 43),
+			Buffer.concat([next, Buffer.alloc(1)]),
+			wrongRole,
+			prior.bytes,
+			beyond,
+		])
+			expect(() => host.replaceExpected(leaf, bytes, prior, mode)).toThrow(invalid);
+		expect(() => host.replaceExpected("next-id", next, prior, mode)).toThrow(invalid);
+		const altered = Buffer.from(prior.bytes);
+		altered[43] ^= 1;
+		expect(() => host.replaceExpected(leaf, next, { ...prior, bytes: altered }, mode)).toThrow(invalid);
+		expect(() => reader.replaceExpected(leaf, next, prior, mode)).toThrow("managed_store_read_only");
+		expect(() => derived.replaceExpected(leaf, next, prior, mode)).toThrow(
+			"artifact_namespace_requires_retained_owner",
+		);
+		host.close();
+		expect(() => host.replaceExpected(leaf, next, prior, mode)).toThrow("Managed descendant root binding changed");
+		expect(await fixtureDigest(fixture)).toBe(before);
+	});
+
 	it("issues a v7 transcript and verifies after reopening", async () => {
 		const fixture = await issuedFixture();
 		expect(await inspectHostedArtifactSession(fixture.target)).toBe("verified");
