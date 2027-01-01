@@ -2019,6 +2019,90 @@ describe("workflow mutation guard", () => {
 		}
 	});
 
+	it("resolves file-backed script assignments in statement order and ignores interpreter literals", async () => {
+		const cwd = await makeTempRoot();
+		await writeActiveSkill(cwd, "ultragoal", "active");
+		const cases: Array<[want: "ok" | "block", name: string, file: string, body: string]> = [
+			[
+				"ok",
+				"python comment subprocess literal write",
+				"comment-subprocess.py",
+				'# Example: subprocess.run(["touch", ".gjc/example"])\nprint(1)\n',
+			],
+			[
+				"block",
+				"python real subprocess literal write",
+				"real-subprocess.py",
+				'import subprocess\nsubprocess.run(["touch", ".gjc/example"])\n',
+			],
+			[
+				"ok",
+				"python docstring subprocess literal write",
+				"docstring-subprocess.py",
+				'"""\nsubprocess.run(["touch", ".gjc/example"])\n"""\nprint(1)\n',
+			],
+			[
+				"ok",
+				"python string subprocess literal write",
+				"string-subprocess.py",
+				's = \'subprocess.run(["touch", ".gjc/example"])\'' + "\nprint(s)\n",
+			],
+			[
+				"ok",
+				"shell variable reassigned away from .gjc",
+				"shell-reassign-away.sh",
+				'OUT=.gjc/example\nOUT=/tmp/example\nprintf hello > "$OUT"\n',
+			],
+			[
+				"block",
+				"shell variable reassigned to .gjc",
+				"shell-reassign-gjc.sh",
+				'OUT=/tmp/example\nOUT=.gjc/example\nprintf hello > "$OUT"\n',
+			],
+			[
+				"block",
+				"shell write before variable reassigned away",
+				"shell-before-reassign.sh",
+				'OUT=.gjc/example\nprintf hello > "$OUT"\nOUT=/tmp/example\n',
+			],
+			[
+				"ok",
+				"js variable reassigned away from .gjc",
+				"js-reassign-away.js",
+				'const fs = require("fs");\nlet p = ".gjc/example";\np = "/tmp/example";\nfs.writeFileSync(p, "x");\n',
+			],
+			[
+				"block",
+				"js variable reassigned to .gjc",
+				"js-reassign-gjc.js",
+				'const fs = require("fs");\nlet p = "/tmp/example";\np = ".gjc/example";\nfs.writeFileSync(p, "x");\n',
+			],
+			[
+				"ok",
+				"python variable reassigned away from .gjc",
+				"py-reassign-away.py",
+				'p = ".gjc/example"\np = "/tmp/example"\nopen(p, "w").write("x")\n',
+			],
+			[
+				"block",
+				"python variable reassigned to .gjc",
+				"py-reassign-gjc.py",
+				'p = "/tmp/example"\np = ".gjc/example"\nopen(p, "w").write("x")\n',
+			],
+		];
+		for (const [want, name, file, body] of cases) {
+			await Bun.write(path.join(cwd, file), body);
+			const runner = file.endsWith(".py") ? "python3" : file.endsWith(".sh") ? "bash" : "node";
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("bash"),
+				args: { command: `${runner} ${file}` },
+			});
+			expect({ name, blocked: decision.blocked }).toEqual({ name, blocked: want === "block" });
+		}
+	});
+
 	it("blocks dynamically constructed python and eval writes outside planning", async () => {
 		const cwd = await makeTempRoot();
 		await writeActiveSkill(cwd, "ultragoal", "active");
