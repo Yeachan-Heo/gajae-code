@@ -194,6 +194,8 @@ function classifyAttemptStagingCleanupFailure(error: unknown): AttemptStagingCle
 }
 export interface ArtifactSaveOptions {
 	maxBytes?: number;
+	/** Re-proves the publishing owner before each write boundary. */
+	assertOwner?: () => void;
 }
 
 export type ArtifactPublishOutcome =
@@ -471,10 +473,14 @@ export class ArtifactManager {
 	async #claimIdBlock(
 		count: number,
 		contentFor?: (candidateId: number, offset: number) => string | undefined,
+		assertOwner?: () => void,
 	): Promise<number> {
 		if (this.#namespaceReservation) {
 			// One durable reservation replaces per-ID claims, rescans, and fallback retries.
-			return this.#namespaceReservation.reserve(count);
+			assertOwner?.();
+			const reserved = this.#namespaceReservation.reserve(count);
+			assertOwner?.();
+			return reserved;
 		}
 		for (let attempt = 0; attempt < MAX_ID_CLAIM_ATTEMPTS; attempt++) {
 			const start = this.#takeCandidateBlock(count);
@@ -482,7 +488,13 @@ export class ArtifactManager {
 				// Claims are permanent, including a partial prefix on conflict or failure.
 				for (let offset = 0; offset < count; offset++) {
 					const candidateId = start + offset;
-					await this.#publish(contentFor?.(candidateId, offset) ?? "", this.#claimFilename(candidateId));
+					assertOwner?.();
+					await this.#publish(
+						contentFor?.(candidateId, offset) ?? "",
+						this.#claimFilename(candidateId),
+						assertOwner,
+					);
+					assertOwner?.();
 					this.#assertNamespace();
 				}
 				return start;
@@ -512,8 +524,8 @@ export class ArtifactManager {
 		throw new Error("artifact_id_claim_limit_exceeded");
 	}
 
-	async #publish(content: string, filename: string): Promise<void> {
-		await this.#publishBytes(Buffer.from(content, "utf8"), filename);
+	async #publish(content: string, filename: string, assertOwner?: () => void): Promise<void> {
+		await this.#publishBytes(Buffer.from(content, "utf8"), filename, undefined, assertOwner);
 	}
 
 	#publishBytesSync(bytes: Uint8Array, filename: string): void {
@@ -529,18 +541,36 @@ export class ArtifactManager {
 		bytes: Uint8Array,
 		filename: string,
 		onPublished?: (identity: ManagedFileSnapshot["identity"]) => void,
+		assertOwner?: () => void,
 	): Promise<void> {
 		this.#assertNamespace();
-		if (this.#store) return this.#store.publishNoReplace(filename, bytes, onPublished);
+		assertOwner?.();
+		if (this.#store) {
+			if (assertOwner) this.#store.publishNoReplaceSync(filename, bytes, onPublished);
+			else await this.#store.publishNoReplace(filename, bytes, onPublished);
+			assertOwner?.();
+			this.#assertNamespace();
+			return;
+		}
 		this.#assertPathRoot();
+		const assertOwned = assertOwner
+			? () => {
+					assertOwner();
+					if (this.#issuedPathRoot) this.#assertPathRoot();
+				}
+			: this.#issuedPathRoot
+				? () => this.#assertPathRoot()
+				: undefined;
 		await publishManagedFileNoReplace(
 			path.join(this.#dir, filename),
 			bytes,
-			this.#issuedPathRoot ? () => this.#assertPathRoot() : undefined,
+			assertOwned,
 			this.#issuedPathRoot,
 			undefined,
 			onPublished,
 		);
+		assertOwner?.();
+		this.#assertNamespace();
 	}
 
 	#replaceAttemptBytes(filename: string, bytes: Uint8Array): void {
@@ -611,7 +641,9 @@ export class ArtifactManager {
 		outputFilenamePrefix: string,
 		outputInput: Uint8Array,
 		metadataInput: Uint8Array,
+		options?: { assertPublicationOwner?: () => void },
 	): Promise<void> {
+		const assertPublicationOwner = options?.assertPublicationOwner;
 		const outputBytes = this.#publicationBytes(outputInput);
 		const metadataBytes = this.#publicationBytes(metadataInput);
 		if (!isSafeFilename(selectorFilename) || !isSafeFilename(outputFilenamePrefix)) {
@@ -625,6 +657,9 @@ export class ArtifactManager {
 		}
 		using _write = this.#beginWrite();
 		await this.#ensureDir([selectorFilename]);
+		// Re-check the logical owner after every await so a replaced store receives
+		// no new generation files and never publishes this selector.
+		assertPublicationOwner?.();
 		this.#assertNamespace();
 		if (!this.#store) throw new Error("Managed output generation requires retained authority");
 
@@ -649,10 +684,13 @@ export class ArtifactManager {
 		};
 
 		// Immutable generations are not visible until the selector is replaced.
+		assertPublicationOwner?.();
 		this.#assertNamespace();
 		await this.#store.publishNoReplace(outputFilename, outputBytes);
+		assertPublicationOwner?.();
 		this.#assertNamespace();
 		await this.#store.publishNoReplace(metadataFilename, metadataBytes);
+		assertPublicationOwner?.();
 		this.#assertNamespace();
 		const stagedOutput = this.#store.readExpected(outputFilename);
 		const stagedMetadata = this.#store.readExpected(metadataFilename);
@@ -667,8 +705,19 @@ export class ArtifactManager {
 			throw new Error("managed_output_generation_verification_failed");
 		}
 
+		assertPublicationOwner?.();
 		this.#assertNamespace();
-		await this.#store.replace(selectorFilename, Buffer.from(JSON.stringify(generation), "utf8"));
+		await this.#store.replace(
+			selectorFilename,
+			Buffer.from(JSON.stringify(generation), "utf8"),
+			assertPublicationOwner
+				? () => {
+						assertPublicationOwner();
+						this.#assertNamespace();
+					}
+				: undefined,
+		);
+		assertPublicationOwner?.();
 		this.#assertNamespace();
 		const publishedSelector = this.#store.readExpected(selectorFilename);
 		const publishedGeneration = publishedSelector
@@ -916,10 +965,16 @@ export class ArtifactManager {
 	 * the artifact directory only after the complete terminal payload exists.
 	 */
 	async save(content: string, toolType: string, options: ArtifactSaveOptions = {}): Promise<string> {
+		const assertOwner = options.assertOwner;
 		using _write = this.#beginWrite();
+		assertOwner?.();
 		await this.#ensureDir();
+		assertOwner?.();
 		this.#assertNamespace();
-		const id = String(await this.#claimIdBlock(1, candidate => this.#claimFilenameForToolType(candidate, toolType)));
+		const id = String(
+			await this.#claimIdBlock(1, candidate => this.#claimFilenameForToolType(candidate, toolType), assertOwner),
+		);
+		assertOwner?.();
 		this.#assertNamespace();
 		this.#allocatedIds.add(id);
 		const maxBytes = Math.max(0, options.maxBytes ?? DEFAULT_ARTIFACT_MAX_BYTES);
@@ -935,7 +990,9 @@ export class ArtifactManager {
 		this.#trackNamespaceToolType(id, toolType);
 		// A direct save never grants an external publication right.
 		const bytes = Buffer.from(published, "utf8");
-		await this.#publishBytes(bytes, filename);
+		assertOwner?.();
+		await this.#publishBytes(bytes, filename, undefined, assertOwner);
+		assertOwner?.();
 		this.#assertNamespace();
 		if (this.#stagingParent) this.#savedFiles.set(filename, { size: bytes.byteLength, digest: sha256(bytes) });
 		return id;

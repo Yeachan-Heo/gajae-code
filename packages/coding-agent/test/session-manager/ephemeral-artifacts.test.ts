@@ -189,6 +189,104 @@ describe("non-persistent session artifacts", () => {
 		}
 	});
 
+	it("refuses predecessor artifact and transcript publication while a staged transcript adoption is delayed", async () => {
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-staged-transcript-adoption-"));
+		const destination = SessionManager.explicitDestination(cwd);
+		const predecessor = SessionManager.create(cwd, destination);
+		const gate = Promise.withResolvers<void>();
+		let switching: Promise<void> | undefined;
+		try {
+			predecessor.setSessionMemoryMode("enabled");
+			predecessor.appendMessage({ role: "user", content: "predecessor transcript", timestamp: 1 });
+			await predecessor.ensureOnDisk();
+			const predecessorFile = predecessor.getSessionFile();
+			if (!predecessorFile) throw new Error("Expected predecessor transcript");
+			const predecessorId = predecessor.getSessionId();
+			const generation = predecessor.getSessionIdentityGeneration();
+			const predecessorManager = predecessor.getArtifactManager();
+			if (!predecessorManager) throw new Error("Expected predecessor artifact manager");
+			expect(await predecessor.saveArtifact("predecessor artifact", "bash")).toBe("0");
+			const publication = predecessor.captureArtifactPublication();
+			const predecessorBytes = await Bun.file(predecessorFile).text();
+
+			const target = SessionManager.create(cwd, destination);
+			target.appendMessage({ role: "user", content: "prefix", timestamp: 1 });
+			const kept = target.appendMessage({ role: "user", content: "staged target", timestamp: 2 });
+			target.appendCompaction("summary", undefined, kept, 1);
+			await target.ensureOnDisk();
+			await target.flush();
+			const targetSessionId = target.getSessionId();
+			const targetFile = target.getSessionFile();
+			await target.close();
+			if (!targetFile) throw new Error("Missing staged transcript");
+			const targetArtifactDir = targetFile.slice(0, -6);
+			const targetArtifactPath = path.join(targetArtifactDir, "0.bash.log");
+			const targetBytes = await Bun.file(targetFile).text();
+
+			SessionManagerTestHooks.eagerHydrationMaxBytesOverride = 1;
+			const entered = Promise.withResolvers<void>();
+			SessionManagerTestHooks.beforeStagedTranscriptAdoptionCommit = async filePath => {
+				if (filePath !== targetFile) return;
+				entered.resolve();
+				await gate.promise;
+			};
+			switching = predecessor.setSessionFile(targetFile);
+			await Promise.race([
+				entered.promise,
+				switching.then(() => {
+					throw new Error(`Expected bounded adoption: ${JSON.stringify(predecessor.getSessionMemoryStats())}`);
+				}),
+			]);
+
+			expect(predecessor.hasStagedTranscriptAdoption()).toBe(true);
+			expect(predecessor.getSessionFile()).toBe(targetFile);
+			expect(predecessor.getSessionId()).toBe(predecessorId);
+			expect(predecessor.getSessionIdentityGeneration()).toBe(generation);
+			expect(predecessor.getArtifactManager()).toBeNull();
+			expect(predecessor.getArtifactsDir()).toBeNull();
+			expect(predecessor.isArtifactManagerAuthorized(predecessorManager)).toBe(false);
+			expect(await pathExists(targetArtifactPath)).toBe(false);
+			await expect(predecessor.saveArtifact("late predecessor artifact", "bash")).rejects.toThrow(
+				/staged transcript adoption/,
+			);
+			await expect(predecessor.allocateArtifactPath("bash")).rejects.toThrow(/staged transcript adoption/);
+			expect(() => predecessor.captureArtifactPublication()).toThrow(/staged transcript adoption/);
+			expect(() =>
+				predecessor.appendMessage({ role: "user", content: "late predecessor append", timestamp: 3 }),
+			).toThrow(/staged transcript adoption/);
+			await expect(predecessor.ensureOnDisk()).rejects.toThrow(/staged transcript adoption/);
+			await expect(publication("late predecessor publication", "bash")).rejects.toThrow(
+				/staged transcript adoption/,
+			);
+			expect(await Bun.file(predecessorFile).text()).toBe(predecessorBytes);
+			expect(await Bun.file(targetFile).text()).toBe(targetBytes);
+			expect(await pathExists(targetArtifactPath)).toBe(false);
+
+			gate.resolve();
+			await switching;
+			switching = undefined;
+
+			expect(predecessor.hasStagedTranscriptAdoption()).toBe(false);
+			expect(predecessor.getSessionId()).toBe(targetSessionId);
+			expect(predecessor.getSessionFile()).toBe(targetFile);
+			expect(predecessor.getSessionIdentityGeneration()).toBe(generation + 1);
+			expect(predecessor.getArtifactsDir()).toBe(targetArtifactDir);
+			await expect(publication("post-switch predecessor publication", "bash")).rejects.toThrow(
+				/no longer authorized/,
+			);
+			expect(await predecessor.saveArtifact("target artifact", "bash")).toBe("0");
+			expect(await predecessor.getArtifactPath("0")).toBe(targetArtifactPath);
+			expect(await Bun.file(targetArtifactPath).text()).toBe("target artifact");
+		} finally {
+			gate.resolve();
+			await switching?.catch(() => {});
+			SessionManagerTestHooks.beforeStagedTranscriptAdoptionCommit = undefined;
+			SessionManagerTestHooks.eagerHydrationMaxBytesOverride = undefined;
+			await predecessor.close().catch(() => {});
+			await fs.rm(cwd, { recursive: true, force: true });
+		}
+	});
+
 	it("removes its ephemeral root on terminal closeStrict", async () => {
 		const session = SessionManager.inMemory();
 		await session.saveArtifact("terminal", "bash");

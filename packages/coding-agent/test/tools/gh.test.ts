@@ -1528,4 +1528,102 @@ describe("github tool", () => {
 			await safeRm(artifactsDir, { recursive: true, force: true });
 		}
 	});
+
+	it.each([
+		"logs",
+		"allocation",
+		"publication",
+	] as const)("rejects a deferred run_watch artifact when the session owner changes during %s", async phase => {
+		const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "gh-run-watch-owner-"));
+		const artifactPath = path.join(artifactsDir, "0-github.md");
+		let sessionId = "owner-a";
+		let identityGeneration = 0;
+		let allocations = 0;
+		let paused = false;
+		const publicationBoundary = Promise.withResolvers<void>();
+		const releasePublication = Promise.withResolvers<void>();
+		if (phase === "publication") {
+			const originalLstat = fs.lstat.bind(fs);
+			vi.spyOn(fs, "lstat").mockImplementation((async (...args: Parameters<typeof fs.lstat>) => {
+				if (!paused && String(args[0]) === artifactPath) {
+					paused = true;
+					publicationBoundary.resolve();
+					await releasePublication.promise;
+				}
+				return originalLstat(...args);
+			}) as typeof fs.lstat);
+		}
+
+		vi.spyOn(git.github, "json")
+			.mockResolvedValueOnce({
+				id: 77,
+				name: "CI",
+				display_title: "PR checks",
+				status: "completed",
+				conclusion: "failure",
+				head_branch: "feature/bugfix",
+				created_at: "2026-04-01T08:00:00Z",
+				updated_at: "2026-04-01T08:06:00Z",
+				html_url: "https://github.com/owner/repo/actions/runs/77",
+			})
+			.mockResolvedValueOnce({
+				total_count: 1,
+				jobs: [
+					{
+						id: 202,
+						name: "test",
+						status: "completed",
+						conclusion: "failure",
+						started_at: "2026-04-01T08:00:00Z",
+						completed_at: "2026-04-01T08:06:00Z",
+						html_url: "https://github.com/owner/repo/actions/runs/77/job/202",
+					},
+				],
+			});
+		vi.spyOn(git.github, "run").mockImplementation(async () => {
+			if (phase === "logs") {
+				sessionId = "owner-b";
+				identityGeneration += 1;
+			}
+			return { exitCode: 0, stdout: "alpha\nbeta\nzeta", stderr: "" };
+		});
+
+		const baseSession = createSession("/tmp/test", Settings.isolated({ "github.enabled": true }), artifactsDir);
+		const session: ToolSession = {
+			...baseSession,
+			getSessionId: () => sessionId,
+			getSessionIdentityGeneration: () => identityGeneration,
+			allocateOutputArtifact: async toolType => {
+				allocations += 1;
+				const allocated = await baseSession.allocateOutputArtifact?.(toolType);
+				if (phase === "allocation") {
+					sessionId = "owner-b";
+					identityGeneration += 1;
+				}
+				return allocated ?? {};
+			},
+		};
+
+		try {
+			const pending = new GithubTool(session).execute("run-watch-owner", {
+				op: "run_watch",
+				run: "https://github.com/owner/repo/actions/runs/77",
+				tail: 3,
+			});
+			if (phase === "publication") {
+				await publicationBoundary.promise;
+				identityGeneration += 1;
+				releasePublication.resolve();
+			}
+			await expect(pending).rejects.toThrow("Tool session owner changed");
+			expect(paused).toBe(phase === "publication");
+			expect(allocations).toBe(phase === "logs" ? 0 : 1);
+			if (phase === "publication") {
+				await expect(fs.lstat(artifactPath)).rejects.toMatchObject({ code: "ENOENT" });
+			}
+			expect(await fs.readdir(artifactsDir)).toEqual([]);
+		} finally {
+			await safeRm(artifactsDir, { recursive: true, force: true });
+		}
+	});
 });
