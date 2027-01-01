@@ -3861,9 +3861,11 @@ export class ManagedSessionDescendantStore {
 	/**
 	 * A dead publisher's receipt is the authority for removing its staging copy:
 	 * either the live successor's surplus staging alias after an interrupted
-	 * exchange, or an unpublished successor copy while the destination still
-	 * matches the recorded predecessor. Any uncertain state is left untouched
-	 * and a failed removal keeps the receipt for a later reconciliation.
+	 * exchange, or an unpublished single-link successor copy that does not alias
+	 * the destination (whether the destination still matches the recorded
+	 * predecessor or another writer has since replaced it). Any uncertain state
+	 * is left untouched and a failed removal keeps the receipt for a later
+	 * reconciliation.
 	 */
 	#repairReplacementReceiptStaging(bytes: Uint8Array, receiptPath: string): void {
 		const parsed = parseReplacementCleanupReceipt(bytes);
