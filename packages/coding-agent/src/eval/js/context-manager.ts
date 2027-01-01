@@ -1,3 +1,4 @@
+import * as asyncHooks from "node:async_hooks";
 import { isCompiledBinary, logger, Snowflake } from "@gajae-code/utils";
 import { isDesignedError } from "@gajae-code/utils/error-classification";
 import { registerResourceOwner } from "../../runtime/process-lifecycle";
@@ -33,6 +34,7 @@ interface PendingRun {
 	runId: string;
 	runState: VmRunState;
 	toolSession: ToolSession;
+	callTool: typeof callSessionTool;
 	resolve(value: { value: unknown }): void;
 	reject(error: Error): void;
 	toolCalls: Map<string, AbortController>;
@@ -203,6 +205,9 @@ async function runOnce(
 		runId,
 		runState: options.runState,
 		toolSession: options.session,
+		// A reused worker's message listener is not the caller of this cell.
+		// Restore its read lease so a nested move never waits on its own reader.
+		callTool: asyncHooks.AsyncLocalStorage.bind(callSessionTool),
 		resolve,
 		reject,
 		toolCalls: new Map(),
@@ -369,7 +374,7 @@ async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, {
 	const ctrl = new AbortController();
 	pending.toolCalls.set(msg.id, ctrl);
 	try {
-		const value = await callSessionTool(msg.name, msg.args, {
+		const value = await pending.callTool(msg.name, msg.args, {
 			session: pending.toolSession,
 			signal: ctrl.signal,
 			emitStatus: (event: JsStatusEvent) => pending.runState.onDisplay?.({ type: "status", event }),

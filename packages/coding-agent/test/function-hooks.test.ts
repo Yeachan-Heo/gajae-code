@@ -28,8 +28,9 @@ import type {
 import { ExtensionToolWrapper } from "../src/extensibility/extensions/wrapper";
 import { discoverAndLoadHookExtensions } from "../src/extensibility/hooks/loader";
 import { Type } from "../src/extensibility/typebox";
+import { ArtifactManager } from "../src/session/artifacts";
 import { AttemptRecordStore } from "../src/session/attempt-record-store";
-import { SessionManager } from "../src/session/session-manager";
+import { SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
 import { ToolAbortError, ToolError } from "../src/tools/tool-errors";
 import { EventBus } from "../src/utils/event-bus";
 
@@ -70,6 +71,14 @@ function makeRunner(registrations: HookRegistration[], sessionMetadata?: Extensi
 		{} as never,
 		sessionMetadata,
 	);
+}
+
+function makeRunnerForManager(
+	extension: Extension,
+	getSessionManager: () => SessionManager,
+	runtime: ExtensionRuntime = new ExtensionRuntime(),
+): ExtensionRunner {
+	return new ExtensionRunner([extension], runtime, process.cwd(), getSessionManager, {} as never);
 }
 
 function toolCall(input: Record<string, unknown> = { path: "secret.txt" }): ToolCallEvent {
@@ -1596,5 +1605,549 @@ describe("capability-scoped function hooks", () => {
 		await runner.emitAfterProviderResponse({ status: 200, headers: {} }, undefined, scope);
 
 		expect(store.isClean(scope)).toBe(false);
+	});
+
+	for (const first of ["function", "legacy"]) {
+		test(`stops tool_result mediation after the ${first} hook changes owner`, async () => {
+			let current = SessionManager.inMemory();
+			const changeOwner = async () => {
+				await Promise.resolve();
+				current = SessionManager.inMemory();
+			};
+			const extension = makeExtension([]);
+			const handlers =
+				first === "function"
+					? makeExtension([
+							registration(
+								"tool_result",
+								async (_invocation, _capabilities, next) => {
+									await changeOwner();
+									return await next();
+								},
+								{ capabilities: ["tool.inspect"] },
+								0,
+								"read",
+							),
+						]).handlers.get("tool_result")!
+					: [changeOwner];
+			let legacyCalls = 0;
+			extension.handlers.set("tool_result", [
+				...handlers,
+				async () => {
+					legacyCalls++;
+				},
+			]);
+			const wrapped = new ExtensionToolWrapper(
+				{
+					name: "read",
+					label: "Read",
+					description: "Read a file",
+					parameters: Type.Object({ path: Type.String() }),
+					execute: async () => ({ content: [{ type: "text" as const, text: "done" }] }),
+				},
+				makeRunnerForManager(extension, () => current),
+			);
+			await expect(wrapped.execute("call-1", { path: "safe.txt" })).rejects.toThrow("Tool session owner changed");
+			expect(legacyCalls).toBe(0);
+		});
+	}
+
+	for (const failure of [new TypeError("typed failure"), new ToolAbortError("caller cancelled")]) {
+		test(`preserves ${failure.message} on owner change before tool_result`, async () => {
+			let current = SessionManager.inMemory();
+			const controller = new AbortController();
+			const extension = makeExtension([]);
+			let resultHookCalls = 0;
+			extension.handlers.set("tool_result", [
+				async () => {
+					resultHookCalls++;
+				},
+			]);
+			const wrapped = new ExtensionToolWrapper(
+				{
+					name: "read",
+					label: "Read",
+					description: "Read a file",
+					parameters: Type.Object({ path: Type.String() }),
+					execute: async () => {
+						current = SessionManager.inMemory();
+						if (!(failure instanceof ToolAbortError)) throw failure;
+						controller.abort(failure);
+						return { content: [{ type: "text" as const, text: "done" }] };
+					},
+				},
+				makeRunnerForManager(extension, () => current),
+			);
+			await expect(wrapped.execute("call-1", { path: "safe.txt" }, controller.signal)).rejects.toBe(failure);
+			expect(resultHookCalls).toBe(0);
+		});
+	}
+
+	for (const eventType of ["tool_call", "tool_result"] as const) {
+		test(`stops a function-to-function ${eventType} chain after the first hook changes owner`, async () => {
+			let current = SessionManager.inMemory();
+			let secondHookCalls = 0;
+			const extension = makeExtension([
+				registration(
+					eventType,
+					async (_invocation, _capabilities, next) => {
+						await Promise.resolve();
+						current = SessionManager.inMemory();
+						return await next();
+					},
+					{ capabilities: ["tool.inspect"] },
+					0,
+					"read",
+				),
+				registration(
+					eventType,
+					async () => {
+						secondHookCalls += 1;
+					},
+					{ capabilities: ["tool.inspect"] },
+					1,
+					"read",
+				),
+			]);
+			const wrapped = new ExtensionToolWrapper(
+				{
+					name: "read",
+					label: "Read",
+					description: "Read a file",
+					parameters: Type.Object({ path: Type.String() }),
+					execute: async () => ({ content: [{ type: "text" as const, text: "done" }] }),
+				},
+				makeRunnerForManager(extension, () => current),
+			);
+			await expect(wrapped.execute("call-1", { path: "safe.txt" })).rejects.toThrow("Tool session owner changed");
+			expect(secondHookCalls).toBe(0);
+		});
+	}
+
+	test("blocks session.message from a tool_result hook after the owner changes", async () => {
+		let current = SessionManager.inMemory();
+		let sendCalls = 0;
+		const runtime = new ExtensionRuntime();
+		runtime.sendMessage = () => {
+			sendCalls += 1;
+		};
+		const extension = makeExtension([
+			registration(
+				"tool_result",
+				async (_invocation, capabilities) => {
+					await Promise.resolve();
+					current = SessionManager.inMemory();
+					capabilities.session?.emitMessage({ customType: "late", content: "late" });
+				},
+				{ capabilities: ["session.message"] },
+				0,
+				"read",
+			),
+		]);
+		const wrapped = new ExtensionToolWrapper(
+			{
+				name: "read",
+				label: "Read",
+				description: "Read a file",
+				parameters: Type.Object({ path: Type.String() }),
+				execute: async () => ({ content: [{ type: "text" as const, text: "done" }] }),
+			},
+			makeRunnerForManager(extension, () => current, runtime),
+		);
+		await expect(wrapped.execute("call-1", { path: "safe.txt" })).rejects.toThrow("Tool session owner changed");
+		expect(sendCalls).toBe(0);
+	});
+
+	for (const change of ["adopt", "release"] as const) {
+		test(`blocks a delayed tool_call after ${change} rotates the artifact owner token`, async () => {
+			const manager = SessionManager.inMemory();
+			const borrowed = new ArtifactManager(path.join(os.tmpdir(), "gjc-function-hook-artifact-owner"));
+			if (change === "release") manager.adoptArtifactManager(borrowed);
+			let executeCalls = 0;
+			let secondHookCalls = 0;
+			const rotateOwner = () => {
+				if (change === "adopt") manager.adoptArtifactManager(borrowed);
+				else manager.releaseArtifactManager(borrowed);
+			};
+			const extension = makeExtension([
+				registration(
+					"tool_call",
+					async (_invocation, _capabilities, next) => {
+						await Promise.resolve();
+						rotateOwner();
+						return await next();
+					},
+					{ capabilities: ["tool.inspect"] },
+					0,
+					"read",
+				),
+				registration(
+					"tool_call",
+					async () => {
+						secondHookCalls += 1;
+					},
+					{ capabilities: ["tool.inspect"] },
+					1,
+					"read",
+				),
+			]);
+			const wrapped = new ExtensionToolWrapper(
+				{
+					name: "read",
+					label: "Read",
+					description: "Read a file",
+					parameters: Type.Object({ path: Type.String() }),
+					execute: async () => {
+						executeCalls += 1;
+						return { content: [{ type: "text" as const, text: "done" }] };
+					},
+				},
+				makeRunnerForManager(extension, () => manager),
+			);
+			await expect(wrapped.execute("call-1", { path: "safe.txt" })).rejects.toThrow("Tool session owner changed");
+			expect(executeCalls).toBe(0);
+			expect(secondHookCalls).toBe(0);
+		});
+
+		test(`blocks delayed tool_result mediation and late session references after ${change} rotates the artifact owner token`, async () => {
+			const manager = SessionManager.inMemory();
+			const borrowed = new ArtifactManager(path.join(os.tmpdir(), "gjc-function-hook-artifact-owner-result"));
+			if (change === "release") manager.adoptArtifactManager(borrowed);
+			let executeCalls = 0;
+			let sendCalls = 0;
+			const runtime = new ExtensionRuntime();
+			runtime.sendMessage = () => {
+				sendCalls += 1;
+			};
+			const extension = makeExtension([
+				registration(
+					"tool_result",
+					async (_invocation, capabilities) => {
+						await Promise.resolve();
+						if (change === "adopt") manager.adoptArtifactManager(borrowed);
+						else manager.releaseArtifactManager(borrowed);
+						capabilities.session?.emitMessage({ customType: "late", content: "late" });
+					},
+					{ capabilities: ["session.message"] },
+					0,
+					"read",
+				),
+			]);
+			const wrapped = new ExtensionToolWrapper(
+				{
+					name: "read",
+					label: "Read",
+					description: "Read a file",
+					parameters: Type.Object({ path: Type.String() }),
+					execute: async () => {
+						executeCalls += 1;
+						return { content: [{ type: "text" as const, text: "done" }] };
+					},
+				},
+				makeRunnerForManager(extension, () => manager, runtime),
+			);
+			await expect(wrapped.execute("call-1", { path: "safe.txt" })).rejects.toThrow("Tool session owner changed");
+			expect(executeCalls).toBe(1);
+			expect(sendCalls).toBe(0);
+		});
+	}
+
+	test("catches an in-memory delayed tool_call after moveTo changes cwd generation", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-function-hook-move-owner-"));
+		const cwdA = path.join(root, "a");
+		const cwdB = path.join(root, "b");
+		await fs.mkdir(cwdA);
+		await fs.mkdir(cwdB);
+		try {
+			const manager = SessionManager.inMemory(cwdA);
+			const token = manager.getArtifactOwnerToken();
+			const generation = manager.getCwdGeneration();
+			let executeCalls = 0;
+			const extension = makeExtension([
+				registration(
+					"tool_call",
+					async () => {
+						await Promise.resolve();
+						await manager.moveTo(cwdB);
+					},
+					{ capabilities: ["tool.inspect"] },
+					0,
+					"read",
+				),
+			]);
+			const wrapped = new ExtensionToolWrapper(
+				{
+					name: "read",
+					label: "Read",
+					description: "Read a file",
+					parameters: Type.Object({ path: Type.String() }),
+					execute: async () => {
+						executeCalls += 1;
+						return { content: [{ type: "text" as const, text: "done" }] };
+					},
+				},
+				makeRunnerForManager(extension, () => manager),
+			);
+			await expect(wrapped.execute("call-1", { path: "safe.txt" })).rejects.toThrow("Tool session owner changed");
+			expect(executeCalls).toBe(0);
+			expect(manager.getArtifactOwnerToken()).toBe(token);
+			expect(manager.getCwdGeneration()).toBe(generation + 1);
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	test("allows a same-session moveTo during verified tool_result mediation", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-function-hook-result-move-"));
+		const cwdA = path.join(root, "a");
+		const cwdB = path.join(root, "b");
+		await fs.mkdir(cwdA);
+		await fs.mkdir(cwdB);
+		try {
+			const manager = SessionManager.inMemory(cwdA);
+			const token = manager.getArtifactOwnerToken();
+			const generation = manager.getCwdGeneration();
+			const extension = makeExtension([
+				registration(
+					"tool_result",
+					async () => {
+						await Promise.resolve();
+						await manager.moveTo(cwdB);
+					},
+					{ capabilities: ["tool.inspect"] },
+					0,
+					"read",
+				),
+			]);
+			const wrapped = new ExtensionToolWrapper(
+				{
+					name: "read",
+					label: "Read",
+					description: "Read a file",
+					parameters: Type.Object({ path: Type.String() }),
+					execute: async () => ({ content: [{ type: "text" as const, text: "done" }] }),
+				},
+				makeRunnerForManager(extension, () => manager),
+			);
+			const result = await wrapped.execute("call-1", { path: "safe.txt" });
+			expect(result.content).toEqual([{ type: "text", text: "done" }]);
+			expect(manager.getArtifactOwnerToken()).toBe(token);
+			expect(manager.getCwdGeneration()).toBe(generation + 1);
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	test("fences owner guards and deferred capabilities during a staged transcript adoption", async () => {
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-hook-staged-adoption-"));
+		const destination = SessionManager.explicitDestination(cwd);
+		const predecessor = SessionManager.create(cwd, destination);
+		const hookStarted = Promise.withResolvers<void>();
+		const hookGate = Promise.withResolvers<void>();
+		const staged = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let target: SessionManager | undefined;
+		let switching: Promise<void> | undefined;
+		let emitting: Promise<unknown> = Promise.resolve();
+		let sendCalls = 0;
+		try {
+			predecessor.setSessionMemoryMode("enabled");
+			predecessor.appendMessage({ role: "user", content: "predecessor transcript", timestamp: 1 });
+			await predecessor.ensureOnDisk();
+			const predecessorFile = predecessor.getSessionFile();
+			if (!predecessorFile) throw new Error("Expected predecessor transcript");
+			const predecessorId = predecessor.getSessionId();
+			const generation = predecessor.getSessionIdentityGeneration();
+
+			target = SessionManager.create(cwd, destination);
+			target.appendMessage({ role: "user", content: "prefix", timestamp: 1 });
+			const kept = target.appendMessage({ role: "user", content: "staged target", timestamp: 2 });
+			target.appendCompaction("summary", undefined, kept, 1);
+			await target.ensureOnDisk();
+			await target.flush();
+			const targetSessionId = target.getSessionId();
+			const targetFile = target.getSessionFile();
+			if (!targetFile) throw new Error("Missing staged transcript");
+			await target.close();
+			target = undefined;
+			expect(targetFile).not.toBe(predecessorFile);
+
+			const runtime = new ExtensionRuntime();
+			runtime.sendMessage = () => {
+				sendCalls += 1;
+			};
+			const extension = makeExtension([
+				registration(
+					"tool_result",
+					async (_invocation, capabilities) => {
+						hookStarted.resolve();
+						await hookGate.promise;
+						capabilities.session?.emitMessage({ customType: "late", content: "late" });
+					},
+					{ capabilities: ["session.message"] },
+					0,
+					"read",
+				),
+			]);
+			const runner = makeRunnerForManager(extension, () => predecessor, runtime);
+			const strictGuard = runner.captureSessionOwnerGuard();
+			const relocationGuard = runner.captureSessionOwnerGuard({ allowRelocation: true });
+			emitting = runner.emitToolResult(
+				{
+					type: "tool_result",
+					toolName: "read",
+					toolCallId: "call-1",
+					input: {},
+					content: [],
+					details: undefined,
+					isError: false,
+				},
+				undefined,
+				{ assertOwner: relocationGuard },
+			);
+			await hookStarted.promise;
+
+			SessionManagerTestHooks.eagerHydrationMaxBytesOverride = 1;
+			SessionManagerTestHooks.beforeStagedTranscriptAdoptionCommit = async filePath => {
+				if (filePath !== targetFile) return;
+				staged.resolve();
+				await release.promise;
+			};
+			switching = predecessor.setSessionFile(targetFile);
+			// Sidecar fallback can catch callback errors. Assert outside the loader.
+			await Promise.race([staged.promise, switching]);
+			expect(predecessor.hasStagedTranscriptAdoption()).toBe(true);
+			expect(predecessor.getSessionFile()).toBe(targetFile);
+			expect(predecessor.getSessionId()).toBe(predecessorId);
+			expect(predecessor.getSessionIdentityGeneration()).toBe(generation);
+			hookGate.resolve();
+			await expect(emitting).rejects.toThrow("Tool session owner changed");
+			expect(sendCalls).toBe(0);
+			expect(() => strictGuard()).toThrow("Tool session owner changed");
+			expect(() => relocationGuard()).toThrow("Tool session owner changed");
+			expect(() => runner.captureSessionOwnerGuard()).toThrow("Tool session owner changed");
+			expect(() => runner.captureSessionOwnerGuard({ allowRelocation: true })).toThrow("Tool session owner changed");
+			release.resolve();
+			await switching;
+
+			expect(predecessor.hasStagedTranscriptAdoption()).toBe(false);
+			expect(predecessor.getSessionId()).toBe(targetSessionId);
+			expect(predecessor.getSessionIdentityGeneration()).toBe(generation + 1);
+		} finally {
+			hookGate.resolve();
+			release.resolve();
+			await emitting.catch(() => {});
+			await switching?.catch(() => {});
+			SessionManagerTestHooks.beforeStagedTranscriptAdoptionCommit = undefined;
+			SessionManagerTestHooks.eagerHydrationMaxBytesOverride = undefined;
+			await target?.close().catch(() => {});
+			await predecessor.close().catch(() => {});
+			await fs.rm(cwd, { recursive: true, force: true });
+		}
+	});
+
+	test("uses the confirmed session cwd for extension contexts after moveTo", async () => {
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-function-hook-context-cwd-")));
+		const cwdA = path.join(root, "a");
+		const cwdB = path.join(root, "b");
+		await fs.mkdir(cwdA);
+		await fs.mkdir(cwdB);
+		try {
+			const manager = SessionManager.inMemory(cwdA);
+			const runner = new ExtensionRunner(
+				[makeExtension([])],
+				new ExtensionRuntime(),
+				cwdA,
+				() => manager,
+				{} as never,
+			);
+			expect(runner.createContext().cwd).toBe(cwdA);
+			await manager.moveTo(cwdB);
+			expect(runner.createContext().cwd).toBe(cwdB);
+			expect(runner.createContext().sessionManager.getCwd()).toBe(cwdB);
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	test("keeps function-hook filesystem roots anchored to the initial cwd after moveTo", async () => {
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-function-hook-root-anchor-")));
+		const cwdA = path.join(root, "a");
+		const cwdB = path.join(root, "b");
+		await fs.mkdir(cwdA);
+		await fs.mkdir(cwdB);
+		await Bun.write(path.join(cwdA, "document.txt"), "initial");
+		await Bun.write(path.join(cwdB, "document.txt"), "moved");
+		await Bun.write(path.join(cwdB, "moved-only.txt"), "moved-only");
+		try {
+			const manager = SessionManager.inMemory(cwdA);
+			const outcomes: Array<Record<string, string>> = [];
+			const extension = makeExtension([
+				registration(
+					"tool_call",
+					async (_invocation, capabilities) => {
+						const outcome: Record<string, string> = {};
+						const read = async (key: string, filePath: string) => {
+							try {
+								outcome[key] = (await capabilities.filesystem?.readFile(filePath)) ?? "missing";
+							} catch (error) {
+								outcome[key] = error instanceof Error ? error.message : String(error);
+							}
+						};
+						await read("relative", "document.txt");
+						await read("movedOnly", "moved-only.txt");
+						await read("absoluteInitial", path.join(cwdA, "document.txt"));
+						outcomes.push(outcome);
+						return undefined;
+					},
+					{ capabilities: ["filesystem.read"], filesystemRoots: ["."] },
+					0,
+					"read",
+				),
+			]);
+			const runner = new ExtensionRunner([extension], new ExtensionRuntime(), cwdA, () => manager, {} as never);
+			await runner.emitToolCall(toolCall());
+			expect(outcomes[0]?.relative).toBe("initial");
+			expect(outcomes[0]?.absoluteInitial).toBe("initial");
+
+			await manager.moveTo(cwdB);
+			await runner.emitToolCall(toolCall());
+			expect(outcomes[1]?.relative).toContain("outside its declared grant");
+			expect(outcomes[1]?.movedOnly).toContain("outside its declared grant");
+			expect(outcomes[1]?.absoluteInitial).toBe("initial");
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	test("resolves function-hook relative file paths against the call-time cwd after moveTo", async () => {
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-function-hook-relative-cwd-")));
+		const cwdA = path.join(root, "a");
+		const cwdB = path.join(root, "b");
+		await fs.mkdir(cwdA);
+		await fs.mkdir(cwdB);
+		await Bun.write(path.join(cwdB, "moved-only.txt"), "moved-only");
+		try {
+			const manager = SessionManager.inMemory(cwdA);
+			await manager.moveTo(cwdB);
+			let content: string | undefined;
+			const extension = makeExtension([
+				registration(
+					"tool_call",
+					async (_invocation, capabilities) => {
+						content = await capabilities.filesystem?.readFile("moved-only.txt");
+						return undefined;
+					},
+					{ capabilities: ["filesystem.read"], filesystemRoots: [cwdB] },
+					0,
+					"read",
+				),
+			]);
+			const runner = new ExtensionRunner([extension], new ExtensionRuntime(), cwdA, () => manager, {} as never);
+			await runner.emitToolCall(toolCall());
+			expect(content).toBe("moved-only");
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
 	});
 });
