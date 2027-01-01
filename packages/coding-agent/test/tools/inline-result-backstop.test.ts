@@ -2,7 +2,11 @@ import { describe, expect, test, vi } from "bun:test";
 import type { AgentTool, AgentToolContext, AgentToolResult } from "@gajae-code/agent-core";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { createReadonlySessionManager, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
-import { stripOutputNotice, wrapToolWithMetaNotice } from "@gajae-code/coding-agent/tools/output-meta";
+import {
+	formatOutputNotice,
+	stripOutputNotice,
+	wrapToolWithMetaNotice,
+} from "@gajae-code/coding-agent/tools/output-meta";
 
 const HEAD_MARKER = "HEAD_MARKER_START";
 const TAIL_MARKER = "TAIL_MARKER_END";
@@ -451,6 +455,9 @@ describe("inline-result backstop (Finding 12)", () => {
 		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(1024);
 		expect(text).toContain(failure);
 		expect(stripOutputNotice(text, result.details?.meta)).toContain(failure);
+		const persistedMeta = JSON.parse(JSON.stringify(result.details?.meta));
+		expect(formatOutputNotice(persistedMeta)).toBe(formatOutputNotice(result.details?.meta));
+		expect(stripOutputNotice(text, persistedMeta)).toBe(stripOutputNotice(text, result.details?.meta));
 	});
 
 	test("failure notice clamp cannot be steered by a spoofed failure line in output", async () => {
@@ -508,5 +515,73 @@ describe("inline-result backstop (Finding 12)", () => {
 		const text = inlineText(result);
 		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(cap);
 		expect(text).toContain("Artifact storage failed:");
+	});
+
+	test("tiny positive caps clamp failure bodies even when the metadata notice is empty", async () => {
+		const saved: Array<{ content: string; toolType: string }> = [];
+		const cap = 0.08 * 1024;
+		const failure = "Bash output artifact save failed: disk full";
+		const body = `${"x".repeat(200)}\n\n${failure}`;
+		const tool = wrapToolWithMetaNotice(
+			makeTool("mytool", {
+				content: [{ type: "text", text: body }],
+				details: {
+					meta: {
+						shaping: {
+							kind: "spotlight",
+							artifactId: "existing-shaped",
+							tokensBefore: 10,
+							tokensAfter: 10,
+							capturedTokensBefore: 10,
+							totalLines: 3,
+							keptLines: 3,
+							omittedRanges: [],
+						},
+						truncation: {
+							direction: "tail",
+							truncatedBy: "bytes",
+							noticeOwner: "body",
+							totalLines: 3,
+							totalBytes: Buffer.byteLength(body),
+							outputLines: 3,
+							outputBytes: Buffer.byteLength(body),
+							artifactFailureDiagnostic: "failed: disk full",
+							artifactFailureNoticeOwner: "body",
+							artifactFailureNoticeText: failure,
+						},
+					},
+				},
+			}),
+		);
+		const ctx = makeContext(Settings.isolated({ "tools.maxInlineResultBytes": 0.08 }), saved);
+		const result = await tool.execute("c-tiny-cap-empty-notice", {}, undefined, undefined, ctx);
+		const text = inlineText(result);
+		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(cap);
+		expect(text).toContain(failure);
+		expect(formatOutputNotice(result.details?.meta)).toBe("");
+		expect(stripOutputNotice(text, result.details?.meta)).toBe(text);
+	});
+
+	test("clipping a no-text metadata notice keeps a serializable round-trip override", async () => {
+		const saved: Array<{ content: string; toolType: string }> = [];
+		const cap = 0.08 * 1024;
+		const diagnostics = Array.from({ length: 4 }, (_, i) => `diag${i} ${"d".repeat(200)}`);
+		const imageData =
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+		const tool = wrapToolWithMetaNotice(
+			makeTool("mytool", {
+				content: [{ type: "image", data: imageData, mimeType: "image/png" }],
+				details: { meta: { diagnostics: { summary: "4 diagnostics", messages: diagnostics } } },
+			}),
+		);
+		const ctx = makeContext(Settings.isolated({ "tools.maxInlineResultBytes": 0.08 }), saved);
+		const result = await tool.execute("c-no-text-clipped", {}, undefined, undefined, ctx);
+		const text = inlineText(result);
+		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(cap);
+		expect(text.length).toBeGreaterThan(0);
+		expect(stripOutputNotice(text, result.details?.meta)).toBe("");
+		const persistedMeta = JSON.parse(JSON.stringify(result.details?.meta));
+		expect(formatOutputNotice(persistedMeta)).toBe(formatOutputNotice(result.details?.meta));
+		expect(stripOutputNotice(text, persistedMeta)).toBe("");
 	});
 });

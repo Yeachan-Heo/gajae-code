@@ -1751,6 +1751,8 @@ function b() {
 				const secondResult = await secondExecution;
 				const secondText = getTextOutput(secondResult);
 				expect(secondText).toContain("Bash output artifact save failed");
+				expect(secondText.match(/Bash output artifact (?:save|writer) failed/gu)).toHaveLength(1);
+				expect(secondText).not.toContain("Bash output artifact writer failed");
 				expect(secondText).not.toContain(`artifact://${firstArtifactId}`);
 				const successorInventoryAfter = await readSuccessorInventory();
 				expect(successorInventoryAfter).toEqual(successorInventoryBefore);

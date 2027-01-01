@@ -44081,7 +44081,17 @@ export class AgentSession {
 						}),
 					)
 					.get()
-			: outputMeta().truncationFromSummary(result, { direction: "tail" }).get();
+			: outputMeta()
+					.truncationFromSummary(result, {
+						direction: "tail",
+						...(result.artifactFailureDiagnostic !== undefined && result.artifactFailureNoticeText !== undefined
+							? {
+									artifactFailureNoticeOwner: "body" as const,
+									artifactFailureNoticeText: result.artifactFailureNoticeText,
+								}
+							: {}),
+					})
+					.get();
 		const bashMessage: BashExecutionMessage = {
 			role: "bashExecution",
 			command,
