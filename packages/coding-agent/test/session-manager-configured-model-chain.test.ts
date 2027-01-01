@@ -634,7 +634,46 @@ describe("SessionManager configured model chain persistence", () => {
 		60_000,
 	);
 
-	it("retires an equal-list saved override after a base default-only stage and an interrupted legacy role write", async () => {
+	it("preserves an unchanged ordered role override after a completed base-format role cycle", async () => {
+		const root = makeTempDir();
+		const session = SessionManager.create(root, path.join(root, "sessions"));
+		const imageSelector = "anthropic/claude-opus-5-6";
+		const orderedImageChain = [`${imageSelector}:high`, "openai/gpt-4o"];
+		const profileState = {
+			version: 1 as const,
+			preset: "session-a",
+			sessionScoped: true,
+			presetRoles: { defaultSelector: "anthropic/claude-sonnet-4-5", modelRoles: {}, agentModelOverrides: {} },
+			roleOverrides: { modelRoles: { image: orderedImageChain }, agentModelOverrides: {} },
+		};
+		try {
+			session.appendMessage({ role: "user", content: "before selection", timestamp: Date.now() });
+			session.appendSessionModelProfileState(profileState);
+			await session.ensureOnDisk();
+			await session.flush();
+			// Base-format completed role cycle: the staged profile state repeats the
+			// already-configured role override unchanged, followed by the role cycle's
+			// thinking, default model_change and role model_change entries.
+			session.appendConfiguredModelChain({
+				role: "default",
+				entries: orderedImageChain,
+				origin: "profile-activation",
+				identity: "session-a",
+				explicitHead: true,
+				cleared: false,
+				sessionModelProfileState: profileState,
+			});
+			session.appendThinkingLevelChange("high");
+			session.appendModelChange(imageSelector, "default");
+			session.appendModelChange(imageSelector, "image");
+			const context = session.buildSessionContext();
+			expect(context.sessionModelProfileState?.roleOverrides.modelRoles.image).toEqual(orderedImageChain);
+		} finally {
+			await session.close();
+		}
+	});
+
+	it("preserves an unchanged override when ambiguous base-format role-cycle evidence matches", async () => {
 		const root = makeTempDir();
 		const session = SessionManager.create(root, path.join(root, "sessions"));
 		const imageSelector = "anthropic/claude-opus-5-6";
@@ -650,8 +689,10 @@ describe("SessionManager configured model chain persistence", () => {
 			session.appendSessionModelProfileState(profileState);
 			await session.ensureOnDisk();
 			await session.flush();
-			// Base-version default-only profile staging: state-bearing chain without
-			// role-cycle provenance, followed by default and interrupted role writes.
+			// Ambiguous predecessor-format write: a default-only profile stage followed
+			// by an interrupted legacy role write is indistinguishable from a completed
+			// role cycle when the staged chain, override and both model changes match.
+			// Replay preserves the override rather than losing its selection evidence.
 			session.appendConfiguredModelChain({
 				role: "default",
 				entries: [imageSelector],
@@ -666,7 +707,7 @@ describe("SessionManager configured model chain persistence", () => {
 			// Interrupted base setModel(model, role): role model_change without its role chain.
 			session.appendModelChange(imageSelector, "image");
 			const context = session.buildSessionContext();
-			expect(context.sessionModelProfileState?.roleOverrides.modelRoles.image).toBeUndefined();
+			expect(context.sessionModelProfileState?.roleOverrides.modelRoles.image).toBe(imageSelector);
 		} finally {
 			await session.close();
 		}

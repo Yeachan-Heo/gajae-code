@@ -4104,7 +4104,6 @@ function projectSessionContext(
 		baseRoleSelection?: {
 			entries: readonly string[];
 			state: ps.SessionModelProfileState;
-			previousState: ps.SessionModelProfileState | undefined;
 		};
 	};
 	const reconcileModelChangeRoleOverride = (
@@ -4121,9 +4120,12 @@ function projectSessionContext(
 		// payload lives in the preceding configured default chain and the role model_change
 		// is appended in the same atomic group. Head-native writes correlate that pair by id;
 		// completed predecessor-format role cycles are matched by their exact staged chain and
-		// saved role override. An unpaired legacy model_change (for example a base setModel
-		// write interrupted before its model_selection chain) must retire the saved override
-		// even when its model occurs in a saved ordered selector list.
+		// saved role override, including cycles that restaged an unchanged override. A base
+		// default-only profile stage followed by an interrupted legacy role write with the
+		// same matching selector/model evidence is indistinguishable from such a completed
+		// cycle; replay resolves that ambiguity in favor of preserving the saved role
+		// override. An unpaired legacy model_change without that matching evidence retires
+		// the saved override even when its model occurs in a saved ordered selector list.
 		if (
 			pairedRoleSelection &&
 			model &&
@@ -4140,11 +4142,10 @@ function projectSessionContext(
 		model: string | undefined,
 	): boolean => {
 		const staged = pending.baseRoleSelection;
-		if (!staged || !model || !staged.previousState) return false;
+		if (!staged || !model) return false;
 		const stagedEntries = normalizeModelSelectorValue(staged.entries);
 		if (stagedEntries.length === 0) return false;
 		const overrides = staged.state.roleOverrides;
-		const previousOverrides = staged.previousState.roleOverrides;
 		const candidates: Array<{
 			path: "modelRoles" | "agentModelOverrides";
 			value: ModelSelectorValue;
@@ -4158,13 +4159,15 @@ function projectSessionContext(
 		if (candidates.length === 0) return false;
 		return candidates.every(
 			candidate =>
+				// A predecessor-format role cycle can stage the role's current selector chain
+				// unchanged (cycleRoleModels passes the existing chain back to
+				// setDefaultModelSelection), so no role-state delta is required. Matching the
+				// staged chain to the saved override and to both model_change entries is the
+				// available legacy evidence; a base default-only stage followed by an
+				// interrupted role write can produce the same shape, and preserving the saved
+				// override avoids losing its ordered selectors or thinking suffix.
 				util.isDeepStrictEqual(normalizeModelSelectorValue(candidate.value), stagedEntries) &&
-				selectorMatchesModelChange(candidate.value, model) &&
-				// Base-format default-only profile staging also wrote state-bearing chains
-				// without role-cycle provenance. Selector/model equality alone is ambiguous;
-				// require the chain to have introduced or changed the role override relative
-				// to the prior persisted session state.
-				!util.isDeepStrictEqual(previousOverrides[candidate.path][role], candidate.value),
+				selectorMatchesModelChange(candidate.value, model),
 		);
 	};
 
@@ -4254,7 +4257,6 @@ function projectSessionContext(
 			const selectionThinkingLevel = configuredModelChainSelectionThinkingLevel(entry);
 			if (selectionThinkingLevel !== undefined) thinkingLevel = selectionThinkingLevel ?? "off";
 			const configuredChain = normalizeConfiguredModelChainEntry(entry);
-			const previousSessionModelProfileState = sessionModelProfileState;
 			if (configuredChain?.cleared) {
 				delete configuredModelChains[configuredChain.role];
 			} else if (configuredChain) {
@@ -4281,7 +4283,6 @@ function projectSessionContext(
 									baseRoleSelection: {
 										entries: configuredChain.entries,
 										state: validated,
-										previousState: previousSessionModelProfileState,
 									},
 								};
 						}
