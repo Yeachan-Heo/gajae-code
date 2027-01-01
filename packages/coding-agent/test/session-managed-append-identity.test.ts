@@ -3,6 +3,8 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
+import { Effort, type Model } from "@gajae-code/ai";
+import { AsyncJobManager } from "../src/async/job-manager";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import { AgentSession } from "../src/session/agent-session";
@@ -18,6 +20,19 @@ import { SessionHeldError } from "../src/session/session-owner-holder";
 import { beginSessionTitleGeneration, isSessionTitleGenerationCurrent } from "../src/utils/session-title-generation";
 
 const roots: string[] = [];
+const executorModel: Model = {
+	id: "executor",
+	name: "Executor",
+	api: "anthropic-messages",
+	provider: "test-provider",
+	baseUrl: "https://example.invalid",
+	reasoning: true,
+	thinking: { mode: "effort", minLevel: Effort.Low, maxLevel: Effort.High },
+	input: ["text"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 8192,
+	maxTokens: 2048,
+};
 afterEach(async () => {
 	vi.restoreAllMocks();
 	for (const root of roots.splice(0)) await fs.rm(root, { recursive: true, force: true });
@@ -565,6 +580,47 @@ it("detaches a rejected successor after close while restoring the predecessor's 
 		await session.dispose();
 		expect(registrations.get(manager)?.[1]).toHaveBeenCalledTimes(1);
 	} finally {
+		await session.dispose();
+		auth.close();
+	}
+});
+
+it("restores predecessor model overrides when bounded cold-fork rekey is rejected", async () => {
+	const root = await makeRoot();
+	const manager = SessionManager.create(root, SessionManager.managedDestination(root, path.join(root, "agent")));
+	const jobs = new AsyncJobManager({ onJobComplete: () => {} });
+	const auth = await AuthStorage.create(path.join(root, "auth.db"));
+	const modelRegistry = new ModelRegistry(auth, path.join(root, "models.yml"));
+	vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([executorModel]);
+	const session = new AgentSession({
+		agent: new Agent({
+			getApiKey: () => "key",
+			initialState: { model: executorModel, systemPrompt: ["Test"], tools: [] },
+		}),
+		sessionManager: manager,
+		settings: Settings.isolated({ "compaction.enabled": false }),
+		modelRegistry,
+		ownedAsyncJobManager: jobs,
+		disposeAsyncJobManager: false,
+	});
+	try {
+		manager.appendMessage({ role: "user", content: "original", timestamp: 1 });
+		await manager.ensureOnDisk();
+		expect(AsyncJobManager.registerForEndpoint(manager.getSessionId(), jobs)).toBe(true);
+		await session.setSessionAgentModelSelection("executor", executorModel);
+		expect(session.hasSessionAgentModelOverride("executor")).toBe(true);
+		expect(session.getAgentModelOverrides().executor).toBe("test-provider/executor");
+		const stats = manager.getSessionMemoryStats();
+		vi.spyOn(manager, "getSessionMemoryStats").mockReturnValue({ ...stats, coldRetirementActive: true });
+		vi.spyOn(AsyncJobManager, "rekeyForEndpoint").mockReturnValue(false);
+
+		await expect(session.fork()).rejects.toThrow("Session identity transition rejected");
+
+		expect(session.sessionManager).toBe(manager);
+		expect(session.hasSessionAgentModelOverride("executor")).toBe(true);
+		expect(session.getAgentModelOverrides().executor).toBe("test-provider/executor");
+	} finally {
+		AsyncJobManager.unregisterForEndpoint(manager.getSessionId(), jobs);
 		await session.dispose();
 		auth.close();
 	}

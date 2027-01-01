@@ -421,6 +421,223 @@ describe("ssh remote output trust boundary", () => {
 		}
 	});
 
+	it("keeps the command result without allocating a fallback in a successor session", async () => {
+		let generation = 1;
+		const allocateOutputArtifact = vi.fn(async () => ({}));
+		const session = {
+			settings: Settings.isolated({ "tools.artifactHeadBytes": 0 }),
+			getSessionIdentityGeneration: () => generation,
+			allocateOutputArtifact,
+		} as unknown as ToolSession;
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async () => {
+			generation++;
+			return sshResult(overlongRemote("HEADMARKER", "TAILMARKER"), 0);
+		};
+		const result = await settle(tool(session).execute("fork", { host: "box", command: "cat", timeout: 1 }));
+		expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+		expect(textOf(result)).toContain("HEADMARKER");
+		expect(textOf(result)).toContain("TAILMARKER");
+		expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
+	});
+
+	function ownerBoundSession(
+		publishArtifact: (content: string, toolType: string) => Promise<string | undefined>,
+		options: {
+			allocateOutputArtifact: (toolType: string) => Promise<{ id?: string; path?: string }>;
+			settings?: Settings;
+		},
+	) {
+		let ownerToken = Symbol("ssh-owner");
+		let sessionFile = "/tmp/ssh-owner-1.session";
+		let sessionId = "ssh-owner-1";
+		let generation = 1;
+		const changeOwner = () => {
+			ownerToken = Symbol("ssh-owner-next");
+			sessionFile = "/tmp/ssh-owner-2.session";
+			sessionId = "ssh-owner-2";
+			generation += 1;
+		};
+		const session = {
+			settings: options.settings ?? Settings.isolated({ "tools.artifactHeadBytes": 0 }),
+			getArtifactOwnerToken: () => ownerToken,
+			getSessionFile: () => sessionFile,
+			getSessionId: () => sessionId,
+			getSessionIdentityGeneration: () => generation,
+			allocateOutputArtifact: options.allocateOutputArtifact,
+			captureArtifactPublication: () => publishArtifact,
+		} as unknown as ToolSession;
+		return { session, changeOwner };
+	}
+
+	it("ssh execute uses the lifecycle publisher without a preallocated path after an executor owner change", async () => {
+		const remote = overlongRemote("HEADMARKER", "TAILMARKER");
+		const published: Array<{ content: string; toolType: string }> = [];
+		const publishArtifact = vi.fn(async (content: string, toolType: string) => {
+			published.push({ content, toolType });
+			return "ssh-published";
+		});
+		const allocateOutputArtifact = vi.fn(async () => ({
+			id: "ssh-preallocated",
+			path: "/tmp/ssh-preallocated.log",
+		}));
+		const { session, changeOwner } = ownerBoundSession(publishArtifact, { allocateOutputArtifact });
+		let executions = 0;
+		let publishStatus: string | undefined;
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async (_host, _command, options) => {
+			executions += 1;
+			expect(options?.artifactPath).toBeUndefined();
+			expect(options?.artifactId).toBeUndefined();
+			expect(options?.artifactPublisher).toBeDefined();
+			changeOwner();
+			const outcome = await options?.artifactPublisher?.(remote, {
+				totalBytes: Buffer.byteLength(remote, "utf-8"),
+				omittedBytes: 0,
+			});
+			publishStatus = outcome?.status;
+			return sshResult(remote, 0);
+		};
+		const result = await settle(
+			tool(session).execute("ssh-owner-executor", { host: "box", command: "cat", timeout: 1 }),
+		);
+		expect(executions).toBe(1);
+		expect(allocateOutputArtifact).not.toHaveBeenCalled();
+		expect(published).toEqual([]);
+		expect(publishStatus).toBe("failed");
+		expect(textOf(result)).toBe(referenceFrame(remote));
+		expect(textOf(result)).not.toContain("artifact://");
+		expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
+	});
+
+	it("ssh execute publishes an explicit SDK full-output fallback through the lifecycle publisher", async () => {
+		const remote = overlongRemote("HEADMARKER", "TAILMARKER");
+		const published: Array<{ content: string; toolType: string }> = [];
+		const publishArtifact = vi.fn(async (content: string, toolType: string) => {
+			published.push({ content, toolType });
+			return "ssh-full";
+		});
+		const allocateOutputArtifact = vi.fn(async () => ({
+			id: "ssh-path",
+			path: "/tmp/ssh-path.log",
+		}));
+		const { session } = ownerBoundSession(publishArtifact, { allocateOutputArtifact });
+		let executions = 0;
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async (_host, _command, options) => {
+			executions += 1;
+			expect(options?.artifactPath).toBeUndefined();
+			expect(options?.artifactId).toBeUndefined();
+			expect(options?.artifactPublisher).toBeDefined();
+			return sshResult(remote, 0);
+		};
+		const writes: string[] = [];
+		const write = vi.spyOn(Bun, "write").mockImplementation(async (_path, data) => {
+			writes.push(String(data));
+			return writes[writes.length - 1]?.length ?? 0;
+		});
+		try {
+			const result = await settle(
+				tool(session).execute("ssh-sdk-fallback", { host: "box", command: "cat", timeout: 1 }),
+			);
+			expect(executions).toBe(1);
+			expect(allocateOutputArtifact).not.toHaveBeenCalled();
+			expect(writes).toEqual([]);
+			expect(published).toEqual([{ content: remote, toolType: "ssh" }]);
+			expect(result.details?.meta?.truncation?.artifactId).toBe("ssh-full");
+			expect(textOf(result)).toContain("TAILMARKER");
+			expect(textOf(result)).not.toContain("HEADMARKER");
+		} finally {
+			write.mockRestore();
+		}
+	});
+
+	it("ssh execute withholds a publication reference after the owner changes before final delivery", async () => {
+		const remote = overlongRemote("HEADMARKER", "TAILMARKER");
+		const published: Array<{ content: string; toolType: string }> = [];
+		const publishArtifact = vi.fn(async (content: string, toolType: string) => {
+			published.push({ content, toolType });
+			return "ssh-streamed";
+		});
+		const allocateOutputArtifact = vi.fn(async () => ({
+			id: "ssh-path",
+			path: "/tmp/ssh-path.log",
+		}));
+		const { session, changeOwner } = ownerBoundSession(publishArtifact, { allocateOutputArtifact });
+		let executions = 0;
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async (_host, _command, options) => {
+			executions += 1;
+			const publishedResult = await options?.artifactPublisher?.(remote, {
+				totalBytes: Buffer.byteLength(remote, "utf-8"),
+				omittedBytes: 0,
+			});
+			changeOwner();
+			return {
+				...sshResult(remote, 0),
+				artifactId: publishedResult?.status === "published" ? publishedResult.artifactId : undefined,
+				artifactTruncatedBytes: 4096,
+			};
+		};
+		const result = await settle(
+			tool(session).execute("ssh-owner-delivery", { host: "box", command: "cat", timeout: 1 }),
+		);
+		expect(executions).toBe(1);
+		expect(published).toEqual([{ content: remote, toolType: "ssh" }]);
+		const text = textOf(result);
+		expect(text).toBe(referenceFrame(remote));
+		expect(text).not.toContain("artifact://");
+		expect(text).not.toContain("ssh-streamed");
+		const truncation = result.details?.meta?.truncation;
+		expect(truncation?.artifactId).toBeUndefined();
+		expect(truncation?.artifactTruncatedBytes).toBe(4096);
+	});
+
+	for (const outcome of [
+		{ name: "nonzero exit", exitCode: 7, cancelled: false },
+		{ name: "cancellation", exitCode: undefined, cancelled: true },
+	]) {
+		it(`ssh execute preserves ${outcome.name} without a stale publication reference after an owner change`, async () => {
+			const remote = overlongRemote("HEADMARKER", "TAILMARKER");
+			const publishArtifact = vi.fn(async () => "ssh-streamed");
+			const allocateOutputArtifact = vi.fn(async () => ({
+				id: "ssh-path",
+				path: "/tmp/ssh-path.log",
+			}));
+			const { session, changeOwner } = ownerBoundSession(publishArtifact, { allocateOutputArtifact });
+			let executions = 0;
+			ensureHostInfoImpl = async () => linuxHostInfo();
+			executeSSHImpl = async (_host, _command, options) => {
+				executions += 1;
+				const publishedResult = await options?.artifactPublisher?.(remote, {
+					totalBytes: Buffer.byteLength(remote, "utf-8"),
+					omittedBytes: 0,
+				});
+				changeOwner();
+				return {
+					...sshResult(remote, outcome.exitCode, outcome.cancelled),
+					artifactId: publishedResult?.status === "published" ? publishedResult.artifactId : undefined,
+				};
+			};
+			const error = await settle(
+				tool(session).execute(`ssh-owner-${outcome.name}`, { host: "box", command: "cat", timeout: 1 }),
+			).then(
+				() => {
+					throw new Error("expected ToolError");
+				},
+				(error: unknown) => error,
+			);
+			expect(error).toBeInstanceOf(ToolError);
+			expect(executions).toBe(1);
+			expect(publishArtifact).toHaveBeenCalledTimes(1);
+			const message = error instanceof Error ? error.message : String(error);
+			expect(message).toContain(referenceFrame(remote));
+			expect(message).not.toContain("artifact://");
+			expect(message).not.toContain("ssh-streamed");
+			if (outcome.exitCode !== undefined) expect(message).toContain("Command exited with code 7");
+		});
+	}
+
 	it("ssh execute publishes raw output for pathless session artifacts before the generic backstop", async () => {
 		const remote = overlongRemote("HEADMARKER", "TAILMARKER");
 		const published: Array<{ content: string; toolType: string }> = [];

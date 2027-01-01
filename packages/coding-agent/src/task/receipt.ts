@@ -186,6 +186,22 @@ function buildSafeSynopsis(
 	return `Task ${status}; output artifact unavailable.`;
 }
 
+export function buildPortableTaskPreview(receipt: TaskResultReceipt): string {
+	const persistence = receipt.persistence;
+	const recoveryRef = persistence?.outcome === "recovery_available" ? persistence.recoveryRef : undefined;
+	if (recoveryRef) {
+		const generatedRecovery = `Task ${receipt.status}; changes were not persisted to the owner worktree. Recovery patch: ${recoveryRef.uri} (${recoveryRef.sizeBytes} bytes).`;
+		if (receipt.preview === generatedRecovery) {
+			return `Task ${receipt.status}; changes were not persisted to the owner worktree. Recovery patch stored in the previous session (${recoveryRef.sizeBytes} bytes).`;
+		}
+	}
+	const outputRef = receipt.outputRef;
+	if (!outputRef) return receipt.preview;
+	const generated = `Task ${receipt.status}; output stored in ${outputRef.uri} (${outputRef.lineCount} lines, ${outputRef.sizeBytes} bytes).`;
+	if (receipt.preview !== generated) return receipt.preview;
+	return `Task ${receipt.status}; output stored in the previous session (${outputRef.lineCount} lines, ${outputRef.sizeBytes} bytes).`;
+}
+
 function getStatus(raw: SingleResult): TaskResultReceipt["status"] {
 	if (raw.paused) return "paused";
 	if (raw.aborted) return "aborted";

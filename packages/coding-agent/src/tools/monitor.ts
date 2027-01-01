@@ -20,6 +20,7 @@ import {
 	settleOwnedCompletionRegistration,
 } from "../session/terminal-abort";
 import { escapeXmlAttribute } from "../utils/xml-escape";
+import { captureToolArtifactOwner } from "./artifact-owner";
 import { BashTool } from "./bash";
 import type { ToolSession } from "./index";
 import { assertMonitorMutationAllowed } from "./monitor-mutation";
@@ -163,11 +164,13 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 			throw new ToolError("Async execution is disabled; the monitor tool is unavailable in this session.");
 		}
 
+		const assertOwner = captureToolArtifactOwner(this.session, { allowRelocation: true });
 		await assertMonitorMutationAllowed({
 			cwd: this.session.cwd,
 			sessionId: this.session.getSessionId?.() ?? undefined,
 			command: params.command,
 		});
+		assertOwner();
 
 		const persistent = params.persistent ?? false;
 
@@ -175,18 +178,28 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 		const ownerId = this.session.getAgentId?.() ?? undefined;
 		const ownerFilter = ownerId ? { ownerId } : undefined;
 		// Endpoint scope for owned-registration lookups: concurrent sessions reuse
-		// manager-local job ids (review thread P2).
-		const endpointId = this.session.getAsyncEndpointId?.() ?? this.session.getSessionId?.() ?? "local";
+		// manager-local job ids (review thread P2). Resolve it on each lookup: a
+		// provider-keyed cwd move relocates the owned manager and its registrations
+		// after the monitor starts, so the start-time key would miss both output and
+		// exit envelopes.
+		const currentEndpointId = () =>
+			AsyncJobManager.endpointIdOf(manager) ??
+			this.session.getAsyncEndpointId?.() ??
+			this.session.getSessionId?.() ??
+			"local";
 		// The logical session this monitor reports to. A session switch adopts the successor's id (or, for a copied
 		// session, only its transcript) before it cancels the predecessor's jobs, and bumps the identity generation;
-		// a cwd move relocates the transcript of the same session and keeps both. When the identity differs from the
-		// origin at exit, the monitor does not take over the job's completion: the ordinary async-result stays and is
-		// routed by the session as before. After the monitor took it over, an identity change abandons the exit report.
+		// a cwd move relocates the transcript of the same session and keeps both. A cold fork replaces the manager
+		// and its artifact owner token. When the identity differs from the origin at exit, the monitor does not take
+		// over the job's completion: the ordinary async-result stays and is routed by the session as before. After the
+		// monitor took it over, an identity change abandons the exit report.
 		const originSessionId = this.session.getSessionId?.() ?? null;
 		const originIdentityGeneration = this.session.getSessionIdentityGeneration?.() ?? null;
+		const originArtifactOwnerToken = this.session.getArtifactOwnerToken?.();
 		const sessionIdentityUnchanged = () =>
 			(this.session.getSessionId?.() ?? null) === originSessionId &&
-			(this.session.getSessionIdentityGeneration?.() ?? null) === originIdentityGeneration;
+			(this.session.getSessionIdentityGeneration?.() ?? null) === originIdentityGeneration &&
+			this.session.getArtifactOwnerToken?.() === originArtifactOwnerToken;
 		const getSessionNotificationSender = () => this.session[sendMonitorNotification];
 		const getNotificationSender = () => getSessionNotificationSender() ?? this.session.sendCustomMessage;
 		const bash = new BashTool(this.session);
@@ -376,7 +389,7 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 			// endpoint-less fallback scan could attach a foreign session's
 			// registration (review thread P2).
 			const registration =
-				generation && !exited ? lookupOwnedRegistration(jobId, generation, endpointId) : undefined;
+				generation && !exited ? lookupOwnedRegistration(jobId, generation, currentEndpointId()) : undefined;
 			let ownedCompletion = exit === "wake" ? exitEnvelope : undefined;
 			if (registration) {
 				ownedCompletion = {
@@ -589,7 +602,7 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 					if (completionAcknowledged && persistent) {
 						const generation = manager.getJob(currentJobId)?.generation;
 						const registration = generation
-							? lookupOwnedRegistration(currentJobId, generation, endpointId)
+							? lookupOwnedRegistration(currentJobId, generation, currentEndpointId())
 							: undefined;
 						if (registration) {
 							if (getSessionNotificationSender()) retainOwnedRegistrationForMonitorNotification(registration);
