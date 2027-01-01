@@ -6,6 +6,7 @@ import type { AgentToolResult } from "@gajae-code/agent-core";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import type { ClientBridge } from "@gajae-code/coding-agent/session/client-bridge";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
+import { wrapToolWithMetaNotice } from "@gajae-code/coding-agent/tools/output-meta";
 import type { ReadToolDetails } from "@gajae-code/coding-agent/tools/read";
 import { ReadTool } from "@gajae-code/coding-agent/tools/read";
 
@@ -252,6 +253,7 @@ describe("read tool multi-range selector", () => {
 			expect(text).not.toMatch(/^\d+[a-z]{2}\|Z/m);
 			expect(result.details?.meta?.limits?.columnTruncated?.maxColumn).toBe(768);
 			expect(result.details?.spillEligible).toBe(false);
+			expect(text).toContain("omitted leading bytes of source line 2");
 			expect(text).toContain(":2-2 to continue");
 			expect(text).not.toContain(":2-2:raw to continue");
 			const partialMeta = result.details?.meta?.truncation;
@@ -282,7 +284,7 @@ describe("read tool multi-range selector", () => {
 		const omitted = /omitted source lines (\d+)-(\d+)/.exec(text);
 		expect(omitted).not.toBeNull();
 		expect(Number(omitted![1])).toBeLessThanOrEqual(Number(omitted![2]));
-		expect(text).toContain(`omitted source lines ${omitted![1]}-${omitted![2]} and trailing bytes of line 10`);
+		expect(text).toContain(`omitted source lines ${omitted![1]}-${omitted![2]} and leading bytes of line 10`);
 		expect(text).toContain(`${filePath}:${omitted![1]}-${omitted![2]} to continue`);
 		expect(text).toContain(`re-read ${filePath}:10-10 for line 10`);
 		const meta = result.details?.meta?.truncation;
@@ -450,6 +452,21 @@ describe("read tool multi-range selector", () => {
 			expect(metas[0]?.totalBytes).toBe(metas[1]?.totalBytes);
 			expect(metas[0]?.totalBytes).toBeGreaterThan(Buffer.byteLength(lines.slice(4, 304).join("\n"), "utf-8"));
 		}
+	});
+
+	it("does not duplicate multi-range cap notices through output metadata wrapping", async () => {
+		const filePath = path.join(tmpDir, "wrapped-cap.txt");
+		const lines = Array.from({ length: 6000 }, (_, index) => `line ${index + 1}`);
+		await fs.writeFile(filePath, lines.join("\n"));
+		const tool = wrapToolWithMetaNotice(new ReadTool(createSession(tmpDir)));
+		const result = await tool.execute("wrapped-cap", {
+			path: `${filePath}:1-4000,5000-5001`,
+			truncation: "head",
+		});
+		const text = textOutput(result);
+		expect(text.match(/\[Range 1-4000 capped:/g)?.length).toBe(1);
+		expect(text).not.toContain("[Showing 3002 of 4002 lines]");
+		expect(result.details?.meta?.truncation?.noticeOwner).toBe("body");
 	});
 
 	it("applies the same directional windows to archive multi-range reads", async () => {

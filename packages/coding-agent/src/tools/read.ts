@@ -508,14 +508,14 @@ function formatMultiRangeCapNotice(
 		formatMultiRangeSelector(readPath, start, end, raw, selectorBeforeQueryFragment);
 	if (omitted && partial) {
 		const line = partial.line;
-		return `[Range ${record.rangeStart}-${record.rangeEnd} capped: omitted source lines ${omittedStart}-${omittedEnd} and trailing bytes of line ${line}; line ${line} shows ${formatBytes(partial.bytes)} of ${formatBytes(partial.sourceBytes)}; read ${selector(omittedStart, omittedEnd)} to continue; re-read ${selector(line, line)} for line ${line}]`;
+		return `[Range ${record.rangeStart}-${record.rangeEnd} capped: omitted source lines ${omittedStart}-${omittedEnd} and leading bytes of line ${line}; line ${line} shows ${formatBytes(partial.bytes)} of ${formatBytes(partial.sourceBytes)}; read ${selector(omittedStart, omittedEnd)} to continue; re-read ${selector(line, line)} for line ${line}]`;
 	}
 	if (omitted) {
 		return `[Range ${record.rangeStart}-${record.rangeEnd} capped: omitted source lines ${omittedStart}-${omittedEnd}; read ${selector(omittedStart, omittedEnd)} to continue]`;
 	}
 	if (partial) {
 		const line = partial.line;
-		return `[Range ${record.rangeStart}-${record.rangeEnd} capped: omitted trailing bytes of source line ${line}; line ${line} shows ${formatBytes(partial.bytes)} of ${formatBytes(partial.sourceBytes)}; re-read ${selector(line, line)} to continue]`;
+		return `[Range ${record.rangeStart}-${record.rangeEnd} capped: omitted leading bytes of source line ${line}; line ${line} shows ${formatBytes(partial.bytes)} of ${formatBytes(partial.sourceBytes)}; re-read ${selector(line, line)} to continue]`;
 	}
 	return `[Range ${record.rangeStart}-${record.rangeEnd} capped; read ${selector(record.rangeStart, record.rangeEnd)} to continue]`;
 }
@@ -578,6 +578,7 @@ class MultiRangeCapTracker {
 		return {
 			direction,
 			truncatedBy,
+			noticeOwner: "body",
 			totalLines,
 			totalBytes,
 			outputLines,
@@ -4224,7 +4225,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				raw,
 				wrapUntrusted,
 				truncationDirection: direction,
-				selectorBeforeQueryFragment: true,
+				selectorBeforeQueryFragment: scheme !== "embedded",
 			});
 		}
 

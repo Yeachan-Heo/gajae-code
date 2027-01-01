@@ -493,6 +493,37 @@ describe("read raw line ranges", () => {
 		}
 	});
 
+	it("keeps embedded URL multi-range continuation selectors trailing after a query", async () => {
+		const source = Array.from({ length: 102 }, (_, index) => `line ${index + 1} ${"x".repeat(1000)}`).join("\n");
+		const router = InternalUrlRouter.instance();
+		const previousEmbeddedHandler = router.getHandler("embedded");
+		router.register({
+			scheme: "embedded",
+			immutable: true,
+			resolve: async url => ({ url: url.href, content: source, contentType: "text/plain" }),
+		});
+		try {
+			const tool = new ReadTool(createSession(tmpDir));
+			const result = await tool.execute("embedded-query", {
+				path: "embedded://gjc/probe?x=1:1-100,102-102",
+				truncation: "head",
+			});
+			const text = textOf(result);
+			const omitted = /omitted source lines (\d+)-(\d+)/.exec(text);
+			expect(omitted).not.toBeNull();
+			const [, start, end] = omitted!;
+			expect(text).toContain(`embedded://gjc/probe?x=1:${start}-${end} to continue`);
+			const follow = await tool.execute("embedded-query-follow", {
+				path: `embedded://gjc/probe?x=1:${start}-${end}`,
+				truncation: "head",
+			});
+			expect(textOf(follow)).toContain(`line ${start} `);
+		} finally {
+			if (previousEmbeddedHandler) router.register(previousEmbeddedHandler);
+			else router.unregister("embedded");
+		}
+	});
+
 	it("keeps URL multi-range continuation selectors replayable when the final URL has a query", async () => {
 		const baseUrl = "https://8.8.8.8/read-raw-range-redirect-cap";
 		const finalUrl = `${baseUrl}?page=2`;
