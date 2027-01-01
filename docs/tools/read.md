@@ -285,7 +285,7 @@ Notes: ...
 - Bare archive members use `DEFAULT_MAX_LINES = 3000` and `DEFAULT_MAX_BYTES = 50 KiB`; converted documents, notebooks, URLs, and directories default to head.
 - Non-raw explicit line ranges add `1` leading and `3` trailing context lines on the constrained sides (`RANGE_LEADING_CONTEXT_LINES` / `RANGE_TRAILING_CONTEXT_LINES`). Bounded raw ranges (`:A-B:raw`, `:raw:A-B`, `:A+C:raw`) add no context and honor the explicit end exactly; plain `:raw` and open-ended `:A-:raw` keep their existing behavior.
 - File streaming chunk size: `8 * 1024` bytes (`READ_CHUNK_SIZE`).
-- Local streamed byte budget for non-bounded-raw line reads: `max(DEFAULT_MAX_BYTES, maxLinesToCollect * 512)`. Bounded raw local reads use `max(2 MiB, tools.readArtifactSpillThreshold * 1024)` instead (see Notes).
+- Local streamed byte budget for non-raw line reads: `max(DEFAULT_MAX_BYTES, maxLinesToCollect * 512)`. All local raw reads (bounded, plain, or open-ended) use `max(2 MiB, tools.readArtifactSpillThreshold * 1024)` instead (see Notes).
 - Structural summaries only run when file size `<= 2 MiB` and line count `<= 20_000`.
 - Image input max: `20 MiB`.
 - Directory tree caps for local directories: depth `2`, per-directory children `12`.
@@ -321,7 +321,7 @@ Notes: ...
 
 ## Notes
 - `readSchema` examples include `https://example.com:L1-L40`, but URL selector parsing in `packages/coding-agent/src/tools/fetch.ts` does not accept `L` prefixes.
-- Raw reads omit line anchors to preserve verbatim content. Bounded raw ranges (`:A-B:raw`, `:raw:A-B`, `:A+C:raw`) use the explicit end exactly and add no leading/trailing context or continuation footer (genuine byte/line caps still add a cap notice); this applies across local files, ACP buffers, archives, converted documents, notebooks, internal URLs, and web URLs, including multi-range selectors. Plain `:raw` and open-ended `:A-:raw` keep existing behavior.
+- Raw reads omit line anchors to preserve verbatim content. Bounded raw ranges (`:A-B:raw`, `:raw:A-B`, `:A+C:raw`) use the explicit end exactly and add no leading/trailing context or continuation footer (genuine byte/line caps still add a cap notice); this applies across local files, ACP buffers, archives, converted documents, notebooks, internal URLs, and web URLs, including multi-range selectors. Plain `:raw` and open-ended file-like/internal `:A-:raw` keep existing behavior; web URL selectors use `:N:raw` / `:raw` and do not accept open-ended `A-` ranges.
 - Lines are LF-delimited and preserve CR bytes verbatim from CRLF input; bounded raw ranges follow the same line splitting as other reads.
 - Bounded raw single-range caps depend on the read route: local files, ACP buffers, and converted-document/notebook explicit selector reads use `max(2 MiB, tools.readArtifactSpillThreshold * 1024)`; archive members, internal URLs (except `skill://` and `embedded://` reads, which intentionally bypass result limits), and URL selector reads use the default in-memory 3000-line / 50 KiB budget. Multi-range blocks use the per-block caps described under Limits.
 - `splitPathAndSel()` intentionally treats unknown trailing `:...` as part of the path so `archive.zip:inner/file` and `db.sqlite:table:key` still work.

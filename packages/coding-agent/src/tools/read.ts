@@ -1870,7 +1870,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					? limit!
 					: Number.MAX_SAFE_INTEGER;
 		const budgetBytes = receipt ? this.#receiptKib() * 1024 : (options.resultByteCeiling ?? DEFAULT_MAX_BYTES);
-		const relativeWindow = ignoreResultLimits
+		let relativeWindow = ignoreResultLimits
 			? fullReadWindow(rangeText, rangeLines.length, Buffer.byteLength(rangeText, "utf-8"))
 			: selectReadWindow(
 					receipt ? text : rangeText,
@@ -1879,6 +1879,44 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					budgetLines,
 					budgetBytes,
 				);
+		if (
+			!receipt &&
+			!ignoreResultLimits &&
+			direction !== "head" &&
+			windowSegments(relativeWindow).length === 0 &&
+			rangeLines.length > 0
+		) {
+			const useTail = direction === "last" || relativeWindow.kind === "tail-only";
+			const lineIndex = useTail ? rangeLines.length - 1 : 0;
+			const targetLine = rangeLines[lineIndex] ?? "";
+			const targetLineBytes = Buffer.byteLength(targetLine, "utf-8");
+			const snippet = useTail
+				? truncateTailBytes(targetLine, budgetBytes)
+				: truncateHeadBytes(targetLine, budgetBytes);
+			if (snippet.text.length > 0) {
+				const totalBytes = Buffer.byteLength(rangeText, "utf-8");
+				const partialSegment: ReadSegment = {
+					kind: "partial-line",
+					content: snippet.text,
+					lines: 1,
+					bytes: snippet.bytes,
+					origin: { startLine: lineIndex + 1, endLine: lineIndex + 1 },
+					sourceLineBytes: targetLineBytes,
+					lastLinePartial: true,
+				};
+				const fallback: ReadWindow = {
+					kind: useTail ? "tail-only" : "head-only",
+					...(useTail ? { tail: partialSegment } : { head: partialSegment }),
+					overlap: "disjoint",
+					elidedLines: Math.max(0, rangeLines.length - 1),
+					elidedBytes: Math.max(0, totalBytes - snippet.bytes),
+					totalLines: rangeLines.length,
+					totalBytes,
+				};
+				Object.defineProperty(fallback, "truncatedBy", { value: "bytes", enumerable: false });
+				relativeWindow = fallback;
+			}
+		}
 		// A directional head window cannot render anything when its first source line
 		// exceeds the byte budget. Fall back to the historical head truncator so ACP
 		// still emits the same UTF-8 preview and metadata as the pre-direction code.
@@ -2132,6 +2170,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						bytes: number;
 						firstLineExceedsLimit: boolean;
 						lastLineExceedsLimit: boolean;
+						lastLinePartial: boolean;
+						partialLine?: { line: number; bytes: number; sourceBytes: number };
 						windowKind: "head-only" | "tail-only";
 				  }
 				| undefined;
@@ -2148,15 +2188,23 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					snippet.text.length > 0
 						? formatTextWithMode(snippet.text, lineNumber, shouldAddLineNumbers)
 						: `[Line ${lineNumber} is ${formatBytes(targetBytes)}, exceeds ${formatBytes(blockMaxBytes)} limit. Unable to display a valid UTF-8 snippet.]`;
+				const partialLine =
+					useTail && snippet.text.length > 0
+						? { line: lineNumber, bytes: snippet.bytes, sourceBytes: targetBytes }
+						: undefined;
 				oversizedSnippet = {
 					text,
 					excerpt: snippet.text,
 					bytes: snippet.text.length > 0 ? snippet.bytes : 0,
-					firstLineExceedsLimit: lineIndex === 0 && targetBytes > blockMaxBytes,
-					lastLineExceedsLimit: lineIndex === blockLines.length - 1 && targetBytes > blockMaxBytes,
+					firstLineExceedsLimit: !useTail && lineIndex === 0 && targetBytes > blockMaxBytes,
+					lastLineExceedsLimit:
+						useTail && lineIndex === blockLines.length - 1 && targetBytes > blockMaxBytes,
+					lastLinePartial: partialLine !== undefined,
+					partialLine,
 					windowKind: useTail ? "tail-only" : "head-only",
 				};
 			}
+			hasPartialSegment ||= oversizedSnippet !== undefined && oversizedSnippet.excerpt.length > 0;
 			let blockOutput = oversizedSnippet ? oversizedSnippet.text : rendered.text;
 			const isBlockTruncated = window.kind !== "full" || oversizedSnippet !== undefined;
 			const bound = range.endLine !== undefined ? `${range.startLine}-${range.endLine}` : `${range.startLine}`;
@@ -2190,7 +2238,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 								bytes: rendered.partialTail.bytes,
 								sourceBytes: rendered.partialTail.sourceLineBytes,
 							}
-						: undefined,
+						: oversizedSnippet?.partialLine,
 				})}`;
 			}
 			if (isBlockTruncated && !firstTruncation) {
@@ -2207,6 +2255,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 							truncatedBy: "bytes",
 							outputLines: oversizedSnippet.excerpt.length > 0 ? 1 : 0,
 							outputBytes: oversizedSnippet.bytes,
+							lastLinePartial: oversizedSnippet.lastLinePartial,
 							firstLineExceedsLimit: oversizedSnippet.firstLineExceedsLimit,
 							...(oversizedSnippet.lastLineExceedsLimit ? { lastLineExceedsLimit: true } : {}),
 						}

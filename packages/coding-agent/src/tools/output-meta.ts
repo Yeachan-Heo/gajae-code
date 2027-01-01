@@ -1382,15 +1382,23 @@ function inlineExcerpt(
 	// The read tool produces nextOffset for pagination, which must survive the backstop.
 	const isToolOwnedWindow = priorTruncation?.nextOffset !== undefined;
 	const rangeBaseProp = priorTruncation?.rangeBase ? { rangeBase: priorTruncation.rangeBase } : {};
-	const preservedShownRange =
-		(isToolOwnedWindow || priorTruncation?.rangeBase === "window") && priorTruncation?.shownRange !== undefined
-			? priorTruncation.shownRange
-			: undefined;
+	const priorStart =
+		priorTruncation?.shownRange?.start ??
+		priorTruncation?.tailRange?.start ??
+		priorTruncation?.headRange?.start;
+	const priorEnd =
+		priorTruncation?.shownRange?.end ??
+		priorTruncation?.tailRange?.end ??
+		priorTruncation?.headRange?.end;
 	// Preserve prior totals when they exist (either from spill or tool-owned window).
 	// The backstop's truncated view has reduced totalLines/totalBytes that don't reflect
 	// the original full output or window.
 	const realTotalLines = priorTruncation?.totalLines ?? truncated.totalLines;
 	const realTotalBytes = priorTruncation?.totalBytes ?? truncated.totalBytes;
+	const tailShownRange =
+		priorEnd !== undefined
+			? { start: Math.max(priorStart ?? 1, priorEnd - outputLines + 1), end: priorEnd }
+			: { start: realTotalLines - outputLines + 1, end: realTotalLines };
 	const elidedLines = Math.max(0, realTotalLines - outputLines);
 	const elidedBytes = Math.max(0, realTotalBytes - outputBytes);
 
@@ -1434,7 +1442,7 @@ function inlineExcerpt(
 					outputBytes,
 					maxBytes: maxInlineBytes,
 					...rangeBaseProp,
-					shownRange: preservedShownRange ?? { start: realTotalLines - outputLines + 1, end: realTotalLines },
+					shownRange: tailShownRange,
 					artifactId,
 					...nextOffsetProp,
 					...artifactFailureNoticeOwnerProp,

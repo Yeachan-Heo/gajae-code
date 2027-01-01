@@ -292,6 +292,12 @@ describe("read raw line ranges", () => {
 				expect(localSnippetText).toContain("line 3");
 				expect(localSnippetText).toContain("[Raw read capped at");
 				expect(localSnippet.details?.truncation?.truncated).toBe(true);
+				if (truncation === "last") {
+					expect(localSnippetText).toMatch(/partial line 1 shows .* of 58\.6KB/);
+					expect(localSnippet.details?.truncation?.lastLinePartial).toBe(true);
+				} else {
+					expect(localSnippet.details?.truncation?.firstLineExceedsLimit).toBe(true);
+				}
 
 				const documentSnippet = await tool.execute("huge-first-document-multi-direction-raw", {
 					path: `${pdf}:1-1,3-3:raw`,
@@ -301,6 +307,15 @@ describe("read raw line ranges", () => {
 				expect(documentSnippetText).toContain("h".repeat(100));
 				expect(documentSnippetText).toContain("line 3");
 				expect(documentSnippetText).toContain("[Raw read capped at");
+				expect(documentSnippet.details?.spillEligible).toBe(false);
+				if (truncation === "last") {
+					expect(documentSnippet.details?.truncation?.firstLineExceedsLimit).toBe(false);
+					expect(documentSnippet.details?.truncation?.lastLineExceedsLimit).toBe(true);
+					expect(documentSnippet.details?.truncation?.lastLinePartial).toBe(true);
+				} else {
+					expect(documentSnippet.details?.truncation?.firstLineExceedsLimit).toBe(true);
+					expect(documentSnippet.details?.truncation?.lastLineExceedsLimit).toBeFalsy();
+				}
 			}
 
 			const archive = path.join(tmpDir, "huge-line.tar.gz");
@@ -315,6 +330,53 @@ describe("read raw line ranges", () => {
 			expect(textOf(archiveHuge)).toContain("h".repeat(100));
 			expect(archiveHuge.details?.meta?.truncation?.totalLines).toBe(1);
 			expect(textOf(archiveHuge)).toContain("selected 1-line range");
+			const archiveLast = await wrapped.execute("archive-huge-last-raw", {
+				path: `${archive}:docs/huge.txt:2-2:raw`,
+				truncation: "last",
+			});
+			expect(textOf(archiveLast).length).toBeGreaterThan(1000);
+			expect(textOf(archiveLast)).toContain("Showing last");
+			expect(archiveLast.details?.truncation?.lastLinePartial).toBe(true);
+			expect(archiveLast.details?.meta?.truncation?.partialLine?.line).toBe(2);
+		} finally {
+			convertFileSpy.mockRestore();
+			convertBufferSpy.mockRestore();
+		}
+	});
+
+	it("handles oversized single lines on both-mode in-memory bounded raw reads", async () => {
+		const hugeLine = "L".repeat(2_200_000);
+		const file = path.join(tmpDir, "huge-single.txt");
+		await fsp.writeFile(file, hugeLine);
+		const bridgeSession = createSession(tmpDir);
+		bridgeSession.getClientBridge = () => ({
+			capabilities: { readTextFile: true },
+			readTextFile: async () => hugeLine,
+		});
+		const bridge = await new ReadTool(bridgeSession).execute("huge-single-bridge", {
+			path: `${file}:1-1:raw`,
+			truncation: "both",
+		});
+		expect(textOf(bridge).length).toBeGreaterThan(1000);
+		expect(bridge.details?.truncation?.truncated).toBe(true);
+		expect(formatOutputNotice(bridge.details?.meta)).toContain("2.0MB limit");
+
+		const pdf = path.join(tmpDir, "huge-single.pdf");
+		await fsp.writeFile(pdf, "placeholder");
+		const convertFileSpy = vi
+			.spyOn(markit, "convertFileWithMarkit")
+			.mockResolvedValue({ ok: true, content: hugeLine });
+		const convertBufferSpy = vi
+			.spyOn(markit, "convertBufferWithMarkit")
+			.mockResolvedValue({ ok: true, content: hugeLine });
+		try {
+			const document = await new ReadTool(createSession(tmpDir)).execute("huge-single-document", {
+				path: `${pdf}:1-1:raw`,
+				truncation: "both",
+			});
+			expect(textOf(document).length).toBeGreaterThan(1000);
+			expect(document.details?.truncation?.truncated).toBe(true);
+			expect(formatOutputNotice(document.details?.meta)).toContain("2.0MB limit");
 		} finally {
 			convertFileSpy.mockRestore();
 			convertBufferSpy.mockRestore();
@@ -782,7 +844,17 @@ describe("read raw line ranges", () => {
 			);
 			const tailMeta = tailCapped.details?.meta?.truncation;
 			expect(tailMeta?.rangeBase).toBe("window");
-			expect(tailMeta?.shownRange).toEqual(originalTailMeta?.shownRange);
+			expect(tailMeta?.outputLines).toBeLessThan(originalTailMeta?.outputLines ?? Infinity);
+			expect(tailMeta?.shownRange?.end).toBe(originalTailMeta?.shownRange?.end);
+			expect(tailMeta?.shownRange?.start).toBe(
+				Math.max(
+					originalTailMeta?.shownRange?.start ?? 1,
+					(originalTailMeta?.shownRange?.end ?? 0) - (tailMeta?.outputLines ?? 0) + 1,
+				),
+			);
+			expect(textOf(tailCapped)).toContain(
+				`Showing lines ${tailMeta?.shownRange?.start}-${tailMeta?.shownRange?.end}`,
+			);
 			expect(textOf(tailCapped)).toContain("of the selected 100-line range");
 
 			for (const [pathValue, expectedBody] of [
@@ -844,6 +916,11 @@ describe("read raw line ranges", () => {
 				path: "www.example.com/watch?to=http://foo",
 				raw: true,
 			});
+			for (const line of [7, 443]) {
+				const expected = { path: "www.example.com", raw: true, offset: line };
+				expect(parseReadUrlTarget(`www.example.com:${line}:raw`)).toEqual(expected);
+				expect(parseReadUrlTarget(`www.example.com:raw:${line}`)).toEqual(expected);
+			}
 		} finally {
 			pageSpy.mockRestore();
 		}
