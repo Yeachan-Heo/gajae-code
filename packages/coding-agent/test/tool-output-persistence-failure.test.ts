@@ -266,7 +266,11 @@ for (const saved of [true, false]) {
 								noticeOwner: "body",
 								...(saved
 									? { artifactId: "42" }
-									: { artifactFailureNoticeOwner: "body", artifactFailureDiagnostic: "failed: disk full" }),
+									: {
+											artifactFailureNoticeOwner: "body",
+											artifactFailureNoticeText: notice,
+											artifactFailureDiagnostic: "failed: disk full",
+										}),
 							},
 						},
 					},

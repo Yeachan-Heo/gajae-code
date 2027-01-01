@@ -501,7 +501,12 @@ export class SshTool implements AgentTool<typeof sshSchema, SSHToolDetails> {
 					: deliveredResult;
 			resultBuilder.truncationFromSummary(metadataSummary, {
 				direction: "tail",
-				...(storedFailure ? { artifactFailureNoticeOwner: "body" as const } : {}),
+				...(storedFailure
+					? {
+							artifactFailureNoticeOwner: "body" as const,
+							artifactFailureNoticeText: `SSH output artifact storage failed: ${storedFailure}`,
+						}
+					: {}),
 			});
 		}
 

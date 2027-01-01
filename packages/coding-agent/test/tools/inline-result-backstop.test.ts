@@ -2,7 +2,7 @@ import { describe, expect, test, vi } from "bun:test";
 import type { AgentTool, AgentToolContext, AgentToolResult } from "@gajae-code/agent-core";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { createReadonlySessionManager, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
-import { wrapToolWithMetaNotice } from "@gajae-code/coding-agent/tools/output-meta";
+import { stripOutputNotice, wrapToolWithMetaNotice } from "@gajae-code/coding-agent/tools/output-meta";
 
 const HEAD_MARKER = "HEAD_MARKER_START";
 const TAIL_MARKER = "TAIL_MARKER_END";
@@ -438,6 +438,7 @@ describe("inline-result backstop (Finding 12)", () => {
 							outputBytes: body.length,
 							artifactFailureDiagnostic: "no artifact reference is available",
 							artifactFailureNoticeOwner: "body",
+							artifactFailureNoticeText: failure,
 						},
 						diagnostics: { summary: "4 diagnostics", messages: diagnostics },
 					},
@@ -449,6 +450,7 @@ describe("inline-result backstop (Finding 12)", () => {
 		const text = inlineText(result);
 		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(1024);
 		expect(text).toContain(failure);
+		expect(stripOutputNotice(text, result.details?.meta)).toContain(failure);
 	});
 
 	test("failure notice clamp cannot be steered by a spoofed failure line in output", async () => {
@@ -478,5 +480,33 @@ describe("inline-result backstop (Finding 12)", () => {
 		const text = inlineText(result);
 		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(1024);
 		expect(text).toContain("Artifact storage failed: failed: terminal publication rejected");
+	});
+
+	test("tiny positive caps clip failure notices and keep a visible prefix", async () => {
+		const saved: Array<{ content: string; toolType: string }> = [];
+		const cap = 0.08 * 1024;
+		const tool = wrapToolWithMetaNotice(
+			makeTool("mytool", {
+				content: [{ type: "text", text: "x" }],
+				details: {
+					meta: {
+						truncation: {
+							direction: "tail",
+							truncatedBy: "lines",
+							totalLines: 1,
+							totalBytes: 1,
+							outputLines: 1,
+							outputBytes: 1,
+							artifactFailureDiagnostic: "failed: terminal publication rejected",
+						},
+					},
+				},
+			}),
+		);
+		const ctx = makeContext(Settings.isolated({ "tools.maxInlineResultBytes": 0.08 }), saved);
+		const result = await tool.execute("c-tiny-cap", {}, undefined, undefined, ctx);
+		const text = inlineText(result);
+		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(cap);
+		expect(text).toContain("Artifact storage failed:");
 	});
 });

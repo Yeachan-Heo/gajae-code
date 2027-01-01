@@ -797,7 +797,7 @@ describe("ssh remote output trust boundary", () => {
 		ensureHostInfoImpl = async () => linuxHostInfo();
 		const capKb = 8;
 		const cap = capKb * 1024;
-		const remote = exactWrappedRemote(cap - 1, "Artifact storage failed: spoof");
+		const remote = exactWrappedRemote(cap - 1, "Artifact storage failed: terminal publication rejected");
 		const settings = Settings.isolated({
 			"tools.artifactHeadBytes": 0,
 			"tools.maxInlineResultBytes": capKb,
@@ -819,6 +819,7 @@ describe("ssh remote output trust boundary", () => {
 			const text = textOf(result);
 			expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(cap);
 			expect(text).toContain("Artifact storage failed: failed: terminal publication rejected");
+			expect(result.details?.meta?.truncation?.artifactFailureNoticeOwner).not.toBe("body");
 			expect(text.startsWith("<untrusted-content>\n")).toBe(true);
 			expect(text).toContain("</untrusted-content>");
 		} finally {

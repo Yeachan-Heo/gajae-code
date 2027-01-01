@@ -1111,7 +1111,7 @@ describe("Spotlight tool-result integration", () => {
 		const server = scoringServer();
 		const capKb = 8;
 		const cap = capKb * 1024;
-		const input = spotlightExactPayload(cap);
+		const input = spotlightExactPayload(cap - 200);
 		const manager = SessionManager.inMemory();
 		const publishArtifact = vi.fn(async () => {
 			throw new Error("/private/session artifact://bogus");
@@ -1144,6 +1144,9 @@ describe("Spotlight tool-result integration", () => {
 			expect(publishArtifact).toHaveBeenCalledTimes(1);
 			expect(save).not.toHaveBeenCalled();
 			expect(result.details?.meta?.truncation?.outputBytes).toBeLessThanOrEqual(cap);
+			expect(result.details?.meta?.truncation?.totalBytes).toBeGreaterThan(
+				result.details?.meta?.truncation?.outputBytes ?? 0,
+			);
 		} finally {
 			save.mockRestore();
 			capture.mockRestore();
