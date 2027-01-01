@@ -21,7 +21,7 @@ class RenameTrackingStorage extends MemorySessionStorage {
 }
 
 class AsyncRenameEpermStorage extends MemorySessionStorage {
-	mode: "recover" | "rollback-failure" | undefined;
+	mode: "recover" | "rollback-failure" | "restore-previous" | undefined;
 
 	// The rewrite publishes inside a non-yielding fence, so replacement goes
 	// through `renameSync`. Intercepting the async `rename` here would never fire.
@@ -30,6 +30,9 @@ class AsyncRenameEpermStorage extends MemorySessionStorage {
 			if (this.mode === "recover") {
 				this.mode = undefined;
 				throw new FsCodeError("EPERM", "initial replacement rejected");
+			}
+			if (this.mode === "restore-previous") {
+				throw new FsCodeError("EPERM", "replacement rejected");
 			}
 			if (!this.existsSync(target)) throw new Error("replacement retry rejected");
 			throw new FsCodeError("EPERM", "initial replacement rejected");
@@ -45,6 +48,22 @@ async function appendPersistedSession(storage: MemorySessionStorage): Promise<Se
 	const session = SessionManager.create("/cwd", "/sessions", storage);
 	session.appendMessage({ role: "user", content: "first", timestamp: 1 });
 	await session.ensureOnDisk();
+	return session;
+}
+
+async function appendProfileChainSession(storage: MemorySessionStorage): Promise<SessionManager> {
+	const session = SessionManager.create("/cwd", "/sessions", storage);
+	session.appendConfiguredModelChain({
+		role: "default",
+		entries: ["anthropic/claude-sonnet-4-5"],
+		origin: "profile-activation",
+		identity: "session-a",
+		explicitHead: true,
+		cleared: false,
+	});
+	session.appendMessage({ role: "user", content: "first", timestamp: 1 });
+	await session.ensureOnDisk();
+	await session.flush();
 	return session;
 }
 
@@ -79,6 +98,44 @@ describe("SessionManager append-only header patches", () => {
 
 		session.appendMessage({ role: "user", content: "after patch", timestamp: Date.now() });
 		await expect(session.flush()).resolves.toBeUndefined();
+	});
+});
+
+describe("SessionManager sync atomic clear rewrite EPERM restore", () => {
+	it("rolls back resident state when replacement restores the previous transcript", async () => {
+		const storage = new AsyncRenameEpermStorage();
+		const session = await appendProfileChainSession(storage);
+		const sessionFile = session.getSessionFile();
+		if (!sessionFile) throw new Error("Expected session file");
+		const beforeText = storage.readTextSync(sessionFile);
+		const beforeLeaf = session.getLeafId();
+		const beforeContext = session.buildSessionContext();
+		expect(beforeContext.configuredModelChains.default).toMatchObject({
+			identity: "session-a",
+			origin: "profile-activation",
+		});
+
+		storage.mode = "restore-previous";
+		expect(() => session.appendContextClearEntry()).toThrow();
+
+		expect(storage.readTextSync(sessionFile)).toBe(beforeText);
+		expect(session.getLeafId()).toBe(beforeLeaf);
+		const afterContext = session.buildSessionContext();
+		expect(afterContext.configuredModelChains.default).toEqual(beforeContext.configuredModelChains.default);
+		expect(afterContext.messages.length).toBe(beforeContext.messages.length);
+		expect(session.getBranch().some(entry => entry.type === "custom" && entry.customType === "context_clear")).toBe(
+			false,
+		);
+		expect(session.hasUncertainTranscriptWrite()).toBe(false);
+	});
+
+	it("keeps clear uncertainty when backup restoration itself fails", async () => {
+		const storage = new AsyncRenameEpermStorage();
+		const session = await appendProfileChainSession(storage);
+
+		storage.mode = "rollback-failure";
+		expect(() => session.appendContextClearEntry()).toThrow(/rollback from/);
+		expect(session.hasUncertainTranscriptWrite()).toBe(true);
 	});
 });
 

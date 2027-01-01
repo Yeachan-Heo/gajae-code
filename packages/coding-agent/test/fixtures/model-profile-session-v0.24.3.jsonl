@@ -1,0 +1,8 @@
+{"type":"session","version":5,"starredPatchVersion":1,"id":"01a2c79a-752a-7724-97c4-ba3b5d61569b","timestamp":"2026-12-30T15:38:38.250Z","cwd":"/tmp/gjc-v0243-TZ6mEy"}
+{"type":"model_change","id":"72507c2a","parentId":null,"timestamp":"2026-12-30T15:38:38.901Z","model":"anthropic/claude-sonnet-5"}
+{"type":"thinking_level_change","id":"1252abe4","parentId":"72507c2a","timestamp":"2026-12-30T15:38:38.903Z","thinkingLevel":"inherit","operatorIntent":false}
+{"type":"mcp_tool_selection","id":"4b9bbd76","parentId":"1252abe4","timestamp":"2026-12-30T15:38:38.920Z","selectedToolNames":[]}
+{"type":"discovered_builtin_tool_selection","id":"50c1ce4f","parentId":"4b9bbd76","timestamp":"2026-12-30T15:38:38.920Z","selectedToolNames":[]}
+{"type":"configured_model_chain","id":"c61bc852","parentId":"50c1ce4f","timestamp":"2026-12-30T15:38:39.671Z","role":"default","entries":["anthropic/claude-sonnet-4-6"],"origin":"profile-activation","identity":"session-b","explicitHead":true,"cleared":false}
+{"type":"model_change","id":"0afccea9","parentId":"c61bc852","timestamp":"2026-12-30T15:38:39.673Z","model":"anthropic/claude-sonnet-4-6","role":"temporary"}
+{"type":"model_change","id":"8f66e48c","parentId":"0afccea9","timestamp":"2026-12-30T15:38:39.850Z","model":"anthropic/claude-sonnet-4-6","role":"default"}

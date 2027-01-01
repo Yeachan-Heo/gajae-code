@@ -228,6 +228,8 @@ export interface ToolSession {
 	getSubsessions?: () => Omit<SubsessionService, "dispose"> | undefined;
 	/** Effective session-owned and inherited task role selectors. */
 	getAgentModelOverrides?: () => Record<string, ModelSelectorValue>;
+	/** Effective session role selector, including session-owned overlays. */
+	getEffectiveModelRole?: (role: string) => ModelSelectorValue | undefined;
 	/** Whether a role selector is explicitly owned by this session. */
 	hasSessionAgentModelOverride?: (role: string) => boolean;
 	/** Current working directory */

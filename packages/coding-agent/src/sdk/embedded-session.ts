@@ -1,6 +1,9 @@
 import * as path from "node:path";
 import { pathIdentityKey } from "@gajae-code/utils";
 import { releaseSettingsScope } from "../capability";
+import { applyModelProfileRuntimeBindings } from "../config/model-profile-activation";
+import { resolveModelProfileName } from "../config/model-profile-contract";
+import type { ModelProfileDefinition } from "../config/model-profiles";
 import { ModelRegistry } from "../config/model-registry";
 import { normalizeModelSelectorValue } from "../config/model-selector-value";
 import { Settings } from "../config/settings";
@@ -10,7 +13,7 @@ import { type InitializeExtensionsOptions, initializeExtensions } from "../modes
 import { AgentRegistry } from "../registry/agent-registry";
 import { type PrimaryControlSurface, setPrimaryControlSurface } from "../session/primary-control-surface";
 import { assertConfinementSupported } from "../session/session-confinement";
-import { SessionManager } from "../session/session-manager";
+import { type SessionContext, SessionManager } from "../session/session-manager";
 import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
 import { type SessionOwnershipMode, sessionOwnershipModeFor } from "../session/session-ownership-mode";
 import { confinedStoragePlacementRefusal } from "../tools/workspace-confine";
@@ -90,6 +93,25 @@ function assertSessionProject(cwd: string | undefined, expectedCwd: string): voi
 	// A linked project folder or macOS /var alias can give the same directory different spellings.
 	if (!cwd || pathIdentityKey(cwd) !== pathIdentityKey(expectedCwd))
 		throw new Error("Session project does not match catalog");
+}
+
+/**
+ * The legacy session profile identity `restorePersistedSessionModelProfile` will restore from a
+ * profile-activation default chain when the transcript has no session profile state and no global
+ * preset. Embedded discovery must include its role mappings before restore preflight runs.
+ */
+function legacyRestorableModelProfile(
+	registry: ModelRegistry,
+	settings: Settings,
+	context: SessionContext | undefined,
+): ModelProfileDefinition | undefined {
+	if (!context || context.sessionModelProfileState !== undefined) return undefined;
+	if (settings.get("session.resumeModelBehavior") === "useCurrentDefault") return undefined;
+	if (settings.get("modelProfile.default") !== undefined) return undefined;
+	const chain = context.configuredModelChains.default;
+	if (chain?.origin !== "profile-activation" || !chain.identity) return undefined;
+	const resolved = resolveModelProfileName(chain.identity, registry.getModelProfiles());
+	return registry.getModelProfile(resolved);
 }
 
 /** Admit either an explicit local writer or the canonical verified managed/shared-session writer. */
@@ -314,8 +336,7 @@ export async function createEmbeddedAgentSession(
 	};
 	try {
 		const authStorage = sessionOptions.authStorage;
-		let embeddedModelSelectors: string[] | undefined;
-		// Leave auth construction to the SDK factory when this is the root control owner.
+		// Leave auth construction and registry creation to the SDK factory when this is the root control owner.
 		if (authStorage) {
 			registry = new ModelRegistry(authStorage, path.join(sessionOptions.agentDir, "models.yml"), settings, {
 				agentDir: sessionOptions.agentDir,
@@ -323,16 +344,37 @@ export async function createEmbeddedAgentSession(
 			// Even offline discovery can refresh expired OAuth tokens. Load only static
 			// definitions until createAgentSession has established the credential scope.
 			await registry.refreshStatic();
-			const profile = registry.getModelProfiles().get(settings.get("modelProfile.default") ?? "");
-			// Online discovery belongs to the factory after it has replayed the session's pins.
-			embeddedModelSelectors = controlOnly
-				? []
-				: [
-						...Object.values(profile?.modelMapping ?? {}),
-						...Object.values(settings.get("modelRoles") ?? {}),
-						...Object.values(settings.get("task.agentModelOverrides") ?? {}),
-					].flatMap(normalizeModelSelectorValue);
 		}
+		const persistedContext = controlOnly ? undefined : manager.buildSessionContext();
+		const persistedProfileState = persistedContext?.sessionModelProfileState;
+		const persistedSelectors = [
+			...(persistedProfileState?.presetRoles?.defaultSelector !== undefined
+				? [persistedProfileState.presetRoles.defaultSelector]
+				: []),
+			...Object.values(persistedProfileState?.presetRoles?.modelRoles ?? {}),
+			...Object.values(persistedProfileState?.presetRoles?.agentModelOverrides ?? {}),
+			...Object.values(persistedProfileState?.roleOverrides.modelRoles ?? {}).filter(
+				(value): value is string | readonly string[] => value !== null,
+			),
+			...Object.values(persistedProfileState?.roleOverrides.agentModelOverrides ?? {}).filter(
+				(value): value is string | readonly string[] => value !== null,
+			),
+			...Object.values(persistedContext?.configuredModelChains ?? {}).flatMap(chain => chain.entries),
+		];
+		const profile = registry?.getModelProfiles().get(settings.get("modelProfile.default") ?? "");
+		const legacyProfile = registry ? legacyRestorableModelProfile(registry, settings, persistedContext) : undefined;
+		// Online discovery belongs to the factory after it has replayed the session's pins. The
+		// factory-owned registry needs the persisting transcript's role selectors too.
+		const embeddedModelSelectors = controlOnly
+			? []
+			: [
+					...Object.values(profile?.modelMapping ?? {}),
+					...Object.values(legacyProfile?.modelMapping ?? {}),
+					...Object.values(settings.get("modelRoles") ?? {}),
+					...Object.values(settings.get("task.agentModelOverrides") ?? {}),
+					...persistedSelectors,
+				].flatMap(normalizeModelSelectorValue);
+		const persistedSessionContext: SessionContext | undefined = persistedContext;
 		const factoryOptions: CreateAgentSessionOptions = {
 			...sessionOptions,
 			...(controlOnly
@@ -364,23 +406,13 @@ export async function createEmbeddedAgentSession(
 					}
 				: {}),
 			settings,
-			...(registry ? { modelRegistry: registry, embeddedModelSelectors } : {}),
+			...(registry ? { modelRegistry: registry } : {}),
+			embeddedModelSelectors,
 			agentRegistry: sessionOptions.agentRegistry ?? new AgentRegistry(),
 			sessionManager: manager,
 		};
 		// The factory reads the surface from the options object it is given.
 		if (primaryControlSurface) setPrimaryControlSurface(factoryOptions, primaryControlSurface);
-		// Mirror the factory's restore inputs before it runs: a reopened transcript with a saved
-		// default model/chain keeps it (and any persisted profile) unless resume asks for the current default.
-		const savedContext =
-			!controlOnly &&
-			settings.get("modelProfile.default") &&
-			settings.get("session.resumeModelBehavior") !== "useCurrentDefault"
-				? manager.buildSessionContext()
-				: undefined;
-		const restoresSavedDefault = Boolean(
-			savedContext?.configuredModelChains.default?.entries?.length || savedContext?.models.default,
-		);
 		// Explicit startup models and inherited profiles are factory decisions the global default must not replace.
 		const startupOwnsModel =
 			sessionOptions.model !== undefined ||
@@ -388,6 +420,26 @@ export async function createEmbeddedAgentSession(
 			sessionOptions.activeModelProfile !== undefined;
 		result = await startEmbeddedRoot(factoryOptions, createSession);
 		const created = result;
+		const staleProfileActivationRetired = created.session.wasStaleSessionProfileActivationRetired?.() === true;
+		const savedDefaultChain = persistedSessionContext?.configuredModelChains.default;
+		const savedProfileState = persistedSessionContext?.sessionModelProfileState;
+		const savedChainGlobalOwnedProfile =
+			savedDefaultChain?.origin === "profile-activation" &&
+			savedDefaultChain.identity !== undefined &&
+			savedProfileState?.sessionScoped !== true;
+		const savedChainLegacyGlobalProfile = savedChainGlobalOwnedProfile && savedProfileState === undefined;
+		// Mirror the factory's restore inputs: a reopened transcript with a saved
+		// default model/chain keeps it (and any persisted profile) unless resume asks for the current default.
+		const savedContext =
+			!controlOnly &&
+			settings.get("modelProfile.default") &&
+			settings.get("session.resumeModelBehavior") !== "useCurrentDefault"
+				? (persistedSessionContext ?? manager.buildSessionContext())
+				: undefined;
+		const restoresSavedDefault =
+			!staleProfileActivationRetired &&
+			!savedChainLegacyGlobalProfile &&
+			Boolean(savedContext?.configuredModelChains.default?.entries?.length || savedContext?.models.default);
 		let revisionIdentity = manager.getSessionIdentityGeneration();
 		let teardownStarted = false;
 		const ownsRevisionIdentity = () =>
@@ -407,13 +459,31 @@ export async function createEmbeddedAgentSession(
 		if (!controlOnly && sessionOptions.slashCommands === undefined)
 			created.session.setSlashCommands(await loadSessionSlashCommands(sessionOptions.cwd));
 		const defaultProfile = settings.get("modelProfile.default");
-		let pendingProfile = !controlOnly && !!defaultProfile && !restoresSavedDefault && !startupOwnsModel;
+		// A role-only session profile can restore without a saved default chain/model, so the
+		// saved-default guard alone must not let global activation replace the restored preset.
+		// An inherited global activation is not a restored session choice and stays replaceable.
+		const restoredSessionProfile = created.session.wasSessionProfileRestored?.() === true;
+		// A global-owned saved default chain keeps the saved default model, but its stale
+		// profile snapshot must not suppress resolving the current global profile's roles.
+		const retainedGlobalOwnedSavedDefault =
+			!staleProfileActivationRetired && savedChainGlobalOwnedProfile && restoresSavedDefault;
+		let pendingProfile =
+			!controlOnly && !!defaultProfile && !restoresSavedDefault && !startupOwnsModel && !restoredSessionProfile;
+		let pendingGlobalRuntimeBindings =
+			!controlOnly &&
+			!!defaultProfile &&
+			retainedGlobalOwnedSavedDefault &&
+			!startupOwnsModel &&
+			!restoredSessionProfile;
 		const applyDefaultProfile = async (): Promise<string | undefined> => {
 			if (!pendingProfile || !defaultProfile) return undefined;
 			pendingProfile = false;
 			const controls = createSdkPreferenceControls(created.session);
 			try {
-				const outcome = await controls.selectProfile({ name: defaultProfile, scope: "session" });
+				const outcome = await controls.selectProfile(
+					{ name: defaultProfile, scope: "session" },
+					{ recordSessionScoped: false },
+				);
 				if (!outcome.applied)
 					return `Could not apply the default model profile (${defaultProfile}). Choose a model in settings.`;
 			} catch (error) {
@@ -423,7 +493,32 @@ export async function createEmbeddedAgentSession(
 			}
 			return undefined;
 		};
-		const modelProfileWarning = branchPending ? undefined : await applyDefaultProfile();
+		const applyGlobalProfileRuntimeBindings = async (): Promise<string | undefined> => {
+			if (!pendingGlobalRuntimeBindings || !defaultProfile) return undefined;
+			pendingGlobalRuntimeBindings = false;
+			const session = created.session;
+			try {
+				await applyModelProfileRuntimeBindings(
+					{
+						session,
+						modelRegistry: session.modelRegistry,
+						settings,
+						profileName: defaultProfile,
+					},
+					() =>
+						!session.sessionLifecycle.disposed &&
+						!session.sessionLifecycle.transitioning &&
+						session.sessionManager === manager &&
+						manager.getSessionIdentityGeneration() === revisionIdentity,
+				);
+			} catch (error) {
+				return `Could not apply the default model profile (${defaultProfile}): ${String(error).slice(0, 300)}`;
+			}
+			return undefined;
+		};
+		const applyPendingProfile = async (): Promise<string | undefined> =>
+			(await applyDefaultProfile()) ?? (await applyGlobalProfileRuntimeBindings());
+		const modelProfileWarning = branchPending ? undefined : await applyPendingProfile();
 		let initializedRunner: CreateAgentSessionResult["session"]["extensionRunner"];
 		let initialization: Promise<void> | undefined;
 		let releasing: Promise<void> | undefined;
@@ -431,7 +526,7 @@ export async function createEmbeddedAgentSession(
 		// Extend the actual result so lazy factory resource getters retain their exact ownership.
 		return Object.assign(created, {
 			...(modelProfileWarning ? { modelProfileWarning } : {}),
-			...(branchPending && pendingProfile
+			...(branchPending && (pendingProfile || pendingGlobalRuntimeBindings)
 				? {
 						applyPublishedForkProfile: async (): Promise<string | undefined> => {
 							if (
@@ -440,7 +535,8 @@ export async function createEmbeddedAgentSession(
 								created.session.sessionLifecycle.transitioning
 							)
 								throw new SdkRevisionError("resource_gone");
-							return applyDefaultProfile();
+							const warning = await applyPendingProfile();
+							return warning;
 						},
 					}
 				: {}),

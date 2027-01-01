@@ -882,22 +882,34 @@ test("selecting a synthetic gajae-code profile remains session-scoped across con
 		await session.setDefaultModelProfileForControl("default-only-eco", { persistDefault: false });
 		expect(session.getActiveModelProfile()).toBe("default-only-eco");
 		expect(settings.get("task.agentModelOverrides")).toEqual({});
-		// The durable custom-eco default is still configured but no longer
-		// matches the session-only marker; a concrete pick supersedes it.
+		// A default-model pick on a session-only preset stays in that session: it
+		// must not clear the session preset or rewrite the durable global profile.
 		expect(settings.getGlobal("modelProfile.default")).toBe("custom-eco");
+		const globalRolesBeforeSelection = settings.getGlobal("modelRoles");
+		const globalDefaultBeforeSelection = settings.getGlobal("modelProfile.default");
 		await session.setDefaultModelSelection(initialModel, undefined);
-		expect(session.getActiveModelProfile()).toBeUndefined();
-		expect(settings.getGlobal("modelProfile.default")).toBeUndefined();
-		expect(settings.getGlobal("modelRoles")).toEqual({ default: "runtime-provider/initial-model:off" });
-		expect(settings.get("task.agentModelOverrides")).toEqual({ critic: "runtime-provider/reasoning-model" });
+		expect(session.getActiveModelProfile()).toBe("default-only-eco");
+		expect(settings.getGlobal("modelProfile.default")).toBe(globalDefaultBeforeSelection);
+		expect(settings.getGlobal("modelRoles")).toEqual(globalRolesBeforeSelection);
+		expect(session.getConfiguredModelChainState("default")?.entries[0]).toBe("runtime-provider/initial-model:off");
+		expect(settings.get("task.agentModelOverrides")).toEqual({});
 
-		// Restore the session-only baseline so the fresh-launch assertions below
-		// expect no persisted profile.
+		// A fresh successor applies the durable global profile because the
+		// session-only default pick never cleared it.
 		await session.setDefaultModelProfileForControl("custom-eco", { persistDefault: false });
 		expect(await session.newSession()).toBe(true);
-		expect(session.getActiveModelProfile()).toBeUndefined();
+		expect(session.getActiveModelProfile()).toBe("custom-eco");
+		expect(settings.getGlobal("modelProfile.default")).toBe("custom-eco");
+		expect(settings.get("task.agentModelOverrides")).toEqual({
+			executor: "runtime-provider/executor-model",
+			planner: "runtime-provider/planner-model",
+			critic: "runtime-provider/critic-model",
+			architect: "runtime-provider/architect-model",
+		});
+		// Remove the explicit durable default before the fresh-launch check below:
+		// a profile selected only through ACP must not become the global default.
+		settings.unset("modelProfile.default");
 		expect(settings.getGlobal("modelProfile.default")).toBeUndefined();
-		expect(settings.get("task.agentModelOverrides")).toEqual({ critic: "runtime-provider/reasoning-model" });
 	} finally {
 		await client.close();
 	}

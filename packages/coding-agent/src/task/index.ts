@@ -231,6 +231,20 @@ function captureTaskExecutionScope(session: ToolSession): {
 		);
 		snapshot.set("getAgentModelOverrides", () => copy);
 	}
+	if (session.getEffectiveModelRole) {
+		const readEffectiveRole = session.getEffectiveModelRole.bind(session);
+		const roles = new Set([
+			"default",
+			"executor",
+			"planner",
+			"critic",
+			"architect",
+			"image",
+			...Object.keys(session.settings.getModelRoles()),
+		]);
+		const effectiveRoles = new Map([...roles].map(role => [role, readEffectiveRole(role)] as const));
+		snapshot.set("getEffectiveModelRole", (role: string) => effectiveRoles.get(role));
+	}
 	if (session.hasSessionAgentModelOverride) {
 		const ownedRoles = new Set(
 			["executor", "planner", "critic", "architect"].filter(role => session.hasSessionAgentModelOverride?.(role)),
@@ -2276,12 +2290,15 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			effectiveChain.every((selector, index) => selector === profileChain[index])
 				? parentActiveModelProfile
 				: undefined;
+		const modelRoleSettings = session.getEffectiveModelRole
+			? { getModelRole: (role: string) => session.getEffectiveModelRole?.(role) }
+			: session.settings;
 		const modelOverride = resolveAgentModelPatterns({
 			// Standalone sessions may expose profile bindings only through their
 			// registry. A session reader, including an empty map, is authoritative.
 			settingsOverride: effectiveRoleBinding,
 			agentModel: effectiveAgent.model,
-			settings: session.settings,
+			settings: modelRoleSettings,
 			activeModelPattern: parentActiveModelPattern,
 			fallbackModelPattern: session.getModelString?.(),
 		});
