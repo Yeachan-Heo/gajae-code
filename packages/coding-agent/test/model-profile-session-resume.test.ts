@@ -4162,6 +4162,53 @@ describe("session-owned model profile state", () => {
 		}
 	});
 
+	it("preserves a first base-format staged session role cycle that bootstraps profile state on cold resume", async () => {
+		const selectedImage = "anthropic/claude-opus-5-6";
+		const settings = isolatedSettings();
+		settings.set("modelRoles", { image: "anthropic/claude-sonnet-4-5" });
+		const manager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "sessions"));
+		let file = "";
+		try {
+			manager.appendMessage({ role: "user", content: "before role selection", timestamp: Date.now() });
+			const profileState = {
+				version: 1 as const,
+				preset: "session-a",
+				sessionScoped: true,
+				presetRoles: { defaultSelector: "anthropic/claude-sonnet-4-5", modelRoles: {}, agentModelOverrides: {} },
+				roleOverrides: { modelRoles: { image: selectedImage }, agentModelOverrides: {} },
+			};
+			// Base producer completed its first role cycle by bootstrapping profile state on the
+			// legacy profile-activation chain, then appending default/role model_change entries.
+			manager.appendConfiguredModelChain({
+				role: "default",
+				entries: [selectedImage],
+				origin: "profile-activation",
+				identity: "session-a",
+				explicitHead: true,
+				cleared: false,
+				sessionModelProfileState: profileState,
+			});
+			manager.appendThinkingLevelChange(ThinkingLevel.Off);
+			manager.appendModelChange(selectedImage, "default");
+			manager.appendModelChange(selectedImage, "image");
+			await manager.ensureOnDisk();
+			await manager.flush();
+			file = manager.getSessionFile() ?? "";
+			expect(file).not.toBe("");
+		} finally {
+			await manager.close();
+		}
+		let resumed: AgentSession | undefined;
+		try {
+			resumed = await cold(settings, file, undefined, undefined, modelRegistry, { toolNames: ["read"] });
+			expect(resumed.getEffectiveModelRole("image")).toBe(selectedImage);
+			expect(resumed.resolveRoleModel("image")?.id).toBe("claude-opus-5-6");
+		} finally {
+			await resumed?.dispose();
+			await settings.close();
+		}
+	});
+
 	it("registers generate_image after restoring a session-only IMAGE role override without a global role", async () => {
 		const saved = await createSavedSession("session-a");
 		let resumed: AgentSession | undefined;

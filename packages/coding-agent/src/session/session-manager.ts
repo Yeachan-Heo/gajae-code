@@ -4297,11 +4297,11 @@ function projectSessionContext(
 		model: string | undefined,
 	): boolean => {
 		const staged = pending.baseRoleSelection;
-		if (!staged || !model || !staged.previousState) return false;
+		if (!staged || !model) return false;
 		const stagedEntries = normalizeModelSelectorValue(staged.entries);
 		if (stagedEntries.length === 0) return false;
 		const overrides = staged.state.roleOverrides;
-		const previousOverrides = staged.previousState.roleOverrides;
+		const previousOverrides = staged.previousState?.roleOverrides;
 		const candidates: Array<{
 			path: "modelRoles" | "agentModelOverrides";
 			value: ModelSelectorValue;
@@ -4319,10 +4319,12 @@ function projectSessionContext(
 				// without role-cycle provenance. Selector/model equality alone is ambiguous
 				// with an interrupted role write, so the chain must have introduced or changed
 				// the role override relative to the prior persisted session state. That state
-				// delta is the only independent durable evidence legacy records carry.
+				// delta is the only independent durable evidence legacy records carry. When a
+				// completed role cycle bootstraps the first profile state there is no prior
+				// persisted state, so its absent overrides count as empty and introduce this one.
 				util.isDeepStrictEqual(normalizeModelSelectorValue(candidate.value), stagedEntries) &&
 				selectorMatchesModelChange(candidate.value, model) &&
-				!util.isDeepStrictEqual(previousOverrides[candidate.path][role], candidate.value),
+				!util.isDeepStrictEqual(previousOverrides?.[candidate.path]?.[role], candidate.value),
 		);
 	};
 

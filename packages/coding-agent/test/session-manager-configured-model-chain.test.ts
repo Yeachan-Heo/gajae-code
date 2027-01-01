@@ -634,6 +634,40 @@ describe("SessionManager configured model chain persistence", () => {
 		60_000,
 	);
 
+	it("preserves a completed base-format staged role cycle that introduces the first session profile state", async () => {
+		const root = makeTempDir();
+		const session = SessionManager.create(root, path.join(root, "sessions"));
+		const imageSelector = "anthropic/claude-opus-5-6";
+		const profileState = {
+			version: 1 as const,
+			preset: "session-a",
+			sessionScoped: true,
+			presetRoles: { defaultSelector: "anthropic/claude-sonnet-4-5", modelRoles: {}, agentModelOverrides: {} },
+			roleOverrides: { modelRoles: { image: imageSelector }, agentModelOverrides: {} },
+		};
+		try {
+			session.appendMessage({ role: "user", content: "before selection", timestamp: Date.now() });
+			// No prior session profile state exists: the base-format role cycle bootstraps it
+			// through its state-bearing profile-activation chain and direct default/role pair.
+			session.appendConfiguredModelChain({
+				role: "default",
+				entries: [imageSelector],
+				origin: "profile-activation",
+				identity: "session-a",
+				explicitHead: true,
+				cleared: false,
+				sessionModelProfileState: profileState,
+			});
+			session.appendThinkingLevelChange("off");
+			session.appendModelChange(imageSelector, "default");
+			session.appendModelChange(imageSelector, "image");
+			const context = session.buildSessionContext();
+			expect(context.sessionModelProfileState?.roleOverrides.modelRoles.image).toBe(imageSelector);
+		} finally {
+			await session.close();
+		}
+	});
+
 	it("retires an ambiguous unchanged ordered role override after a base-format role cycle", async () => {
 		const root = makeTempDir();
 		const session = SessionManager.create(root, path.join(root, "sessions"));
