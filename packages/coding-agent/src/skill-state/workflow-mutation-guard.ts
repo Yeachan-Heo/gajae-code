@@ -3372,10 +3372,7 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 	}
 	code = collapsePythonReferenceParens(code.replace(/\\\r?\n/g, " "));
 
-	if (
-		/(?:^|[^\w])(?:setattr|__setattr__|__delattr__)\s*\(/.test(code) ||
-		/(?:^|[^\w])del\s+[^;\n]*(?:\.\s*(?:stdout|stderr|write)\b|\bsys\b)/.test(code)
-	) {
+	if (/(?:^|[^\w])(?:setattr|__setattr__|__delattr__)\s*\(/.test(code)) {
 		compromised = true;
 	}
 
@@ -3600,6 +3597,21 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 	const delattrStreamTarget = new RegExp(
 		`(?:^|[^\\w])delattr\\s*\\(\\s*(?:(?:${streamAliasSource})\\b|[A-Za-z_]\\w*\\s*\\.\\s*(?:stdout|stderr|write)\\b)`,
 	);
+	// A `del` statement only compromises stream provenance when a target root is a
+	// proven `sys` or stream alias. Deleting an unrelated object's `stdout` attribute
+	// (for example a `SimpleNamespace`) is ordinary in-memory work and must stay usable.
+	const deletionAliasRegex = new RegExp(`(?<![\\w$])(?:${streamAliasSource})(?![\\w$])`, "g");
+	for (const statement of code.matchAll(/(?:^|[^\w$])del\s+([^;\n]*)/g)) {
+		const targets = (statement[1] ?? "").replace(/(["'])[^"']*\1/g, " ");
+		for (const match of targets.matchAll(deletionAliasRegex)) {
+			let before = (match.index ?? 0) - 1;
+			while (before >= 0 && /\s/.test(targets[before] ?? "")) before -= 1;
+			if (before >= 0 && targets[before] === ".") continue;
+			compromised = true;
+			break;
+		}
+		if (compromised) break;
+	}
 	const streamObjectMutation = streamRoots
 		? new RegExp(
 				`(?<![\\w$])(?:${streamRoots})(?:\\s*\\.\\s*write(?![\\w$])|\\s*\\[\\s*["']write["']\\s*\\])${chain}${annotation}\\s*${assignment}`,
