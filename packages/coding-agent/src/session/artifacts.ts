@@ -21,7 +21,21 @@ import {
 } from "../sdk/session-readonly/inspection";
 import type { SessionStorageStat } from "../sdk/session-readonly/storage";
 import type { EvictedToolOutputHandle } from "../tools/output-meta";
-import { findArtifactFilename, observedArtifactId } from "./artifact-filename";
+import { artifactFileId, findArtifactFilename } from "./artifact-filename";
+import {
+	type ArtifactLookupAccess,
+	captureLookupRootStamp,
+	type LegacyArtifactBuildEntry,
+	type LegacyArtifactEntry,
+	LegacyArtifactMap,
+	type LookupClaimRead,
+	type LookupRootStamp,
+	MAX_ARTIFACT_CLAIM_BYTES,
+	type ParsedArtifactClaim,
+	parseArtifactClaimBytes,
+	resolveArtifactById,
+	sameLookupRootStamp,
+} from "./internal/artifact-lookup";
 import {
 	type ArtifactNamespaceBinding,
 	type ArtifactNamespaceManagerLease,
@@ -30,8 +44,14 @@ import {
 	checkLegacyArtifactWriterSync,
 	openArtifactNamespaceManagerLease,
 } from "./internal/artifact-namespace";
-import { openVerifiedArtifactById } from "./internal/artifact-reader";
 import {
+	bindArtifactRoot,
+	type ExplicitArtifactRead,
+	openVerifiedArtifact,
+	openVerifiedArtifactById,
+} from "./internal/artifact-reader";
+import {
+	assertManagedDirectoryRoot,
 	ensureManagedDirectory,
 	type ManagedDirectoryRoot,
 	ManagedSessionDescendantStore,
@@ -75,6 +95,20 @@ function assertNoPendingAttemptWrites(tree: NativeDirectoryTreeSnapshot): void {
 
 function isSafeFilename(filename: string): boolean {
 	return typeof filename === "string" && /^[a-zA-Z0-9_.-]+$/.test(filename);
+}
+
+const ARTIFACT_CLAIM_PREFIX = ".artifact-id-";
+const MAX_CLAIM_FILENAME_BYTES = 255;
+
+function claimFilenameTooLong(id: string): boolean {
+	return Buffer.byteLength(`${ARTIFACT_CLAIM_PREFIX}${id}`, "utf8") > MAX_CLAIM_FILENAME_BYTES;
+}
+
+function observedAllocationId(name: string): number | null {
+	const match = artifactFileId(name) ?? /^\.artifact-id-(\d+)$/.exec(name)?.[1];
+	if (!match) return -1;
+	const id = Number(match);
+	return Number.isSafeInteger(id) ? id : null;
 }
 
 // An ordinary directory can contain a link to an issued marker or payload.
@@ -160,7 +194,6 @@ function normalizeByteRange(size: number, range: ArtifactByteRange): { start: nu
 
 const ARTIFACT_STREAM_CHUNK_BYTES = 64 * 1024;
 const ARTIFACT_RANGE_READ_CHUNK_BYTES = 64 * 1024 * 1024;
-
 type AttemptStagingCleanupClassification = { kind: "authorized_quarantine" } | { kind: "failure"; error: unknown };
 
 function classifyAttemptStagingCleanupFailure(error: unknown): AttemptStagingCleanupClassification {
@@ -192,6 +225,13 @@ interface AttemptPublication {
 	identity: ManagedFileSnapshot["identity"];
 }
 
+interface StoreArtifactCapture {
+	store: ManagedSessionDescendantStore;
+	filename: string;
+	size: number;
+	expectedDescriptor: SessionStorageStat;
+}
+
 export interface ArtifactByteRange {
 	start?: number;
 	endExclusive?: number;
@@ -209,6 +249,8 @@ export interface ArtifactByteRange {
  */
 export class ArtifactManager {
 	#nextId = 0;
+	#allocationOutOfRange = false;
+	#outOfRangeNames: string[] = [];
 	readonly #dir: string;
 	readonly #store: ManagedSessionDescendantStore | undefined;
 	#namespaceReservation: ArtifactNamespaceManagerLease | undefined;
@@ -218,6 +260,11 @@ export class ArtifactManager {
 	#stagingReleased = false;
 	#dirCreated = false;
 	#scan: Promise<void> | undefined;
+	#legacyArtifacts: LegacyArtifactMap | undefined;
+	#lookupRootStamp: LookupRootStamp | undefined;
+	#ownRootStamp: LookupRootStamp | undefined;
+	#lookupExternalRootChange = false;
+	#lookupExternalRootChangeRevision = 0;
 	#initializedComplete = false;
 	readonly #attemptId: string | undefined;
 	readonly #allocatedIds = new Set<string>();
@@ -400,6 +447,29 @@ export class ArtifactManager {
 			await this.#refreshExistingIds();
 			this.#assertNamespace();
 		}
+		if (this.#allocationOutOfRange) {
+			if (this.#outOfRangeStillPresent()) throw new Error("artifact_id_out_of_range");
+			await this.#refreshExistingIds();
+			this.#assertNamespace();
+			if (this.#allocationOutOfRange) throw new Error("artifact_id_out_of_range");
+		}
+	}
+
+	#outOfRangeStillPresent(): boolean {
+		for (const name of this.#outOfRangeNames) {
+			try {
+				if (
+					fsSync.lstatSync(path.join(this.#dir, name), {
+						bigint: true,
+						throwIfNoEntry: false,
+					})
+				)
+					return true;
+			} catch {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	#refreshExistingIds(): Promise<void> {
@@ -419,7 +489,16 @@ export class ArtifactManager {
 		return `.artifact-id-${id}`;
 	}
 
+	#claimFilenameForToolType(id: number, toolType: string): string | undefined {
+		try {
+			return this.#filename(String(id), toolType);
+		} catch {
+			return undefined;
+		}
+	}
+
 	#takeCandidateBlock(count: number): number {
+		if (this.#allocationOutOfRange) throw new Error("artifact_id_out_of_range");
 		const start = this.#nextId;
 		const last = start + (count - 1);
 		if (start < 0 || !Number.isSafeInteger(last)) throw new Error("artifact_id_out_of_range");
@@ -428,7 +507,11 @@ export class ArtifactManager {
 		return start;
 	}
 
-	async #claimIdBlock(count: number, assertOwner?: () => void): Promise<number> {
+	async #claimIdBlock(
+		count: number,
+		contentFor?: (candidateId: number, offset: number) => string | undefined,
+		assertOwner?: () => void,
+	): Promise<number> {
 		if (this.#namespaceReservation) {
 			// One durable reservation replaces per-ID claims, rescans, and fallback retries.
 			assertOwner?.();
@@ -436,21 +519,31 @@ export class ArtifactManager {
 			assertOwner?.();
 			return reserved;
 		}
+		let conflicts = 0;
 		for (let attempt = 0; attempt < MAX_ID_CLAIM_ATTEMPTS; attempt++) {
 			const start = this.#takeCandidateBlock(count);
 			try {
 				// Claims are permanent, including a partial prefix on conflict or failure.
 				for (let offset = 0; offset < count; offset++) {
+					const candidateId = start + offset;
 					assertOwner?.();
-					await this.#publish("", this.#claimFilename(start + offset), assertOwner);
+					await this.#publish(
+						contentFor?.(candidateId, offset) ?? "",
+						this.#claimFilename(candidateId),
+						assertOwner,
+					);
 					assertOwner?.();
 					this.#assertNamespace();
 				}
 				return start;
 			} catch (error) {
 				if (!(error instanceof Error) || error.message !== "destination_conflict") throw error;
-				// A peer may have published many IDs since we last allocated.
-				if (attempt === 0 || attempt === MAX_ID_CLAIM_ATTEMPTS / 2) await this.#refreshExistingIds();
+				// Move past a small peer collision without listing; refresh only after
+				// sustained conflict shows the peer advanced far ahead.
+				if (++conflicts >= MAX_ID_CLAIM_ATTEMPTS / 4) {
+					conflicts = 0;
+					await this.#refreshExistingIds();
+				}
 			}
 		}
 		throw new Error("artifact_id_claim_limit_exceeded");
@@ -459,6 +552,12 @@ export class ArtifactManager {
 	#claimNextIdSync(): number {
 		if (!this.#initializedComplete)
 			throw new Error("ArtifactManager must be initialized before synchronous allocation");
+		if (this.#allocationOutOfRange) {
+			if (this.#outOfRangeStillPresent()) throw new Error("artifact_id_out_of_range");
+			this.#refreshExistingIdsSync();
+			if (this.#allocationOutOfRange) throw new Error("artifact_id_out_of_range");
+		}
+		let conflicts = 0;
 		for (let attempt = 0; attempt < MAX_ID_CLAIM_ATTEMPTS; attempt++) {
 			const id = this.#takeCandidateBlock(1);
 			try {
@@ -467,7 +566,10 @@ export class ArtifactManager {
 				return id;
 			} catch (error) {
 				if (!(error instanceof Error) || error.message !== "destination_conflict") throw error;
-				if (attempt === 0 || attempt === MAX_ID_CLAIM_ATTEMPTS / 2) this.#refreshExistingIdsSync();
+				if (++conflicts >= MAX_ID_CLAIM_ATTEMPTS / 4) {
+					conflicts = 0;
+					this.#refreshExistingIdsSync();
+				}
 			}
 		}
 		throw new Error("artifact_id_claim_limit_exceeded");
@@ -541,6 +643,7 @@ export class ArtifactManager {
 		using _write = this.#beginWrite();
 		await this.#ensureDir([filename]);
 		this.#assertNamespace();
+		this.#notePreOwnMutation();
 		if (this.#store) await this.#store.replace(filename, Buffer.from(content, "utf8"));
 		else if (this.#issuedPathRoot) this.#replaceAttemptBytes(filename, Buffer.from(content, "utf8"));
 		else {
@@ -548,6 +651,9 @@ export class ArtifactManager {
 			if (process.platform === "linux") await checkExplicitReplacement(destination);
 			writeExplicitOwnerOnlyTextSync(destination, content);
 		}
+		this.#reserveOwnArtifactId(filename);
+		this.#noteOwnRawPayload(filename);
+		this.#noteOwnMutation();
 	}
 
 	async replaceNamedBytes(filename: string, input: Uint8Array): Promise<void> {
@@ -561,12 +667,16 @@ export class ArtifactManager {
 		using _write = this.#beginWrite();
 		await this.#ensureDir([filename]);
 		this.#assertNamespace();
+		this.#notePreOwnMutation();
 		if (this.#store) await this.#store.replace(filename, bytes);
 		else if (this.#issuedPathRoot) this.#replaceAttemptBytes(filename, bytes);
 		else {
 			const destination = path.join(this.#dir, filename);
 			if (process.platform !== "linux") {
 				await Bun.write(destination, bytes);
+				this.#reserveOwnArtifactId(filename);
+				this.#noteOwnRawPayload(filename);
+				this.#noteOwnMutation();
 				return;
 			}
 			const { O_WRONLY, O_CREAT, O_NOFOLLOW, O_NONBLOCK } = fsSync.constants;
@@ -583,6 +693,9 @@ export class ArtifactManager {
 				await file.close();
 			}
 		}
+		this.#reserveOwnArtifactId(filename);
+		this.#noteOwnRawPayload(filename);
+		this.#noteOwnMutation();
 	}
 
 	async publishManagedOutputGeneration(
@@ -610,6 +723,7 @@ export class ArtifactManager {
 		// no new generation files and never publishes this selector.
 		assertPublicationOwner?.();
 		this.#assertNamespace();
+		this.#notePreOwnMutation();
 		if (!this.#store) throw new Error("Managed output generation requires retained authority");
 
 		const priorSelector = this.#store.readExpected(selectorFilename);
@@ -675,6 +789,9 @@ export class ArtifactManager {
 		if (!publishedGeneration || !sameGeneration(publishedGeneration, generation)) {
 			throw new Error("managed_output_selector_verification_failed");
 		}
+		this.#reserveOwnArtifactId(selectorFilename);
+		this.#reserveOwnArtifactId(outputFilename);
+		this.#reserveOwnArtifactId(metadataFilename);
 
 		// Cleanup cannot affect the selected generation or publication outcome.
 		if (priorGeneration && !sameGeneration(priorGeneration, generation)) {
@@ -691,6 +808,7 @@ export class ArtifactManager {
 				}
 			}
 		}
+		this.#noteOwnMutation();
 	}
 	async publishNamedNoReplace(filename: string, input: Uint8Array): Promise<void> {
 		const bytes = this.#publicationBytes(input);
@@ -703,6 +821,7 @@ export class ArtifactManager {
 		using _write = this.#beginWrite();
 		await this.#ensureDir([filename]);
 		this.#assertNamespace();
+		this.#notePreOwnMutation();
 		const id = /^(\d+)\.[a-zA-Z0-9_-]+\.log$/.exec(filename)?.[1];
 		const proof =
 			id && this.#stagingParent && this.#allocatedIds.has(id)
@@ -714,6 +833,9 @@ export class ArtifactManager {
 		this.#assertNamespace();
 		await this.#publishBytes(bytes, filename);
 		this.#assertNamespace();
+		this.#reserveOwnArtifactId(filename);
+		this.#noteOwnRawPayload(filename);
+		this.#noteOwnMutation();
 		// A late unlink of the prior generation must not retire this publication.
 		if (proof) this.#savedFiles.set(filename, proof);
 	}
@@ -743,6 +865,7 @@ export class ArtifactManager {
 			using _write = this.#beginWrite();
 			if (!this.#isNamespaceScoped()) await checkLegacyArtifactWriter(this.#dir, !!this.#store);
 			this.#assertNamespace();
+			this.#notePreOwnMutation();
 			const proof = this.#savedFiles.get(filename);
 			if (this.#store) {
 				const staged = expected
@@ -760,43 +883,192 @@ export class ArtifactManager {
 			}
 			// Only a confirmed explicit rollback retires the body proof. Keep the ID reserved.
 			if (proof && this.#savedFiles.get(filename) === proof) this.#savedFiles.delete(filename);
+			this.#noteOwnRawPayload(filename);
+			this.#noteOwnMutation();
 			return true;
 		} catch {
 			return false;
 		}
 	}
 
+	#buildLegacyLookupState(names: readonly string[]): {
+		maxId: number;
+		map: LegacyArtifactMap;
+		allocationOutOfRange: boolean;
+		outOfRangeNames: string[];
+	} {
+		let maxId = -1;
+		let allocationOutOfRange = false;
+		const outOfRangeNames: string[] = [];
+		const payloads = new Map<string, string[]>();
+		const claims = new Set<string>();
+		for (const name of names) {
+			const observed = observedAllocationId(name);
+			if (observed === null) {
+				allocationOutOfRange = true;
+				outOfRangeNames.push(name);
+			} else maxId = Math.max(maxId, observed);
+			const payloadId = artifactFileId(name);
+			if (payloadId !== undefined) {
+				let files = payloads.get(payloadId);
+				if (!files) {
+					files = [];
+					payloads.set(payloadId, files);
+				}
+				files.push(name);
+				continue;
+			}
+			const claimMatch = /^\.artifact-id-(\d+)$/.exec(name);
+			if (claimMatch) claims.add(claimMatch[1]!);
+		}
+		const entries: LegacyArtifactBuildEntry[] = [];
+		for (const [id, files] of payloads) {
+			if (files.length > 1) {
+				entries.push({ kind: "ambiguous", id });
+				continue;
+			}
+			if (!claims.has(id)) {
+				entries.push({ kind: "file", id, filename: files[0]!, claimed: false });
+				continue;
+			}
+			let claimStat: fsSync.BigIntStats | undefined;
+			try {
+				claimStat = fsSync.lstatSync(path.join(this.#dir, `${ARTIFACT_CLAIM_PREFIX}${id}`), {
+					bigint: true,
+					throwIfNoEntry: false,
+				});
+			} catch {
+				claimStat = undefined;
+			}
+			if (claimStat?.isFile() && !claimStat.isSymbolicLink()) {
+				entries.push({
+					kind: "file",
+					id,
+					filename: files[0]!,
+					claimed: true,
+					claim: { ino: claimStat.ino, ctimeNs: claimStat.ctimeNs },
+				});
+			} else {
+				entries.push({ kind: "file", id, filename: files[0]!, claimed: false });
+			}
+		}
+		for (const id of claims) if (!payloads.has(id)) entries.push({ kind: "claimOnly", id });
+		return { maxId, map: LegacyArtifactMap.build(entries), allocationOutOfRange, outOfRangeNames };
+	}
+
+	#lookupEntry(id: string): LegacyArtifactEntry | undefined {
+		return this.#legacyArtifacts?.get(id);
+	}
+
+	#reserveOwnArtifactId(filename: string): void {
+		const id = artifactFileId(filename);
+		if (id === undefined) return;
+		const numericId = Number(id);
+		if (Number.isSafeInteger(numericId)) this.#nextId = Math.max(this.#nextId, numericId + 1);
+	}
+
+	#markLookupExternalRootChange(): void {
+		this.#lookupExternalRootChange = true;
+		this.#lookupExternalRootChangeRevision++;
+	}
+
+	#noteOwnRawPayload(filename: string): void {
+		if (!this.#legacyArtifacts || !this.#lookupRootStamp) return;
+		if (artifactFileId(filename) !== undefined) this.#markLookupExternalRootChange();
+	}
+
+	async #ensureLegacyLookupState(refresh: boolean): Promise<boolean> {
+		if (!refresh && this.#legacyArtifacts !== undefined) return false;
+		await this.#refreshExistingIds();
+		return true;
+	}
+
+	#lookupRootStampChanged(): boolean {
+		if (!this.#lookupRootStamp || this.#lookupExternalRootChange) return true;
+		const current = captureLookupRootStamp(this.#dir);
+		if (!current) return true;
+		if (sameLookupRootStamp(current, this.#lookupRootStamp)) return false;
+		return !(this.#ownRootStamp && sameLookupRootStamp(current, this.#ownRootStamp));
+	}
+
+	#lookupListingStampChanged(): boolean {
+		if (!this.#lookupRootStamp || this.#lookupExternalRootChange) return true;
+		const current = captureLookupRootStamp(this.#dir);
+		return current === null || !sameLookupRootStamp(current, this.#lookupRootStamp);
+	}
+
+	#notePreOwnMutation(): void {
+		if (!this.#legacyArtifacts || !this.#lookupRootStamp) return;
+		const current = captureLookupRootStamp(this.#dir);
+		if (!current || sameLookupRootStamp(current, this.#lookupRootStamp)) return;
+		if (this.#ownRootStamp && sameLookupRootStamp(current, this.#ownRootStamp)) return;
+		this.#markLookupExternalRootChange();
+	}
+
+	#noteOwnMutation(): void {
+		if (!this.#legacyArtifacts || !this.#lookupRootStamp) return;
+		const current = captureLookupRootStamp(this.#dir);
+		if (current) this.#ownRootStamp = current;
+	}
+
+	#installLegacyLookupState(
+		built: {
+			maxId: number;
+			map: LegacyArtifactMap;
+			allocationOutOfRange: boolean;
+			outOfRangeNames: string[];
+		},
+		rootBefore: LookupRootStamp | null,
+		externalRevision: number,
+	): void {
+		this.#nextId = Math.max(this.#nextId, built.maxId + 1);
+		this.#allocationOutOfRange = built.allocationOutOfRange;
+		this.#outOfRangeNames = built.outOfRangeNames;
+		this.#legacyArtifacts = built.map;
+		this.#lookupRootStamp = rootBefore ?? undefined;
+		this.#initializedComplete = true;
+		this.#ownRootStamp = undefined;
+		if (this.#lookupExternalRootChangeRevision === externalRevision) this.#lookupExternalRootChange = false;
+		const rootAfter = captureLookupRootStamp(this.#dir);
+		const changedDuringListing =
+			rootBefore === null ? rootAfter !== null : rootAfter === null || !sameLookupRootStamp(rootBefore, rootAfter);
+		if (changedDuringListing) this.#markLookupExternalRootChange();
+	}
+
 	/**
-	 * Scan existing artifact files to find the next available ID.
-	 * This ensures we don't overwrite artifacts when resuming a session.
+	 * Scan existing artifact files to find the next available ID and build the
+	 * shared legacy lookup map in the same single root pass.
 	 */
 	async #scanExistingIds(): Promise<void> {
 		// Only root names are hints for the next no-replace claim. A full tree
 		// snapshot is bounded for copy/deletion and may reject a large session;
 		// treating that failure as an empty directory replays every prior claim.
+		const rootBefore = captureLookupRootStamp(this.#dir);
+		const externalRevision = this.#lookupExternalRootChangeRevision;
 		this.#store?.assertBound();
-		let maxId = -1;
-		for await (const { name: file } of await fs.opendir(this.#dir)) {
-			maxId = Math.max(maxId, observedArtifactId(file));
-		}
+		const names: string[] = [];
+		for await (const { name: file } of await fs.opendir(this.#dir)) names.push(file);
 		this.#store?.assertBound();
-		this.#nextId = Math.max(this.#nextId, maxId + 1);
-		this.#initializedComplete = true;
+		const built = this.#buildLegacyLookupState(names);
+		this.#store?.assertBound();
+		this.#installLegacyLookupState(built, rootBefore, externalRevision);
 	}
 
 	#refreshExistingIdsSync(): void {
+		const rootBefore = captureLookupRootStamp(this.#dir);
+		const externalRevision = this.#lookupExternalRootChangeRevision;
 		this.#store?.assertBound();
+		const names: string[] = [];
 		const directory = fsSync.opendirSync(this.#dir);
-		let maxId = -1;
 		try {
-			for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
-				maxId = Math.max(maxId, observedArtifactId(entry.name));
-			}
+			for (let entry = directory.readSync(); entry; entry = directory.readSync()) names.push(entry.name);
 		} finally {
 			directory.closeSync();
 		}
 		this.#store?.assertBound();
-		this.#nextId = Math.max(this.#nextId, maxId + 1);
+		const built = this.#buildLegacyLookupState(names);
+		this.#store?.assertBound();
+		this.#installLegacyLookupState(built, rootBefore, externalRevision);
 	}
 
 	/**
@@ -806,11 +1078,13 @@ export class ArtifactManager {
 	allocateId(): number {
 		using _write = this.#beginWrite();
 		if (!this.#isNamespaceScoped()) checkLegacyArtifactWriterSync(this.#dir, !!this.#store);
+		this.#notePreOwnMutation();
 		const id = this.#namespaceReservation ? this.#namespaceReservation.reserve(1) : this.#claimNextIdSync();
 		this.#assertNamespace();
 		const allotment = String(id);
 		this.#allocatedIds.add(allotment);
 		this.#grantNamespacePublishRight(allotment);
+		this.#noteOwnMutation();
 		return id;
 	}
 
@@ -826,8 +1100,10 @@ export class ArtifactManager {
 		using _write = this.#beginWrite();
 		await this.#ensureDir();
 		this.#assertNamespace();
-		const id = String(await this.#claimIdBlock(1));
+		this.#notePreOwnMutation();
+		const id = String(await this.#claimIdBlock(1, candidate => this.#claimFilenameForToolType(candidate, toolType)));
 		this.#assertNamespace();
+		this.#noteOwnMutation();
 		this.#allocatedIds.add(id);
 		this.#trackNamespaceToolType(id, toolType);
 		this.#grantNamespacePublishRight(id);
@@ -844,7 +1120,11 @@ export class ArtifactManager {
 		if (!this.#allocatedIds.has(id)) throw new Error("unmapped_staged_artifact");
 		const filename = this.#filename(id, toolType);
 		this.#trackNamespaceToolType(id, toolType, true);
+		this.#notePreOwnMutation();
 		this.#publishBytesSync(bytes, filename);
+		this.#reserveOwnArtifactId(filename);
+		this.#noteOwnRawPayload(filename);
+		this.#noteOwnMutation();
 		if (this.#stagingParent) this.#savedFiles.set(filename, { size: bytes.byteLength, digest: sha256(bytes) });
 	}
 
@@ -860,9 +1140,13 @@ export class ArtifactManager {
 		await this.#ensureDir();
 		assertOwner?.();
 		this.#assertNamespace();
-		const id = String(await this.#claimIdBlock(1, assertOwner));
+		this.#notePreOwnMutation();
+		const id = String(
+			await this.#claimIdBlock(1, candidate => this.#claimFilenameForToolType(candidate, toolType), assertOwner),
+		);
 		assertOwner?.();
 		this.#assertNamespace();
+		this.#noteOwnMutation();
 		this.#allocatedIds.add(id);
 		const maxBytes = Math.max(0, options.maxBytes ?? DEFAULT_ARTIFACT_MAX_BYTES);
 		const contentBytes = Buffer.byteLength(content, "utf-8");
@@ -881,6 +1165,8 @@ export class ArtifactManager {
 		await this.#publishBytes(bytes, filename, undefined, assertOwner);
 		assertOwner?.();
 		this.#assertNamespace();
+		this.#reserveOwnArtifactId(filename);
+		this.#noteOwnMutation();
 		if (this.#stagingParent) this.#savedFiles.set(filename, { size: bytes.byteLength, digest: sha256(bytes) });
 		return id;
 	}
@@ -1208,11 +1494,23 @@ export class ArtifactManager {
 			if (entry.id !== undefined && !staging.#savedFiles.has(entry.source))
 				throw new Error("unmapped_staged_artifact");
 		}
+		const suffixById = new Map<string, string>();
+		for (const entry of manifest) {
+			if (entry.id !== undefined) suffixById.set(entry.id, entry.source.slice(entry.id.length));
+		}
 		const hasArtifacts = manifest.length > 0 || ids.length > 0;
 		if (hasArtifacts) await this.#ensureDir(files);
 		this.#assertNamespace();
-		const start = ids.length > 0 ? await this.#claimIdBlock(ids.length) : 0;
+		if (hasArtifacts) this.#notePreOwnMutation();
+		const start =
+			ids.length > 0
+				? await this.#claimIdBlock(ids.length, (candidateId, offset) => {
+						const suffix = suffixById.get(ids[offset]!);
+						return suffix === undefined ? undefined : `${candidateId}${suffix}`;
+					})
+				: 0;
 		this.#assertNamespace();
+		if (hasArtifacts) this.#noteOwnMutation();
 		const mapping = new Map<string, string>();
 		for (let index = 0; index < ids.length; index++) mapping.set(ids[index]!, String(start + index));
 		// Only metadata survives publication. Reopening a name at rollback would
@@ -1235,6 +1533,10 @@ export class ArtifactManager {
 				await checkLegacyArtifactWriter(staging.#dir, !!staging.#store);
 			}
 			this.#assertNamespace();
+			if (hasArtifacts && beforePublish) {
+				this.#notePreOwnMutation();
+				this.#markLookupExternalRootChange();
+			}
 			for (const { source, name } of manifest) {
 				this.#assertNamespace();
 				const bytes = await staging.#readAttemptFile(source);
@@ -1243,6 +1545,7 @@ export class ArtifactManager {
 				await this.#publishBytes(bytes, name, identity => {
 					published.push({ filename: name, identity });
 				});
+				this.#reserveOwnArtifactId(name);
 				if (published.length === count)
 					throw new UnreceiptedPublicationError(
 						name,
@@ -1251,6 +1554,7 @@ export class ArtifactManager {
 					);
 			}
 			this.#assertNamespace();
+			if (hasArtifacts) this.#noteOwnMutation();
 			try {
 				await staging.#retireAttempt(inventory);
 			} catch (error) {
@@ -1538,18 +1842,23 @@ export class ArtifactManager {
 			if (this.#isNamespaceScoped()) {
 				await this.#ensureDir();
 				this.#assertNamespace();
-				id = String(await this.#claimIdBlock(1));
+				this.#notePreOwnMutation();
+				id = String(await this.#claimIdBlock(1, candidate => this.#claimFilenameForToolType(candidate, toolType)));
 				this.#assertNamespace();
+				this.#noteOwnMutation();
 				this.#trackNamespaceToolType(id, toolType);
 				this.#allocatedIds.add(id);
 			} else {
 				id = (await this.allocatePath(toolType)).id;
 			}
 			const filename = this.#filename(id, toolType);
+			this.#notePreOwnMutation();
 			await this.#publishBytes(bytes, filename, identity => {
 				published = { filename, identity };
 			});
 			this.#assertNamespace();
+			this.#reserveOwnArtifactId(filename);
+			this.#noteOwnMutation();
 			if (!published) throw new Error("managed_publish_identity_unavailable");
 			const written = this.#store
 				? this.#store.readExpected(filename)?.bytes
@@ -1579,6 +1888,178 @@ export class ArtifactManager {
 		}
 	}
 
+	#useOrdinaryPlainLookup(): boolean {
+		return !this.#store && this.#attemptId === undefined && !this.#isNamespaceScoped();
+	}
+
+	#readLookupClaim(id: string, plainRoot?: ManagedDirectoryRoot): LookupClaimRead {
+		this.#assertNamespace();
+		// A claim filename over NAME_MAX cannot exist, but a shorter payload
+		// filename for the same ID can; keep that legacy listing fallback.
+		if (claimFilenameTooLong(id)) return { kind: "absent" };
+		const claimName = `${ARTIFACT_CLAIM_PREFIX}${id}`;
+		if (this.#store) {
+			const claimPath = path.join(this.#dir, claimName);
+			const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fsSync.constants;
+			let fd: number;
+			try {
+				fd = fsSync.openSync(claimPath, O_RDONLY | (O_NOFOLLOW ?? 0) | (O_NONBLOCK ?? 0));
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") return { kind: "absent" };
+				return { kind: "invalid" };
+			}
+			try {
+				const before = fsSync.fstatSync(fd, { bigint: true });
+				if (!before.isFile() || before.nlink !== 1n) return { kind: "invalid" };
+				if (process.platform !== "win32") {
+					const uid = process.geteuid?.();
+					if ((uid !== undefined && before.uid !== BigInt(uid)) || (before.mode & 0o077n) !== 0n)
+						return { kind: "invalid" };
+				}
+				if (before.size > BigInt(MAX_ARTIFACT_CLAIM_BYTES)) return { kind: "invalid" };
+				if (!Number.isSafeInteger(Number(before.size)) || before.size < 0n) return { kind: "invalid" };
+				if (before.size === 0n) return { kind: "empty", identity: { ino: before.ino, ctimeNs: before.ctimeNs } };
+				const bytes = Buffer.alloc(Number(before.size));
+				let offset = 0;
+				while (offset < bytes.byteLength) {
+					const count = fsSync.readSync(fd, bytes, offset, bytes.byteLength - offset, offset);
+					if (count === 0) return { kind: "invalid" };
+					offset += count;
+				}
+				const after = fsSync.fstatSync(fd, { bigint: true });
+				const named = fsSync.lstatSync(claimPath, { bigint: true, throwIfNoEntry: false });
+				if (!named) return { kind: "invalid" };
+				if (
+					!named.isFile() ||
+					named.isSymbolicLink() ||
+					after.dev !== before.dev ||
+					after.ino !== before.ino ||
+					after.nlink !== before.nlink ||
+					named.dev !== before.dev ||
+					named.ino !== before.ino
+				)
+					return { kind: "invalid" };
+				const parsed = parseArtifactClaimBytes(bytes, id);
+				return parsed.kind === "empty"
+					? { kind: "empty", identity: { ino: before.ino, ctimeNs: before.ctimeNs } }
+					: parsed;
+			} catch {
+				return { kind: "invalid" };
+			} finally {
+				try {
+					fsSync.closeSync(fd);
+				} catch {}
+			}
+		}
+		const root = plainRoot!;
+		const claimPath = path.join(root.canonicalPath, claimName);
+		let stat: fsSync.BigIntStats | undefined;
+		try {
+			stat = fsSync.lstatSync(claimPath, { bigint: true, throwIfNoEntry: false });
+		} catch {
+			return { kind: "invalid" };
+		}
+		if (!stat) return { kind: "absent" };
+		if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n) return { kind: "invalid" };
+		if (stat.size > BigInt(MAX_ARTIFACT_CLAIM_BYTES)) return { kind: "invalid" };
+		if (stat.size === 0n) return { kind: "empty", identity: { ino: stat.ino, ctimeNs: stat.ctimeNs } };
+		let lease: ExplicitArtifactRead | null = null;
+		let parsed: ParsedArtifactClaim = { kind: "invalid" };
+		try {
+			lease = openVerifiedArtifact(root, claimName);
+			const bytes = lease.readRange(0, lease.size);
+			parsed = parseArtifactClaimBytes(bytes, id);
+		} catch {
+			parsed = { kind: "invalid" };
+		}
+		try {
+			lease?.close();
+		} catch {
+			parsed = { kind: "invalid" };
+		}
+		return parsed.kind === "empty" ? { kind: "empty", identity: { ino: stat.ino, ctimeNs: stat.ctimeNs } } : parsed;
+	}
+
+	async #resolveOrdinaryStore(id: string): Promise<StoreArtifactCapture | null> {
+		const store = this.#store!;
+		store.assertBound();
+		store.verifyRootSecurity();
+		const verifyLeaf = (filename: string): StoreArtifactCapture | null => {
+			this.#assertNamespace();
+			store.assertBound();
+			const stat = store.captureArtifactDescriptor(filename);
+			if (!stat) return null;
+			if (!Number.isSafeInteger(stat.size) || stat.size < 0) throw new Error("source_changed");
+			if (stat.size > MANAGED_ARTIFACT_MAX_FILE_BYTES) throw new Error("artifact_capacity_exceeded");
+			return { store, filename, size: stat.size, expectedDescriptor: stat };
+		};
+		const access: ArtifactLookupAccess<StoreArtifactCapture> = {
+			readClaim: id => this.#readLookupClaim(id),
+			verifyLeaf,
+			listDirect: async id => {
+				this.#assertNamespace();
+				store.assertBound();
+				const directory = await fs.opendir(this.#dir);
+				const filename = await findArtifactFilename(directory, id);
+				this.#assertNamespace();
+				store.assertBound();
+				return filename ? verifyLeaf(filename) : null;
+			},
+			ensureLegacyState: refresh => this.#ensureLegacyLookupState(refresh),
+			legacyEntry: id => this.#lookupEntry(id),
+			rootStampChanged: () => this.#lookupRootStampChanged(),
+			listingStampChanged: () => this.#lookupListingStampChanged(),
+		};
+		const resolved = await resolveArtifactById(id, access);
+		store.assertBound();
+		store.verifyRootSecurity();
+		return resolved;
+	}
+
+	async #resolveOrdinaryPlain(id: string): Promise<ExplicitArtifactRead | null> {
+		if (typeof id !== "string" || !/^\d+$/.test(id)) return null;
+		const root = bindArtifactRoot(this.#dir);
+		if (!root) return null;
+		const verifyLeaf = (filename: string): ExplicitArtifactRead | null => {
+			this.#assertNamespace();
+			try {
+				const lease = openVerifiedArtifact(root, filename);
+				assertManagedDirectoryRoot(root);
+				return lease;
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+				throw error;
+			}
+		};
+		const access: ArtifactLookupAccess<ExplicitArtifactRead> = {
+			readClaim: id => {
+				const claim = this.#readLookupClaim(id, root);
+				assertManagedDirectoryRoot(root);
+				return claim;
+			},
+			verifyLeaf,
+			listDirect: async id => {
+				this.#assertNamespace();
+				const directory = await fs.opendir(root.canonicalPath);
+				const filename = await findArtifactFilename(directory, id);
+				assertManagedDirectoryRoot(root);
+				this.#assertNamespace();
+				return filename ? verifyLeaf(filename) : null;
+			},
+			ensureLegacyState: async refresh => {
+				const fresh = await this.#ensureLegacyLookupState(refresh);
+				assertManagedDirectoryRoot(root);
+				return fresh;
+			},
+			legacyEntry: id => this.#lookupEntry(id),
+			rootStampChanged: () => this.#lookupRootStampChanged(),
+			listingStampChanged: () => this.#lookupListingStampChanged(),
+		};
+		const resolved = await resolveArtifactById(id, access);
+		assertManagedDirectoryRoot(root);
+		return resolved;
+	}
+
 	async #captureManagedArtifact(id: string): Promise<{
 		store: ManagedSessionDescendantStore;
 		filename: string;
@@ -1587,6 +2068,9 @@ export class ArtifactManager {
 	} | null> {
 		this.#assertNamespace();
 		if (typeof id !== "string" || !/^\d+$/.test(id)) return null;
+		if (this.#store && this.#attemptId === undefined && !this.#isNamespaceScoped()) {
+			return await this.#resolveOrdinaryStore(id);
+		}
 		let store = this.#store;
 		let filename: string | undefined;
 		if (store) {
@@ -1677,7 +2161,9 @@ export class ArtifactManager {
 			if (!artifact) throw new Error(`artifact://${id} not found`);
 			return artifact.readRange(range);
 		}
-		const artifact = await openVerifiedArtifactById(this.#dir, id);
+		const artifact = this.#useOrdinaryPlainLookup()
+			? await this.#resolveOrdinaryPlain(id)
+			: await openVerifiedArtifactById(this.#dir, id);
 		if (!artifact) throw new Error(`artifact://${id} not found`);
 		try {
 			const { start, endExclusive } = normalizeByteRange(artifact.size, range);
@@ -1691,7 +2177,9 @@ export class ArtifactManager {
 		const artifact =
 			this.#store || this.#attemptId !== undefined
 				? await this.#captureManagedArtifact(id)
-				: await openVerifiedArtifactById(this.#dir, id);
+				: this.#useOrdinaryPlainLookup()
+					? await this.#resolveOrdinaryPlain(id)
+					: await openVerifiedArtifactById(this.#dir, id);
 		this.#assertNamespace();
 		if (!artifact) throw new Error(`artifact://${id} not found`);
 		const { start, endExclusive } = normalizeByteRange(artifact.size, range);
@@ -1763,7 +2251,9 @@ export class ArtifactManager {
 			this.#assertNamespace();
 			return artifact ? path.join(this.#dir, artifact.filename) : null;
 		}
-		const artifact = await openVerifiedArtifactById(this.#dir, id);
+		const artifact = this.#useOrdinaryPlainLookup()
+			? await this.#resolveOrdinaryPlain(id)
+			: await openVerifiedArtifactById(this.#dir, id);
 		this.#assertNamespace();
 		if (!artifact) return null;
 		artifact.close();

@@ -73,10 +73,14 @@ afterEach(async () => {
 const MAX_IMAGE_BYTES = 35 * 1024 * 1024;
 
 /** Create a mock Settings that returns the given selector for modelRoles.image */
-function makeMockSettings(imageRoleSelector: string | string[] | undefined): Settings {
+function makeMockSettings(
+	imageRoleSelector: string | string[] | undefined,
+	options?: { blockImages?: boolean },
+): Settings {
 	return {
 		getModelRole: (role: string) => (role === "image" ? imageRoleSelector : undefined),
-		get: (() => undefined) as unknown as Settings["get"],
+		get: ((key: string) =>
+			key === "images.blockImages" ? options?.blockImages : undefined) as unknown as Settings["get"],
 	} as unknown as Settings;
 }
 
@@ -1501,6 +1505,20 @@ describe("imageGenTool modelRoles.image resolution", () => {
 		expect(tools).toHaveLength(0);
 	});
 
+	it("resolves the image role model through the supplied session credential scope", async () => {
+		const getAvailable = vi.fn((sessionId?: string) =>
+			sessionId === "image-credential-scope" ? [OPENAI_MODEL] : [],
+		);
+		const modelRegistry = makeMockRegistry({ getAvailable } as Partial<ModelRegistry>, []);
+		const settings = makeMockSettings("openai/gpt-5.5");
+		const tools = await getImageGenToolsWithRegistry(modelRegistry, settings, {
+			sessionId: "logical-session",
+			credentialSessionId: "image-credential-scope",
+		});
+		expect(tools).toHaveLength(1);
+		expect(getAvailable).toHaveBeenCalledWith("image-credential-scope");
+	});
+
 	it("errors at execute time when no image role model is set", async () => {
 		const ctx: CustomToolContext = {
 			sessionManager: {
@@ -1588,6 +1606,91 @@ describe("imageGenTool persisted-auth tool boundary", () => {
 });
 
 describe("generate_image input paths", () => {
+	it("rejects input images before resolving them when images.blockImages is enabled", async () => {
+		const getApiKey = vi.fn(async () => "test-image-key");
+		const getApiKeyForProvider = vi.fn(async () => "test-image-key");
+		const fetchSpy = vi.fn();
+		global.fetch = fetchSpy as unknown as typeof fetch;
+		const ctx = makeOpenRouterCtx();
+		ctx.modelRegistry = makeMockRegistry({ getApiKey, getApiKeyForProvider }, [OPENROUTER_MODEL]);
+		ctx.settings = makeMockSettings("openrouter/google/gemini-3-pro-image-preview", { blockImages: true });
+
+		await expect(
+			imageGenTool.execute(
+				"call-blocked-input",
+				{ subject: "a cat", input: [{ path: "/definitely/does-not-exist.png" }] },
+				undefined,
+				ctx,
+			),
+		).rejects.toThrow(/images\.blockImages/);
+		expect(getApiKey).not.toHaveBeenCalled();
+		expect(getApiKeyForProvider).not.toHaveBeenCalled();
+		expect(fetchSpy).not.toHaveBeenCalled();
+	});
+
+	it("rejects input images when images.blockImages is enabled during credential lookup", async () => {
+		const settingsState = { blockImages: false };
+		const credentialLookupStarted = Promise.withResolvers<void>();
+		const credentialLookupReleased = Promise.withResolvers<string>();
+		const getApiKey = async () => {
+			credentialLookupStarted.resolve();
+			return credentialLookupReleased.promise;
+		};
+		const getApiKeyForProvider = async () => {
+			credentialLookupStarted.resolve();
+			return credentialLookupReleased.promise;
+		};
+		const fetchSpy = vi.fn();
+		global.fetch = fetchSpy as unknown as typeof fetch;
+		const ctx = makeOpenRouterCtx();
+		ctx.modelRegistry = makeMockRegistry({ getApiKey, getApiKeyForProvider }, [OPENROUTER_MODEL]);
+		ctx.settings = {
+			getModelRole: (role: string) =>
+				role === "image" ? "openrouter/google/gemini-3-pro-image-preview" : undefined,
+			get: (key: string) => (key === "images.blockImages" ? settingsState.blockImages : undefined),
+		} as unknown as Settings;
+
+		let executionError: unknown;
+		const execution = imageGenTool
+			.execute(
+				"call-late-block",
+				{
+					subject: "a cat",
+					input: [{ data: Buffer.from("inline-png").toString("base64"), mime_type: "image/png" }],
+				},
+				undefined,
+				ctx,
+			)
+			.then(
+				() => undefined,
+				error => {
+					executionError = error;
+					return undefined;
+				},
+			);
+		const lookupStarted = await Promise.race([
+			credentialLookupStarted.promise.then(() => true),
+			Bun.sleep(1_000).then(() => false),
+		]);
+		settingsState.blockImages = true;
+		credentialLookupReleased.resolve("test-image-key");
+		await execution;
+		expect(lookupStarted).toBe(true);
+		expect(String(executionError)).toMatch(/images\.blockImages/);
+		expect(fetchSpy).not.toHaveBeenCalled();
+	});
+
+	it("allows text-only generation when images.blockImages is enabled", async () => {
+		const encoded = Buffer.from("inline-png").toString("base64");
+		mockOpenRouterResponse(`data:image/png;base64,${encoded}`);
+		const ctx = makeOpenRouterCtx();
+		ctx.settings = makeMockSettings("openrouter/google/gemini-3-pro-image-preview", { blockImages: true });
+
+		const result = await imageGenTool.execute("call-text-only", { subject: "a cat" }, undefined, ctx);
+		generatedImagePaths.push(...(result.details?.imagePaths ?? []));
+		expect(result.details?.provider).toBe("openrouter");
+	});
+
 	it.skipIf(process.platform === "win32")("refuses a FIFO input path instead of blocking", async () => {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "image-gen-special-"));
 		const fifo = path.join(dir, "input.png");

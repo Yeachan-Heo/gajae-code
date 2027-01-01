@@ -4279,6 +4279,7 @@ export const SETTINGS_SCHEMA = {
 			"tinyfish",
 			"searchapi",
 			"serpapi",
+			"olostep",
 			"webrouter",
 		] as const,
 		default: "auto",
@@ -4348,6 +4349,7 @@ export const SETTINGS_SCHEMA = {
 				{ value: "tinyfish", label: "TinyFish", description: "Requires TINYFISH_API_KEY" },
 				{ value: "searchapi", label: "SearchApi", description: "Requires SEARCHAPI_API_KEY" },
 				{ value: "serpapi", label: "SerpApi", description: "Google results; requires SERPAPI_API_KEY" },
+				{ value: "olostep", label: "Olostep", description: "Requires OLOSTEP_API_KEY" },
 				{
 					value: "webrouter",
 					label: "WebRouter",
