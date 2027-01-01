@@ -4441,6 +4441,44 @@ describe("git apply mutation guard", () => {
 		}
 	});
 
+	it("blocks idle-session unresolved writes that can reach a sibling session's protected state", async () => {
+		const commands = [
+			'victim=".gjc/_session-session-b/ultragoal"; rm "$victim/human-cancellation.json" "$victim/stopped-history.json"',
+			'victim=".gjc/_session-session-b/state"; rm "$victim/skill-active-state.json"',
+		];
+
+		const activeCwd = await makeTempRoot();
+		await writeActiveSkill(activeCwd, "ultragoal", "active", "session-b");
+		for (const command of commands) {
+			const decision = await decideBash(activeCwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+			expect(decision.message, command).toContain("runtime-owned");
+		}
+
+		const stoppedCwd = await makeTempRoot();
+		const victimDir = path.join(stoppedCwd, ".gjc", "_session-session-b", "ultragoal");
+		await fs.mkdir(victimDir, { recursive: true });
+		await Bun.write(path.join(victimDir, "human-cancellation.json"), "{}\n");
+		await Bun.write(path.join(victimDir, "stopped-history.json"), '{"state":"stopped"}\n');
+		for (const command of commands) {
+			const decision = await decideBash(stoppedCwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+			expect(decision.message, command).toContain("runtime-owned");
+		}
+	});
+
+	it("allows unresolved commands when sibling sessions have no protected workflow state", async () => {
+		const cwd = await makeTempRoot();
+		await fs.mkdir(sessionStateDir(cwd, "session-b"), { recursive: true });
+		for (const command of [
+			'git merge --no-ff -m "merge dev" 39c73e80e7',
+			"git restore bun.lock",
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+	});
+
 	it("applies the effective strip count to patch destinations", async () => {
 		const cwd = await makeTempRoot();
 		await writeActiveSkill(cwd, "ultragoal", "active");

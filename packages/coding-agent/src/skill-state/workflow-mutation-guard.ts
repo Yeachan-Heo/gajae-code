@@ -1,3 +1,4 @@
+import type { Dirent } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -8,7 +9,9 @@ import { isAutoresearchAuthorizedResearchPath } from "../autoresearch/git";
 import { expandApplyPatchToEntries } from "../edit/modes/apply-patch";
 import {
 	GJC_SESSION_PREFIX,
+	gjcRoot,
 	sessionDirName,
+	sessionIdFromDirName,
 	modeStatePath as sessionModeStatePath,
 } from "../gjc-runtime/session-layout";
 import { resolveGjcSessionForRead } from "../gjc-runtime/session-resolution";
@@ -19,6 +22,7 @@ import {
 	committedInlineGoalCancellationExists,
 	hasPendingInlineGoalCancellation,
 	humanCancellationPath,
+	stoppedHistoryFenceExists,
 } from "../gjc-runtime/ultragoal-cancellation";
 import { getSkillManifest } from "../gjc-runtime/workflow-manifest";
 import { LocalProtocolHandler, resolveLocalUrlToPath } from "../internal-urls/local-protocol";
@@ -5969,8 +5973,51 @@ async function hasHumanStopEvidence(cwd: string, sessionId: string | null | unde
 	return (
 		(await cancellationEvidenceExists(humanCancellationPath(cwd, sessionId))) ||
 		(await committedInlineGoalCancellationExists(cwd, sessionId)) ||
-		(await hasPendingInlineGoalCancellation(cwd, sessionId))
+		(await hasPendingInlineGoalCancellation(cwd, sessionId)) ||
+		(await stoppedHistoryFenceExists(cwd, sessionId))
 	);
+}
+
+const PROTECTED_SESSION_MODES = ["deep-interview", "ralplan", "ultragoal", "autoresearch"] as const;
+
+function isSafeSessionId(sessionId: string): boolean {
+	return sessionId !== "." && sessionId !== ".." && !/[/\\]/.test(sessionId);
+}
+
+async function sessionHasProtectedWorkflowState(cwd: string, sessionId: string): Promise<boolean> {
+	if (await hasHumanStopEvidence(cwd, sessionId)) return true;
+	const activeState = await readVisibleSkillActiveState(cwd, sessionId, { tier: "security" });
+	if (listActiveSkills(activeState).length > 0) return true;
+	for (const skill of PROTECTED_SESSION_MODES) {
+		if ((await readValidatedModeState(modeStatePath(cwd, skill, sessionId)))?.active === true) return true;
+	}
+	return false;
+}
+
+/**
+ * `.gjc/**` state is shared per workspace. An unresolved mutation from an idle
+ * session can still reach another session's active workflow state or durable
+ * human-stop markers, so fail closed while any session retains protected state.
+ */
+async function workspaceHasProtectedWorkflowState(cwd: string): Promise<boolean> {
+	let entries: Dirent[];
+	try {
+		entries = await fs.readdir(gjcRoot(cwd), { withFileTypes: true });
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code !== "ENOENT";
+	}
+	for (const entry of entries) {
+		if (!entry.isDirectory() || !entry.name.startsWith(GJC_SESSION_PREFIX)) continue;
+		const sessionId = sessionIdFromDirName(entry.name);
+		if (!sessionId || !isSafeSessionId(sessionId)) continue;
+		if (sessionDirName(sessionId) !== entry.name) continue;
+		try {
+			if (await sessionHasProtectedWorkflowState(cwd, sessionId)) return true;
+		} catch {
+			return true;
+		}
+	}
+	return false;
 }
 
 async function hasOpaqueFileBackedInterpreter(cwd: string, operands: readonly string[]): Promise<boolean> {
@@ -6306,13 +6353,16 @@ export async function getWorkflowMutationDecision(
 		// `explicitMutation` marker is excluded.
 		if (input.tool.name !== "github" && input.enforceWorkflowState !== false) {
 			const blockedGjcTarget = input.tool.name === "bash" ? await hasBlockedGjcTarget(input.cwd, targets) : false;
-			// Fail closed only while this session has run state to protect. Otherwise
-			// ordinary commands such as `git merge` or `python3 -c` would be refused.
+			// Fail closed while this session or any sibling session in the shared
+			// workspace has workflow state to protect. Otherwise ordinary commands
+			// such as `git merge` or `python3 -c` would be refused.
+			const ownSessionId = guardContext.sessionId ?? input.sessionId;
 			const unresolvedMutation =
 				targets.explicitMutation === true &&
 				(targets.unresolved || targets.unknown) &&
 				(hasActiveWorkflowMode(guardContext) ||
-					(await hasHumanStopEvidence(input.cwd, guardContext.sessionId ?? input.sessionId)));
+					(await hasHumanStopEvidence(input.cwd, ownSessionId)) ||
+					(await workspaceHasProtectedWorkflowState(input.cwd)));
 			if (blockedGjcTarget || unresolvedMutation) {
 				const stateSkill = firstBlockedWorkflowStateSkill(input.cwd, targets);
 				const command = stateSkill ? sanctionedWorkflowStateCommand(stateSkill) : "gjc <workflow-command>";
