@@ -132,7 +132,12 @@ import { initializeWithSettings, releaseSettingsScope } from "../discovery";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../discovery/helpers";
 import { TtsrManager } from "../export/ttsr";
 import type { CustomCommandsLoadResult, LoadedCustomCommand } from "../extensibility/custom-commands";
-import type { CustomTool, CustomToolContext, CustomToolSessionEvent } from "../extensibility/custom-tools/types";
+import {
+	CUSTOM_TOOL_SOURCE,
+	type CustomTool,
+	type CustomToolContext,
+	type CustomToolSessionEvent,
+} from "../extensibility/custom-tools/types";
 import { CustomToolAdapter } from "../extensibility/custom-tools/wrapper";
 import {
 	createCustomToolSettings,
@@ -1163,7 +1168,10 @@ function customToolToDefinition(
 	tool: CustomTool,
 	getModelRole?: (role: string) => ModelSelectorValue | undefined,
 ): ToolDefinition {
-	const definition: ToolDefinition & { [TOOL_DEFINITION_MARKER]: true } = {
+	const definition: ToolDefinition & {
+		[TOOL_DEFINITION_MARKER]: true;
+		[CUSTOM_TOOL_SOURCE]: CustomTool;
+	} = {
 		name: tool.name,
 		label: tool.label,
 		description: tool.description,
@@ -1191,6 +1199,7 @@ function customToolToDefinition(
 				}
 			: undefined,
 		[TOOL_DEFINITION_MARKER]: true,
+		[CUSTOM_TOOL_SOURCE]: tool,
 	};
 	return definition;
 }

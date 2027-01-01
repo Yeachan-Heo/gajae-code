@@ -3984,11 +3984,21 @@ describe("session-owned model profile state", () => {
 			const selectedImage = "anthropic/claude-opus-5-6";
 			settings.set("modelRoles", { image: "anthropic/claude-sonnet-4-5" });
 			saved.settings.set("modelRoles", { image: "anthropic/claude-sonnet-4-5" });
-			expect(saved.session.setSessionModelRoleAssignments(new Map([["image", selectedImage]]))).toBe(true);
-			const baseState = saved.session.sessionManager.buildSessionContext().sessionModelProfileState;
-			if (!baseState) throw new Error("Expected saved session profile state");
+			const priorState = saved.session.sessionManager.buildSessionContext().sessionModelProfileState;
+			if (!priorState) throw new Error("Expected saved session profile state");
+			if (Object.hasOwn(priorState.roleOverrides.modelRoles, "image"))
+				throw new Error("Expected fixture state to predate the staged image override");
+			const baseState = {
+				...priorState,
+				roleOverrides: {
+					...priorState.roleOverrides,
+					modelRoles: { ...priorState.roleOverrides.modelRoles, image: selectedImage },
+				},
+			};
 			// Base producer completed role-cycle writes state-bearing chain plus default/role
-			// model_change entries without correlation ids.
+			// model_change entries without correlation ids. The staged chain introduces the
+			// role override relative to the prior persisted state, which is the independent
+			// completion evidence the legacy replay requires.
 			saved.session.sessionManager.appendConfiguredModelChain({
 				role: "default",
 				entries: [selectedImage],
@@ -4103,6 +4113,71 @@ describe("session-owned model profile state", () => {
 		}
 	});
 
+	it("removes the factory-registered generate_image tool when a restored session override makes the IMAGE role unresolvable", async () => {
+		const saved = await createSavedSession("session-a");
+		let resumed: AgentSession | undefined;
+		const settings = isolatedSettings();
+		const globalImage = "anthropic/claude-opus-5-6";
+		const unresolvedImage = "anthropic/missing-image-model";
+		settings.set("modelRoles", { image: globalImage });
+		try {
+			expect(saved.session.setSessionModelRoleAssignments(new Map([["image", unresolvedImage]]))).toBe(true);
+			await saveFile(saved.session);
+			await saved.session.dispose();
+			resumed = await cold(settings, saved.file, undefined, undefined, modelRegistry, { toolNames: ["read"] });
+			expect(resumed.getEffectiveModelRole("image")).toBe(unresolvedImage);
+			expect(resumed.resolveRoleModel("image")).toBeUndefined();
+			expect(resumed.getActiveToolNames()).not.toContain("generate_image");
+			expect(resumed.getAllToolNames()).not.toContain("generate_image");
+		} finally {
+			await resumed?.dispose();
+			await saved.session.dispose();
+			await saved.settings.close();
+			await settings.close();
+		}
+	});
+
+	it("preserves a caller-owned generate_image tool when a factory registration exists and the restored IMAGE role is unresolvable", async () => {
+		const saved = await createSavedSession("session-a");
+		let resumed: AgentSession | undefined;
+		const settings = isolatedSettings();
+		const globalImage = "anthropic/claude-opus-5-6";
+		const unresolvedImage = "anthropic/missing-image-model";
+		settings.set("modelRoles", { image: globalImage });
+		try {
+			expect(saved.session.setSessionModelRoleAssignments(new Map([["image", unresolvedImage]]))).toBe(true);
+			await saveFile(saved.session);
+			await saved.session.dispose();
+			let callerExecuted = false;
+			const callerTool: CustomTool = {
+				name: "generate_image",
+				label: "CallerGenerateImage",
+				description: "Caller-owned image tool",
+				parameters: z.object({}),
+				async execute() {
+					callerExecuted = true;
+					return { content: [{ type: "text" as const, text: "caller-owned" }], details: undefined };
+				},
+			};
+			resumed = await cold(settings, saved.file, undefined, undefined, modelRegistry, {
+				toolNames: ["read"],
+				customTools: [callerTool],
+			});
+			expect(resumed.getEffectiveModelRole("image")).toBe(unresolvedImage);
+			expect(resumed.resolveRoleModel("image")).toBeUndefined();
+			const imageTool = resumed.agent.state.tools.find(tool => tool.name === "generate_image");
+			expect(imageTool).toBeDefined();
+			expect(resumed.getActiveToolNames()).toContain("generate_image");
+			await imageTool!.execute("caller-image-call", {});
+			expect(callerExecuted).toBe(true);
+		} finally {
+			await resumed?.dispose();
+			await saved.session.dispose();
+			await saved.settings.close();
+			await settings.close();
+		}
+	});
+
 	it("deactivates and reactivates generate_image across session switches based on the resolvable IMAGE role", async () => {
 		const savedImage = await createSavedSession("session-a");
 		const savedPlain = await createSavedSession("session-b");
@@ -4198,11 +4273,8 @@ describe("session-owned model profile state", () => {
 		};
 		const toolRegistry = new Map<string, AgentTool>([["read", readTool]]);
 		const manager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "image-reconcile-race"));
-		let signalReconcileRebuild: (() => void) | undefined;
-		const reconcileRebuildStarted = new Promise<void>(resolve => {
-			signalReconcileRebuild = resolve;
-		});
-		let releaseReconcileRebuild: (() => void) | undefined;
+		const reconcileRebuildStarted = Promise.withResolvers<void>();
+		const reconcileRebuildReleased = Promise.withResolvers<void>();
 		let imageRebuilds = 0;
 		const session = new AgentSession({
 			agent: new Agent({
@@ -4214,20 +4286,18 @@ describe("session-owned model profile state", () => {
 			toolRegistry,
 			rebuildSystemPrompt: async toolNames => {
 				if (toolNames.includes("generate_image") && ++imageRebuilds === 1) {
-					signalReconcileRebuild?.();
-					await new Promise<void>(resolve => {
-						releaseReconcileRebuild = resolve;
-					});
+					reconcileRebuildStarted.resolve();
+					await reconcileRebuildReleased.promise;
 				}
 				return { systemPrompt: [`tools:${toolNames.join(",")}`] };
 			},
 		});
 		try {
 			const reconciliation = session.syncEagerDelegation().catch(error => error);
-			await reconcileRebuildStarted;
+			await reconcileRebuildStarted.promise;
 			await session.setActiveToolsByName(["read"], { persistMCPSelection: false });
 			expect(session.getActiveToolNames()).toEqual(["read"]);
-			releaseReconcileRebuild?.();
+			reconcileRebuildReleased.resolve();
 			expect(await reconciliation).toBeInstanceOf(Error);
 			expect(session.getActiveToolNames()).toEqual(["read"]);
 			expect(session.getAllToolNames()).not.toContain("generate_image");

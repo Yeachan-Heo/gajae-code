@@ -4101,7 +4101,11 @@ function projectSessionContext(
 		sawDefaultModelChange: boolean;
 		model?: string;
 		correlationId?: string;
-		baseRoleSelection?: { entries: readonly string[]; state: ps.SessionModelProfileState };
+		baseRoleSelection?: {
+			entries: readonly string[];
+			state: ps.SessionModelProfileState;
+			previousState: ps.SessionModelProfileState | undefined;
+		};
 	};
 	const reconcileModelChangeRoleOverride = (
 		role: string,
@@ -4136,18 +4140,25 @@ function projectSessionContext(
 		model: string | undefined,
 	): boolean => {
 		const staged = pending.baseRoleSelection;
-		if (!staged || !model) return false;
+		if (!staged || !model || !staged.previousState) return false;
 		const stagedEntries = normalizeModelSelectorValue(staged.entries);
 		if (stagedEntries.length === 0) return false;
 		const overrides = staged.state.roleOverrides;
-		const candidates = [overrides.modelRoles[role], overrides.agentModelOverrides[role]].filter(
-			value => value !== undefined && value !== null,
-		);
+		const previousOverrides = staged.previousState.roleOverrides;
+		const candidates = [
+			{ path: "modelRoles" as const, value: overrides.modelRoles[role] },
+			{ path: "agentModelOverrides" as const, value: overrides.agentModelOverrides[role] },
+		].filter(candidate => candidate.value !== undefined && candidate.value !== null);
 		if (candidates.length === 0) return false;
 		return candidates.every(
-			value =>
-				util.isDeepStrictEqual(normalizeModelSelectorValue(value), stagedEntries) &&
-				selectorMatchesModelChange(value, model),
+			candidate =>
+				util.isDeepStrictEqual(normalizeModelSelectorValue(candidate.value), stagedEntries) &&
+				selectorMatchesModelChange(candidate.value, model) &&
+				// Base-format default-only profile staging also wrote state-bearing chains
+				// without role-cycle provenance. Selector/model equality alone is ambiguous;
+				// require the chain to have introduced or changed the role override relative
+				// to the prior persisted session state.
+				!util.isDeepStrictEqual(previousOverrides[candidate.path][role], candidate.value),
 		);
 	};
 
@@ -4237,6 +4248,7 @@ function projectSessionContext(
 			const selectionThinkingLevel = configuredModelChainSelectionThinkingLevel(entry);
 			if (selectionThinkingLevel !== undefined) thinkingLevel = selectionThinkingLevel ?? "off";
 			const configuredChain = normalizeConfiguredModelChainEntry(entry);
+			const previousSessionModelProfileState = sessionModelProfileState;
 			if (configuredChain?.cleared) {
 				delete configuredModelChains[configuredChain.role];
 			} else if (configuredChain) {
@@ -4260,7 +4272,11 @@ function projectSessionContext(
 							)
 								stagedRoleSelection = {
 									sawDefaultModelChange: false,
-									baseRoleSelection: { entries: configuredChain.entries, state: validated },
+									baseRoleSelection: {
+										entries: configuredChain.entries,
+										state: validated,
+										previousState: previousSessionModelProfileState,
+									},
 								};
 						}
 					} else {

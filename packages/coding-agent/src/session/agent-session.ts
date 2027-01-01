@@ -447,7 +447,7 @@ import type { PythonResult } from "../eval/py/executor";
 import { type BashArtifactSaveResult, type BashResult, executeBash as executeBashCommand } from "../exec/bash-executor";
 import type { TtsrInjectionRecord, TtsrManager, TtsrMatchContext } from "../export/ttsr";
 import type { LoadedCustomCommand } from "../extensibility/custom-commands";
-import type { CustomTool, CustomToolContext } from "../extensibility/custom-tools/types";
+import { CUSTOM_TOOL_SOURCE, type CustomTool, type CustomToolContext } from "../extensibility/custom-tools/types";
 import { CustomToolAdapter } from "../extensibility/custom-tools/wrapper";
 import type {
 	ExtensionCommandContext,
@@ -475,8 +475,9 @@ import {
 	type ContextUsage,
 	createCustomToolSettings,
 	type ExtensionTranscriptEntry,
+	type ToolDefinition,
 } from "../extensibility/extensions/types";
-import { ExtensionToolWrapper } from "../extensibility/extensions/wrapper";
+import { ExtensionToolWrapper, RegisteredToolAdapter } from "../extensibility/extensions/wrapper";
 import {
 	type LoadedSubskillActivation,
 	resolveSubskillActivationForSkillInvocation,
@@ -720,7 +721,7 @@ import type { CheckpointState } from "../tools/checkpoint";
 import type { ConfineNetworkMode } from "../tools/confine-sandbox";
 import { type CredentialBoundary, createHostedChildCredentialBoundary } from "../tools/credential-boundary";
 import { githubPermissionIntent } from "../tools/github-side-effect";
-import { getImageGenToolsWithRegistry } from "../tools/image-gen";
+import { getImageGenToolsWithRegistry, imageGenTool } from "../tools/image-gen";
 import { outputMeta, spotlightShapedTruncationMeta, wrapToolWithMetaNotice } from "../tools/output-meta";
 import {
 	normalizeLocalScheme,
@@ -33835,6 +33836,24 @@ export class AgentSession {
 	}
 
 	/**
+	 * A factory-created image adapter is owned by this session even when the SDK
+	 * registered it before persisted session role overrides were restored. Only
+	 * adapters built from the bundled imageGenTool qualify; caller-owned tools
+	 * that share the name are left untouched.
+	 */
+	#isFactoryImageGenTool(tool: AgentTool | undefined): boolean {
+		if (!tool) return false;
+		let current: AgentTool = tool;
+		while (current instanceof ExtensionToolWrapper) current = current.getInnerTool();
+		if (current instanceof RegisteredToolAdapter) {
+			const definition = current.getDefinition() as ToolDefinition & { [CUSTOM_TOOL_SOURCE]?: CustomTool };
+			if (definition[CUSTOM_TOOL_SOURCE] === imageGenTool) return true;
+		}
+		if (current instanceof CustomToolAdapter) return current.getCustomTool() === imageGenTool;
+		return false;
+	}
+
+	/**
 	 * Keep the image-generation tool registry and active set in sync with the
 	 * effective IMAGE role. Registration is retried independently of active
 	 * publication, and an adapter inserted by a failed or superseded publication
@@ -33865,6 +33884,17 @@ export class AgentSession {
 		if (!isCurrent()) return;
 		const resolvable = tools.length > 0;
 		const shouldActivate = resolvable && !this.#explicitEmptyToolSelection;
+		const existingImageTool = this.#toolRegistry.get("generate_image");
+		if (
+			existingImageTool &&
+			existingImageTool !== this.#ownedImageGenTool &&
+			this.#isFactoryImageGenTool(existingImageTool)
+		) {
+			// The SDK may register generate_image from global settings before the
+			// restored session overrides make the effective IMAGE role unresolvable.
+			// Adopt that factory adapter so deactivation can retire it as owned state.
+			this.#ownedImageGenTool = existingImageTool;
+		}
 		const insertedTools = new Map<string, AgentTool>();
 		if (resolvable) {
 			const getCustomToolContext = () => this.#getCustomToolContext();
@@ -33879,25 +33909,6 @@ export class AgentSession {
 				insertedTools.set(finalTool.name, finalTool);
 			}
 		}
-		const ownedRegisteredImageTool =
-			this.#ownedImageGenTool && this.#toolRegistry.get(this.#ownedImageGenTool.name) === this.#ownedImageGenTool
-				? this.#ownedImageGenTool
-				: undefined;
-		const activeToolNames = this.getActiveToolNames();
-		const nextActiveToolNames = shouldActivate
-			? [
-					...activeToolNames,
-					...(ownedRegisteredImageTool && !activeToolNames.includes(ownedRegisteredImageTool.name)
-						? [ownedRegisteredImageTool.name]
-						: []),
-				]
-			: activeToolNames.filter(
-					name => !ownedRegisteredImageTool || name.toLowerCase() !== ownedRegisteredImageTool.name.toLowerCase(),
-				);
-		const desiredChanged =
-			nextActiveToolNames.length !== activeToolNames.length ||
-			nextActiveToolNames.some((name, index) => name !== activeToolNames[index]);
-		if (!desiredChanged) return;
 		const fence: SessionViewRestoreFence = { isCurrent, onApplied: () => {} };
 		const rollbackInsertedTools = (): void => {
 			for (const [name, tool] of insertedTools) {
@@ -33907,21 +33918,64 @@ export class AgentSession {
 				}
 			}
 		};
+		const removeOwnedRegisteredImageTool = (): void => {
+			const owned = this.#ownedImageGenTool;
+			if (!owned) return;
+			if (this.#toolRegistry.get(owned.name) === owned) this.#toolRegistry.delete(owned.name);
+			if (this.#ownedImageGenTool === owned) this.#ownedImageGenTool = undefined;
+		};
 		let applied: number | undefined;
+		let superseded = false;
 		try {
-			applied = await this.#applyActiveToolsByName(nextActiveToolNames, {
-				fence,
-				persistMCPSelection: false,
-				explicitActiveToolSelectionGeneration,
-			});
+			while (true) {
+				const ownedRegisteredImageTool =
+					this.#ownedImageGenTool && this.#toolRegistry.get(this.#ownedImageGenTool.name) === this.#ownedImageGenTool
+						? this.#ownedImageGenTool
+						: undefined;
+				const activeToolNames = this.getActiveToolNames();
+				const nextActiveToolNames = shouldActivate
+					? [
+							...activeToolNames,
+							...(ownedRegisteredImageTool && !activeToolNames.includes(ownedRegisteredImageTool.name)
+								? [ownedRegisteredImageTool.name]
+								: []),
+						]
+					: activeToolNames.filter(
+							name =>
+								!ownedRegisteredImageTool || name.toLowerCase() !== ownedRegisteredImageTool.name.toLowerCase(),
+						);
+				const desiredChanged =
+					nextActiveToolNames.length !== activeToolNames.length ||
+					nextActiveToolNames.some((name, index) => name !== activeToolNames[index]);
+				if (!desiredChanged) break;
+				const expectedActiveToolSelectionRevision = this.#activeToolSelectionRevision;
+				applied = await this.#applyActiveToolsByName(nextActiveToolNames, {
+					fence,
+					persistMCPSelection: false,
+					explicitActiveToolSelectionGeneration,
+					expectedActiveToolSelectionRevision,
+				});
+				if (applied !== undefined) break;
+				if (
+					!isCurrent() ||
+					this.#explicitActiveToolSelectionGeneration !== explicitActiveToolSelectionGeneration ||
+					this.#activeToolSelectionRevision === expectedActiveToolSelectionRevision
+				) {
+					superseded = true;
+					break;
+				}
+				// An internal active-set change committed while the prompt rebuild yielded.
+				// Rebase the image-tool delta against the current active set and retry.
+			}
 		} catch (error) {
 			if (!this.getActiveToolNames().some(name => insertedTools.has(name))) rollbackInsertedTools();
 			throw error;
 		}
-		if (applied === undefined) {
+		if (superseded) {
 			rollbackInsertedTools();
 			throw new Error("Image-generation tool availability sync was superseded");
 		}
+		if (!shouldActivate) removeOwnedRegisteredImageTool();
 	}
 	async #applySwitchedGlobalProfile(
 		profileName: string | undefined,

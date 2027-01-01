@@ -21,7 +21,7 @@ import type { Theme } from "../../modes/theme/theme";
 import { ToolAbortError } from "../../tools/tool-errors";
 import { applyToolProxy } from "../tool-proxy";
 import { type ExtensionRunner, isFailedToolResultMediation } from "./runner";
-import type { RegisteredTool, ToolCallEventResult, ToolResultEventResult } from "./types";
+import type { RegisteredTool, ToolCallEventResult, ToolDefinition, ToolResultEventResult } from "./types";
 
 function toolAbortReason(signal: AbortSignal | undefined, fallback: string): Error {
 	return signal?.reason instanceof Error ? signal.reason : new ToolAbortError(fallback);
@@ -73,6 +73,10 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 		_context?: AgentToolContext,
 	) {
 		return this.registeredTool.definition.execute(toolCallId, params, signal, onUpdate, this.runner.createContext());
+	}
+
+	getDefinition() {
+		return this.registeredTool.definition;
 	}
 }
 

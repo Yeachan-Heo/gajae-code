@@ -17,6 +17,9 @@ import type { Theme } from "../../modes/theme/theme";
 import type { ReadonlySessionManager } from "../../session/session-manager";
 import type { TodoItem } from "../../tools/todo-write";
 
+/** Provenance symbol linking a wrapped tool definition back to its source CustomTool. */
+export const CUSTOM_TOOL_SOURCE = Symbol("gjc.customToolSource");
+
 /** Alias for clarity */
 export type CustomToolUIContext = HookUIContext;
 

@@ -633,6 +633,44 @@ describe("SessionManager configured model chain persistence", () => {
 		60_000,
 	);
 
+	it("retires an equal-list saved override after a base default-only stage and an interrupted legacy role write", async () => {
+		const root = makeTempDir();
+		const session = SessionManager.create(root, path.join(root, "sessions"));
+		const imageSelector = "anthropic/claude-opus-5-6";
+		const profileState = {
+			version: 1 as const,
+			preset: "session-a",
+			sessionScoped: true,
+			presetRoles: { defaultSelector: "anthropic/claude-sonnet-4-5", modelRoles: {}, agentModelOverrides: {} },
+			roleOverrides: { modelRoles: { image: imageSelector }, agentModelOverrides: {} },
+		};
+		try {
+			session.appendMessage({ role: "user", content: "before selection", timestamp: Date.now() });
+			session.appendSessionModelProfileState(profileState);
+			await session.ensureOnDisk();
+			await session.flush();
+			// Base-version default-only profile staging: state-bearing chain without
+			// role-cycle provenance, followed by default and interrupted role writes.
+			session.appendConfiguredModelChain({
+				role: "default",
+				entries: [imageSelector],
+				origin: "profile-activation",
+				identity: "session-a",
+				explicitHead: true,
+				cleared: false,
+				sessionModelProfileState: profileState,
+			});
+			session.appendThinkingLevelChange("off");
+			session.appendModelChange(imageSelector, "default");
+			// Interrupted base setModel(model, role): role model_change without its role chain.
+			session.appendModelChange(imageSelector, "image");
+			const context = session.buildSessionContext();
+			expect(context.sessionModelProfileState?.roleOverrides.modelRoles.image).toBeUndefined();
+		} finally {
+			await session.close();
+		}
+	});
+
 	it("retires an equal-list saved override after a head default-only stage and an interrupted legacy role write", async () => {
 		const root = makeTempDir();
 		const session = SessionManager.create(root, path.join(root, "sessions"));
@@ -690,6 +728,12 @@ describe("SessionManager configured model chain persistence", () => {
 				initial.appendMessage({ role: "user", content: "before role selection", timestamp: Date.now() });
 				await initial.ensureOnDisk();
 				await initial.flush();
+				// Prior profile state without the image override; the staged chain below
+				// introduces it, which is independent evidence the role cycle completed.
+				initial.appendSessionModelProfileState({
+					...profileState,
+					roleOverrides: { modelRoles: {}, agentModelOverrides: {} },
+				});
 				// Base-format completed staged role cycle without correlation metadata.
 				initial.appendConfiguredModelChain({
 					role: "default",
