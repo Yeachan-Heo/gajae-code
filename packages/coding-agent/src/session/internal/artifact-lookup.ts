@@ -1,0 +1,204 @@
+import * as fsSync from "node:fs";
+import { artifactFileId } from "../artifact-filename";
+
+/** Claim content is a single payload filename; larger content is malformed. */
+export const MAX_ARTIFACT_CLAIM_BYTES = 4096;
+
+export type ParsedArtifactClaim = { kind: "empty" } | { kind: "named"; filename: string } | { kind: "invalid" };
+
+export function parseArtifactClaimBytes(bytes: Uint8Array, id: string): ParsedArtifactClaim {
+	if (bytes.byteLength === 0) return { kind: "empty" };
+	if (bytes.byteLength > MAX_ARTIFACT_CLAIM_BYTES) return { kind: "invalid" };
+	let text: string;
+	try {
+		text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+	} catch {
+		return { kind: "invalid" };
+	}
+	if (!/^[a-zA-Z0-9_.-]+$/.test(text)) return { kind: "invalid" };
+	if (artifactFileId(text) !== id) return { kind: "invalid" };
+	return { kind: "named", filename: text };
+}
+
+export type LegacyArtifactEntry =
+	| { kind: "file"; filename: string; claimed: boolean }
+	| { kind: "ambiguous" }
+	| { kind: "claimOnly" };
+
+export type LegacyArtifactBuildEntry =
+	| { kind: "file"; id: string; filename: string; claimed: boolean }
+	| { kind: "ambiguous"; id: string }
+	| { kind: "claimOnly"; id: string };
+
+const ENTRY_CLAIMED_FILE = 1;
+const ENTRY_UNCLAIMED_FILE = 2;
+const ENTRY_AMBIGUOUS = 3;
+const ENTRY_CLAIM_ONLY = 4;
+
+/**
+ * Compact immutable per-ID legacy view built from one root listing. Records are
+ * packed as [kind][idLen u16][id][nameLen u16][name], sorted by exact ID
+ * spelling, with a uint32 offset table. This keeps 50k short legacy names near
+ * 1.5 MB instead of retaining a JS Map of 50k strings/pairs.
+ */
+export class LegacyArtifactMap {
+	readonly #blob: Buffer;
+	readonly #offsets: Uint32Array;
+	readonly #count: number;
+
+	private constructor(blob: Buffer, offsets: Uint32Array, count: number) {
+		this.#blob = blob;
+		this.#offsets = offsets;
+		this.#count = count;
+	}
+
+	static build(entries: readonly LegacyArtifactBuildEntry[]): LegacyArtifactMap {
+		const sorted = entries.slice().sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+		const chunks: Buffer[] = [];
+		const offsets = new Uint32Array(sorted.length + 1);
+		let total = 0;
+		for (let index = 0; index < sorted.length; index++) {
+			const entry = sorted[index]!;
+			const idBytes = Buffer.from(entry.id, "utf8");
+			const nameBytes = entry.kind === "file" ? Buffer.from(entry.filename, "utf8") : undefined;
+			const length = 1 + 2 + idBytes.byteLength + (nameBytes ? 2 + nameBytes.byteLength : 0);
+			const record = Buffer.allocUnsafe(length);
+			offsets[index] = total;
+			record[0] =
+				entry.kind === "ambiguous"
+					? ENTRY_AMBIGUOUS
+					: entry.kind === "claimOnly"
+						? ENTRY_CLAIM_ONLY
+						: entry.claimed
+							? ENTRY_CLAIMED_FILE
+							: ENTRY_UNCLAIMED_FILE;
+			record.writeUInt16BE(idBytes.byteLength, 1);
+			idBytes.copy(record, 3);
+			if (nameBytes) {
+				const nameLengthOffset = 3 + idBytes.byteLength;
+				record.writeUInt16BE(nameBytes.byteLength, nameLengthOffset);
+				nameBytes.copy(record, nameLengthOffset + 2);
+			}
+			chunks.push(record);
+			total += length;
+		}
+		offsets[sorted.length] = total;
+		return new LegacyArtifactMap(Buffer.concat(chunks, total), offsets, sorted.length);
+	}
+
+	get(id: string): LegacyArtifactEntry | undefined {
+		if (this.#count === 0) return undefined;
+		const target = Buffer.from(id, "utf8");
+		let low = 0;
+		let high = this.#count - 1;
+		while (low <= high) {
+			const mid = (low + high) >>> 1;
+			const start = this.#offsets[mid]!;
+			const idLength = this.#blob.readUInt16BE(start + 1);
+			const recordId = this.#blob.subarray(start + 3, start + 3 + idLength);
+			const comparison = Buffer.compare(recordId, target);
+			if (comparison === 0) {
+				const kind = this.#blob[start]!;
+				if (kind === ENTRY_AMBIGUOUS) return { kind: "ambiguous" };
+				if (kind === ENTRY_CLAIM_ONLY) return { kind: "claimOnly" };
+				const nameLengthOffset = start + 3 + idLength;
+				const nameLength = this.#blob.readUInt16BE(nameLengthOffset);
+				const nameStart = nameLengthOffset + 2;
+				const filename = this.#blob.toString("utf8", nameStart, nameStart + nameLength);
+				return { kind: "file", filename, claimed: kind === ENTRY_CLAIMED_FILE };
+			}
+			if (comparison < 0) low = mid + 1;
+			else high = mid - 1;
+		}
+		return undefined;
+	}
+}
+
+export interface LookupRootStamp {
+	readonly mtimeNs: bigint;
+	readonly ctimeNs: bigint;
+}
+
+export function captureLookupRootStamp(rootPath: string): LookupRootStamp | null {
+	const stat = fsSync.lstatSync(rootPath, { bigint: true, throwIfNoEntry: false });
+	if (!stat) return null;
+	return { mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs };
+}
+
+export function sameLookupRootStamp(a: LookupRootStamp, b: LookupRootStamp): boolean {
+	return a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+}
+
+export type LookupClaimRead =
+	| { kind: "absent" }
+	| { kind: "empty" }
+	| { kind: "named"; filename: string }
+	| { kind: "invalid" };
+
+export interface ArtifactLookupAccess<T> {
+	readClaim(id: string): LookupClaimRead;
+	verifyLeaf(filename: string): T | null;
+	listDirect(id: string): Promise<T | null>;
+	ensureLegacyState(refresh: boolean): Promise<boolean>;
+	legacyEntry(id: string): LegacyArtifactEntry | undefined;
+	rootStampChanged(): boolean;
+}
+
+/**
+ * Resolve one numeric artifact ID against a named claim and the shared legacy
+ * cold-pass map. Named claims verify directly without listing the root; empty
+ * claims consult the cold map and re-list when the root listing stamp changed.
+ */
+export async function resolveArtifactById<T>(id: string, access: ArtifactLookupAccess<T>): Promise<T | null> {
+	const claim = access.readClaim(id);
+	if (claim.kind === "named") {
+		// A supported writer publishes the named claim before its payload and never
+		// changes the claim, so the named candidate is the only file this ID can own.
+		if (access.legacyEntry(id)?.kind === "ambiguous") return access.listDirect(id);
+		return access.verifyLeaf(claim.filename);
+	}
+	if (claim.kind === "invalid") return access.listDirect(id);
+
+	const ready = await access.ensureLegacyState(false);
+	if (!ready) return access.listDirect(id);
+
+	for (let refresh = 0; refresh < 2; refresh++) {
+		const entry = access.legacyEntry(id);
+		if (entry?.kind === "ambiguous") return access.listDirect(id);
+		if (claim.kind === "empty") {
+			if (entry?.kind === "file") {
+				if (entry.claimed) return access.verifyLeaf(entry.filename);
+				return access.listDirect(id);
+			}
+			if (entry === undefined) {
+				// An empty claim absent from the cold map was created after that
+				// listing. List once now even if the coarse directory timestamp
+				// aliases; the refreshed map records its claim-only marker.
+				const refreshed = await access.ensureLegacyState(true);
+				if (!refreshed) return access.listDirect(id);
+			} else if (entry.kind === "claimOnly") {
+				if (!access.rootStampChanged()) return null;
+				const refreshed = await access.ensureLegacyState(true);
+				if (!refreshed) return access.listDirect(id);
+				if (access.legacyEntry(id)?.kind === "claimOnly") return null;
+			}
+		} else {
+			// No claim: a payload recorded during the cold pass is served from
+			// the map unless it was unclaimed, which keeps a direct listing per
+			// lookup so late duplicates stay ambiguous.
+			if (entry?.kind === "file") {
+				if (entry.claimed) return access.verifyLeaf(entry.filename);
+				return access.listDirect(id);
+			}
+			if (entry?.kind === "claimOnly") {
+				if (!access.rootStampChanged()) return null;
+				const refreshed = await access.ensureLegacyState(true);
+				if (!refreshed) return access.listDirect(id);
+				if (access.legacyEntry(id)?.kind === "claimOnly") return null;
+				continue;
+			}
+			return null;
+		}
+	}
+	return access.listDirect(id);
+}
