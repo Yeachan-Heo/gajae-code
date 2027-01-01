@@ -8701,7 +8701,9 @@ type RecoverableUncertainClose = EffectMarker;
  * row proves creation succeeded. Its exact indexed identity, recorded
  * incarnation, and a unique source-root generation make it recoverable through
  * the ordinary close path; uncertain creates, forced stale releases, and
- * idle-fenced requests keep the existing refusal.
+ * idle-fenced requests keep the existing refusal. Spawn-launched children close
+ * through spawn authority before the generic close path and do not leave this
+ * index row; any idle-fenced spawn close likewise keeps its existing refusal.
  */
 function recoverableUncertainCloseAuthority(
 	broker: Broker,
@@ -8772,7 +8774,14 @@ async function settleRecoveredUncertainCloseLedger(broker: Broker, id: string, i
 	for (const uncertainIdentity of broker.ledger.uncertainCloseIdentitiesForSession(id, identity)) {
 		const entry = broker.ledger.get(uncertainIdentity);
 		if (entry?.state !== "terminal_uncertain") continue;
-		await broker.ledger.transition(uncertainIdentity, "terminal_error");
+		const response = entry.response ?? {
+			ok: false as const,
+			error: {
+				code: "terminal_uncertain" as const,
+				message: "Session close was settled by a later exact-identity close recovery.",
+			},
+		};
+		await broker.ledger.transition(uncertainIdentity, "terminal_error", { response });
 	}
 }
 

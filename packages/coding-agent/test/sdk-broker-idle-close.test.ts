@@ -872,6 +872,64 @@ test("a base failed-close uncertain row closes an already-exited host without a 
 	}
 }, 45_000);
 
+test("a response-less uncertain close ledger row stays valid after recovery and broker restart", async () => {
+	const host = await fixture();
+	const realKill = process.kill;
+	const kill = spyOn(process, "kill");
+	const signalRoot = spyOn(native.Process.prototype, "signalRoot");
+	let hostPid = 0;
+	try {
+		await host.idle();
+		const row = await seedBaseFailedCloseRow(host);
+		hostPid = row.pid;
+		const locator = row.locator;
+		const identity = "base-crash-close-live";
+		await host.broker.ledger.begin(identity, "base-crash-close-request", {
+			operationKey: "session.close\u0000base-crash-close-key",
+			fingerprint: "base-crash-close-fingerprint",
+			intendedSessionId: host.sessionId,
+		});
+		await host.broker.ledger.transition(identity, "effect_started", {
+			intendedSessionId: host.sessionId,
+			effectMarker: "base-crash-close-marker",
+		});
+		await host.broker.stop();
+		await host.broker.start();
+		expect(host.broker.ledger.get(identity)).toMatchObject({ state: "terminal_uncertain" });
+		expect(host.broker.ledger.get(identity)?.response).toBeUndefined();
+		const closed = await host.broker.handleRequest(
+			"session.close",
+			{ sessionId: host.sessionId },
+			"recover-response-less-close",
+		);
+		expect(closed).toMatchObject({ ok: true, result: { sessionId: host.sessionId } });
+		await host.broker.stop();
+		await host.broker.start();
+		const settled = host.broker.ledger.get(identity);
+		expect(settled).toMatchObject({ state: "terminal_error" });
+		expect(settled?.response).toBeObject();
+		expect(settled?.responseDigest).toBeString();
+		const sessionPath = await findSessionTranscript(host.root, host.sessionId);
+		if (!sessionPath) throw new Error("Missing session transcript");
+		const deleted = await host.broker.handleRequest(
+			"session.delete",
+			{ sessionId: host.sessionId, sessionPath, cwd: locator.cwd },
+			"delete-after-response-less-recovery",
+		);
+		expect(deleted).toEqual({ ok: true, result: { sessionId: host.sessionId } });
+	} finally {
+		kill.mockRestore();
+		signalRoot.mockRestore();
+		if (hostPid) {
+			try {
+				realKill(hostPid, "SIGKILL");
+			} catch {}
+			await waitForProcessAbsent(hostPid).catch(() => undefined);
+		}
+		await host.cleanup();
+	}
+}, 30_000);
+
 test("a base failed-close uncertain row refuses reused, unreadable, and missing incarnations without signalling", async () => {
 	for (const variant of ["reused", "unreadable", "missing"] as const) {
 		const host = await fixture();
