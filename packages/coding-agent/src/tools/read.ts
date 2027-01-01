@@ -56,6 +56,7 @@ import {
 } from "../utils/video-read";
 import { buildDirectoryTree, type DirectoryTree } from "../workspace-tree";
 import { type ArchiveReader, openArchive, parseArchivePathCandidates } from "./archive-reader";
+import { captureToolArtifactOwner, guardArtifactDirectories } from "./artifact-owner";
 import { artifactReadContext } from "./artifact-read-context";
 import { confinedDirectoryTree, confinedGlob } from "./confine-walk";
 import {
@@ -4296,17 +4297,25 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			throw new ToolError("Cannot combine query extraction with line selectors");
 		}
 
+		const assertOwner =
+			scheme === "agent" || scheme === "artifact"
+				? captureToolArtifactOwner(this.session, { denial: "Session artifact read is not authorized" })
+				: undefined;
 		const artifact = scheme === "artifact" ? artifactReadContext(this.session) : undefined;
 		const resource = await internalRouter.resolve(url, {
 			cwd: this.session.cwd,
-			...(artifact?.context ?? {
-				getArtifactsDir: () => this.session.getArtifactsDir?.() ?? null,
-				getAuthorizedArtifactsDirs: () => this.session.getAuthorizedArtifactsDirs?.() ?? [],
-			}),
+			...artifact?.context,
+			...(assertOwner
+				? guardArtifactDirectories(artifact?.context ?? this.session, assertOwner)
+				: {
+						getArtifactsDir: () => this.session.getArtifactsDir?.() ?? null,
+						getAuthorizedArtifactsDirs: () => this.session.getAuthorizedArtifactsDirs?.() ?? [],
+					}),
 			settings: this.session.settings,
 			signal,
 			mcpManager: this.session.getMcpManager?.(),
 		});
+		assertOwner?.();
 		artifact?.validate(resource.sourcePath);
 		const details: ReadToolDetails = { resolvedPath: resource.sourcePath, contentType: resource.contentType };
 		// issue:// and pr:// are remote third-party text. SSH artifacts are marked

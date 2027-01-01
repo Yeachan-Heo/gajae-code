@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.24.4] - 2027-01-01
+
+### Fixed
+
+- `GJC_CONFIG_DIR` and `PI_CONFIG_DIR` values with a leading separator followed by escaping `..` segments, such as `/../name`, no longer move the config directory outside the home directory. They are ignored like other escaping values.
+
 ## [0.24.3] - 2026-12-30
 
 ## [0.24.2] - 2026-12-30

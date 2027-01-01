@@ -350,6 +350,7 @@ const NOT_TRANSCRIPT_WRITERS: Record<string, Writer> = {
 	// Swaps the in-memory restart-seed receipts root and mask; the transcript is only re-projected.
 	setRestartSeedProjectionPolicy: (m, { file }) => m.setRestartSeedProjectionPolicy(path.dirname(file)),
 	stageAdoptedArtifactManagerForTransition: m => m.stageAdoptedArtifactManagerForTransition(),
+	stageEphemeralArtifactsForHandoff: m => m.stageEphemeralArtifactsForHandoff(),
 	ensureArtifactManager: m => m.ensureArtifactManager(),
 	sanitizeLoadedOpenAIResponsesReplayMetadata: m => m.sanitizeLoadedOpenAIResponsesReplayMetadata(),
 	branch: (m, { first }) => m.branch(first),
