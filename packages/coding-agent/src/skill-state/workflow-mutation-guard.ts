@@ -3228,24 +3228,36 @@ function isEvalBridgeToolCall(script: string, index: number): boolean {
 	return /(?:^|[^\w$.])\(?\s*tool\s*\)?\s*\.\s*$/.test(script.slice(0, index));
 }
 
+interface PythonOutputStreamProvenance {
+	compromised: boolean;
+	redirected: boolean;
+}
+
 /**
  * A Python stdout/stderr write is only read-only while the stream binding is
  * unmistakably the literal `sys.stdout`/`sys.stderr` call. An aliased or
  * rebound `sys` module (`stream = sys; stream.stdout = ZipFile(...)`) can
  * replace the stream, and aliasing the stream lets a later `.write = ...`
- * replace the method. Strip strings/comments, preserve stream-key literals,
- * and fail closed on any stream-targeted mutation or `sys` rebinding.
+ * replace the method. Any `contextlib.redirect_stdout`/`redirect_stderr`
+ * call replaces the stream as well. Strip strings/comments, preserve stream-key
+ * literals, and fail closed on stream-targeted mutations or `sys` rebinding,
+ * while leaving unrelated data assignments (mapping keys named stdout/stderr/
+ * write) alone by constraining receivers to proven stream aliases.
  */
-function pythonOutputStreamProvenanceCompromised(script: string, depth = 0): boolean {
-	if (depth > 8) return true;
+function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputStreamProvenance {
+	if (depth > 8) return { compromised: true, redirected: true };
 	let code = "";
+	let compromised = false;
+	let redirected = false;
 	for (let index = 0; index < script.length; ) {
 		const isFString =
 			(script[index] === "'" || script[index] === '"') &&
 			/(?:^|[^\w])(?:[rR]?[fF]|[fF][rR])$/.test(script.slice(Math.max(0, index - 3), index));
 		const fString = isFString ? pythonFStringExecutableCode(script, index) : undefined;
 		if (fString) {
-			if (pythonOutputStreamProvenanceCompromised(fString.code, depth + 1)) return true;
+			const nested = pythonOutputStreamProvenance(fString.code, depth + 1);
+			compromised ||= nested.compromised;
+			redirected ||= nested.redirected;
 			code += ";";
 			index = fString.end;
 			continue;
@@ -3262,18 +3274,122 @@ function pythonOutputStreamProvenanceCompromised(script: string, depth = 0): boo
 	}
 	code = code.replace(/\\\r?\n/g, " ");
 
-	const assignment = "(?:\\*\\*=|\\/\\/=|>>=|<<=|:=|[+\\-*\\/%&|^@]?=(?!=|>))";
-	const streamAssignment = new RegExp(
-		`(?:\\.\\s*(?:stdout|stderr|write)(?![\\w$])|\\[\\s*["'](?:stdout|stderr|write)["']\\s*\\])(?:\\s*(?:\\.\\s*[A-Za-z_]\\w*|\\[[^\\]\\n]*\\]))*\\s*${assignment}`,
-	);
-	const sysRebinding = new RegExp(`(?:^|[^\\w.])sys\\s*(?::[^=\\n]+)?${assignment}`);
-	return (
-		streamAssignment.test(code) ||
-		sysRebinding.test(code) ||
+	if (
 		/(?:^|[^\w])(?:setattr|delattr|__setattr__|__delattr__)\s*\(/.test(code) ||
 		/(?:^|[^\w])del\s+[^;\n]*(?:\.\s*(?:stdout|stderr|write)\b|\bsys\b)/.test(code) ||
 		/\b(?:import|from)\s+[^\n]*\bas\s+sys\b/.test(code)
+	) {
+		compromised = true;
+	}
+
+	const sysAliases = new Set<string>(["sys"]);
+	const streamAliases = new Set<string>();
+	const redirectAliases = new Set<string>(["redirect_stdout", "redirect_stderr"]);
+	for (const statement of code.matchAll(/(?:^|[;\n])\s*import\s+([^\n;]+)/g)) {
+		for (const item of (statement[1] ?? "").split(",")) {
+			const match = /^\s*([A-Za-z_]\w*)(?:\s+as\s+([A-Za-z_]\w*))?\s*$/.exec(item);
+			if (!match) continue;
+			if (match[1] === "sys") sysAliases.add(match[2] ?? "sys");
+		}
+	}
+	for (const statement of code.matchAll(/(?:^|[;\n])\s*from\s+sys\s+import\s+(?:\(([^)]*)\)|([^\n;]+))/g)) {
+		const names = statement[1] ?? statement[2] ?? "";
+		for (const item of names.split(",")) {
+			const match = /^\s*([A-Za-z_]\w*|\*)(?:\s+as\s+([A-Za-z_]\w*))?\s*$/.exec(item.trim());
+			if (!match) continue;
+			if (match[1] === "*") {
+				streamAliases.add("stdout");
+				streamAliases.add("stderr");
+				continue;
+			}
+			if (match[1] === "stdout" || match[1] === "stderr") streamAliases.add(match[2] ?? match[1]);
+		}
+	}
+	for (const statement of code.matchAll(/(?:^|[;\n])\s*from\s+contextlib\s+import\s+(?:\(([^)]*)\)|([^\n;]+))/g)) {
+		const names = statement[1] ?? statement[2] ?? "";
+		for (const item of names.split(",")) {
+			const match = /^\s*([A-Za-z_]\w*)(?:\s+as\s+([A-Za-z_]\w*))?\s*$/.exec(item.trim());
+			if (!match) continue;
+			if (match[1] === "redirect_stdout" || match[1] === "redirect_stderr") {
+				redirectAliases.add(match[2] ?? match[1]);
+			}
+		}
+	}
+
+	const referenceAt = (start: number): "sys" | "stream" | undefined => {
+		const root = /^([A-Za-z_]\w*)/.exec(code.slice(start));
+		if (!root) return undefined;
+		let cursor = start + root[0].length;
+		const attributes: string[] = [];
+		for (;;) {
+			while (code[cursor] === " " || code[cursor] === "\t") cursor += 1;
+			if (code[cursor] === ".") {
+				cursor += 1;
+				while (code[cursor] === " " || code[cursor] === "\t") cursor += 1;
+				const attribute = /^[A-Za-z_]\w*/.exec(code.slice(cursor));
+				if (!attribute) return undefined;
+				attributes.push(attribute[0]);
+				cursor += attribute[0].length;
+				continue;
+			}
+			if (code[cursor] === "[") {
+				const key = /^\[\s*(["'])([A-Za-z_]\w*)\1\s*\]/.exec(code.slice(cursor));
+				if (!key) return undefined;
+				attributes.push(key[2]!);
+				cursor += key[0].length;
+				continue;
+			}
+			break;
+		}
+		let after = cursor;
+		while (code[after] === " " || code[after] === "\t") after += 1;
+		const terminator = code[after] ?? "";
+		if (terminator !== "" && !";\n\r,:".includes(terminator)) return undefined;
+		const name = root[1]!;
+		if (attributes.length === 0) {
+			if (sysAliases.has(name)) return "sys";
+			if (streamAliases.has(name)) return "stream";
+			return undefined;
+		}
+		if (sysAliases.has(name) && attributes.length === 1) {
+			if (attributes[0] === "stdout" || attributes[0] === "stderr") return "stream";
+		}
+		return undefined;
+	};
+	for (const statement of code.matchAll(
+		/(?:^|[;\n])[ \t]*((?:[A-Za-z_]\w*[ \t]*(?::[^=\n;]+?)?[ \t]*=(?![=>])[ \t]*)+)/g,
+	)) {
+		const rhsStart = (statement.index ?? 0) + statement[0].length;
+		const reference = referenceAt(rhsStart);
+		if (!reference) continue;
+		for (const target of (statement[1] ?? "").matchAll(/([A-Za-z_]\w*)[ \t]*(?::[^=\n;]+?)?[ \t]*=(?![=>])/g)) {
+			const name = target[1]!;
+			if (reference === "sys") sysAliases.add(name);
+			else streamAliases.add(name);
+		}
+	}
+
+	const escapeList = (names: Set<string>): string =>
+		[...names].map(name => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+	const assignment = "(?:\\*\\*=|\\/\\/=|>>=|<<=|:=|[+\\-*\\/%&|^@]?=(?!=|>))";
+	const chain = "(?:\\s*(?:\\.\\s*[A-Za-z_]\\w*|\\[[^\\]\\n]*\\]))*";
+	const annotation = "(?:\\s*:\\s*[^=\\n;]+?)?";
+	const sysStreamMutation = new RegExp(
+		`(?<![\\w$])(?:${escapeList(sysAliases)})(?:\\s*\\.\\s*(?:stdout|stderr|write)(?![\\w$])|\\s*\\[\\s*["'](?:stdout|stderr|write)["']\\s*\\])${chain}${annotation}\\s*${assignment}`,
 	);
+	const streamRoots = streamAliases.size > 0 ? escapeList(streamAliases) : undefined;
+	const streamObjectMutation = streamRoots
+		? new RegExp(
+				`(?<![\\w$])(?:${streamRoots})(?:\\s*\\.\\s*write(?![\\w$])|\\s*\\[\\s*["']write["']\\s*\\])${chain}${annotation}\\s*${assignment}`,
+			)
+		: undefined;
+	const sysRebinding = new RegExp(`(?:^|[^\\w.$])sys(?:\\s*:\\s*[^=\\n;]+?)?\\s*${assignment}`);
+	if (sysStreamMutation.test(code) || (streamObjectMutation?.test(code) ?? false) || sysRebinding.test(code)) {
+		compromised = true;
+	}
+	const redirectCall = new RegExp(`(?:^|[^\\w])(?:${escapeList(redirectAliases)})\\s*\\(`);
+	if (redirectCall.test(code)) redirected = true;
+	return { compromised, redirected };
 }
 
 function interpreterCodeContainsWriteApi(
@@ -3284,10 +3400,11 @@ function interpreterCodeContainsWriteApi(
 	const apiAtStart = api ? new RegExp(`^(?:${api.source})`, "i") : undefined;
 	// Reflective mutation of a stream object defeats the stdout/stderr write
 	// exemption: the method that runs may write to a file. Fail closed instead.
+	const pythonProvenance = language === "py" ? pythonOutputStreamProvenance(script) : undefined;
 	const streamMutated =
 		INTERPRETER_OUTPUT_METHOD_ASSIGNMENT_RE.test(script) ||
 		INTERPRETER_OUTPUT_STREAM_MUTATION_RE.test(script) ||
-		(language === "py" && pythonOutputStreamProvenanceCompromised(script));
+		(pythonProvenance !== undefined && (pythonProvenance.compromised || pythonProvenance.redirected));
 	let index = 0;
 	while (index < script.length) {
 		if (language === "js" && script[index] === "`") {
@@ -5546,7 +5663,7 @@ function pathlibOpenModeWrites(code: string, methodAt: number): boolean | null {
 	return unknownMode ? null : modeWrites(mode);
 }
 
-type PythonFileImportModule = "os" | "shutil" | "pathlib";
+type PythonFileImportModule = "os" | "shutil" | "pathlib" | "zipfile";
 
 interface PythonFileImportAliases {
 	direct: Map<string, { module: PythonFileImportModule; name: string }>;
@@ -5574,7 +5691,9 @@ function collectPythonFileImportAliases(code: string): PythonFileImportAliases {
 	const known = (value: string): PythonFileImportModule | undefined => {
 		// CPython exposes the POSIX filesystem primitives through both `os` and `posix`.
 		const normalized = value === "posix" ? "os" : value;
-		return normalized === "os" || normalized === "shutil" || normalized === "pathlib" ? normalized : undefined;
+		return normalized === "os" || normalized === "shutil" || normalized === "pathlib" || normalized === "zipfile"
+			? normalized
+			: undefined;
 	};
 	for (const statement of sanitized.matchAll(/(?:^|[;\n])\s*import\s+([^\n;]+)/g)) {
 		for (const item of (statement[1] ?? "").split(",")) {
@@ -5585,7 +5704,7 @@ function collectPythonFileImportAliases(code: string): PythonFileImportAliases {
 		}
 	}
 	for (const statement of sanitized.matchAll(
-		/(?:^|[;\n])\s*from\s+(os|posix|shutil|pathlib)\s+import\s+(?:\(([^)]*)\)|([^\n;]+))/g,
+		/(?:^|[;\n])\s*from\s+(os|posix|shutil|pathlib|zipfile)\s+import\s+(?:\(([^)]*)\)|([^\n;]+))/g,
 	)) {
 		const module = known(statement[1] ?? "") as PythonFileImportModule;
 		for (const rawItem of (statement[2] ?? statement[3] ?? "").split(",")) {
@@ -5601,12 +5720,32 @@ function collectPythonFileImportAliases(code: string): PythonFileImportAliases {
 			direct.set(match[2] ?? imported, { module, name: imported });
 		}
 	}
+	let changed = true;
+	while (changed) {
+		changed = false;
+		for (const statement of sanitized.matchAll(
+			/(?:^|[;\n])[ \t]*([A-Za-z_]\w*)[ \t]*=[ \t]*([A-Za-z_]\w*)(?:[ \t]*\.[ \t]*([A-Za-z_]\w*))?/g,
+		)) {
+			const target = statement[1]!;
+			const sourceRoot = statement[2]!;
+			const sourceAttr = statement[3];
+			const isZipFileReference = sourceAttr
+				? sourceAttr === "ZipFile" &&
+					(sourceRoot === "zipfile" || modules.get(sourceRoot) === "zipfile" || star.has("zipfile"))
+				: sourceRoot === "ZipFile" ||
+					(direct.get(sourceRoot)?.module === "zipfile" && direct.get(sourceRoot)?.name === "ZipFile");
+			if (!isZipFileReference) continue;
+			if (direct.get(target)?.module === "zipfile" && direct.get(target)?.name === "ZipFile") continue;
+			direct.set(target, { module: "zipfile", name: "ZipFile" });
+			changed = true;
+		}
+	}
 	return { direct, modules, star };
 }
 
 /** Calls inside strings or comments are skipped. A non-literal write path fails closed. */
 function scanInterpreterWrites(code: string, language: "py" | "js", targets: ExtractedTargets): void {
-	if (language === "py" && pythonOutputStreamProvenanceCompromised(code)) {
+	if (language === "py" && pythonOutputStreamProvenance(code).compromised) {
 		targets.explicitMutation = true;
 		targets.unknown = true;
 		return;
@@ -5692,6 +5831,12 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 			(dotted === "" &&
 				(name === "Path" || (importedDirect?.module === "pathlib" && importedDirect.name === "Path"))) ||
 			(language === "py" && dotted === "Path" && (name === "pathlib" || importedModule === "pathlib"));
+		const zipFileCtor =
+			language === "py" &&
+			((dotted === "" &&
+				(name === "ZipFile" || (importedDirect?.module === "zipfile" && importedDirect.name === "ZipFile"))) ||
+				(dotted === "ZipFile" &&
+					(name === "zipfile" || importedModule === "zipfile" || (pythonAliases?.star.has("zipfile") ?? false))));
 		const moduleName = importedModule ?? (name === "os" || name === "shutil" ? (name as "os" | "shutil") : undefined);
 		const starMutator =
 			dotted === "" &&
@@ -5706,7 +5851,7 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 				starMutator);
 		const jsCall =
 			language === "js" && ((JS_FS_MUTATORS.has(name) && dotted === "") || (name === "Bun" && dotted === "write"));
-		if (!paren || (!helper && !(open && dotted === "") && !pathCtor && !osCall && !jsCall)) {
+		if (!paren || (!helper && !(open && dotted === "") && !pathCtor && !zipFileCtor && !osCall && !jsCall)) {
 			index += name.length;
 			continue;
 		}
@@ -5758,7 +5903,7 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 			index = Math.max(argAt, index + 1);
 			continue;
 		}
-		if (open && dotted === "") {
+		if ((open && dotted === "") || zipFileCtor) {
 			literalWrite(targets, first.raw, openModeWrites(code, first));
 			index = Math.max(first.end, index + 1);
 			continue;

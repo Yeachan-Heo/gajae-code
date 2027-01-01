@@ -4640,4 +4640,60 @@ describe("unresolved bash mutation guard", () => {
 		}
 		expect(await Bun.file(runtimeState).text()).toBe(persisted);
 	});
+
+	it("keeps independent Python file constructors blocked beside an exempt stdout write", async () => {
+		const cwd = await makeTempRoot();
+		const runtimeState = sessionRuntimeStatePath(cwd, "session-b");
+		await fs.mkdir(path.dirname(runtimeState), { recursive: true });
+		const persisted = '{"version":1,"status":"idle"}\n';
+		await Bun.write(runtimeState, persisted);
+		const target = path.relative(cwd, runtimeState);
+		for (const command of [
+			`python3 -c 'import sys, zipfile; zipfile.ZipFile(${JSON.stringify(target)},"w"); sys.stdout.write("x")'`,
+			`python3 -c 'import sys, zipfile; zipfile.ZipFile(${JSON.stringify(target)}, mode="w"); sys.stderr.write("x")'`,
+			`python3 -c 'import sys; from zipfile import ZipFile; ZipFile(${JSON.stringify(target)}, "w"); sys.stdout.write("x")'`,
+			`python3 -c 'import sys, zipfile; z = zipfile.ZipFile; z(${JSON.stringify(target)}, "w"); sys.stdout.write("x")'`,
+			`python3 -c 'import contextlib, sys, zipfile; contextlib.redirect_stdout(zipfile.ZipFile(${JSON.stringify(target)},"w")); sys.stdout.write("x")'`,
+			`python3 -c 'import contextlib, sys, zipfile; contextlib.redirect_stderr(zipfile.ZipFile(${JSON.stringify(target)},"w")); sys.stderr.write("x")'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+		}
+		expect(await Bun.file(runtimeState).text()).toBe(persisted);
+	});
+
+	it("does not exempt Python stdout writes after stream redirection", async () => {
+		const cwd = await makeTempRoot();
+		for (const command of [
+			`python3 -c 'import contextlib, sys; contextlib.redirect_stdout(sys.stderr); sys.stdout.write("x")'`,
+			`python3 -c 'import sys; from contextlib import redirect_stderr as redirect; redirect(sys.stdout); sys.stderr.write("x")'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+		}
+	});
+
+	it("does not treat ordinary Python mapping assignments as stream mutations", async () => {
+		const cwd = await makeTempRoot();
+		for (const command of [
+			`python3 -c 'd={"write":1}; d["write"]=2; print(d)'`,
+			`python3 -c 'd={"stdout":1}; d["stdout"]="captured"; d["stderr"]=d["stdout"]; print(d)'`,
+			`python3 -c 'import sys; d={}; d["write"]=2; sys.stdout.write("status")'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+		for (const code of [
+			'result = {}\nresult["stdout"] = "captured text"\nprint(result)\n',
+			'd = {"write": 1}\nd["write"] = 2\nprint(d)\n',
+		]) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("python"),
+				args: { code },
+			});
+			expect({ code, blocked: decision.blocked }).toEqual({ code, blocked: false });
+		}
+	});
 });
