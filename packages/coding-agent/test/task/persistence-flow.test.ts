@@ -1414,8 +1414,9 @@ describe("isolated task persistence recovery", () => {
 		const resultText = await runTask(await TaskTool.create(createSession("branch")), [task("StashSummaryLease")]);
 
 		expect(resultText).toContain("Merged 1 branch: gjc/task/StashSummaryLease");
+		expect(resultText).toContain("The stash was already applied, but cleanup was not confirmed.");
 		expect(resultText).toContain(
-			"The stash was already applied, but cleanup was not confirmed: stash ref cleanup did not confirm removal.",
+			"<untrusted-content>\nStash cleanup diagnostics:\nstash ref cleanup did not confirm removal\n</untrusted-content>",
 		);
 		expect(resultText).toContain("Do not re-apply this entry");
 		expect(resultText).not.toContain("Stash restore conflict");
@@ -1682,7 +1683,10 @@ describe("isolated task persistence recovery", () => {
 
 		expect(resultText).toContain("Merged 1 branch: gjc/task/BranchWorktreeCleanup");
 		expect(resultText).toContain(
-			"Temporary task branch worktree cleanup failed after branch publication: 0-BranchWorktreeCleanup: temporary worktree cleanup failed.",
+			"Temporary task branch worktree cleanup failed after branch publication for: 0-BranchWorktreeCleanup.",
+		);
+		expect(resultText).toContain(
+			"<untrusted-content>\n0-BranchWorktreeCleanup: temporary worktree cleanup failed\n</untrusted-content>",
 		);
 		expect(resultText).toContain("changes persisted to the owner worktree");
 	});
