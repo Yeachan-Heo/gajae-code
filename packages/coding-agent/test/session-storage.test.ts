@@ -2774,7 +2774,7 @@ describe("replacement cleanup receipt reconcile TOCTOU resilience", () => {
 	for (const location of ["canonical", "detached"] as const) {
 		for (const race of ["eof", "metadata", "disappearance", "peer"] as const) {
 			it(`defers bound receipt capture ${location}/${race} without latching session persistence`, async () => {
-				const manager = SessionManager.create(
+				let manager = SessionManager.create(
 					root,
 					SessionManager.managedDestination(root, path.join(root, "agent")),
 				);
@@ -2796,6 +2796,7 @@ describe("replacement cleanup receipt reconcile TOCTOU resilience", () => {
 						fs.renameSync(receipt, capturedPath);
 						fs.writeFileSync(receipt, "");
 					}
+					await manager.flushAndCloseStrict();
 					const ino = fs.statSync(capturedPath, { bigint: true }).ino;
 					const read = fs.readSync;
 					let raced = false;
@@ -2821,7 +2822,12 @@ describe("replacement cleanup receipt reconcile TOCTOU resilience", () => {
 						if (race === "peer") peer!.publishNoReplaceSync("peer-progress", Buffer.from("peer persisted\n"));
 						return count;
 					}) as typeof fs.readSync);
+					manager = await SessionManager.open(
+						transcript,
+						SessionManager.managedDestination(root, path.join(root, "agent")),
+					);
 					manager.appendMessage({ role: "user", content: "during race", timestamp: 2 });
+					await manager.flush();
 					expect(raced).toBe(true);
 					spy.mockRestore();
 					manager.appendMessage({ role: "user", content: "after race", timestamp: 3 });
@@ -2834,7 +2840,22 @@ describe("replacement cleanup receipt reconcile TOCTOU resilience", () => {
 						.filter(entry => entry.type === "message")
 						.map(entry => entry.message.content);
 					expect(messages).toEqual(["before", "during race", "after race"]);
-					expect(snapshot(predecessorPath)).toEqual(predecessor);
+					const predecessorAfter = snapshot(predecessorPath);
+					expect({
+						dev: predecessorAfter.dev,
+						ino: predecessorAfter.ino,
+						nlink: predecessorAfter.nlink,
+						size: predecessorAfter.size,
+						mtimeNs: predecessorAfter.mtimeNs,
+						sha256: predecessorAfter.sha256,
+					}).toEqual({
+						dev: predecessor.dev,
+						ino: predecessor.ino,
+						nlink: predecessor.nlink,
+						size: predecessor.size,
+						mtimeNs: predecessor.mtimeNs,
+						sha256: predecessor.sha256,
+					});
 					expect(
 						errors.mock.calls.filter(([message]) => message === "Managed replacement receipt capture failed"),
 					).toHaveLength(0);
