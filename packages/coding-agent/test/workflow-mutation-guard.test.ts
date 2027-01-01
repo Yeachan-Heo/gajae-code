@@ -4765,6 +4765,30 @@ describe("unresolved bash mutation guard", () => {
 		}
 	});
 
+	it("keeps deeply nested Python parentheses read-only without reprocessing", async () => {
+		const cwd = await makeTempRoot();
+		const depth = 1000;
+		const arithmetic = `value = ${"(".repeat(depth)}1 + 2${")".repeat(depth)}\nprint(value)\n`;
+		const started = performance.now();
+		const arithmeticDecision = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("python"),
+			args: { code: arithmetic },
+		});
+		expect(arithmeticDecision.blocked).toBe(false);
+		expect(performance.now() - started).toBeLessThan(2000);
+
+		const stream = `import sys\n${"(".repeat(depth)}sys.stdout${")".repeat(depth)}.write("ok")\n`;
+		const streamDecision = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("python"),
+			args: { code: stream },
+		});
+		expect(streamDecision.blocked).toBe(false);
+	});
+
 	it("blocks parenthesized Python sys aliases and subprocess receivers piping to protected state", async () => {
 		const cwd = await makeTempRoot();
 		for (const command of [

@@ -3290,32 +3290,51 @@ function pythonClosingParen(code: string, openAt: number): number {
  * they cannot extract a reference or target from it.
  */
 function collapsePythonReferenceParens(code: string): string {
-	let result = "";
+	const chunks: string[] = [];
+	const frames: Array<{ marker: number; callParen: boolean; nestedParen: boolean }> = [];
 	for (let index = 0; index < code.length; ) {
 		const next = skipNoise(code, index, "py");
 		if (next !== index) {
-			result += code.slice(index, next);
+			chunks.push(code.slice(index, next));
 			index = next;
 			continue;
 		}
-		if (code[index] === "(") {
+		const character = code[index];
+		if (character === "(") {
 			let before = index - 1;
 			while (before >= 0 && /\s/.test(code[before] ?? "")) before -= 1;
 			const callParen = before >= 0 && /[\w)\]]/.test(code[before] ?? "");
-			const closing = callParen ? -1 : pythonClosingParen(code, index);
-			if (closing > index) {
-				const inner = collapsePythonReferenceParens(code.slice(index + 1, closing)).trim();
+			frames.push({ marker: chunks.length, callParen, nestedParen: false });
+			chunks.push("(");
+			index += 1;
+			continue;
+		}
+		if (character === ")" && frames.length > 0) {
+			const frame = frames.pop()!;
+			let collapsed = false;
+			if (!frame.callParen && !frame.nestedParen) {
+				const inner = chunks
+					.slice(frame.marker + 1)
+					.join("")
+					.trim();
 				if (PYTHON_SIMPLE_REFERENCE_RE.test(inner)) {
-					result += inner;
-					index = closing + 1;
-					continue;
+					chunks.length = frame.marker;
+					chunks.push(inner);
+					collapsed = true;
 				}
 			}
+			if (!collapsed) {
+				chunks.push(")");
+				const parent = frames[frames.length - 1];
+				if (parent) parent.nestedParen = true;
+			}
+			index += 1;
+			continue;
 		}
-		result += code[index];
+		chunks.push(character ?? "");
 		index += 1;
 	}
-	return result;
+	return chunks.join("");
 }
 
 interface PythonOutputStreamProvenance {
