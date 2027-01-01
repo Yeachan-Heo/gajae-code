@@ -1,6 +1,6 @@
 ### Added
 
-- Built-in local Gill BM25 scorer (`packages/coding-agent/src/gill/bm25.ts`): when `gill.enabled` is true and `gill.url` is unset, large Bash/search results are ranked in-process with no network or new dependency. A configured URL keeps the existing HTTP scorer and wire format.
+- Built-in local GJC Gill BM25 scorer (`packages/coding-agent/src/gill/bm25.ts`): when `gill.enabled` is true and `gill.url` is unset, large Bash/search results are ranked in-process with no network or new dependency. A configured URL keeps the existing HTTP scorer and wire format.
 - Optional `searchTerms` argument on `bash`, `search`, `find`, and `ast_grep` for Gill ranking, present in tool schemas only while Gill is enabled so disabled sessions keep byte-identical schemas and prompt cache. It never changes tool execution.
 - Ranking context now includes the most recent real user request, weighted above the first request, and ignores synthetic/system-generated user messages.
 - Shared BM25 tokenization (`packages/coding-agent/src/utils/bm25.ts`) for paths, camelCase/snake_case identifiers, error codes, numbers, and CJK text, reused by tool discovery.

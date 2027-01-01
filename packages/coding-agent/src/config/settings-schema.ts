@@ -3005,15 +3005,15 @@ export const SETTINGS_SCHEMA = {
 		default: 4 * 1024 * 1024,
 	},
 
-	// GJC Gill tool-output shaping (enabled by default; no default remote endpoint)
+	// GJC Gill context optimization (enabled by default; no default remote endpoint)
 	"gill.enabled": {
 		type: "boolean",
 		default: true,
 		ui: {
 			tab: "tools",
-			label: "GJC Gill Output Shaping",
+			label: "GJC Gill context optimization",
 			description:
-				"Rank lines of large Bash and search results against the current task, keeping relevant lines with gap markers and saving the full original as an artifact (enabled by default; local BM25 scorer unless gill.url is set; honors secrets.enabled; non-exhaustive shaped output is never larger in bytes or tokens than today's result, with the default 1 KB Bash tail gaining relevance rather than size).",
+				"GJC Gill keeps answers correct with fewer model round trips and less repeated context, not just by ranking or shortening tool output. It returns exact local rows/count for explicit literal list/count requests, provides exact log previews and first-request evidence through normal read checks, and ranks only when selection is necessary (local BM25 by default; opt-in bounded decision fallback). Enabled by default; local BM25 unless gill.url is set; honors secrets.enabled; non-exhaustive shaped output is never larger in bytes or tokens than today's result, with the default 1 KB Bash tail gaining relevance rather than size.",
 		},
 	},
 	"gill.preview.enabled": {
@@ -3031,9 +3031,9 @@ export const SETTINGS_SCHEMA = {
 		default: false,
 		ui: {
 			tab: "tools",
-			label: "GJC Gill exact preview notice",
+			label: "Gill exact preview notice",
 			description:
-				"Add a local completeness notice to successful exact log previews; only when the preview plus notice stays shorter than today's output. Off by default until live comparison.",
+				"Add the local completeness notice to successful exact log previews only when the preview plus notice stays shorter than today's output; omitted on lossy previews, full reads, exhaustive/enumerative requests, and verification requests. Off by default until live comparison.",
 		},
 	},
 	"gill.preview.firstRequest.enabled": {
@@ -3041,9 +3041,9 @@ export const SETTINGS_SCHEMA = {
 		default: false,
 		ui: {
 			tab: "tools",
-			label: "GJC Gill first-request log preview",
+			label: "Gill first-request log preview",
 			description:
-				"Before the first model request of a session, attach a versioned, masked, untrusted exact preview when the user names exactly one authorized .log file with a read-only question. Off by default until live comparison; never prefetches unnamed paths and never changes tool schemas.",
+				"Before the first model request of a session, attach a versioned, masked, untrusted exact preview when the user explicitly names exactly one authorized .log file with a read-only question. Uses normal read checks and masking, never prefetches unnamed paths, reuses the preview only while file version, policy and scope match, and never changes tool schemas. Off by default until live comparison.",
 		},
 	},
 	"gill.preview.lossy": {

@@ -1,14 +1,44 @@
-# GJC Gill tool-output shaping
+# GJC Gill — Adaptive Context & Inference Optimization Engine
 
-GJC Gill is a user-configurable line ranker for large tool results, enabled by
-default. It is the first slice of the upstream Spotlight experiment adapted for
-GJC: it shapes large Bash output and search-type results (the built-in `search`,
-`find`, and `ast_grep` tools). Compaction ranking is not part of this version.
+GJC Gill is the Gajae Code name for the work that grew out of OMP Spotlight
+(#9076). Its goal is to answer correctly with fewer model round trips and less
+repeated context, not just to rank or shorten tool output. Measure the whole
+task, including retries, cache misses and re-reads. Ranking is used only when
+selection is necessary.
+
+## Overview
+
+1. **Exact local answers.** For explicit literal list/count requests over a
+   known source, return the computed ordered rows and count directly. Preserve
+   duplicates, numeric fields, CRLF/UTF-8 and regex metacharacters. The model
+   may explain the result but must not rewrite the rows.
+2. **Earlier evidence.** Use the already authorized and masked read stream for
+   the first plain `.log` read's exact reversible preview, the opt-in exact
+   preview completeness notice, and the opt-in first-request preview for one
+   explicitly named log with a read-only question. Mark file content as
+   untrusted data and reuse a preview only while file version, policy and scope
+   match.
+3. **Ranking when needed.** When selection is still necessary, use local BM25
+   with the latest real request and output-language `searchTerms`. Keep the
+   external decision-model fallback opt-in, bounded, redacted and fail-closed;
+   keep lossy log previews experimental and off by default.
+4. **End-to-end measurement.** Measure passes, model round trips, total input
+   tokens with cached and uncached separated, output tokens, tool calls,
+   ordinary follow-up reads counted separately from shaped-artifact reopens,
+   wall time and cost. Verify complete ordered records on task 10. The final
+   OFF/ON gate uses 12 fixed scenarios, 3 runs per arm, alternating order; live
+   results on the final head are reported separately from replay measurements.
 
 ## Settings
 
 The core and opt-in fallback settings are visible under `/settings` →
 **Tools**. Gill has no default remote endpoint.
+
+Earlier OMP Spotlight builds used `spotlight.*` settings and `src/spotlight/`;
+this version uses the `gill.*` namespace and `packages/coding-agent/src/gill/`.
+Existing global config entries must be renamed from `spotlight.*` to `gill.*`;
+historical measurements below retain the original Spotlight naming so older
+claims remain traceable.
 
 To turn Gill off, open `/settings` → **Tools** and disable **Gill
 Output Shaping**, or set `gill.enabled: false` in the global operator
@@ -28,7 +58,8 @@ and runtime overrides cannot turn it on or off for a project.
 | `gill.decision.baseUrl` | unset | Optional decision endpoint base URL override; unset uses existing provider resolution. |
 | `gill.decision.timeoutMs` | `10000` | Time cap for the fallback decision request (maximum `30000`). |
 | `gill.preview.enabled` | `true` | Exact reversible log preview on the first plain bare `.log` read when Gill is enabled (512 KiB, 10,000 lines and 120-record bounds). |
-| `gill.preview.notice.enabled` | `false` | Add a one-line completeness notice to successful exact previews when preview plus notice remains shorter than today's output. |
+| `gill.preview.notice.enabled` | `false` | Add the local completeness notice to successful exact previews only when preview plus notice remains shorter than today's output; omitted on lossy/full/exhaustive/enumerative/verification requests. |
+| `gill.preview.firstRequest.enabled` | `false` | Attach a versioned, masked, untrusted exact preview before the first model request when a read-only question explicitly names exactly one authorized `.log` file; uses the normal read checks/masking and never prefetches unnamed paths. |
 | `gill.preview.lossy` | `false` | Experimental lossy high-variation log preview; never used for full, explicit-range or count requests. |
 | `gill.guards.enabled` | `true` | Narrowed Bash status guard; `false` restores the prior blanket status-line protection for ON-only ablation. Error/failure lines stay protected either way. |
 | `gill.exhaustive.enabled` | `true` | Exhaustive count/list requests bypass shaping and return an exact count plus a complete list or pageable original. `false` restores normal shaping for ablation. |
@@ -357,11 +388,15 @@ Android logcat, and CSV metric formats; fixed scenarios remain untouched.
 `scripts/gill-live-runner.ts` is the one-command live off/on runner for
 the fixed scenarios (fresh temp projects/sessions, sequential alternating 3
 runs/arm, provider/login invalid retries, token cap, resume, ON-only ablation
-arm profiles through `--arms`, local `--records-out`, and paste-ready Markdown
-with gate statuses). See `scripts/gill-scenarios/README.md` for exact arm
-settings, login methods, and local records export. `scripts/export-gill-records.ts`
-exports stage/reason/tokens-before-after/follow-up-reads/model-requests/actual-cost
-records from session JSONL files or directories; it is local-only.
+arm profiles through `--arms` including the preview-notice and first-request
+arms in both start orders, local `--records-out`, and paste-ready Markdown
+with gate statuses). A read/search-only arm is for comparison only. See
+`scripts/gill-scenarios/README.md` for exact arm settings, login methods, and
+local records export. `scripts/export-gill-records.ts` exports
+stage/reason/tokens-before-after/ordinary-follow-up-reads/artifact-reopen
+counts/model-requests/actual-cost records from session JSONL files or
+directories; it is local-only. Task 10's live check verifies all 137 matching
+records in file order, including numeric fields and duplicates.
 
 The held-out set also includes an uncapped fenced Search output large enough to
 page, plus captured high-variation RFC 3164 syslog and JSONL application logs
@@ -371,9 +406,12 @@ and verifies exhaustive projection and exact/lossy preview behavior over the
 held-out tool outputs and logs; those worse held-out outcomes are reported,
 not hidden.
 
-## Synthetic fake-ranker measurements
+## Historical synthetic fake-ranker measurements
 
-These numbers are synthetic: a deterministic fake scorer gives 0.95 to lines
+These historical numbers are synthetic measurements from the original
+Spotlight-era line-ranking implementation, kept here so earlier claims remain
+traceable. They are not a final-head live comparison and are not a
+token-savings claim. A deterministic fake scorer gives 0.95 to lines
 containing `needle` (every 20th line) and either `0` or `0.02` to all remaining
 lines. Search inputs also contain a `# src/file-N.ts` heading every 128 lines;
 Bash output has no forced error lines. Rows were produced through the real
@@ -511,6 +549,6 @@ model-visible.
 
 ## Attribution
 
-Adapted from the Spotlight experiment at commit `0e29f2ba75` (MIT). Copyright (c) 2025 Mario Zechner, 2025–2026 Can Bölük, and
+Adapted from OMP Spotlight at commit `0e29f2ba75` (MIT). Copyright (c) 2025 Mario Zechner, 2025–2026 Can Bölük, and
 2026 Stencil Labs, Inc. See `NOTICE.md` and the headers in
 `packages/coding-agent/src/gill/`.
