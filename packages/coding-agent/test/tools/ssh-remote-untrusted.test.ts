@@ -604,7 +604,11 @@ describe("ssh remote output trust boundary", () => {
 				if (scenario.name === "rejected") throw new Error("/private/session artifact://bogus");
 				return "unexpected-busy-publication";
 			});
-			const { session } = ownerBoundSession(publishArtifact, { settings });
+			const allocateOutputArtifact = vi.fn(async () => ({
+				id: "ssh-path",
+				path: "/tmp/ssh-path.log",
+			}));
+			const { session } = ownerBoundSession(publishArtifact, { allocateOutputArtifact, settings });
 			ensureHostInfoImpl = async () => linuxHostInfo();
 			executeSSHImpl = async () => sshResult(remote, 0);
 			const manager = SessionManager.inMemory();
@@ -638,6 +642,7 @@ describe("ssh remote output trust boundary", () => {
 				if (scenario.calls > 0) await started.promise;
 				expect(managerCapture).not.toHaveBeenCalled();
 				expect(managerPublish).not.toHaveBeenCalled();
+				expect(allocateOutputArtifact).not.toHaveBeenCalled();
 				const text = textOf(result);
 				expect(text).toContain(scenario.expected);
 				expect(text).toContain("TAILMARKER");
