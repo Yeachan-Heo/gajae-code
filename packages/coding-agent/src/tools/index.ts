@@ -27,7 +27,7 @@ import type { ClientBridge } from "../session/client-bridge";
 import type { FoldAdapter } from "../session/fold-coordinator";
 import type { HostSessionStorage } from "../session/host-session-storage";
 import type { CustomMessage } from "../session/messages";
-import type { SessionArtifactPublication } from "../session/session-manager";
+import type { SessionArtifactPublication, SessionManager } from "../session/session-manager";
 import type { ToolChoiceQueue } from "../session/tool-choice-queue";
 import type { SkillActiveEntry } from "../skill-state/active-state";
 import type { AgentOutputManager } from "../task/output-manager";
@@ -326,6 +326,14 @@ export interface ToolSession {
 	getSessionId?: () => string | null;
 	/** Changes only when a different session identity or transcript is adopted; a cwd move keeps it. */
 	getSessionIdentityGeneration?: () => number;
+	/** Tracks committed cwd moves even when there is no transcript file. */
+	getCwdGeneration?: () => number;
+	/** Changes when a cold fork or artifact manager replacement changes authority. */
+	getArtifactOwnerToken?: () => symbol;
+	/** Only the session that owns the job manager may use its rollback-aware Task scope. */
+	captureTaskArtifactOwner?: () => () => boolean;
+	/** A child may borrow its parent's endpoint without sharing the parent's output store. */
+	captureInheritedArtifactOwner?: () => (receiver?: SessionManager | symbol) => boolean;
 	/**
 	 * Opaque async-job ownership/lookup endpoint key. This is not a workflow or
 	 * path identity: workflow/session consumers must use getSessionId(). Only

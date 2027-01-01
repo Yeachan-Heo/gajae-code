@@ -270,6 +270,22 @@ describe("ReadTool managed artifact authority", () => {
 });
 
 describe("ReadTool artifact:// / agent:// tree authorization (tool boundary)", () => {
+	it("rejects a delayed agent output when only the SDK manager token changes", async () => {
+		const manager = SessionManager.create(tempDir, SessionManager.explicitDestination(tempDir));
+		try {
+			await writeAgentOutput(manager.getArtifactManager()!.dir, "0-Parent", "prior output");
+			const session = toolSessionFor(manager, tempDir);
+			let token = Symbol();
+			session.getArtifactOwnerToken = () => token;
+			const pending = readInternalUrl(session, "agent://0-Parent");
+			token = Symbol();
+			await expect(pending).rejects.toThrow("not authorized");
+			expect(textOf(await readInternalUrl(session, "agent://0-Parent"))).toContain("prior output");
+		} finally {
+			await manager.close();
+		}
+	});
+
 	it("wraps selected SSH artifact text as untrusted without changing other artifact types", async () => {
 		const manager = SessionManager.create(tempDir, SessionManager.explicitDestination(tempDir));
 		const artifactsDir = manager.getArtifactManager()!.dir;

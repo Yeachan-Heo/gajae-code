@@ -6,6 +6,8 @@ import * as path from "node:path";
 import type * as natives from "@gajae-code/natives";
 
 import { getWorktreeDir, getWorktreesDir, hashPath, logger, Snowflake } from "@gajae-code/utils";
+import { ToolAbortError, throwIfAborted } from "../tools/tool-errors";
+import type { StashEntry, StashRestoreResult, StashUnverified } from "../utils/git";
 import * as git from "../utils/git";
 import { allocateDisjointIsolationDir, assertIsolationTeardownTarget, removeIsolationDirectory } from "./isolation-dir";
 
@@ -95,10 +97,15 @@ async function captureUntrackedPatch(repoRoot: string, untracked: readonly strin
 	const untrackedDiffs = await Promise.all(
 		untracked.map(async entry => {
 			const absolutePath = path.join(repoRoot, entry);
-			const stat = await fs.lstat(absolutePath);
-			if (stat.isFile()) {
-				const handle = await fs.open(absolutePath, "r");
-				await handle.close();
+			try {
+				const stat = await fs.lstat(absolutePath);
+				if (stat.isFile()) {
+					const handle = await fs.open(absolutePath, "r");
+					await handle.close();
+				}
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
+				throw error;
 			}
 			return await git.diff(repoRoot, {
 				allowFailure: true,
@@ -263,8 +270,113 @@ export async function captureDeltaPatch(isolationDir: string, baseline: Worktree
 	return { rootPatch, nestedPatches, ...(captureErrors.length ? { captureErrors } : {}) };
 }
 
+async function writeSyntheticTreeWithApply(
+	repoDir: string,
+	baseTreeish: string,
+	patches: readonly string[],
+): Promise<string> {
+	const tempIndex = path.join(os.tmpdir(), `gjc-task-index-${Snowflake.next()}`);
+	const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-task-patch-"));
+	try {
+		await git.readTree(repoDir, baseTreeish, { env: { GIT_INDEX_FILE: tempIndex } });
+		let patchIndex = 0;
+		for (const patch of patches) {
+			if (!patch.trim()) continue;
+			const patchPath = path.join(tempDir, `patch-${patchIndex++}`);
+			await fs.writeFile(patchPath, patch, { mode: 0o600 });
+			await git.patch.apply(repoDir, patchPath, { cached: true, env: { GIT_INDEX_FILE: tempIndex } });
+		}
+		return await git.writeTree(repoDir, { env: { GIT_INDEX_FILE: tempIndex } });
+	} finally {
+		await fs.rm(tempIndex, { force: true });
+		await fs.rm(tempDir, { recursive: true, force: true });
+	}
+}
+
+async function captureRepoCurrentTreeWithApply(repoDir: string): Promise<string> {
+	const currentHead = (await git.head.sha(repoDir)) ?? "";
+	const currentStaged = await git.diff(repoDir, { binary: true, cached: true });
+	const currentUnstaged = await git.diff(repoDir, { binary: true });
+	const currentUntracked = await git.ls.untracked(repoDir);
+	const currentUntrackedPatch = await captureUntrackedPatch(repoDir, currentUntracked);
+	return await writeSyntheticTreeWithApply(repoDir, currentHead, [
+		currentStaged,
+		currentUnstaged,
+		currentUntrackedPatch,
+	]);
+}
+
+/** Capture only the index layer so rollback can distinguish staged state from worktree bytes. */
+async function captureRepoIndexTreeWithApply(repoDir: string): Promise<string> {
+	const currentHead = (await git.head.sha(repoDir)) ?? "";
+	const currentStaged = await git.diff(repoDir, { binary: true, cached: true });
+	return await writeSyntheticTreeWithApply(repoDir, currentHead, [currentStaged]);
+}
+
+async function changedPathsBetween(repoDir: string, baseTree: string, headTree: string): Promise<string[]> {
+	if (baseTree === headTree) return [];
+	const output = await git.diff.tree(repoDir, baseTree, headTree, {
+		nameOnly: true,
+		noRenames: true,
+		zeroTerminated: true,
+	});
+	return output.split("\0").filter(Boolean);
+}
+
+async function samePathsBetween(
+	repoDir: string,
+	leftTree: string,
+	rightTree: string,
+	paths: readonly string[],
+): Promise<boolean> {
+	if (leftTree === rightTree || paths.length === 0) return true;
+	const output = await git.diff.tree(repoDir, leftTree, rightTree, {
+		nameOnly: true,
+		noRenames: true,
+		zeroTerminated: true,
+		literalPathspecs: true,
+		files: paths,
+	});
+	return output.trim() === "";
+}
+
 /** Preflight every nested delta, then roll back earlier repositories if a later apply fails. */
-export async function applyNestedPatches(repoRoot: string, patches: NestedRepoPatch[]): Promise<void> {
+export class NestedPatchApplyError extends Error {
+	readonly appliedRepos: readonly string[];
+	readonly rollbackFailures: readonly string[];
+	readonly rollbackUnverified: readonly string[];
+
+	constructor(
+		message: string,
+		details: {
+			appliedRepos: readonly string[];
+			rollbackFailures: readonly string[];
+			rollbackUnverified?: readonly string[];
+		},
+	) {
+		super(message);
+		this.name = "NestedPatchApplyError";
+		this.appliedRepos = [...details.appliedRepos];
+		this.rollbackFailures = [...details.rollbackFailures];
+		this.rollbackUnverified = [...(details.rollbackUnverified ?? [])];
+	}
+}
+
+const BRANCH_CLEANUP_FAILED_REASON = "branch ref cleanup failed";
+
+function safeBranchCleanupReason(error: unknown): string {
+	if (error instanceof ToolAbortError) return ToolAbortError.MESSAGE;
+	const message = error instanceof Error ? error.message : String(error);
+	if (message === "Tool session owner changed") return message;
+	return BRANCH_CLEANUP_FAILED_REASON;
+}
+
+export async function applyNestedPatches(
+	repoRoot: string,
+	patches: NestedRepoPatch[],
+	assertOwner?: () => void,
+	signal?: AbortSignal,
+): Promise<void> {
 	const byRepo = new Map<string, NestedRepoPatch[]>();
 	for (const patch of patches) {
 		if (!patch.patch.trim()) continue;
@@ -290,26 +402,134 @@ export async function applyNestedPatches(repoRoot: string, patches: NestedRepoPa
 		prepared.push({ relativePath, nestedDir, combinedPatch });
 	}
 
-	const applied: typeof prepared = [];
+	interface RollbackEntry {
+		relativePath: string;
+		nestedDir: string;
+		combinedPatch: string;
+		beforeTree: string;
+		beforeIndexTree: string;
+		mode: "applied" | "unverified";
+		expectedPostimage?: string;
+		touchedPaths?: string[];
+	}
+	const rollbackEntries: RollbackEntry[] = [];
 	try {
 		for (const entry of prepared) {
-			await git.patch.applyText(entry.nestedDir, entry.combinedPatch);
-			applied.push(entry);
+			assertOwner?.();
+			throwIfAborted(signal);
+			const beforeTree = await captureRepoCurrentTreeWithApply(entry.nestedDir);
+			const beforeIndexTree = await captureRepoIndexTreeWithApply(entry.nestedDir);
+			try {
+				await git.patch.applyText(entry.nestedDir, entry.combinedPatch, {
+					assertOwner,
+					signal,
+				});
+			} catch (error) {
+				let unverified = false;
+				try {
+					const afterTree = await captureRepoCurrentTreeWithApply(entry.nestedDir);
+					unverified = afterTree !== beforeTree;
+					if (unverified) {
+						const expectedPostimage = await writeSyntheticTreeWithApply(entry.nestedDir, beforeTree, [
+							entry.combinedPatch,
+						]);
+						const touchedPaths = await changedPathsBetween(entry.nestedDir, beforeTree, expectedPostimage);
+						// Holds the write only when patch-touched paths actually changed. A
+						// rejected forward apply never proves mutation ownership: a concurrent
+						// writer can install the exact postimage (even with same-file edits),
+						// so preserve the tree and report rollback unverified instead of reversing.
+						unverified =
+							touchedPaths.length === 0 ||
+							!(await samePathsBetween(entry.nestedDir, beforeTree, afterTree, touchedPaths));
+					}
+				} catch {
+					unverified = true;
+				}
+				if (unverified) rollbackEntries.push({ ...entry, beforeTree, beforeIndexTree, mode: "unverified" });
+				throw error;
+			}
+			// Record the completed write before observing cancellation so rollback
+			// also reverses the repository whose apply just finished.
+			rollbackEntries.push({ ...entry, beforeTree, beforeIndexTree, mode: "applied" });
+			assertOwner?.();
+			throwIfAborted(signal);
 		}
 	} catch (error) {
+		const appliedRepos = rollbackEntries.map(entry => entry.relativePath);
 		const rollbackFailures: string[] = [];
-		for (const entry of applied.reverse()) {
+		const rollbackUnverified: string[] = [];
+		for (const entry of [...rollbackEntries].reverse()) {
+			if (entry.mode === "unverified") {
+				rollbackUnverified.push(entry.relativePath);
+				continue;
+			}
+			let expectedPostimage: string;
+			let touchedPaths: string[];
+			let currentTree: string;
+			let currentIndexTree: string;
+			try {
+				expectedPostimage =
+					entry.expectedPostimage ??
+					(await writeSyntheticTreeWithApply(entry.nestedDir, entry.beforeTree, [entry.combinedPatch]));
+				touchedPaths =
+					entry.touchedPaths ?? (await changedPathsBetween(entry.nestedDir, entry.beforeTree, expectedPostimage));
+				if (touchedPaths.length === 0) {
+					rollbackUnverified.push(entry.relativePath);
+					continue;
+				}
+				currentTree = await captureRepoCurrentTreeWithApply(entry.nestedDir);
+				if (!(await samePathsBetween(entry.nestedDir, expectedPostimage, currentTree, touchedPaths))) {
+					// A concurrent writer changed a patch-touched path after our applied
+					// mutation; reversing now could erase their state.
+					rollbackUnverified.push(entry.relativePath);
+					continue;
+				}
+				currentIndexTree = await captureRepoIndexTreeWithApply(entry.nestedDir);
+				if (currentIndexTree !== entry.beforeIndexTree) {
+					// Another process staged work after our worktree-only apply. The
+					// composite tree can still match; preserve the staged state.
+					rollbackUnverified.push(entry.relativePath);
+					continue;
+				}
+			} catch {
+				rollbackUnverified.push(entry.relativePath);
+				continue;
+			}
 			try {
 				await git.patch.applyText(entry.nestedDir, entry.combinedPatch, { reverse: true });
 			} catch {
 				rollbackFailures.push(entry.relativePath);
+				continue;
+			}
+			try {
+				const restoredTree = await captureRepoCurrentTreeWithApply(entry.nestedDir);
+				const restoredIndexTree = await captureRepoIndexTreeWithApply(entry.nestedDir);
+				if (
+					restoredIndexTree !== entry.beforeIndexTree ||
+					!(await samePathsBetween(entry.nestedDir, entry.beforeTree, restoredTree, touchedPaths))
+				) {
+					rollbackUnverified.push(entry.relativePath);
+				}
+			} catch {
+				rollbackUnverified.push(entry.relativePath);
 			}
 		}
 		const message = error instanceof Error ? error.message : String(error);
-		const rollback = rollbackFailures.length
-			? `; rollback failed for: ${rollbackFailures.join(", ")}`
+		const rollbackSegments: string[] = [];
+		if (rollbackUnverified.length) {
+			rollbackSegments.push(`rollback unverified for: ${rollbackUnverified.join(", ")}`);
+		}
+		if (rollbackFailures.length) {
+			rollbackSegments.push(`rollback failed for: ${rollbackFailures.join(", ")}`);
+		}
+		const rollback = rollbackSegments.length
+			? `; ${rollbackSegments.join("; ")}`
 			: "; earlier nested patches were rolled back";
-		throw new Error(`Nested repository patch application failed: ${message}${rollback}`);
+		throw new NestedPatchApplyError(`Nested repository patch application failed: ${message}${rollback}`, {
+			appliedRepos,
+			rollbackFailures: [...rollbackFailures, ...rollbackUnverified],
+			rollbackUnverified,
+		});
 	}
 }
 
@@ -467,7 +687,58 @@ export async function cleanupIsolation(handle: IsolationHandle): Promise<void> {
 
 export interface CommitToBranchResult {
 	branchName?: string;
+	commitSha?: string;
 	nestedPatches: NestedRepoPatch[];
+	/** Temporary worktree cleanup failed after the commit/branch effect; the returned coordinates remain valid. */
+	cleanupFailure?: string;
+}
+
+/**
+ * Remove only the exact branch ref this call created. A failed `branch.create`
+ * never reaches this cleanup, and Git checks `createdRef` under its ref lock, so
+ * a ref moved by another writer preserves both the ref and its commit.
+ */
+async function retireTaskBranch(
+	repoRoot: string,
+	branchRef: string,
+	expected: string,
+	assertOwner?: () => void,
+	signal?: AbortSignal,
+): Promise<boolean> {
+	if ((await git.worktree.list(repoRoot, signal)).some(entry => entry.branch === branchRef)) return false;
+	assertOwner?.();
+	throwIfAborted(signal);
+	if (!(await git.ref.tryDelete(repoRoot, branchRef, expected))) return false;
+	// update-ref checks the OID but not linked HEADs. Compensate a checkout
+	// that completed during deletion, never overwrite a concurrent publisher.
+	try {
+		if (!(await git.worktree.list(repoRoot)).some(entry => entry.branch === branchRef)) return true;
+	} catch {
+		/* Preserve the branch whenever checkout status is uncertain. */
+	}
+	await git.ref.update(repoRoot, branchRef, expected, "", { noDeref: true });
+	return false;
+}
+
+/**
+ * Remove the temporary branch worktree without discarding an already published
+ * branch/commit result. Cleanup failures are returned as a separate diagnostic.
+ */
+async function cleanupBranchWorktree(repoRoot: string, tmpDir: string): Promise<string | undefined> {
+	const failures: string[] = [];
+	try {
+		if (!(await git.worktree.tryRemove(repoRoot, tmpDir))) {
+			failures.push("git worktree remove did not succeed");
+		}
+	} catch (err) {
+		failures.push(`git worktree remove failed: ${errorMessage(err)}`);
+	}
+	try {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	} catch (err) {
+		failures.push(`temporary worktree directory removal failed: ${errorMessage(err)}`);
+	}
+	return failures.length > 0 ? failures.join("; ") : undefined;
 }
 
 /**
@@ -481,22 +752,38 @@ export async function commitToBranch(
 	taskId: string,
 	description: string | undefined,
 	commitMessage?: (diff: string) => Promise<string | null>,
+	assertOwner?: () => void,
+	signal?: AbortSignal,
 ): Promise<CommitToBranchResult | null> {
 	const { rootPatch, nestedPatches } = await captureDeltaPatch(isolationDir, baseline);
 	if (!rootPatch.trim() && nestedPatches.length === 0) return null;
+	assertOwner?.();
+	throwIfAborted(signal);
 
 	const repoRoot = baseline.root.repoRoot;
 	const branchName = `gjc/task/${taskId}`;
 	const fallbackMessage = description || taskId;
 
+	let commitSha: string | undefined;
 	// Only create a branch if the root repo has changes
 	if (rootPatch.trim()) {
-		await git.branch.create(repoRoot, branchName);
+		// Pin branch creation to the captured baseline HEAD, not the live
+		// repository HEAD, so the delta patch applies to the tree it was
+		// captured against. The branch is invisible until its final commit exists.
+		const createdRef = baseline.root.headCommit.trim();
+		if (!createdRef) {
+			throw new Error(`Cannot create task branch ${branchName}: baseline HEAD commit is unavailable.`);
+		}
 		const tmpDir = path.join(os.tmpdir(), `gjc-branch-${Snowflake.next()}`);
+		let cleanupFailure: string | undefined;
 		try {
-			await git.worktree.add(repoRoot, tmpDir, branchName);
+			assertOwner?.();
+			throwIfAborted(signal);
+			await git.worktree.add(repoRoot, tmpDir, createdRef, { detach: true, signal });
+			assertOwner?.();
+			throwIfAborted(signal);
 			try {
-				await git.patch.applyText(tmpDir, rootPatch);
+				await git.patch.applyText(tmpDir, rootPatch, { assertOwner, signal });
 			} catch (err) {
 				if (err instanceof git.GitCommandError) {
 					const stderr = err.result.stderr.slice(0, 2000);
@@ -511,22 +798,53 @@ export async function commitToBranch(
 				}
 				throw err;
 			}
+			assertOwner?.();
+			throwIfAborted(signal);
 			await git.stage.files(tmpDir);
 			const msg = (commitMessage && (await commitMessage(rootPatch))) || fallbackMessage;
+			assertOwner?.();
+			throwIfAborted(signal);
 			await git.commit(tmpDir, msg);
+			const sha = await git.ref.resolve(tmpDir, "HEAD");
+			if (!sha) throw new Error("Task commit unavailable");
+			assertOwner?.();
+			throwIfAborted(signal);
+			await git.branch.create(repoRoot, branchName, sha, signal);
+			commitSha = sha;
 		} finally {
-			await git.worktree.tryRemove(repoRoot, tmpDir);
-			await fs.rm(tmpDir, { recursive: true, force: true });
+			cleanupFailure = await cleanupBranchWorktree(repoRoot, tmpDir);
+			if (cleanupFailure) {
+				logger.warn("commitToBranch: temporary branch worktree cleanup failed", {
+					taskId,
+					branchName: rootPatch.trim() ? branchName : undefined,
+					commitSha,
+					cleanupFailure,
+				});
+			}
 		}
+		return {
+			branchName: rootPatch.trim() ? branchName : undefined,
+			commitSha,
+			nestedPatches,
+			...(cleanupFailure ? { cleanupFailure } : {}),
+		};
 	}
 
-	return { branchName: rootPatch.trim() ? branchName : undefined, nestedPatches };
+	return { branchName: undefined, commitSha, nestedPatches };
 }
 
 export interface MergeBranchResult {
 	merged: string[];
 	failed: string[];
 	conflict?: string;
+	/** Stash entry left on the shared stack for manual recovery. */
+	stashPreserved?: { oid: string; message: string };
+	/** Failure restoring this call's stashed changes; reported even beside another conflict. */
+	restoreConflict?: string;
+	/** Actual restore result for this call's stash entry, when one was created. */
+	stashRestore?: StashRestoreResult;
+	/** Stash push could not be proven or exited abnormally; no cherry-pick ran and this identifies the entry. */
+	stashUnverified?: StashUnverified;
 }
 
 /**
@@ -536,21 +854,73 @@ export interface MergeBranchResult {
  */
 export async function mergeTaskBranches(
 	repoRoot: string,
-	branches: Array<{ branchName: string; taskId: string; description?: string }>,
+	branches: Array<{ branchName: string; taskId: string; description?: string; commitSha?: string }>,
+	assertOwner?: () => void,
+	signal?: AbortSignal,
 ): Promise<MergeBranchResult> {
 	const merged: string[] = [];
 	const failed: string[] = [];
 
 	// Stash dirty working tree so cherry-pick can operate on a clean HEAD.
 	// Without this, cherry-pick refuses to run when uncommitted changes exist.
-	const didStash = await git.stash.push(repoRoot, "gjc-task-merge");
+	assertOwner?.();
+	throwIfAborted(signal);
+	const pushedStash =
+		assertOwner || signal
+			? await git.stash.push(repoRoot, "gjc-task-merge", { assertOwner, signal })
+			: await git.stash.push(repoRoot, "gjc-task-merge");
+	let stashEntry: StashEntry | undefined;
+	if (pushedStash) {
+		if ("reason" in pushedStash) {
+			logger.warn("Stash push could not be verified; blocking task merge before any cherry-pick", {
+				marker: pushedStash.marker,
+				oid: pushedStash.oid,
+				reason: pushedStash.reason,
+			});
+			const recovery = pushedStash.oid
+				? `Recovery marker: ${pushedStash.marker}; stash OID: ${pushedStash.oid}`
+				: `Recovery marker: ${pushedStash.marker}`;
+			return {
+				merged: [],
+				failed: branches.map(branch => branch.branchName),
+				conflict: `Stash push did not complete cleanly; no task branches were cherry-picked. ${recovery} (${pushedStash.reason}).`,
+				stashUnverified: pushedStash,
+			};
+		}
+		stashEntry = pushedStash;
+	}
 
 	let conflictResult: MergeBranchResult | undefined;
+	let stashPreserved: { oid: string; message: string } | undefined;
+	let restoreConflict: string | undefined;
+	let stashRestore: StashRestoreResult | undefined;
 
 	try {
-		for (const { branchName } of branches) {
+		for (const { branchName, commitSha } of branches) {
 			try {
-				await git.cherryPick(repoRoot, branchName);
+				assertOwner?.();
+			} catch (err) {
+				const detail = err instanceof Error ? err.message : String(err);
+				conflictResult = {
+					merged,
+					failed: branches.slice(merged.length).map(branch => branch.branchName),
+					conflict:
+						merged.length > 0
+							? `Ownership lost after partial merge: ${detail}`
+							: `Ownership lost before merge: ${detail}`,
+				};
+				break;
+			}
+			if (signal?.aborted) {
+				conflictResult = {
+					merged,
+					failed: branches.slice(merged.length).map(branch => branch.branchName),
+					conflict: merged.length > 0 ? "Operation aborted after partial merge" : "Operation aborted before merge",
+				};
+				break;
+			}
+			try {
+				await git.cherryPick(repoRoot, commitSha ?? branchName);
 			} catch (err) {
 				try {
 					await git.cherryPick.abort(repoRoot);
@@ -575,32 +945,131 @@ export async function mergeTaskBranches(
 			merged.push(branchName);
 		}
 	} finally {
-		if (didStash) {
+		if (stashEntry) {
 			try {
-				await git.stash.pop(repoRoot, { index: true });
-			} catch {
-				// Stash-pop conflicts mean the replayed changes clash with the user's
-				// uncommitted edits. Treat this as a merge failure so the caller preserves
-				// recovery branches instead of reporting success and deleting them.
-				logger.warn("Failed to restore stashed changes after task merge; stash entry preserved");
-				if (!conflictResult) {
-					conflictResult = {
-						merged,
-						failed: merged,
-						conflict:
-							"stash pop: cherry-picked changes conflict with uncommitted edits. Run `git stash pop` and resolve manually.",
-					};
+				const restored = await git.stash.restoreOwned(repoRoot, stashEntry, { index: true });
+				stashRestore = restored;
+				if (restored.preserved) {
+					stashPreserved = restored.preserved;
+					if (restored.cleanupFailure) {
+						logger.warn("Restored task stash but cleanup did not confirm removal; do not re-apply", {
+							stashOid: restored.preserved.oid,
+							message: restored.preserved.message,
+							cleanupFailure: restored.cleanupFailure,
+						});
+					} else {
+						logger.warn("Preserved task stash after merge; exclusive stack ownership not proven", {
+							stashOid: restored.preserved.oid,
+							message: restored.preserved.message,
+						});
+					}
+				}
+			} catch (err) {
+				// Restore conflicts mean the replayed changes clash with the user's
+				// uncommitted edits. Report them separately from branch application:
+				// cherry-picked commits stay in `merged` and never become `failed`.
+				// Only append to an existing partial-merge cancellation/conflict.
+				const detail =
+					err instanceof git.GitCommandError
+						? err.result.stderr.trim() || err.message
+						: err instanceof Error
+							? err.message
+							: String(err);
+				restoreConflict = `stash restore: restoration was not confirmed (${detail}). Changes may be partially applied. Inspect \`git status\`, the index, and stash ${stashEntry.oid} before resolving conflicts. Do not blindly re-apply the stash.`;
+				stashPreserved = { oid: stashEntry.oid, message: stashEntry.message };
+				stashRestore = {
+					applied: false,
+					dropped: false,
+					preserved: { oid: stashEntry.oid, message: stashEntry.message },
+				};
+				logger.warn("Failed to restore stashed changes after task merge; stash entry preserved", {
+					error: detail,
+					stashOid: stashEntry?.oid,
+				});
+				if (conflictResult) {
+					conflictResult.conflict = conflictResult.conflict
+						? `${conflictResult.conflict}\n${restoreConflict}`
+						: restoreConflict;
 				}
 			}
 		}
 	}
 
-	return conflictResult ?? { merged, failed };
+	const result: MergeBranchResult = conflictResult ?? { merged, failed };
+	if (restoreConflict) result.restoreConflict = restoreConflict;
+	if (stashPreserved) result.stashPreserved = stashPreserved;
+	if (stashRestore) result.stashRestore = stashRestore;
+	return result;
 }
 
-/** Clean up temporary task branches. */
-export async function cleanupTaskBranches(repoRoot: string, branches: string[]): Promise<void> {
-	for (const branch of branches) {
-		await git.branch.tryDelete(repoRoot, branch);
+export interface TaskBranchCleanupResult {
+	/** Branch refs removed by this cleanup call. */
+	removed: string[];
+	/** Branch refs left in place, with the reason cleanup did not remove them. */
+	preserved: Array<{ branchName: string; reason: string }>;
+}
+
+/**
+ * Clean up temporary task branches. A branch is deleted only while its ref
+ * still points at the commit this process produced; refs for branches created
+ * elsewhere or moved by another writer are preserved for manual recovery.
+ * Cancellation or ownership loss stops further deletion and reports only the
+ * remaining refs instead of throwing away a completed cleanup report.
+ */
+export async function cleanupTaskBranches(
+	repoRoot: string,
+	branches: readonly { branchName: string; commitSha?: string }[],
+	assertOwner?: () => void,
+	signal?: AbortSignal,
+): Promise<TaskBranchCleanupResult> {
+	const removed: string[] = [];
+	const preserved: Array<{ branchName: string; reason: string }> = [];
+	let stopReason: string | undefined;
+	for (const { branchName: branch, commitSha: expectedRef } of branches) {
+		if (stopReason) {
+			preserved.push({ branchName: branch, reason: stopReason });
+			continue;
+		}
+		if (!expectedRef) {
+			logger.warn("cleanupTaskBranches: preserving branch without recorded ownership", {
+				branch,
+				repoRoot,
+			});
+			preserved.push({ branchName: branch, reason: "commit ownership was not recorded" });
+			continue;
+		}
+		const branchRef = `refs/heads/${branch}`;
+		try {
+			assertOwner?.();
+			throwIfAborted(signal);
+			const deleted = await retireTaskBranch(repoRoot, branchRef, expectedRef, assertOwner, signal);
+			if (!deleted) {
+				logger.warn("cleanupTaskBranches: branch ref moved; preserving for manual recovery", {
+					branch,
+					expectedRef,
+				});
+				preserved.push({ branchName: branch, reason: "branch ref moved or is checked out" });
+			} else {
+				removed.push(branch);
+			}
+		} catch (err) {
+			const rawReason = err instanceof Error ? err.message : String(err);
+			const reason = safeBranchCleanupReason(err);
+			logger.warn("cleanupTaskBranches: failed to conditionally delete branch ref; preserving", {
+				branch,
+				expectedRef,
+				reason: rawReason,
+			});
+			preserved.push({ branchName: branch, reason });
+			// Stop mutating refs once authority or cancellation has changed; mark
+			// every later branch as a remaining ref in the cleanup report.
+			try {
+				assertOwner?.();
+				throwIfAborted(signal);
+			} catch (authorityErr) {
+				stopReason = safeBranchCleanupReason(authorityErr);
+			}
+		}
 	}
+	return { removed, preserved };
 }

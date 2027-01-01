@@ -3611,10 +3611,8 @@ export async function runRootCommand(
 	// /new, /resume and forks replace the manager's session id in this same process.
 	// Follow it, or the broker index keeps listing the predecessor as live forever.
 	//
-	// The extension context is not a usable source here: `ExtensionRunner` is
-	// constructed with the startup manager and `createContext()` keeps handing that
-	// facade back, while a bounded cold-sidecar fork replaces only the session's own
-	// manager. Read the live session at dispatch time instead.
+	// Extension contexts capture a read-only facade per invocation. Registration
+	// needs the live manager itself, including after a bounded cold-sidecar fork.
 	let liveSession: AgentSession | undefined;
 	sessionOptions.extensions = [
 		...(sessionOptions.extensions ?? []),

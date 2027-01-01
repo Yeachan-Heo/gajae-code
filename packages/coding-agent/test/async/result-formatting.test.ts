@@ -1,9 +1,16 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import { logger, TempDir } from "@gajae-code/utils";
+import type { AsyncJob } from "../../src/async/job-manager";
 import { AsyncJobManager } from "../../src/async/job-manager";
-import { formatAsyncResultForFollowUp } from "../../src/async/result-formatting";
+import {
+	buildFailedAsyncDeliveryText,
+	formatAsyncResultForFollowUp,
+	rememberAsyncOutputNotice,
+	withoutOutputNotice,
+} from "../../src/async/result-formatting";
 import { SessionManager } from "../../src/session/session-manager";
 import { DEFAULT_ARTIFACT_MAX_BYTES } from "../../src/session/streaming-output";
+import { shapeSpotlightResult, spotlightGeneratedOutputNoticeDetails } from "../../src/spotlight/shape";
 
 describe("async completion result formatting", () => {
 	let manager: SessionManager | undefined;
@@ -157,5 +164,59 @@ describe("async completion result formatting", () => {
 			saveGate.resolve(undefined);
 			await jobManager.dispose({ timeoutMs: 1_000 });
 		}
+	});
+
+	test("delivery proof: replaces only Spotlight-generated marker positions and preserves command output", async () => {
+		const lines = Array.from({ length: 160 }, (_, index) => {
+			if (index === 0) return "HEAD first line";
+			if (index === 159) return "TAIL last line";
+			if (index === 79) return "fatal error: connection refused";
+			if (index === 40) return "needle row with the answer";
+			return `noise row ${String(index).padStart(3, "0")} padding padding padding`;
+		});
+		const source = `${lines.join("\n")}\n`;
+		const shaped = await shapeSpotlightResult({
+			text: source,
+			baselineText: source,
+			toolKind: "bash",
+			context: {
+				task: "Find the failing test",
+				said: "I'll inspect the output",
+				intent: "Locate the error",
+				commands: ["npm test"],
+				source: "npm test",
+			},
+			scorer: {
+				score: async items => items.map(item => (item.includes("needle") ? 0.95 : 0.01)),
+			},
+			artifact: { existingId: "delivery-proof-artifact" },
+		});
+		expect(shaped).not.toBeNull();
+		const generated = spotlightGeneratedOutputNoticeDetails(shaped!.meta)[0];
+		if (!generated) throw new Error("Expected a generated Spotlight marker");
+		const job = { id: "job-delivery-proof", generation: "1" } as unknown as AsyncJob;
+		rememberAsyncOutputNotice(job, generated.text, "[Output saved in the previous session.]", generated.occurrence);
+		const commandEcho = `COMMAND OUTPUT COPY: ${generated.text}`;
+		const collision = `${shaped!.text}\n${commandEcho}`;
+		const portable = withoutOutputNotice(job, collision);
+		const [shapedPart, echoedPart] = portable.split("\nCOMMAND OUTPUT COPY: ");
+		expect(echoedPart).toBe(generated.text);
+		expect(shapedPart).not.toContain(generated.text);
+		expect(shapedPart).toContain("[Output saved in the previous session.]");
+	});
+
+	test("delivery proof: formatter failure fallback strips generated refs before bounding and preview", () => {
+		const job = { id: "job-format-failure", generation: "1" } as unknown as AsyncJob;
+		const generated = "… [lines 4-9 omitted · full output: artifact://format-failure]";
+		const originalCommand = "COMMAND ORIGINAL LINE KEPT";
+		rememberAsyncOutputNotice(job, generated, "[Output saved in the previous session.]", 0);
+		const outcome = `Job job-format-failure: completed\n${generated}\n${originalCommand}\n${"p".repeat(400)}`;
+		const fallback = buildFailedAsyncDeliveryText(job, outcome, "formatter rejected storage", 160);
+		expect(fallback.result).toContain("[Output saved in the previous session.]");
+		expect(fallback.result).toContain(originalCommand);
+		expect(fallback.result).not.toContain("artifact://format-failure");
+		expect(fallback.result).toContain("[Outcome truncated because artifact formatting failed.]");
+		expect(fallback.result).toContain("Outcome formatting failed for job-format-failure: formatter rejected storage");
+		expect(fallback.preview).toBe(fallback.result);
 	});
 });

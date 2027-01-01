@@ -15,8 +15,15 @@ import {
 import { createAgentSession } from "../src/sdk/session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
+import {
+	lookupOwnedRegistration,
+	registerOwnedRegistration,
+	resetTerminalAbortRegistriesForTests,
+	type TurnRegistrationKey,
+} from "../src/session/terminal-abort";
 import { CronTool, resetCronRegistryForTests } from "../src/tools/cron";
 import type { ToolSession } from "../src/tools/index";
+import { JobTool } from "../src/tools/job";
 
 // Each session's SDK host registers with the broker for its agent dir, which
 // autostarts a detached broker that outlives this file. Nothing here uses the
@@ -179,6 +186,21 @@ async function createCron(ownerId = OWNER, value = managers[0]!): Promise<{ id: 
 	// Query through the same public facade a client uses, not the schedule store.
 	const observation = observe(value, ownerId);
 	return observation.getSnapshot().crons.find(cron => cron.id === id)!;
+}
+
+function jobToolSession(value: AsyncJobManager, ownerId: string, endpointId: string): ToolSession {
+	return {
+		cwd: process.cwd(),
+		hasUI: false,
+		settings: Settings.isolated({ "async.pollWaitDuration": "5s" }),
+		getSessionFile: () => null,
+		getSessionSpawns: () => null,
+		getSessionId: () => endpointId,
+		getAgentId: () => ownerId,
+		getAsyncJobManager: () => value,
+		sendCustomMessage: async () => {},
+		allocateOutputArtifact: async () => ({}),
+	} as unknown as ToolSession;
 }
 
 afterEach(async () => {
@@ -1270,5 +1292,329 @@ describe("owner-scoped SDK job observation", () => {
 		expectCode(() => observation.deleteCron({ id: "anything", createdAt: 0 }), "disposed");
 		expectCode(() => observation.acknowledgeFailures(), "disposed");
 		expectCode(() => observation.onChange(() => {}), "disposed");
+	});
+});
+
+describe("job tool delivery proof regressions", () => {
+	test("delivery proof: immediate cancel return never snapshots foreign work or consumes its delivery and registration", async () => {
+		resetTerminalAbortRegistriesForTests();
+		try {
+			const value = manager();
+			const endpoint = "job-delivery-proof-immediate-endpoint";
+			const ownerTool = new JobTool(jobToolSession(value, "0-Owner", endpoint));
+			const foreignId = value.register("bash", "foreign completed", async () => "foreign-secret", {
+				ownerId: "0-Other",
+			});
+			await value.getJob(foreignId)!.promise;
+			const foreignGeneration = value.getJob(foreignId)!.generation;
+			const foreignRegistration: TurnRegistrationKey = {
+				endpointId: endpoint,
+				endpointGeneration: 1,
+				lineageIdHash: "foreign-lineage",
+				promptAttemptEpoch: 1,
+				jobId: foreignId,
+				jobGeneration: foreignGeneration,
+			};
+			registerOwnedRegistration(foreignRegistration);
+
+			const ownedDoneId = value.register("bash", "owned completed", async () => "owned-result", {
+				ownerId: "0-Owner",
+			});
+			await value.getJob(ownedDoneId)!.promise;
+
+			const result = await ownerTool.execute("delivery-proof-immediate", {
+				cancel: [foreignId],
+				poll: [ownedDoneId],
+			});
+			expect(result.details?.jobs.map(job => job.id)).toEqual([ownedDoneId]);
+			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+			expect(text).toContain("owned-result");
+			expect(text).not.toContain("foreign-secret");
+			expect(value.isDeliverySuppressed(foreignId, foreignGeneration)).toBe(false);
+			expect(lookupOwnedRegistration(foreignId, foreignGeneration, endpoint)).toEqual(foreignRegistration);
+		} finally {
+			resetTerminalAbortRegistriesForTests();
+		}
+	});
+
+	test("delivery proof: same-ID replacement after cancel never snapshots, acknowledges, or unregisters the successor", async () => {
+		resetTerminalAbortRegistriesForTests();
+		let unsubscribe: (() => void) | undefined;
+		try {
+			const value = manager(50);
+			const endpoint = "job-delivery-proof-rebind-endpoint";
+			const ownerTool = new JobTool(jobToolSession(value, "0-Owner", endpoint));
+			const sharedId = "shared-delivery-proof-job";
+			const blockerId = "delivery-proof-blocker";
+			const blockerRelease = Promise.withResolvers<string>();
+			value.register("bash", "blocker", async () => blockerRelease.promise, {
+				id: blockerId,
+				ownerId: "0-Owner",
+			});
+
+			let replacementJobId: string | undefined;
+			let replacementGeneration: string | undefined;
+			let replacementRegistration: TurnRegistrationKey | undefined;
+			const originalId = value.register(
+				"bash",
+				"owner original",
+				async ({ signal }) => {
+					const abortWait = Promise.withResolvers<void>();
+					if (signal.aborted) abortWait.resolve();
+					else signal.addEventListener("abort", () => abortWait.resolve(), { once: true });
+					await abortWait.promise;
+					return "own-cancelled-result";
+				},
+				{ id: sharedId, ownerId: "0-Owner" },
+			);
+			expect(originalId).toBe(sharedId);
+
+			let replaced = false;
+			unsubscribe = value.onChange(() => {
+				if (replaced || value.getJob(sharedId) !== undefined) return;
+				replaced = true;
+				replacementJobId = value.register("bash", "foreign replacement", async () => "foreign-replacement-secret", {
+					id: sharedId,
+					ownerId: "0-Other",
+					lifecycle: {
+						onTerminal: () => blockerRelease.resolve("blocker-finished"),
+					},
+				});
+				const generation = value.getJob(sharedId)?.generation;
+				if (generation) {
+					replacementGeneration = generation;
+					replacementRegistration = {
+						endpointId: endpoint,
+						endpointGeneration: 1,
+						lineageIdHash: "foreign-replacement-lineage",
+						promptAttemptEpoch: 1,
+						jobId: sharedId,
+						jobGeneration: generation,
+					};
+					registerOwnedRegistration(replacementRegistration);
+				}
+			});
+
+			const result = await ownerTool.execute("delivery-proof-rebind", {
+				cancel: [sharedId],
+				poll: [sharedId, blockerId],
+			});
+			expect(replacementJobId).toBe(sharedId);
+			expect(replacementGeneration).toBeString();
+			expect(result.details?.jobs.map(job => job.id)).toEqual([blockerId]);
+			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+			expect(text).toContain("blocker-finished");
+			expect(text).not.toContain("foreign-replacement-secret");
+			expect(value.isDeliverySuppressed(sharedId, replacementGeneration)).toBe(false);
+			expect(lookupOwnedRegistration(sharedId, replacementGeneration!, endpoint)).toEqual(replacementRegistration);
+		} finally {
+			unsubscribe?.();
+			resetTerminalAbortRegistriesForTests();
+		}
+	});
+
+	test("phase proof: cancelling A cannot cancel B registered by the cancellation listener", async () => {
+		const value = manager(50);
+		const tool = new JobTool(jobToolSession(value, "0-Owner", "batch-cancel"));
+		const release = Promise.withResolvers<string>();
+		const first = value.register("bash", "first", async () => release.promise, { id: "first", ownerId: "0-Owner" });
+		let registered = false;
+		const unsubscribe = value.onChange(() => {
+			if (registered) return;
+			const current = value.getJob(first);
+			if (!current || current.status === "running") return;
+			registered = true;
+			value.register("bash", "second", async () => release.promise, { id: "second", ownerId: "0-Owner" });
+		});
+		try {
+			const result = await tool.execute("batch-cancel", { cancel: [first, "second"] });
+			expect(registered).toBe(true);
+			expect(value.getJob("second")?.status).toBe("running");
+			expect(result.details?.cancelled?.find(entry => entry.id === "second")?.status).toBe("not_found");
+		} finally {
+			unsubscribe();
+			release.resolve("finished");
+		}
+	});
+
+	test("phase proof: foreign live job preserves observer-owned monitor tombstone purge ordering", async () => {
+		const value = manager(0);
+		const tool = new JobTool(jobToolSession(value, "0-Owner", "tombstone-order"));
+		const sharedId = "tombstone-order-shared";
+		let purged = 0;
+		value.register("bash", "owned monitor", async () => "done", {
+			id: sharedId,
+			ownerId: "0-Owner",
+			metadata: { monitor: true },
+			lifecycle: {
+				onTombstonePurge: () => {
+					purged += 1;
+				},
+			},
+		});
+		const monitorDone = value.getJob(sharedId)!.promise;
+		await monitorDone;
+		const deadline = Date.now() + 2_000;
+		while (value.getJob(sharedId) !== undefined && Date.now() < deadline) await Bun.sleep(1);
+		expect(value.getJob(sharedId)).toBeUndefined();
+		expect(value.getMonitorTombstone(sharedId, { ownerId: "0-Owner" })).toBeDefined();
+
+		const release = Promise.withResolvers<string>();
+		value.register("bash", "foreign live", async () => release.promise, {
+			id: sharedId,
+			ownerId: "0-Other",
+		});
+		const foreignDone = value.getJob(sharedId)!.promise;
+		try {
+			const result = await tool.execute("tombstone-order", { cancel: [sharedId] });
+			expect(purged).toBe(1);
+			expect(value.getMonitorTombstone(sharedId, { ownerId: "0-Owner" })).toBeUndefined();
+			expect(result.details?.cancelled?.[0]?.status).toBe("already_completed");
+			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+			expect(text).toContain("Monitor job");
+			expect(text).toContain("purged queued notifications");
+			expect(value.getJob(sharedId)?.status).toBe("running");
+			expect(value.getJob(sharedId)?.ownerId).toBe("0-Other");
+			expect(value.getJob(sharedId)?.abortController.signal.aborted).toBe(false);
+		} finally {
+			release.resolve("finished");
+			await foreignDone;
+		}
+	});
+
+	test("custody proof: cancel + poll + tail pin the pre-wait generation against a same-owner reused ID", async () => {
+		resetTerminalAbortRegistriesForTests();
+		let unsubscribe: (() => void) | undefined;
+		try {
+			const value = manager(50);
+			const endpoint = "job-custody-proof-same-owner-rebind-endpoint";
+			const ownerTool = new JobTool(jobToolSession(value, "0-Owner", endpoint));
+			const sharedId = "shared-custody-proof-job";
+			const blockerId = "custody-proof-blocker";
+			const blockerRelease = Promise.withResolvers<string>();
+			value.register("bash", "blocker", async () => blockerRelease.promise, {
+				id: blockerId,
+				ownerId: "0-Owner",
+			});
+
+			let replacementJobId: string | undefined;
+			let replacementGeneration: string | undefined;
+			let replacementRegistration: TurnRegistrationKey | undefined;
+			const originalId = value.register(
+				"bash",
+				"owner original",
+				async ({ signal }) => {
+					const abortWait = Promise.withResolvers<void>();
+					if (signal.aborted) abortWait.resolve();
+					else signal.addEventListener("abort", () => abortWait.resolve(), { once: true });
+					await abortWait.promise;
+					return "original-cancelled-result";
+				},
+				{ id: sharedId, ownerId: "0-Owner" },
+			);
+			expect(originalId).toBe(sharedId);
+			const originalGeneration = value.getJob(sharedId)?.generation;
+			expect(originalGeneration).toBeString();
+
+			let replaced = false;
+			unsubscribe = value.onChange(() => {
+				if (replaced || value.getJob(sharedId) !== undefined) return;
+				replaced = true;
+				replacementJobId = value.register(
+					"bash",
+					"same-owner replacement",
+					async () => "same-owner-replacement-body",
+					{
+						id: sharedId,
+						ownerId: "0-Owner",
+						lifecycle: {
+							onTerminal: () => blockerRelease.resolve("blocker-finished"),
+						},
+					},
+				);
+				value.appendOutput(sharedId, "same-owner-replacement-tail");
+				const generation = value.getJob(sharedId)?.generation;
+				if (generation) {
+					replacementGeneration = generation;
+					replacementRegistration = {
+						endpointId: endpoint,
+						endpointGeneration: 1,
+						lineageIdHash: "same-owner-replacement-lineage",
+						promptAttemptEpoch: 1,
+						jobId: sharedId,
+						jobGeneration: generation,
+					};
+					registerOwnedRegistration(replacementRegistration);
+				}
+			});
+
+			const result = await ownerTool.execute("custody-proof-rebind", {
+				cancel: [sharedId],
+				poll: [sharedId, blockerId],
+				tail: [sharedId],
+			});
+			expect(replacementJobId).toBe(sharedId);
+			expect(replacementGeneration).toBeString();
+			expect(replacementGeneration).not.toBe(originalGeneration);
+			expect(result.details?.jobs.map(job => job.id)).toEqual([blockerId]);
+			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+			expect(text).toContain("blocker-finished");
+			expect(text).not.toContain("same-owner-replacement-body");
+			expect(text).not.toContain("same-owner-replacement-tail");
+			// The pinned original generation was evicted; the reused ID must not
+			// project the same-owner successor's retained output into this tail.
+			expect(result.details?.output ?? []).toEqual([]);
+			expect(value.isDeliverySuppressed(sharedId, replacementGeneration)).toBe(false);
+			expect(lookupOwnedRegistration(sharedId, replacementGeneration!, endpoint)).toEqual(replacementRegistration);
+		} finally {
+			unsubscribe?.();
+			resetTerminalAbortRegistriesForTests();
+		}
+	});
+
+	test("custody proof: exact-generation output reads and delivery acknowledgment keep a same-owner reused ID successor intact", async () => {
+		const value = manager(0);
+		const sharedId = "custody-proof-direct-reuse";
+		const firstId = value.register("bash", "first generation", async () => "first-body", {
+			id: sharedId,
+			ownerId: "0-Owner",
+		});
+		const firstGeneration = value.getJob(firstId)!.generation;
+		await value.getJob(firstId)!.promise;
+		await value.drainDeliveries({ timeoutMs: 100 });
+		expect(value.getJob(sharedId)).toBeUndefined();
+
+		const successorGate = Promise.withResolvers<string>();
+		const successorId = value.register("bash", "successor generation", async () => successorGate.promise, {
+			id: sharedId,
+			ownerId: "0-Owner",
+		});
+		expect(successorId).toBe(sharedId);
+		const successorGeneration = value.getJob(successorId)!.generation;
+		expect(successorGeneration).not.toBe(firstGeneration);
+		value.appendOutput(successorId, "successor-owner-output");
+
+		// Generation-pinned reads must reject the rebound record and return only
+		// the exact successor generation's stream.
+		expect(value.readOutputSince(sharedId, 0, { ownerId: "0-Owner" }, firstGeneration)).toBeUndefined();
+		expect(value.readOutputSince(sharedId, 0, { ownerId: "0-Owner" }, successorGeneration)?.text).toBe(
+			"successor-owner-output",
+		);
+
+		// Acknowledging the previous generation must not consume the live
+		// successor's generation, delivery, or job record.
+		value.acknowledgeDeliveries([{ id: sharedId, generation: firstGeneration }]);
+		expect(value.isDeliverySuppressed(sharedId, successorGeneration)).toBe(false);
+		expect(value.getJob(successorId)?.generation).toBe(successorGeneration);
+		expect(value.getJob(successorId)?.status).toBe("running");
+
+		// Exact-generation acknowledgment suppresses only its own generation, not
+		// other generations sharing the reused job id.
+		value.acknowledgeDeliveries([{ id: sharedId, generation: successorGeneration }]);
+		expect(value.isDeliverySuppressed(sharedId, successorGeneration)).toBe(true);
+		expect(value.isDeliverySuppressed(sharedId, firstGeneration)).toBe(false);
+
+		successorGate.resolve("successor-body");
+		await value.getJob(successorId)?.promise;
 	});
 });
