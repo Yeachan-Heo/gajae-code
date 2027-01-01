@@ -54,6 +54,7 @@ A session with no explicit `retry.*` settings and a single-model default role (n
 - the OpenAI Codex `server_is_overloaded`, `server_error`, and `internal_error` events, recognized from that provider's typed code or the exact canonical `Codex error event … (code=<code>)` message with no conflicting transport facts. Explicit Codex terminal vetoes (for example `invalid_prompt` or `invalid_function_parameters`, including a `server_error` whose message carries `Request blocked (code=invalid_prompt)`) and terminal-error wording are never admitted, on this path or under configured `retry.*` settings
 - the generic OpenAI Responses `server_is_overloaded` terminal envelope, recognized from the exact statusless `openaiErrorCode` and matching `providerCode`
 - Anthropic's typed `overloaded_error` envelope, recognized by parsing the error envelope and requiring both the outer `type` and the nested `error.type` to match
+- the OpenAI-compatible Chat Completions `invalid_tool_call` stream error, which a server sends when it could not parse the tool call the model wrote. It is recognized from the exact `errorCode` on a failure without a status or other transport facts. It never exceeds `retry.maxRetries`, whatever the message says. It is checked against the failed attempt only, so it is also admitted after earlier tool results in the same run
 
 Overload and Codex server/internal-error admissions therefore require a provider-specific typed signature (or, for Codex, its exact canonical error-event message), while watchdog admissions accept only their canonical sentinel messages. Every admission additionally requires that the attempt carry no assistant text, thinking, or tool call and no conflicting transport facts; a status-bearing or otherwise typed failure surfaces instead. Untyped or noncanonical overload and timeout wording never authorizes a replay.
 
@@ -153,8 +154,8 @@ Managed fallback uses capped exponential full jitter and `fallback.maxAttempts` 
 
 `abortRetry()`:
 
-- aborts `#retryAbortController` (if present)
-- resolves retry promise (`#resolveRetry()`) so awaiters are unblocked
+- aborts `#retryAbortController` when backoff is active and reports whether it did
+- resolves the retry promise only when it cancelled that active backoff; a retry whose controller already cleared (live request or pending continuation) keeps `isRetrying` set so callers abort it through `abort()`
 
 If abort hits while sleeping, catch path emits:
 
@@ -167,14 +168,11 @@ If abort hits while sleeping, catch path emits:
 
 ### TUI interaction
 
-On `auto_retry_start`, EventController:
+The configured interrupt (default `Esc`) cancels automatic retry on the first press. It does not request an immediate retry. The countdown disappears when the wait expires; the cancel hint stays visible while a retry is waiting for the provider. For a live prompt, the normal user interrupt also stops the in-flight request and restores queued input to the editor. Explicit `retryNow()` remains available to programmatic callers.
 
-- installs a backoff interrupt handler: the first `Esc` calls `session.retryNow()`; a second interrupt while backoff remains active calls `session.abortRetry()`
-- renders a countdown with `(esc to retry now)`
+A focused ordinary menu receives interrupt/back first. Dismissing the menu does not interrupt the retry. Ctrl+C follows the composer clear rules: a focused nonblank draft is cleared first without aborting retry backoff, a following press with an empty composer aborts active work (including retry backoff), and idle double-press still exits. Hook workflow dialogs retain their separate workflow-interrupt policy; inline hook input handles Escape locally.
 
-A focused ordinary menu receives interrupt/back first: dismissing it neither skips backoff nor primes retry cancellation. Once the menu closes, the next interrupt starts the retry gesture. Ctrl+C remains a global cancellation action. Hook workflow dialogs retain their separate workflow-interrupt policy; inline hook input handles Escape locally.
-
-On `auto_retry_end`, it restores prior `Esc` handler and clears loader state.
+On `auto_retry_end`, it clears the retry loader and countdown state; the central interrupt handler stays installed.
 
 ## Streaming and prompt completion behavior
 

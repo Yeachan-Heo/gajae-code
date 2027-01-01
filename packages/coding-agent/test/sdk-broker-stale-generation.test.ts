@@ -4,9 +4,15 @@ import path from "node:path";
 import packageJson from "../package.json" with { type: "json" };
 import { Broker, resolveBrokerPackageGeneration } from "../src/sdk/broker/broker";
 import type { BrokerDiscovery } from "../src/sdk/broker/discovery";
-import { brokerDiscoveryPath, readBrokerDiscovery } from "../src/sdk/broker/discovery";
+import {
+	acpParentBootstrapPath,
+	brokerDiscoveryPath,
+	readAcpParentBootstrap,
+	readBrokerDiscovery,
+} from "../src/sdk/broker/discovery";
 import { brokerOwnerIdentityMatchesForTest, ensureBroker, setBrokerLaunchEnvironment } from "../src/sdk/broker/ensure";
 import { observeProcessIncarnation } from "../src/sdk/broker/process-incarnation";
+import { SESSION_INDEX_EVENT_VERSION } from "../src/sdk/broker/state-version";
 import { SdkClient } from "../src/sdk/client/client";
 
 const currentGeneration = (packageJson as { version: string }).version;
@@ -128,6 +134,24 @@ describe("sdk broker stale-generation fence (#5227)", () => {
 		BROKER_TEST_TIMEOUT_MS,
 	);
 
+	test("ensureBroker replaces a live same-package owner missing the session index version", async () => {
+		const agentDir = await fs.mkdtemp(path.join(import.meta.dir, "../.tmp-old-index-"));
+		const broker = new Broker({ agentDir });
+		try {
+			const stale = await broker.start();
+			await Bun.write(brokerDiscoveryPath(agentDir), JSON.stringify({ ...stale, sessionIndexVersion: undefined }));
+			expect((await readBrokerDiscovery(agentDir))?.ownerId).toBe(stale.ownerId);
+			const fresh = await ensureBroker({ agentDir });
+			expect(fresh.ownerId).not.toBe(stale.ownerId);
+			expect(fresh.sessionIndexVersion).toBe(SESSION_INDEX_EVENT_VERSION);
+			expect(fresh.packageGeneration).toBe(stale.packageGeneration);
+		} finally {
+			await broker.stop().catch(() => {});
+			await shutdownPublishedBroker(agentDir);
+			await fs.rm(agentDir, { recursive: true, force: true });
+		}
+	});
+
 	test(
 		"ensureBroker replaces a broker of this version that does not filter the session environment",
 		async () => {
@@ -200,6 +224,34 @@ describe("sdk broker stale-generation fence (#5227)", () => {
 				expect(fresh.packageGeneration).toBe(old.packageGeneration);
 				expect(fresh.ownerId).not.toBe(old.ownerId);
 				expect(fresh.exitReceipts).toBe(1);
+			} finally {
+				await oldBroker.stop().catch(() => {});
+				await shutdownPublishedBroker(agentDir);
+				await fs.rm(agentDir, { recursive: true, force: true });
+			}
+		},
+		BROKER_TEST_TIMEOUT_MS,
+	);
+
+	test(
+		"ensureBroker replaces a same-version broker that lacks ACP parent enrollment",
+		async () => {
+			const agentDir = await fs.mkdtemp(path.join(import.meta.dir, "../.tmp-oldacp-"));
+			const oldBroker = new Broker({ agentDir });
+			try {
+				const old = await oldBroker.start();
+				expect(old.acpParentEnrollment).toBe(1);
+				const { acpParentEnrollment: _acpParentEnrollment, ...record } = old;
+				await fs.writeFile(brokerDiscoveryPath(agentDir), JSON.stringify(record));
+				await fs.rm(acpParentBootstrapPath(agentDir), { force: true });
+				expect((await readBrokerDiscovery(agentDir))?.acpParentEnrollment).toBeUndefined();
+				expect(await readAcpParentBootstrap(agentDir)).toBeNull();
+
+				const fresh = await ensureBroker({ agentDir });
+				expect(fresh.packageGeneration).toBe(old.packageGeneration);
+				expect(fresh.ownerId).not.toBe(old.ownerId);
+				expect(fresh.acpParentEnrollment).toBe(1);
+				expect(typeof (await readAcpParentBootstrap(agentDir))).toBe("string");
 			} finally {
 				await oldBroker.stop().catch(() => {});
 				await shutdownPublishedBroker(agentDir);

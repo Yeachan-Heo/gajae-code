@@ -267,12 +267,12 @@ describe("SDK spawn-anchor attestation", () => {
 		const f = await fixture();
 		await writeRows(f, [row(identity("cli-dry-run-canary"))]);
 		await Bun.write(f.evidencePath, "cli-dry-run-canary");
-		const before = await fs.readdir(f.agentDir, { recursive: true });
+		const before = (await fs.readdir(f.agentDir, { recursive: true })).sort();
 		const ledgerBefore = await Bun.file(f.ledgerPath).text();
 		const result = await cliCommand(f, ["--evidence", f.evidencePath, "--json"]);
 		expect(result).toMatchObject({ code: 0 });
 		expect(JSON.parse(result.stdout)).toMatchObject({ candidates: 1, proven: 1, written: false });
-		expect(await fs.readdir(f.agentDir, { recursive: true })).toEqual(before);
+		expect((await fs.readdir(f.agentDir, { recursive: true })).sort()).toEqual(before);
 		expect(await Bun.file(f.ledgerPath).text()).toBe(ledgerBefore);
 	}, 30_000);
 

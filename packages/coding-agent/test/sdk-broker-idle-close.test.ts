@@ -1,10 +1,21 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, type Mock, spyOn, test } from "bun:test";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
+import * as native from "@gajae-code/natives";
 import { Broker } from "../src/sdk/broker/broker";
+import { endpointIncarnation } from "../src/sdk/broker/endpoint-authority";
 import { getBrokerIdentityKey } from "../src/sdk/broker/identity";
-import { setLifecycleCommandResolverForTest } from "../src/sdk/broker/lifecycle";
+import {
+	setLifecycleCommandResolverForTest,
+	setLifecycleHostPlatformForTest,
+	setProcessIncarnationForTest,
+	writeEffectMarker,
+} from "../src/sdk/broker/lifecycle";
+import * as processIncarnationModule from "../src/sdk/broker/process-incarnation";
 import { processIncarnation } from "../src/sdk/broker/process-incarnation";
+import type { IndexedSession } from "../src/sdk/broker/session-index";
 import { SpawnAuthorityStore } from "../src/sdk/broker/spawn-authority";
 import { createSpawnSubstrateProvider } from "../src/sdk/broker/spawn-substrate";
 import { SdkClient } from "../src/sdk/client";
@@ -355,7 +366,7 @@ test("an indexed host without a lifecycle request id refuses idle close without 
 			),
 		};
 	});
-	const kill = spyOn(process, "kill");
+	const kill = spyOn(process, "kill").mockImplementation((() => true) as typeof process.kill);
 	try {
 		await host.idle();
 		expect(await host.close()).toMatchObject({ ok: false, error: { code: "close_refused" } });
@@ -432,6 +443,584 @@ test("an idle-fenced close whose dispatch itself failed in transport is not mark
 		await host.cleanup();
 	}
 }, 30_000);
+
+test("an authority-targeted close completes when a graceful host retires behind a handover fence and exits slowly", async () => {
+	const host = await fixture();
+	const fenceIncarnation = processIncarnation(process.pid);
+	const fence = {
+		sessionId: host.sessionId,
+		locator: { cwd: host.root, worktreeRoot: null, stateRoot: host.agentDir },
+		endpointGeneration: 0,
+		pid: process.pid,
+		...(fenceIncarnation === undefined ? {} : { processIncarnation: fenceIncarnation }),
+	};
+	try {
+		await host.idle();
+		await host.state("slow-close");
+		await host.broker.index.refresh();
+		const row = host.broker.index.listSessions().sessions.find(session => session.sessionId === host.sessionId);
+		if (!row) throw new Error("Missing indexed row");
+		const incarnation = endpointIncarnation(row, host.sessionId);
+		if (!incarnation) throw new Error("Missing endpoint incarnation");
+		// Continue here fences the gap with a generation-0 row before closing the host.
+		await host.broker.index.append({ type: "host_registered", ...fence });
+		// The handover close names the endpoint authority it observed before the host retired.
+		const closed = await host.broker.handleRequest(
+			"session.close",
+			{
+				sessionId: host.sessionId,
+				ifIdle: true,
+				endpointGeneration: row.endpointGeneration,
+				endpointIncarnation: incarnation,
+			},
+			"slow-exit",
+		);
+		expect(closed).toMatchObject({
+			ok: true,
+			result: { sessionId: host.sessionId, note: expect.stringContaining("sent SIGTERM") },
+		});
+	} finally {
+		await host.broker.index.append({ type: "host_unregistered", ...fence }).catch(() => undefined);
+		await host.cleanup();
+	}
+}, 20_000);
+
+test("a graceful retired-target close on Darwin fails closed without raw process signalling", async () => {
+	const host = await fixture();
+	const realKill = process.kill;
+	const kill = spyOn(process, "kill");
+	const signalRoot = spyOn(native.Process.prototype, "signalRoot");
+	const fenceIncarnation = processIncarnation(process.pid);
+	const fence = {
+		sessionId: host.sessionId,
+		locator: { cwd: host.root, worktreeRoot: null, stateRoot: host.agentDir },
+		endpointGeneration: 0,
+		pid: process.pid,
+		...(fenceIncarnation === undefined ? {} : { processIncarnation: fenceIncarnation }),
+	};
+	try {
+		await host.idle();
+		await host.state("slow-close");
+		await host.broker.index.refresh();
+		const row = host.broker.index.listSessions().sessions.find(session => session.sessionId === host.sessionId);
+		if (!row) throw new Error("Missing indexed row");
+		const hostPid = row.pid;
+		const incarnation = endpointIncarnation(row, host.sessionId);
+		if (!incarnation) throw new Error("Missing endpoint incarnation");
+		await host.broker.index.append({ type: "host_registered", ...fence });
+		setLifecycleHostPlatformForTest("darwin");
+		const closed = await host.broker.handleRequest(
+			"session.close",
+			{
+				sessionId: host.sessionId,
+				ifIdle: true,
+				endpointGeneration: row.endpointGeneration,
+				endpointIncarnation: incarnation,
+			},
+			"slow-exit-darwin",
+		);
+		expect(closed).toMatchObject({ ok: false, error: { code: "terminal_uncertain" } });
+		expect(terminatingSignals(kill)).toEqual([]);
+		expect(signalRoot).not.toHaveBeenCalled();
+		await waitFor(async () => {
+			try {
+				realKill(hostPid, 0);
+				return undefined;
+			} catch (error) {
+				return (error as NodeJS.ErrnoException).code === "ESRCH" ? true : undefined;
+			}
+		}, "graceful host exit");
+	} finally {
+		setLifecycleHostPlatformForTest(undefined);
+		kill.mockRestore();
+		signalRoot.mockRestore();
+		await host.broker.index.append({ type: "host_unregistered", ...fence }).catch(() => undefined);
+		await host.cleanup();
+	}
+}, 20_000);
+
+test("a retired target with a reused pid never signals an unregistered successor marker", async () => {
+	const root = await fs.mkdtemp(path.join(import.meta.dirname, ".tmp-retired-pid-"));
+	const agentDir = path.join(root, "agent");
+	const cwd = path.join(root, "workspace");
+	const stateRoot = path.join(root, "state");
+	const sessionId = "reused-pid-successor";
+	const pid = process.pid;
+	const currentIncarnation = processIncarnation(pid);
+	if (!currentIncarnation) throw new Error("Missing current process incarnation");
+	const retiredIncarnation = "linux:1";
+	const broker = new Broker({ agentDir });
+	const signals: NodeJS.Signals[] = [];
+	try {
+		await fs.mkdir(cwd, { recursive: true });
+		await fs.mkdir(path.join(stateRoot, "sdk"), { recursive: true });
+		// Simulate the OS reusing the retired pid: the broker observes the current
+		// process incarnation at that pid while the retired row keeps its old one.
+		setProcessIncarnationForTest(broker, candidate =>
+			candidate === pid ? currentIncarnation : processIncarnation(candidate),
+		);
+		const endpointGeneration = 3;
+		const endpointMtimeMs = 1_000_000;
+		const locator = { cwd, worktreeRoot: null, stateRoot };
+		await broker.index.append({
+			type: "host_registered",
+			sessionId,
+			locator,
+			endpointGeneration,
+			pid,
+			hostIncarnation: retiredIncarnation,
+			endpointMtimeMs,
+			lifecycleRequestId: "retired-request",
+		});
+		await broker.index.append({
+			type: "host_unregistered",
+			sessionId,
+			locator,
+			endpointGeneration,
+			pid,
+			hostIncarnation: retiredIncarnation,
+			endpointMtimeMs,
+			lifecycleRequestId: "retired-request",
+		});
+		// The resumed successor publishes its marker before its registration is visible.
+		await writeEffectMarker(stateRoot, sessionId, {
+			pid,
+			effectMarker: "successor-request",
+			incarnation: currentIncarnation,
+		});
+		const handleRequest = broker.handleRequest.bind(broker);
+		const requestSpy = spyOn(broker, "handleRequest").mockImplementation(async (operation, ...rest) =>
+			operation === "session.get_endpoint"
+				? { ok: false, error: { code: "resource_gone", message: "session endpoint is gone" } }
+				: await handleRequest(operation, ...rest),
+		);
+		const kill = spyOn(process, "kill").mockImplementation((candidate, signal) => {
+			if (signal === "SIGTERM" || signal === "SIGKILL") {
+				if (candidate === pid) signals.push(signal);
+				throw new Error("Test blocked process signal");
+			}
+			return true;
+		});
+		try {
+			await broker.index.refresh();
+			const row = broker.index.listSessions().sessions.find(session => session.sessionId === sessionId);
+			if (!row) throw new Error("Missing retired row");
+			const incarnation = endpointIncarnation(row, sessionId);
+			if (!incarnation) throw new Error("Missing endpoint incarnation");
+			const response = await broker.handleRequest(
+				"session.close",
+				{
+					sessionId,
+					endpointGeneration,
+					endpointIncarnation: incarnation,
+				},
+				"retired-reused-pid",
+			);
+			expect(signals).toEqual([]);
+			expect(response).toMatchObject({ ok: false, error: { code: "close_refused" } });
+		} finally {
+			kill.mockRestore();
+			requestSpy.mockRestore();
+		}
+	} finally {
+		setProcessIncarnationForTest(broker, undefined);
+		await broker.stop().catch(() => undefined);
+		await fs.rm(root, { recursive: true, force: true });
+	}
+}, 20_000);
+
+test("a row without a lifecycle request id signals when its pinned incarnation and marker match the live process", async () => {
+	const root = await fs.mkdtemp(path.join(import.meta.dirname, ".tmp-marker-signal-"));
+	const agentDir = path.join(root, "agent");
+	const cwd = path.join(root, "workspace");
+	const stateRoot = path.join(root, "state");
+	const sessionId = "legacy-marker-signal";
+	const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], {
+		stdio: ["ignore", "ignore", "ignore"],
+	});
+	const broker = new Broker({ agentDir });
+	try {
+		await fs.mkdir(cwd, { recursive: true });
+		await fs.mkdir(path.join(stateRoot, "sdk"), { recursive: true });
+		const pid = child.pid;
+		if (!pid) throw new Error("Missing child pid");
+		const incarnation = processIncarnation(pid);
+		if (!incarnation) throw new Error("Missing child process incarnation");
+		await broker.index.append({
+			type: "host_registered",
+			sessionId,
+			locator: { cwd, worktreeRoot: null, stateRoot },
+			endpointGeneration: 2,
+			pid,
+			hostIncarnation: incarnation,
+			endpointMtimeMs: 1_000_000,
+		});
+		await writeEffectMarker(stateRoot, sessionId, {
+			pid,
+			effectMarker: "legacy-marker",
+			incarnation,
+		});
+		const handleRequest = broker.handleRequest.bind(broker);
+		const requestSpy = spyOn(broker, "handleRequest").mockImplementation(async (operation, ...rest) =>
+			operation === "session.get_endpoint"
+				? { ok: false, error: { code: "resource_gone", message: "session endpoint is gone" } }
+				: await handleRequest(operation, ...rest),
+		);
+		try {
+			const response = await broker.handleRequest("session.close", { sessionId }, "legacy-marker-signal");
+			expect(response).toMatchObject({
+				ok: true,
+				result: { sessionId, note: expect.stringContaining("sent SIGTERM") },
+			});
+		} finally {
+			requestSpy.mockRestore();
+		}
+	} finally {
+		if (child.exitCode === null) child.kill("SIGKILL");
+		await child.exited;
+		await broker.stop().catch(() => undefined);
+		await fs.rm(root, { recursive: true, force: true });
+	}
+}, 20_000);
+
+test("a retired row without a lifecycle request id refuses a successor marker after PID reuse", async () => {
+	const root = await fs.mkdtemp(path.join(import.meta.dirname, ".tmp-reused-pid-marker-"));
+	const agentDir = path.join(root, "agent");
+	const cwd = path.join(root, "workspace");
+	const stateRoot = path.join(root, "state");
+	const sessionId = "reused-pid-without-request";
+	const pid = process.pid;
+	const currentIncarnation = processIncarnation(pid);
+	if (!currentIncarnation) throw new Error("Missing current process incarnation");
+	const retiredIncarnation = "linux:1";
+	const broker = new Broker({ agentDir });
+	const signals: NodeJS.Signals[] = [];
+	try {
+		await fs.mkdir(cwd, { recursive: true });
+		await fs.mkdir(path.join(stateRoot, "sdk"), { recursive: true });
+		const locator = { cwd, worktreeRoot: null, stateRoot };
+		await broker.index.append({
+			type: "host_registered",
+			sessionId,
+			locator,
+			endpointGeneration: 3,
+			pid,
+			hostIncarnation: retiredIncarnation,
+			endpointMtimeMs: 1_000_000,
+		});
+		await broker.index.append({
+			type: "host_unregistered",
+			sessionId,
+			locator,
+			endpointGeneration: 3,
+			pid,
+			hostIncarnation: retiredIncarnation,
+			endpointMtimeMs: 1_000_000,
+		});
+		await writeEffectMarker(stateRoot, sessionId, {
+			pid,
+			effectMarker: "successor-marker",
+			incarnation: currentIncarnation,
+		});
+		const handleRequest = broker.handleRequest.bind(broker);
+		const requestSpy = spyOn(broker, "handleRequest").mockImplementation(async (operation, ...rest) =>
+			operation === "session.get_endpoint"
+				? { ok: false, error: { code: "resource_gone", message: "session endpoint is gone" } }
+				: await handleRequest(operation, ...rest),
+		);
+		const kill = spyOn(process, "kill").mockImplementation((candidate, signal) => {
+			if (signal === "SIGTERM" || signal === "SIGKILL") {
+				if (candidate === pid) signals.push(signal);
+				throw new Error("Test blocked process signal");
+			}
+			return true;
+		});
+		try {
+			const response = await broker.handleRequest("session.close", { sessionId }, "reused-pid-without-request");
+			expect(signals).toEqual([]);
+			expect(response).toMatchObject({ ok: false, error: { code: "close_refused" } });
+		} finally {
+			kill.mockRestore();
+			requestSpy.mockRestore();
+		}
+	} finally {
+		await broker.stop().catch(() => undefined);
+		await fs.rm(root, { recursive: true, force: true });
+	}
+}, 20_000);
+
+test("a retired row without a lifecycle request id or pinned incarnation refuses its marker", async () => {
+	const root = await fs.mkdtemp(path.join(import.meta.dirname, ".tmp-unpinned-marker-"));
+	const agentDir = path.join(root, "agent");
+	const cwd = path.join(root, "workspace");
+	const stateRoot = path.join(root, "state");
+	const sessionId = "unpinned-without-request";
+	const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], {
+		stdio: ["ignore", "ignore", "ignore"],
+	});
+	const broker = new Broker({ agentDir });
+	const signals: NodeJS.Signals[] = [];
+	try {
+		await fs.mkdir(cwd, { recursive: true });
+		await fs.mkdir(path.join(stateRoot, "sdk"), { recursive: true });
+		const pid = child.pid;
+		if (!pid) throw new Error("Missing child pid");
+		const currentIncarnation = processIncarnation(pid);
+		if (!currentIncarnation) throw new Error("Missing child process incarnation");
+		const locator = { cwd, worktreeRoot: null, stateRoot };
+		await broker.index.append({
+			type: "host_registered",
+			sessionId,
+			locator,
+			endpointGeneration: 3,
+			pid,
+			endpointMtimeMs: 1_000_000,
+		});
+		await broker.index.append({
+			type: "host_unregistered",
+			sessionId,
+			locator,
+			endpointGeneration: 3,
+			pid,
+			endpointMtimeMs: 1_000_000,
+		});
+		await writeEffectMarker(stateRoot, sessionId, {
+			pid,
+			effectMarker: "successor-marker",
+			incarnation: currentIncarnation,
+		});
+		const handleRequest = broker.handleRequest.bind(broker);
+		const requestSpy = spyOn(broker, "handleRequest").mockImplementation(async (operation, ...rest) =>
+			operation === "session.get_endpoint"
+				? { ok: false, error: { code: "resource_gone", message: "session endpoint is gone" } }
+				: await handleRequest(operation, ...rest),
+		);
+		const kill = spyOn(process, "kill").mockImplementation((candidate, signal) => {
+			if (signal === "SIGTERM" || signal === "SIGKILL") {
+				if (candidate === pid) signals.push(signal);
+				throw new Error("Test blocked process signal");
+			}
+			return true;
+		});
+		try {
+			const response = await broker.handleRequest("session.close", { sessionId }, "unpinned-without-request");
+			expect(signals).toEqual([]);
+			expect(response).toMatchObject({ ok: false, error: { code: "close_refused" } });
+		} finally {
+			kill.mockRestore();
+			requestSpy.mockRestore();
+		}
+	} finally {
+		if (child.exitCode === null) child.kill("SIGKILL");
+		await child.exited;
+		await broker.stop().catch(() => undefined);
+		await fs.rm(root, { recursive: true, force: true });
+	}
+}, 20_000);
+
+async function runIncarnationChangeDuringMarkerRead(signal: "SIGTERM" | "SIGKILL"): Promise<void> {
+	const root = await fs.mkdtemp(path.join(import.meta.dirname, `.tmp-incarnation-race-${signal.toLowerCase()}-`));
+	const agentDir = path.join(root, "agent");
+	const cwd = path.join(root, "workspace");
+	const stateRoot = path.join(root, "state");
+	const sessionId = `incarnation-race-${signal.toLowerCase()}`;
+	const pid = process.pid;
+	const realProcessIncarnation = processIncarnationModule.processIncarnation;
+	const originalIncarnation = realProcessIncarnation(pid);
+	if (!originalIncarnation) throw new Error("Missing current process incarnation");
+	const replacementIncarnation = "linux:replacement-incarnation";
+	const markerPath = path.join(stateRoot, "sdk", `${sessionId}.lifecycle.json`);
+	let sampledIncarnation = originalIncarnation;
+	let markerReads = 0;
+	const flipOnMarkerRead = signal === "SIGTERM" ? 2 : 4;
+	const signals: NodeJS.Signals[] = [];
+	const broker = new Broker({ agentDir });
+	const realProcessKill = process.kill;
+	try {
+		await fs.mkdir(cwd, { recursive: true });
+		await fs.mkdir(path.join(stateRoot, "sdk"), { recursive: true });
+		await broker.index.append({
+			type: "host_registered",
+			sessionId,
+			locator: { cwd, worktreeRoot: null, stateRoot },
+			endpointGeneration: 4,
+			pid,
+			hostIncarnation: originalIncarnation,
+			endpointMtimeMs: 1_000_000,
+			lifecycleRequestId: "incarnation-race-request",
+		});
+		await writeEffectMarker(stateRoot, sessionId, {
+			pid,
+			effectMarker: "incarnation-race-request",
+			incarnation: originalIncarnation,
+		});
+		const incarnationSpy = spyOn(processIncarnationModule, "processIncarnation").mockImplementation(candidate =>
+			candidate === pid ? sampledIncarnation : realProcessIncarnation(candidate),
+		);
+		const realOpenSync = fsSync.openSync;
+		const openSpy = spyOn(fsSync, "openSync").mockImplementation((file, ...rest) => {
+			const descriptor = realOpenSync(file, ...rest);
+			if (typeof file === "string" && path.resolve(file) === markerPath) {
+				markerReads += 1;
+				if (markerReads === flipOnMarkerRead) sampledIncarnation = replacementIncarnation;
+			}
+			return descriptor;
+		});
+		const handleRequest = broker.handleRequest.bind(broker);
+		const requestSpy = spyOn(broker, "handleRequest").mockImplementation(async (operation, ...rest) =>
+			operation === "session.get_endpoint"
+				? { ok: false, error: { code: "resource_gone", message: "session endpoint is gone" } }
+				: await handleRequest(operation, ...rest),
+		);
+		const kill = spyOn(process, "kill").mockImplementation((candidate, delivered) => {
+			if (candidate === pid && (delivered === "SIGTERM" || delivered === "SIGKILL")) {
+				signals.push(delivered);
+				return true;
+			}
+			return realProcessKill(candidate, delivered);
+		});
+		const signalRootSpy = spyOn(native.Process.prototype, "signalRoot").mockImplementation((delivered: number) => {
+			if (delivered === os.constants.signals.SIGTERM) signals.push("SIGTERM");
+			else if (delivered === os.constants.signals.SIGKILL) signals.push("SIGKILL");
+			return true;
+		});
+		try {
+			const response = await broker.handleRequest("session.close", { sessionId }, `incarnation-race-${signal}`);
+			if (signal === "SIGTERM") {
+				expect(signals).toEqual([]);
+				expect(response).toMatchObject({ ok: false, error: { code: "close_refused" } });
+			} else {
+				expect(signals).toEqual(["SIGTERM"]);
+				expect(response).toMatchObject({ ok: false, error: { code: "terminal_uncertain" } });
+			}
+		} finally {
+			signalRootSpy.mockRestore();
+			kill.mockRestore();
+			requestSpy.mockRestore();
+			openSpy.mockRestore();
+			incarnationSpy.mockRestore();
+		}
+	} finally {
+		await broker.stop().catch(() => undefined);
+		await fs.rm(root, { recursive: true, force: true });
+	}
+}
+
+test("an incarnation change during SIGTERM marker proof sends no terminating signal", async () => {
+	await runIncarnationChangeDuringMarkerRead("SIGTERM");
+}, 20_000);
+
+test("an incarnation change during SIGKILL marker proof sends no escalation signal", async () => {
+	await runIncarnationChangeDuringMarkerRead("SIGKILL");
+}, 20_000);
+
+test("a retired close refuses escalation when a successor lifecycle marker is valid only for the current PID owner", async () => {
+	const host = await fixture();
+	const fenceIncarnation = processIncarnation(process.pid);
+	const fence = {
+		sessionId: host.sessionId,
+		locator: { cwd: host.root, worktreeRoot: null, stateRoot: host.agentDir },
+		endpointGeneration: 0,
+		pid: process.pid,
+		...(fenceIncarnation === undefined ? {} : { processIncarnation: fenceIncarnation }),
+	};
+	let listSpy: Mock<typeof host.broker.index.listSessions> | undefined;
+	let identitiesSpy: Mock<typeof host.broker.index.listSessionIdentities> | undefined;
+	const kill = spyOn(process, "kill").mockImplementation((() => true) as typeof process.kill);
+	try {
+		await host.idle();
+		await host.state("slow-close");
+		await host.broker.index.refresh();
+		const rawRow = host.broker.index.listSessions().sessions.find(session => session.sessionId === host.sessionId);
+		if (!rawRow) throw new Error("Missing indexed row");
+		expect(rawRow.hostIncarnation).toBeString();
+		const markerPath = path.join(rawRow.locator.stateRoot, "sdk", `${host.sessionId}.lifecycle.json`);
+		const originalMarker = (await Bun.file(markerPath).json()) as {
+			pid?: number;
+			effectMarker?: string;
+			incarnation?: string;
+		};
+		expect(originalMarker).toMatchObject({
+			pid: rawRow.pid,
+			effectMarker: rawRow.lifecycleRequestId,
+			incarnation: rawRow.hostIncarnation,
+		});
+		// Broker-launched lifecycle authority is carried by hostIncarnation. Remove any
+		// processIncarnation from the simulated row so only the effective host identity
+		// remains; with PID reuse the current owner's incarnation differs from the
+		// retired host's.
+		const retiredIncarnation = "linux:retired-incarnation";
+		const listSessions = host.broker.index.listSessions.bind(host.broker.index);
+		const listSessionIdentities = host.broker.index.listSessionIdentities.bind(host.broker.index);
+		const retiredRowShape = (rows: IndexedSession[]): IndexedSession[] =>
+			rows.map(row => {
+				if (row.sessionId !== host.sessionId) return row;
+				const { processIncarnation: _ignored, ...rest } = row;
+				return { ...rest, hostIncarnation: retiredIncarnation };
+			});
+		listSpy = spyOn(host.broker.index, "listSessions").mockImplementation(() => {
+			const listed = listSessions();
+			return { ...listed, sessions: retiredRowShape(listed.sessions) };
+		});
+		identitiesSpy = spyOn(host.broker.index, "listSessionIdentities").mockImplementation((probed, ids) =>
+			retiredRowShape(listSessionIdentities(probed, ids)),
+		);
+		const row = host.broker.index.listSessions().sessions.find(session => session.sessionId === host.sessionId);
+		if (!row) throw new Error("Missing retired indexed row");
+		const incarnation = endpointIncarnation(row, host.sessionId);
+		if (!incarnation) throw new Error("Missing endpoint incarnation");
+		expect(row.hostIncarnation).toBe(retiredIncarnation);
+		expect(row.processIncarnation).toBeUndefined();
+		await host.broker.index.append({ type: "host_registered", ...fence });
+		const closePromise = host.broker.handleRequest(
+			"session.close",
+			{
+				sessionId: host.sessionId,
+				ifIdle: true,
+				endpointGeneration: row.endpointGeneration,
+				endpointIncarnation: incarnation,
+			},
+			"pid-reuse",
+		);
+		await waitFor(async () => {
+			await host.broker.index.refresh();
+			const registration = host.broker.index.findHostRegistration(
+				host.sessionId,
+				row.endpointGeneration,
+				row.pid,
+				row.lifecycleRequestId,
+			);
+			if (!registration || !host.broker.index.hostUnregisteredAfter(registration)) return undefined;
+			try {
+				await fs.access(path.join(row.locator.stateRoot, "sdk", `${host.sessionId}.json`));
+				return undefined;
+			} catch {
+				return true;
+			}
+		}, "retired host endpoint removal");
+		// A concurrent resume publishes its replacement marker before its registration is
+		// visible; with PID reuse it validates only against the current PID owner.
+		const currentIncarnation = processIncarnation(row.pid);
+		if (!currentIncarnation) throw new Error("Missing current process incarnation");
+		expect(currentIncarnation).not.toBe(retiredIncarnation);
+		await Bun.write(
+			markerPath,
+			JSON.stringify({
+				pid: row.pid,
+				effectMarker: "successor-lifecycle-request",
+				incarnation: currentIncarnation,
+			}),
+		);
+		expect(await closePromise).toMatchObject({ ok: false, error: { code: "terminal_uncertain" } });
+		expect(terminatingSignals(kill)).toEqual([]);
+	} finally {
+		kill.mockRestore();
+		identitiesSpy?.mockRestore();
+		listSpy?.mockRestore();
+		await host.broker.index.append({ type: "host_unregistered", ...fence }).catch(() => undefined);
+		await host.cleanup();
+	}
+}, 20_000);
 
 test("endpoint_stale stays terminal for its key while a new key can close the idle host", async () => {
 	const host = await fixture();
@@ -596,7 +1185,7 @@ for (const mismatch of [false, true]) {
 for (const closeFailure of ["gone", "throws"] as const) {
 	test(`managed idle cleanup reconciles verify-to-gone race when close ${closeFailure}`, async () => {
 		const host = await fixture(true, true);
-		let verifySpy: ReturnType<typeof spyOn> | undefined;
+		let verifySpy: Mock<typeof host.provider.verify> | undefined;
 		try {
 			await waitFor(async () => ((await host.state()).turnEntered ? true : undefined), "managed seed turn");
 			await host.state("release");

@@ -14,7 +14,7 @@ import {
 } from "@gajae-code/ai";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { ConfigFile } from "@gajae-code/coding-agent/config/config-file";
-import { isFileLockAcquireTimeout, withFileLock } from "@gajae-code/coding-agent/config/file-lock";
+import { withFileLock } from "@gajae-code/coding-agent/config/file-lock";
 import * as modelPresetRegistryModule from "@gajae-code/coding-agent/config/model-preset-registry";
 import { materializeActiveModelProfileAssignments } from "@gajae-code/coding-agent/config/model-profile-activation";
 import type { ModelProfileDefinition } from "@gajae-code/coding-agent/config/model-profiles";
@@ -33,6 +33,7 @@ import {
 } from "@gajae-code/coding-agent/setup/provider-onboarding";
 import { getAgentDbPath, getAgentDir, hookFetch, logger, Snowflake, setAgentDir } from "@gajae-code/utils";
 import { markProviderReloadPending, providerReloadPending } from "../src/config/internal/provider-commit";
+import { ModelSettingsLockedError } from "../src/sdk/session";
 
 setDefaultTimeout(20_000);
 
@@ -3732,7 +3733,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			}
 		});
 
-		test("a saved-model rebind to a non-video endpoint removes video_read from the final tools and prompt", async () => {
+		test("a saved-model rebind to a sampled-frame endpoint keeps video_read in the final tools and prompt", async () => {
 			const proxy = "proxy.commit.example.test";
 			await seedProviders({ openai: "api.openai.com" });
 			await authStorage.set("openai", [
@@ -3760,8 +3761,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				expect(initialMentionsVideo).toBe(true);
 				expect(session.model).toMatchObject({ provider: "openai", id: "gpt-6.3-astra" });
 				expect(session.model?.baseUrl).toContain(proxy);
-				expect(session.getActiveToolNames()).not.toContain("video_read");
-				expect(session.systemPrompt.some(block => block.includes("video_read"))).toBe(false);
+				expect(session.getActiveToolNames()).toContain("video_read");
+				expect(session.systemPrompt.some(block => block.includes("video_read"))).toBe(true);
 			} finally {
 				await session.dispose();
 			}
@@ -5346,7 +5347,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				};
 				if (mode === "writer active") {
 					const error = await withFileLock(file, () => startupError(options));
-					expect(isFileLockAcquireTimeout(error)).toBe(true);
+					expect(error).toBeInstanceOf(ModelSettingsLockedError);
+					expect(error.message).toBe("Model settings are being saved; try again in a moment.");
 				} else if (swap) {
 					const error = await startupError(options);
 					expect(error.message).toMatch(/provider configuration changed/);

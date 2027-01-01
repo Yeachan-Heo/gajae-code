@@ -99,6 +99,23 @@ const ModelThinkingSchema = z
 				message: "Thinking defaultLevel must be omitted when defaultOff is true.",
 			});
 		}
+		if (value.defaultOff === true && value.supportsOff === false) {
+			context.addIssue({
+				code: "custom",
+				message: "Thinking defaultOff must not be true when supportsOff is false.",
+			});
+		}
+	})
+	// JSON Schema generation cannot infer the cross-field checks in superRefine.
+	.meta({
+		anyOf: [
+			{ not: { required: ["defaultOff"] } },
+			{ properties: { defaultOff: { const: false } }, required: ["defaultOff"] },
+			{
+				properties: { defaultLevel: false, supportsOff: { const: true } },
+				required: ["defaultOff"],
+			},
+		],
 	});
 
 const RequestTransformSchema = z
@@ -164,7 +181,7 @@ const ModelDefinitionSchema = z
 		baseUrl: z.string().min(1).optional(),
 		reasoning: z.boolean().optional(),
 		thinking: ModelThinkingSchema.optional(),
-		input: z.array(z.enum(["text", "image", "audio"])).optional(),
+		input: z.array(z.enum(["text", "image", "audio", "video"])).optional(),
 		output: z.array(z.enum(["text", "image"])).optional(),
 		cost: z
 			.object({
@@ -192,7 +209,7 @@ export const ModelOverrideSchema = z
 		name: z.string().min(1).optional(),
 		reasoning: z.boolean().optional(),
 		thinking: ModelThinkingSchema.optional(),
-		input: z.array(z.enum(["text", "image", "audio"])).optional(),
+		input: z.array(z.enum(["text", "image", "audio", "video"])).optional(),
 		output: z.array(z.enum(["text", "image"])).optional(),
 		cost: z
 			.object({
@@ -232,7 +249,7 @@ export const ProviderDiscoverySchema = z.object({
 	apiByModelPrefix: z
 		.record(z.string().min(1), z.enum(["openai-completions", "openai-responses", "anthropic-messages"]))
 		.optional(),
-	catalogFormat: z.enum(["impact-relay", "kunavo", "aigrow"]).optional(),
+	catalogFormat: z.enum(["impact-relay", "kunavo", "aigrow", "aiapi-network"]).optional(),
 	modelsDevProvider: z.string().min(1).optional(),
 	outputModalities: z.array(z.string().min(1)).min(1).optional(),
 	inputModalities: z.array(z.string().min(1)).min(1).optional(),

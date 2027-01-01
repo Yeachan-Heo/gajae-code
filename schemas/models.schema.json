@@ -312,7 +312,8 @@
 								"enum": [
 									"impact-relay",
 									"kunavo",
-									"aigrow"
+									"aigrow",
+									"aiapi-network"
 								]
 							},
 							"modelsDevProvider": {
@@ -500,7 +501,37 @@
 										"maxLevel",
 										"mode"
 									],
-									"additionalProperties": false
+									"additionalProperties": false,
+									"anyOf": [
+										{
+											"not": {
+												"required": [
+													"defaultOff"
+												]
+											}
+										},
+										{
+											"properties": {
+												"defaultOff": {
+													"const": false
+												}
+											},
+											"required": [
+												"defaultOff"
+											]
+										},
+										{
+											"properties": {
+												"defaultLevel": false,
+												"supportsOff": {
+													"const": true
+												}
+											},
+											"required": [
+												"defaultOff"
+											]
+										}
+									]
 								},
 								"input": {
 									"type": "array",
@@ -509,7 +540,8 @@
 										"enum": [
 											"text",
 											"image",
-											"audio"
+											"audio",
+											"video"
 										]
 									}
 								},
@@ -922,7 +954,37 @@
 										"maxLevel",
 										"mode"
 									],
-									"additionalProperties": false
+									"additionalProperties": false,
+									"anyOf": [
+										{
+											"not": {
+												"required": [
+													"defaultOff"
+												]
+											}
+										},
+										{
+											"properties": {
+												"defaultOff": {
+													"const": false
+												}
+											},
+											"required": [
+												"defaultOff"
+											]
+										},
+										{
+											"properties": {
+												"defaultLevel": false,
+												"supportsOff": {
+													"const": true
+												}
+											},
+											"required": [
+												"defaultOff"
+											]
+										}
+									]
 								},
 								"input": {
 									"type": "array",
@@ -931,7 +993,8 @@
 										"enum": [
 											"text",
 											"image",
-											"audio"
+											"audio",
+											"video"
 										]
 									}
 								},

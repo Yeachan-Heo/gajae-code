@@ -872,6 +872,53 @@ describe("NotificationSessionController", () => {
 		expect((await controller.reconcileCurrentSession(context)).status.running).toBe(true);
 	});
 
+	test("fences host delivery synchronously at a same-ID transcript transition before queued reconciliation", async () => {
+		const events: string[] = [];
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let blockFirstConsent = true;
+		const controller = new NotificationSessionController({
+			eligible: true,
+			getConfig: telegramConfig,
+			env: { GJC_NOTIFICATIONS: "0" },
+		});
+		controller.attachRuntime({
+			...createRuntime([]),
+			setDaemonConsent: async (binding, consent) => {
+				events.push(`consent:${binding.sessionFile}:${consent}`);
+				if (blockFirstConsent) {
+					blockFirstConsent = false;
+					entered.resolve();
+					await release.promise;
+				}
+			},
+			fenceTranscriptDelivery: binding => {
+				events.push(`fence:${binding.sessionFile}`);
+			},
+		});
+		const { context } = createContext();
+		let file = "/workspace/original.jsonl";
+		context.sessionManager.getSessionFile = () => file;
+		const first = controller.reconcileCurrentSession(context);
+		await entered.promise;
+
+		file = "/workspace/successor.jsonl";
+		controller.fenceTranscriptDelivery(context);
+		expect(events).toEqual(["consent:/workspace/original.jsonl:false", "fence:/workspace/successor.jsonl"]);
+		const second = controller.reconcileCurrentSession(context);
+		await Promise.resolve();
+		expect(events).toEqual(["consent:/workspace/original.jsonl:false", "fence:/workspace/successor.jsonl"]);
+
+		release.resolve();
+		await first;
+		await second;
+		expect(events).toEqual([
+			"consent:/workspace/original.jsonl:false",
+			"fence:/workspace/successor.jsonl",
+			"consent:/workspace/successor.jsonl:false",
+		]);
+	});
+
 	test("keeps explicit opt-in with the original session ID across rekeys", async () => {
 		const calls: Call[] = [];
 		const controller = new NotificationSessionController({
@@ -889,6 +936,41 @@ describe("NotificationSessionController", () => {
 		controller.rekeySession("session-two", "session-one");
 		host.setSession("/workspace/one", "session-one");
 		expect(controller.query(host.context).genericSessionEnabled).toBe(true);
+	});
+
+	test("fails closed locally and revokes daemon delivery when opt-out consent persistence rejects", async () => {
+		const calls: Call[] = [];
+		const cleanup: string[] = [];
+		const base = createRuntime(calls);
+		const controller = new NotificationSessionController({
+			eligible: true,
+			getConfig: telegramConfig,
+			env: { GJC_NOTIFICATIONS: "0" },
+		});
+		controller.attachRuntime({
+			...base,
+			setDaemonConsent: async (_binding, consent) => {
+				if (!consent) throw new Error("consent append failed");
+			},
+			revokeDaemonConsent: () => {
+				cleanup.push("revoke");
+				throw new Error("revocation cleanup failed");
+			},
+			stop: async binding => {
+				cleanup.push("stop");
+				return await base.stop(binding);
+			},
+		});
+		const context = createContext().context;
+
+		expect((await controller.setLocalEnabled(context, true)).outcome).toBe("started");
+		await expect(controller.setLocalEnabled(context, false)).rejects.toThrow("consent append failed");
+
+		expect(cleanup).toEqual(["revoke", "stop"]);
+		expect(controller.query(context)).toMatchObject({
+			running: false,
+			genericSessionEnabled: false,
+		});
 	});
 
 	test("suppresses automatic admission with GJC_NOTIFICATIONS=0 while allowing explicit session opt-in", async () => {

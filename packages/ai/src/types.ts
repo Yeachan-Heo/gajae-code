@@ -1120,8 +1120,9 @@ export interface AssistantMessage {
 	 * Bounded, redaction-safe failure classifier for a terminal provider/runtime
 	 * failure (a safe token matching `[A-Za-z0-9._-]{1,64}`), e.g.
 	 * `upstream_stream_interrupted`. Set by the provider/agent that owns the
-	 * classifier; never raw provider text and never a retry-admission fact (retry
-	 * policy keys on `transportFailure`, not on this diagnostic).
+	 * classifier; never raw provider text and not a retry-admission fact (retry
+	 * policy keys on `transportFailure`), with one exception: `invalid_tool_call`
+	 * admits the bounded retry under default retry settings.
 	 */
 	errorCode?: string;
 	errorKind?: AssistantErrorKind;
@@ -1635,6 +1636,9 @@ export interface LongContextPricing {
 	cost: ModelCost;
 }
 
+/** Input modalities a model can accept from a request. */
+export type ModelInput = "text" | "image" | "audio" | "video";
+
 export interface Model<TApi extends Api = any> {
 	id: string;
 	name: string;
@@ -1642,7 +1646,7 @@ export interface Model<TApi extends Api = any> {
 	provider: Provider;
 	baseUrl: string;
 	reasoning: boolean;
-	input: ("text" | "image" | "audio")[];
+	input: ModelInput[];
 	/**
 	 * Output modalities the model can produce. Defaults to text-only when
 	 * unset. A model that lists `"image"` advertises image-generation support
@@ -1651,9 +1655,22 @@ export interface Model<TApi extends Api = any> {
 	 * provider/id heuristics.
 	 */
 	output?: ("text" | "image")[];
+	/**
+	 * Per-model tool-calling capability when discovery explicitly advertises it.
+	 * Absent defers to the provider contract; `false` rejects routes that depend on a
+	 * local follow-up tool call, and `true` records verified tool support (e.g. Ollama's
+	 * `/api/show` `tools` capability).
+	 */
+	supportsTools?: boolean;
 	cost: ModelCost;
 	/** Optional long-context rates selected from the request's total input-token count. */
 	longContextPricing?: LongContextPricing;
+	/**
+	 * Additional prompt-length price tiers discovered from a provider catalog. When present,
+	 * the highest tier whose threshold the request exceeds applies to the whole request;
+	 * `longContextPricing` mirrors the lowest tier for single-tier consumers.
+	 */
+	longContextPricingTiers?: LongContextPricing[];
 	/** Premium Copilot requests charged per user-initiated request (defaults to 1). */
 	premiumMultiplier?: number;
 	contextWindow: number;

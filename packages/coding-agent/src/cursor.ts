@@ -53,6 +53,12 @@ interface CursorExecBridgeOptions {
 	getToolContext?: () => AgentToolContext | undefined;
 	/** Live confined-session root. Absent for an ordinary session. */
 	filesystemRoot?: () => string | undefined;
+	/**
+	 * Current image-blocking policy, read after tool execution and before returning
+	 * a result to the provider. The interactive settings selector can flip this while
+	 * asynchronous tool work is in flight.
+	 */
+	imagesBlocked?: () => boolean;
 	emitEvent?: CursorExecEventEmitter;
 	createEventEmitter?: () => ((event: AgentEvent) => void) | undefined;
 }
@@ -71,7 +77,23 @@ function createToolResultMessage(
 		details: result.details,
 		isError,
 		timestamp: Date.now(),
+		...(result.providerMetadata && !isError ? { providerMetadata: result.providerMetadata } : {}),
 	};
+}
+
+function stripBlockedImagesFromToolResult(result: AgentToolResult<unknown>): AgentToolResult<unknown> {
+	if (!result.providerMetadata && !result.content.some(item => item.type === "image")) return result;
+	const content: AgentToolResult<unknown>["content"] = [];
+	for (const item of result.content) {
+		if (item.type !== "image") {
+			content.push(item);
+			continue;
+		}
+		const previous = content.at(-1);
+		if (previous?.type === "text" && previous.text === "Image reading is disabled.") continue;
+		content.push({ type: "text", text: "Image reading is disabled." });
+	}
+	return { ...result, content, providerMetadata: undefined };
 }
 
 function buildToolErrorResult(message: string): AgentToolResult<unknown> {
@@ -158,14 +180,15 @@ async function executeTool(
 		isError = true;
 	}
 	isError ||= result.isError === true;
+	const exposedResult = options.imagesBlocked?.() === true ? stripBlockedImagesFromToolResult(result) : result;
 
 	const sanitizedFinalResult: AgentToolResult<unknown> = {
-		content: result.content.map(c => (c.type === "text" ? { ...c, text: sanitizeText(c.text) } : c)),
-		details: result.details,
+		content: exposedResult.content.map(c => (c.type === "text" ? { ...c, text: sanitizeText(c.text) } : c)),
+		details: exposedResult.details,
 	};
 	options.emitEvent?.({ type: "tool_execution_end", toolCallId, toolName, result: sanitizedFinalResult, isError });
 
-	return createToolResultMessage(toolCallId, toolName, result, isError);
+	return createToolResultMessage(toolCallId, toolName, exposedResult, isError);
 }
 
 async function executeDelete(

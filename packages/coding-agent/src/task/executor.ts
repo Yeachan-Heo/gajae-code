@@ -64,9 +64,10 @@ import type { AgentSession, AgentSessionEvent, ForkContextSeed } from "../sessio
 import type { ArtifactManager } from "../session/artifacts";
 import type { AuthStorage } from "../session/auth-storage";
 import type { ClientBridge } from "../session/client-bridge";
+import { type HostSessionStorage, resolveConfiguredHostSessionStorageModule } from "../session/host-session-storage";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "../session/messages";
 import { SessionManager, type SessionMemoryMode } from "../session/session-manager";
-import { FileSessionStorage } from "../session/session-storage";
+import { FileSessionStorage, type SessionStorage } from "../session/session-storage";
 import { truncateTail } from "../session/streaming-output";
 import { isCanonicalGjcWorkflowSkillFilesystemAlias } from "../skill-state/canonical-skills";
 // Ensure mandatory subagent result extraction is available even when a session is mocked.
@@ -433,6 +434,8 @@ export interface ExecutorOptions {
 	 */
 	parentArtifactManager?: ArtifactManager;
 	managedPersistence?: ManagedTaskPersistence;
+	/** Host-supplied transcript storage propagated from the parent session, when configured. */
+	hostSessionStorage?: HostSessionStorage;
 	/**
 	 * The parent session's ENDPOINT-owned AsyncJobManager (resolved by the
 	 * TaskTool via its opaque async endpoint accessor, then the process-global
@@ -483,6 +486,18 @@ export interface ExecutorOptions {
 	parentTaskPool?: SessionTaskPool;
 }
 
+function requireManagedTaskStore(manager: ArtifactManager) {
+	const store = manager.getManagedStore();
+	if (!store) throw new Error("Managed task persistence authority is unavailable");
+	return store;
+}
+
+// A namespace manager hides its writable store. Its directory is not an
+// alternative destination for legacy child transcripts or output sidecars.
+export function assertTaskArtifactAuthority(manager: ArtifactManager | null | undefined): void {
+	if (manager?.getManagedRootAuthority()) requireManagedTaskStore(manager);
+}
+
 export class ManagedTaskPersistence {
 	readonly #artifacts: ArtifactManager;
 	readonly #taskId: string;
@@ -492,8 +507,7 @@ export class ManagedTaskPersistence {
 		this.#artifacts = artifacts;
 		this.#taskId = validateAllocatedTaskId(taskId);
 		this.#getArtifacts = getArtifacts;
-		if (!artifacts.getManagedSubtreeRootAuthority())
-			throw new Error("Managed task persistence authority is unavailable");
+		requireManagedTaskStore(artifacts);
 	}
 
 	async openSession(
@@ -502,8 +516,7 @@ export class ManagedTaskPersistence {
 		filesystemScope?: "cwd",
 	): Promise<SessionManager> {
 		const artifacts = this.#getArtifacts();
-		const store = artifacts.getManagedStore();
-		if (!store) throw new Error("Managed task persistence authority is unavailable");
+		const store = requireManagedTaskStore(artifacts);
 		artifacts.assertManagedBinding();
 		const sessionFile = path.join(artifacts.dir, `${this.#taskId}.jsonl`);
 		const session = await SessionManager.openNestedManaged(
@@ -520,8 +533,7 @@ export class ManagedTaskPersistence {
 		return session;
 	}
 	async openStagedSession(cwd: string, attemptId?: string, filesystemScope?: "cwd"): Promise<SessionManager> {
-		const store = this.#artifacts.getManagedStore();
-		if (!store) throw new Error("Managed task persistence authority is unavailable");
+		const store = requireManagedTaskStore(this.#artifacts);
 		this.#artifacts.assertManagedBinding();
 		const sessionFile = path.join(this.#artifacts.dir, `${this.#taskId}.jsonl`);
 		const session = await SessionManager.stagedNestedManaged(
@@ -540,6 +552,7 @@ export class ManagedTaskPersistence {
 
 	async publishOutput(rawOutput: string, metadata: Uint8Array): Promise<void> {
 		const artifacts = this.#getArtifacts();
+		requireManagedTaskStore(artifacts);
 		artifacts.assertManagedBinding();
 		await withArtifactManagerFinalizationTurn(artifacts, () =>
 			artifacts.publishManagedOutputGeneration(
@@ -1238,6 +1251,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 		};
 	}
 
+	assertTaskArtifactAuthority(options.parentArtifactManager);
 	// Set up artifact paths and write input file upfront if artifacts dir provided
 	let subtaskSessionFile: string | undefined = options.sessionFile ?? undefined;
 	if (!subtaskSessionFile && options.artifactsDir) {
@@ -2158,58 +2172,88 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 				throw new Error(`Task worktree escapes the confined session root (${options.parentFilesystemRoot}).`);
 			}
 			const persistence = options.managedPersistence;
-			const sessionManager = options.preflightProbe
-				? SessionManager.inMemory(worktree ?? cwd)
-				: options.preflightDurable
-					? persistence
-						? await awaitIssuance(
-								() =>
-									persistence.openStagedSession(
-										childCwd,
-										options.autoroutingAttemptId,
-										options.parentFilesystemRoot ? "cwd" : undefined,
-									),
-								retireSession,
-							)
-						: sessionFile
-							? await awaitIssuance(
-									() =>
-										SessionManager.openStaged(
-											sessionFile,
-											undefined,
-											options.autoroutingAttemptId,
-											options.parentFilesystemRoot ? "cwd" : undefined,
-											childCwd,
-											options.parentArtifactManager,
-										),
-									retireSession,
-								)
-							: SessionManager.inMemory(worktree ?? cwd)
-					: options.managedPersistence
-						? await awaitAbortable(
-								options.managedPersistence.openSession(
-									worktree ?? cwd,
-									subagentSettings.get("sessionMemory.mode"),
-									options.parentFilesystemRoot ? "cwd" : undefined,
-								),
-							)
-						: sessionFile
-							? await awaitAbortable(
-									SessionManager.open(
-										sessionFile,
-										SessionManager.explicitDestination(path.dirname(sessionFile)),
-										new FileSessionStorage(),
-										subagentSettings.get("session.directoryMigration") === "disabled"
-											? "disabled"
-											: "copy-retain",
-										subagentSettings.get("sessionMemory.mode"),
-										// Subagent children claim nothing yet (single-owner design §13 L2).
-										"exempt",
-										options.parentFilesystemRoot ? "create" : "none",
-										options.parentFilesystemRoot ? childCwd : undefined,
-									),
-								)
-							: SessionManager.inMemory(worktree ?? cwd);
+			const hostSessionStorage = options.hostSessionStorage;
+			let configuredHostStorage = false;
+			if (!hostSessionStorage) {
+				try {
+					configuredHostStorage = resolveConfiguredHostSessionStorageModule().kind !== "unset";
+				} catch {
+					configuredHostStorage = true;
+				}
+			}
+			const providerStorageMode = hostSessionStorage !== undefined || configuredHostStorage;
+			const requireFileAlternative = (operation: string): void => {
+				if (providerStorageMode)
+					throw new Error(
+						`Host-provided session storage cannot use FileSessionStorage for ${operation}; refusing to fall back.`,
+					);
+			};
+			const subagentStorage = (): SessionStorage => {
+				if (hostSessionStorage) return hostSessionStorage;
+				if (configuredHostStorage)
+					throw new Error(
+						"Host session storage is configured but was not propagated to the subagent; refusing to open its transcript with FileSessionStorage.",
+					);
+				return new FileSessionStorage();
+			};
+			let sessionManager: SessionManager;
+			if (options.preflightProbe) {
+				sessionManager = SessionManager.inMemory(worktree ?? cwd);
+			} else if (options.preflightDurable) {
+				if (persistence) {
+					requireFileAlternative("staged managed publication");
+					sessionManager = await awaitIssuance(
+						() =>
+							persistence.openStagedSession(
+								childCwd,
+								options.autoroutingAttemptId,
+								options.parentFilesystemRoot ? "cwd" : undefined,
+							),
+						retireSession,
+					);
+				} else if (sessionFile) {
+					requireFileAlternative("staged preflight publication");
+					sessionManager = await awaitIssuance(
+						() =>
+							SessionManager.openStaged(
+								sessionFile,
+								undefined,
+								options.autoroutingAttemptId,
+								options.parentFilesystemRoot ? "cwd" : undefined,
+								childCwd,
+								options.parentArtifactManager,
+							),
+						retireSession,
+					);
+				} else {
+					sessionManager = SessionManager.inMemory(worktree ?? cwd);
+				}
+			} else if (options.managedPersistence) {
+				requireFileAlternative("managed persistence");
+				sessionManager = await awaitAbortable(
+					options.managedPersistence.openSession(
+						worktree ?? cwd,
+						subagentSettings.get("sessionMemory.mode"),
+						options.parentFilesystemRoot ? "cwd" : undefined,
+					),
+				);
+			} else if (sessionFile) {
+				sessionManager = await awaitAbortable(
+					SessionManager.open(
+						sessionFile,
+						SessionManager.explicitDestination(path.dirname(sessionFile)),
+						subagentStorage(),
+						subagentSettings.get("session.directoryMigration") === "disabled" ? "disabled" : "copy-retain",
+						subagentSettings.get("sessionMemory.mode"),
+						// Subagent children claim nothing yet (single-owner design §13 L2).
+						"exempt",
+						options.parentFilesystemRoot ? "create" : "none",
+						options.parentFilesystemRoot ? childCwd : undefined,
+					),
+				);
+			} else {
+				sessionManager = SessionManager.inMemory(worktree ?? cwd);
+			}
 			openedSessionManager = sessionManager;
 			if (options.parentFilesystemRoot) {
 				const sessionCwd = sessionManager.getCwd();
@@ -3367,6 +3411,8 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 	) {
 		return runSubprocessOnce(options);
 	}
+	// Probe options deliberately strip persistence, so check the parent before spawning one.
+	assertTaskArtifactAuthority(options.parentArtifactManager);
 	const attempts: AutoroutingAttempt[] = [];
 	const consumed = new Set<string>();
 	const skips = buildBoundedRoutingSkips(options.autoroutingSkips);

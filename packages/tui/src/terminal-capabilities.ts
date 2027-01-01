@@ -547,9 +547,35 @@ export function encodeKitty(
 /** Kitty image ids already uploaded to the terminal in this process. */
 const transmittedKittyImageIds = new Set<number>();
 
-/** Test hook: forget which kitty image ids were transmitted. */
+/** Owner of a kitty placement that can supply its image data again after a clear. */
+export interface KittyImageSource {
+	kittyImageData(): string | undefined;
+}
+
+/**
+ * Live image components by placement id. Held weakly so a replaced or removed
+ * image, and its payload, is freed without waiting for a full-screen clear.
+ */
+const kittyImageSources = new Map<number, WeakRef<KittyImageSource>>();
+const kittyImageSourceCleanup = new FinalizationRegistry<number>(placementId => {
+	if (!kittyImageSources.get(placementId)?.deref()) kittyImageSources.delete(placementId);
+});
+
+export function registerKittyImageSource(placementId: number, source: KittyImageSource): void {
+	if (kittyImageSources.get(placementId)?.deref() === source) return;
+	kittyImageSources.set(placementId, new WeakRef(source));
+	kittyImageSourceCleanup.register(source, placementId);
+}
+
+/** Test hook: forget which kitty image ids were transmitted and who placed them. */
 export function resetKittyTransmissions(): void {
 	transmittedKittyImageIds.clear();
+	kittyImageSources.clear();
+}
+
+/** True while the terminal is believed to hold the data for this kitty image id. */
+export function isKittyImageTransmitted(imageId: number): boolean {
+	return transmittedKittyImageIds.has(imageId);
 }
 
 let kittyTransmitWriter: (sequence: string) => void = sequence => {
@@ -591,14 +617,53 @@ export function encodeKittyPlacement(options: {
 	placementId: number;
 	columns: number;
 	rows: number;
+	/** Optional source rectangle in image pixels, used to crop a partially visible repaint. */
+	source?: { x?: number; y?: number; width: number; height: number };
 }): string {
-	return `\x1b_Ga=p,i=${options.imageId},p=${options.placementId},c=${options.columns},r=${options.rows},C=1,q=2\x1b\\`;
+	const source = options.source;
+	const crop = source
+		? `,x=${Math.max(0, Math.round(source.x ?? 0))},y=${Math.max(0, Math.round(source.y ?? 0))},w=${Math.max(1, Math.round(source.width))},h=${Math.max(1, Math.round(source.height))}`
+		: "";
+	return `\x1b_Ga=p,i=${options.imageId},p=${options.placementId},c=${options.columns},r=${options.rows}${crop},C=1,q=2\x1b\\`;
+}
+
+/**
+ * Resets residency state after the terminal receives a clear escape that can
+ * make kitty discard stored image data (`CSI 2 J` / `CSI 3 J`), then emits a
+ * fresh `a=t` transmit for every distinct placement image whose component can
+ * still supply its data. The caller must emit the returned escapes after the clear
+ * and before the frame's placement lines so each placement references live
+ * data in the right order.
+ */
+export function restoreKittyImagesAfterClear(placements: readonly KittyPlacementReference[]): string {
+	if (TERMINAL.imageProtocol !== ImageProtocol.Kitty) return "";
+	transmittedKittyImageIds.clear();
+	let output = "";
+	for (const placement of placements) {
+		const imageId = placement.imageId;
+		if (transmittedKittyImageIds.has(imageId)) continue;
+		const payload = kittyImageSources.get(placement.placementId)?.deref()?.kittyImageData();
+		if (!payload) continue;
+		output += encodeKittyTransmit(payload, imageId);
+		transmittedKittyImageIds.add(imageId);
+	}
+	return output;
 }
 
 export interface KittyPlacementReference {
 	imageId: number;
 	placementId: number;
 	rows: number;
+}
+
+export interface KittyPlacementGeometry {
+	columns: number;
+	sourceWidthPx: number;
+	sourceHeightPx: number;
+}
+
+export interface KittyPlacementRecord extends KittyPlacementReference {
+	geometry?: KittyPlacementGeometry;
 }
 
 const MAX_KITTY_CONTROL_CHARS = 4096;
@@ -616,9 +681,14 @@ function parseKittyUint32(raw: string | undefined): number | null {
 
 /** Extract bounded, named kitty placements from a rendered line. */
 export function extractKittyPlacementReferences(line: string): KittyPlacementReference[] {
+	return extractKittyPlacementRecords(line).map(({ imageId, placementId, rows }) => ({ imageId, placementId, rows }));
+}
+
+/** Extract bounded, named kitty placements and their source geometry from a rendered line. */
+export function extractKittyPlacementRecords(line: string): KittyPlacementRecord[] {
 	if (line.length > MAX_KITTY_PLACEMENT_SCAN_CHARS) return [];
 	if (!line.includes(ImageProtocol.Kitty) || Buffer.byteLength(line) > MAX_KITTY_PLACEMENT_SCAN_BYTES) return [];
-	const placements: KittyPlacementReference[] = [];
+	const placements: KittyPlacementRecord[] = [];
 	for (const match of line.matchAll(/\x1b_G([^;\x1b]*)(?:;([^\x1b]*))?\x1b\\/gu)) {
 		const control = match[1] ?? "";
 		if (control.length === 0 || control.length > MAX_KITTY_CONTROL_CHARS || match[2] !== undefined) continue;
@@ -646,7 +716,24 @@ export function extractKittyPlacementReferences(line: string): KittyPlacementRef
 		const placementId = parseKittyUint32(params.get("p"));
 		const rows = parseKittyUint32(params.get("r"));
 		if (imageId === null || placementId === null || rows === null) continue;
-		placements.push({ imageId, placementId, rows });
+		const columns = parseKittyUint32(params.get("c"));
+		const sourceWidthPx = parseKittyUint32(params.get("w"));
+		const sourceHeightPx = parseKittyUint32(params.get("h"));
+		const sourceX = params.get("x");
+		const sourceY = params.get("y");
+		const hasSource =
+			columns !== null &&
+			sourceWidthPx !== null &&
+			sourceHeightPx !== null &&
+			sourceX !== undefined &&
+			sourceY !== undefined &&
+			/^\d+$/u.test(sourceX) &&
+			/^\d+$/u.test(sourceY);
+		placements.push(
+			hasSource
+				? { imageId, placementId, rows, geometry: { columns, sourceWidthPx, sourceHeightPx } }
+				: { imageId, placementId, rows },
+		);
 		if (placements.length > MAX_KITTY_PLACEMENTS_PER_LINE) return [];
 	}
 	return placements;
@@ -903,7 +990,13 @@ export function renderImage(
 			(options.onTransmit ?? kittyTransmitWriter)(encodeKittyTransmit(base64Data, imageId));
 			transmittedKittyImageIds.add(imageId);
 		}
-		const sequence = encodeKittyPlacement({ imageId, placementId, columns: fit.columns, rows: fit.rows });
+		const sequence = encodeKittyPlacement({
+			imageId,
+			placementId,
+			columns: fit.columns,
+			rows: fit.rows,
+			source: { width: imageDimensions.widthPx, height: imageDimensions.heightPx },
+		});
 		return { sequence, rows: fit.rows, cursorNeutral: true };
 	}
 

@@ -207,6 +207,19 @@ function makeSiblingTarget(fixture: Fixture): SiblingTarget {
 	return { scope, transcriptPath, candidate };
 }
 
+function addQuarantineDev(evidence: TaskArtifactOwnerDeletionEvidence): TaskArtifactOwnerDeletionEvidence {
+	return {
+		...evidence,
+		treeSnapshot: {
+			...evidence.treeSnapshot,
+			entries: evidence.treeSnapshot.entries.map(entry => ({
+				...entry,
+				quarantineDev: entry.quarantineDev ?? entry.dev,
+			})),
+		},
+	};
+}
+
 function removeTranscript(scope: ManagedScope, transcriptPath: string): void {
 	const context = taskArtifactOwnerStorageContextForScope(scope);
 	const identity = managedDirectoryIdentityForScope(scope);
@@ -255,10 +268,16 @@ async function withAuthority<T>(
 			return snapshots;
 		},
 		assertOwned: () => lock.assertOwned(),
+		assertRemovalFence: (fence, transcriptPath) => {
+			lock.assertOwned();
+			const refusal = fence.recheckRemoved(transcriptPath);
+			if (refusal) throw new Error(refusal);
+			lock.assertOwned();
+		},
 		bindTarget: transcriptPath => bindManagedGcSessionRetirementTarget(scope, transcriptPath),
 		readReceipt: async transcriptPath => {
 			lock.assertOwned();
-			const receipt = await readManagedGcSessionRetirementReceipt(scope, transcriptPath);
+			const receipt = await readManagedGcSessionRetirementReceipt(scope, transcriptPath, false);
 			lock.assertOwned();
 			return receipt;
 		},
@@ -322,6 +341,52 @@ describe("managed GC owner-cleanup API", () => {
 				sessionId: fixture.sessionId,
 				taskArtifactOwnerDeletionEvidence: fixture.evidence,
 			});
+		});
+	});
+
+	it("rejects a restored same-content transcript from mutating cleanup receipt reads", async () => {
+		const fixture = makeFixture();
+		await withAuthority(fixture, async authority => {
+			await prepareManagedGcOwnerTarget(authority, fixture.candidate);
+			const bytes = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
+			const replacement = path.join(fixture.root, "restored-transcript.jsonl");
+			await Bun.write(replacement, bytes, { mode: 0o600 });
+			fs.renameSync(replacement, fixture.transcriptPath);
+			await expect(authority.readReceipt(fixture.transcriptPath)).rejects.toThrow(
+				"task_artifact_owner_continuation_transcript_replaced",
+			);
+			expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(bytes);
+		});
+	});
+
+	it("accepts additive quarantineDev provenance in tombstone owner cleanup guards", async () => {
+		const fixtureWithJournalProvenance = makeFixture();
+		const journalEvidence = addQuarantineDev(fixtureWithJournalProvenance.evidence);
+		await withAuthority(fixtureWithJournalProvenance, async authority => {
+			await authority.publishReceipt({
+				...authority.bindTarget(fixtureWithJournalProvenance.transcriptPath),
+				state: "prepared",
+				taskArtifactOwnerDeletionEvidence: journalEvidence,
+			});
+			const prepared = await prepareManagedGcOwnerTarget(authority, {
+				...fixtureWithJournalProvenance.candidate,
+				taskArtifactOwnerDeletionEvidence: fixtureWithJournalProvenance.evidence,
+			});
+			expect(prepared.taskArtifactOwnerDeletionEvidence).toEqual(journalEvidence);
+		});
+
+		const fixtureWithTombstoneProvenance = makeFixture();
+		const tombstoneEvidence = addQuarantineDev(fixtureWithTombstoneProvenance.evidence);
+		await withAuthority(fixtureWithTombstoneProvenance, async authority => {
+			await prepareManagedGcOwnerTarget(authority, fixtureWithTombstoneProvenance.candidate);
+			const target = {
+				...fixtureWithTombstoneProvenance.candidate,
+				taskArtifactOwnerDeletionEvidence: tombstoneEvidence,
+			};
+			const prepared = await prepareManagedGcOwnerTarget(authority, target);
+			expect(prepared.taskArtifactOwnerDeletionEvidence).toEqual(fixtureWithTombstoneProvenance.evidence);
+			const fields = await managedGcOwnerDeleteFields(authority, target);
+			expect(fields.taskArtifactOwnerDeletionEvidence).toEqual(fixtureWithTombstoneProvenance.evidence);
 		});
 	});
 

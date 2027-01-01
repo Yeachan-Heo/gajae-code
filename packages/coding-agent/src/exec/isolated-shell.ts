@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as readline from "node:readline";
 import type { ShellRunOptions } from "@gajae-code/natives";
+import { APP_NAME } from "@gajae-code/utils/cli-metadata";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import {
 	BASH_SHELL_WORKER_ARG,
@@ -55,10 +56,39 @@ function signalFromExitCode(code: number | null): NodeJS.Signals | null {
 	return (match?.[0] as NodeJS.Signals | undefined) ?? null;
 }
 
+function helperUpdateHint(): string {
+	return `${APP_NAME} may have been updated while this session was open; restart this session to use the updated binary.`;
+}
+
+function looksLikeCliHelpOutput(line: string): boolean {
+	const trimmed = line.trim();
+	if (/\bAI coding assistant\b/i.test(trimmed)) return true;
+	if (/\bShow this help\b/i.test(trimmed)) return true;
+	if (/^(?:USAGE|COMMANDS|ARGUMENTS|FLAGS|EXAMPLES)$/.test(trimmed)) return true;
+	if (trimmed.startsWith(`${APP_NAME} v`)) return true;
+	if (trimmed === `$ ${APP_NAME}` || trimmed.startsWith(`$ ${APP_NAME} `)) return true;
+	return false;
+}
+
+function stderrRejectsHelperArgv(stderr: string): boolean {
+	return (
+		stderr.includes(BASH_SHELL_WORKER_ARG) &&
+		/\b(?:unknown\s+(?:option|argument)|unexpected\s+argument)\b/i.test(stderr)
+	);
+}
+
+function invalidProtocolOutputError(line: string, stderr: string): Error {
+	const message = `Isolated shell worker emitted invalid protocol output: ${line}`;
+	if (!looksLikeCliHelpOutput(line) && !stderrRejectsHelperArgv(stderr)) return new Error(message);
+	return new Error(`${message}\n${helperUpdateHint()}`);
+}
+
 function workerExitError(code: number | null, signal: NodeJS.Signals | null, stderr: string): Error {
 	const status = signal ? `signal ${signal}` : `exit code ${code ?? "unknown"}`;
 	const diagnostic = stderr.trim();
-	return new Error(`Isolated shell worker exited with ${status}${diagnostic ? `: ${diagnostic}` : ""}`);
+	const message = `Isolated shell worker exited with ${status}${diagnostic ? `: ${diagnostic}` : ""}`;
+	if (!stderrRejectsHelperArgv(diagnostic)) return new Error(message);
+	return new Error(`${message}\n${helperUpdateHint()}`);
 }
 
 export class IsolatedShell {
@@ -237,7 +267,7 @@ export class IsolatedShell {
 		try {
 			response = JSON.parse(line) as BashShellWorkerResponse;
 		} catch {
-			this.#terminal(new Error(`Isolated shell worker emitted invalid protocol output: ${line}`));
+			this.#terminal(invalidProtocolOutputError(line, this.#stderr));
 			this.#terminateWorker();
 			return;
 		}

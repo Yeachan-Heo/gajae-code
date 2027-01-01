@@ -24,6 +24,7 @@ import { reportFindingTool } from "../../tools/review";
 import { renderYieldCall, renderYieldResult } from "../../tools/yield";
 import { audioMimeType } from "../../utils/audio";
 import { imageReferenceNumbers } from "../../utils/pasted-image-path";
+import { IrcObservationPresence } from "../irc-observation-presence";
 import { theme } from "../theme/theme";
 import { buildAbortDisplayMessage } from "../utils/abort-message";
 import { isIrcCustomType, type ParsedIrcMessage, parseIrcMessage } from "../utils/irc-message";
@@ -202,6 +203,8 @@ export interface TranscriptRenderHost {
 	hintSession?: ProviderSafetyStopHintSession;
 	terminal?: boolean;
 	getToolByName(name: string): AgentTool | undefined;
+	/** Rendered IRC observation presence for this transcript surface. */
+	ircObservationPresence?: IrcObservationPresence;
 	/** Route asynchronous component repaint requests to the entry that owns the component. */
 	requestEntryRender?(entryId: string | undefined): void;
 	getMessageRenderer?(customType: string): MessageRenderer | undefined;
@@ -337,7 +340,9 @@ function createCustomComponents(
 			if (rendered === "skip" || rendered === undefined) return [];
 			return rendered;
 		}
-		return buildIrcObservationComponents(parsed);
+		const components = buildIrcObservationComponents(parsed);
+		host.ircObservationPresence?.markPresent(parsed.observationId, parsed.toolCallId);
+		return components;
 	}
 	if (custom.customType === "subagent:steer" || custom.customType === "subagent:steer:relay") {
 		const details = (
@@ -448,7 +453,22 @@ function createMessageComponents(
 				host.populateHistory?.(rawText);
 			}
 			const anchorId = message.role === "user" && !isSynthetic ? host.userAnchorId?.(message) : undefined;
-			return [new UserMessageComponent(displayText, isSynthetic, anchorId)];
+			const images =
+				message.role === "user" && !isSynthetic && typeof content !== "string"
+					? content.filter((part): part is ImageContent => part.type === "image")
+					: [];
+			const imageOptions =
+				images.length > 0
+					? {
+							images,
+							showImages: host.showImages,
+							requestRepaint: () => {
+								if (host.requestEntryRender) host.requestEntryRender(entryId);
+								else host.ui.requestRender();
+							},
+						}
+					: undefined;
+			return [new UserMessageComponent(displayText, isSynthetic, anchorId, imageOptions)];
 		}
 		case "assistant": {
 			return [
@@ -537,9 +557,12 @@ function rawTextForMessage(message: AgentMessage): string {
  */
 export function buildTranscriptComponents(
 	messages: readonly AgentMessage[],
-	host: TranscriptRenderHost,
+	inputHost: TranscriptRenderHost,
 	options: TranscriptBuildOptions = {},
 ): TranscriptBuildResult {
+	const host: TranscriptRenderHost = inputHost.ircObservationPresence
+		? inputHost
+		: { ...inputHost, ircObservationPresence: new IrcObservationPresence() };
 	const result: TranscriptBuildResult = { blocks: [], components: [] };
 	const entryRenderUi = (host: TranscriptRenderHost, entryId: string | undefined): TranscriptRenderUi => {
 		const getBudget = host.ui.getLiveTranscriptRowBudget;
@@ -688,6 +711,7 @@ export function buildTranscriptComponents(
 						parentAgentId: host.parentAgentId,
 						editFuzzyThreshold: host.editFuzzyThreshold,
 						editAllowFuzzy: host.editAllowFuzzy,
+						ircObservationPresence: host.ircObservationPresence,
 					},
 					tool,
 					host.requestEntryRender ? entryRenderUi(host, `tool:${content.id}`) : host.ui,

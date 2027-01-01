@@ -1,4 +1,4 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -17,6 +17,14 @@ import {
 
 type Frame = Record<string, unknown>;
 type Handler = (event: unknown, ctx: unknown) => unknown;
+const originalNotificationsEnv = process.env.GJC_NOTIFICATIONS;
+beforeAll(() => {
+	process.env.GJC_NOTIFICATIONS = "1";
+});
+afterAll(() => {
+	if (originalNotificationsEnv === undefined) delete process.env.GJC_NOTIFICATIONS;
+	else process.env.GJC_NOTIFICATIONS = originalNotificationsEnv;
+});
 const roots: FixtureRootCleanup[] = [];
 const sockets: WebSocket[] = [];
 afterEach(async () => {

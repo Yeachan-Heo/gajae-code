@@ -96,6 +96,7 @@ describe("interactive background activity indicator", () => {
 	async function startContinuingRun(
 		recovery: "compaction" | "hook-veto" | "retry" | "model-wait",
 		resume?: Promise<void>,
+		options?: { legacyRetry?: boolean },
 	) {
 		mode.stop();
 		await session.dispose();
@@ -201,7 +202,8 @@ describe("interactive background activity indicator", () => {
 					stream.push({ type: "start", partial: message });
 					stream.push({ type: "done", reason: message.stopReason === "toolUse" ? "toolUse" : "stop", message });
 				};
-				if (recovery === "model-wait" && call === 2 && resume) void resume.then(publish);
+				if (resume && ((recovery === "model-wait" && call === 2) || (recovery === "retry" && call === 3)))
+					void resume.then(publish);
 				else queueMicrotask(publish);
 				return stream;
 			},
@@ -225,7 +227,7 @@ describe("interactive background activity indicator", () => {
 			agentId: "0-Main",
 			extensionRunner: new ExtensionRunner([extension], runtime, tempDir.path(), sessionManager, modelRegistry),
 		});
-		if (recovery === "retry")
+		if (recovery === "retry" && !options?.legacyRetry)
 			session.setConfiguredModelChain("default", ["anthropic/claude-sonnet-4-5", "openai/gpt-4o-mini"], "test");
 		session.setResourceSampler(() => ({ heapUsedBytes: 0, providerBytes: 0, messageCount: 0, imageBytes: 0 }));
 		for (let index = 0; index < 3; index++) {
@@ -249,6 +251,143 @@ describe("interactive background activity indicator", () => {
 		await waitFor(() => renderStatus(mode).includes("Preparing continuation"));
 		return { events, requests, run, firstTool, continuedTool, terminal };
 	}
+
+	it("one Esc during retry backoff returns to idle without sending the next request", async () => {
+		const { requests, run, firstTool, continuedTool, terminal } = await startContinuingRun("retry");
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "auto_retry_start") terminal.sendInput("\x1b");
+		});
+		try {
+			firstTool.resolve("first tool complete");
+			await waitFor(() => !session.isAwaitingIdle);
+			expect(requests).toHaveLength(2);
+			expect(mode.retryLoader).toBeUndefined();
+			expect(mode.retryCountdownTimer).toBeUndefined();
+		} finally {
+			unsubscribe();
+			continuedTool.resolve("cleanup");
+			await run;
+		}
+	});
+
+	it("one Esc stops a retry already waiting for its first response after backoff", async () => {
+		const response = Promise.withResolvers<void>();
+		const { requests, run, firstTool, continuedTool, terminal } = await startContinuingRun("retry", response.promise);
+		try {
+			firstTool.resolve("first tool complete");
+			await waitFor(() => requests.length === 3);
+			expect(renderStatus(mode)).toContain(`${mode.keybindings.getDisplayString("app.interrupt")} to cancel`);
+			expect(session.isAwaitingIdle).toBe(true);
+			mode.editor.setText("unsent draft");
+			terminal.sendInput("\x1b");
+			await waitFor(() => !session.isAwaitingIdle);
+			expect(mode.retryLoader).toBeUndefined();
+			expect(mode.retryCountdownTimer).toBeUndefined();
+			expect(mode.editor.getText()).toBe("unsent draft");
+			expect(requests).toHaveLength(3);
+		} finally {
+			response.resolve();
+			continuedTool.resolve("cleanup");
+			await run;
+		}
+	});
+
+	it("one Esc stops a live retry request while independent Bash and Eval keep running", async () => {
+		const response = Promise.withResolvers<void>();
+		const { requests, run, firstTool, continuedTool, terminal } = await startContinuingRun("retry", response.promise);
+		const bashRun = session.executeBash("sleep 30", undefined, { excludeFromContext: true });
+		const evalGate = Promise.withResolvers<string>();
+		const evalController = new AbortController();
+		const evalRun = session.trackEvalExecution(evalGate.promise, evalController);
+		try {
+			firstTool.resolve("first tool complete");
+			await waitFor(() => requests.length === 3 && session.isAwaitingIdle);
+			await waitFor(() => session.isBashRunning && session.isEvalRunning);
+			terminal.sendInput("\x1b");
+			await waitFor(() => !session.isAwaitingIdle);
+			expect(mode.retryLoader).toBeUndefined();
+			expect(requests).toHaveLength(3);
+			expect(session.isBashRunning).toBe(true);
+			expect(session.isEvalRunning).toBe(true);
+		} finally {
+			response.resolve();
+			session.abortBash();
+			session.abortEval();
+			evalGate.resolve("cleanup");
+			continuedTool.resolve("cleanup");
+			await bashRun;
+			await evalRun;
+			await run;
+		}
+	});
+
+	it("Ctrl+C stops a live retry request and aborts independent Bash and Eval work", async () => {
+		const response = Promise.withResolvers<void>();
+		const { requests, run, firstTool, continuedTool, terminal } = await startContinuingRun("retry", response.promise);
+		const bashRun = session.executeBash("sleep 30", undefined, { excludeFromContext: true });
+		const evalGate = Promise.withResolvers<string>();
+		const evalController = new AbortController();
+		const evalRun = session.trackEvalExecution(evalGate.promise, evalController);
+		try {
+			firstTool.resolve("first tool complete");
+			await waitFor(() => requests.length === 3 && session.isAwaitingIdle);
+			await waitFor(() => session.isBashRunning && session.isEvalRunning);
+			terminal.sendInput("\x03");
+			await waitFor(() => !session.isAwaitingIdle);
+			// Shell teardown can outlast the UI polling window. Check cancellation,
+			// not just whether the process eventually stopped running.
+			expect((await bashRun).cancelled).toBe(true);
+			expect(session.isBashRunning).toBe(false);
+			expect(evalController.signal.aborted).toBe(true);
+			expect(mode.retryLoader).toBeUndefined();
+			expect(requests).toHaveLength(3);
+		} finally {
+			response.resolve();
+			session.abortBash();
+			session.abortEval();
+			evalGate.resolve("cleanup");
+			continuedTool.resolve("cleanup");
+			await bashRun;
+			await evalRun;
+			await run;
+		}
+	});
+
+	it("one Esc stops an ordinary streaming retry after agent_start cleared its loader while independent Bash and Eval keep running", async () => {
+		const response = Promise.withResolvers<void>();
+		const { events, requests, run, firstTool, continuedTool, terminal } = await startContinuingRun(
+			"retry",
+			response.promise,
+			{ legacyRetry: true },
+		);
+		const bashRun = session.executeBash("sleep 30", undefined, { excludeFromContext: true });
+		const evalGate = Promise.withResolvers<string>();
+		const evalController = new AbortController();
+		const evalRun = session.trackEvalExecution(evalGate.promise, evalController);
+		try {
+			firstTool.resolve("first tool complete");
+			await waitFor(() => requests.length === 3 && session.isStreaming && mode.retryLoader === undefined);
+			expect(events.filter(event => event.type === "agent_start")).toHaveLength(2);
+			await waitFor(() => session.isBashRunning && session.isEvalRunning);
+			mode.editor.setText("unsent draft");
+			terminal.sendInput("\x1b");
+			await waitFor(() => !session.isAwaitingIdle);
+			expect(mode.retryLoader).toBeUndefined();
+			expect(requests).toHaveLength(3);
+			expect(session.isBashRunning).toBe(true);
+			expect(session.isEvalRunning).toBe(true);
+			expect(mode.editor.getText()).toBe("unsent draft");
+		} finally {
+			response.resolve();
+			session.abortBash();
+			session.abortEval();
+			evalGate.resolve("cleanup");
+			continuedTool.resolve("cleanup");
+			await bashRun;
+			await evalRun;
+			await run;
+		}
+	});
 
 	it.each([
 		"compaction",

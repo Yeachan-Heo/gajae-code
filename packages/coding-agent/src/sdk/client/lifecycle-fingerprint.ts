@@ -5,6 +5,10 @@ export function lifecycleRequestIdentity(input: Record<string, unknown>): Record
 	const identity = { ...input };
 	delete identity.coordinatorSidecarSigningKey;
 	delete identity.coordinatorSidecarKeyId;
+	// Broker-issued parent provenance and capability material authorize a launch
+	// but never change the caller-visible idempotency identity.
+	delete identity.parentSurface;
+	delete identity.acpParentCapability;
 	return identity;
 }
 

@@ -17,7 +17,13 @@ import type { Terminal as XtermTerminalType } from "@xterm/headless";
 import { Settings } from "../config/settings";
 import { NON_INTERACTIVE_ENV } from "../exec/non-interactive-env";
 import type { Theme } from "../modes/theme/theme";
-import { OutputSink, type OutputSummary, type TerminalArtifactPublisher } from "../session/streaming-output";
+import {
+	type MatchSourceBudget,
+	OutputSink,
+	type OutputSummary,
+	type OutputView,
+	type TerminalArtifactPublisher,
+} from "../session/streaming-output";
 import { sanitizeWithOptionalSixelPassthrough } from "../utils/sixel";
 import { resolveBashOutputSinkHeadBytes, resolveBashOutputSinkTailBytes, resolveOutputMaxColumns } from "./output-meta";
 import { formatStatusIcon, replaceTabs } from "./render-utils";
@@ -304,6 +310,8 @@ export async function runInteractiveBashPty(
 		artifactPublisher?: TerminalArtifactPublisher;
 		spillThreshold?: number;
 		headBytes?: number;
+		outputView?: OutputView;
+		matchSourceBudget?: MatchSourceBudget;
 		settings?: Settings;
 		/** Receives live controls once the session is running; used to register a fold. */
 		onControls?: (controls: InteractivePtyControls) => void;
@@ -314,14 +322,6 @@ export async function runInteractiveBashPty(
 ): Promise<BashInteractiveResult> {
 	const settings = options.settings ?? (await Settings.init());
 	const { shell: resolvedShell } = settings.getShellConfig();
-	const sink = new OutputSink({
-		artifactPath: options.artifactPath,
-		artifactId: options.artifactId,
-		artifactPublisher: options.artifactPublisher,
-		spillThreshold: options.spillThreshold ?? resolveBashOutputSinkTailBytes(settings),
-		headBytes: options.headBytes ?? resolveBashOutputSinkHeadBytes(settings),
-		maxColumns: resolveOutputMaxColumns(settings),
-	});
 	const { default: xterm } = await import("@xterm/headless");
 	const XtermTerminal = xterm.Terminal;
 	const PtySession = await ptySessionNative();
@@ -338,6 +338,16 @@ export async function runInteractiveBashPty(
 	};
 
 	const session = new PtySession();
+	const sink = new OutputSink({
+		artifactPath: options.artifactPath,
+		artifactId: options.artifactId,
+		artifactPublisher: options.artifactPublisher,
+		spillThreshold: options.spillThreshold ?? resolveBashOutputSinkTailBytes(settings),
+		headBytes: options.headBytes ?? resolveBashOutputSinkHeadBytes(settings),
+		maxColumns: resolveOutputMaxColumns(settings),
+		view: options.outputView,
+		matchSourceBudget: options.matchSourceBudget,
+	});
 	const processAbortController = new AbortController();
 	const forwardForegroundAbort = () => processAbortController.abort();
 	if (options.signal?.aborted) processAbortController.abort();
@@ -404,41 +414,46 @@ export async function runInteractiveBashPty(
 
 	// The original deadline rides on the run itself, so a folded command expires
 	// exactly when it would have in the foreground.
-	void session
-		.start(
-			{
-				command: options.command,
-				cwd: options.cwd,
-				timeoutMs: options.timeoutMs,
-				// The PTY child inherits the process env; drop project hook variables
-				// unless this call sets them explicitly. A dropped HOME is replaced by
-				// the trusted account home so the shell and git still have one.
-				env: { ...ptyHomeOverride(options.env), ...NON_INTERACTIVE_ENV, ...options.env },
-				unsetEnv: [...(options.unsetEnv ?? []), ...ptyUnsetHookNames(options.env)],
-				signal: processAbortController.signal,
-				cols: initialPtySize.cols,
-				rows: initialPtySize.rows,
-				shell: resolvedShell,
-			},
-			(err, chunk) => {
-				if (finished || err || !chunk) return;
-				// The sink is fed unconditionally: output stays continuous across a
-				// fold, when no overlay exists, and after the overlay is disposed.
-				const normalizedChunk = normalizeCaptureChunk(chunk);
-				sink.push(normalizedChunk);
-				options.onOutput?.(normalizedChunk);
-				try {
-					observer?.appendOutput(chunk);
-				} catch {
-					displayFailed();
-				}
-			},
-		)
-		.then(finalize)
-		.catch(error => {
-			sink.push(`PTY error: ${error instanceof Error ? error.message : String(error)}\n`);
-			finalize({ exitCode: undefined, cancelled: false, timedOut: false });
-		});
+	try {
+		void session
+			.start(
+				{
+					command: options.command,
+					cwd: options.cwd,
+					timeoutMs: options.timeoutMs,
+					// The PTY child inherits the process env; drop project hook variables
+					// unless this call sets them explicitly. A dropped HOME is replaced by the
+					// trusted account home so the shell and git still have one.
+					env: { ...ptyHomeOverride(options.env), ...NON_INTERACTIVE_ENV, ...options.env },
+					unsetEnv: [...(options.unsetEnv ?? []), ...ptyUnsetHookNames(options.env)],
+					signal: processAbortController.signal,
+					cols: initialPtySize.cols,
+					rows: initialPtySize.rows,
+					shell: resolvedShell,
+				},
+				(err, chunk) => {
+					if (finished || err || !chunk) return;
+					// The sink is fed unconditionally: output stays continuous across a
+					// fold, when no overlay exists, and after the overlay is disposed.
+					const normalizedChunk = normalizeCaptureChunk(chunk);
+					sink.push(normalizedChunk);
+					options.onOutput?.(normalizedChunk);
+					try {
+						observer?.appendOutput(chunk);
+					} catch {
+						displayFailed();
+					}
+				},
+			)
+			.then(finalize)
+			.catch(error => {
+				sink.pushDiagnostic(`PTY error: ${error instanceof Error ? error.message : String(error)}\n`);
+				finalize({ exitCode: undefined, cancelled: false, timedOut: false });
+			});
+	} catch (error) {
+		sink.dispose();
+		throw error;
+	}
 
 	options.onControls?.({
 		terminalCompletion: terminal.promise,

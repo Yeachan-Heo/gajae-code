@@ -15,6 +15,7 @@ const ITEM_KEYS = ["id", "tool", "size", "digest", "identity", "untrusted"] as c
 const REFERENCE_KEYS = ["version", "kind", "generation", "group", "start", "count", "item"] as const;
 const COMMIT_KEYS = ["version", "kind", "generation", "group", "start", "count", "members"] as const;
 const MEMBER_KEYS = ["id", "sha256"] as const;
+const INTENT_SLOT_KEYS = ["tool", "size", "digest"] as const;
 
 const UTF8_ENCODER = new TextEncoder();
 
@@ -34,14 +35,20 @@ export interface ArtifactGroupItem {
 	readonly untrusted: boolean;
 }
 
+export interface ArtifactGroupIntentSlot {
+	readonly tool: string;
+	readonly size: number;
+	readonly digest: string;
+}
+
+export interface ArtifactGroupReferenceRecord {
+	readonly identity: ArtifactGroupIdentity;
+	readonly item: ArtifactGroupItem;
+}
+
 interface CommitMember {
 	readonly id: number;
 	readonly sha256: string;
-}
-
-interface ParsedReference {
-	readonly identity: ArtifactGroupIdentity;
-	readonly item: ArtifactGroupItem;
 }
 
 interface ParsedCommit {
@@ -102,6 +109,10 @@ function validateIdentity(value: unknown, code: string): ArtifactGroupIdentity {
 	return validateIdentityValues(generation, group, start, count, code);
 }
 
+export function validateArtifactGroupIdentity(value: unknown): ArtifactGroupIdentity {
+	return freezeIdentity(validateIdentity(value, "artifact_group_identity_invalid"));
+}
+
 function endIdOf(identity: ArtifactGroupIdentity): number {
 	return identity.start + identity.count - 1;
 }
@@ -111,14 +122,37 @@ function parseItemRecord(value: unknown, start: number, end: number, code: strin
 	const { id, tool, size, digest, identity, untrusted } = record;
 	if (!isSafeNonNegativeInteger(id)) return fail(code);
 	if (id < start || id > end) return fail("artifact_group_item_out_of_range");
-	if (typeof tool !== "string" || tool.length === 0 || tool.length > MAX_TOOL_BYTES || !TOOL_PATTERN.test(tool))
-		return fail(code);
+	if (!isValidTool(tool)) return fail(code);
 	if (!isSafeNonNegativeInteger(size)) return fail(code);
 	if (!isSha256Hex(digest) || !isSha256Hex(identity)) return fail(code);
 	if (typeof untrusted !== "boolean") return fail(code);
 	// SSH output is untrusted regardless of how a caller spells the tool label.
 	if (tool.toLowerCase() === "ssh" && !untrusted) return fail("artifact_group_ssh_must_be_untrusted");
 	return { id, tool, size, digest, identity, untrusted };
+}
+
+function isValidTool(value: unknown): value is string {
+	return typeof value === "string" && value.length > 0 && value.length <= MAX_TOOL_BYTES && TOOL_PATTERN.test(value);
+}
+
+function parseIntentSlot(value: unknown): ArtifactGroupIntentSlot | null {
+	if (value === null) return null;
+	const record = requireExactRecord(value, INTENT_SLOT_KEYS, "artifact_group_intent_slot_invalid");
+	const { tool, size, digest } = record;
+	if (!isValidTool(tool)) return fail("artifact_group_intent_slot_invalid");
+	if (!isSafeNonNegativeInteger(size)) return fail("artifact_group_intent_slot_invalid");
+	if (!isSha256Hex(digest)) return fail("artifact_group_intent_slot_invalid");
+	return { tool, size, digest };
+}
+
+function validateIntentSlots(slots: unknown, identity: ArtifactGroupIdentity): (ArtifactGroupIntentSlot | null)[] {
+	if (!Array.isArray(slots) || slots.length !== identity.count) return fail("artifact_group_intent_slots_invalid");
+	const parsed: (ArtifactGroupIntentSlot | null)[] = [];
+	for (let offset = 0; offset < identity.count; offset += 1) {
+		if (!Object.hasOwn(slots, offset)) return fail("artifact_group_intent_slots_invalid");
+		parsed.push(parseIntentSlot(slots[offset]));
+	}
+	return parsed;
 }
 
 function validateEncodeItems(items: unknown, identity: ArtifactGroupIdentity): ArtifactGroupItem[] {
@@ -202,7 +236,7 @@ function parseJsonText(text: string, code: string): unknown {
 	}
 }
 
-function parseReferenceBytes(bytes: Uint8Array): ParsedReference {
+function parseReferenceBytes(bytes: Uint8Array): ArtifactGroupReferenceRecord {
 	const invalidCode = "artifact_group_reference_invalid";
 	const text = decodeBoundedCanonicalText(
 		bytes,
@@ -281,9 +315,29 @@ function validateReferenceArguments(generation: string, id: number): void {
 	if (!isSafeNonNegativeInteger(id)) return fail("artifact_group_id_invalid");
 }
 
-function validateReferenceSelection(parsed: ParsedReference, generation: string, id: number): void {
+function validateReferenceSelection(parsed: ArtifactGroupReferenceRecord, generation: string, id: number): void {
 	if (parsed.identity.generation !== generation) return fail("artifact_group_reference_generation_mismatch");
 	if (parsed.item.id !== id) return fail("artifact_group_reference_id_mismatch");
+}
+
+/**
+ * Encode the canonical durable intent for one reserved transaction and its per-slot
+ * present body manifest. Writing and read-only resume verification share this function.
+ * Null slots are gaps and are omitted from the manifest bodies list.
+ */
+export function encodeArtifactGroupIntent(
+	identity: ArtifactGroupIdentity,
+	slots: readonly (ArtifactGroupIntentSlot | null)[],
+): { bytes: Buffer; slots: readonly (ArtifactGroupIntentSlot | null)[] } {
+	const normalizedIdentity = validateIdentity(identity, "artifact_group_identity_invalid");
+	const normalizedSlots = validateIntentSlots(slots, normalizedIdentity);
+	const bodies: { offset: number; tool: string; digest: string; size: number }[] = [];
+	for (let offset = 0; offset < normalizedSlots.length; offset += 1) {
+		const slot = normalizedSlots[offset];
+		if (!slot) continue;
+		bodies.push({ offset, tool: slot.tool, digest: slot.digest, size: slot.size });
+	}
+	return { bytes: Buffer.from(JSON.stringify({ transaction: normalizedIdentity, bodies })), slots: normalizedSlots };
 }
 
 /**
@@ -315,11 +369,19 @@ export function encodeArtifactGroup(
  * that the record is canonical and belongs to that generation/ID; group authority
  * is established separately by matching a commit in verifyArtifactMembership.
  */
-export function inspectArtifactReference(bytes: Uint8Array, generation: string, id: number): ArtifactGroupIdentity {
+export function inspectArtifactReferenceRecord(
+	bytes: Uint8Array,
+	generation: string,
+	id: number,
+): ArtifactGroupReferenceRecord {
 	validateReferenceArguments(generation, id);
 	const parsed = parseReferenceBytes(bytes);
 	validateReferenceSelection(parsed, generation, id);
-	return freezeIdentity(parsed.identity);
+	return Object.freeze({ identity: freezeIdentity(parsed.identity), item: freezeItem(parsed.item) });
+}
+
+export function inspectArtifactReference(bytes: Uint8Array, generation: string, id: number): ArtifactGroupIdentity {
+	return inspectArtifactReferenceRecord(bytes, generation, id).identity;
 }
 
 /**

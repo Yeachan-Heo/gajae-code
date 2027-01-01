@@ -781,7 +781,7 @@ test("preserves a no-provenance endpoint claim before a held create can stage it
 	await creating;
 	expect(reg.endpointAuthority(binding)).toEqual({ state: "unique", sessionId: "B" });
 });
-test("publishes exact durable authority generation 258 at serving epoch 88", () => {
+test("publishes exact durable authority generation 265 at serving epoch 88", () => {
 	// Generation 58: parser-valid durable-fence promotion and rollback.
 	// Generation 152: a thrown steady heartbeat renewal in the run loop is
 	// contained instead of terminating the daemon (#4200).
@@ -846,15 +846,27 @@ test("publishes exact durable authority generation 258 at serving epoch 88", () 
 	// Generation 230 composes that native ownership policy with retained replay and SDK notification-authority bindings.
 	// Generation 244 keeps headless notification asks on durable workflow gates when the interactive source bridges them.
 	// Generation 245 recovers abandoned Telegram daemon reload reservations after failed completion writes.
-	// Generation 246 carries hosted subsession parent lifecycle and notification authority changes.
-	// Generation 246 reclaims scrubbed append lock files after release on Unix.
-	// Generation 247 negotiates provider human-reply provenance for human-blocked asks.
-	// Generation 248 attests provider credential provenance bound to the exact connection.
-	// Generation 251 carries hosted subsession parent lifecycle and notification authority changes over dev generation 250.
-	// Generation 253 keeps notification attachments live across slow frames and idle re-attach.
-	// Generation 254 adds terminal publication identity to native authority.
+	// Generation 246 reclaims scrubbed append lock files after release on Unix and carries hosted subsession parent lifecycle and notification authority changes.
+	// Generation 247 retires daemons for host tool capability changes and negotiates provider human-reply provenance for human-blocked asks.
+	// Generation 248 forwards conditional turn.abort through the broker and attests provider credential provenance.
+	// Generation 249 fences notification-adapter controls while local opt-out consent is revoked and retires opt-out-blind daemons before replacement.
+	// Generation 250 keeps router delivery fenced across same-ID transcript switches.
+	// Generation 251 retires daemons across both the opt-out lifecycle lineage and the #8819 native process/resident-cache hot-path port.
+	// Generation 252 merges the provider human-reply and credential-attestation contract into that opt-out lifecycle lineage.
+	// Generation 253 carries the hosted subsession/opt-out lifecycle fences and keeps notification attachments live across slow frames and idle re-attach.
+	// Generation 254 is the first merged fence carrying both the opt-out lifecycle and slow-frame/idle re-attach contracts, and adds terminal publication identity to native authority.
+	// Generation 255 verifies the staged transcript generation before native moves.
 	// Generation 256 keeps model admission refusals distinct from provider failures.
-	expect(DAEMON_GENERATION).toBe(258);
+	// Generation 257 re-fences the notification opt-out lifecycle over the merged dev generation 256.
+	// Generation 258 was assigned independently on dev.
+	// Generation 259 re-fences the notification opt-out lifecycle over the merged dev generation 258.
+	// Generation 260 carries the attach operator-abort expectedSdkRunToken binding and attached notification-extension fencing over the merged dev generation 259.
+	// Generation 261 carries the host-session-storage binding and notification-extension host-storage fencing over the merged dev generation 260.
+	// Generation 262 was assigned independently on dev.
+	// Generation 263 re-fences Telegram daemon startup publication under the transition lock and retired-owner proofs over the merged dev generation 262.
+	// Generation 264 merges the human-authoritative goal force-drop seam over the merged dev generation 263.
+	// Generation 265 re-fences stage 9 native retained path and pinned-lock authority changes over the merged dev generation 264.
+	expect(DAEMON_GENERATION).toBe(265);
 	expect(SERVING_EPOCH).toBe(88);
 });
 test("archives pending topics into retained inactive records", async () => {

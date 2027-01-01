@@ -283,7 +283,7 @@ describe("AgentSession respondAsBackground failure visibility", () => {
 			if (event.type === "irc_message") throw new Error("recipient observer unavailable");
 		});
 
-		await expect(harness.session.respondAsBackground({ from: "0-Main", message: "ping" })).resolves.toEqual({
+		await expect(harness.session.respondAsBackground({ from: "0-Main", message: "ping" })).resolves.toMatchObject({
 			replyText: "pong",
 		});
 		expect(ircHistory(harness).map(message => message.customType)).toEqual(["irc:incoming", "irc:autoreply"]);
@@ -415,7 +415,7 @@ describe("AgentSession respondAsBackground failure visibility", () => {
 
 		await harness.session.respondAsBackground({ from: "0-Main", message: "ping" });
 		if (!observerDelivery) throw new Error("Expected the idle IRC observer to accept a follow-up exchange");
-		await expect(observerDelivery).resolves.toEqual({ replyText: "pong" });
+		await expect(observerDelivery).resolves.toMatchObject({ replyText: "pong" });
 		expect(rosterDeliveryCount(harness)).toBe(2);
 	});
 
