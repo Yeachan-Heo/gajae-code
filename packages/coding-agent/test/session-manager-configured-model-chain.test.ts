@@ -566,7 +566,7 @@ describe("SessionManager configured model chain persistence", () => {
 			const root = makeTempDir();
 			const cwd = path.join(root, "project");
 			const agentDir = path.join(root, "agent");
-			fs.mkdirSync(cwd, { recursive: true });
+			await fsPromises.mkdir(cwd, { recursive: true });
 			const storage = new FileSessionStorage();
 			const destination = SessionManager.managedDestination(cwd, agentDir, storage);
 			const imageSelector = "anthropic/claude-opus-5-6";
@@ -711,8 +711,8 @@ describe("SessionManager configured model chain persistence", () => {
 			const root = makeTempDir();
 			const cwd = path.join(root, "project");
 			const sessionDir = path.join(root, "sessions");
-			fs.mkdirSync(cwd, { recursive: true });
-			fs.mkdirSync(sessionDir, { recursive: true });
+			await fsPromises.mkdir(cwd, { recursive: true });
+			await fsPromises.mkdir(sessionDir, { recursive: true });
 			const storage = new FileSessionStorage();
 			const destination = SessionManager.explicitDestination(sessionDir);
 			const imageSelector = "anthropic/claude-opus-5-6";
@@ -806,12 +806,12 @@ describe("SessionManager configured model chain persistence", () => {
 	);
 
 	itPosix(
-		"preserves correlated staged role-selection provenance after a later default-only model change",
+		"preserves correlated staged role-selection provenance after a later default-",
 		async () => {
 			const root = makeTempDir();
 			const cwd = path.join(root, "project");
 			const agentDir = path.join(root, "agent");
-			fs.mkdirSync(cwd, { recursive: true });
+			await fsPromises.mkdir(cwd, { recursive: true });
 			const storage = new FileSessionStorage();
 			const destination = SessionManager.managedDestination(cwd, agentDir, storage);
 			const imageSelector = "anthropic/claude-opus-5-6";
