@@ -146,9 +146,11 @@ describe("status line preview/cancel restore (statusLine.maxRows)", () => {
 		const editor = Object.assign(new Container(), { getTopBorderAvailableWidth: () => 24 });
 		editorContainer.addChild(editor);
 		const selectorReady = Promise.withResolvers<SettingsSelectorComponent>();
+		const temporaryChrome: boolean[] = [];
 		const ui = {
 			terminal: { columns: 24 },
 			requestRender: () => {},
+			setTemporaryBottomChrome: (active: boolean) => temporaryChrome.push(active),
 			setFocus: (component: unknown) => {
 				if (component instanceof SettingsSelectorComponent) selectorReady.resolve(component);
 			},
@@ -190,6 +192,7 @@ describe("status line preview/cancel restore (statusLine.maxRows)", () => {
 		controller.showSettingsSelector();
 		try {
 			selector = await selectorReady.promise;
+			expect(temporaryChrome).toEqual([true]);
 			let selectedRowsDescription = selector.render(120).join("\n");
 			for (
 				let index = 0;

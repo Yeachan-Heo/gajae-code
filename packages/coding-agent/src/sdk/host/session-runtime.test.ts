@@ -48,10 +48,16 @@ import type {
 } from "../../session/client-bridge";
 import { ContextClearDeliveryError } from "../../session/context-clear";
 import {
+	HOST_SESSION_STORAGE_MODULE_ENV,
+	loadHostSessionStorage,
+	resetHostSessionStorageForTests,
+	setBrokerLaunchHostSessionStorageEnvironment,
+} from "../../session/host-session-storage";
+import {
 	PromptPreflightCancelledError,
 	QueuedSubmissionUncertainError,
 } from "../../session/internal/prompt-ingress-refusal";
-import { SessionManager } from "../../session/session-manager";
+import { hostStorageIdentityForSessionManager, SessionManager } from "../../session/session-manager";
 import { SessionHeldError } from "../../session/session-owner-holder";
 import {
 	registerOwnedRegistration,
@@ -69,6 +75,7 @@ import { closePendingAsks, openPendingAsk } from "../../tools/pending-asks";
 import { Broker } from "../broker/broker";
 import type { BrokerDiscovery } from "../broker/discovery";
 import { endpointIncarnation } from "../broker/endpoint-authority";
+import type { EnsureBrokerSettings } from "../broker/ensure";
 import { SessionIndex, type SessionIndexEvent } from "../broker/session-index";
 import { createKindAwareReconciliation } from "../bus/kind-aware-reconciliation";
 import { createPromptReconciliation } from "../bus/prompt-reconciliation";
@@ -5779,6 +5786,186 @@ describe("SessionSdkSessionRuntime", () => {
 			).rejects.toBeDefined();
 		} finally {
 			await rm(cwd, { recursive: true, force: true });
+		}
+	});
+
+	test("broker registration carries the manager's broker-verified host storage over a rejected project env", async () => {
+		const moduleFile = path.resolve(import.meta.dir, "../../../test/fixtures/host-session-storage-module.ts");
+		const previousModule = process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		const previousRejected = process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = "1";
+		setBrokerLaunchHostSessionStorageEnvironment({ [HOST_SESSION_STORAGE_MODULE_ENV]: moduleFile });
+		resetHostSessionStorageForTests();
+		const storage = await loadHostSessionStorage(undefined, { brokerVerifiedModule: moduleFile });
+		if (!storage) throw new Error("Expected a broker-verified host storage module");
+		const calls: EnsureBrokerSettings[] = [];
+		const harness = await brokerRegistrationHarness({
+			brokerRegistrationRequired: true,
+			lifecycleRequestId: "host-storage-registration-marker",
+			ensureBrokerImpl: async input => {
+				calls.push(input);
+				return testBrokerDiscovery;
+			},
+		});
+		let manager: SessionManager | undefined;
+		try {
+			manager = SessionManager.create(
+				harness.context.cwd,
+				SessionManager.explicitDestination(path.join(harness.context.cwd, "agent", "sessions")),
+				storage,
+			);
+			Object.assign(harness.context, { sessionManager: manager });
+			await harness.emit("session_start");
+			expect(calls).toHaveLength(1);
+			expect(calls[0]?.agentDir).toBe(path.join(harness.context.cwd, "agent"));
+			expect(calls[0]?.verifiedHostSessionStorageModule).toBe(path.resolve(moduleFile));
+			harness.recover();
+			for (let i = 0; i < 50 && calls.length < 2; i++) await Bun.sleep(10);
+			expect(calls).toHaveLength(2);
+			expect(calls[1]?.verifiedHostSessionStorageModule).toBe(path.resolve(moduleFile));
+		} finally {
+			await manager?.close().catch(() => undefined);
+			await harness.dispose();
+			resetHostSessionStorageForTests();
+			setBrokerLaunchHostSessionStorageEnvironment(undefined);
+			if (previousModule === undefined) delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+			else process.env[HOST_SESSION_STORAGE_MODULE_ENV] = previousModule;
+			if (previousRejected === undefined) delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			else process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = previousRejected;
+		}
+	});
+
+	test("broker registration re-establishes a host-store identity that failed during manager construction", async () => {
+		const moduleFile = path.resolve(
+			import.meta.dir,
+			"../../../test/fixtures/host-session-storage-identity-failure-module.ts",
+		);
+		const markerRoot = await mkdtemp(path.join(os.tmpdir(), "gjc-host-identity-marker-"));
+		const marker = path.join(markerRoot, "fail-identity");
+		await writeFile(marker, "1");
+		const previousModule = process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		const previousMarker = process.env.GJC_TEST_HOST_IDENTITY_FAIL_MARKER;
+		const previousRejected = process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		process.env.GJC_TEST_HOST_IDENTITY_FAIL_MARKER = marker;
+		setBrokerLaunchHostSessionStorageEnvironment({ [HOST_SESSION_STORAGE_MODULE_ENV]: moduleFile });
+		resetHostSessionStorageForTests();
+		const storage = await loadHostSessionStorage(undefined, { brokerVerifiedModule: moduleFile });
+		if (!storage) throw new Error("Expected a broker-verified host storage module");
+		const harness = await brokerRegistrationHarness({
+			brokerRegistrationRequired: true,
+			lifecycleRequestId: "host-storage-identity-recapture-marker",
+			ensureBrokerImpl: async () => testBrokerDiscovery,
+		});
+		let manager: SessionManager | undefined;
+		try {
+			const agentDir = path.join(harness.context.cwd, "agent");
+			manager = SessionManager.create(
+				harness.context.cwd,
+				SessionManager.explicitDestination(path.join(agentDir, "sessions")),
+				storage,
+			);
+			expect(hostStorageIdentityForSessionManager(manager)).toBeUndefined();
+			Object.assign(harness.context, { sessionManager: manager });
+			await rm(marker, { force: true });
+			await harness.emit("session_start");
+			const rows = (await new SessionIndex(agentDir).open()).listSessions().sessions;
+			expect(rows).toHaveLength(1);
+			const row = rows[0]!;
+			expect(row.sessionId).toBe(manager.getSessionId());
+			expect(row.hostStorageModule).toBe(path.resolve(moduleFile));
+			expect(typeof row.hostStorageIdentity).toBe("string");
+			expect(row.hostStorageIdentity).toBe(hostStorageIdentityForSessionManager(manager));
+		} finally {
+			await manager?.close().catch(() => undefined);
+			await harness.dispose();
+			await rm(markerRoot, { recursive: true, force: true });
+			resetHostSessionStorageForTests();
+			setBrokerLaunchHostSessionStorageEnvironment(undefined);
+			if (previousModule === undefined) delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+			else process.env[HOST_SESSION_STORAGE_MODULE_ENV] = previousModule;
+			if (previousMarker === undefined) delete process.env.GJC_TEST_HOST_IDENTITY_FAIL_MARKER;
+			else process.env.GJC_TEST_HOST_IDENTITY_FAIL_MARKER = previousMarker;
+			if (previousRejected === undefined) delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			else process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = previousRejected;
+		}
+	});
+
+	test("broker registration refuses host_registered when the manager's host-store identity cannot be proven", async () => {
+		const moduleFile = path.resolve(
+			import.meta.dir,
+			"../../../test/fixtures/host-session-storage-identity-failure-module.ts",
+		);
+		const markerRoot = await mkdtemp(path.join(os.tmpdir(), "gjc-host-identity-marker-fail-"));
+		const marker = path.join(markerRoot, "fail-identity");
+		await writeFile(marker, "1");
+		const previousModule = process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		const previousMarker = process.env.GJC_TEST_HOST_IDENTITY_FAIL_MARKER;
+		const previousRejected = process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		process.env.GJC_TEST_HOST_IDENTITY_FAIL_MARKER = marker;
+		setBrokerLaunchHostSessionStorageEnvironment({ [HOST_SESSION_STORAGE_MODULE_ENV]: moduleFile });
+		resetHostSessionStorageForTests();
+		const storage = await loadHostSessionStorage(undefined, { brokerVerifiedModule: moduleFile });
+		if (!storage) throw new Error("Expected a broker-verified host storage module");
+		const harness = await brokerRegistrationHarness({
+			brokerRegistrationRequired: true,
+			lifecycleRequestId: "host-storage-identity-missing-marker",
+			ensureBrokerImpl: async () => testBrokerDiscovery,
+		});
+		let manager: SessionManager | undefined;
+		try {
+			const agentDir = path.join(harness.context.cwd, "agent");
+			manager = SessionManager.create(
+				harness.context.cwd,
+				SessionManager.explicitDestination(path.join(agentDir, "sessions")),
+				storage,
+			);
+			expect(hostStorageIdentityForSessionManager(manager)).toBeUndefined();
+			Object.assign(harness.context, { sessionManager: manager });
+			await expect(harness.emit("session_start")).rejects.toThrow(
+				"Host session storage identity could not be proven",
+			);
+			const rows = (await new SessionIndex(agentDir).open()).listSessions().sessions;
+			expect(rows).toEqual([]);
+		} finally {
+			await manager?.close().catch(() => undefined);
+			await harness.dispose();
+			await rm(markerRoot, { recursive: true, force: true });
+			resetHostSessionStorageForTests();
+			setBrokerLaunchHostSessionStorageEnvironment(undefined);
+			if (previousModule === undefined) delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+			else process.env[HOST_SESSION_STORAGE_MODULE_ENV] = previousModule;
+			if (previousMarker === undefined) delete process.env.GJC_TEST_HOST_IDENTITY_FAIL_MARKER;
+			else process.env.GJC_TEST_HOST_IDENTITY_FAIL_MARKER = previousMarker;
+			if (previousRejected === undefined) delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			else process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = previousRejected;
+		}
+	});
+
+	test("broker registration does not trust host storage without a broker-verified manager", async () => {
+		const previousRejected = process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = "1";
+		const calls: EnsureBrokerSettings[] = [];
+		const harness = await brokerRegistrationHarness({
+			brokerRegistrationRequired: true,
+			lifecycleRequestId: "unverified-storage-registration-marker",
+			ensureBrokerImpl: async input => {
+				calls.push(input);
+				return testBrokerDiscovery;
+			},
+		});
+		try {
+			await harness.emit("session_start");
+			expect(calls).toHaveLength(1);
+			expect(calls[0]?.verifiedHostSessionStorageModule).toBeUndefined();
+		} finally {
+			await harness.dispose();
+			if (previousRejected === undefined) delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			else process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = previousRejected;
 		}
 	});
 });
@@ -16030,6 +16217,202 @@ test("SDK-only host cancels only the aborting requester's preflight while anothe
 		expect(seamCancels).toBe(0);
 	} finally {
 		await handlers.get("session_shutdown")?.({}, ctx);
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("SDK-only host leaves a successor turn running when expectedSdkRunToken is stale", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-expected-abort-token-"));
+	let seamAborts = 0;
+	const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void> | void>();
+	const api = {
+		on(event: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void> | void) {
+			handlers.set(event, handler);
+		},
+		sendUserMessage: async () => {},
+	} as unknown as ExtensionAPI;
+	const transport = memoryTransport();
+	const reconciliationStore = createReconciliationStore({
+		sessionFile: path.join(cwd, "session.json"),
+		sessionId: transport.sessionId,
+	});
+	createTestRuntimeExtension(api, {
+		agentDir: cwd,
+		createTransport: async () => transport,
+		terminalAbortSeams: {
+			getReconciliationStore: () => reconciliationStore,
+			getTerminalTurnEpoch: () => 7,
+			getActivePromptHandle: () => "successor-handle",
+			getActiveSdkRunToken: () => "command-successor:turn-successor",
+			cancelPendingPreflightForTerminalAbort: () => {},
+			abortPromptAndWaitWithTerminal: async () => {
+				seamAborts++;
+				return { status: "settled", terminalScope: {} };
+			},
+		},
+	});
+	const ctx = extensionContext(transport.sessionId, cwd);
+	try {
+		await handlers.get("session_start")?.({}, ctx);
+		const waitResponse = async (id: string) => {
+			const deadline = Date.now() + 15_000;
+			while (!transport.sent.some(frame => frame.id === id && frame.type === "control_response")) {
+				if (Date.now() > deadline) throw new Error(`Timed out waiting for ${id}`);
+				await Bun.sleep(20);
+			}
+			return transport.sent.find(frame => frame.id === id && frame.type === "control_response");
+		};
+		transport.feed("conn-a", {
+			type: "control_request",
+			id: "stale-token-abort",
+			operation: "turn.abort",
+			input: {
+				mode: "terminal",
+				expectedSdkRunToken: "command-original:turn-original",
+			},
+			idempotencyKey: "stale-token-abort-key",
+		} as SdkFrame);
+		expect(await waitResponse("stale-token-abort")).toMatchObject({
+			ok: true,
+			result: expect.objectContaining({ turn: "no_active_turn" }),
+		});
+		expect(seamAborts).toBe(0);
+	} finally {
+		await handlers.get("session_shutdown")?.({}, ctx);
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("SDK-only host conflicts changed expectedSdkRunToken on durable terminal-abort replay after restart", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-expected-abort-token-restart-"));
+	const waitResponse = async (sent: SdkFrame[], id: string) => {
+		const deadline = Date.now() + 15_000;
+		while (!sent.some(frame => frame.id === id && frame.type === "control_response")) {
+			if (Date.now() > deadline) throw new Error(`Timed out waiting for ${id}`);
+			await Bun.sleep(20);
+		}
+		return sent.find(frame => frame.id === id && frame.type === "control_response");
+	};
+	const makeApi = () => {
+		const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void> | void>();
+		const api = {
+			on(event: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void> | void) {
+				handlers.set(event, handler);
+			},
+			sendUserMessage: async () => {},
+		} as unknown as ExtensionAPI;
+		return { handlers, api };
+	};
+	const transportA = memoryTransport();
+	const sessionId = transportA.sessionId;
+	const sessionFile = path.join(cwd, "session.json");
+	const storeA = createReconciliationStore({ sessionFile, sessionId });
+	const hostA = makeApi();
+	createTestRuntimeExtension(hostA.api, {
+		agentDir: cwd,
+		createTransport: async () => transportA,
+		terminalAbortSeams: {
+			getReconciliationStore: () => storeA,
+			getTerminalTurnEpoch: () => 7,
+			getActivePromptHandle: () => undefined,
+			getActiveSdkRunToken: () => "command-original:turn-original",
+			cancelPendingPreflightForTerminalAbort: () => {},
+			abortPromptAndWaitWithTerminal: async () => ({ status: "settled", terminalScope: {} }),
+		},
+	});
+	const ctx = extensionContext(sessionId, cwd);
+	try {
+		await hostA.handlers.get("session_start")?.({}, ctx);
+		transportA.feed("conn-a", {
+			type: "control_request",
+			id: "restart-token-abort-1",
+			operation: "turn.abort",
+			input: { mode: "terminal", expectedSdkRunToken: "command-original:turn-original" },
+			idempotencyKey: "restart-token-key",
+		} as SdkFrame);
+		expect(await waitResponse(transportA.sent, "restart-token-abort-1")).toMatchObject({
+			ok: true,
+			result: expect.objectContaining({ turn: "no_active_turn" }),
+		});
+		await hostA.handlers.get("session_shutdown")?.({}, ctx);
+
+		let seamAborts = 0;
+		const storeB = createReconciliationStore({ sessionFile, sessionId });
+		const transportB = memoryTransport();
+		const hostB = makeApi();
+		createTestRuntimeExtension(hostB.api, {
+			agentDir: cwd,
+			createTransport: async () => transportB,
+			terminalAbortSeams: {
+				getReconciliationStore: () => storeB,
+				getTerminalTurnEpoch: () => 7,
+				getActivePromptHandle: () => "successor-handle",
+				getActiveSdkRunToken: () => "command-successor:turn-successor",
+				cancelPendingPreflightForTerminalAbort: () => {},
+				abortPromptAndWaitWithTerminal: async () => {
+					seamAborts++;
+					return { status: "settled", terminalScope: {} };
+				},
+			},
+		});
+		await hostB.handlers.get("session_start")?.({}, ctx);
+		transportB.feed("conn-b", {
+			type: "control_request",
+			id: "restart-token-abort-2",
+			operation: "turn.abort",
+			input: { mode: "terminal", expectedSdkRunToken: "command-successor:turn-successor" },
+			idempotencyKey: "restart-token-key",
+		} as SdkFrame);
+		expect(await waitResponse(transportB.sent, "restart-token-abort-2")).toMatchObject({
+			ok: false,
+			error: expect.objectContaining({ code: "idempotency_conflict" }),
+		});
+		expect(seamAborts).toBe(0);
+		const legacyKey = "legacy-token-key";
+		const legacyInputHash = createHash("sha256")
+			.update(JSON.stringify({ mode: "terminal", scope: "turn" }))
+			.digest("hex");
+		await storeB.transactTerminalState(state => ({
+			scopes: [
+				{
+					selection: "turn",
+					idempotencyKeyHash: createHash("sha256").update(legacyKey).digest("hex"),
+					idempotencyInputHash: legacyInputHash,
+					turnDisposition: "no_effect",
+					terminalPublished: false,
+					ownedWorkDisposition: "not_requested",
+					automaticDeliveryDisposition: "none",
+					resumeOnOwnedCompletion: false,
+					turnContinuationFence: {
+						state: "retained",
+						abortedAttemptEpoch: 0,
+						blockedContinuationIds: [],
+						predecessorTombstones: [],
+						ownedCompletionPolicy: "disabled",
+					},
+					responseState: "sent",
+					responsePayloadHash: legacyInputHash,
+					acceptedAt: Date.now(),
+					terminalAt: Date.now(),
+				},
+				...state.scopes,
+			],
+			keys: state.keys,
+		}));
+		transportB.feed("conn-b", {
+			type: "control_request",
+			id: "legacy-token-abort",
+			operation: "turn.abort",
+			input: { mode: "terminal", expectedSdkRunToken: "command-successor:turn-successor" },
+			idempotencyKey: legacyKey,
+		} as SdkFrame);
+		expect(await waitResponse(transportB.sent, "legacy-token-abort")).toMatchObject({
+			ok: false,
+			error: expect.objectContaining({ code: "idempotency_conflict" }),
+		});
+		expect(seamAborts).toBe(0);
+		await hostB.handlers.get("session_shutdown")?.({}, ctx);
+	} finally {
 		await rm(cwd, { recursive: true, force: true });
 	}
 });

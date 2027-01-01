@@ -7,10 +7,12 @@ import * as path from "node:path";
 import {
 	type Api,
 	type Context,
+	calculateCost,
 	Effort,
 	getBundledModels,
 	getSupportedEfforts,
 	type Model,
+	modelSupportsSampledVideoFrames,
 	type OpenAICompat,
 	readModelCache,
 	resolveProviderModels,
@@ -4648,6 +4650,39 @@ describe("ModelRegistry", () => {
 			expect(sonnet?.cost.output).toBeGreaterThan(0);
 		});
 
+		test("cost override suppresses inherited long-context pricing tiers", () => {
+			writeRawModelsJson({
+				"custom-quicksilver": {
+					baseUrl: "https://api.quicksilverpro.io/v1",
+					apiKey: "TEST_KEY",
+					api: "openai-completions",
+					models: [{ id: "gpt-6.2-sol", name: "GPT-6.2 Sol", input: ["text", "image"] }],
+					modelOverrides: {
+						"gpt-6.2-sol": {
+							cost: { input: 3, output: 20, cacheRead: 0.5, cacheWrite: 6 },
+						},
+					},
+				},
+			});
+
+			const registry = new ModelRegistry(authStorage, modelsJsonPath);
+			const model = registry.find("custom-quicksilver", "gpt-6.2-sol");
+			expect(model?.cost).toEqual({ input: 3, output: 20, cacheRead: 0.5, cacheWrite: 6 });
+			expect(model?.longContextPricing).toBeUndefined();
+			expect(model?.longContextPricingTiers).toBeUndefined();
+
+			const totalAtInput = (input: number) =>
+				calculateCost(model!, {
+					input,
+					cacheRead: 0,
+					cacheWrite: 0,
+					output: 1000,
+					totalTokens: input + 1000,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				}).total;
+			expect(totalAtInput(300_000)).toBeCloseTo((300_000 * 3 + 1000 * 20) / 1_000_000, 9);
+		});
+
 		test("model override can add headers", () => {
 			writeRawModelsJson({
 				openrouter: {
@@ -6393,6 +6428,49 @@ describe("ModelRegistry", () => {
 
 			const llama = registry.find("ollama", "llama3.2:3b");
 			expect(llama?.reasoning).toBe(false);
+		});
+
+		test("preserves Ollama tool capability separately from vision for sampled video", async () => {
+			writeRawModelsJson({
+				ollama: {
+					baseUrl: "http://127.0.0.1:11434/v1",
+					api: "openai-responses",
+					auth: "none",
+					discovery: { type: "ollama" },
+				},
+			});
+
+			using _hook = hookFetch((input, init) => {
+				const url = String(input);
+				if (url === "http://127.0.0.1:11434/api/tags") {
+					return new Response(JSON.stringify({ models: [{ name: "vision-tools" }, { name: "vision-only" }] }), {
+						status: 200,
+						headers: { "Content-Type": "application/json" },
+					});
+				}
+				if (url === "http://127.0.0.1:11434/api/show") {
+					const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string };
+					const capabilities =
+						body.model === "vision-tools" ? ["completion", "vision", "tools"] : ["completion", "vision"];
+					return new Response(JSON.stringify({ capabilities }), {
+						status: 200,
+						headers: { "Content-Type": "application/json" },
+					});
+				}
+				throw new Error(`Unexpected request: ${url}`);
+			});
+
+			const registry = new ModelRegistry(authStorage, modelsJsonPath);
+			await registry.refresh();
+
+			const visionTools = registry.find("ollama", "vision-tools");
+			const visionOnly = registry.find("ollama", "vision-only");
+			expect(visionTools?.input).toEqual(["text", "image"]);
+			expect(visionTools?.supportsTools).toBe(true);
+			expect(visionTools ? modelSupportsSampledVideoFrames(visionTools) : undefined).toBe(true);
+			expect(visionOnly?.input).toEqual(["text", "image"]);
+			expect(visionOnly?.supportsTools).toBe(false);
+			expect(visionOnly ? modelSupportsSampledVideoFrames(visionOnly) : undefined).toBe(false);
 		});
 
 		test("preserves explicit reasoning effort opt-in through OpenAI models-list discovery", async () => {

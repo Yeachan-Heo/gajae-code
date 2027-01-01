@@ -65,6 +65,7 @@ import {
 } from "../../config/settings";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "../../extensibility/extensions";
 import { INTERACTIVE_SELECTOR_RESUME_ORIGIN } from "../../extensibility/shared-events";
+import { isOrdinaryGoalOperation } from "../../goals/state";
 import { toAgentWireEventPayload, toCompactTurnStreamEventPayload } from "../../modes/shared/agent-wire/event-envelope";
 import {
 	NotificationGatePolicyChangedError,
@@ -77,6 +78,10 @@ import type { BtwTextExchange } from "../../session/btw-contract";
 import type { ClientBridge } from "../../session/client-bridge";
 import { attestHostAskAnswerSource } from "../../session/internal/ask-source-attestation";
 import { isQueuedSubmissionUncertainError } from "../../session/internal/prompt-ingress-refusal";
+import {
+	establishHostStorageIdentityForSessionManager,
+	hostStorageModuleForSessionManager,
+} from "../../session/session-manager";
 import {
 	createSessionWorkLease,
 	type SessionWorkLease,
@@ -2951,6 +2956,7 @@ function sdkControlSurface(
 		// authorized (`TerminalAbortInput.operator`, which a public SDK caller cannot grant):
 		// it addresses the session's active turn, not the requesting connection's own prompt.
 		operatorAuthorized?: boolean,
+		expectedSdkRunToken?: string,
 		// Optional conditions bound at effect admission. A mismatch returns no_effect
 		// without stopping the current turn or cancelling pending preflights.
 		expectedTurnId?: string,
@@ -2996,7 +3002,9 @@ function sdkControlSurface(
 		lookupSteer?: KindAwareReconciliation["lookupSteer"];
 	},
 	terminalAbortSeams?: {
+		registerHumanGoalStopAbort?: (abort: (key: string) => Promise<unknown>) => void;
 		getTerminalTurnEpoch: () => number | undefined;
+		getActiveSdkRunToken?: () => string | undefined;
 		cancelPendingPreflightForTerminalAbort: () => void;
 		captureTerminalAbortSteeringSnapshot?: () => void;
 		discardTerminalAbortSteeringSnapshot?: (token: number) => void;
@@ -3628,6 +3636,7 @@ function sdkControlSurface(
 				// Broker-authorized operator authority is the one case where the abort
 				// addresses a turn another connection submitted (see the parameter note).
 				input.operator === true,
+				input.expectedSdkRunToken,
 				// Conditional terminal abort: bind the effect to the active turn and
 				// awaited-hold generation observed when the request was issued.
 				input.expectedTurnId,
@@ -4170,11 +4179,11 @@ function sdkControlSurface(
 		operateGoal: (op, objective) => {
 			if (!bindings.has("operateGoal") || !ctx.operateGoal)
 				return unavailable("mode.goal.operate", "no goal-mode seam is installed")();
-			if (!["create", "get", "resume", "pause", "complete", "drop"].includes(op))
+			if (!isOrdinaryGoalOperation(op))
 				throw Object.assign(new Error("mode.goal.operate requires a supported op."), { code: "invalid_input" });
 			if (objective !== undefined && typeof objective !== "string")
 				throw Object.assign(new Error("mode.goal.operate objective must be a string."), { code: "invalid_input" });
-			return ctx.operateGoal(op as "create" | "get" | "resume" | "pause" | "complete" | "drop", objective);
+			return ctx.operateGoal(op, objective);
 		},
 		replaceTodo: items => typed("todo.replace", { items }),
 		preferenceControl: (operation, input) => typed(operation, input),
@@ -4368,6 +4377,9 @@ function sdkControlSurface(
 		installedOperations: surfacePolicy.installedControls,
 		revisionProvider: resource => (resource === "config" ? String(configRevision.current) : undefined),
 	};
+	terminalAbortSeams?.registerHumanGoalStopAbort?.(async key =>
+		surface.abortTerminal!({ mode: "terminal", scope: "owned", operator: true }, key),
+	);
 	return surface;
 }
 
@@ -4874,6 +4886,7 @@ export function createNotificationsExtension(
 		 * preflight outside the durable admission path (review thread P2).
 		 */
 		terminalAbortSeams?: {
+			registerHumanGoalStopAbort?: (abort: (key: string) => Promise<unknown>) => void;
 			/** Factory-owned identity shared with direct SDK image admission, never client supplied. */
 			getImageAdmissionSession?: () => object;
 			/** Definitive event-driven observation; never mutates the owning run. */
@@ -4881,6 +4894,7 @@ export function createNotificationsExtension(
 			getTerminalRunOwnerForEvent?: (event: object) => AgentTerminalOwnerContext | undefined;
 			getRunOwnerDomain?: (handle: string) => RunCancellationDomain | undefined;
 			getTerminalTurnEpoch: () => number | undefined;
+			getActiveSdkRunToken?: () => string | undefined;
 			cancelPendingPreflightForTerminalAbort: () => void;
 			captureTerminalAbortSteeringSnapshot?: () => void;
 			discardTerminalAbortSteeringSnapshot?: (token: number) => void;
@@ -7884,9 +7898,13 @@ export function createNotificationsExtension(
 				preflightCancel,
 				noOtherConnectionPreflights,
 				operatorAuthorized = false,
+				expectedSdkRunToken,
 				expectedTurnId?: string,
 				expectedHoldGeneration?: number,
 			) => {
+				const expectedTurnActive = (): boolean =>
+					expectedSdkRunToken === undefined ||
+					terminalAbortSeams?.getActiveSdkRunToken?.() === expectedSdkRunToken;
 				// Capture the steering snapshot at ADMISSION (before the durable
 				// marker transaction): client steering admitted while the abort
 				// is in flight classifies as post-snapshot and is preserved at
@@ -7913,6 +7931,7 @@ export function createNotificationsExtension(
 						reason,
 					});
 				const conditionalIdentityMismatch = (): boolean => {
+					if (!expectedTurnActive()) return true;
 					const activeTurnId = runtime?.activePromptCorrelation?.turnId;
 					return (
 						(expectedTurnId !== undefined && activeTurnId !== expectedTurnId) ||
@@ -7956,6 +7975,7 @@ export function createNotificationsExtension(
 						JSON.stringify({
 							mode: "terminal",
 							scope,
+							...(expectedSdkRunToken !== undefined ? { expectedSdkRunToken } : {}),
 							...(expectedTurnId !== undefined ? { expectedTurnId } : {}),
 							...(expectedHoldGeneration !== undefined ? { expectedHoldGeneration } : {}),
 						}),
@@ -8375,7 +8395,11 @@ export function createNotificationsExtension(
 				// addressed: its epoch travels to the abort seam, which refuses a
 				// successor turn (#7566). A run that an SDK submission owns stays on the
 				// submission path above.
-				const operatorHostRun = active || !operatorAuthorized ? undefined : sessionRunWithoutSubmission();
+				let operatorHostRun = active || !operatorAuthorized ? undefined : sessionRunWithoutSubmission();
+				if (!expectedTurnActive()) {
+					active = undefined;
+					operatorHostRun = undefined;
+				}
 				if (!active && !operatorHostRun) {
 					// DURABLY reserve the key even for a no-active-turn abort: the
 					// generic idempotency cache is in-memory only, so after restart
@@ -8416,6 +8440,7 @@ export function createNotificationsExtension(
 							active = undefined; // Fall through to host fallback
 						}
 					}
+					if (!expectedTurnActive()) active = undefined;
 					if (!active) {
 						// A stale conditional abort must not cancel pending preflights.
 						if (conditionalIdentityMismatch()) {
@@ -8754,7 +8779,9 @@ export function createNotificationsExtension(
 				} = {};
 				const terminal = { scope, ...(steeringSnapshotToken !== undefined ? { steeringSnapshotToken } : {}) };
 				let unsettledReason: "worker_unsettled" | "active_turn_changed" = "worker_unsettled";
-				if (commandId && turnId) {
+				if (!expectedTurnActive()) {
+					unsettledReason = "active_turn_changed";
+				} else if (commandId && turnId) {
 					await terminalizePrompt(
 						{ commandId, turnId },
 						{ kind: "stopped", reason: "cancelled", provenance: "client_cancel" },
@@ -10627,7 +10654,12 @@ export function createNotificationsExtension(
 
 			if (agentDir) {
 				try {
-					await ensureBroker({ agentDir });
+					await ensureBroker({
+						agentDir,
+						...(lifecycleStartupCapability?.hostSessionStorageModule
+							? { verifiedHostSessionStorageModule: lifecycleStartupCapability.hostSessionStorageModule }
+							: {}),
+					});
 					throwIfLifecycleStopped();
 					const index = await new SessionIndex(agentDir).open();
 					throwIfLifecycleStopped();
@@ -10637,6 +10669,8 @@ export function createNotificationsExtension(
 					const endpointMtimeMs = Number(endpointIdentity.mtimeNs) / 1_000_000;
 					const endpointFileId = `${endpointIdentity.dev}:${endpointIdentity.ino}`;
 					const hostProcessIncarnation = processIncarnation(process.pid);
+					const hostStorageModule = hostStorageModuleForSessionManager(ctx.sessionManager);
+					const hostStorageIdentity = establishHostStorageIdentityForSessionManager(ctx.sessionManager);
 					const direct = await reattestMasterSessionIdentity({
 						index,
 						locator,
@@ -10647,6 +10681,8 @@ export function createNotificationsExtension(
 						sessionId: id,
 						pid: process.pid,
 						processIncarnation: hostProcessIncarnation,
+						hostStorageModule,
+						hostStorageIdentity,
 					});
 					throwIfLifecycleStopped();
 					await host.registerWithBroker({
@@ -10675,6 +10711,8 @@ export function createNotificationsExtension(
 								...(hostProcessIncarnation ? { processIncarnation: hostProcessIncarnation } : {}),
 								endpointMtimeMs,
 								endpointFileId,
+								...(hostStorageModule === undefined ? {} : { hostStorageModule }),
+								...(hostStorageIdentity === undefined ? {} : { hostStorageIdentity }),
 								...(masterRole ? { masterRole } : {}),
 								...(options.ephemeral ? { ephemeral: true } : {}),
 								...(lifecycleRequestId ? { lifecycleRequestId } : {}),
@@ -10702,6 +10740,12 @@ export function createNotificationsExtension(
 									? {}
 									: { hostIncarnation: expected.hostIncarnation }),
 								...(expected.masterRole === undefined ? {} : { masterRole: expected.masterRole }),
+								...(expected.hostStorageModule === undefined
+									? {}
+									: { hostStorageModule: expected.hostStorageModule }),
+								...(expected.hostStorageIdentity === undefined
+									? {}
+									: { hostStorageIdentity: expected.hostStorageIdentity }),
 								activity: input.activity,
 								ts: input.activity.at,
 							});

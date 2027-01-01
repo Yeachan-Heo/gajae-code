@@ -312,7 +312,8 @@
 								"enum": [
 									"impact-relay",
 									"kunavo",
-									"aigrow"
+									"aigrow",
+									"aiapi-network"
 								]
 							},
 							"modelsDevProvider": {
@@ -539,7 +540,8 @@
 										"enum": [
 											"text",
 											"image",
-											"audio"
+											"audio",
+											"video"
 										]
 									}
 								},
@@ -991,7 +993,8 @@
 										"enum": [
 											"text",
 											"image",
-											"audio"
+											"audio",
+											"video"
 										]
 									}
 								},

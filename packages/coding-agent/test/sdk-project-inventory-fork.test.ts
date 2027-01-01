@@ -508,6 +508,118 @@ describe("forkEmbeddedSession", () => {
 		expect(await Bun.file(source.file).text()).toBe(original);
 	});
 
+	it("forks when the expected source session id matches the captured header", async () => {
+		const { root, cwd, agentDir } = await makeSyntheticProject("gjc-sdk-project-fork-expected-match-");
+		const source = await createBranchedSource(cwd, path.join(root, "source"));
+
+		const explicitFork = await forkEmbeddedSession({
+			file: source.file,
+			cwd,
+			directory: path.join(root, "fork-explicit"),
+			expectedSourceSessionId: source.id,
+		});
+		try {
+			expectForkedTranscript(explicitFork, source);
+		} finally {
+			await closeManagerStrict(explicitFork);
+		}
+
+		const managedFork = await forkEmbeddedSession({
+			file: source.file,
+			cwd,
+			managed: true,
+			agentDir,
+			expectedSourceSessionId: source.id,
+		});
+		try {
+			expectForkedTranscript(managedFork, source);
+		} finally {
+			await closeManagerStrict(managedFork);
+		}
+	});
+
+	it("rejects a swapped transcript before destination setup and closes the capture", async () => {
+		const { root, cwd, agentDir } = await makeSyntheticProject("gjc-sdk-project-fork-expected-swap-");
+		const source = await createBranchedSource(cwd, path.join(root, "source"));
+		const other = await createBranchedSource(cwd, path.join(root, "other"));
+		const destination = path.join(root, "fork-destination");
+		const swappedFile = path.join(root, "swapped.jsonl");
+		await Bun.write(swappedFile, await Bun.file(other.file).text());
+
+		const originalCapture = SessionManager.captureTranscriptStrict.bind(SessionManager);
+		let closeCount = 0;
+		using captureSpy = vi.spyOn(SessionManager, "captureTranscriptStrict").mockImplementation((...args) => {
+			const captured = originalCapture(...args);
+			if (captured.kind !== "captured") return captured;
+			const close = captured.snapshot.close.bind(captured.snapshot);
+			return {
+				kind: "captured" as const,
+				snapshot: {
+					...captured.snapshot,
+					close: () => {
+						closeCount += 1;
+						close();
+					},
+				},
+			};
+		});
+		using destinationSpy = vi.spyOn(SessionManager, "managedDestination");
+
+		const mismatched = forkEmbeddedSession({
+			file: source.file,
+			cwd,
+			directory: destination,
+			expectedSourceSessionId: other.id,
+		});
+		await expect(mismatched).rejects.not.toBeInstanceOf(EmbeddedForkOutcomeUnknownError);
+		await expect(mismatched).rejects.toThrow("source session id mismatch before publication");
+		await expect(mismatched).rejects.toMatchObject({ cause: { reason: "identity-mismatch" } });
+		expect(closeCount).toBe(1);
+		expect(destinationSpy).not.toHaveBeenCalled();
+		await expect(fs.access(destination)).rejects.toMatchObject({ code: "ENOENT" });
+
+		const swapped = forkEmbeddedSession({
+			file: swappedFile,
+			cwd,
+			managed: true,
+			agentDir,
+			expectedSourceSessionId: source.id,
+		});
+		await expect(swapped).rejects.not.toBeInstanceOf(EmbeddedForkOutcomeUnknownError);
+		await expect(swapped).rejects.toThrow("source session id mismatch before publication");
+		await expect(swapped).rejects.toMatchObject({ cause: { reason: "identity-mismatch" } });
+		expect(closeCount).toBe(2);
+		expect(destinationSpy).not.toHaveBeenCalled();
+		expect((await fs.readdir(agentDir)).filter(file => file.endsWith(".jsonl"))).toEqual([]);
+
+		const matched = forkEmbeddedSession({
+			file: source.file,
+			cwd,
+			directory: destination,
+			expectedSourceSessionId: source.id,
+		});
+		const forked = await matched;
+		try {
+			expectForkedTranscript(forked, source);
+		} finally {
+			await closeManagerStrict(forked);
+		}
+		await expect(captureSpy).toHaveBeenCalledTimes(3);
+	});
+
+	it("rejects an empty expected source session id before capture or destination setup", async () => {
+		const { root, cwd } = await makeSyntheticProject("gjc-sdk-project-fork-expected-empty-");
+		const source = await createBranchedSource(cwd, path.join(root, "source"));
+		const destination = path.join(root, "fork-destination");
+		using captureSpy = vi.spyOn(SessionManager, "captureTranscriptStrict");
+
+		await expect(
+			forkEmbeddedSession({ file: source.file, cwd, directory: destination, expectedSourceSessionId: "" }),
+		).rejects.toThrow("Expected source session id must not be empty");
+		expect(captureSpy).not.toHaveBeenCalled();
+		await expect(fs.access(destination)).rejects.toMatchObject({ code: "ENOENT" });
+	});
+
 	it("rejects an invalid capture without creating a destination", async () => {
 		const { root, cwd } = await makeSyntheticProject("gjc-sdk-project-fork-invalid-");
 		const sourceDir = path.join(root, "invalid-source");

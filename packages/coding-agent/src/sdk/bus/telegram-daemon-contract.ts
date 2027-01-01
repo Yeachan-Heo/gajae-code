@@ -357,8 +357,19 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 258 was assigned independently on dev.
  * Generation 259 re-fences the notification opt-out lifecycle and slow-frame/idle
  * re-attach contracts over the merged dev generation 258.
+ * Generation 260 carries the attach operator-abort expectedSdkRunToken binding and
+ * attached notification-extension fencing over the merged dev generation 259.
+ * Generation 261 carries the host-session-storage binding and notification-extension
+ * host-storage fencing over the merged dev generation 260.
+ * Generation 262 was assigned independently on dev.
+ * Generation 263 re-fences Telegram daemon startup publication under the
+ * transition lock and retired-owner proofs over the merged dev generation 262.
+ * Generation 264 merges the human-authoritative goal force-drop seam over the
+ * merged dev generation 263.
+ * Generation 265 re-fences stage 9 native retained path and pinned-lock authority
+ * changes over the merged dev generation 264.
  */
-export const DAEMON_GENERATION = 259;
+export const DAEMON_GENERATION = 265;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7

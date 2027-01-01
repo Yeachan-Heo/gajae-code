@@ -4,7 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as natives from "@gajae-code/natives";
-import { forkEmbeddedSession } from "../src/sdk";
+import { forkEmbeddedSession, listEmbeddedProjectSessions } from "../src/sdk";
 import { ManagedSessionDescendantStore } from "../src/session/internal/managed-session-storage";
 import { SessionManager, SessionNearLimitRewriteError } from "../src/session/session-manager";
 import { probeSessionOwners } from "../src/session/session-ownership";
@@ -39,6 +39,120 @@ async function transcript() {
 	}
 	return { agentDir, cwd, file, sessionId };
 }
+
+test.each([true, false])("fork awaits durable ID recording before discovery (managed=%s)", async managed => {
+	const { agentDir, cwd, file } = await transcript();
+	const inventory = async () => {
+		const items = await listEmbeddedProjectSessions({ agentDir, cwd, directory: cwd });
+		return (managed ? items.managed : items.local).map(row => row.id);
+	};
+	const input = { file, cwd, ...(managed ? { agentDir, managed: true as const } : { directory: cwd }) };
+	const original = await inventory();
+	const recorded: string[] = [];
+	const fork = await forkEmbeddedSession({
+		...input,
+		beforePublish: async id => {
+			recorded.push(id);
+			await Bun.sleep(5);
+			expect(await inventory()).toEqual(original);
+		},
+	});
+	cleanups.push(() => fork.close());
+	expect(recorded).toEqual([fork.getSessionId()]);
+	expect(await inventory()).toContain(fork.getSessionId());
+	const published = await inventory();
+	let rejectedId = "";
+	await expect(
+		forkEmbeddedSession({
+			...input,
+			beforePublish: async id => {
+				rejectedId = id;
+				throw new Error("catalog write refused");
+			},
+		}),
+	).rejects.toThrow("before publication");
+	expect(rejectedId).not.toBe("");
+	expect(await inventory()).toEqual(published);
+	expect((await probe(rejectedId))?.state).toBe("free");
+});
+
+test("rejected beforePublish with a missing destination removes the private staging directory", async () => {
+	const { cwd, file } = await transcript();
+	const destination = path.join(cwd, "missing-session");
+	await expect(
+		forkEmbeddedSession({
+			file,
+			cwd,
+			directory: destination,
+			beforePublish: async () => {
+				throw new Error("catalog write refused");
+			},
+		}),
+	).rejects.toThrow("destination setup failed before publication");
+	expect(await fs.readdir(cwd)).toEqual([]);
+});
+
+test("rejected beforePublish keeps a staging directory replaced at its path", async () => {
+	const { cwd, file } = await transcript();
+	const destination = path.join(cwd, "missing-session");
+	let replacement: string | undefined;
+	await expect(
+		forkEmbeddedSession({
+			file,
+			cwd,
+			directory: destination,
+			beforePublish: async () => {
+				const staging = (await fs.readdir(cwd)).find(entry => entry.startsWith(".missing-session.fork-staging-"));
+				if (!staging) throw new Error("Missing private staging directory");
+				const original = path.join(cwd, staging);
+				const displaced = `${original}.displaced`;
+				await fs.rename(original, displaced);
+				await fs.mkdir(original);
+				await Bun.write(path.join(original, "foreign.txt"), "foreign");
+				replacement = original;
+				cleanups.push(async () => {
+					await fs.rm(original, { recursive: true, force: true });
+					await fs.rm(displaced, { recursive: true, force: true });
+				});
+				throw new Error("catalog write refused");
+			},
+		}),
+	).rejects.toThrow();
+	if (!replacement) throw new Error("Missing replacement staging directory");
+	expect(await fs.readdir(replacement)).toEqual(["foreign.txt"]);
+	expect(await Bun.file(path.join(replacement, "foreign.txt")).text()).toBe("foreign");
+});
+
+test("a populated tree swapped in before staging ownership is captured is never deleted", async () => {
+	const { cwd, file } = await transcript();
+	const destination = path.join(cwd, "missing-session");
+	const staging = await fs.mkdtemp(path.join(cwd, ".missing-session.fork-staging-"));
+	cleanups.push(() => fs.rm(staging, { recursive: true, force: true }));
+	await fs.mkdir(path.join(staging, "nested"), { recursive: true });
+	const mkdtempSync = nodeFs.mkdtempSync;
+	const swap = vi.spyOn(nodeFs, "mkdtempSync").mockImplementation(((prefix: string) => {
+		if (prefix.includes(".missing-session.fork-staging-")) return staging;
+		return mkdtempSync(prefix);
+	}) as typeof nodeFs.mkdtempSync);
+	let published = false;
+	try {
+		await expect(
+			forkEmbeddedSession({
+				file,
+				cwd,
+				directory: destination,
+				beforePublish: async () => {
+					published = true;
+				},
+			}),
+		).rejects.toThrow();
+	} finally {
+		swap.mockRestore();
+	}
+	expect(published).toBe(false);
+	expect(await fs.readdir(staging)).toEqual(["nested"]);
+	expect(await fs.readdir(cwd)).not.toContain("missing-session");
+});
 
 async function replaceWithSameBytes(target: string): Promise<string> {
 	const bytes = await Bun.file(target).text();

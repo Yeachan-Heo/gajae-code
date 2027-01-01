@@ -451,6 +451,28 @@ fn directed_frame_kind(json: &str) -> String {
 	kind.to_owned()
 }
 
+fn valid_parent_capability_verify_result(frame: &serde_json::Value) -> bool {
+	let Some(object) = frame.as_object() else {
+		return false;
+	};
+	if !["id", "nonce", "epoch"]
+		.iter()
+		.all(|key| frame.get(key).is_some_and(serde_json::Value::is_string))
+	{
+		return false;
+	}
+	if object.contains_key("error") {
+		return frame.get("error").and_then(serde_json::Value::as_str)
+			== Some("unsupported_project_plugin_policy")
+			&& frame.get("ok").and_then(serde_json::Value::as_bool) == Some(false)
+			&& !object.contains_key("context")
+			&& only_keys(frame, &["type", "id", "ok", "nonce", "epoch", "error"]);
+	}
+	only_keys(frame, &["type", "id", "ok", "nonce", "epoch", "context"])
+		&& frame.get("ok").is_some_and(serde_json::Value::is_boolean)
+		&& frame.get("context").is_none_or(valid_inherited_context)
+}
+
 /// Validate the host-to-client directed envelope before it enters a connection
 /// writer. The host can only direct typed v3 envelopes; raw WebSocket text is
 /// deliberately not an escape hatch around transport policy.
@@ -470,16 +492,7 @@ fn validate_directed_frame(json: String) -> Option<(String, RequiredCapabilities
 		{
 			return None;
 		},
-		Some("parent_capability_verify_result")
-			if (!only_keys(&frame, &["type", "id", "ok", "nonce", "epoch", "context"])
-				|| !["id", "nonce", "epoch"]
-					.iter()
-					.all(|key| frame.get(key).is_some_and(serde_json::Value::is_string))
-				|| !frame.get("ok").is_some_and(serde_json::Value::is_boolean)
-				|| frame
-					.get("context")
-					.is_some_and(|context| !valid_inherited_context(context))) =>
-		{
+		Some("parent_capability_verify_result") if !valid_parent_capability_verify_result(&frame) => {
 			return None;
 		},
 		_ => {},
@@ -2511,8 +2524,8 @@ async fn handle_conn(ws: ConnectionWebSocket, state: Arc<ServerState>, cancel: C
 		}
 		hello.capabilities.extend([
 			capabilities::PARENT_CAPABILITY_VERIFY_V1.to_owned(),
-			capabilities::INHERITED_CONTEXT_INSTALL_V1.to_owned(),
 			capabilities::INHERITED_CONTEXT_INSTALL_V2.to_owned(),
+			capabilities::INHERITED_PROJECT_PLUGIN_POLICY_V1.to_owned(),
 			capabilities::TURN_PROMPT_CORRELATION_V1.to_owned(),
 		]);
 	}
@@ -3182,10 +3195,34 @@ fn valid_tool_name(tool: &str) -> bool {
 			.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
 }
 
+fn valid_base64url_run(value: &serde_json::Value, min: usize, max: usize) -> bool {
+	value.as_str().is_some_and(|value| {
+		(min..=max).contains(&value.len())
+			&& value
+				.bytes()
+				.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+	})
+}
+
+fn valid_sealed_runtime_auth(value: &serde_json::Value) -> bool {
+	only_keys(value, &["algorithm", "iv", "tag", "ciphertext"])
+		&& value.get("algorithm").and_then(serde_json::Value::as_str) == Some("aes-256-gcm")
+		&& value
+			.get("iv")
+			.is_some_and(|iv| valid_base64url_run(iv, 16, 64))
+		&& value
+			.get("tag")
+			.is_some_and(|tag| valid_base64url_run(tag, 16, 64))
+		&& value
+			.get("ciphertext")
+			.is_some_and(|ciphertext| valid_base64url_run(ciphertext, 1, 65_536))
+}
+
 fn valid_inherited_context(value: &serde_json::Value) -> bool {
 	let Some(object) = value.as_object() else {
 		return false;
 	};
+	let auth = value.get("auth").and_then(serde_json::Value::as_str);
 	let shape_valid = match object.get("version").and_then(serde_json::Value::as_u64) {
 		Some(1) => only_keys(value, &[
 			"version",
@@ -3195,11 +3232,16 @@ fn valid_inherited_context(value: &serde_json::Value) -> bool {
 			"credentialRowId",
 			"enableMcpAutoload",
 			"requireProjectMcpOptIn",
+			"disableProjectPlugins",
 			"modelId",
 			"tools",
 			"mcpTools",
 			"readOnly",
 			"plan",
+			"runtimeAuth",
+			"clientOnlyCapabilities",
+			"rootSessionId",
+			"depth",
 		]),
 		Some(2) => {
 			only_keys(value, &[
@@ -3210,11 +3252,16 @@ fn valid_inherited_context(value: &serde_json::Value) -> bool {
 				"credentialRowId",
 				"enableMcpAutoload",
 				"requireProjectMcpOptIn",
+				"disableProjectPlugins",
 				"modelId",
 				"tools",
 				"mcpTools",
 				"readOnly",
 				"plan",
+				"runtimeAuth",
+				"clientOnlyCapabilities",
+				"rootSessionId",
+				"depth",
 				"processExecution",
 			]) && object
 				.get("processExecution")
@@ -3223,15 +3270,33 @@ fn valid_inherited_context(value: &serde_json::Value) -> bool {
 		_ => false,
 	};
 	shape_valid
-		&& value.get("auth").and_then(serde_json::Value::as_str) == Some("persisted")
+		&& matches!(auth, Some("persisted" | "runtime"))
+		&& match auth {
+			Some("persisted") => !object.contains_key("runtimeAuth"),
+			Some("runtime") => value
+				.get("runtimeAuth")
+				.is_some_and(valid_sealed_runtime_auth),
+			_ => false,
+		} && value
+		.get("requireProjectMcpOptIn")
+		.is_none_or(|value| value.as_bool() == Some(true))
+		&& value
+			.get("disableProjectPlugins")
+			.is_none_or(|value| value.as_bool() == Some(true))
 		&& value.get("authStore").is_some_and(hex_locator)
-		&& value
-			.get("credentialRowId")
-			.and_then(serde_json::Value::as_u64)
-			.is_some_and(|row| (1..=9_007_199_254_740_991).contains(&row))
-		&& value
-			.get("enableMcpAutoload")
-			.is_some_and(serde_json::Value::is_boolean)
+		&& match auth {
+			Some("persisted") => value
+				.get("credentialRowId")
+				.and_then(serde_json::Value::as_u64)
+				.is_some_and(|row| (1..=9_007_199_254_740_991).contains(&row)),
+			Some("runtime") => value.get("credentialRowId").is_none_or(|row| {
+				row.as_u64()
+					.is_some_and(|row| (1..=9_007_199_254_740_991).contains(&row))
+			}),
+			_ => false,
+		} && value
+		.get("enableMcpAutoload")
+		.is_some_and(serde_json::Value::is_boolean)
 		&& value
 			.get("agentDir")
 			.and_then(serde_json::Value::as_str)
@@ -3240,9 +3305,28 @@ fn valid_inherited_context(value: &serde_json::Value) -> bool {
 			.get("modelId")
 			.and_then(serde_json::Value::as_str)
 			.is_some_and(|s| !s.is_empty() && s.encode_utf16().count() <= 512)
+		&& value.get("rootSessionId").is_none_or(|id| {
+			id.as_str().is_some_and(|id| {
+				let len = id.encode_utf16().count();
+				(1..=256).contains(&len)
+			})
+		}) && value
+		.get("depth")
+		.is_none_or(|depth| depth.as_u64().is_some_and(|depth| depth <= 64))
 		&& value
-			.get("readOnly")
-			.is_some_and(serde_json::Value::is_boolean)
+			.get("clientOnlyCapabilities")
+			.is_none_or(|capabilities| {
+				capabilities.as_array().is_some_and(|capabilities| {
+					capabilities.len() <= 32
+						&& capabilities.iter().all(|capability| {
+							capability
+								.as_str()
+								.is_some_and(|capability| capability.encode_utf16().count() <= 128)
+						})
+				})
+			}) && value
+		.get("readOnly")
+		.is_some_and(serde_json::Value::is_boolean)
 		&& value.get("plan").is_some_and(serde_json::Value::is_boolean)
 		&& value
 			.get("tools")
@@ -3262,7 +3346,6 @@ fn valid_inherited_context(value: &serde_json::Value) -> bool {
 					.all(|(name, identity)| valid_tool_name(name) && hex_locator(identity))
 		})
 }
-
 fn valid_context_install(value: &serde_json::Value) -> bool {
 	let Some(binding) = value.get("binding") else {
 		return false;
@@ -4552,6 +4635,175 @@ mod tests {
 	}
 
 	#[test]
+	fn inherited_context_validators_accept_true_only_disable_project_plugins() {
+		for version in [1, 2] {
+			let mut frame = context_install_fixture();
+			frame["context"]["version"] = serde_json::json!(version);
+			if version == 1 {
+				frame["context"]
+					.as_object_mut()
+					.unwrap()
+					.remove("processExecution");
+			}
+			let result = |context: &serde_json::Value| {
+				serde_json::json!({
+					"type": "parent_capability_verify_result",
+					"id": "verify",
+					"ok": true,
+					"nonce": "nonce",
+					"epoch": "epoch",
+					"context": context,
+				})
+			};
+			let mut install = frame.clone();
+			install["context"]["disableProjectPlugins"] = serde_json::json!(true);
+			assert!(is_v3_frame(&install.to_string()), "version {version} install");
+			assert!(
+				validate_directed_frame(result(&install["context"]).to_string()).is_some(),
+				"version {version} verify"
+			);
+
+			let absent = &frame;
+			assert!(is_v3_frame(&absent.to_string()), "version {version} absent");
+			assert!(
+				validate_directed_frame(result(&absent["context"]).to_string()).is_some(),
+				"version {version} absent verify"
+			);
+
+			for invalid in [
+				serde_json::json!(false),
+				serde_json::json!("true"),
+				serde_json::json!(1),
+				serde_json::json!(null),
+				serde_json::json!([]),
+				serde_json::json!({}),
+			] {
+				let mut frame = frame.clone();
+				frame["context"]["disableProjectPlugins"] = invalid.clone();
+				assert!(
+					!is_v3_frame(&frame.to_string()),
+					"version {version} install accepted {invalid}"
+				);
+				assert!(
+					validate_directed_frame(result(&frame["context"]).to_string()).is_none(),
+					"version {version} verify accepted {invalid}"
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn inherited_context_install_accepts_hosted_lineage_and_runtime_auth() {
+		let mut persisted = context_install_fixture();
+		persisted["context"]["rootSessionId"] = serde_json::json!("parent-01234567890");
+		persisted["context"]["depth"] = serde_json::json!(2);
+		persisted["context"]["clientOnlyCapabilities"] =
+			serde_json::json!(["fs.readTextFile", "terminal"]);
+		assert!(is_v3_frame(&persisted.to_string()));
+
+		let mut runtime = context_install_fixture();
+		runtime["context"]["auth"] = serde_json::json!("runtime");
+		runtime["context"]["runtimeAuth"] = serde_json::json!({
+			"algorithm": "aes-256-gcm",
+			"iv": "a".repeat(16),
+			"tag": "b".repeat(16),
+			"ciphertext": "c".repeat(8),
+		});
+		runtime["context"]["rootSessionId"] = serde_json::json!("parent-01234567890");
+		runtime["context"]["depth"] = serde_json::json!(0);
+		runtime["context"]["clientOnlyCapabilities"] = serde_json::json!([]);
+		assert!(is_v3_frame(&runtime.to_string()));
+
+		let mut producer_runtime = runtime.clone();
+		producer_runtime["context"]
+			.as_object_mut()
+			.unwrap()
+			.remove("credentialRowId");
+		assert!(is_v3_frame(&producer_runtime.to_string()));
+		let producer_result = serde_json::json!({
+			"type": "parent_capability_verify_result",
+			"id": "verify",
+			"ok": true,
+			"nonce": "nonce",
+			"epoch": "epoch",
+			"context": producer_runtime["context"].clone(),
+		});
+		assert!(validate_directed_frame(producer_result.to_string()).is_some());
+
+		let mut persisted_without_row = context_install_fixture();
+		persisted_without_row["context"]
+			.as_object_mut()
+			.unwrap()
+			.remove("credentialRowId");
+		assert!(!is_v3_frame(&persisted_without_row.to_string()));
+		let result = serde_json::json!({
+			"type": "parent_capability_verify_result",
+			"id": "verify",
+			"ok": true,
+			"nonce": "nonce",
+			"epoch": "epoch",
+			"context": runtime["context"].clone(),
+		});
+		assert!(validate_directed_frame(result.to_string()).is_some());
+
+		let mut persisted_with_runtime_auth = context_install_fixture();
+		persisted_with_runtime_auth["context"]["runtimeAuth"] =
+			runtime["context"]["runtimeAuth"].clone();
+		assert!(!is_v3_frame(&persisted_with_runtime_auth.to_string()));
+
+		let mut large_runtime = context_install_fixture();
+		large_runtime["context"]["auth"] = serde_json::json!("runtime");
+		large_runtime["context"]["runtimeAuth"] = serde_json::json!({
+			"algorithm": "aes-256-gcm",
+			"iv": "a".repeat(16),
+			"tag": "b".repeat(16),
+			"ciphertext": "c".repeat(65_536),
+		});
+		assert!(is_v3_frame(&large_runtime.to_string()));
+		large_runtime["context"]["runtimeAuth"]["ciphertext"] = serde_json::json!("c".repeat(65_537));
+		assert!(!is_v3_frame(&large_runtime.to_string()));
+
+		for (key, invalid) in [
+			("/context/runtimeAuth", serde_json::json!(null)),
+			("/context/runtimeAuth", serde_json::json!({"algorithm": "aes-256-gcm"})),
+			(
+				"/context/runtimeAuth",
+				serde_json::json!({"algorithm": "aes-128-gcm", "iv": "a".repeat(16), "tag": "b".repeat(16), "ciphertext": "c".repeat(8)}),
+			),
+			(
+				"/context/runtimeAuth",
+				serde_json::json!({"algorithm": "aes-256-gcm", "iv": "a".repeat(15), "tag": "b".repeat(16), "ciphertext": "c".repeat(8)}),
+			),
+			(
+				"/context/runtimeAuth",
+				serde_json::json!({"algorithm": "aes-256-gcm", "iv": "a".repeat(16), "tag": "b".repeat(16), "ciphertext": "c".repeat(8), "extra": true}),
+			),
+			(
+				"/context/runtimeAuth",
+				serde_json::json!({"algorithm": "aes-256-gcm", "iv": "a".repeat(16), "tag": "b".repeat(16), "ciphertext": "bad+char"}),
+			),
+			("/context/rootSessionId", serde_json::json!("")),
+			("/context/rootSessionId", serde_json::json!("x".repeat(257))),
+			("/context/depth", serde_json::json!(-1)),
+			("/context/depth", serde_json::json!(65)),
+			("/context/clientOnlyCapabilities", serde_json::json!(null)),
+			("/context/clientOnlyCapabilities", serde_json::json!("terminal")),
+			("/context/clientOnlyCapabilities", serde_json::json!(["x".repeat(129)])),
+			("/context/clientOnlyCapabilities", serde_json::json!(vec!["x"; 33])),
+		] {
+			let mut frame = runtime.clone();
+			*frame.pointer_mut(key).unwrap() = invalid;
+			assert!(!is_v3_frame(&frame.to_string()), "invalid {key}");
+		}
+		let mut missing_runtime_auth = runtime;
+		missing_runtime_auth["context"]
+			.as_object_mut()
+			.unwrap()
+			.remove("runtimeAuth");
+		assert!(!is_v3_frame(&missing_runtime_auth.to_string()));
+	}
+
+	#[test]
 	fn transcript_tool_arguments_are_not_private_frames() {
 		let item = serde_json::json!({"role": "assistant", "content": [{
 			"type": "toolCall", "id": "call", "name": "example",
@@ -4568,6 +4820,31 @@ mod tests {
 		for frame in [response, event, replay] {
 			let json = frame.to_string();
 			assert_eq!(validate_directed_frame(json.clone()).unwrap().0, json);
+		}
+	}
+
+	#[test]
+	fn parent_capability_refusal_policy_error_is_directed() {
+		let refusal = serde_json::json!({
+			"type": "parent_capability_verify_result",
+			"id": "verify",
+			"ok": false,
+			"nonce": "",
+			"epoch": "",
+			"error": "unsupported_project_plugin_policy",
+		});
+		assert!(validate_directed_frame(refusal.to_string()).is_some());
+		for rejected in [
+			serde_json::json!({"type":"parent_capability_verify_result","id":"verify","ok":false,"nonce":"","epoch":"","error":"other"}),
+			serde_json::json!({"type":"parent_capability_verify_result","id":"verify","ok":false,"nonce":"","epoch":"","error":null}),
+			serde_json::json!({"type":"parent_capability_verify_result","id":"verify","ok":false,"nonce":"","epoch":"","error":7}),
+			serde_json::json!({"type":"parent_capability_verify_result","id":"verify","ok":true,"nonce":"","epoch":"","error":"unsupported_project_plugin_policy"}),
+			serde_json::json!({"type":"parent_capability_verify_result","id":"verify","nonce":"","epoch":"","error":"unsupported_project_plugin_policy"}),
+			serde_json::json!({"type":"parent_capability_verify_result","id":"verify","ok":false,"nonce":"","epoch":"","error":"unsupported_project_plugin_policy","context":context_install_fixture()["context"].clone()}),
+			serde_json::json!({"type":"parent_capability_verify_result","id":"verify","ok":false,"nonce":"","epoch":"","error":"unsupported_project_plugin_policy","context":null}),
+			serde_json::json!({"type":"parent_capability_verify_result","id":"verify","ok":false,"nonce":"","epoch":"","error":"unsupported_project_plugin_policy","extra":true}),
+		] {
+			assert!(validate_directed_frame(rejected.to_string()).is_none(), "accepted {rejected}");
 		}
 	}
 
@@ -4619,6 +4896,7 @@ mod tests {
 				cap == capabilities::PARENT_CAPABILITY_VERIFY_V1
 					|| cap == capabilities::INHERITED_CONTEXT_INSTALL_V1
 					|| cap == capabilities::INHERITED_CONTEXT_INSTALL_V2
+					|| cap == capabilities::INHERITED_PROJECT_PLUGIN_POLICY_V1
 					|| cap == capabilities::TURN_PROMPT_CORRELATION_V1
 			}));
 			for request in [
@@ -4677,7 +4955,7 @@ mod tests {
 				.any(|cap| cap == capabilities::PARENT_CAPABILITY_VERIFY_V1)
 		);
 		assert!(
-			hello
+			!hello
 				.capabilities
 				.contains(&capabilities::INHERITED_CONTEXT_INSTALL_V1.into())
 		);
@@ -4685,6 +4963,11 @@ mod tests {
 			hello
 				.capabilities
 				.contains(&capabilities::INHERITED_CONTEXT_INSTALL_V2.into())
+		);
+		assert!(
+			hello
+				.capabilities
+				.contains(&capabilities::INHERITED_PROJECT_PLUGIN_POLICY_V1.into())
 		);
 		let owner_id = hello.connection_id.unwrap();
 		let mut observer = connect(&handle, "secret").await;
@@ -4759,6 +5042,142 @@ mod tests {
 			.await
 			.unwrap();
 		assert!(matches!(next_server_msg(&mut late).await, ServerMessage::Pong(_)));
+		handle.stop();
+	}
+
+	#[tokio::test]
+	async fn inherited_project_plugin_policy_negotiates_only_with_live_frame_consumer() {
+		let handle = start(ServerConfig::new("s", "secret")).await.unwrap();
+		let mut updates = handle
+			.take_capability_receiver()
+			.expect("capability receiver");
+		let mut ws = connect(&handle, "secret").await;
+		let hello = next_server_hello(&mut ws).await;
+		assert!(
+			!hello
+				.capabilities
+				.iter()
+				.any(|cap| cap == capabilities::INHERITED_PROJECT_PLUGIN_POLICY_V1)
+		);
+		send_hello(&mut ws, vec![capabilities::INHERITED_PROJECT_PLUGIN_POLICY_V1.into()]).await;
+		let update = timeout(Duration::from_secs(2), updates.recv())
+			.await
+			.expect("timed out waiting for capability update")
+			.expect("capability receiver closed");
+		assert_eq!(update.capabilities, vec![capabilities::INHERITED_PROJECT_PLUGIN_POLICY_V1]);
+		handle.stop();
+
+		let handle = start(ServerConfig::new("s", "secret")).await.unwrap();
+		let _frames = handle.take_frame_receiver().expect("frame receiver");
+		let mut ws = connect(&handle, "secret").await;
+		let hello = next_server_hello(&mut ws).await;
+		assert!(
+			hello
+				.capabilities
+				.iter()
+				.any(|cap| cap == capabilities::INHERITED_PROJECT_PLUGIN_POLICY_V1)
+		);
+		handle.stop();
+	}
+
+	#[tokio::test]
+	async fn parent_verification_delivers_project_plugin_policy_and_rejects_malformed_values() {
+		let handle = start(ServerConfig::new("s", "secret")).await.unwrap();
+		let mut frames = handle.take_frame_receiver().expect("frame receiver");
+		let mut owner = connect(&handle, "secret").await;
+		let hello = next_server_hello(&mut owner).await;
+		assert!(
+			hello
+				.capabilities
+				.contains(&capabilities::INHERITED_PROJECT_PLUGIN_POLICY_V1.into())
+		);
+		assert!(
+			hello
+				.capabilities
+				.contains(&capabilities::PARENT_CAPABILITY_VERIFY_V1.into())
+		);
+		let owner_id = hello.connection_id.unwrap();
+		send_hello(&mut owner, vec![
+			capabilities::PARENT_CAPABILITY_VERIFY_V1.into(),
+			capabilities::INHERITED_CONTEXT_INSTALL_V2.into(),
+			capabilities::INHERITED_PROJECT_PLUGIN_POLICY_V1.into(),
+		])
+		.await;
+		let request = serde_json::json!({
+			"type": "parent_capability_verify",
+			"id": "verify-policy",
+			"nonce": "nonce",
+			"ownerSessionId": "parent-session",
+			"epoch": "epoch",
+			"capability": "capability",
+			"cwd": "/tmp",
+			"contextRequired": true,
+		});
+		owner
+			.send(Message::Text(request.to_string()))
+			.await
+			.unwrap();
+		let (source, raw) = timeout(Duration::from_secs(2), frames.recv())
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(source, owner_id);
+		assert_eq!(serde_json::from_str::<serde_json::Value>(&raw).unwrap(), request);
+		for version in [1, 2] {
+			let mut context = context_install_fixture()["context"].clone();
+			context["version"] = serde_json::json!(version);
+			if version == 1 {
+				context.as_object_mut().unwrap().remove("processExecution");
+			}
+			context["disableProjectPlugins"] = serde_json::json!(true);
+			let result = serde_json::json!({
+				"type": "parent_capability_verify_result",
+				"id": "verify-policy",
+				"ok": true,
+				"nonce": "nonce",
+				"epoch": "epoch",
+				"context": context,
+			});
+			handle
+				.send_to(&owner_id, result.to_string())
+				.expect("policy result delivered");
+			let Message::Text(raw) = timeout(Duration::from_secs(2), owner.next())
+				.await
+				.unwrap()
+				.unwrap()
+				.unwrap()
+			else {
+				panic!("expected text")
+			};
+			assert_eq!(serde_json::from_str::<serde_json::Value>(&raw).unwrap(), result);
+		}
+		for malformed in [
+			serde_json::json!(false),
+			serde_json::json!("true"),
+			serde_json::json!(1),
+			serde_json::json!(null),
+		] {
+			let mut context = context_install_fixture()["context"].clone();
+			context["disableProjectPlugins"] = malformed.clone();
+			let result = serde_json::json!({
+				"type": "parent_capability_verify_result",
+				"id": "verify-policy",
+				"ok": true,
+				"nonce": "nonce",
+				"epoch": "epoch",
+				"context": context,
+			});
+			let rejected = handle.send_to(&owner_id, result.to_string()).unwrap_err();
+			assert_eq!(rejected.kind, DirectedDeliveryErrorKind::InvalidFrame, "{malformed}");
+		}
+		owner
+			.send(Message::Text(r#"{"type":"ping","nonce":"barrier"}"#.into()))
+			.await
+			.unwrap();
+		assert!(matches!(
+			next_server_msg(&mut owner).await,
+			ServerMessage::Pong(Pong { nonce }) if nonce == "barrier"
+		));
 		handle.stop();
 	}
 

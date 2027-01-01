@@ -28,7 +28,6 @@ import {
 	type KnownProvider,
 	type Message,
 	type Model,
-	modelSupportsCodexVideoFrames,
 	modelSupportsVideoAttachments,
 	type ProviderSessionState,
 	type ResolvedApiKey,
@@ -38,8 +37,8 @@ import {
 	type ToolResultMessage,
 	type VideoReferenceContent,
 } from "@gajae-code/ai/core";
-import { CodexVideoReplayWindow } from "@gajae-code/ai/utils/codex-video";
 import { submittedVideoIds } from "@gajae-code/ai/utils/openai-responses-video";
+import { SampledVideoReplayWindow } from "@gajae-code/ai/utils/sampled-video";
 import { registerFinalizedModelClone } from "@gajae-code/ai/utils/trusted-model-clone";
 import type { Component } from "@gajae-code/tui";
 import {
@@ -151,6 +150,7 @@ import { ExtensionRuntime } from "../extensibility/extensions/loader";
 import { type ConstrainedPluginHook, loadConstrainedPluginHooks } from "../extensibility/gjc-plugins/constrained-hooks";
 import { resolveCurrentPhaseForParent } from "../extensibility/gjc-plugins/injection";
 import { currentActivationFingerprint } from "../extensibility/gjc-plugins/lifecycle";
+import { projectPluginsDisabled } from "../extensibility/gjc-plugins/registry";
 import {
 	buildPluginMcpConfigs,
 	type GjcPluginMcpServerProvenance,
@@ -171,6 +171,7 @@ import { loadSkills, type Skill, type SkillWarning, setActiveSkills } from "../e
 import type { FileSlashCommand } from "../extensibility/slash-commands";
 import { resolvePath } from "../extensibility/utils";
 import { auditSdkHosts } from "../fresh-audit/seed-transition";
+import { registerHumanGoalStopAbortHost } from "../gjc-runtime/ultragoal-human-stop-service";
 import type { HindsightSessionState } from "../hindsight/state";
 import { normalizePluginHook } from "../hooks/normalize";
 import { initializeLocalRoot, LocalProtocolHandler, type LocalProtocolOptions } from "../internal-urls";
@@ -204,6 +205,7 @@ import { createMCPFormInputHandler } from "../runtime-mcp/elicitation";
 import { type MCPLoadResult, omitUnapprovedProjectStdio } from "../runtime-mcp/manager";
 import { omitPluginMcpNameShadows, retainPluginMcpMandatoryNames } from "../runtime-mcp/plugin-mcp-name-filter";
 import { isIssuedSessionMcpControlGrant, type SessionMcpControlGrant } from "../runtime-mcp/session-controls-grant";
+import { resolveNativeProjectMcpAutoload } from "../runtime-mcp/startup-policy";
 import type { MCPServerConfig } from "../runtime-mcp/types";
 import {
 	getNotificationConfig,
@@ -243,7 +245,11 @@ import {
 } from "../session/discover-auth-storage";
 import { sessionClaimSetOf } from "../session/internal/session-claim-set";
 import { type CustomMessage, convertToLlm, wrapUntrustedContent } from "../session/messages";
-import { isInteractiveParent, primaryControlSurfaceFor } from "../session/primary-control-surface";
+import {
+	isInteractiveParent,
+	primaryControlSurfaceFor,
+	trustedParentSurfaceFor,
+} from "../session/primary-control-surface";
 import {
 	captureProviderSendCredentialSnapshot,
 	composeProviderDispatchCallbacks,
@@ -322,12 +328,16 @@ import { createParentCapabilityGrant, type ParentCapabilityGrant } from "./broke
 import { spawnSubstrateAvailability } from "./broker/spawn-substrate";
 import {
 	credentialStoreFingerprint,
-	filterInheritedContextTools,
+	hostedChildToolAllowlist,
+	INHERITED_CONTEXT_DENIED_TOOLS,
 	type InheritedContextGate,
+	type InheritedRuntimeAuth,
 	inheritedContextProcessExecution,
+	sealRuntimeAuth,
 } from "./inherited-context";
 import { JobObservation, JobObservationError } from "./job-observation";
 import { createSessionLifecycleService } from "./lifecycle/client";
+import { getSecureLocalAuthority } from "./secure-local-authority";
 import {
 	isStableSessionApiKeyCredentialType,
 	lookupSessionApiKey,
@@ -604,6 +614,17 @@ function resolveAgentRosterLabel(label: string | undefined, agentId: string, dis
 		sanitizeRosterLabel(displayName)
 	);
 }
+/**
+ * Wrap a per-call Cursor search tool with the same output-meta postprocessor
+ * used for registered tools, preserving its per-call SearchTool options.
+ */
+export function wrapCursorPerCallSearchTool(search: AgentTool, extensionRunner?: ExtensionRunner): AgentTool {
+	const wrapped = wrapToolWithMetaNotice(search);
+	return extensionRunner
+		? (new ExtensionToolWrapper(wrapped as unknown as AgentTool, extensionRunner) as AgentTool)
+		: (wrapped as unknown as AgentTool);
+}
+
 // Types
 export interface CreateAgentSessionOptions {
 	/** Trusted per-invocation consent for saved children of an in-memory parent. Default: false.
@@ -1751,35 +1772,6 @@ function modelMatchesSavedSelector(
 	);
 }
 
-/** User/global `mcp.enableProjectConfig` only. A project file cannot set it.
- *  Unset keeps non-stdio project MCP and does not approve a project stdio spawn.
- *  A confined session gets neither: a project file is repository content, not an
- *  operator grant. Its callers also pass `confined: true` to `loadAllMCPConfigs`, which
- *  skips the user's own MCP file too, since no native file is a grant named for this
- *  launch and either server would run, and its tools be called, outside the sandbox.
- *  With no global value, a host can require opt-in for non-stdio transports too.
- *  A requiring host that is not opted in excludes the project scope strictly:
- *  project registrations cannot shadow user ones and project `disabledServers`
- *  is ignored.
- */
-function nativeProjectMcpAutoload(
-	settings: Settings,
-	confined: boolean,
-	requireOptIn = false,
-): {
-	enableProjectConfig: boolean;
-	excludeProjectScope: boolean;
-	allowProjectStdio: boolean;
-} {
-	if (confined) return { enableProjectConfig: false, excludeProjectScope: true, allowProjectStdio: false };
-	const configured = settings.getGlobal("mcp.enableProjectConfig");
-	if (configured === true) return { enableProjectConfig: true, excludeProjectScope: false, allowProjectStdio: true };
-	if (requireOptIn) return { enableProjectConfig: false, excludeProjectScope: true, allowProjectStdio: false };
-	if (configured === false)
-		return { enableProjectConfig: false, excludeProjectScope: false, allowProjectStdio: false };
-	return { enableProjectConfig: true, excludeProjectScope: false, allowProjectStdio: false };
-}
-
 function allowedModelChainRegistry(modelRegistry: ModelRegistry, allowedModels: Model<Api>[]): ChainResolutionRegistry {
 	return {
 		getAvailable: () => allowedModels,
@@ -1821,6 +1813,22 @@ export class ModelSettingsLockedError extends Error {
 		}
 		return new ModelSettingsLockedError("Model settings are being saved; try again in a moment.", true);
 	}
+}
+
+/** Replace blocked images and strip video replay metadata from a tool result before provider serialization. */
+export function stripBlockedToolResultMedia(message: ToolResultMessage): ToolResultMessage {
+	if (!message.providerMetadata && !message.content.some(item => item.type === "image")) return message;
+	const content: ToolResultMessage["content"] = [];
+	for (const item of message.content) {
+		if (item.type !== "image") {
+			content.push(item);
+			continue;
+		}
+		const previous = content.at(-1);
+		if (previous?.type === "text" && previous.text === "Image reading is disabled.") continue;
+		content.push({ type: "text", text: "Image reading is disabled." });
+	}
+	return { ...message, content, providerMetadata: undefined };
 }
 
 export async function createAgentSession(options: CreateAgentSessionOptions = {}): Promise<CreateAgentSessionResult> {
@@ -1867,6 +1875,7 @@ async function createRegisteredSession(
 	const { mcpManager: suppliedMcpManager, inheritedMcpManager: parentMcpManager } = options;
 	const requireProjectMcpOptIn =
 		options.requireProjectMcpOptIn === true || options.inheritedContext?.requireProjectMcpOptIn === true;
+	const disableProjectPlugins = projectPluginsDisabled() || options.inheritedContext?.disableProjectPlugins === true;
 	// The later parent challenge must report the policy used at discovery, not mutable caller options.
 	const enableMcpAutoload =
 		options.enableMcpAutoload !== false && options.inheritedContext?.enableMcpAutoload !== false;
@@ -2011,7 +2020,9 @@ async function createRegisteredSession(
 						discoverAuthStorage(
 							agentDir,
 							startupAuthConfig,
-							options.inheritedContext && inheritedModel
+							options.inheritedContext &&
+								inheritedModel &&
+								options.inheritedContext.credentialRowId !== undefined
 								? {
 										provider: inheritedModel.provider,
 										credentialRowId: options.inheritedContext.credentialRowId,
@@ -2139,7 +2150,7 @@ async function createRegisteredSession(
 		// A snapshot of connected servers cannot cover a late registration or a child catalog update.
 		if (
 			requireProjectMcpOptIn &&
-			nativeProjectMcpAutoload(settings, suppliedSessionManager?.isFilesystemConfined() === true, true)
+			resolveNativeProjectMcpAutoload(settings, suppliedSessionManager?.isFilesystemConfined() === true, true)
 				.excludeProjectScope &&
 			[suppliedMcpManager, parentMcpManager].some(manager => manager && !manager.excludesProjectScope())
 		) {
@@ -2427,6 +2438,7 @@ async function createRegisteredSession(
 		// Project plugins run with the language server's authority, outside the shell sandbox.
 		const enableLsp = !sessionManager.isFilesystemConfined() && (options.enableLsp ?? true);
 		const includeProjectPlugins = !sessionManager.isFilesystemConfined();
+		const includeProjectPluginScope = includeProjectPlugins && !disableProjectPlugins;
 		// A confined session loads no GJC plugin bundle at all (tools, hooks, system
 		// appendices, MCP servers), project or user scope: the user's own install is
 		// an operator grant that still runs outside the sandbox with the operator's
@@ -3788,10 +3800,12 @@ async function createRegisteredSession(
 			const nextCustomTools: CustomTool[] = [];
 			if (loadInstalledPlugins) {
 				try {
-					const declarations = await getGjcPluginToolDeclarations(to, { includeProject: includeProjectPlugins });
+					const declarations = await getGjcPluginToolDeclarations(to, {
+						includeProject: includeProjectPluginScope,
+					});
 					const pluginToolResult = await loadAlwaysOnPluginTools({
 						cwd: to,
-						includeProject: includeProjectPlugins,
+						includeProject: includeProjectPluginScope,
 						// A captured name is free only while the outgoing cwd still owns its registry entry:
 						// its MCP tool or the exact plugin object. Any other owner keeps the name reserved.
 						reservedToolNames: session.getAllToolNames().filter(name => {
@@ -3822,7 +3836,7 @@ async function createRegisteredSession(
 				publishOwnedMcpTools = false;
 				let nextManager: MCPManager | undefined;
 				const confinedMcp = session.sessionManager.isFilesystemConfined();
-				const projectMcp = nativeProjectMcpAutoload(settings, confinedMcp, requireProjectMcpOptIn);
+				const projectMcp = resolveNativeProjectMcpAutoload(settings, confinedMcp, requireProjectMcpOptIn);
 				try {
 					// `--no-mcp` covers the whole session: a rescope must not autoload the
 					// target's conventional configs after startup skipped them.
@@ -3842,7 +3856,7 @@ async function createRegisteredSession(
 					const { configs: pluginConfigs } = loadInstalledPlugins
 						? await buildPluginMcpConfigs({
 								cwd: to,
-								includeProject: includeProjectPlugins,
+								includeProject: includeProjectPluginScope,
 								excludeProjectScope: !projectMcp.enableProjectConfig || projectMcp.excludeProjectScope,
 							})
 						: { configs: {} };
@@ -4042,11 +4056,11 @@ async function createRegisteredSession(
 			compactedEntries().flatMap(entry => (entry.type === "message" ? attachedVideos(entry.message) : []));
 
 		// Restore only missing compacted videos, newest-first and within the same replay window
-		// as Codex preview projection. Retained IDs are skipped before any external blob load;
+		// as sampled preview projection. Retained IDs are skipped before any external blob load;
 		// older previews outside the window keep video_id text so video_read can still resolve them.
-		const CODEX_COMPACTED_PREVIEW_OMITTED =
+		const SAMPLED_COMPACTED_PREVIEW_OMITTED =
 			"Preview omitted from the replay window. Request a short interval with video_read.";
-		const missingCompactedVideos = (retained: Set<string>, replay: CodexVideoReplayWindow | undefined) => {
+		const missingCompactedVideos = (retained: Set<string>, replay: SampledVideoReplayWindow | undefined) => {
 			const missing: VideoReferenceContent[] = [];
 			const entries = compactedEntries();
 			if (replay) entries.reverse();
@@ -4076,7 +4090,7 @@ async function createRegisteredSession(
 							continue;
 						}
 					}
-					missing.push({ ...ref, codexPreview: CODEX_COMPACTED_PREVIEW_OMITTED });
+					missing.push({ ...ref, codexPreview: SAMPLED_COMPACTED_PREVIEW_OMITTED });
 				}
 			}
 			return missing;
@@ -4424,6 +4438,7 @@ async function createRegisteredSession(
 					}
 				: {}),
 			getSessionFile: () => sessionManager.getSessionFile() ?? null,
+			getHostSessionStorage: () => sessionManager.getHostSessionStorage(),
 			getSessionAgentDir: () => session?.getSessionAgentDir() ?? options.agentDir ?? settings.getAgentDir(),
 			getEvalKernelOwnerId: () => evalKernelOwnerId,
 			assertEvalExecutionAllowed: () => {
@@ -4496,7 +4511,7 @@ async function createRegisteredSession(
 			discoverableToolAllowedNames: options.discoverableToolAllowedNames,
 			canReadAudio: () => session?.canReadAudio() === true,
 			canReadVideo: () => session?.canReadVideo() === true,
-			useCodexVideoFrames: () => modelSupportsCodexVideoFrames(session?.model),
+			useSampledVideoFrames: () => session?.usesSampledVideoFrames?.() === true,
 			getVideoMessages: () => {
 				if (
 					!modelSupportsVideoAttachments(session?.model) ||
@@ -4714,7 +4729,7 @@ async function createRegisteredSession(
 		// tool activation so an entry cannot be live on both paths.
 		const gjcToolDeclarations = trustedPromptOnly
 			? undefined
-			: await getGjcPluginToolDeclarations(cwd, { includeProject: includeProjectPlugins });
+			: await getGjcPluginToolDeclarations(cwd, { includeProject: includeProjectPluginScope });
 
 		const gjcSubskillToolContext = options.gjcSubskillToolContext;
 		if (gjcSubskillToolContext?.parent.trim() && gjcSubskillToolContext.phase.trim()) {
@@ -4724,7 +4739,7 @@ async function createRegisteredSession(
 				parent: gjcSubskillToolContext.parent,
 				phase: gjcSubskillToolContext.phase,
 				reservedToolNames: getReservedSubskillToolNames(),
-				includeProject: includeProjectPlugins,
+				includeProject: includeProjectPluginScope,
 			});
 			if (pluginTools.length > 0) {
 				customTools.push(...pluginTools);
@@ -4742,7 +4757,7 @@ async function createRegisteredSession(
 					parent: skill.name,
 					phase,
 					reservedToolNames: getReservedSubskillToolNames(),
-					includeProject: includeProjectPlugins,
+					includeProject: includeProjectPluginScope,
 				});
 				if (pluginTools.length > 0) {
 					customTools.push(...pluginTools);
@@ -4759,7 +4774,7 @@ async function createRegisteredSession(
 		if (!trustedPromptOnly) {
 			try {
 				gjcActivationGeneration = gjcActivationGenerationFor(
-					await currentActivationFingerprint({ cwd, includeProject: includeProjectPlugins }),
+					await currentActivationFingerprint({ cwd, includeProject: includeProjectPluginScope }),
 				);
 			} catch (error) {
 				// Without a readable activation generation no snapshot can be proven
@@ -4780,7 +4795,7 @@ async function createRegisteredSession(
 					cwd,
 					reservedToolNames: [...getReservedSubskillToolNames(), ...customTools.map(tool => tool.name)],
 					declarations: gjcToolDeclarations,
-					includeProject: includeProjectPlugins,
+					includeProject: includeProjectPluginScope,
 				});
 				if (pluginToolResult.tools.length > 0) {
 					customTools.push(...pluginToolResult.tools);
@@ -4995,7 +5010,7 @@ async function createRegisteredSession(
 		};
 		// Deferred discovery and the manager enforcing it must use the same consent snapshot.
 		const confinedMcp = sessionManager.isFilesystemConfined();
-		const projectMcp = nativeProjectMcpAutoload(settings, confinedMcp, requireProjectMcpOptIn);
+		const projectMcp = resolveNativeProjectMcpAutoload(settings, confinedMcp, requireProjectMcpOptIn);
 		const discoverHostedChildMcp = async (gate: InheritedContextGate) => {
 			const identities = gate.authorizedMcpToolIdentities();
 			if (!identities) throw new Error("Inherited MCP authority is not installed.");
@@ -5031,7 +5046,7 @@ async function createRegisteredSession(
 				const pluginResult = loadInstalledPlugins
 					? await buildPluginMcpConfigs({
 							cwd,
-							includeProject: includeProjectPlugins,
+							includeProject: includeProjectPluginScope,
 							excludeProjectScope: !projectMcp.enableProjectConfig || projectMcp.excludeProjectScope,
 						})
 					: { configs: {}, quarantine: [], serverProvenance: new Map() };
@@ -5251,7 +5266,7 @@ async function createRegisteredSession(
 				} = loadInstalledPlugins
 					? await buildPluginMcpConfigs({
 							cwd,
-							includeProject: includeProjectPlugins,
+							includeProject: includeProjectPluginScope,
 							excludeProjectScope: !projectMcp.enableProjectConfig || projectMcp.excludeProjectScope,
 						})
 					: { configs: {}, quarantine: [], serverProvenance: new Map() };
@@ -5470,7 +5485,7 @@ async function createRegisteredSession(
 				const pluginHookResult = await loadConstrainedPluginHooks({
 					cwd,
 					activationGeneration: gjcActivationGeneration,
-					includeProject: includeProjectPlugins,
+					includeProject: includeProjectPluginScope,
 				});
 				if (pluginHookResult.hooks.length > 0) {
 					inlineExtensions.push(createPluginHooksExtension(pluginHookResult.hooks));
@@ -5559,6 +5574,40 @@ async function createRegisteredSession(
 				throw new Error("Inherited persisted credential authority is unavailable.");
 			options.inheritedContext.bindCredentialStore(activeCredentialStoreIdentity);
 		}
+		const parentSurface = trustedParentSurfaceFor(options);
+		// A resumed hosted child is a lifecycle ACP host without its inherited
+		// context. Its durable spawn provenance proves it is not a fresh root;
+		// never enroll it at depth 0 without re-established lineage.
+		const resumedHostedChild = parentSurface === "acp" && sessionManager.getHeader()?.spawnProvenance !== undefined;
+		const runtimeAuthForParent = (): InheritedRuntimeAuth | undefined => {
+			const currentModel = session?.model ?? model;
+			if (!currentModel) return undefined;
+			const handoff = authStorage.exportRuntimeCredentialHandoff(currentModel.provider, credentialSessionId);
+			if (handoff) return handoff as InheritedRuntimeAuth;
+			if (options.credentialSelector) {
+				return {
+					kind: "credential_selector",
+					provider: options.credentialSelector.provider ?? currentModel.provider,
+					selector: options.credentialSelector.selector,
+				};
+			}
+			if (options.preferredCredentialSelector) {
+				return {
+					kind: "preferred_credential_selector",
+					provider: options.preferredCredentialSelector.provider ?? currentModel.provider,
+					selector: options.preferredCredentialSelector.selector,
+				};
+			}
+			return undefined;
+		};
+		const assertTransferableRuntimeAuth = (runtimeAuth: InheritedRuntimeAuth): void => {
+			if (runtimeAuth.kind === "api_key") return;
+			authStorage.assertTransferableRuntimeCredentialSelector(
+				runtimeAuth.provider,
+				runtimeAuth.selector as AuthCredentialSelector,
+				modelRegistry.getAuthStorageOwner(),
+			);
+		};
 		const createParentGrant = async (cwdRoot: string): Promise<ParentCapabilityGrant> => {
 			const expectedSessionFile = sessionManager.getSessionFile();
 			return await createParentCapabilityGrant(
@@ -5570,34 +5619,55 @@ async function createRegisteredSession(
 					!session.isDisposed &&
 					sessionManager.getSessionId() === parentSessionId &&
 					sessionManager.getSessionFile() === expectedSessionFile,
-				() => {
+				async () => {
+					const currentModel = session?.model;
 					if (
 						// Root CLI discovers persisted auth before calling the SDK. Other
 						// injected registries do not establish credential-store provenance.
 						(hasInjectedAuth && options.modelRegistryStartupMutation?.owner !== "cli-root") ||
-						session.clientBridge ||
-						session.getSdkPermissionProvider() ||
-						options.credentialSelector ||
-						options.preferredCredentialSelector ||
 						options.customTools?.length ||
 						options.hookPaths?.length ||
-						!isInteractiveParent(options) ||
-						!session.model ||
+						!parentSurface ||
+						!currentModel ||
 						!session.credentialStoreIdentity
 					)
-						throw new Error("Hosted children require persisted authentication and transferable tools.");
-					const credentialRowId = modelRegistry.getTransferableCredentialRowId(
-						session.model,
-						session.credentialSessionId,
-					);
-					if (credentialRowId === undefined)
+						throw new Error("Hosted children require trusted parent enrollment and transferable tools.");
+					const runtimeAuth = runtimeAuthForParent();
+					if (runtimeAuth) {
+						assertTransferableRuntimeAuth(runtimeAuth);
+					}
+					const credentialRowId = runtimeAuth
+						? undefined
+						: modelRegistry.getTransferableCredentialRowId(currentModel, session.credentialSessionId);
+					if (!runtimeAuth && credentialRowId === undefined)
 						throw new Error("Hosted children require a bound persisted credential row.");
 					const parentToolNames = session.getActiveToolNames();
-					const activeToolNames = filterInheritedContextTools(
-						parentToolNames.filter(
-							name => name !== "subsession" && (name !== "goal" || !options.goalToolAllowedOps),
-						),
-					);
+					const inheritedLineage = options.inheritedContext?.context;
+					const clientOnlyCapabilities = [
+						...new Set([
+							...(inheritedLineage?.clientOnlyCapabilities ?? []),
+							...(session.clientBridge?.capabilities.readTextFile ? ["fs.readTextFile"] : []),
+							...(session.clientBridge?.capabilities.writeTextFile ? ["fs.writeTextFile"] : []),
+							...(session.clientBridge?.capabilities.terminal ? ["terminal"] : []),
+							...(session.getSdkPermissionProvider() || session.clientBridge?.capabilities.requestPermission
+								? ["permission"]
+								: []),
+						]),
+					];
+					const sealedRuntimeAuth = runtimeAuth
+						? sealRuntimeAuth(await getSecureLocalAuthority(agentDir), runtimeAuth)
+						: undefined;
+					if (parentSurface === "hosted" && (!inheritedLineage || !options.inheritedContext?.installed))
+						throw new Error("Hosted child lineage is unavailable before parent enrollment.");
+					const inheritedToolNames = new Set(inheritedLineage?.tools ?? []);
+					const rootSessionId = inheritedLineage?.rootSessionId ?? parentSessionId;
+					const depth = inheritedLineage?.depth ?? 0;
+					const activeToolNames = hostedChildToolAllowlist(
+						parentToolNames.filter(name => name === "subsession" || !INHERITED_CONTEXT_DENIED_TOOLS.has(name)),
+						depth + 1,
+						Boolean(options.goalToolAllowedOps),
+						clientOnlyCapabilities,
+					).filter(name => parentSurface !== "hosted" || inheritedToolNames.has(name));
 					const mcpToolEntries: Array<[string, string]> = [];
 					for (const name of activeToolNames) {
 						const tool = session.getToolByName(name);
@@ -5612,13 +5682,18 @@ async function createRegisteredSession(
 					}
 					return {
 						version: 2,
+						rootSessionId,
+						depth,
 						agentDir,
-						auth: "persisted",
+						auth: runtimeAuth ? "runtime" : "persisted",
 						authStore: credentialStoreFingerprint(session.credentialStoreIdentity),
-						credentialRowId,
+						...(credentialRowId === undefined ? {} : { credentialRowId }),
 						enableMcpAutoload,
 						...(requireProjectMcpOptIn ? { requireProjectMcpOptIn: true as const } : {}),
-						modelId: `${session.model.provider}/${session.model.id}`,
+						...(disableProjectPlugins || projectPluginsDisabled()
+							? { disableProjectPlugins: true as const }
+							: {}),
+						modelId: `${currentModel.provider}/${currentModel.id}`,
 						tools: activeToolNames,
 						mcpTools: Object.fromEntries(mcpToolEntries),
 						readOnly: Boolean(
@@ -5627,6 +5702,8 @@ async function createRegisteredSession(
 								session.sdkPermissionMode !== "allow",
 						),
 						plan: session.getPlanModeState()?.enabled === true,
+						...(sealedRuntimeAuth ? { runtimeAuth: sealedRuntimeAuth } : {}),
+						...(clientOnlyCapabilities.length > 0 ? { clientOnlyCapabilities } : {}),
 						processExecution: inheritedContextProcessExecution(parentToolNames),
 					};
 				},
@@ -5635,15 +5712,12 @@ async function createRegisteredSession(
 		if (
 			isTopLevelSdkSession &&
 			sdkHostEligible &&
-			isInteractiveParent(options) &&
-			options.hasUI &&
-			!notificationsExtensionEligible &&
+			parentSurface !== undefined &&
+			(parentSurface !== "cli" || (isInteractiveParent(options) && options.hasUI)) &&
 			(parentSessionFile || allowPersistedChildren) &&
 			(!options.toolNames || options.toolNames.some(name => name.toLowerCase() === "subsession")) &&
 			startupAuthConfig?.credentialStoreIdentity &&
 			model &&
-			!options.credentialSelector &&
-			!options.preferredCredentialSelector &&
 			!options.customTools?.length &&
 			!options.hookPaths?.length &&
 			!options.additionalExtensionPaths?.length &&
@@ -5651,17 +5725,25 @@ async function createRegisteredSession(
 			asyncJobManagerOwned &&
 			asyncJobManager &&
 			!masterModeContext &&
-			!lifecycleStartupCapability &&
+			(parentSurface === "acp" || parentSurface === "hosted" || !lifecycleStartupCapability) &&
 			!options.ephemeral &&
-			!options.inheritedContext &&
+			(parentSurface === "hosted" || !options.inheritedContext) &&
+			!resumedHostedChild &&
 			spawnSubstrateAvailability().ok
 		) {
 			parentCapabilityGrant = await createParentGrant(cwd);
 			// Only the SDK WebSocket host currently supports the private handshake.
 			// Check credentials before advertising, then again at Broker challenge.
 			try {
-				if (modelRegistry.getTransferableCredentialRowId(model, credentialSessionId) === undefined)
-					throw new Error("Hosted children require a bound persisted credential row.");
+				// A hosted child receives sealed runtime credentials only when its
+				// authenticated inherited context is installed after construction. The
+				// Broker challenge re-runs this credential check once that install exists.
+				if (parentSurface !== "hosted") {
+					const runtimeAuth = runtimeAuthForParent();
+					if (runtimeAuth) assertTransferableRuntimeAuth(runtimeAuth);
+					else if (modelRegistry.getTransferableCredentialRowId(model, credentialSessionId) === undefined)
+						throw new Error("Hosted children require a bound persisted credential row.");
+				}
 			} catch {
 				parentCapabilityGrant.revoke();
 				parentCapabilityGrant = undefined;
@@ -5749,6 +5831,10 @@ async function createRegisteredSession(
 							// INTERNAL terminal-abort seams, threaded directly from the
 							// owning session (NOT on the public extension context).
 							terminalAbortSeams: {
+								registerHumanGoalStopAbort: abort => {
+									if (!session) throw new Error("Human stop session is not initialized.");
+									registerHumanGoalStopAbortHost(session, abort);
+								},
 								getTerminalRunOwnerForEvent: event => {
 									if (!session) throw new Error("Terminal owner session is not initialized.");
 									return session.getTerminalRunOwnerForEvent(event);
@@ -5760,6 +5846,10 @@ async function createRegisteredSession(
 								getTerminalTurnEpoch: () => {
 									if (!session) throw new Error("Terminal abort session is not initialized.");
 									return session.getTerminalTurnEpoch();
+								},
+								getActiveSdkRunToken: () => {
+									if (!session) throw new Error("Terminal abort session is not initialized.");
+									return session.activeSdkRunToken;
 								},
 								cancelPendingPreflightForTerminalAbort: () => {
 									if (!session) throw new Error("Terminal abort session is not initialized.");
@@ -5843,6 +5933,10 @@ async function createRegisteredSession(
 							// INTERNAL terminal-abort seams, threaded directly from the
 							// owning session (NOT on the public extension context).
 							terminalAbortSeams: {
+								registerHumanGoalStopAbort: abort => {
+									if (!session) throw new Error("Human stop session is not initialized.");
+									registerHumanGoalStopAbortHost(session, abort);
+								},
 								getReconciliationStore: () => {
 									const sessionId = sessionManager.getSessionId();
 									const sessionFile = sessionManager.getSessionFile();
@@ -5871,6 +5965,10 @@ async function createRegisteredSession(
 								getTerminalTurnEpoch: () => {
 									if (!session) throw new Error("Terminal abort session is not initialized.");
 									return session.getTerminalTurnEpoch();
+								},
+								getActiveSdkRunToken: () => {
+									if (!session) throw new Error("Terminal abort session is not initialized.");
+									return session.activeSdkRunToken;
 								},
 								getActivePromptHandle: () => {
 									if (!session) throw new Error("Terminal abort session is not initialized.");
@@ -5968,7 +6066,7 @@ async function createRegisteredSession(
 							cwd,
 							eventBus,
 							settings.get("disabledExtensions"),
-							{ agentDir, profileAuthority, settings, includeProject: includeProjectPlugins },
+							{ agentDir, profileAuthority, settings, includeProject: includeProjectPluginScope },
 						);
 			} catch (error) {
 				logger.warn(
@@ -6748,15 +6846,16 @@ async function createRegisteredSession(
 					getEditReplaceTool: () => cursorReplaceEditTool,
 					createSearchTool: options => {
 						if (!toolRegistry.has("search")) return undefined;
-						const search = new SearchTool(toolSession, options);
-						return extensionRunner
-							? (new ExtensionToolWrapper(search as unknown as AgentTool, extensionRunner) as AgentTool)
-							: (search as unknown as AgentTool);
+						return wrapCursorPerCallSearchTool(
+							new SearchTool(toolSession, options) as unknown as AgentTool,
+							extensionRunner,
+						);
 					},
 					getToolContext: () => toolContextStore.getContext(),
 					emitEvent: event => cursorEventEmitter?.(event),
 					createEventEmitter: () => agent.createExternalEventEmitterForCurrentRun(),
 					filesystemRoot: () => (sessionManager.isFilesystemConfined() ? sessionManager.getCwd() : undefined),
+					imagesBlocked: () => settings.get("images.blockImages") === true,
 				});
 			}
 			return cursorExecHandlersInstance;
@@ -6869,7 +6968,7 @@ async function createRegisteredSession(
 				try {
 					pluginSystemAppendices = await renderAlwaysOnSystemAppendices({
 						cwd: getLiveCwd(),
-						includeProject: includeProjectPlugins,
+						includeProject: includeProjectPluginScope,
 					});
 				} catch (error) {
 					gjcProducersComplete = false;
@@ -6903,6 +7002,12 @@ async function createRegisteredSession(
 				reasoningLanguage: settings.get("reasoningLanguage"),
 				intentField: resolveIntentFieldForModel(intentTracingEnabled, activeModel),
 				toolDiscoveryActive: effectiveDiscoveryMode === "all" || mcpDiscoveryEnabled,
+				subsessionDiscoverable:
+					parentCapabilityGrant !== undefined &&
+					(options.discoverableToolAllowedNames === undefined ||
+						options.discoverableToolAllowedNames.some(name => name.toLowerCase() === "subsession")) &&
+					toolRegistry.has("subsession") &&
+					!toolNames.includes("subsession"),
 				eagerTasks: resolveEagerTasks(),
 				secretsEnabled,
 				taskIsolationEnabled: settings.get("task.isolation.mode") !== "none",
@@ -7226,9 +7331,7 @@ async function createRegisteredSession(
 					);
 					if (next?.role === "user" && summaryIndex >= 0) {
 						const retained = submittedVideoIds(history.items);
-						const replay = modelSupportsCodexVideoFrames(session.model)
-							? new CodexVideoReplayWindow()
-							: undefined;
+						const replay = session.usesSampledVideoFrames() ? new SampledVideoReplayWindow() : undefined;
 						// Newer live results and retained attachments take priority over compacted previews.
 						for (let i = converted.length - 1; i >= 0; i--) {
 							const message = converted[i];
@@ -8068,6 +8171,8 @@ async function createRegisteredSession(
 				return stream;
 			},
 			cursorExecHandlers,
+			cursorOnToolResult: message =>
+				settings.get("images.blockImages") === true ? stripBlockedToolResultMedia(message) : message,
 			transformToolCallArguments: (args, _toolName) => {
 				let result = args;
 				const maxTimeout = settings.get("tools.maxTimeout");
@@ -8133,7 +8238,7 @@ async function createRegisteredSession(
 		const listDeclaredSessionMcpServers = async (): Promise<SessionMcpDeclaredServer[]> => {
 			const currentSessionManager = session?.sessionManager ?? sessionManager;
 			const currentConfinedMcp = currentSessionManager.isFilesystemConfined();
-			const projectMcp = nativeProjectMcpAutoload(settings, currentConfinedMcp, requireProjectMcpOptIn);
+			const projectMcp = resolveNativeProjectMcpAutoload(settings, currentConfinedMcp, requireProjectMcpOptIn);
 			const loaded = await loadAllMCPConfigs(currentSessionManager.getCwd(), {
 				agentDir,
 				enableProjectConfig: projectMcp.enableProjectConfig,
@@ -8566,6 +8671,33 @@ async function createRegisteredSession(
 		// durable warning for interactive and print consumers; ACP delivery is
 		// carried by the host replay ring through the internal runtime seam above.
 		if (autoroutingInactive) session.configWarnings.push(AUTOROUTING_INACTIVE_WARNING);
+		if (options.inheritedContext) {
+			const inheritedGate = options.inheritedContext;
+			inheritedGate.onInstall((context, runtimeAuth) => {
+				if (runtimeAuth) {
+					authStorage.allowInheritedRuntimeAuth(runtimeAuth.provider, runtimeAuth.kind);
+					if (runtimeAuth.kind === "api_key") {
+						authStorage.setRuntimeApiKey(runtimeAuth.provider, runtimeAuth.apiKey);
+					} else if (runtimeAuth.kind === "credential_selector") {
+						authStorage.setSessionCredentialSelector(
+							session.credentialSessionId,
+							runtimeAuth.provider,
+							runtimeAuth.selector as AuthCredentialSelector,
+						);
+					} else {
+						authStorage.setRuntimePreferredCredentialSelector(
+							runtimeAuth.provider,
+							runtimeAuth.selector as AuthCredentialSelector,
+						);
+					}
+				}
+				if (context.clientOnlyCapabilities?.length) {
+					session.configWarnings.push(
+						`Parent client-only capabilities are not delegated to hosted children: ${context.clientOnlyCapabilities.join(", ")}.`,
+					);
+				}
+			});
+		}
 		if (parentCapabilityGrant && asyncJobManager && !parentHostStopped) {
 			const jobs = { manager: asyncJobManager, ownerId: resolvedAgentId };
 			const bindSubsessions = (grant: ParentCapabilityGrant, sessionCwd: string): (() => Promise<void>) =>

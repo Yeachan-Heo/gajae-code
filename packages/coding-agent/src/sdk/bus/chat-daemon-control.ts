@@ -179,10 +179,14 @@ export type ChatDaemonAction = "stop" | "reload";
  * Discord generation 107 / Slack generation 113 re-fence the notification opt-out
  * lifecycle and slow-frame/idle re-attach contracts after merging dev generations
  * 106 / 112.
+ * Discord generation 108 / Slack generation 114 carry the Secure Local authority
+ * gate on attached-session Router execution-approval responder negotiation.
+ * Discord generation 110 / Slack generation 116 re-fence stage 9 native retained
+ * path and pinned-lock authority changes over the merged dev generation 109 / 115.
  */
 export const CHAT_DAEMON_GENERATIONS: Readonly<Record<ChatDaemonKind, number>> = {
-	discord: 107,
-	slack: 113,
+	discord: 110,
+	slack: 116,
 };
 
 export function chatDaemonGeneration(kind: ChatDaemonKind): number {
@@ -1295,6 +1299,73 @@ export async function captureChatDaemonOwnerLockLease(lock: string): Promise<Cha
 		return { status: "unreadable" };
 	} finally {
 		await handle?.close();
+	}
+}
+
+/**
+ * Prove a chat daemon has no published owner after retirement while holding
+ * the shared startup exclusion, so a start already holding the guard is either
+ * observed as a live owner (refused) or has finished without publishing, and a
+ * start arriving later sees the pending recovery intent before it can publish.
+ * That serialization is why leftover lock/state files of a provably-gone owner
+ * (dead PID, or live PID with a provably different incarnation) can be accepted
+ * as retired without deleting or rewriting them.
+ */
+export async function verifyChatDaemonOwnerAbsent(input: {
+	agentDir: string;
+	kind: ChatDaemonKind;
+	pidAlive?: (pid: number) => boolean;
+	pidIncarnation?: (pid: number) => string | undefined;
+}): Promise<boolean> {
+	const pidAlive = input.pidAlive ?? defaultPidAlive;
+	const pidIncarnation = input.pidIncarnation ?? defaultPidIncarnation;
+	try {
+		return await withDaemonStartupExclusion(input.agentDir, input.kind, async () => {
+			const paths = chatDaemonPaths(input.agentDir, input.kind);
+			const lockLease = await captureChatDaemonOwnerLockLease(paths.lock);
+			if (lockLease.status === "unreadable") return false;
+			if (lockLease.status === "present") {
+				let owner: unknown;
+				try {
+					owner = JSON.parse(lockLease.lease.content);
+				} catch {
+					return false;
+				}
+				if (!isChatDaemonOwnerLock(owner)) return false;
+				if (pidAlive(owner.pid)) {
+					if (!hasProcessIncarnationAuthority(owner.incarnation)) return false;
+					const current = pidIncarnation(owner.pid);
+					if (!hasProcessIncarnationAuthority(current) || current === owner.incarnation) return false;
+				}
+			}
+			let raw: string;
+			try {
+				raw = await fs.promises.readFile(paths.state, "utf8");
+			} catch (error) {
+				return (error as NodeJS.ErrnoException).code === "ENOENT";
+			}
+			let state: unknown;
+			try {
+				state = JSON.parse(raw);
+			} catch {
+				return false;
+			}
+			if (isExactPreUpgradeUnavailableChatDaemonState(state)) return !pidAlive(state.pid);
+			if (!hasSafeChatDaemonOwnerShape(state)) return false;
+			if (
+				!hasSafeChatDaemonStateShape(state) &&
+				!isRecognizedLegacyGeneration((state as { generation?: unknown }).generation)
+			)
+				return false;
+			if (state.stoppedAt !== undefined) return true;
+			if (pidAlive(state.pid)) {
+				const current = pidIncarnation(state.pid);
+				if (!hasProcessIncarnationAuthority(current) || current === state.incarnation) return false;
+			}
+			return true;
+		});
+	} catch {
+		return false;
 	}
 }
 

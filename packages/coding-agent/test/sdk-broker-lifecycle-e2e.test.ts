@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import * as syncFs from "node:fs";
 import { renameSync, writeFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import * as native from "@gajae-code/natives";
 import { NotificationServer } from "@gajae-code/natives";
@@ -7728,6 +7729,7 @@ test("broker records terminal uncertainty when SIGKILL re-verification fails aft
 	});
 	const originalKill = process.kill;
 	const broker = new Broker({ agentDir });
+	let signalRootSpy: { mockRestore(): void } | undefined;
 	try {
 		if (!child.pid) throw new Error("fixture child has no pid");
 		await broker.start();
@@ -7748,6 +7750,11 @@ test("broker records terminal uncertainty when SIGKILL re-verification fails aft
 			pid: child.pid,
 			endpointMtimeMs: (await fs.stat(endpoint)).mtimeMs,
 		});
+		signalRootSpy = vi.spyOn(native.Process.prototype, "signalRoot").mockImplementation((signal: number) => {
+			if (signal === os.constants.signals.SIGTERM)
+				writeFileSync(marker, JSON.stringify({ pid: child.pid, effectMarker: "fixture", incarnation: "replaced" }));
+			return true;
+		});
 		process.kill = ((pid: number, signal?: NodeJS.Signals | number) => {
 			if (signal === "SIGTERM")
 				writeFileSync(marker, JSON.stringify({ pid: child.pid, effectMarker: "fixture", incarnation: "replaced" }));
@@ -7764,6 +7771,7 @@ test("broker records terminal uncertainty when SIGKILL re-verification fails aft
 			result: { sessions: [expect.objectContaining({ sessionId, terminalUncertain: true })] },
 		});
 	} finally {
+		signalRootSpy?.mockRestore();
 		process.kill = originalKill;
 		if (child.exitCode === null) child.kill("SIGKILL");
 		await child.exited;

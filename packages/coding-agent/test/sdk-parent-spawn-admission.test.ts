@@ -26,6 +26,7 @@ import type { BrokerConnectionIdentity, ParentConnectionLease } from "../src/sdk
 import { processIncarnation } from "../src/sdk/broker/process-incarnation";
 import type { IndexedSession } from "../src/sdk/broker/session-index";
 import {
+	HOSTED_CHILDREN_MAX_DEPTH,
 	HOSTED_CHILDREN_PER_ROOT,
 	SpawnAuthorityStore,
 	type SpawnLaunchRecovery,
@@ -38,7 +39,10 @@ import type { SdkFrame } from "../src/sdk/host/types";
 import { createSdkWebSocketTransport } from "../src/sdk/host/websocket-transport";
 import {
 	credentialStoreFingerprint,
+	hostedChildToolAllowlist,
 	INHERITED_CONTEXT_INSTALL_V2,
+	INHERITED_PROJECT_PLUGIN_POLICY,
+	type InheritedContext,
 	InheritedContextGate,
 	type InheritedContextV2,
 } from "../src/sdk/inherited-context";
@@ -50,12 +54,13 @@ import { createSubsessionService } from "../src/sdk/subsession-bootstrap";
 import { isSpawnRelationV1, type SpawnRelationV1 } from "../src/sdk/subsession-relation";
 import { SubsessionService } from "../src/sdk/subsession-service";
 import { SessionManager } from "../src/session/session-manager";
+import { SubsessionTool } from "../src/tools/subsession";
 import { trackTempDirs } from "./helpers/tracked-temp-dirs";
 
 const temporary = trackTempDirs();
 
 async function fixture(
-	mode: "supported" | "unsupported" | "missing" = "supported",
+	mode: "supported" | "unsupported" | "legacy-v1" | "legacy-v2" | "legacy-verifier" | "missing" = "supported",
 	persistent: boolean | "bootstrap" = false,
 	existingRoot?: string,
 	recoveredChildAlive = false,
@@ -195,7 +200,12 @@ async function fixture(
 			},
 			// This fixture's broker advertises the current inherited-context version
 			// through the parent handshake; production wires the transport map here.
-			connectionCapabilities: () => new Set([INHERITED_CONTEXT_INSTALL_V2]),
+			connectionCapabilities: () =>
+				new Set(
+					mode === "legacy-verifier"
+						? [INHERITED_CONTEXT_INSTALL_V2]
+						: [INHERITED_CONTEXT_INSTALL_V2, INHERITED_PROJECT_PLUGIN_POLICY],
+				),
 			query: async (_connection, frame) => {
 				if (frame.query === "turn.result") return { id: frame.id, ok: true, result: routerResult };
 				return {
@@ -276,8 +286,14 @@ async function fixture(
 				);
 				childGate.bindCredentialStore("test-store");
 				childUrl = await host(request.sessionId, request.stateRoot, childGate, request.cwd);
-				if (mode === "unsupported") {
+				if (mode === "unsupported" || mode === "legacy-v1" || mode === "legacy-v2") {
 					// An actual old-host hello: no request is accepted or answered by this endpoint.
+					const capabilities =
+						mode === "legacy-v2"
+							? [INHERITED_CONTEXT_INSTALL_V2]
+							: mode === "legacy-v1"
+								? ["inherited_context_install_v1"]
+								: [];
 					const old = Bun.serve({
 						hostname: "127.0.0.1",
 						port: 0,
@@ -287,7 +303,7 @@ async function fixture(
 						},
 						websocket: {
 							open(socket) {
-								socket.send(JSON.stringify({ type: "hello", capabilities: [] }));
+								socket.send(JSON.stringify({ type: "hello", capabilities }));
 							},
 							message() {
 								throw new Error("Unsupported host must receive no context frame");
@@ -1028,6 +1044,50 @@ describe("connection-owned parent spawn admission", () => {
 		} finally {
 			release.resolve();
 			f.setCloseReleases(true);
+			await service.dispose();
+			await f.dispose();
+		}
+	});
+
+	it("routes a hosted child's allowlisted subsession tool to Broker admission and stops at the root depth budget", async () => {
+		const f = await fixture("supported", true);
+		const active = ["read", "write", "bash", "subsession", "goal"];
+		const denied = hostedChildToolAllowlist(active, HOSTED_CHILDREN_MAX_DEPTH, false);
+		f.context.rootSessionId = "parent-session";
+		f.context.depth = 0;
+		f.context.tools = hostedChildToolAllowlist(active, 1, false);
+		const service = new SubsessionService(
+			new RouterSubsessionParentAuthority(f.parentConnection, f.router, f.cwd),
+			f.parentConnection,
+			{ allowPersistedChildren: true },
+		);
+		const tool = new SubsessionTool(() => service);
+		try {
+			const receipt = await service.spawn({ requestKey: "hosted-child", prompt: "start" });
+			expect(receipt.hostState).toBe("open");
+			expect((f.frame as { context?: InheritedContext } | undefined)?.context).toMatchObject({
+				depth: 1,
+				tools: f.context.tools,
+			});
+			expect(() => f.gate.assertTool("subsession")).not.toThrow();
+
+			f.context.depth = 1;
+			f.context.tools = denied;
+			const nested = await tool.execute("hosted-grandchild", { action: "spawn", prompt: "grandchild" });
+			expect(nested.isError).not.toBe(true);
+			expect(f.counts.launches).toBe(2);
+			expect((f.frame as { context?: InheritedContext } | undefined)?.context).toMatchObject({
+				depth: 2,
+				tools: denied,
+			});
+			expect(() => f.gate.assertTool("subsession")).toThrow("inherited parent restrictions");
+
+			f.context.depth = HOSTED_CHILDREN_MAX_DEPTH;
+			const refused = await tool.execute("hosted-depth-limit", { action: "spawn", prompt: "too deep" });
+			expect(refused.isError).toBe(true);
+			expect(refused.details?.error).toMatchObject({ code: "capacity" });
+			expect(f.counts.launches).toBe(2);
+		} finally {
 			await service.dispose();
 			await f.dispose();
 		}
@@ -2190,14 +2250,43 @@ describe("connection-owned parent spawn admission", () => {
 		});
 	}
 
-	for (const mode of ["unsupported", "missing"] as const) {
+	it("reports missing plugin policy support before launching for an older verifier", async () => {
+		const f = await fixture("legacy-verifier");
+		try {
+			f.context.disableProjectPlugins = true;
+			await expect(f.spawn()).rejects.toMatchObject({
+				code: "unavailable",
+				message: expect.stringContaining("unsupported_project_plugin_policy"),
+			});
+			expect(f.counts.launches).toBe(0);
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("names the missing extension when a V2 child lacks plugin policy support", async () => {
+		const f = await fixture("legacy-v2");
+		try {
+			f.context.disableProjectPlugins = true;
+			await expect(f.spawn()).rejects.toMatchObject({
+				code: "spawn_failed",
+				message: expect.stringContaining(INHERITED_PROJECT_PLUGIN_POLICY),
+			});
+			expect(f.counts).toEqual({ launches: 1, seeds: 0, closes: 1 });
+			expect(f.frame).toBeUndefined();
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	for (const mode of ["unsupported", "legacy-v1", "missing"] as const) {
 		it(`${mode} install closes the child, retires the claim and permits a new request`, async () => {
 			const f = await fixture(mode);
 			try {
 				await expect(f.spawn()).rejects.toMatchObject({ code: "spawn_failed" });
 				expect(f.counts).toEqual({ launches: 1, seeds: 0, closes: 1 });
 				expect((await f.store()).listAuthorities()).toEqual([]);
-				if (mode === "unsupported") expect(f.frame).toBeUndefined();
+				if (mode !== "missing") expect(f.frame).toBeUndefined();
 				expect((await f.store()).claims()[0]?.state).toBe("pre_send_rejected");
 				f.setMode("supported");
 				expect(await f.spawn("new-request")).toMatchObject({ ok: true });

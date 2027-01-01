@@ -94,11 +94,15 @@ async function createScopedHarnessSeam(): Promise<{
 	      fi
 	    fi
 	    printf '%s\n' 'no server running on private test socket' >&2; exit 1 ;;
-	  new-session)
+	new-session)
 	    [ -f "$state" ] && kill "$(cat "$state")" 2>/dev/null || true
     command="${"$"}{!#}"
+    set -m
     bash -c "$command" >/dev/null 2>&1 &
-    printf '%s\n' "$!" > "$state"
+    owner_pid=$!
+    set +m
+    printf '%s\n' "$owner_pid" > "$state"
+    printf '%s\n' "$owner_pid" >> ${JSON.stringify(path.join(root, "scoped-owner-pids.log"))}
     native_receipt='$1'; printf '%s\n' "\${GJC_HARNESS_TEST_NATIVE_RECEIPT-$native_receipt}"
     exit 0 ;;
 	  if-shell)
@@ -173,6 +177,91 @@ async function runHarness(
 
 const OWNER_EXIT_TIMEOUT_MS = 5_000;
 
+/**
+ * Fake tmux sessions start the owner command as a background job in its own
+ * process group. When HarnessCommand reports cleanup_uncertain it cannot safely
+ * kill a session it could not identify, so the fixture still owns those groups
+ * and must reap them before asserting that the broker root stays removed.
+ */
+async function reapScopedOwnerProcesses(): Promise<void> {
+	let contents: string;
+	try {
+		contents = await readFile(path.join(root, "scoped-owner-pids.log"), "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+		throw error;
+	}
+	const pids = [
+		...new Set(
+			contents
+				.split(/\r?\n/)
+				.map(line => Number(line.trim()))
+				.filter(pid => Number.isSafeInteger(pid) && pid > 1),
+		),
+	];
+	if (pids.length === 0) return;
+	const signalGroup = (pid: number, signal: NodeJS.Signals) => {
+		try {
+			process.kill(-pid, signal);
+		} catch {
+			// The leader may already be gone; a direct signal still covers a
+			// process that started before its process group was observed.
+			try {
+				process.kill(pid, signal);
+			} catch {}
+		}
+	};
+	const groupAlive = async (pid: number): Promise<boolean> => {
+		try {
+			process.kill(-pid, 0);
+		} catch {
+			try {
+				process.kill(pid, 0);
+			} catch {
+				return false;
+			}
+		}
+		if (process.platform !== "linux") return true;
+		try {
+			for (const entry of await readdir("/proc")) {
+				if (!/^\d+$/.test(entry)) continue;
+				let stat: string;
+				try {
+					stat = await Bun.file(`/proc/${entry}/stat`).text();
+				} catch {
+					continue;
+				}
+				const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+				const state = fields[0];
+				if (Number(fields[2]) === pid && state !== "Z" && state !== "X") return true;
+			}
+			return false;
+		} catch {
+			return true;
+		}
+	};
+	const anyGroupAlive = async (): Promise<boolean> => {
+		for (const pid of pids) {
+			if (await groupAlive(pid)) return true;
+		}
+		return false;
+	};
+	const waitForExit = async (timeoutMs: number): Promise<boolean> => {
+		const deadline = Date.now() + timeoutMs;
+		while (Date.now() < deadline) {
+			if (!(await anyGroupAlive())) return true;
+			await Bun.sleep(20);
+		}
+		return !(await anyGroupAlive());
+	};
+	for (const pid of pids) signalGroup(pid, "SIGTERM");
+	if (await waitForExit(1_000)) return;
+	for (const pid of pids) signalGroup(pid, "SIGKILL");
+	// SIGKILL cannot leave a writable process behind; a still-observable pid is a
+	// zombie awaiting its parent's reap and cannot recreate fixture state.
+	await waitForExit(1_000);
+}
+
 async function retireLiveFixtureOwner(env: NodeJS.ProcessEnv = {}): Promise<void> {
 	let owner = await resolveOwner(root, sessionId);
 	if (!owner.live) return;
@@ -214,6 +303,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
 	await retireLiveFixtureOwner();
+	await reapScopedOwnerProcesses();
 	await cliEnv.cleanup();
 	await rm(workspace, { recursive: true, force: true });
 });

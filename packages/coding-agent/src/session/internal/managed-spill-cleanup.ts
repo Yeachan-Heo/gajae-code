@@ -33,6 +33,15 @@ function parseBigIntString(value: unknown): bigint {
 	}
 }
 
+function parseDeviceBigIntString(value: unknown): bigint {
+	if (typeof value !== "string" || !/^-?(?:0|[1-9][0-9]*)$/u.test(value)) durabilityFailed();
+	try {
+		return BigInt(value);
+	} catch {
+		durabilityFailed();
+	}
+}
+
 function parseDigest(value: unknown): string {
 	if (typeof value !== "string" || !/^[0-9a-f]{64}$/u.test(value)) durabilityFailed();
 	return value;
@@ -74,7 +83,7 @@ function parseSpillIdentity(raw: unknown): SessionDerivedFileIdentity {
 	if (nlink !== 1n) durabilityFailed();
 	if (typeof record.size !== "number" || !Number.isSafeInteger(record.size) || record.size < 0) durabilityFailed();
 	const identity: SessionDerivedFileIdentity = {
-		dev: parseBigIntString(record.dev),
+		dev: parseDeviceBigIntString(record.dev),
 		ino: parseBigIntString(record.ino),
 		nlink,
 		size: record.size,
@@ -100,7 +109,7 @@ function parseTargetIdentity(raw: unknown, target: TargetShape): SessionDerivedS
 		record.canonicalPath !== target.identity.canonicalPath ||
 		record.sessionId !== target.sessionId ||
 		record.sessionId !== target.identity.sessionId ||
-		parseBigIntString(record.dev) !== target.identity.dev ||
+		parseDeviceBigIntString(record.dev) !== target.identity.dev ||
 		parseBigIntString(record.ino) !== target.identity.ino ||
 		record.size !== target.identity.size ||
 		record.mtimeMs !== target.identity.mtimeMs ||
@@ -168,7 +177,7 @@ export function parseManagedSpillJournal(raw: unknown, target: TargetShape): Ses
 		durabilityFailed();
 	const targetIdentity = parseTargetIdentity(record.targetIdentity, target);
 	const parent = exactKeys(record.parentIdentity, ["dev", "ino"]);
-	const parentIdentity = { dev: parseBigIntString(parent.dev), ino: parseBigIntString(parent.ino) };
+	const parentIdentity = { dev: parseDeviceBigIntString(parent.dev), ino: parseBigIntString(parent.ino) };
 	if (!Array.isArray(record.spillFiles) || record.spillFiles.length === 0) durabilityFailed();
 	const spillFiles: SessionDerivedSpillJournalFile[] = [];
 	const reserved = new Set<string>([path.resolve(target.path), path.resolve(target.path).slice(0, -6)]);

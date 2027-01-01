@@ -14,9 +14,10 @@
  */
 
 import type { BigIntStats, Dirent, Stats } from "node:fs";
+import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
-import { exactRemoveDirectoryTree, exactUnlink, snapshotDirectoryTree } from "@gajae-code/natives";
+import { exactRemoveDirectoryTree, exactUnlink, exactUnlinkDirect, snapshotDirectoryTree } from "@gajae-code/natives";
 import {
 	getAgentDir,
 	getBlobsDir,
@@ -31,8 +32,14 @@ import { getDefault } from "../config/settings-schema";
 import { listHarnessRootRegistriesForGc } from "../harness-control-plane/storage";
 import { SessionIndex } from "../sdk/broker/session-index";
 import { UnsupportedStateVersionError } from "../sdk/broker/state-version";
-import { type ManagedScope, resolveManagedScope } from "../sdk/session-readonly/scope";
-import type { SessionStorageSnapshot } from "../sdk/session-readonly/storage";
+import { canonicalDeviceId, canonicalFileId } from "../sdk/session-readonly/inspection";
+import {
+	MANAGED_INTERNAL_DIRECTORY,
+	MANAGED_SESSION_BINDING_FILE,
+	type ManagedScope,
+	resolveManagedScope,
+} from "../sdk/session-readonly/scope";
+import type { SessionStorageSnapshot, SessionStorageStat } from "../sdk/session-readonly/storage";
 import { artifactFileId } from "../session/artifact-filename";
 import {
 	BLOB_REFERENCE_MAX_LENGTH,
@@ -42,12 +49,25 @@ import {
 	listCanonicalBlobs,
 	removeCanonicalBlob,
 } from "../session/blob-store";
+import {
+	type HostSessionStorage,
+	type HostStorageModuleResolution,
+	loadHostSessionStorage,
+	resolveHostSessionStorageModule,
+} from "../session/host-session-storage";
+import {
+	gcReservationKey,
+	inspectDisplacedGcTrees,
+	isArtifactSweepResidue,
+	LegacyArtifactGcFence,
+} from "../session/internal/legacy-artifact-gc-fence";
 import type { ManagedGcSessionRetirementReceipt } from "../session/internal/managed-gc-retirement-codec";
 import {
 	discoverManagedGcSessionRetirementReceipts,
+	MANAGED_GC_PROTOCOL_ROLES,
+	ManagedGcArtifactJournal,
 	resolveManagedGcScopeForRead,
 } from "../session/internal/managed-session-scope";
-import { taskArtifactOwnerLocatorFromTranscriptBytes } from "../session/internal/task-artifact-owner-transcript";
 import {
 	inspectSessionTranscriptFormatBounded,
 	probeSessionRetirement,
@@ -56,7 +76,8 @@ import {
 	type SessionRetirementContinuation,
 	type SessionRetirementOutcome,
 } from "../session/session-retirement";
-import { FileSessionStorage } from "../session/session-storage";
+import { SESSION_STAGING_DIRNAME } from "../session/session-staging-paths";
+import { captureRegularFileIdentity, FileSessionStorage } from "../session/session-storage";
 import { parseFirstJsonlLine } from "../session/session-transcript-header";
 import {
 	collectEmptyDeleteReceipts,
@@ -1030,7 +1051,10 @@ function summarizeGcDiskSurface(report: GcDiskSurfaceReport): void {
  * directories, so a huge but perfectly readable tree stays reclaimable instead
  * of being reported as unreadable.
  */
-async function measureGcDiskTree(root: string): Promise<{ bytes: number; partial: boolean; unreadable: boolean }> {
+async function measureGcDiskTree(
+	root: string,
+	fence?: LegacyArtifactGcFence,
+): Promise<{ bytes: number; partial: boolean; unreadable: boolean }> {
 	let bytes = 0;
 	let visited = 0;
 	let partial = false;
@@ -1049,6 +1073,7 @@ async function measureGcDiskTree(root: string): Promise<{ bytes: number; partial
 			continue;
 		}
 		for (const entry of entries) {
+			if (dir === root) fence?.observe(entry.name);
 			visited++;
 			const child = path.join(dir, entry.name);
 			if (entry.isSymbolicLink()) {
@@ -1056,6 +1081,16 @@ async function measureGcDiskTree(root: string): Promise<{ bytes: number; partial
 				continue;
 			}
 			if (entry.isDirectory()) {
+				if (fence && visited > GC_DISK_MAX_WALK_ENTRIES) {
+					partial = true;
+					fence.reserveSibling();
+				} else if (fence) {
+					try {
+						fence.pinDescendant(child, await fsp.lstat(child, { bigint: true }));
+					} catch {
+						fence.reserveSibling();
+					}
+				}
 				stack.push(child);
 				continue;
 			}
@@ -1087,12 +1122,15 @@ interface GcSessionReferences {
 	ids: Set<string>;
 	complete: boolean;
 	notes: string[];
+	/** Host-storage evidence recorded by broker-launched hosts in the session index. */
+	hostStorage: "none" | "present" | "unknown";
 }
 
 async function collectGcSessionReferences(agentDir: string, env: NodeJS.ProcessEnv): Promise<GcSessionReferences> {
 	const ids = new Set<string>();
 	const notes: string[] = [];
 	let complete = true;
+	let hostStorage: GcSessionReferences["hostStorage"] = "none";
 	const incomplete = (note: string): void => {
 		complete = false;
 		if (!notes.includes(note)) notes.push(note);
@@ -1137,9 +1175,14 @@ async function collectGcSessionReferences(agentDir: string, env: NodeJS.ProcessE
 		try {
 			const index = new SessionIndex(agentDir);
 			await index.replay();
-			for (const session of index.listSessions().sessions) ids.add(session.sessionId);
+			for (const session of index.listSessions().sessions) {
+				ids.add(session.sessionId);
+				if (session.hostStorageModule !== undefined || session.hostStorageIdentity !== undefined)
+					hostStorage = "present";
+			}
 		} catch {
 			incomplete("sdk_session_index_replay_failed");
+			hostStorage = "unknown";
 		}
 	}
 
@@ -1172,7 +1215,7 @@ async function collectGcSessionReferences(agentDir: string, env: NodeJS.ProcessE
 		if (!isEnoent(error)) incomplete("legacy_local_root_parent_unreadable");
 	}
 
-	return { ids, complete, notes };
+	return { ids, complete, notes, hostStorage };
 }
 
 /**
@@ -1181,6 +1224,7 @@ async function collectGcSessionReferences(agentDir: string, env: NodeJS.ProcessE
  * lives in a file the scan could not open.
  */
 interface GcDiskEvidence {
+	unverifiedProtocol?: boolean;
 	complete: boolean;
 	notes: string[];
 }
@@ -1192,6 +1236,9 @@ function markGcDiskEvidenceIncomplete(evidence: GcDiskEvidence, note: string): v
 
 /** One managed session transcript plus its sibling artifact directory. */
 interface GcDiskTranscript {
+	fence: LegacyArtifactGcFence;
+	fileKey: string;
+	canonicalWorkspace?: string;
 	sessionId: string;
 	path: string;
 	directory: string;
@@ -1226,7 +1273,7 @@ async function walkGcDiskTranscripts(input: {
 	surface: GcDiskSurface;
 	evidence: GcDiskEvidence;
 	errors: GcDiskError[];
-	visit: (transcriptPath: string, directory: string, stat: Stats) => Promise<void> | void;
+	visit: (transcriptPath: string, directory: string, stat: Stats, unverifiedScope: boolean) => Promise<void> | void;
 }): Promise<void> {
 	const { sessionsRoot, surface, evidence, errors, visit } = input;
 	let projectDirs: Dirent[];
@@ -1251,6 +1298,35 @@ async function walkGcDiskTranscripts(input: {
 			markGcDiskEvidenceIncomplete(evidence, "session_project_dir_unreadable");
 			continue;
 		}
+		// A renamed managed scope must not silently become a legacy directory.
+		const managed = /^v2-[a-z2-7]{52}$/u.test(projectDir.name);
+		let unverifiedScope = files.some(entry => {
+			const name = entry.name.toLowerCase();
+			return (
+				(name.startsWith(MANAGED_INTERNAL_DIRECTORY) && (!managed || entry.name !== MANAGED_INTERNAL_DIRECTORY)) ||
+				(!managed && name === MANAGED_SESSION_BINDING_FILE)
+			);
+		});
+		if (managed && !unverifiedScope) {
+			const internal = files.find(entry => entry.name === MANAGED_INTERNAL_DIRECTORY);
+			if (!internal?.isDirectory() || internal.isSymbolicLink()) unverifiedScope = true;
+			else
+				try {
+					const expected = new Set<string>(MANAGED_GC_PROTOCOL_ROLES);
+					const roles = await fsp.opendir(path.join(directory, MANAGED_INTERNAL_DIRECTORY), { bufferSize: 4 });
+					for await (const role of roles) {
+						if (!role.isDirectory() || !expected.delete(role.name)) {
+							unverifiedScope = true;
+							break;
+						}
+					}
+					unverifiedScope ||= expected.size !== 0;
+				} catch {
+					unverifiedScope = true;
+				}
+		}
+		// Protocol role errors withhold retirement, not a complete blob reference walk.
+		if (unverifiedScope) evidence.unverifiedProtocol = true;
 		for (const file of files) {
 			if (!file.name.endsWith(".jsonl") || !file.isFile() || file.isSymbolicLink()) continue;
 			const transcriptPath = path.join(directory, file.name);
@@ -1262,7 +1338,7 @@ async function walkGcDiskTranscripts(input: {
 				markGcDiskEvidenceIncomplete(evidence, "transcript_unstattable");
 				continue;
 			}
-			await visit(transcriptPath, directory, stat);
+			await visit(transcriptPath, directory, stat, unverifiedScope);
 		}
 	}
 }
@@ -1270,14 +1346,37 @@ async function walkGcDiskTranscripts(input: {
 async function discoverGcDiskTranscripts(sessionsRoot: string, errors: GcDiskError[]): Promise<GcDiskTranscriptScan> {
 	const evidence: GcDiskEvidence = { complete: true, notes: [] };
 	const transcripts: GcDiskTranscript[] = [];
+	const capacity = { checked: false };
 	await walkGcDiskTranscripts({
 		sessionsRoot,
 		surface: "sessions",
 		evidence,
 		errors,
-		visit: async (transcriptPath, directory, stat) => {
-			const artifacts = await measureGcDiskTree(transcriptPath.slice(0, -".jsonl".length));
+		visit: async (transcriptPath, directory, stat, unverifiedScope) => {
+			const fence = new LegacyArtifactGcFence();
+			fence.shareCapacity(capacity);
+			fence.bindTranscript(stat);
+			const sibling = path.basename(transcriptPath, ".jsonl").toLowerCase();
+			if (
+				unverifiedScope ||
+				sibling.startsWith(".gjc-delete-") ||
+				sibling === SESSION_STAGING_DIRNAME ||
+				sibling === MANAGED_INTERNAL_DIRECTORY ||
+				sibling === MANAGED_SESSION_BINDING_FILE ||
+				sibling === "." ||
+				sibling === ".." ||
+				!sibling
+			)
+				fence.reserveSibling();
+			try {
+				fence.bindInitialRoot(transcriptPath.slice(0, -".jsonl".length));
+			} catch {
+				fence.reserveSibling();
+			}
+			const artifacts = await measureGcDiskTree(transcriptPath.slice(0, -".jsonl".length), fence);
 			transcripts.push({
+				fence,
+				fileKey: `${stat.dev}:${stat.ino}`,
 				sessionId: path.basename(transcriptPath, ".jsonl"),
 				path: transcriptPath,
 				directory,
@@ -1287,6 +1386,8 @@ async function discoverGcDiskTranscripts(sessionsRoot: string, errors: GcDiskErr
 			});
 		},
 	});
+	if (!evidence.complete || evidence.unverifiedProtocol)
+		for (const transcript of transcripts) transcript.fence.reserveSibling();
 	return { transcripts, evidence };
 }
 
@@ -1299,6 +1400,8 @@ function sessionRetirementContinuation(
 	sessionsRoot: string,
 	transcriptPath: string,
 	agentDir: string,
+	journal: ManagedGcArtifactJournal,
+	canonicalWorkspace?: string,
 ): SessionRetirementContinuation | undefined {
 	let snapshot: SessionStorageSnapshot;
 	try {
@@ -1308,19 +1411,16 @@ function sessionRetirementContinuation(
 	}
 	const header = parseFirstJsonlLine(snapshot.bytes);
 	if (header?.type !== "session" || typeof header.id !== "string" || typeof header.cwd !== "string") return undefined;
-	try {
-		if (!taskArtifactOwnerLocatorFromTranscriptBytes(snapshot.bytes, header.id)) return undefined;
-	} catch {
-		return undefined;
-	}
-	const resolved = resolveManagedGcScopeForRead({ cwd: header.cwd, agentDir, sessionsRoot });
+	// A locator-less replacement can still share a journaled sibling.
+	if (!/^v2-[a-z2-7]{52}$/u.test(path.basename(path.dirname(transcriptPath)))) return undefined;
+	const resolved = resolveManagedGcScopeForRead({ cwd: canonicalWorkspace ?? header.cwd, agentDir, sessionsRoot });
 	if (
 		resolved.kind !== "resolved" ||
 		path.resolve(resolved.scope.sessionsRoot) !== path.resolve(sessionsRoot) ||
 		path.resolve(resolved.scope.directoryPath) !== path.resolve(path.dirname(transcriptPath))
 	)
 		return undefined;
-	return { managedScope: resolved.scope };
+	return { managedScope: resolved.scope, journal };
 }
 
 function orphanRetirementRecord(
@@ -1348,6 +1448,8 @@ function orphanRetirementRecord(
 }
 
 async function runGcDiskSessions(input: {
+	journal: ManagedGcArtifactJournal;
+	discovery: GcDiskEvidence;
 	surface: GcDiskSurfaceReport;
 	transcripts: GcDiskTranscript[];
 	references: GcSessionReferences;
@@ -1366,22 +1468,148 @@ async function runGcDiskSessions(input: {
 	let receiptDiscoveryError: string | undefined;
 	try {
 		const entries = await fsp.readdir(surface.root, { withFileTypes: true });
+		for (const entry of entries) {
+			if (!entry.isDirectory() || /^v2-[a-z2-7]{52}$/u.test(entry.name)) continue;
+			const internal = path.join(surface.root, entry.name, MANAGED_INTERNAL_DIRECTORY);
+			if (fs.lstatSync(internal, { throwIfNoEntry: false })) {
+				// An unrecognised scope may retain reservations for any destination.
+				for (const transcript of transcripts) transcript.fence.reserveSibling();
+				throw new Error("retirement_journal_protected");
+			}
+		}
 		if (entries.some(entry => entry.name.startsWith("v2-"))) {
-			orphanReceipts = (
-				await discoverManagedGcSessionRetirementReceipts({
-					agentDir,
-					sessionsRoot: surface.root,
-				})
-			).filter(
-				item =>
-					!storage.existsSync(item.receipt.transcriptPath) &&
-					!transcripts.some(
-						transcript => path.resolve(transcript.path) === path.resolve(item.receipt.transcriptPath),
-					),
+			// Discovery canonicalizes trusted roots; the scan may use a parent alias.
+			const byPath = new Map(
+				transcripts.map(transcript => [path.relative(surface.root, transcript.path), transcript]),
 			);
+			const canonicalWorkspaces = new Map<string, string>();
+			const historicalChecks = new Map<string, () => void>();
+			let reservations: ReadonlyMap<string, string> | undefined;
+			let unavailable = false;
+			const journals = await discoverManagedGcSessionRetirementReceipts({
+				onScopeRolePins: pins => {
+					for (const pin of pins) input.journal.pinScopeRole(pin);
+				},
+				onReservations: (index, protectedTranscripts) => {
+					reservations = index;
+					// Even if another workspace is unavailable, v1 receipts must
+					// still protect moved transcript aliases. This gives no replay authority.
+					const byIdentity = Map.groupBy(transcripts, t => t.fileKey);
+					for (const receipt of protectedTranscripts) {
+						const { dev, ino, size, sha256 } = receipt.transcriptIdentity;
+						const identity = `${Number(dev)}:${Number(ino)}`;
+						const aliases = byIdentity.get(identity) ?? [];
+						if (aliases.length > 1) {
+							// Hard links and rounded collisions are ambiguous. Reserve once
+							// rather than inspecting every alias for every historical receipt.
+							for (const alias of aliases) alias.fence.protectRetirementFiles();
+							byIdentity.delete(identity);
+							continue;
+						}
+						for (const alias of aliases) {
+							if (
+								path.resolve(alias.path) !== receipt.transcriptPath &&
+								((receipt.state === "prepared" && !receipt.artifactPlan) ||
+									input.journal.prefixBudget.matches(alias.path, { size, sha256 }, dev, ino))
+							)
+								alias.fence.protectRetirementFiles();
+						}
+					}
+				},
+				agentDir,
+				sessionsRoot: surface.root,
+				canonicalWorkspaces,
+				historicalChecks,
+			}).catch(error => {
+				if (!reservations) {
+					for (const transcript of transcripts) transcript.fence.reserveSibling();
+					throw error;
+				}
+				unavailable = true;
+				receiptDiscoveryError = gcDiskErrorText(error);
+				return [];
+			});
+			if (!input.discovery.complete || input.discovery.unverifiedProtocol)
+				throw new Error("retirement_journal_protected");
+			const plannedDirectories = reservations ?? new Map<string, string>();
+			const displaced = new Set<string>();
+			const missing = new Map(plannedDirectories);
+			const directRoot =
+				historicalChecks.size > 0 && path.resolve(surface.root) === (await fsp.realpath(surface.root));
+			for (const transcript of transcripts) {
+				const name = path.relative(surface.root, transcript.directory);
+				transcript.canonicalWorkspace = canonicalWorkspaces.get(name);
+				if (unavailable && !canonicalWorkspaces.has(name) && /^v2-/u.test(name)) transcript.fence.reserveSibling();
+				if (plannedDirectories.size) {
+					transcript.fence.bindReservations(plannedDirectories, path.relative(surface.root, transcript.path));
+					try {
+						const sibling = await fsp.lstat(transcript.path.slice(0, -".jsonl".length), { bigint: true });
+						const key = gcReservationKey(sibling.dev, sibling.ino);
+						const target = plannedDirectories.get(key);
+						missing.delete(key);
+						if (target !== undefined && target !== path.relative(surface.root, transcript.path)) {
+							transcript.fence.reserveSibling();
+							byPath.get(target)?.fence.reserveSibling();
+							displaced.add(target);
+						}
+					} catch (error) {
+						if (!isEnoent(error)) transcript.fence.reserveSibling();
+					}
+				}
+				if (directRoot) transcript.fence.verifyHistoricalAbsence = historicalChecks.get(name);
+			}
+			try {
+				inspectDisplacedGcTrees(surface.root, missing, (source, location) => {
+					displaced.add(source);
+					// Direct siblings in the source scope already have exact replay
+					// diagnostics (including v1 managed-delete takeover).
+					if (path.dirname(source) !== path.dirname(location)) byPath.get(source)?.fence.reserveSibling();
+					const [scope, sibling] = location.split(path.sep);
+					if (scope && sibling) byPath.get(path.join(scope, `${sibling}.jsonl`))?.fence.reserveSibling();
+				});
+			} catch (error) {
+				for (const transcript of transcripts) transcript.fence.reserveSibling();
+				throw error;
+			}
+			// Filesystem aliases can still reach the same file after a spelling
+			// change. A rounded stat collision can only withhold, never authorize.
+			const byIdentity = Map.groupBy(transcripts, transcript => transcript.fileKey);
+			orphanReceipts = journals.filter(({ scope, receipt }) => {
+				const key = path.relative(scope.sessionsRoot, receipt.transcriptPath);
+				if (displaced.has(key)) return false;
+				const live = byPath.get(key);
+				// The age policy may change between a failed detach and replay. Even
+				// a non-candidate's directory can be bound by a durable receipt.
+				if (live) live.fence.protectRetirementFiles();
+				if (live) return false;
+				// An unlinked transcript's inode can already belong to a different
+				// file. Only suppress orphan replay for a verified surviving alias.
+				const { dev, ino, size, sha256 } = receipt.transcriptIdentity;
+				const aliases = byIdentity.get(`${Number(dev)}:${Number(ino)}`);
+				if (aliases && aliases.length > 1) return false;
+				let matched = false;
+				for (const alias of aliases ?? []) {
+					// The conservative inode reservation above protects rewritten
+					// aliases, but inode reuse alone cannot suppress orphan reporting.
+					// v1 has no durable tree key. A possible alias with its own
+					// sibling must remain reserved even after a header rewrite.
+					const possibleTree =
+						receipt.state === "prepared" &&
+						!receipt.artifactPlan &&
+						storage.existsSync(alias.path.slice(0, -".jsonl".length));
+					if (possibleTree || input.journal.prefixBudget.matches(alias.path, { size, sha256 }, dev, ino)) {
+						alias.fence.protectRetirementFiles();
+						matched = true;
+					}
+				}
+				return !matched && !storage.existsSync(receipt.transcriptPath);
+			});
 		}
 	} catch (error) {
 		if (!isEnoent(error)) receiptDiscoveryError = gcDiskErrorText(error);
+		// Only the complete reservation inventory above can authorize independent
+		// cleanup after workspace loss. A local miss says nothing about moved trees.
+		for (const transcript of transcripts) transcript.fence.reserveSibling();
 	}
 	const maxAgeMs = policy.sessions_max_age_days * GC_DISK_DAY_MS;
 
@@ -1451,6 +1679,7 @@ async function runGcDiskSessions(input: {
 		}
 	}
 
+	const { journal } = input;
 	if (!prune) {
 		// Dry run must project the prune verdict, not just the policy verdict: the
 		// retention pass re-checks its own preconditions before it may call the
@@ -1458,8 +1687,21 @@ async function runGcDiskSessions(input: {
 		for (const item of classified) {
 			if (item.record.action !== "would_reclaim") continue;
 			try {
-				const continuation = sessionRetirementContinuation(storage, surface.root, item.transcript.path, agentDir);
-				const probe = await probeSessionRetirement(storage, surface.root, item.transcript.path, continuation);
+				const continuation = sessionRetirementContinuation(
+					storage,
+					surface.root,
+					item.transcript.path,
+					agentDir,
+					journal,
+					item.transcript.canonicalWorkspace,
+				);
+				const probe = await probeSessionRetirement(
+					storage,
+					surface.root,
+					item.transcript.path,
+					item.transcript.fence,
+					continuation,
+				);
 				if (probe.kind === "retirable") {
 					if (probe.taskArtifactOwnerRetired) item.record.task_artifact_owner_retired = true;
 					if (probe.taskArtifactOwnerPayloadRetired) item.record.task_artifact_owner_payload_retired = true;
@@ -1514,8 +1756,21 @@ async function runGcDiskSessions(input: {
 		}
 		let outcome: SessionRetirementOutcome;
 		try {
-			const continuation = sessionRetirementContinuation(storage, surface.root, item.transcript.path, agentDir);
-			outcome = await retireSessionTranscript(storage, surface.root, item.transcript.path, continuation);
+			const continuation = sessionRetirementContinuation(
+				storage,
+				surface.root,
+				item.transcript.path,
+				agentDir,
+				journal,
+				item.transcript.canonicalWorkspace,
+			);
+			outcome = await retireSessionTranscript(
+				storage,
+				surface.root,
+				item.transcript.path,
+				item.transcript.fence,
+				continuation,
+			);
 		} catch (error) {
 			const message = gcDiskErrorText(error);
 			item.record.action = "reclaim_failed";
@@ -1563,7 +1818,12 @@ async function runGcDiskSessions(input: {
 			continue;
 		}
 		try {
-			const outcome = await retireOrphanSessionTranscript(storage, surface.root, { managedScope: scope }, receipt);
+			const outcome = await retireOrphanSessionTranscript(
+				storage,
+				surface.root,
+				{ managedScope: scope, journal },
+				receipt,
+			);
 			if (outcome.kind === "cleanup_pending" || outcome.kind === "effect_unknown") {
 				record.action = "reclaim_failed";
 				record.reason = `retention_incomplete: ${outcome.reason}`;
@@ -1768,6 +2028,156 @@ async function confirmGcDiskStoreQuiet(input: {
 	return await verifyGcDiskMarkFence(input);
 }
 
+const GC_DISK_HOST_TRANSCRIPT_CHUNK_BYTES = 256 * 1024;
+const GC_DISK_HOST_TRANSCRIPT_FULL_READ_MAX_BYTES = 8 * 1024 * 1024;
+
+interface GcDiskHostBlobReferences {
+	referenced: Set<string>;
+	complete: boolean;
+	notes: string[];
+}
+
+/**
+ * Collect blob references from a broker-hosted transcript using bounded reads.
+ * Returns false when any reference cannot be proven, so the whole blob sweep
+ * withholds instead of deleting a payload this transcript may still need.
+ */
+async function collectGcDiskHostTranscriptReferences(
+	storage: HostSessionStorage,
+	file: string,
+	into: Set<string>,
+): Promise<boolean> {
+	let before: SessionStorageStat;
+	try {
+		before = storage.statSync(file);
+	} catch {
+		return false;
+	}
+	if (!before.isFile) return false;
+	if (before.size <= 0) return true;
+	const found = new Set<string>();
+	const readRangeSync = storage.readRangeSync?.bind(storage);
+	const readRange = storage.readRange?.bind(storage);
+	if (readRangeSync || readRange) {
+		const decoder = new TextDecoder("utf-8");
+		let carry = "";
+		for (let start = 0; start < before.size; start += GC_DISK_HOST_TRANSCRIPT_CHUNK_BYTES) {
+			const length = Math.min(GC_DISK_HOST_TRANSCRIPT_CHUNK_BYTES, before.size - start);
+			let bytes: Uint8Array;
+			try {
+				if (readRangeSync) {
+					try {
+						bytes = readRangeSync(file, start, length).bytes;
+					} catch {
+						if (!readRange) return false;
+						bytes = (await readRange(file, start, length)).bytes;
+					}
+				} else {
+					bytes = (await readRange!(file, start, length)).bytes;
+				}
+			} catch {
+				return false;
+			}
+			const text = carry + decoder.decode(bytes, { stream: true });
+			collectBlobReferences(text, found);
+			carry = text.slice(-BLOB_REFERENCE_MAX_LENGTH);
+		}
+		collectBlobReferences(carry + decoder.decode(), found);
+	} else {
+		if (before.size > GC_DISK_HOST_TRANSCRIPT_FULL_READ_MAX_BYTES) return false;
+		try {
+			const snapshot = storage.readSnapshotBoundedSync(file, GC_DISK_HOST_TRANSCRIPT_FULL_READ_MAX_BYTES);
+			collectBlobReferences(new TextDecoder("utf-8").decode(snapshot.bytes), found);
+		} catch {
+			return false;
+		}
+	}
+	let after: SessionStorageStat;
+	try {
+		after = storage.statSync(file);
+	} catch {
+		return false;
+	}
+	if (
+		after.size !== before.size ||
+		after.mtimeNs !== before.mtimeNs ||
+		after.dev !== before.dev ||
+		after.ino !== before.ino
+	)
+		return false;
+	for (const hash of found) into.add(hash);
+	return true;
+}
+
+/**
+ * Blob references held by host-stored transcripts, which live outside the local
+ * sessions tree the disk sweep walks. When a host store is configured or the
+ * broker index records host-bound sessions, the sweep reads those transcripts through
+ * the provider; if that evidence is unavailable or bounded reads cannot prove all
+ * references, the caller withholds every blob removal instead of pruning a payload
+ * the host transcript may still reference.
+ */
+async function collectGcDiskHostStoreBlobReferences(input: {
+	agentDir: string;
+	env: NodeJS.ProcessEnv;
+	indexed: "none" | "present" | "unknown";
+}): Promise<GcDiskHostBlobReferences> {
+	const referenced = new Set<string>();
+	const notes: string[] = [];
+	let complete = true;
+	const incomplete = (note: string): void => {
+		complete = false;
+		if (!notes.includes(note)) notes.push(note);
+	};
+	let resolution: HostStorageModuleResolution;
+	try {
+		resolution = resolveHostSessionStorageModule(input.env);
+	} catch {
+		incomplete("host_store_references_unavailable");
+		return { referenced, complete, notes };
+	}
+	const configured = resolution.kind !== "unset";
+	if (!configured && input.indexed === "none") return { referenced, complete, notes };
+	if (!configured) {
+		incomplete(
+			input.indexed === "unknown"
+				? "host_store_reference_evidence_unavailable"
+				: "host_store_references_unavailable",
+		);
+		return { referenced, complete, notes };
+	}
+	let storage: HostSessionStorage;
+	try {
+		const loading = loadHostSessionStorage(input.env, { failOnRejected: true });
+		if (!loading) {
+			incomplete("host_store_references_unavailable");
+			return { referenced, complete, notes };
+		}
+		storage = await loading;
+	} catch {
+		incomplete("host_store_load_failed");
+		return { referenced, complete, notes };
+	}
+	const root = path.resolve(getSessionsDir(input.agentDir));
+	let files: string[];
+	try {
+		files =
+			typeof storage.listFilesStrictSync === "function"
+				? storage.listFilesStrictSync(root, "*.jsonl")
+				: storage.listFilesSync(root, "*.jsonl");
+	} catch {
+		incomplete("host_store_enumeration_failed");
+		return { referenced, complete, notes };
+	}
+	for (const file of files) {
+		if (!file.endsWith(".jsonl")) continue;
+		if (!(await collectGcDiskHostTranscriptReferences(storage, file, referenced)))
+			incomplete("host_transcript_unreadable_during_mark");
+	}
+	if (!complete) referenced.clear();
+	return { referenced, complete, notes };
+}
+
 /**
  * Mark and sweep the content-addressed blob store.
  *
@@ -1802,9 +2212,13 @@ async function runGcDiskBlobs(input: {
 	now: number;
 	prune: boolean;
 	errors: GcDiskError[];
+	hostReferences: GcDiskHostBlobReferences;
 }): Promise<void> {
-	const { surface, sessionsRoot, accounted, survivors, discovery, now, prune, errors } = input;
-	const evidence: GcDiskEvidence = { complete: discovery.complete, notes: [...discovery.notes] };
+	const { surface, sessionsRoot, accounted, survivors, discovery, now, prune, errors, hostReferences } = input;
+	const evidence: GcDiskEvidence = {
+		complete: discovery.complete && hostReferences.complete,
+		notes: [...discovery.notes, ...hostReferences.notes],
+	};
 	let blobs: CanonicalBlobEntry[];
 	try {
 		blobs = await listCanonicalBlobs(surface.root, { prune });
@@ -1814,7 +2228,7 @@ async function runGcDiskBlobs(input: {
 	}
 	if (blobs.length === 0) return;
 
-	const referenced = new Set<string>();
+	const referenced = new Set<string>(hostReferences.referenced);
 	const marked = new Map<string, GcDiskMarkedTranscript>();
 	let pending = survivors.map(transcript => transcript.path);
 	for (let round = 0; ; round++) {
@@ -2006,6 +2420,7 @@ function artifactRetentionReasons(entries: Dirent[]): Map<Dirent, string> {
  * entry is reported as unverified and left alone — never followed, never removed.
  */
 async function runGcDiskArtifacts(input: {
+	journal: ManagedGcArtifactJournal;
 	surface: GcDiskSurfaceReport;
 	survivors: GcDiskTranscript[];
 	references: GcSessionReferences;
@@ -2015,6 +2430,11 @@ async function runGcDiskArtifacts(input: {
 	errors: GcDiskError[];
 }): Promise<void> {
 	const { surface, survivors, references, agentDir, now, prune, errors } = input;
+	// Reserve logical bytes before hashing, identically for preview and prune.
+	// Both TS and native code verify the selected contents under the index lock.
+	const maxFileBytes = 64 * 1024 * 1024;
+	let remainingHashBytes = 4 * maxFileBytes;
+	const { journal } = input;
 	const sessionIndex = new SessionIndex(agentDir);
 	try {
 		await sessionIndex.withLocked(async () => {
@@ -2091,15 +2511,28 @@ async function runGcDiskArtifacts(input: {
 				// check. A future/unsupported format or a failed bounded no-follow
 				// check protects the whole directory, just as it protects the transcript.
 				let formatProtection: { reason: string; withheld: boolean } | undefined;
-				let transcriptCurrent: (() => boolean) | undefined;
+				let recheckRetention: (() => string | undefined) | undefined;
+				let managedCwd: string | undefined;
 				if (retained === undefined && entries.length > 0) {
-					const inspection = inspectSessionTranscriptFormatBounded(transcript.path);
-					if (inspection.kind === "supported") transcriptCurrent = inspection.isCurrent;
-					else formatProtection = { reason: inspection.reason, withheld: inspection.kind === "failed" };
+					for (const entry of entries) transcript.fence.observe(entry.name);
+					const inspection = inspectSessionTranscriptFormatBounded(transcript.path, transcript.fence);
+					transcript.fence.verifyTranscript(transcript.path);
+					if (transcript.fence.reserved)
+						formatProtection = { reason: "retirement_journal_protected", withheld: true };
+					else if (inspection.kind !== "supported")
+						formatProtection = { reason: inspection.reason, withheld: inspection.kind === "failed" };
+					else if (transcript.fence.retirementPending)
+						formatProtection = { reason: "retirement_journal_protected", withheld: true };
+					else {
+						recheckRetention = inspection.recheck;
+						if (/^v2-[a-z2-7]{52}$/iu.test(path.basename(transcript.directory)))
+							managedCwd = transcript.canonicalWorkspace ?? inspection.cwd;
+					}
 				}
 
 				const keep =
 					retained === undefined && formatProtection === undefined ? artifactRetentionReasons(entries) : undefined;
+				const candidates: { record: GcDiskRecord; stat: BigIntStats }[] = [];
 				for (const entry of entries) {
 					const target = path.join(directory, entry.name);
 					const record: GcDiskRecord = {
@@ -2124,9 +2557,9 @@ async function runGcDiskArtifacts(input: {
 						continue;
 					}
 
-					let stat: Stats;
+					let stat: BigIntStats;
 					try {
-						stat = await fsp.lstat(target);
+						stat = await fsp.lstat(target, { bigint: true });
 					} catch (error) {
 						// Vanished mid-walk is the opposite of withheld: it is already gone.
 						if (isEnoent(error)) continue;
@@ -2141,10 +2574,25 @@ async function runGcDiskArtifacts(input: {
 						continue;
 					}
 
-					record.bytes = stat.size;
-					record.age_days = gcDiskAgeDays(now, stat.mtimeMs);
+					record.bytes = Number(stat.size);
+					const modified = Number(stat.mtimeNs) / 1e6;
+					record.age_days = gcDiskAgeDays(now, modified);
 					surface.records.push(record);
-					countGcDiskArtifactFamily(families, entry.name, stat.size);
+					countGcDiskArtifactFamily(families, entry.name, record.bytes);
+					if (!stat.isFile() || stat.nlink !== 1n) {
+						record.reason = "entry_identity_changed";
+						record.withheld = true;
+						withheld++;
+						withheldBytes += record.bytes;
+						continue;
+					}
+					if (isArtifactSweepResidue(entry.name)) {
+						record.reason = "artifact_sweep_recovery_pending";
+						record.withheld = true;
+						withheld++;
+						withheldBytes += record.bytes;
+						continue;
+					}
 
 					if (formatProtection) {
 						record.reason = formatProtection.reason;
@@ -2170,7 +2618,7 @@ async function runGcDiskArtifacts(input: {
 						record.reason = reason;
 						continue;
 					}
-					if (now - stat.mtimeMs < GC_DISK_BLOB_GRACE_MS) {
+					if (now - modified < GC_DISK_BLOB_GRACE_MS) {
 						record.reason = "within_write_grace_window";
 						continue;
 					}
@@ -2178,34 +2626,99 @@ async function runGcDiskArtifacts(input: {
 						record.reason = reason;
 						continue;
 					}
-					if (!transcriptCurrent || (!prune && !transcriptCurrent())) {
-						formatProtection = { reason: "transcript_changed", withheld: true };
+					const refusal = !recheckRetention ? "transcript_changed" : !prune ? recheckRetention() : undefined;
+					if (refusal) {
+						formatProtection = { reason: refusal, withheld: true };
 						record.reason = formatProtection.reason;
 						record.withheld = true;
 						withheld++;
 						withheldBytes += record.bytes;
 						continue;
 					}
+					if (record.bytes > maxFileBytes || record.bytes > remainingHashBytes) {
+						record.reason = "artifact_hash_budget_exceeded";
+						record.withheld = true;
+						withheld++;
+						withheldBytes += record.bytes;
+						continue;
+					}
+					remainingHashBytes -= record.bytes;
 					record.action = "would_reclaim";
 					record.reason = "unreferenced_by_any_live_session";
-
-					if (!prune) continue;
-					const removal = await removeGcDiskEntry(target, stat, transcriptCurrent);
-					if (!removal.removed && removal.reason === "transcript_changed") {
-						formatProtection = { reason: removal.reason, withheld: true };
+					candidates.push({ record, stat });
+				}
+				if (!candidates.length || !recheckRetention) continue;
+				if (formatProtection) {
+					for (const { record } of candidates) {
+						record.action = "keep";
+						record.reason = formatProtection.reason;
+						record.withheld = true;
 						withheld++;
 						withheldBytes += record.bytes;
 					}
-					if (removal.removed) record.action = "reclaimed";
-					else if (removal.failed) {
-						record.action = "reclaim_failed";
-						record.reason = removal.reason;
-						record.error = removal.reason;
-					} else {
-						record.action = "keep";
-						record.reason = removal.reason;
-						if (removal.withheld) record.withheld = true;
+					continue;
+				}
+				const check = () => {
+					const reason = transcript.fence.recheck(transcript.path);
+					return transcript.fence.reserved ? "retirement_journal_protected" : (reason ?? recheckRetention());
+				};
+				const sweep = async (assertOwned?: () => void) => {
+					for (const { record, stat } of candidates) {
+						const generation = transcript.fence.sweepGeneration(directory);
+						const removal = await removeGcDiskEntry(record.path, stat, () => {
+							assertOwned?.();
+							return formatProtection?.reason ?? check();
+						});
+						if (!removal.removed && removal.withheld) {
+							formatProtection = { reason: removal.reason, withheld: true };
+							withheld++;
+							withheldBytes += record.bytes;
+						}
+						if (removal.removed) {
+							record.action = "reclaimed";
+							transcript.fence.refreshAfterSweep(directory, generation);
+						} else if (removal.failed) {
+							record.action = "reclaim_failed";
+							record.reason = removal.reason;
+							record.error = removal.reason;
+						} else {
+							record.action = "keep";
+							record.reason = removal.reason;
+							if (removal.withheld) record.withheld = true;
+						}
 					}
+				};
+				try {
+					if (managedCwd === undefined) {
+						if (prune) await sweep();
+						continue;
+					}
+					const resolved = resolveManagedGcScopeForRead({ cwd: managedCwd, agentDir, sessionsRoot: surface.root });
+					// Both modes must verify the same scope before counting reclaimable bytes.
+					// Match only the direct project child; the profile's parent may be an alias.
+					if (
+						resolved.kind === "resolved" &&
+						path.relative(surface.root, transcript.directory) === resolved.scope.directoryName
+					) {
+						const canonical = path.join(resolved.scope.directoryPath, path.basename(transcript.path));
+						// Do not create lock state for an already protected alias. Prune
+						// repeats the check inside the lock before its first mutation.
+						if (
+							!journal.isProtected(resolved.scope, canonical) &&
+							(!prune || (await journal.sweepUnjournaledGcArtifacts(resolved.scope, canonical, sweep)))
+						)
+							continue;
+					}
+				} catch (error) {
+					errors.push({ surface: "artifacts", scope: directory, message: gcDiskErrorText(error) });
+				}
+				for (const { record } of candidates) {
+					if (record.action !== "would_reclaim") continue;
+					record.action = "keep";
+					record.reason = "retirement_journal_protected";
+					record.withheld = true;
+					withheld++;
+					withheldBytes += record.bytes;
 				}
 			}
 
@@ -2343,8 +2856,8 @@ async function runGcDiskNatives(input: {
  */
 async function removeGcDiskEntry(
 	target: string,
-	expected: Stats,
-	transcriptCurrent?: () => boolean,
+	expected: Stats | BigIntStats,
+	recheckRetention?: () => string | undefined,
 ): Promise<{ removed: true } | { removed: false; reason: string; failed?: true; withheld?: true }> {
 	let current: Stats;
 	try {
@@ -2354,18 +2867,101 @@ async function removeGcDiskEntry(
 		return { removed: false, reason: `entry_unverifiable: ${gcDiskErrorText(error)}`, failed: true };
 	}
 	if (current.isSymbolicLink()) return { removed: false, reason: "entry_is_symlink" };
-	if (current.ino !== expected.ino || current.dev !== expected.dev) {
+	if (recheckRetention && !current.isFile())
+		return { removed: false, reason: "entry_identity_changed", withheld: true };
+	if (current.ino !== Number(expected.ino) || current.dev !== Number(expected.dev)) {
 		return { removed: false, reason: "entry_identity_changed" };
 	}
-	if (current.mtimeMs !== expected.mtimeMs) return { removed: false, reason: "entry_changed" };
+	if (!("ctimeNs" in expected) && current.mtimeMs !== expected.mtimeMs)
+		return { removed: false, reason: "entry_changed" };
 
-	// Check the session generation after the last awaited lookup, not only
-	// when entering the directory. This is not a lock across processes.
-	if (transcriptCurrent && !transcriptCurrent())
-		return { removed: false, reason: "transcript_changed", withheld: true };
+	// Check the transcript and sibling format after the last awaited lookup.
+	// This is not a lock across processes.
+	const refusal = recheckRetention?.();
+	if (refusal) return { removed: false, reason: refusal, withheld: true };
 	if (!current.isDirectory()) {
 		try {
-			await fsp.rm(target, { force: false });
+			if (recheckRetention) {
+				// Artifact files can change after listing, even while another scope
+				// owns its journal lock. Never unlink a replacement by basename.
+				const identity = fs.lstatSync(target, { bigint: true });
+				const parent = fs.lstatSync(path.dirname(target), { bigint: true });
+				if (
+					!identity.isFile() ||
+					!("ctimeNs" in expected) ||
+					identity.dev !== expected.dev ||
+					identity.ino !== expected.ino ||
+					identity.size !== expected.size ||
+					identity.ctimeNs !== expected.ctimeNs ||
+					identity.mtimeNs !== expected.mtimeNs ||
+					identity.nlink !== 1n
+				)
+					return { removed: false, reason: "entry_identity_changed", withheld: true };
+				const file = captureRegularFileIdentity(target, identity.size);
+				if (
+					!file ||
+					file.dev !== canonicalDeviceId(identity.dev) ||
+					file.ino !== canonicalFileId(identity.ino) ||
+					file.ctimeNs !== identity.ctimeNs ||
+					file.mtimeNs !== identity.mtimeNs
+				)
+					return { removed: false, reason: "entry_identity_changed", withheld: true };
+				const changed = recheckRetention();
+				if (changed) return { removed: false, reason: changed, withheld: true };
+				const physicalParent = fs.realpathSync(path.dirname(target));
+				const quarantineName = `.gjc-artifact-sweep-${crypto.randomUUID()}`;
+				const result = exactUnlink(path.join(physicalParent, path.basename(target)), {
+					sha256: file.sha256,
+					quarantineName,
+					dev: file.dev,
+					ino: file.ino,
+					nlink: identity.nlink,
+					size: identity.size,
+					mtimeNs: identity.mtimeNs,
+					ctimeNs: identity.ctimeNs,
+					parentDev: canonicalDeviceId(parent.dev),
+					parentIno: canonicalFileId(parent.ino),
+					directory: false,
+				});
+				const recoveryPaths = [
+					result.retainedUnknownPath,
+					result.retainedPlaceholderPath,
+					result.detachedPath,
+				].filter(Boolean);
+				if (!result.ok && recoveryPaths.length)
+					return {
+						removed: false,
+						failed: true,
+						withheld: true,
+						reason: `entry_remove_failed: ${result.code ?? "unknown"}; recovery: ${recoveryPaths.join(", ")}`,
+					};
+				if (!result.ok)
+					return { removed: false, reason: `entry_remove_failed: ${result.code ?? "unknown"}`, withheld: true };
+				const debris = path.join(physicalParent, quarantineName);
+				const proof = captureRegularFileIdentity(debris, 0n);
+				if (proof && proof.dev === file.dev && proof.ino === file.ino && proof.size === 0) {
+					// Renaming changes ctime. Bind only the inert zero-byte inode, its
+					// parent, single link, content and modification time across that rename.
+					const cleanup = exactUnlinkDirect(debris, {
+						dev: proof.dev,
+						ino: proof.ino,
+						nlink: proof.nlink,
+						mtimeNs: proof.mtimeNs,
+						sha256: proof.sha256,
+						size: 0n,
+						parentDev: canonicalDeviceId(parent.dev),
+						parentIno: canonicalFileId(parent.ino),
+						quarantineName: `.gjc-sweep-empty-${crypto.randomUUID()}`,
+					});
+					if (!cleanup.ok)
+						return {
+							removed: false,
+							reason: `entry_remove_failed: cleanup_pending; recovery: ${cleanup.detachedPath ?? debris}`,
+							failed: true,
+							withheld: true,
+						};
+				}
+			} else await fsp.rm(target, { force: false });
 			return { removed: true };
 		} catch (error) {
 			if (isEnoent(error)) return { removed: false, reason: "entry_disappeared" };
@@ -2564,9 +3160,17 @@ export async function collectGcDiskReport(input: {
 
 	const scan = await discoverGcDiskTranscripts(surfaces.sessions.root, errors);
 	const references = await collectGcSessionReferences(agentDir, env);
+	const hostReferences = await collectGcDiskHostStoreBlobReferences({
+		agentDir,
+		env,
+		indexed: references.hostStorage,
+	});
+	const journal = new ManagedGcArtifactJournal();
 	const survivors = await runGcDiskSessions({
+		journal,
 		surface: surfaces.sessions,
 		transcripts: scan.transcripts,
+		discovery: scan.evidence,
 		references,
 		policy,
 		now,
@@ -2583,8 +3187,10 @@ export async function collectGcDiskReport(input: {
 		now,
 		prune,
 		errors,
+		hostReferences,
 	});
 	await runGcDiskArtifacts({
+		journal,
 		surface: surfaces.artifacts,
 		survivors,
 		references,

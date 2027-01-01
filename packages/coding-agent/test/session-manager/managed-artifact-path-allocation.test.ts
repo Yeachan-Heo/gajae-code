@@ -2,6 +2,12 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { ArtifactManager } from "../../src/session/artifacts";
+import { createArtifactNamespace } from "../../src/session/internal/artifact-namespace";
+import {
+	ManagedSessionDescendantStore,
+	managedDirectoryRoot,
+} from "../../src/session/internal/managed-session-storage";
 import { SessionManager } from "../../src/session/session-manager";
 import { DEFAULT_ARTIFACT_MAX_BYTES } from "../../src/session/streaming-output";
 import type { ToolSession } from "../../src/tools";
@@ -84,6 +90,28 @@ describe("artifact path allocation for managed sessions", () => {
 		}
 		// Returning nothing is not a bypass of the closed-session guard.
 		await expect(session.allocateArtifactPath("render_mermaid")).rejects.toThrow();
+	});
+
+	it.skipIf(process.platform !== "linux")("leaves an adopted namespace's next ID for actual publication", async () => {
+		const session = await managedSession();
+		const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "gjc-adopted-artifacts-"));
+		roots.push(dir);
+		const parent = new ManagedSessionDescendantStore(managedDirectoryRoot(dir), dir);
+		try {
+			const manager = ArtifactManager.openNamespaceManager(parent, await createArtifactNamespace(parent));
+			try {
+				session.adoptArtifactManager(manager);
+				expect(await session.allocateArtifactPath("render_mermaid")).toEqual({});
+				expect(await session.saveArtifact("published", "bash")).toBe("0");
+				expect(await session.readArtifactText("0")).toBe("published");
+			} finally {
+				session.releaseArtifactManager(manager);
+				manager.close();
+			}
+		} finally {
+			parent.close();
+			await session.close();
+		}
 	});
 
 	it("does not cite an artifact render_mermaid could not write", async () => {

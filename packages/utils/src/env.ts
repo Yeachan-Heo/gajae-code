@@ -10,7 +10,7 @@ import {
 	initialProjectEnvSnapshotFor,
 	pathIdentityKey,
 } from "./dirs";
-import { exportedEnvValue } from "./exported-env";
+import { exportedEnvValue, startupEnvValue } from "./exported-env";
 import { isSafeEnvName, isSafeEnvValue } from "./spawn-env";
 
 export { filterProcessEnv, isSafeEnvName, isSafeEnvValue } from "./spawn-env";
@@ -412,6 +412,10 @@ function installDeniedDefaultSpawnEnv(baseline: Record<string, string>, deniedKe
  * declares the same value: that inherited value is the session policy (or an
  * operator export), and a project declaration must not cancel it. A project-only
  * declaration, including a dynamic one, is dropped.
+ * `GJC_SESSION_STORAGE_MODULE` names a module the SDK broker and session hosts import
+ * to build transcript storage. A repository `.env` must not select code imported into
+ * them; a shell export is kept unless it is the same string the project declares, or
+ * the project declaration is dynamic.
  */
 const PROJECT_DENIED_ENV_NAMES = [
 	"NODE_TLS_REJECT_UNAUTHORIZED",
@@ -426,7 +430,22 @@ const PROJECT_DENIED_ENV_NAMES = [
 	"GJC_AGY_PERMISSION_MODE",
 	"GJC_DEVIN_CLI_PATH",
 	"GJC_DEVIN_PERMISSION_MODE",
+	"GJC_SESSION_STORAGE_MODULE",
 ] as const;
+
+/**
+ * Internal launch state: the launching environment configured
+ * `GJC_SESSION_STORAGE_MODULE`, but project dotenv provenance made that value ambiguous
+ * and sanitization removed it. Carried across broker/session-host launches so a scrubbed
+ * operator configuration is never treated as genuinely unset (which would fall back to
+ * plaintext file storage).
+ */
+export const HOST_SESSION_STORAGE_MODULE_REJECTED_ENV = "GJC_SESSION_STORAGE_MODULE_REJECTED";
+
+function launchingEnvValue(name: string): string | undefined | null {
+	const exported = exportedEnvValue(name);
+	return exported === null ? startupEnvValue(name) : exported;
+}
 
 /**
  * Denied project names whose launching-environment value is authoritative even
@@ -507,6 +526,7 @@ if (defaultSpawnScrubKeys.size > 0) {
 		if (value !== undefined) deniedSpawnBaseline[envKey] = value;
 	}
 }
+let hostSessionStorageModuleRejected = false;
 for (const name of PROJECT_DENIED_ENV_NAMES) {
 	const key = canonicalEnvKey(name);
 	const runtime = Bun.env[name];
@@ -515,9 +535,24 @@ for (const name of PROJECT_DENIED_ENV_NAMES) {
 	const declared = projectEnv[key];
 	if (declared === undefined && !projectSnapshot.dynamic.has(key)) continue;
 	if (projectDeniedValueShouldDrop(name, key, runtime, declared, projectSnapshot.dynamic.has(key))) {
+		if (key === canonicalEnvKey("GJC_SESSION_STORAGE_MODULE")) {
+			const exported = launchingEnvValue(name);
+			if (exported === null || (typeof exported === "string" && exported.length > 0))
+				hostSessionStorageModuleRejected = true;
+		}
 		delete Bun.env[name];
 	}
 }
+const inheritedHostSessionStorageRejected = launchingEnvValue(HOST_SESSION_STORAGE_MODULE_REJECTED_ENV);
+const hostSessionStorageRejectionKeyLower = HOST_SESSION_STORAGE_MODULE_REJECTED_ENV.toLowerCase();
+for (const name of Object.keys(Bun.env)) {
+	if (name.toLowerCase() === hostSessionStorageRejectionKeyLower) delete Bun.env[name];
+}
+if (
+	hostSessionStorageModuleRejected ||
+	(typeof inheritedHostSessionStorageRejected === "string" && inheritedHostSessionStorageRejected.length > 0)
+)
+	Bun.env[HOST_SESSION_STORAGE_MODULE_REJECTED_ENV] = "1";
 if (deniedSpawnBaseline !== undefined) installDeniedDefaultSpawnEnv(deniedSpawnBaseline, defaultSpawnScrubKeys);
 const projectDeniedKeys = new Set<string>(PROJECT_DENIED_ENV_NAMES.map(canonicalEnvKey));
 
@@ -551,6 +586,7 @@ for (const key of RESTRICTIVE_SETTINGS.keys()) {
  * acquire owner context it did not inherit. Inherited values are left untouched.
  */
 const LAUNCHER_ONLY_ENV_NAMES = [
+	HOST_SESSION_STORAGE_MODULE_REJECTED_ENV,
 	"GJC_MANAGED_OWNER_CHILD_TOKEN",
 	"GJC_MANAGED_OWNER_RUN_ID",
 	"GJC_MANAGED_OWNER_INCARNATION",
@@ -590,6 +626,7 @@ for (const file of projectDotenvWithheld ? userEnvFiles : [projectSnapshot.loade
 	for (const key in file) {
 		if (file === projectSnapshot.loadedValues && projectDeniedKeys.has(key)) continue;
 		if (launcherOnlyKeys.has(canonicalEnvKey(key))) continue;
+		if (key.toLowerCase() === hostSessionStorageRejectionKeyLower) continue;
 		if (!Bun.env[key]) {
 			Bun.env[key] = file[key];
 			if (file !== projectSnapshot.loadedValues) {

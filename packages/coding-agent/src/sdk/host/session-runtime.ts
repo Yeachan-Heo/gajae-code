@@ -37,13 +37,17 @@ import {
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "../../extensibility/extensions";
 import { tagSdkLifecycleObserver } from "../../extensibility/extensions/function-hooks-internal";
 import type { AgentEndEvent } from "../../extensibility/shared-events";
-import { normalizeGoal } from "../../goals/state";
+import { isOrdinaryGoalOperation, normalizeGoal } from "../../goals/state";
 import { toAgentWireEventPayload, toCompactTurnStreamEventPayload } from "../../modes/shared/agent-wire/event-envelope";
 import type { AgentSessionEvent, QueuedRunStartFailure } from "../../session/agent-session";
 import { clearContextForCommand } from "../../session/context-clear";
 import { isQueuedSubmissionUncertainError } from "../../session/internal/prompt-ingress-refusal";
 import { RESPONSE_LANGUAGE_REMINDER_TYPE } from "../../session/response-language";
 import type { SdkRunCapability } from "../../session/sdk-run-capability";
+import {
+	establishHostStorageIdentityForSessionManager,
+	hostStorageModuleForSessionManager,
+} from "../../session/session-manager";
 import {
 	boundTerminalRetentionState,
 	findOwnedRegistrationsForTurn,
@@ -504,6 +508,8 @@ export interface SdkOnlyReconciliationStore {
 }
 
 export interface SdkOnlyTerminalAbortSeams {
+	/** Trusted in-process human controls; deliberately absent from ExtensionContext. */
+	registerHumanGoalStopAbort?: (abort: (key: string) => Promise<unknown>) => void;
 	/** Factory-owned identity for shared image budgets; never supplied by a client or extension context. */
 	getImageAdmissionSession?: () => object;
 	/** Definitive event-driven observation: never abort, seal or quarantine a run to reclaim images. */
@@ -511,6 +517,7 @@ export interface SdkOnlyTerminalAbortSeams {
 	getReconciliationStore?: () => SdkOnlyReconciliationStore | undefined;
 	getTerminalTurnEpoch: () => number | undefined;
 	getActivePromptHandle: () => string | undefined;
+	getActiveSdkRunToken?: () => string | undefined;
 	onDeadlineRecoveryCheckpointForTests?: (checkpoint: SdkOnlyDeadlineRecoveryCheckpoint) => void;
 	onPersistenceInstrumentationForTests?: (event: PersistenceInstrumentationEvent) => void;
 	/** Re-read the active prompt's owning SDK connection for the owner-mismatch
@@ -4104,6 +4111,7 @@ function createControlSurface(
 			mode: "terminal";
 			scope?: "turn" | "owned";
 			operator?: boolean;
+			expectedSdkRunToken?: string;
 			expectedTurnId?: string;
 			expectedHoldGeneration?: number;
 		},
@@ -4142,6 +4150,7 @@ function createControlSurface(
 					mode: "terminal",
 					scope,
 					...(input.operator === true ? { operator: true } : {}),
+					...(input.expectedSdkRunToken !== undefined ? { expectedSdkRunToken: input.expectedSdkRunToken } : {}),
 					...(input.expectedTurnId !== undefined ? { expectedTurnId: input.expectedTurnId } : {}),
 					...(input.expectedHoldGeneration !== undefined
 						? { expectedHoldGeneration: input.expectedHoldGeneration }
@@ -4528,8 +4537,11 @@ function createControlSurface(
 				return result;
 			};
 			const abortingConnectionId = sdkControlRequesterContext.getStore();
-			let handle = terminalAbortSeams.getActivePromptHandle();
-			let epoch = terminalAbortSeams.getTerminalTurnEpoch();
+			const expectedTurnActive = (): boolean =>
+				input.expectedSdkRunToken === undefined ||
+				terminalAbortSeams.getActiveSdkRunToken?.() === input.expectedSdkRunToken;
+			let handle = expectedTurnActive() ? terminalAbortSeams.getActivePromptHandle() : undefined;
+			let epoch = expectedTurnActive() ? terminalAbortSeams.getTerminalTurnEpoch() : undefined;
 			// Set when the no-effect reservation found an existing SAME-input row or
 			// tombstone: the caller re-runs the replay snapshot instead of returning
 			// a no-active result over the original row's replay authority (review
@@ -4606,7 +4618,11 @@ function createControlSurface(
 				await finalizeNoEffectReservation(result);
 				return result;
 			};
+			const expectedRunTokenMismatch = (): boolean =>
+				input.expectedSdkRunToken !== undefined &&
+				terminalAbortSeams.getActiveSdkRunToken?.() !== input.expectedSdkRunToken;
 			const conditionalIdentityMismatch = (): boolean =>
+				expectedRunTokenMismatch() ||
 				(input.expectedTurnId !== undefined && activePromptOwner.turnId !== input.expectedTurnId) ||
 				(input.expectedHoldGeneration !== undefined &&
 					(activePromptOwner.awaitedHoldGeneration ?? 0) !== input.expectedHoldGeneration);
@@ -4643,8 +4659,8 @@ function createControlSurface(
 				// fall through to ACTIVE terminalization when it won the race
 				// (review thread P1); the active-turn marker write replaces the
 				// no-effect reservation.
-				const recheckedHandle = terminalAbortSeams.getActivePromptHandle();
-				const recheckedEpoch = terminalAbortSeams.getTerminalTurnEpoch();
+				const recheckedHandle = expectedTurnActive() ? terminalAbortSeams.getActivePromptHandle() : undefined;
+				const recheckedEpoch = expectedTurnActive() ? terminalAbortSeams.getTerminalTurnEpoch() : undefined;
 				if (!recheckedHandle || recheckedEpoch === undefined) {
 					// An accepted SDK queue owner is independent of the root prompt. Remove
 					// only this requester's exact queued submissions, and do not claim the
@@ -4711,8 +4727,8 @@ function createControlSurface(
 				// connection now owns the turn, fall through to ACTIVE
 				// terminalization (the active-turn marker write replaces the
 				// no-effect reservation) (review thread P1).
-				const recheckedHandle = terminalAbortSeams.getActivePromptHandle();
-				const recheckedEpoch = terminalAbortSeams.getTerminalTurnEpoch();
+				const recheckedHandle = expectedTurnActive() ? terminalAbortSeams.getActivePromptHandle() : undefined;
+				const recheckedEpoch = expectedTurnActive() ? terminalAbortSeams.getTerminalTurnEpoch() : undefined;
 				const recheckedOwners = currentOwnerConnectionIds();
 				if (
 					!recheckedHandle ||
@@ -4885,6 +4901,7 @@ function createControlSurface(
 			// A new prompt won the race while the marker was being persisted. Never
 			// apply this request to that later handle; replay remains a safe uncertainty.
 			if (
+				!expectedTurnActive() ||
 				terminalAbortSeams.getActivePromptHandle() !== handle ||
 				terminalAbortSeams.getTerminalTurnEpoch() !== epoch
 			) {
@@ -5122,6 +5139,9 @@ function createControlSurface(
 	 * Ephemeral side question (`/btw`): answered from the session-owned runner,
 	 * owning no turn and appending nothing to the transcript.
 	 */
+	terminalAbortSeams?.registerHumanGoalStopAbort?.(key =>
+		terminalAbort({ mode: "terminal", scope: "owned", operator: true }, key),
+	);
 	const askBtw = createBtwAskHandler(askEphemeralQuestion);
 	// A steer with a clientRef is reserved durably before dispatch, so a retry of
 	// the same clientRef replays the recorded outcome instead of queueing again.
@@ -5442,8 +5462,15 @@ function createControlSurface(
 			);
 		},
 		setPlanMode: on => (ctx.setPlanMode ? ctx.setPlanMode(on) : unavailable("mode.plan.set")()),
-		operateGoal: (op, objective) =>
-			ctx.operateGoal ? ctx.operateGoal(op as never, objective) : unavailable("mode.goal.operate")(),
+		operateGoal: (op, objective) => {
+			// The SDK surface has no force-drop capability; fail closed on any
+			// non-ordinary operation before the ordinary drop path can run.
+			if (!isOrdinaryGoalOperation(op))
+				throw Object.assign(new Error("mode.goal.operate requires a supported op."), { code: "invalid_input" });
+			if (objective !== undefined && typeof objective !== "string")
+				throw Object.assign(new Error("mode.goal.operate objective must be a string."), { code: "invalid_input" });
+			return ctx.operateGoal ? ctx.operateGoal(op, objective) : unavailable("mode.goal.operate")();
+		},
 		replaceTodo: items => typed("todo.replace", { items }),
 		preferenceControl: (operation, input) => typed(operation, input),
 
@@ -5732,6 +5759,8 @@ export async function reattestMasterSessionIdentity(input: {
 	sessionId: string;
 	pid: number;
 	processIncarnation: string | undefined;
+	hostStorageModule?: string;
+	hostStorageIdentity?: string;
 }): Promise<MasterRoleAttestationV2 | undefined> {
 	const masterRole = masterDirectAttestation(input);
 	if (!masterRole) return undefined;
@@ -5748,6 +5777,8 @@ export async function reattestMasterSessionIdentity(input: {
 		);
 	});
 	if (!directExists) {
+		if (input.hostStorageModule !== undefined && input.hostStorageIdentity === undefined)
+			throw new Error("Host session storage identity is required to publish a host-store registration.");
 		await input.index.append({
 			type: "host_registered",
 			sessionId: input.sessionId,
@@ -5755,6 +5786,8 @@ export async function reattestMasterSessionIdentity(input: {
 			endpointGeneration: 0,
 			pid: input.pid,
 			processIncarnation: input.processIncarnation,
+			...(input.hostStorageModule === undefined ? {} : { hostStorageModule: input.hostStorageModule }),
+			...(input.hostStorageIdentity === undefined ? {} : { hostStorageIdentity: input.hostStorageIdentity }),
 			...(input.ephemeral ? { ephemeral: true } : {}),
 			masterRole,
 		});
@@ -9198,6 +9231,13 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			}
 		};
 		const startupImageCapture = captureStartupRuntimeImage();
+		const ensureCurrentBroker = () => {
+			const verifiedHostSessionStorageModule = hostStorageModuleForSessionManager(ctx.sessionManager);
+			return (options.ensureBrokerImpl ?? ensureBroker)({
+				agentDir: options.agentDir,
+				...(verifiedHostSessionStorageModule === undefined ? {} : { verifiedHostSessionStorageModule }),
+			});
+		};
 		const registerBroker = async (): Promise<void> => {
 			if (brokerRecoveryStopped || brokerRegistered) return;
 			if (brokerRegistrationInFlight !== undefined) {
@@ -9208,12 +9248,14 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 				try {
 					if (options.brokerRegistrationRequired && !options.lifecycleRequestId)
 						throw new Error("Lifecycle broker registration requires a request identity.");
-					await (options.ensureBrokerImpl ?? ensureBroker)({ agentDir: options.agentDir });
+					await ensureCurrentBroker();
 					if (brokerRecoveryStopped) return;
 					const index = await new SessionIndex(options.agentDir).open();
 					if (brokerRecoveryStopped) return;
 					const locator = await resolveSessionLocator(ctx.cwd, stateRoot);
 					const effectiveIncarnation = processIncarnation(process.pid);
+					const hostStorageModule = hostStorageModuleForSessionManager(ctx.sessionManager);
+					const hostStorageIdentity = establishHostStorageIdentityForSessionManager(ctx.sessionManager);
 					const direct = await reattestMasterSessionIdentity({
 						index,
 						locator,
@@ -9224,6 +9266,8 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 						sessionId,
 						pid: process.pid,
 						processIncarnation: effectiveIncarnation,
+						hostStorageModule,
+						hostStorageIdentity,
 					});
 					if (brokerRecoveryStopped) return;
 					let brokerRegistrationEvent: SessionIndexEvent | undefined;
@@ -9262,6 +9306,8 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 								pid: process.pid,
 								endpointMtimeMs,
 								endpointFileId,
+								...(hostStorageModule === undefined ? {} : { hostStorageModule }),
+								...(hostStorageIdentity === undefined ? {} : { hostStorageIdentity }),
 								...(ctx.sessionManager.isFilesystemConfined?.() === true
 									? { filesystemScope: "cwd" as const }
 									: {}),
@@ -9302,6 +9348,12 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 									? {}
 									: { hostIncarnation: expected.hostIncarnation }),
 								...(expected.masterRole === undefined ? {} : { masterRole: expected.masterRole }),
+								...(expected.hostStorageModule === undefined
+									? {}
+									: { hostStorageModule: expected.hostStorageModule }),
+								...(expected.hostStorageIdentity === undefined
+									? {}
+									: { hostStorageIdentity: expected.hostStorageIdentity }),
 								...(expected.filesystemScope === undefined
 									? {}
 									: { filesystemScope: expected.filesystemScope }),
@@ -9364,7 +9416,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 					return;
 				}
 				if (brokerRecoveryStopped) return;
-				if (brokerRegistered) await (options.ensureBrokerImpl ?? ensureBroker)({ agentDir: options.agentDir });
+				if (brokerRegistered) await ensureCurrentBroker();
 				else {
 					// Optional registration logs and resolves on failure; recovery must still count it
 					// as a failed attempt so the backoff holds instead of resetting every tick.

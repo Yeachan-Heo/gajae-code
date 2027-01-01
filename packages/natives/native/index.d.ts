@@ -1180,6 +1180,21 @@ export interface ContextLine {
 export declare function copyToClipboard(text: string): void
 
 /**
+ * Create an exclusive owner-only `.lock` file relative to the pinned parent
+ * directory.
+ *
+ * The complete record is written and synced through an owner-only private
+ * staging handle, then published at the `.lock` name with atomic no-replace
+ * semantics. Return `"exists"` for an existing entry or `"dev:ino"` for the
+ * newly published file.
+ *
+ * The initial lease record must contain 1..=4096 bytes. A failed record write
+ * removes only the verified private staging inode, never an existing or
+ * replacement `.lock` entry.
+ */
+export declare function createPinnedLockFile(path: string, parentDev: string, parentIno: string, data: Uint8Array): string
+
+/**
  * Returns the operating system's canonical path for the running executable.
  * Unlike argv, this is not supplied by the process caller.
  */
@@ -2494,7 +2509,7 @@ export declare function nativeBuildInfo(): BuildInfo
 
 /** Result of resolving an existing directory to its stable platform identity. */
 export type NativeCanonicalDirectoryIdentity =
-	| { ok: true; platform: "posix" | "win32"; canonicalPath: string; code?: never }
+	| { ok: true; platform: "posix" | "win32"; canonicalPath: string; dev: string; ino: string; fileId?: string; fileSystem?: string; code?: never }
 	| {
 			ok: false;
 			platform?: never;
@@ -2528,6 +2543,11 @@ export interface NativeDirectoryTreeEntry {
   relativePath: string
   kind: string
   dev: string
+  /**
+   * Original device identifier used for existing quarantine names after a
+   * verified serial rebind.
+   */
+  quarantineDev?: string
   ino: string
   nlink: string
   size: string
@@ -2608,6 +2628,12 @@ export interface NativeExactFileIdentity {
    * without requiring rename flags. Requires a complete single-link receipt.
    */
   retirePublication?: boolean
+  /**
+   * Permit the verified single-link direct-unlink fallback when the
+   * filesystem lacks no-replace rename support. Used only for inert managed
+   * remnants.
+   */
+  directUnlinkFallback?: boolean
 }
 
 /** Typed result of an identity-bound regular-file deletion or directory detach. */
@@ -3231,6 +3257,9 @@ export declare function readOwnerOnlyFile(path: string, maxBytes: number): Nativ
  */
 export declare function reassertRawTty(fd: number): boolean
 
+/** Replay only private retirements bound to the current transcript directory. */
+export declare function recoverTranscriptRetirements(parent: string, journal: string): NativeExactUnlinkResult
+
 export interface RecoveryFsIdentity {
   dev: string
   ino: string
@@ -3414,6 +3443,9 @@ export declare function retainBrokerPublication(agentDir: string): NativeRetaine
 export interface RetireIfUnclaimedResult {
   status: 'retired' | 'already_terminal' | 'claimed' | 'stale'
 }
+
+/** Retire one staged transcript under a durable profile-local intent. */
+export declare function retireTranscript(path: string, identity: NativeExactFileIdentity, journal: string): NativeExactUnlinkResult
 
 /** A raw v3 SDK frame paired with its actual WebSocket connection id. */
 export interface SdkFrameEvent {

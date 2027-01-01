@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as util from "node:util";
 import type * as natives from "@gajae-code/natives";
-import { validateNativeSecurityResult } from "../../sdk/session-readonly/inspection";
+import { canonicalDeviceId, validateNativeSecurityResult } from "../../sdk/session-readonly/inspection";
 import type { SessionStorageSnapshot } from "../../sdk/session-readonly/storage";
 import type { FileSessionStorage } from "../session-storage";
 import { parseFirstJsonlLine } from "../session-transcript-header";
@@ -14,6 +14,7 @@ import {
 	type TaskArtifactOwnerLocator,
 	type TaskArtifactOwnerStorageContext,
 } from "../task-artifact-owner-codec";
+import type { LegacyArtifactGcFence } from "./legacy-artifact-gc-fence";
 import type {
 	ManagedGcProtocolFileSnapshot,
 	ManagedGcProtocolScopeInput,
@@ -69,7 +70,7 @@ function verifyManagedDirectory(pathname: string, root: ManagedDirectoryRoot, st
 		const native = nativeScopeSecurity();
 		const security =
 			process.platform === "win32"
-				? native.verifyOwnerOnlyPathSecurityExpected(pathname, "directory", stat.dev, stat.ino)
+				? native.verifyOwnerOnlyPathSecurityExpected(pathname, "directory", canonicalDeviceId(stat.dev), stat.ino)
 				: native.verifyOwnerOnlyPathSecurity(pathname, "directory");
 		if (!validateNativeSecurityResult(security, "verify", "directory").ok) return false;
 		assertManagedDirectoryRoot(root);
@@ -86,7 +87,7 @@ function verifyManagedFile(pathname: string, root: ManagedDirectoryRoot, stat: f
 		const native = nativeScopeSecurity();
 		const security =
 			process.platform === "win32"
-				? native.verifyOwnerOnlyPathSecurityExpected(pathname, "file", stat.dev, stat.ino)
+				? native.verifyOwnerOnlyPathSecurityExpected(pathname, "file", canonicalDeviceId(stat.dev), stat.ino)
 				: native.verifyOwnerOnlyPathSecurity(pathname, "file");
 		if (!validateNativeSecurityResult(security, "verify", "file").ok) return false;
 		assertManagedDirectoryRoot(root);
@@ -293,6 +294,7 @@ export async function hasSiblingTaskArtifactOwnerTranscript(
 	locator: TaskArtifactOwnerLocator,
 	context: TaskArtifactOwnerStorageContext,
 	inspectProtocol?: ManagedGcProtocolScopeInspector,
+	gcFence?: LegacyArtifactGcFence,
 ): Promise<boolean> {
 	const root = path.resolve(context.sessionsRoot);
 	const authorityRoot = context.rootAuthority;
@@ -364,6 +366,10 @@ export async function hasSiblingTaskArtifactOwnerTranscript(
 			if (!verifyManagedDirectory(pathname, authorityRoot, stat)) return true;
 			if (entry.name.startsWith("v2-") && !parseV2ScopeBinding(storage, pathname, entry.name)) return true;
 			const names = fs.readdirSync(pathname).sort();
+			if (gcFence && pathname === path.dirname(transcriptPath)) {
+				if (totalManagedEntries + names.length > MAX_TRANSCRIPTS) return true;
+				gcFence.observeScope(names, transcriptPath);
+			}
 			if (names.some(name => name.startsWith(MANAGED_PROTOCOL_DIRECTORY) && name !== MANAGED_PROTOCOL_DIRECTORY))
 				return true;
 			totalManagedEntries += names.length;
@@ -557,7 +563,13 @@ export async function hasSiblingTaskArtifactOwnerTranscript(
 			const header = parseFirstJsonlLine(sibling.bytes);
 			if (header?.type !== "session" || typeof header.id !== "string") return true;
 			const siblingLocator = taskArtifactOwnerLocatorFromTranscriptBytes(sibling.bytes, header.id);
-			if (siblingLocator && JSON.stringify(siblingLocator) === JSON.stringify(locator)) return true;
+			if (
+				siblingLocator &&
+				siblingLocator.schemaVersion === locator.schemaVersion &&
+				siblingLocator.ownerId === locator.ownerId &&
+				siblingLocator.directoryIno === locator.directoryIno
+			)
+				return true;
 		} catch {
 			return true;
 		}

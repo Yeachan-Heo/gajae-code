@@ -8,12 +8,14 @@ import * as native from "@gajae-code/natives";
 import { logger } from "@gajae-code/utils";
 import { observeProcessIncarnation } from "../src/sdk/broker/process-incarnation";
 import {
+	canonicalDeviceId,
 	captureManagedFileNoFollow,
 	captureManagedFileNoFollowBounded,
 	MANAGED_ARTIFACT_MAX_FILE_BYTES,
 	type ManagedFileIdentity,
 	validateNativeSecurityResult,
 } from "../src/sdk/session-readonly/inspection";
+import { ManagedSessionScopeTestHooks } from "../src/sdk/session-readonly/scope";
 import {
 	ensureManagedDirectory,
 	ManagedAppendIdentityMismatchError,
@@ -2644,6 +2646,111 @@ describe("replacement cleanup receipt reconcile TOCTOU resilience", () => {
 			slot: receiptQuarantine(receiptIdentity, predecessor),
 		};
 	};
+	interface HighBitWindowsDeviceMocks {
+		serial: bigint;
+		signedSerial: bigint;
+		legacySerial: bigint;
+		legacyHex: string;
+		restorePlatform: () => void;
+	}
+	const installHighBitWindowsDeviceMocks = (): HighBitWindowsDeviceMocks => {
+		const serial = 0x80000001n;
+		const signedSerial = BigInt.asIntN(32, serial);
+		const legacySerial = BigInt.asUintN(64, signedSerial);
+		const platform = ManagedSessionScopeTestHooks.platform;
+		const rawLstat = fs.lstatSync.bind(fs);
+		const rawFstat = fs.fstatSync.bind(fs);
+		const rawOpen = fs.openSync.bind(fs);
+		const descriptors = new Map<number, string>();
+		const tracked = (target: unknown): boolean =>
+			/^(?:\.gjc-replace-(?:cleanup|receipt-pending)-|\.gjc-receipt-remove-)/.test(path.basename(String(target)));
+		const tagged = (stat: fs.BigIntStats): fs.BigIntStats =>
+			Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: serial }) as fs.BigIntStats;
+		vi.spyOn(fs, "openSync").mockImplementation(((target: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+			const descriptor = rawOpen(target, flags, mode);
+			descriptors.set(descriptor, path.resolve(String(target)));
+			return descriptor;
+		}) as typeof fs.openSync);
+		vi.spyOn(fs, "lstatSync").mockImplementation(((target: fs.PathLike, options?: fs.StatSyncOptions) => {
+			const stat = rawLstat(target, options) as fs.BigIntStats;
+			return typeof stat.dev === "bigint" && tracked(target) ? tagged(stat) : stat;
+		}) as typeof fs.lstatSync);
+		vi.spyOn(fs, "fstatSync").mockImplementation(((descriptor: number, options?: fs.StatSyncOptions) => {
+			const stat = rawFstat(descriptor, options) as fs.BigIntStats;
+			return typeof stat.dev === "bigint" && tracked(descriptors.get(descriptor) ?? "") ? tagged(stat) : stat;
+		}) as typeof fs.fstatSync);
+		ManagedSessionScopeTestHooks.platform = "win32";
+		return {
+			serial,
+			signedSerial,
+			legacySerial,
+			legacyHex: legacySerial.toString(16),
+			restorePlatform: () => {
+				ManagedSessionScopeTestHooks.platform = platform;
+			},
+		};
+	};
+	const currentProcessPublisher = (attemptId: string) => {
+		const observed = observeProcessIncarnation(process.pid);
+		if (observed.status !== "present") throw new Error("Test process identity unavailable");
+		return {
+			attemptId,
+			ownerId: randomUUID(),
+			pid: process.pid,
+			incarnation: observed.incarnation,
+			host: os.hostname(),
+		};
+	};
+	const deadProcessPublisher = (attemptId: string) => {
+		const observed = observeProcessIncarnation(process.pid);
+		if (observed.status !== "present") throw new Error("Test process identity unavailable");
+		return {
+			attemptId,
+			ownerId: randomUUID(),
+			pid: process.pid,
+			incarnation: observed.incarnation.replace(/\d+$/, digits => String(BigInt(digits) + 1n)),
+			host: os.hostname(),
+		};
+	};
+	const publishBaseHighBitCleanupReceipt = async (
+		mocks: HighBitWindowsDeviceMocks,
+		publisher: (attemptId: string) => unknown,
+	) => {
+		const destination = path.join(root, "session.jsonl");
+		const predecessorPath = path.join(root, "predecessor");
+		await Bun.write(destination, "successor\n");
+		await Bun.write(predecessorPath, "predecessor\n");
+		const predecessor = { ...snapshot(predecessorPath), dev: mocks.legacySerial.toString() };
+		const successor = { ...snapshot(destination), dev: mocks.legacySerial.toString() };
+		const attemptId = randomUUID();
+		const pending = path.join(root, `.gjc-replace-receipt-pending-${randomUUID()}.json`);
+		await Bun.write(
+			pending,
+			JSON.stringify({
+				version: 3,
+				staging: path.join(root, `.session.jsonl.${attemptId}.replacement`),
+				destination,
+				predecessor,
+				successor,
+				publisher: publisher(attemptId),
+			}),
+		);
+		const receiptIno = fs.lstatSync(pending, { bigint: true }).ino;
+		const predecessorInoHex = BigInt(predecessor.ino).toString(16);
+		const receiptInoHex = receiptIno.toString(16);
+		const receipt = path.join(
+			root,
+			`.gjc-replace-cleanup-${mocks.legacyHex}-${predecessorInoHex}-receipt-${mocks.legacyHex}-${receiptInoHex}.json`,
+		);
+		fs.renameSync(pending, receipt);
+		return {
+			receipt,
+			receiptIno,
+			receiptInoHex,
+			predecessorInoHex,
+			bytes: Buffer.from(await Bun.file(receipt).arrayBuffer()),
+		};
+	};
 	const invalidRequest = () =>
 		({
 			ok: false,
@@ -3050,6 +3157,233 @@ describe("replacement cleanup receipt reconcile TOCTOU resilience", () => {
 			}
 		});
 	}
+
+	for (const scrubSlot of [false, true] as const) {
+		it(`accepts a signed Windows device id during canonical receipt retirement: ${scrubSlot ? "scrubbed" : "retained"} slot`, async () => {
+			const store = new ManagedSessionDescendantStore(managedDirectoryRoot(root), root);
+			const platform = Object.getOwnPropertyDescriptor(process, "platform");
+			const rawLstat = fs.lstatSync.bind(fs);
+			const rawFstat = fs.fstatSync.bind(fs);
+			const rawOpen = fs.openSync.bind(fs);
+			const rawRead = fs.readSync.bind(fs);
+			const writePrivate = async (pathname: string, content: string) => {
+				await Bun.write(pathname, content);
+				await fsp.chmod(pathname, 0o600);
+			};
+			const descriptors = new Map<number, string>();
+			let receipt = "";
+			let slot = "";
+			let placeholder = "";
+			let receiptFstatCount = 0;
+			let raced = false;
+			const signedDev = -1n;
+			const signedPath = (target: unknown): boolean => {
+				const base = path.basename(String(target));
+				return base.startsWith(".gjc-replace-cleanup-") || base.startsWith(".gjc-receipt-remove-");
+			};
+			const signed = (stat: fs.BigIntStats): fs.BigIntStats =>
+				Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: signedDev }) as fs.BigIntStats;
+			vi.spyOn(fs, "openSync").mockImplementation(((target: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+				const descriptor = rawOpen(target, flags, mode);
+				descriptors.set(descriptor, path.resolve(String(target)));
+				return descriptor;
+			}) as typeof fs.openSync);
+			vi.spyOn(fs, "lstatSync").mockImplementation(((target: fs.PathLike, options?: fs.StatSyncOptions) => {
+				const stat = rawLstat(target, options) as fs.BigIntStats;
+				return typeof stat.dev === "bigint" && signedPath(target) ? signed(stat) : stat;
+			}) as typeof fs.lstatSync);
+			vi.spyOn(fs, "fstatSync").mockImplementation(((descriptor: number, options?: fs.StatSyncOptions) => {
+				if (!raced && receipt && descriptors.get(descriptor) === path.resolve(receipt)) {
+					receiptFstatCount += 1;
+					if (receiptFstatCount === 2) {
+						raced = true;
+						fs.renameSync(receipt, slot);
+						fs.renameSync(placeholder, receipt);
+					}
+				}
+				const stat = rawFstat(descriptor, options) as fs.BigIntStats;
+				return typeof stat.dev === "bigint" && signedPath(descriptors.get(descriptor) ?? "") ? signed(stat) : stat;
+			}) as typeof fs.fstatSync);
+			try {
+				const file = path.join(root, "session.jsonl");
+				await writePrivate(file, "before\n");
+				const expected = store.captureBoundedAppendExpectation("session.jsonl")!;
+				const predecessorPath = path.join(root, "predecessor");
+				await writePrivate(predecessorPath, "predecessor\n");
+				const predecessor = rawLstat(predecessorPath, { bigint: true });
+				const receiptDevHex = canonicalDeviceId(signedDev, "win32").toString(16);
+				const predecessorDevHex = BigInt.asUintN(64, predecessor.dev).toString(16);
+				const predecessorInoHex = BigInt.asUintN(64, predecessor.ino).toString(16);
+				const pending = path.join(root, `.gjc-replace-receipt-pending-${randomUUID()}.json`);
+				await writePrivate(pending, "peer receipt\n");
+				const receiptIno = rawLstat(pending, { bigint: true }).ino;
+				const receiptInoHex = BigInt.asUintN(64, receiptIno).toString(16);
+				receipt = path.join(
+					root,
+					`.gjc-replace-cleanup-${predecessorDevHex}-${predecessorInoHex}-receipt-${receiptDevHex}-${receiptInoHex}.json`,
+				);
+				fs.renameSync(pending, receipt);
+				slot = path.join(
+					root,
+					`.gjc-receipt-remove-${receiptDevHex}-${receiptInoHex}-${predecessorDevHex}-${predecessorInoHex}`,
+				);
+				placeholder = path.join(root, `receipt-placeholder-${randomUUID()}`);
+				await writePrivate(placeholder, "");
+				Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+				let scrubbed = false;
+				vi.spyOn(fs, "readSync").mockImplementation(((
+					descriptor: number,
+					buffer: Buffer,
+					offset: number,
+					length: number,
+					position: number | null,
+				) => {
+					if (scrubSlot && !scrubbed && descriptors.get(descriptor) === slot) {
+						scrubbed = true;
+						fs.truncateSync(slot, 0);
+					}
+					return rawRead(descriptor, buffer, offset, length, position);
+				}) as typeof fs.readSync);
+				store.appendExpectedSync("session.jsonl", Buffer.from("after\n"), expected);
+				expect(await Bun.file(file).text()).toBe("before\nafter\n");
+				expect(fs.existsSync(receipt)).toBe(true);
+				expect(fs.lstatSync(slot, { bigint: true }).size).toBe(scrubSlot ? 0n : BigInt("peer receipt\n".length));
+			} finally {
+				store.close();
+				if (platform) Object.defineProperty(process, "platform", platform);
+			}
+		});
+	}
+
+	it("defers a live publisher's base-format high-bit Windows receipt without rejecting it", async () => {
+		const mocks = installHighBitWindowsDeviceMocks();
+		try {
+			const { receipt, bytes } = await publishBaseHighBitCleanupReceipt(mocks, currentProcessPublisher);
+			const ino = fs.lstatSync(receipt, { bigint: true }).ino;
+
+			replay("base-highbit-live");
+
+			expect(fs.existsSync(path.join(root, "base-highbit-live"))).toBe(true);
+			expect(fs.lstatSync(receipt, { bigint: true }).ino).toBe(ino);
+			expect(Buffer.from(await Bun.file(receipt).arrayBuffer()).equals(bytes)).toBe(true);
+		} finally {
+			mocks.restorePlatform();
+		}
+	});
+
+	it("quarantines a dead publisher's base-format high-bit Windows receipt", async () => {
+		const mocks = installHighBitWindowsDeviceMocks();
+		try {
+			const { receipt, receiptIno, receiptInoHex, predecessorInoHex, bytes } =
+				await publishBaseHighBitCleanupReceipt(mocks, deadProcessPublisher);
+			const realExactUnlink = native.exactUnlink;
+			let expectedIdentity: Parameters<typeof native.exactUnlink>[1] | undefined;
+			vi.spyOn(native, "exactUnlink").mockImplementation((pathname, expected) => {
+				if (pathname !== receipt) return realExactUnlink(pathname, expected);
+				expectedIdentity = expected;
+				const detachedPath = path.join(root, expected.quarantineName!);
+				fs.renameSync(pathname, detachedPath);
+				return { ok: true, detachedPath };
+			});
+
+			replay("base-highbit-dead");
+
+			expect(fs.existsSync(path.join(root, "base-highbit-dead"))).toBe(true);
+			expect(fs.existsSync(receipt)).toBe(false);
+			const slotName = `.gjc-receipt-remove-${mocks.serial.toString(16)}-${receiptInoHex}-${mocks.serial.toString(16)}-${predecessorInoHex}`;
+			expect(expectedIdentity).toMatchObject({
+				dev: mocks.serial,
+				ino: receiptIno,
+				detachOnly: true,
+				quarantineName: slotName,
+			});
+			expect(Buffer.from(await Bun.file(path.join(root, slotName)).arrayBuffer()).equals(bytes)).toBe(true);
+		} finally {
+			mocks.restorePlatform();
+		}
+	});
+
+	it("reconciles a base-format high-bit Windows pending receipt through filename and JSON identity binding", async () => {
+		const mocks = installHighBitWindowsDeviceMocks();
+		try {
+			const destination = path.join(root, "session.jsonl");
+			const predecessorPath = path.join(root, "predecessor");
+			await Bun.write(destination, "successor\n");
+			await Bun.write(predecessorPath, "predecessor\n");
+			const predecessor = { ...snapshot(predecessorPath), dev: mocks.legacySerial.toString() };
+			const successor = { ...snapshot(destination), dev: mocks.legacySerial.toString() };
+			const temp = path.join(root, `.gjc-replace-receipt-pending-${randomUUID()}.json`);
+			await Bun.write(
+				temp,
+				JSON.stringify({
+					version: 3,
+					staging: path.join(root, ".session.replacement"),
+					destination,
+					predecessor,
+					successor,
+				}),
+			);
+			const pendingIno = fs.lstatSync(temp, { bigint: true }).ino;
+			const predecessorInoHex = BigInt(predecessor.ino).toString(16);
+			const pendingInoHex = pendingIno.toString(16);
+			const pendingPath = path.join(
+				root,
+				`.gjc-replace-receipt-pending-${mocks.legacyHex}-${predecessorInoHex}-receipt-${mocks.legacyHex}-${pendingInoHex}.json`,
+			);
+			fs.renameSync(temp, pendingPath);
+			const expectedReceipt = path.join(
+				root,
+				`.gjc-replace-cleanup-${mocks.serial.toString(16)}-${predecessorInoHex}-receipt-${mocks.serial.toString(16)}-${pendingInoHex}.json`,
+			);
+			const realRenameNoReplacePath = native.renameNoReplacePath;
+			let publishedTo: string | undefined;
+			vi.spyOn(native, "renameNoReplacePath").mockImplementation((source, target) => {
+				if (source === pendingPath) publishedTo = target;
+				return realRenameNoReplacePath(source, target);
+			});
+
+			replay("base-highbit-pending");
+
+			expect(fs.existsSync(path.join(root, "base-highbit-pending"))).toBe(true);
+			expect(fs.existsSync(pendingPath)).toBe(false);
+			expect(publishedTo).toBe(expectedReceipt);
+		} finally {
+			mocks.restorePlatform();
+		}
+	});
+
+	it("preserves an aged legacy-spelled retirement slot bound to a base-format high-bit receipt", async () => {
+		const mocks = installHighBitWindowsDeviceMocks();
+		try {
+			const pending = path.join(root, `.gjc-replace-receipt-pending-${randomUUID()}.json`);
+			await Bun.write(pending, "receipt\n");
+			const receiptIno = fs.lstatSync(pending, { bigint: true }).ino;
+			const predecessorIno = 0x2222n;
+			const receiptInoHex = receiptIno.toString(16);
+			const predecessorInoHex = predecessorIno.toString(16);
+			const slotName = `.gjc-receipt-remove-${mocks.legacyHex}-${receiptInoHex}-${mocks.legacyHex}-${predecessorInoHex}`;
+			const slot = path.join(root, slotName);
+			fs.renameSync(pending, slot);
+			fs.truncateSync(slot, 0);
+			fs.utimesSync(slot, 1, 2);
+			await Bun.write(
+				path.join(
+					root,
+					`.gjc-replace-cleanup-${mocks.legacyHex}-${predecessorInoHex}-receipt-${mocks.legacyHex}-${receiptInoHex}.json`,
+				),
+				"",
+			);
+			const before = fs.lstatSync(slot, { bigint: true });
+
+			const result = reapScrubbedProtocolRemnantsSync(root);
+
+			expect(result).toEqual({ reaped: 0, failures: 0 });
+			expect(fs.lstatSync(slot, { bigint: true }).ino).toBe(before.ino);
+			fs.unlinkSync(slot);
+		} finally {
+			mocks.restorePlatform();
+		}
+	});
 
 	for (const change of [
 		"promotion",
@@ -4382,6 +4716,55 @@ describe("FileSessionStorageWriter path security", () => {
 		await fsp.rm(agentDir, { recursive: true, force: true });
 	});
 
+	it("accepts a verified Windows serial renumbering for a frozen managed writer security context", () => {
+		const volume = "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}";
+		const agentDir = path.dirname(tempDir);
+		let shift = false;
+		const rawLstat = fs.lstatSync.bind(fs);
+		const lstat = vi.spyOn(fs, "lstatSync").mockImplementation(((
+			target: fs.PathLike,
+			options?: fs.StatSyncOptions,
+		) => {
+			const stat = rawLstat(target, options) as fs.BigIntStats;
+			if (!shift || typeof stat.dev !== "bigint" || path.resolve(String(target)) !== path.resolve(agentDir))
+				return stat;
+			return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, {
+				dev: stat.dev + 1n,
+			}) as fs.BigIntStats;
+		}) as typeof fs.lstatSync);
+		ManagedSessionScopeTestHooks.platform = "win32";
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity = pathname => {
+			const stat = fs.lstatSync(pathname, { bigint: true });
+			return {
+				ok: true,
+				platform: "win32",
+				canonicalPath: `${volume}\\sessions`,
+				dev: stat.dev.toString(),
+				ino: stat.ino.toString(),
+			};
+		};
+		try {
+			const securityContext = createManagedSessionSecurityContext({
+				agentDir,
+				sessionsRoot: tempDir,
+				sessionDir: tempDir,
+				rootAuthority: managedDirectoryRoot(agentDir),
+			});
+			shift = true;
+			const destination = path.join(tempDir, "serially-renumbered.jsonl");
+			const writer = storage.openStagedWriter(destination, { securityContext });
+			writer.writeLine(Buffer.from('{"type":"session"}\n', "utf8"));
+			writer.fsync();
+			writer.closeSync();
+			writer.publishNoReplace();
+			expect(fs.existsSync(destination)).toBe(true);
+		} finally {
+			ManagedSessionScopeTestHooks.platform = undefined;
+			ManagedSessionScopeTestHooks.resolveDirectoryIdentity = undefined;
+			lstat.mockRestore();
+		}
+	});
+
 	it.skipIf(process.platform !== "linux")(
 		"refuses a shared recovery root even for a private session directory",
 		async () => {
@@ -5484,6 +5867,256 @@ describe("FileSessionStorage.deleteSessionVerified artifact-first", () => {
 		expect(fs.existsSync(transcriptPath)).toBe(true);
 	});
 
+	it("reconciles a crash after native exchange moved the transcript to the planned quarantine", async () => {
+		for (const mode of ["full", "scrubbed", "scrubbed-no-placeholder"] as const) {
+			const name = `exchange-crash-${mode}`;
+			const transcriptPath = await createTranscript(name);
+			const plannedTranscriptPath = path.join(tempDir, `.gjc-delete-${name}-transcript`);
+			const plannedArtifactsPath = path.join(tempDir, `.gjc-delete-${name}-artifacts`);
+			const transcriptIdentity = verifiedIdentity(transcriptPath);
+			await fsp.rename(transcriptPath, plannedTranscriptPath);
+			if (mode !== "scrubbed-no-placeholder") await fsp.writeFile(transcriptPath, "", { mode: 0o600 });
+			if (mode !== "full") await fsp.truncate(plannedTranscriptPath, 0);
+			const result = await storage.deleteSessionVerified({
+				sessionsRoot: tempDir,
+				transcriptPath,
+				sessionId: "session-id",
+				cwd: tempDir,
+				transcriptIdentity,
+				plannedArtifactsPath,
+				plannedTranscriptPath,
+				artifactsRemoved: true,
+			});
+			expect(result).toEqual({ kind: "deleted" });
+			expect(await fsp.stat(transcriptPath).catch(() => null)).toBeNull();
+			expect(await fsp.stat(plannedTranscriptPath).catch(() => null)).toBeNull();
+		}
+	});
+
+	it("recovers when transcript quarantine replay is interrupted between rename and unlink", async () => {
+		for (const withSuccessor of [false, true]) {
+			const name = `exchange-replay-interrupt-${withSuccessor ? "successor" : "free"}`;
+			const transcriptPath = await createTranscript(name);
+			const plannedTranscriptPath = path.join(tempDir, `.gjc-delete-${name}-transcript`);
+			const plannedArtifactsPath = path.join(tempDir, `.gjc-delete-${name}-artifacts`);
+			const transcriptIdentity = verifiedIdentity(transcriptPath);
+			await fsp.rename(transcriptPath, plannedTranscriptPath);
+			if (withSuccessor) await fsp.writeFile(transcriptPath, "live successor", { mode: 0o600 });
+			else await fsp.writeFile(transcriptPath, "", { mode: 0o600 });
+			let interrupted = false;
+			const actualDirect = native.exactUnlinkDirect;
+			const direct = vi.spyOn(native, "exactUnlinkDirect").mockImplementation((file, identity) => {
+				const quarantineName = (identity as { quarantineName?: string }).quarantineName;
+				if (!interrupted && file === plannedTranscriptPath && quarantineName) {
+					interrupted = true;
+					fs.renameSync(file, path.join(path.dirname(file), quarantineName));
+					return { ok: false, code: "io_error" } as ReturnType<typeof actualDirect>;
+				}
+				return actualDirect(file, identity);
+			});
+			const target: VerifiedSessionDeleteTarget = {
+				sessionsRoot: tempDir,
+				transcriptPath,
+				sessionId: "session-id",
+				cwd: tempDir,
+				transcriptIdentity,
+				plannedArtifactsPath,
+				plannedTranscriptPath,
+				artifactsRemoved: true,
+			};
+			try {
+				const first = await storage.deleteSessionVerified(target);
+				expect(interrupted).toBe(true);
+				expect(first.kind).toBe("cleanup_pending");
+				if (first.kind === "cleanup_pending" && first.phase !== "transcript") throw new Error("unreachable");
+				const second = await storage.deleteSessionVerified({
+					...target,
+					...(first.kind === "cleanup_pending" && first.retainedSuccessorPath
+						? { retainedTranscriptSuccessorPath: first.retainedSuccessorPath }
+						: {}),
+				});
+				if (withSuccessor) {
+					expect(second.kind).toBe("cleanup_pending");
+					expect(await fsp.readFile(transcriptPath, "utf8")).toBe("live successor");
+					expect(await fsp.stat(plannedTranscriptPath).catch(() => null)).toBeNull();
+					expect(await fsp.stat(`${plannedTranscriptPath}.removing`).catch(() => null)).toBeNull();
+				} else {
+					expect(second).toEqual({ kind: "deleted" });
+				}
+				const entries = await fsp.readdir(tempDir);
+				for (const entry of entries.filter(candidate => candidate.includes(name))) {
+					const content = await fsp.readFile(path.join(tempDir, entry), "utf8").catch(() => "");
+					expect(content).not.toContain('"type":"session"');
+				}
+			} finally {
+				direct.mockRestore();
+			}
+		}
+	});
+
+	it("preserves a possible successor while completing exchange-crash detached payload cleanup", async () => {
+		const transcriptPath = await createTranscript("exchange-crash-successor");
+		const plannedTranscriptPath = path.join(tempDir, ".gjc-delete-exchange-crash-successor-transcript");
+		const plannedArtifactsPath = path.join(tempDir, ".gjc-delete-exchange-crash-successor-artifacts");
+		const transcriptIdentity = verifiedIdentity(transcriptPath);
+		await fsp.rename(transcriptPath, plannedTranscriptPath);
+		await fsp.writeFile(transcriptPath, "live successor", { mode: 0o600 });
+		const result = await storage.deleteSessionVerified({
+			sessionsRoot: tempDir,
+			transcriptPath,
+			sessionId: "session-id",
+			cwd: tempDir,
+			transcriptIdentity,
+			plannedArtifactsPath,
+			plannedTranscriptPath,
+			artifactsRemoved: true,
+		});
+		expect(result.kind).toBe("cleanup_pending");
+		if (result.kind !== "cleanup_pending" || result.phase !== "transcript") throw new Error("unreachable");
+		expect(result.retainedSuccessorPath).toBe(transcriptPath);
+		expect(await fsp.readFile(transcriptPath, "utf8")).toBe("live successor");
+		expect(await fsp.stat(plannedTranscriptPath).catch(() => null)).toBeNull();
+		const retried = await storage.deleteSessionVerified({
+			sessionsRoot: tempDir,
+			transcriptPath,
+			sessionId: "session-id",
+			cwd: tempDir,
+			transcriptIdentity,
+			plannedArtifactsPath,
+			plannedTranscriptPath,
+			retainedTranscriptSuccessorPath: transcriptPath,
+			artifactsRemoved: true,
+		});
+		expect(retried.kind).toBe("cleanup_pending");
+		if (retried.kind !== "cleanup_pending" || retried.phase !== "transcript") throw new Error("unreachable");
+		expect(retried.retainedSuccessorPath).toBe(transcriptPath);
+		expect(await fsp.readFile(transcriptPath, "utf8")).toBe("live successor");
+	});
+
+	it("removes a stale pre-exchange placeholder before normal transcript deletion", async () => {
+		const transcriptPath = await createTranscript("pre-exchange-placeholder");
+		const plannedTranscriptPath = path.join(tempDir, ".gjc-delete-pre-exchange-transcript");
+		const plannedArtifactsPath = path.join(tempDir, ".gjc-delete-pre-exchange-artifacts");
+		const transcriptIdentity = verifiedIdentity(transcriptPath);
+		await fsp.writeFile(plannedTranscriptPath, "", { mode: 0o600 });
+		const result = await storage.deleteSessionVerified({
+			sessionsRoot: tempDir,
+			transcriptPath,
+			sessionId: "session-id",
+			cwd: tempDir,
+			transcriptIdentity,
+			plannedArtifactsPath,
+			plannedTranscriptPath,
+			artifactsRemoved: true,
+		});
+		expect(result).toEqual({ kind: "deleted" });
+		expect(await fsp.stat(transcriptPath).catch(() => null)).toBeNull();
+	});
+
+	it("custody proof: retains all uncertain detach paths even when the parent sync succeeds", async () => {
+		const transcriptPath = await createTranscript("detached-unknown-names");
+		const sibling = transcriptPath.slice(0, -6);
+		await fsp.mkdir(sibling, { mode: 0o700 });
+		await Bun.write(path.join(sibling, "payload"), "retained");
+		const authority = storage.captureVerifiedDeleteArtifactsSync(transcriptPath);
+		if (authority.kind !== "present") throw new Error("Expected captured artifact authority");
+		const detachedPath = path.join(tempDir, ".gjc-delete-uncertain-artifacts");
+		const retainedUnknownPath = path.join(tempDir, ".unknown");
+		const unlink = vi.spyOn(native, "exactUnlink").mockImplementationOnce(pathname => {
+			expect(pathname).toBe(sibling);
+			fs.renameSync(pathname, detachedPath);
+			fs.mkdirSync(pathname);
+			fs.mkdirSync(retainedUnknownPath);
+			return {
+				ok: false,
+				code: "cleanup_pending",
+				detachedPath,
+				retainedPlaceholderPath: pathname,
+				retainedUnknownPath,
+			};
+		});
+		try {
+			const result = await storage.deleteSessionVerified({
+				sessionsRoot: tempDir,
+				transcriptPath,
+				sessionId: "session-id",
+				cwd: tempDir,
+				transcriptIdentity: verifiedIdentity(transcriptPath),
+				expectedArtifactsIdentity: authority.identity,
+				expectedArtifactsTree: authority.tree,
+				plannedArtifactsPath: detachedPath,
+				plannedTranscriptPath: path.join(tempDir, ".gjc-delete-uncertain-transcript"),
+			});
+			expect(result).toMatchObject({
+				kind: "cleanup_pending",
+				phase: "artifacts",
+				detachedArtifactsPath: detachedPath,
+				retainedPlaceholderPath: sibling,
+				retainedUnknownPath,
+			});
+			expect(await Bun.file(path.join(detachedPath, "payload")).text()).toBe("retained");
+			for (const retained of [transcriptPath, sibling, retainedUnknownPath])
+				expect(fs.existsSync(retained)).toBe(true);
+		} finally {
+			unlink.mockRestore();
+		}
+	});
+
+	it("replays persisted artifact-tree authority after a detach-before-removal crash", async () => {
+		const transcriptPath = await createTranscript("crash-after-artifact-detach");
+		const artifactsDir = transcriptPath.slice(0, -6);
+		await fsp.mkdir(artifactsDir, { recursive: true });
+		await Bun.write(path.join(artifactsDir, "artifact.txt"), "sealed payload");
+		const authority = storage.captureVerifiedDeleteArtifactsSync(transcriptPath);
+		if (authority.kind !== "present") throw new Error("Expected captured artifact authority");
+		const plannedArtifactsPath = path.join(tempDir, ".gjc-delete-crash-artifacts");
+		await fsp.rename(artifactsDir, plannedArtifactsPath);
+		const remove = vi.spyOn(native, "exactRemoveDirectoryTree").mockReturnValueOnce({ ok: false, code: "io_error" });
+
+		const result = await storage.deleteSessionVerified({
+			sessionsRoot: tempDir,
+			transcriptPath,
+			sessionId: "session-id",
+			cwd: tempDir,
+			transcriptIdentity: verifiedIdentity(transcriptPath),
+			expectedArtifactsIdentity: authority.identity,
+			expectedArtifactsTree: authority.tree,
+			plannedArtifactsPath,
+			plannedTranscriptPath: path.join(tempDir, ".gjc-delete-crash-transcript"),
+		});
+		expect(remove).toHaveBeenCalledWith(plannedArtifactsPath, authority.tree, expect.anything());
+		expect(result.kind).toBe("cleanup_pending");
+		if (result.kind !== "cleanup_pending" || result.phase !== "artifacts") throw new Error("unreachable");
+		expect(result.detachedArtifactsPath).toBe(plannedArtifactsPath);
+		expect(fs.existsSync(transcriptPath)).toBe(true);
+		expect(fs.existsSync(plannedArtifactsPath)).toBe(true);
+	});
+
+	it("fails closed when a detached artifact root lacks persisted tree authority", async () => {
+		const transcriptPath = await createTranscript("missing-tree-authority");
+		const artifactsDir = transcriptPath.slice(0, -6);
+		await fsp.mkdir(artifactsDir, { recursive: true });
+		await Bun.write(path.join(artifactsDir, "artifact.txt"), "sealed payload");
+		const authority = storage.captureVerifiedDeleteArtifactsSync(transcriptPath);
+		if (authority.kind !== "present") throw new Error("Expected captured artifact authority");
+		const plannedArtifactsPath = path.join(tempDir, ".gjc-delete-missing-tree-artifacts");
+		await fsp.rename(artifactsDir, plannedArtifactsPath);
+
+		await expect(
+			storage.deleteSessionVerified({
+				sessionsRoot: tempDir,
+				transcriptPath,
+				sessionId: "session-id",
+				cwd: tempDir,
+				transcriptIdentity: verifiedIdentity(transcriptPath),
+				expectedArtifactsIdentity: authority.identity,
+				plannedArtifactsPath,
+				plannedTranscriptPath: path.join(tempDir, ".gjc-delete-missing-tree-transcript"),
+			}),
+		).rejects.toMatchObject({ kind: "artifacts" });
+		expect(fs.existsSync(transcriptPath)).toBe(true);
+		expect(fs.existsSync(plannedArtifactsPath)).toBe(true);
+	});
 	it("treats dangling symlink quarantine paths as present instead of absent", async () => {
 		const transcriptPath = await createTranscript("dangling-quarantine-path");
 		const plannedArtifactsPath = path.join(tempDir, ".gjc-delete-dangling-artifacts");
@@ -5524,6 +6157,170 @@ describe("FileSessionStorage.deleteSessionVerified artifact-first", () => {
 		);
 		expect(fs.lstatSync(removingPath).isSymbolicLink()).toBe(true);
 		expect(fs.existsSync(transcriptPath)).toBe(true);
+	});
+
+	it.skipIf(process.platform === "win32")("accepts signed Windows devices on detached artifact roots", async () => {
+		const transcriptPath = await createTranscript("signed-detached-artifacts");
+		const artifactsDir = transcriptPath.slice(0, -6);
+		await fsp.mkdir(artifactsDir, { recursive: true });
+		const stat = fs.lstatSync(artifactsDir, { bigint: true });
+		const expectedTree = native.snapshotDirectoryTree(artifactsDir);
+		if (!expectedTree.ok || !expectedTree.snapshot) throw new Error("Expected artifact tree snapshot");
+		const detachedPath = path.join(tempDir, ".gjc-delete-signed-detached-artifacts");
+		await fsp.rename(artifactsDir, detachedPath);
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		const rawLstat = fs.lstatSync.bind(fs);
+		try {
+			Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+			const lstat = vi.spyOn(fs, "lstatSync").mockImplementation(((
+				target: fs.PathLike,
+				options?: fs.StatSyncOptions,
+			) => {
+				const observed = rawLstat(target, options) as fs.BigIntStats | undefined;
+				if (
+					!observed ||
+					typeof observed.dev !== "bigint" ||
+					path.resolve(String(target)) !== path.resolve(detachedPath)
+				)
+					return observed;
+				return Object.assign(Object.create(Object.getPrototypeOf(observed)), observed, {
+					dev: -1n,
+				}) as fs.BigIntStats;
+			}) as typeof fs.lstatSync);
+			const canonicalSnapshot = {
+				...expectedTree.snapshot,
+				rootDev: canonicalDeviceId(-1n, "win32").toString(),
+				rootIno: String(stat.ino),
+			};
+			const snapshot = vi
+				.spyOn(native, "snapshotDirectoryTree")
+				.mockReturnValue({ ok: true, snapshot: canonicalSnapshot });
+			const remove = vi.spyOn(native, "exactRemoveDirectoryTree").mockReturnValue({
+				ok: false,
+				code: "io_error",
+				detachedPath,
+			});
+			try {
+				const result = await storage.deleteSessionVerified({
+					sessionsRoot: tempDir,
+					transcriptPath,
+					sessionId: "session-id",
+					cwd: tempDir,
+					transcriptIdentity: verifiedIdentity(transcriptPath),
+					expectedArtifactsIdentity: {
+						dev: canonicalDeviceId(-1n, "win32"),
+						ino: stat.ino,
+						size: Number(stat.size),
+						mtimeNs: stat.mtimeNs,
+						sha256: "",
+					},
+					expectedArtifactsTree: canonicalSnapshot,
+					detachedArtifactsPath: detachedPath,
+					plannedArtifactsPath: path.join(tempDir, ".gjc-delete-signed-planned-artifacts"),
+					plannedTranscriptPath: path.join(tempDir, ".gjc-delete-signed-planned-transcript"),
+				});
+				expect(result.kind).toBe("cleanup_pending");
+				if (result.kind === "cleanup_pending") expect(result.phase).toBe("artifacts");
+				expect(fs.existsSync(transcriptPath)).toBe(true);
+			} finally {
+				remove.mockRestore();
+				snapshot.mockRestore();
+				lstat.mockRestore();
+			}
+		} finally {
+			if (platform) Object.defineProperty(process, "platform", platform);
+		}
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"normalizes a signed Windows transcript parent identity supplied to verified deletion",
+		async () => {
+			const transcriptPath = await createTranscript("signed-transcript-parent");
+			const parentPath = path.dirname(transcriptPath);
+			const parentStat = fs.lstatSync(parentPath, { bigint: true });
+			const transcriptIdentity = verifiedIdentity(transcriptPath);
+			const platform = Object.getOwnPropertyDescriptor(process, "platform");
+			const rawLstat = fs.lstatSync.bind(fs);
+			const exactUnlink = native.exactUnlink;
+			try {
+				Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+				const lstat = vi.spyOn(fs, "lstatSync").mockImplementation(((
+					target: fs.PathLike,
+					options?: fs.StatSyncOptions,
+				) => {
+					const observed = rawLstat(target, options) as fs.BigIntStats | undefined;
+					if (!observed || typeof observed.dev !== "bigint" || path.resolve(String(target)) !== parentPath)
+						return observed;
+					return Object.assign(Object.create(Object.getPrototypeOf(observed)), observed, {
+						dev: -1n,
+					}) as fs.BigIntStats;
+				}) as typeof fs.lstatSync);
+				const unlink = vi
+					.spyOn(native, "exactUnlink")
+					.mockImplementation((pathname, identity) =>
+						exactUnlink(pathname, { ...identity, parentDev: parentStat.dev }),
+					);
+				try {
+					const target: VerifiedSessionDeleteTarget = {
+						sessionsRoot: tempDir,
+						transcriptPath,
+						sessionId: "session-id",
+						cwd: tempDir,
+						transcriptIdentity,
+						transcriptParentIdentity: { dev: -1n, ino: parentStat.ino },
+						artifactsAbsentAtAuthorization: true,
+						plannedArtifactsPath: path.join(tempDir, ".gjc-delete-signed-parent-artifacts"),
+						plannedTranscriptPath: path.join(tempDir, ".gjc-delete-signed-parent-transcript"),
+					};
+					const first = await storage.deleteSessionVerified(target);
+					expect(first.kind).toBe("artifacts_removed");
+					const second = await storage.deleteSessionVerified({ ...target, artifactsRemoved: true });
+					expect(second.kind).toBe("deleted");
+					expect(fs.existsSync(transcriptPath)).toBe(false);
+				} finally {
+					unlink.mockRestore();
+					lstat.mockRestore();
+				}
+			} finally {
+				if (platform) Object.defineProperty(process, "platform", platform);
+			}
+		},
+	);
+
+	it("accepts additive quarantine provenance before artifact-root detach", async () => {
+		const transcriptPath = await createTranscript("additive-quarantine-artifacts");
+		const artifactsDir = transcriptPath.slice(0, -6);
+		await fsp.mkdir(artifactsDir, { recursive: true });
+		await Bun.write(path.join(artifactsDir, "artifact.txt"), "payload");
+		const stat = fs.lstatSync(artifactsDir, { bigint: true });
+		const expectedTree = native.snapshotDirectoryTree(artifactsDir);
+		if (!expectedTree.ok || !expectedTree.snapshot) throw new Error("Expected artifact tree snapshot");
+		const reboundTree = {
+			...expectedTree.snapshot,
+			entries: expectedTree.snapshot.entries.map(entry => ({
+				...entry,
+				quarantineDev: (BigInt(entry.dev) - 1n).toString(),
+			})),
+		};
+		const result = await storage.deleteSessionVerified({
+			sessionsRoot: tempDir,
+			transcriptPath,
+			sessionId: "session-id",
+			cwd: tempDir,
+			transcriptIdentity: verifiedIdentity(transcriptPath),
+			plannedArtifactsPath: path.join(tempDir, ".gjc-delete-additive-quarantine-artifacts"),
+			plannedTranscriptPath: path.join(tempDir, ".gjc-delete-additive-quarantine-transcript"),
+			expectedArtifactsIdentity: {
+				dev: canonicalDeviceId(stat.dev),
+				ino: stat.ino,
+				nlink: stat.nlink,
+				size: Number(stat.size),
+				mtimeNs: stat.mtimeNs,
+				sha256: "",
+			},
+			expectedArtifactsTree: reboundTree,
+		});
+		expect(result.kind === "cleanup_pending" || result.kind === "artifacts_removed").toBe(true);
 	});
 
 	it("allows quarantined scrubbed retained artifacts and rejects foreign retained entries", async () => {
@@ -5984,6 +6781,58 @@ describe("FileSessionStorage.deleteSessionVerified artifact-first", () => {
 		);
 		expect(accepted).toEqual({ kind: "deleted" });
 		expect(fs.existsSync(transcriptPath)).toBe(false);
+	});
+
+	it("normalizes a signed Windows high-bit transcript device during exact deletion", async () => {
+		const transcriptPath = await createTranscript("signed-exact-deletion");
+		const bytes = await Bun.file(transcriptPath).bytes();
+		const rawStat = fs.lstatSync(transcriptPath, { bigint: true });
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		const rawLstat = fs.lstatSync.bind(fs);
+		const rawFstat = fs.fstatSync.bind(fs);
+		const rawOpen = fs.openSync.bind(fs);
+		const descriptors = new Map<number, string>();
+		const signedPath = (target: unknown): boolean => path.resolve(String(target)) === path.resolve(transcriptPath);
+		const signed = (stat: fs.BigIntStats): fs.BigIntStats =>
+			Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: -1n }) as fs.BigIntStats;
+		vi.spyOn(fs, "openSync").mockImplementation(((target: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+			const descriptor = rawOpen(target, flags, mode);
+			descriptors.set(descriptor, path.resolve(String(target)));
+			return descriptor;
+		}) as typeof fs.openSync);
+		vi.spyOn(fs, "lstatSync").mockImplementation(((target: fs.PathLike, options?: fs.StatSyncOptions) => {
+			const stat = rawLstat(target, options) as fs.BigIntStats;
+			return typeof stat.dev === "bigint" && signedPath(target) ? signed(stat) : stat;
+		}) as typeof fs.lstatSync);
+		vi.spyOn(fs, "fstatSync").mockImplementation(((descriptor: number, options?: fs.StatSyncOptions) => {
+			const stat = rawFstat(descriptor, options) as fs.BigIntStats;
+			return typeof stat.dev === "bigint" && signedPath(descriptors.get(descriptor) ?? "") ? signed(stat) : stat;
+		}) as typeof fs.fstatSync);
+		const realDetach = native.exactUnlinkRetained;
+		vi.spyOn(native, "exactUnlinkRetained").mockImplementation((pathname, identity) => {
+			if (pathname !== transcriptPath) return realDetach(pathname, identity);
+			const detachedPath = path.join(path.dirname(transcriptPath), identity.quarantineName!);
+			fs.renameSync(pathname, detachedPath);
+			return { ok: true, detachedPath };
+		});
+		vi.spyOn(native, "verifyOwnerOnlyPathSecurityExpected").mockReturnValue({ ok: true });
+		vi.spyOn(native, "verifyOwnerOnlyPathSecurity").mockReturnValue({ ok: true });
+		vi.spyOn(native, "applyOwnerOnlyPathSecurity").mockReturnValue({ ok: true });
+		vi.spyOn(native, "windowsOrdinalCaseFold").mockImplementation(value => value);
+		vi.spyOn(os, "platform").mockReturnValue("win32");
+		Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+		try {
+			await storage.deleteSessionWithArtifactsExact(transcriptPath, "session-id", {
+				dev: canonicalDeviceId(-1n, "win32"),
+				ino: rawStat.ino,
+				size: Number(rawStat.size),
+				mtimeNs: rawStat.mtimeNs,
+				sha256: createHash("sha256").update(bytes).digest("hex"),
+			});
+			expect(fs.existsSync(transcriptPath)).toBe(false);
+		} finally {
+			if (platform) Object.defineProperty(process, "platform", platform);
+		}
 	});
 });
 

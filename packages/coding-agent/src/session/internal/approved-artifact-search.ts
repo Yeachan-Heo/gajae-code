@@ -1,3 +1,5 @@
+import { sanitizeDisplayLine } from "@gajae-code/utils";
+import { createLinePreservingSecretRedactor, type SecretEntry } from "../../secrets";
 import { truncateHeadBytes, truncateTailBytes } from "../streaming-output";
 import {
 	ARTIFACT_SEARCH_MAX_BODY_BYTES,
@@ -6,7 +8,6 @@ import {
 	ArtifactSearchIndex,
 	type ArtifactSearchOptions,
 } from "./artifact-search-index";
-import { maskExcerptSecrets } from "./mask-excerpt-secrets";
 
 interface ApprovedArtifactSearchOptions {
 	readonly sessionId: string;
@@ -14,7 +15,7 @@ interface ApprovedArtifactSearchOptions {
 	readonly readApproved: ArtifactCommittedReader;
 	/** Monotonic lease for this session, approval set and masking policy. */
 	readonly isCurrent: () => boolean;
-	readonly plainSecrets: readonly string[];
+	readonly secretEntries: readonly SecretEntry[];
 }
 
 interface ApprovedArtifactHit {
@@ -24,6 +25,48 @@ interface ApprovedArtifactHit {
 }
 
 const SNIPPET_BYTES = 512;
+
+function normalizeApprovedSearchLines(text: string): string {
+	return text
+		.replace(/\r\n?|\u2028|\u2029/gu, "\n")
+		.split("\n")
+		.map(line => sanitizeDisplayLine(line))
+		.join("\n");
+}
+
+const MAX_REDACTION_PASSES = 8;
+
+function redactToFixedPoint(
+	redact: (text: string) => string,
+	hasMatch: (text: string) => boolean,
+	text: string,
+	maxBytes?: number,
+): string | undefined {
+	let current = text;
+	for (let pass = 0; pass <= MAX_REDACTION_PASSES; pass++) {
+		const next = redact(current);
+		if (maxBytes !== undefined && Buffer.byteLength(next) > maxBytes) return undefined;
+		if (next === current) return hasMatch(current) ? undefined : current;
+		current = next;
+	}
+	return undefined;
+}
+
+function redactBoundedSnippet(
+	redact: (text: string) => string,
+	hasMatch: (text: string) => boolean,
+	snippet: string,
+): string | undefined {
+	let candidate = snippet;
+	for (let pass = 0; pass <= MAX_REDACTION_PASSES; pass++) {
+		const redacted = redact(candidate);
+		const bounded = truncateHeadBytes(redacted, SNIPPET_BYTES).text;
+		if (redacted === candidate && bounded === candidate) return hasMatch(candidate) ? undefined : candidate;
+		// Both replacement and cap truncation can create fresh boundary matches.
+		candidate = bounded;
+	}
+	return undefined;
+}
 
 function excerpt(body: string, anchor: RegExp | undefined, literal: RegExp | undefined): string {
 	// unicode61 can split where JavaScript sees a combining mark. Prefer a
@@ -44,7 +87,8 @@ export class ApprovedArtifactSearch {
 	readonly #index: ArtifactSearchIndex;
 	readonly #isCurrent: () => boolean;
 	readonly #readApproved: ArtifactCommittedReader;
-	#secrets: readonly string[];
+	#redact: ((text: string) => string) | undefined;
+	#hasMatch: ((text: string) => boolean) | undefined;
 	#collect?: (id: string, body: string) => void;
 	#checking = false;
 	#closed = false;
@@ -52,19 +96,49 @@ export class ApprovedArtifactSearch {
 	constructor(options: ApprovedArtifactSearchOptions) {
 		this.#isCurrent = options.isCurrent;
 		this.#readApproved = options.readApproved;
-		const policy = options.plainSecrets;
-		if (!Array.isArray(policy)) throw new Error("artifact_search_invalid_source");
-		this.#secrets = [...policy];
-		if (
-			typeof this.#isCurrent !== "function" ||
-			typeof this.#readApproved !== "function" ||
-			this.#secrets.some(secret => typeof secret !== "string" || !secret.isWellFormed())
-		)
+		const policy = options.secretEntries;
+		if (!Array.isArray(policy) || policy.length > 256) throw new Error("artifact_search_invalid_source");
+		const entries: SecretEntry[] = [];
+		let total = 0;
+		for (const entry of policy) {
+			if (
+				entry === null ||
+				typeof entry !== "object" ||
+				(entry.type !== "plain" && entry.type !== "regex") ||
+				typeof entry.content !== "string" ||
+				entry.content.length > 16384 ||
+				!entry.content.isWellFormed() ||
+				(entry.flags !== undefined &&
+					(typeof entry.flags !== "string" || entry.flags.length > 16 || !entry.flags.isWellFormed()))
+			)
+				throw new Error("artifact_search_invalid_source");
+			total += entry.content.length;
+			if (total > 16384) throw new Error("artifact_search_invalid_source");
+			entries.push(
+				entry.flags === undefined
+					? { type: entry.type, content: entry.content }
+					: { type: entry.type, content: entry.content, flags: entry.flags },
+			);
+		}
+		if (typeof this.#isCurrent !== "function" || typeof this.#readApproved !== "function")
 			throw new Error("artifact_search_invalid_source");
+		const redactor = createLinePreservingSecretRedactor(entries);
+		this.#redact = (text: string) => redactor.redact(text);
+		this.#hasMatch = (text: string) => redactor.hasMatch(text);
 		this.#index = new ArtifactSearchIndex({
 			sessionId: options.sessionId,
 			readCommitted: (sessionId, id) => this.#snapshot(sessionId, id),
 		});
+	}
+
+	#redactText(text: string): string {
+		if (!this.#redact) throw new Error("artifact_search_scope_closed");
+		return this.#redact(text);
+	}
+
+	#hasMatchText(text: string): boolean {
+		if (!this.#hasMatch) throw new Error("artifact_search_scope_closed");
+		return this.#hasMatch(text);
 	}
 
 	#assertCurrent(): void {
@@ -104,8 +178,25 @@ export class ApprovedArtifactSearch {
 			return null;
 		// Mask before both tokenization and slicing. A query hit alone could
 		// otherwise disclose a secret even if the displayed text were clean.
-		const masked = maskExcerptSecrets(body, this.#secrets);
-		if (Buffer.byteLength(masked) > ARTIFACT_SEARCH_MAX_BODY_BYTES) return null;
+		// Redact raw text, then a line-preserving sanitized form so multiline and
+		// line-anchored patterns still match, then the delivery-normalized form so
+		// display-flattened secrets are masked before an excerpt boundary can cut
+		// them. Each stage redacts to a bounded fixed point; a document that cannot
+		// stabilize is dropped. The final excerpt is redacted the same way.
+		const redactToPoint = (text: string) =>
+			redactToFixedPoint(
+				value => this.#redactText(value),
+				value => this.#hasMatchText(value),
+				text,
+				ARTIFACT_SEARCH_MAX_BODY_BYTES,
+			);
+		const rawMasked = redactToPoint(body);
+		if (rawMasked === undefined) return null;
+		const lineMasked = redactToPoint(normalizeApprovedSearchLines(rawMasked));
+		if (lineMasked === undefined) return null;
+		const normalized = sanitizeDisplayLine(lineMasked.replace(/[\t\u2028\u2029]+/gu, " "));
+		const masked = redactToPoint(normalized);
+		if (masked === undefined) return null;
 		this.#collect?.(id, masked);
 		return { id, generation, digest, body: masked };
 	}
@@ -150,10 +241,17 @@ export class ApprovedArtifactSearch {
 			const candidates = result.kind === "fulltext" ? result.candidates : result.candidate ? [result.candidate] : [];
 			// Only the index can admit an observed row. Never reopen by ID: that
 			// could quote a different generation than the one that earned the hit.
-			const hits = candidates.map(({ id }) => {
+			const hits = candidates.flatMap(({ id }) => {
 				const snippet = excerpts.get(id);
 				if (snippet === undefined) throw new Error("artifact_search_snapshot_missing");
-				return { id, snippet };
+				// Slicing can create a new boundary match. Redact, cap, and repeat
+				// until the final redaction fits without a following truncation.
+				const redacted = redactBoundedSnippet(
+					text => this.#redactText(text),
+					text => this.#hasMatchText(text),
+					snippet,
+				);
+				return redacted === undefined ? [] : [{ id, snippet: redacted }];
 			});
 			this.#assertCurrent();
 			return { kind: result.kind, hits };
@@ -165,7 +263,8 @@ export class ApprovedArtifactSearch {
 	close(): void {
 		if (this.#closed) return;
 		this.#closed = true;
-		this.#secrets = [];
+		this.#redact = undefined;
+		this.#hasMatch = undefined;
 		this.#index.close();
 	}
 }
