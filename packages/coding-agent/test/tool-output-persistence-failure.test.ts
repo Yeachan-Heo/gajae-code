@@ -13,6 +13,7 @@ import { withTimeout } from "@gajae-code/utils";
 
 const secret = "persistence-test-secret-value";
 const full = wrapUntrustedContent(`HEAD\n${"payload 한글\n".repeat(2000)}${secret}-sensitive-suffix-private-end TAIL`);
+const maskedFull = full.replace(`${secret}-sensitive-suffix-private-end`, "[REDACTED]");
 const image = { type: "image", data: "YWJj", mimeType: "image/png" } as const;
 
 test("failed spill masks dense nested secrets, suffixes and bridged overlaps before cutting", async () => {
@@ -48,7 +49,9 @@ test("failed spill masks dense nested secrets, suffixes and bridged overlaps bef
 			settings,
 			sessionManager: createReadonlySessionManager(manager),
 		} as AgentToolContext);
-		expect(publish.mock.calls).toEqual([[text, "probe"]]);
+		expect(publish.mock.calls).toEqual([
+			["[REDACTED]|z[REDACTED]|[REDACTED]|[REDACTED][REDACTED]|[REDACTED]", "probe"],
+		]);
 		const block = result.content[0];
 		if (block.type !== "text") throw new Error("Missing text excerpt");
 		expect(block.text).toStartWith("[REDACTED]|z[REDACTED]|[REDACTED]|[REDACTED][REDACTED]|[REDACTED]");
@@ -184,13 +187,16 @@ for (const [path, name, cap] of [
 					const block = result.content[1];
 					if (block.type !== "text") throw new Error("Missing text excerpt");
 					if (outcome === "standalone" || outcome === "undefined") {
-						expect(result).toEqual(original);
+						expect(result).toEqual({
+							...original,
+							content: [image, { type: "text", text: maskedFull }],
+						});
 						expect(publish.mock.calls.length).toBe(
 							outcome === "standalone" ? 0 : path === "threshold and backstop" ? 2 : 1,
 						);
 						return;
 					}
-					expect(publish.mock.calls).toEqual([[full, name]]);
+					expect(publish.mock.calls).toEqual([[maskedFull, name]]);
 					expect(block.text).toStartWith("<untrusted-content>\n");
 					expect(block.text).toContain("TAIL\n</untrusted-content>");
 					if (outcome === "saved") {

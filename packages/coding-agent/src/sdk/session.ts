@@ -182,6 +182,7 @@ import { loadSkills, type Skill, type SkillWarning, setActiveSkills } from "../e
 import type { FileSlashCommand } from "../extensibility/slash-commands";
 import { resolvePath } from "../extensibility/utils";
 import { auditSdkHosts } from "../fresh-audit/seed-transition";
+import { createGillFirstRequestPreviewContributor } from "../gill/first-request";
 import { registerHumanGoalStopAbortHost } from "../gjc-runtime/ultragoal-human-stop-service";
 import type { HindsightSessionState } from "../hindsight/state";
 import { normalizePluginHook } from "../hooks/normalize";
@@ -9018,6 +9019,22 @@ async function createRegisteredSession(
 		if (cleanupOwnedManager && cleanupOwnedMcpManagerOwner !== sessionOwnedMcpManager) {
 			session.registerToolSessionCleanup(cleanupOwnedManager);
 		}
+		// Off-by-default first-request exact log preview. The contributor checks the
+		// live setting on each prompt so toggling it needs no session rebuild; its
+		// cache is version/policy/scope checked and it never prefetches unnamed paths.
+		session.registerBeforeAgentStartContributor(
+			createGillFirstRequestPreviewContributor({
+				toolSession,
+				settings,
+				sessionManager,
+				getCwd: () => sessionManager.getCwd(),
+				getSessionId: () => sessionManager.getSessionId(),
+				getBranch: () => sessionManager.getBranch(),
+				isFilesystemConfined: () => sessionManager.isFilesystemConfined(),
+				onError: error =>
+					logger.debug("Gill first-request preview injection failed", { error: safeErrorForLog(error) }),
+			}),
+		);
 		if (masterModeContext) {
 			// One scoped, no-probe peer snapshot immediately before the FIRST accepted
 			// provider request; see createMasterPeerSnapshotContributor for the

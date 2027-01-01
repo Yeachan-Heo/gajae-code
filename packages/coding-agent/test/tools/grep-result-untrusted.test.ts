@@ -20,7 +20,11 @@ function createSession(cwd: string): ToolSession {
 		hasUI: false,
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
-		settings: Settings.isolated({ "search.contextBefore": 0, "search.contextAfter": 0 }),
+		settings: Settings.isolated({
+			"search.contextBefore": 0,
+			"search.contextAfter": 0,
+			"gill.enabled": false,
+		}),
 	};
 }
 
@@ -161,7 +165,7 @@ function spillContext(overrides: Record<string, number>): {
 	return {
 		saved,
 		context: {
-			settings: Settings.isolated(overrides),
+			settings: Settings.isolated({ ...overrides, "gill.enabled": false }),
 			sessionManager: createReadonlySessionManager(manager),
 		} as AgentToolContext,
 	};

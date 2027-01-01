@@ -22,7 +22,7 @@ function shapedToolResult(toolName: string): ToolResultMessage {
 		content: [{ type: "text", text: "shaped output" }],
 		details: {
 			meta: {
-				shaping: { kind: "spotlight", artifactId: "art-shaped" },
+				shaping: { kind: "gill", artifactId: "art-shaped" },
 				truncation: shapedTruncation,
 			},
 		},

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import * as path from "node:path";
+import { loadOutboundSecretSnapshot } from "../../gill/config";
 import { type SecretEntry, secretEntryKey } from "../../secrets";
-import { loadOutboundSecretSnapshot } from "../../spotlight/config";
 import type { ToolSession } from "../../tools";
 import type { AcceptedArtifactSearchScope } from "./accepted-artifact-search";
 import {

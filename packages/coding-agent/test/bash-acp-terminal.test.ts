@@ -7,11 +7,11 @@ import { withTimeout } from "@gajae-code/utils";
 import { AsyncJobManager } from "../src/async";
 import { prepareAsyncDeliveryText, withoutOutputNotice } from "../src/async/result-formatting";
 import { Settings } from "../src/config/settings";
+import * as gillConfig from "../src/gill/config";
 import { ArtifactManager } from "../src/session/artifacts";
 import type { ClientBridge, ClientBridgeTerminalHandle } from "../src/session/client-bridge";
 import { createReadonlySessionManager, SessionManager } from "../src/session/session-manager";
 import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes, truncateTailBytes } from "../src/session/streaming-output";
-import * as spotlightConfig from "../src/spotlight/config";
 import type { ToolSession } from "../src/tools";
 import { BashTool } from "../src/tools/bash";
 import { formatTruncationFooter, wrapToolWithMetaNotice } from "../src/tools/output-meta";
@@ -60,15 +60,15 @@ afterEach(() => {
 });
 
 describe("BashTool ACP terminal routing", () => {
-	it("lease boundary removes ACP Spotlight job and delivery links after store replacement", async () => {
-		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "bash-acp-spotlight-lease-"));
+	it("lease boundary removes ACP Gill job and delivery links after store replacement", async () => {
+		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "bash-acp-gill-lease-"));
 		const settings = Settings.isolated({
 			"async.enabled": false,
 			"bash.autoBackground.enabled": false,
-			"spotlight.enabled": true,
-			"spotlight.url": "http://127.0.0.1:1",
-			"spotlight.timeoutMs": 1_000,
-			"spotlight.minBytes": 100,
+			"gill.enabled": true,
+			"gill.url": "http://127.0.0.1:1",
+			"gill.timeoutMs": 1_000,
+			"gill.minBytes": 100,
 			"tools.bashOutputHeadBytes": 0,
 			"tools.bashOutputTailBytes": 1024,
 		});
@@ -88,7 +88,7 @@ describe("BashTool ACP terminal routing", () => {
 		);
 		const stubText = `${lines.join("\n")}\n`;
 		const handle: ClientBridgeTerminalHandle = {
-			terminalId: "term-spotlight-lease",
+			terminalId: "term-gill-lease",
 			waitForExit: async () => ({ exitCode: 0, signal: null }),
 			currentOutput: async () => ({ output: stubText, truncated: false }),
 			kill: async () => {},
@@ -102,25 +102,27 @@ describe("BashTool ACP terminal routing", () => {
 			getSessionFile: () => manager.getSessionFile(),
 			settings,
 			getClientBridge: () => bridge,
-			getSessionId: () => "acp-spotlight-lease",
+			getSessionId: () => "acp-gill-lease",
 			getAgentId: () => "0-Main",
 			getArtifactOwnerToken: () => manager.getArtifactOwnerToken(),
 			getSessionIdentityGeneration: () => manager.getSessionIdentityGeneration(),
 			getAsyncJobManager: () => jobs,
-			getAsyncEndpointId: () => "acp-spotlight-lease",
+			getAsyncEndpointId: () => "acp-gill-lease",
 			captureArtifactPublication: () => manager.captureArtifactPublication(),
 		} as unknown as ToolSession;
 		try {
-			spyOn(spotlightConfig, "createSpotlightScorer").mockResolvedValue({
-				score: async (items: readonly string[]) => items.map(item => (item.includes("needle") ? 1 : 0)),
-				usesRegexRedaction: () => false,
-			} as never);
+			spyOn(gillConfig, "createGillScorerDetailed").mockResolvedValue({
+				scorer: {
+					score: async (items: readonly string[]) => items.map(item => (item.includes("needle") ? 1 : 0)),
+					usesRegexRedaction: () => false,
+				},
+			});
 			const context = {
 				settings,
 				sessionManager: createReadonlySessionManager(manager),
 			} as unknown as AgentToolContext;
 			const result = await new BashTool(session).execute(
-				"acp-spotlight-lease",
+				"acp-gill-lease",
 				{ command: "wide-output" },
 				undefined,
 				undefined,
@@ -132,17 +134,17 @@ describe("BashTool ACP terminal routing", () => {
 				.filter(line => line.startsWith("… [") && line.includes("full output: artifact://"));
 			expect(markers.length).toBeGreaterThan(0);
 			const artifactId = markers[0]!.match(/artifact:\/\/(\d+)/u)?.[1] ?? "";
-			if (!artifactId) throw new Error(`Missing ACP Spotlight artifact reference: ${resultText}`);
+			if (!artifactId) throw new Error(`Missing ACP Gill artifact reference: ${resultText}`);
 			expect(resultText).toContain("printed artifact://99999 https://example.invalid/tail");
 			expect(resultText).toContain("needle https://example.invalid/needle artifact://99999");
 			expect(await manager.getArtifactManager()?.readRange(artifactId)).toContain(
 				"needle https://example.invalid/needle",
 			);
 			const [jobEntry] = jobs.getJobsSnapshot().jobs;
-			if (!jobEntry) throw new Error("Expected ACP Spotlight job");
+			if (!jobEntry) throw new Error("Expected ACP Gill job");
 			const job = jobs.getJob(jobEntry.id);
-			if (!job) throw new Error("Expected ACP Spotlight job record");
-			await withTimeout(job.promise, 5_000, "Missing ACP Spotlight job completion");
+			if (!job) throw new Error("Expected ACP Gill job record");
+			await withTimeout(job.promise, 5_000, "Missing ACP Gill job completion");
 			const jobResult = job.resultText ?? "";
 			expect(jobResult).toContain(`artifact://${artifactId}`);
 			expect(jobs.isCurrentEndpointJob(job, manager)).toBe(true);

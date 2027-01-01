@@ -6,6 +6,7 @@ import type { AgentToolUpdateCallback } from "@gajae-code/agent-core";
 import { search } from "@gajae-code/natives";
 
 import { formatBytes, sanitizeText } from "@gajae-code/utils";
+import type { OutboundSecretSnapshot } from "../gill/config";
 import { sanitizeWithOptionalSixelPassthrough } from "../utils/sixel";
 
 function sanitizeOutputChunk(rawChunk: string): string {
@@ -120,6 +121,9 @@ interface OutputRedactionScope {
 	hasRegex: boolean;
 	/** True when secret loading was incomplete, so filtered views cannot rely on full-source redaction. */
 	redactionIncomplete?: boolean;
+	/** True when secrets are enabled in this tool call but loading/redaction failed. */
+	secretsLoadFailed?: boolean;
+	secretSnapshot?: OutboundSecretSnapshot;
 }
 
 const outputRedactionScope = new AsyncLocalStorage<OutputRedactionScope>();
@@ -135,9 +139,18 @@ export function runWithOutputRedaction<T>(
 	redact?: (text: string) => string,
 	hasRegex = redact !== undefined,
 	redactionIncomplete = false,
+	secretsLoadFailed = false,
+	secretSnapshot?: OutboundSecretSnapshot,
 ): T {
 	return outputRedactionScope.run(
-		{ plainSecrets, redact, hasRegex: redact !== undefined && hasRegex, redactionIncomplete },
+		{
+			plainSecrets,
+			redact,
+			hasRegex: redact !== undefined && hasRegex,
+			redactionIncomplete,
+			secretsLoadFailed,
+			secretSnapshot,
+		},
 		fn,
 	);
 }
@@ -145,6 +158,16 @@ export function runWithOutputRedaction<T>(
 /** Get the active redactor from AsyncLocalStorage, if any is set. */
 export function activeOutputRedactor(): ((text: string) => string) | undefined {
 	return outputRedactionScope.getStore()?.redact;
+}
+
+/** True when secrets are enabled in this tool call but loading/redaction failed. */
+export function activeOutputRedactionFailed(): boolean {
+	return outputRedactionScope.getStore()?.secretsLoadFailed === true;
+}
+
+/** Admission-time secret snapshot for completion-time artifact redaction, if any. */
+export function activeOutputSecretSnapshot(): OutboundSecretSnapshot | undefined {
+	return outputRedactionScope.getStore()?.secretSnapshot;
 }
 
 /** Whether the active redactor has regex entries that can match across an evicted window boundary. */
@@ -417,7 +440,7 @@ export interface OutputSinkOptions {
 	 * (default OFF — the per-chunk path is byte-identical to historical behavior).
 	 */
 	coalesceSanitize?: boolean;
-	/** Retain the processed (sanitized, column-capped) stream for Spotlight shaping. Off by default. */
+	/** Retain the processed (sanitized, column-capped) stream for Gill shaping. Off by default. */
 	captureProcessedOutput?: boolean;
 	/** Overrides `spillThreshold` and `headBytes` and selects the lines `dump()` returns. */
 	view?: OutputView;
@@ -2259,7 +2282,7 @@ export class OutputSink {
 		} else {
 			this.#retainVisible(sanitizedChunk);
 		}
-		if (this.#columnDroppedBytes > 0) this.#createFileSink();
+		if (this.#columnDroppedBytes > 0 && !this.#hasActiveSecretMasking()) this.#createFileSink();
 	}
 
 	#retainVisible(
@@ -2558,7 +2581,12 @@ export class OutputSink {
 		this.#artifactBytes += capped.bytes;
 		if (!this.#fileReady || !this.#file) {
 			this.#queuePendingFileWrite(capped.chunk, capped.bytes);
-			if (this.#willOverflow(bytes) || this.#pendingFileWriteBytes > this.#spillThreshold) this.#createFileSink();
+			if (
+				!this.#hasActiveSecretMasking() &&
+				(this.#willOverflow(bytes) || this.#pendingFileWriteBytes > this.#spillThreshold)
+			) {
+				this.#createFileSink();
+			}
 			return;
 		}
 
@@ -3052,9 +3080,13 @@ export class OutputSink {
 				else artifactId = published;
 			}
 			if (!this.#artifactFinalizationFailed && this.#artifactPath) {
-				if (view?.omitted && this.#hasActiveSecretMasking()) {
+				const masked = this.#hasActiveSecretMasking();
+				if (
+					masked &&
+					(this.#truncated || this.#columnDroppedBytes > 0 || view?.omitted || this.#artifactTruncatedBytes > 0)
+				) {
 					if (this.#prepareMaskedFileArtifact()) this.#createFileSink();
-				} else if (view?.omitted || this.#artifactTruncatedBytes > 0) {
+				} else if (!masked && (view?.omitted || this.#artifactTruncatedBytes > 0)) {
 					this.#createFileSink();
 				}
 				if (this.#artifactFinalizationFailed) await this.#discardFileSink();

@@ -4,20 +4,27 @@ import type { AstFindMatch, astGrep as astGrepFn } from "@gajae-code/natives";
 import type { Component } from "@gajae-code/tui";
 import { Text } from "@gajae-code/tui";
 import { prompt, untilAborted } from "@gajae-code/utils";
-import * as z from "zod/v4";
+import type * as z from "zod/v4";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
+import { createOutboundRedactor } from "../gill/config";
 import type { Theme } from "../modes/theme/theme";
 import astGrepDescription from "../prompts/tools/ast-grep.md" with { type: "text" };
+import {
+	activeOutputRedactionFailed,
+	activeOutputRedactor,
+	activeOutputSecretSnapshot,
+} from "../session/streaming-output";
 import { Ellipsis, renderStatusLine, truncateToWidth } from "../tui";
 import type { ToolSession } from ".";
 import { captureArtifactUrlOwner } from "./artifact-owner";
 import { confinedAstGrep } from "./confine-walk";
 import { wrapUntrustedContent } from "./fetch";
 import { createFileRecorder, formatResultPath } from "./file-recorder";
+import { type AstGrepToolSchema, type astGrepSchemaWithGill, astGrepToolSchemaForSession } from "./gill-tool-schemas";
 import { formatGroupedFiles } from "./grouped-file-output";
 import { renderGroupedFileTree } from "./grouped-file-tree";
 import { formatMatchLine } from "./match-line-format";
-import type { OutputMeta } from "./output-meta";
+import { formatFullOutputReference, type OutputMeta } from "./output-meta";
 import { getActiveWorkspaceConfinement, resolveToolSearchScope } from "./path-utils";
 import {
 	appendParseErrorsBulletList,
@@ -49,15 +56,6 @@ async function astGrepNative(): Promise<AstGrepNativeFn> {
 	astGrepLoad ??= Promise.resolve((require("@gajae-code/natives") as { astGrep: AstGrepNativeFn }).astGrep);
 	return await astGrepLoad;
 }
-const astGrepSchema = z.object({
-	pat: z.string().describe("ast pattern"),
-	paths: z
-		.array(z.string().describe("file, directory, glob, or internal URL to search"))
-		.min(1)
-		.describe("files, directories, globs, or internal URLs to search"),
-	skip: z.number().default(0).describe("matches to skip").optional(),
-});
-
 async function runMultiTargetAstGrep(
 	targets: Array<{ basePath: string; glob?: string }>,
 	options: { patterns: string[]; commonBasePath: string; skip: number; limit: number; signal?: AbortSignal },
@@ -148,12 +146,53 @@ function decimalDigitCount(value: number): number {
 	return String(value).length;
 }
 
-export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolDetails> {
+function countNewlines(text: string): number {
+	let count = 0;
+	for (let i = 0; i < text.length; i += 1) {
+		if (text.charCodeAt(i) === 10) count += 1;
+	}
+	return count;
+}
+
+function redactPreservingLineCount(text: string, redact: (value: string) => string): string {
+	const redacted = redact(text);
+	if (redacted === text) return text;
+	if (countNewlines(redacted) !== countNewlines(text)) {
+		return text
+			.split("\n")
+			.map(() => "[REDACTED]")
+			.join("\n");
+	}
+	return redacted;
+}
+
+async function resolveAstGrepRedactor(
+	settings: ToolSession["settings"],
+): Promise<((text: string) => string) | undefined> {
+	const active = activeOutputRedactor();
+	const snapshot = activeOutputSecretSnapshot();
+	const secretsActive =
+		activeOutputRedactionFailed() ||
+		active !== undefined ||
+		settings.get("secrets.enabled") === true ||
+		(snapshot?.entries.length ?? 0) > 0;
+	if (!secretsActive) return undefined;
+	if (activeOutputRedactionFailed()) {
+		throw new ToolError("[output withheld: secret redaction failed]");
+	}
+	try {
+		const completion = await createOutboundRedactor(settings, snapshot);
+		return completion?.redact ?? active;
+	} catch {
+		throw new ToolError("[output withheld: secret redaction failed]");
+	}
+}
+
+export class AstGrepTool implements AgentTool<AstGrepToolSchema, AstGrepToolDetails> {
 	readonly name = "ast_grep";
 	readonly label = "AST Grep";
 	readonly summary = "Search code with AST patterns (structural grep)";
 	readonly description: string;
-	readonly parameters = astGrepSchema;
 	readonly strict = true;
 	readonly loadMode = "discoverable";
 
@@ -161,9 +200,13 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 		this.description = prompt.render(astGrepDescription);
 	}
 
+	get parameters(): AstGrepToolSchema {
+		return astGrepToolSchemaForSession(this.session);
+	}
+
 	async execute(
 		_toolCallId: string,
-		params: z.infer<typeof astGrepSchema>,
+		params: z.infer<typeof astGrepSchemaWithGill>,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<AstGrepToolDetails>,
 		_context?: AgentToolContext,
@@ -280,12 +323,25 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 					.done();
 			}
 
+			const redactor = await resolveAstGrepRedactor(this.session.settings);
 			let outputLines: string[];
 			let displayLines: string[];
 			const renderMatchesForFile = (relativePath: string): { model: string[]; display: string[] } => {
 				const modelOut: string[] = [];
 				const displayOut: string[] = [];
-				const fileMatches = matchesByFile.get(relativePath) ?? [];
+				const fileMatches = (matchesByFile.get(relativePath) ?? []).map(match => {
+					if (!redactor) return match;
+					const text = redactPreservingLineCount(match.text, redactor);
+					const metaVariables = match.metaVariables
+						? Object.fromEntries(
+								Object.entries(match.metaVariables).map(([key, value]) => [
+									key,
+									redactPreservingLineCount(value, redactor),
+								]),
+							)
+						: undefined;
+					return { ...match, text, ...(metaVariables === undefined ? {} : { metaVariables }) };
+				});
 				const count = fileMatches.length;
 				const splitLines: Array<string[] | undefined> = new Array(count);
 				let maxLineNumber = 0;
@@ -429,14 +485,17 @@ export const astGrepToolRenderer = {
 			return new Text(lines.join("\n"), 0, 0);
 		}
 
+		const truncation = details?.meta?.truncation;
+		const truncated = Boolean(truncation);
 		const summaryParts = [formatCount("match", matchCount), formatCount("file", fileCount)];
 		const meta = [...summaryParts];
 		if (details?.scopePath) meta.push(`in ${details.scopePath}`);
 		meta.push(`searched ${filesSearched}`);
 		if (limitReached) meta.push(uiTheme.fg("warning", "limit reached"));
+		if (truncated) meta.push(uiTheme.fg("warning", "truncated"));
 		const description = args?.pat;
 		const header = renderStatusLine(
-			{ icon: limitReached ? "warning" : "success", title: "AST Grep", description, meta },
+			{ icon: limitReached || truncated ? "warning" : "success", title: "AST Grep", description, meta },
 			uiTheme,
 		);
 
@@ -449,6 +508,11 @@ export const astGrepToolRenderer = {
 		const extraLines: string[] = [];
 		if (limitReached) {
 			extraLines.push(uiTheme.fg("warning", "limit reached; narrow paths or increase limit"));
+		}
+		if (truncation) {
+			const reasons = [truncation.truncatedBy === "lines" ? "line limit" : "size limit"];
+			if (truncation.artifactId) reasons.push(formatFullOutputReference(truncation.artifactId));
+			extraLines.push(uiTheme.fg("warning", `truncated: ${reasons.join(", ")}`));
 		}
 		if (details?.parseErrors?.length) {
 			extraLines.push(

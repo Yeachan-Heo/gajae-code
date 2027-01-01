@@ -3005,33 +3005,93 @@ export const SETTINGS_SCHEMA = {
 		default: 4 * 1024 * 1024,
 	},
 
-	// Spotlight tool-output shaping (opt-in; no default remote endpoint)
-	"spotlight.enabled": {
+	// GJC Gill context optimization (enabled by default; no default remote endpoint)
+	"gill.enabled": {
+		type: "boolean",
+		default: true,
+		ui: {
+			tab: "tools",
+			label: "GJC Gill context optimization",
+			description:
+				"GJC Gill keeps answers correct with fewer model round trips and less repeated context, not just by ranking or shortening tool output. It returns exact local rows/count for explicit literal list/count requests, provides exact log previews and first-request evidence through normal read checks, and ranks only when selection is necessary (local BM25 by default; opt-in bounded decision fallback). Enabled by default; local BM25 unless gill.url is set; honors secrets.enabled; non-exhaustive shaped output is never larger in bytes or tokens than today's result, with the default 1 KB Bash tail gaining relevance rather than size.",
+		},
+	},
+	"gill.preview.enabled": {
+		type: "boolean",
+		default: true,
+		ui: {
+			tab: "tools",
+			label: "GJC Gill exact log read preview",
+			description:
+				"When GJC Gill is enabled, a plain bare read of a .log file may collapse runs of 8+ identical or line-numbered lines into an exact reversible preview (limited to 512 KiB, 10,000 lines and 120 records). The preview is used only after it decodes back byte-for-byte shorter than today's read output; explicit line ranges and :raw reads are unchanged. Separate switch for ON-only ablation. Off disables only the exact preview; the experimental lossy preview remains controlled separately by gill.preview.lossy.",
+		},
+	},
+	"gill.preview.notice.enabled": {
 		type: "boolean",
 		default: false,
 		ui: {
 			tab: "tools",
-			label: "Spotlight Output Shaping",
+			label: "Gill exact preview notice",
 			description:
-				"Rank lines of large Bash and search results against the current task and keep only relevant lines, with gap markers and the full original saved as an artifact. Shaped output is never larger in bytes or tokens than today's visible result. With the default 1 KB Bash tail, Bash gains relevance rather than size; direct token savings are mainly in search-type results. Off by default; requires an explicit scorer URL. Outbound tool output is masked only when secrets.enabled is on.",
+				"Add the local completeness notice to successful exact log previews only when the preview plus notice stays shorter than today's output; omitted on lossy previews, full reads, exhaustive/enumerative requests, and verification requests. Off by default until live comparison.",
 		},
 	},
-	"spotlight.url": {
+	"gill.preview.firstRequest.enabled": {
+		type: "boolean",
+		default: false,
+		ui: {
+			tab: "tools",
+			label: "Gill first-request log preview",
+			description:
+				"Before the first model request of a session, attach a versioned, masked, untrusted exact preview when the user explicitly names exactly one authorized .log file with a read-only question. Uses normal read checks and masking, never prefetches unnamed paths, reuses the preview only while file version, policy and scope match, deduplicates the next bare read once while they still match, and never changes tool schemas; explicit ranges, `:raw`, explicit truncation, and denied/changed reads use the normal path. Off by default until live comparison.",
+		},
+	},
+	"gill.preview.lossy": {
+		type: "boolean",
+		default: false,
+		ui: {
+			tab: "tools",
+			label: "Gill experimental lossy log preview",
+			description:
+				"Experimental high-variation log preview that keeps first/last, rare templates, warning/error lines with neighbors and latency extremes, and marks omitted ranges with original ranges/:raw recovery. Off by default. Never used for full, explicit range, or count requests.",
+		},
+	},
+	"gill.guards.enabled": {
+		type: "boolean",
+		default: true,
+		ui: {
+			tab: "tools",
+			label: "Gill narrowed status guards",
+			description:
+				"Use the narrowed Bash status guard: HTTP 2xx/3xx lines remain rankable while process exit/status lines and HTTP 4xx/5xx stay protected. Error/failure lines are always protected. Off restores blanket status-line protection for ON-only ablation.",
+		},
+	},
+	"gill.exhaustive.enabled": {
+		type: "boolean",
+		default: true,
+		ui: {
+			tab: "tools",
+			label: "Gill exhaustive request handling",
+			description:
+				"For requests that ask for every match or an exact count, bypass Gill shaping and return a deterministic exact count plus a complete compact list, or a pageable original artifact when the list is too large. Off restores normal shaping for ON-only ablation.",
+		},
+	},
+	"gill.url": {
 		type: "string",
 		default: undefined,
 		ui: {
 			tab: "tools",
-			label: "Spotlight scorer URL",
+			label: "Gill scorer URL",
 			description:
-				"HTTP endpoint that receives tool output lines for relevance ranking. Empty disables shaping. Prefer a loopback server such as http://127.0.0.1:PORT; a non-loopback URL sends tool output off this machine, so only set one you trust. Outbound masking applies only when secrets.enabled is on.",
+				"Optional HTTP endpoint that receives tool output lines for relevance ranking. Empty (default) uses the built-in local BM25 scorer with no network access. Prefer a loopback server such as http://127.0.0.1:PORT; a non-loopback URL sends tool output off this machine, so only set one you trust. Outbound masking applies only when secrets.enabled is on.",
 		},
 	},
-	"spotlight.timeoutMs": {
+	"gill.timeoutMs": {
 		type: "number",
 		default: 2_000,
 		ui: {
 			tab: "tools",
-			label: "Spotlight timeout (ms)",
+			label: "Gill timeout (ms)",
 			description:
 				"Time budget for one scorer request; on timeout the result falls back to normal output unchanged.",
 			options: [
@@ -3043,12 +3103,12 @@ export const SETTINGS_SCHEMA = {
 			],
 		},
 	},
-	"spotlight.minBytes": {
+	"gill.minBytes": {
 		type: "number",
 		default: 2_600,
 		ui: {
 			tab: "tools",
-			label: "Spotlight minimum size (bytes)",
+			label: "Gill minimum size (bytes)",
 			description:
 				"Minimum trigger floor. Search results trigger at max(this floor, 2,600 bytes) and Bash output at max(this floor, 3,900 bytes); smaller results are left untouched.",
 			options: [
@@ -3057,6 +3117,68 @@ export const SETTINGS_SCHEMA = {
 				{ value: "8192", label: "8 KB" },
 				{ value: "16384", label: "16 KB" },
 				{ value: "65536", label: "64 KB" },
+			],
+		},
+	},
+	"gill.decision.enabled": {
+		type: "boolean",
+		default: false,
+		ui: {
+			tab: "tools",
+			label: "Gill decision-model fallback",
+			description:
+				"Opt-in outbound fallback when local BM25 has no signal on a large result. Sends bounded blocks of tool output lines to the selected decision provider only when explicitly enabled; off means zero decision requests. Uses existing provider credentials and outbound secret redaction. On failure or timeout the result stays today's output unchanged.",
+		},
+	},
+	"gill.decision.backend": {
+		type: "enum",
+		values: ["openai", "typesafe", "opengateway"] as const,
+		default: "openai",
+		ui: {
+			tab: "tools",
+			label: "Gill decision-model backend",
+			description:
+				"Decision provider for the opt-in fallback: openai uses the existing OpenAI credential/base-URL resolution; typesafe uses the existing TypeSafe credential resolution; opengateway uses the existing OpenGateway credential/base-URL resolution and sends at most 64 questions per call.",
+			options: [
+				{ value: "openai", label: "OpenAI Decisions" },
+				{ value: "typesafe", label: "TypeSafe System One" },
+				{ value: "opengateway", label: "OpenGateway" },
+			],
+		},
+	},
+	"gill.decision.model": {
+		type: "string",
+		default: undefined,
+		ui: {
+			tab: "tools",
+			label: "Gill decision-model name",
+			description:
+				"Optional model override for the opt-in decision fallback. Empty uses the backend default (gpt-6-luna for openai, jev-latest for typesafe, sionic-ai/decider-4b for opengateway).",
+		},
+	},
+	"gill.decision.baseUrl": {
+		type: "string",
+		default: undefined,
+		ui: {
+			tab: "tools",
+			label: "Gill decision-model base URL",
+			description:
+				"Optional base URL for the opt-in decision fallback. Empty uses existing OpenAI base-URL resolution for openai, https://api.typesafe.ai for typesafe, or existing OpenGateway base-URL resolution for opengateway. Only set a loopback/local fake server unless you intend to send tool output to that endpoint.",
+		},
+	},
+	"gill.decision.timeoutMs": {
+		type: "number",
+		default: 10_000,
+		ui: {
+			tab: "tools",
+			label: "Gill decision-model timeout (ms)",
+			description:
+				"Time budget for the opt-in decision-model fallback, capped at 30,000 ms. On timeout the result stays today's output unchanged.",
+			options: [
+				{ value: "2000", label: "2 s" },
+				{ value: "5000", label: "5 s" },
+				{ value: "10000", label: "10 s" },
+				{ value: "30000", label: "30 s" },
 			],
 		},
 	},

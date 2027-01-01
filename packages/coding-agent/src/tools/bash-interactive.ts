@@ -15,6 +15,7 @@ import { logger, sanitizeText } from "@gajae-code/utils";
 import { projectDeclaredSpawnHookNames, projectSafeHomeOverride } from "@gajae-code/utils/shell-config";
 import type { Terminal as XtermTerminalType } from "@xterm/headless";
 import { Settings } from "../config/settings";
+import { createMaskedStreamBatcher, type MaskedStreamRedaction } from "../exec/masked-stream-batcher";
 import { NON_INTERACTIVE_ENV } from "../exec/non-interactive-env";
 import type { Theme } from "../modes/theme/theme";
 import {
@@ -313,6 +314,8 @@ export async function runInteractiveBashPty(
 		outputView?: OutputView;
 		matchSourceBudget?: MatchSourceBudget;
 		settings?: Settings;
+		/** Admission-time redaction for the live overlay observer (never emit raw PTY chunks). */
+		observerRedaction?: MaskedStreamRedaction;
 		/** Receives live controls once the session is running; used to register a fold. */
 		onControls?: (controls: InteractivePtyControls) => void;
 		onFoldKey?: () => boolean;
@@ -348,11 +351,22 @@ export async function runInteractiveBashPty(
 		view: options.outputView,
 		matchSourceBudget: options.matchSourceBudget,
 	});
+	let observer: BashInteractiveOverlayComponent | undefined;
+	const observerBatcher = createMaskedStreamBatcher({
+		settings,
+		redaction: options.observerRedaction ?? {},
+		emit: text => {
+			try {
+				observer?.appendOutput(text);
+			} catch {
+				displayFailed();
+			}
+		},
+	});
 	const processAbortController = new AbortController();
 	const forwardForegroundAbort = () => processAbortController.abort();
 	if (options.signal?.aborted) processAbortController.abort();
 	else options.signal?.addEventListener("abort", forwardForegroundAbort, { once: true });
-	let observer: BashInteractiveOverlayComponent | undefined;
 	let settled = false;
 	let inputAttached = true;
 	const foreground = Promise.withResolvers<BashInteractiveResult>();
@@ -395,6 +409,7 @@ export async function runInteractiveBashPty(
 			viewFailed();
 		}
 		void (async () => {
+			void observerBatcher.flush();
 			// The sink already owns every chunk. Rendering can stall or be disposed
 			// without another xterm write callback, even after the child has exited.
 			const summary = await sink.dump();
@@ -438,11 +453,7 @@ export async function runInteractiveBashPty(
 					const normalizedChunk = normalizeCaptureChunk(chunk);
 					sink.push(normalizedChunk);
 					options.onOutput?.(normalizedChunk);
-					try {
-						observer?.appendOutput(chunk);
-					} catch {
-						displayFailed();
-					}
+					observerBatcher.push(normalizedChunk);
 				},
 			)
 			.then(finalize)

@@ -11,8 +11,30 @@ import type {
 	AgentToolResult,
 	AgentToolUpdateCallback,
 } from "@gajae-code/agent-core";
+import { estimateTextTokensHeuristic } from "@gajae-code/agent-core/compaction";
 import type { ImageContent, TextContent } from "@gajae-code/ai/core";
+import { sanitizeText } from "@gajae-code/utils";
 import { getDefault, type Settings } from "../config/settings";
+import {
+	createGillScorerDetailed,
+	createOutboundRedactionPlan,
+	createOutboundRedactor,
+	GILL_SEARCH_TOOLS,
+	GILL_SEARCH_TRIGGER_BYTES,
+	gillConfigProof,
+	gillTriggerBytes,
+	isJsonProtocolText,
+	mergeOutboundSecretSnapshots,
+	type OutboundSecretSnapshot,
+	resolveGillConfig,
+	resolveGillDecisionConfig,
+} from "../gill/config";
+import { buildGillCallContext } from "../gill/context";
+import { buildExhaustiveProjection, GILL_EXHAUSTIVE_MAX_INLINE_BYTES } from "../gill/exhaustive";
+import { isExhaustiveRequest } from "../gill/intent";
+import { shapeGillResultDetailed } from "../gill/shape";
+import type { GillDecisionMeta, GillShapingMeta, GillSkipReason } from "../gill/types";
+import { withheldGillDecision } from "../gill/withheld";
 import { formatGroupedDiagnosticMessages } from "../lsp/utils";
 import type { Theme } from "../modes/theme/theme";
 import { takeDiscoveryDeliveryCheck } from "../session/internal/artifact-discovery-grants";
@@ -24,6 +46,8 @@ import {
 	sessionArtifactCapability,
 } from "../session/session-manager";
 import {
+	activeOutputRedactionFailed,
+	activeOutputSecretSnapshot,
 	awaitBoundedArtifactOperation,
 	DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS,
 	DEFAULT_ARTIFACT_MAX_BYTES,
@@ -36,20 +60,9 @@ import {
 	truncateMiddle,
 	truncateTail,
 } from "../session/streaming-output";
-import {
-	createSpotlightScorer,
-	isJsonProtocolText,
-	type OutboundSecretSnapshot,
-	resolveSpotlightConfig,
-	SPOTLIGHT_SEARCH_TOOLS,
-	spotlightTriggerBytes,
-} from "../spotlight/config";
-import { buildSpotlightCallContext } from "../spotlight/context";
-import { shapeSpotlightResult } from "../spotlight/shape";
-import type { SpotlightShapingMeta } from "../spotlight/types";
 
 import { formatBytes, wrapBrackets } from "./render-utils";
-import { renderError, ToolError, throwIfAborted } from "./tool-errors";
+import { renderError, ToolAbortError, ToolError, throwIfAborted } from "./tool-errors";
 
 /**
  * Truncation metadata for the output notice.
@@ -140,8 +153,10 @@ export interface EvictedToolOutputHandle {
 
 export interface OutputMeta {
 	truncation?: TruncationMeta;
-	/** Present when Spotlight rank-based shaping produced this result. */
-	shaping?: SpotlightShapingMeta;
+	/** Present when Gill rank-based shaping produced this result. */
+	shaping?: GillShapingMeta;
+	/** Local-only Gill shaped/skipped decision metadata (never model-visible). */
+	gill?: GillDecisionMeta;
 	source?: SourceMeta;
 	diagnostics?: DiagnosticMeta;
 	limits?: LimitsMeta;
@@ -155,6 +170,8 @@ export interface OutputMeta {
 	retention?: "bash";
 	/** Tail budget this call requested; replaces the settings budgets for its excerpt. */
 	retentionBytes?: number;
+	/** Fail-closed marker when outbound secret masking withheld this result. */
+	redactionFailed?: boolean;
 	/** Exact rendered notice when a capped failure payload clipped or dropped the formatted metadata notice. */
 	noticeOverride?: string;
 }
@@ -179,6 +196,38 @@ export interface TruncationSummaryOptions {
 	noticeOwner?: "body";
 	artifactFailureNoticeOwner?: "body";
 	artifactFailureNoticeText?: string;
+	/** Override the source line range shown by a body-owned projection; null omits it. */
+	shownRange?: { start: number; end: number } | null;
+	/** Override pagination offset; null omits it. */
+	nextOffset?: number | null;
+	/** Override the automatic truncation classification. */
+	truncatedBy?: "lines" | "bytes" | "middle";
+}
+
+/** One shared truncation-options mapping for pageable exhaustive Bash results. */
+export interface ExhaustivePageableTruncationOptions {
+	direction: "head";
+	noticeOwner: "body";
+	truncatedBy: "lines";
+	shownRange: { start: number; end: number } | null;
+	nextOffset: number | null;
+}
+
+export function exhaustivePageableTruncationOptions(
+	gill: GillDecisionMeta | undefined,
+	totalLines: number,
+): ExhaustivePageableTruncationOptions | undefined {
+	if (gill?.stage !== "exhaustive" || gill.exhaustive?.pageable !== true) return undefined;
+	const start = gill.exhaustive.shownStartLine;
+	const end = gill.exhaustive.shownEndLine;
+	const shownRange = start === undefined || end === undefined ? null : { start, end };
+	return {
+		direction: "head",
+		noticeOwner: "body",
+		truncatedBy: "lines",
+		shownRange,
+		nextOffset: shownRange !== null && shownRange.end < totalLines ? shownRange.end + 1 : null,
+	};
 }
 
 export interface TruncationTextOptions {
@@ -205,13 +254,19 @@ export interface TruncationTextOptions {
 export class OutputMetaBuilder {
 	#meta: OutputMeta = {};
 
-	/** Record Spotlight shaping metadata and per-result token savings. */
-	shaping(meta: SpotlightShapingMeta): this {
+	/** Record Gill shaping metadata and per-result token savings. */
+	shaping(meta: GillShapingMeta): this {
 		this.#meta.shaping = meta;
 		return this;
 	}
 
-	/** Record prebuilt truncation metadata (for example, derived from Spotlight shaping). */
+	/** Record local-only Gill shaped/skipped decision metadata. */
+	gillDecision(meta: GillDecisionMeta): this {
+		this.#meta.gill = meta;
+		return this;
+	}
+
+	/** Record prebuilt truncation metadata (for example, derived from Gill shaping). */
 	truncationMeta(meta: TruncationMeta): this {
 		this.#meta.truncation = meta;
 		return this;
@@ -438,10 +493,12 @@ export class OutputMetaBuilder {
 			(artifactTruncatedBytes === undefined ||
 				(summary.artifactId !== undefined &&
 					summary.output.includes(formatArtifactReference(summary.artifactId, artifactTruncatedBytes))));
+		const renderedRedaction = summary.viewFiltered === true && bodyOwnsArtifact;
 		const owner =
-			noticeOwner === "body" || bodyOwnsArtifact || (!summary.truncated && bodyOwnsFailure)
+			noticeOwner === "body" || (!renderedRedaction && bodyOwnsArtifact) || (!summary.truncated && bodyOwnsFailure)
 				? { noticeOwner: "body" as const }
 				: {};
+		const renderedArtifactOwner = renderedRedaction ? { artifactReferenceOwner: "body" as const } : {};
 
 		// Middle elision: the sink retained head + tail with an elision marker.
 		if (summary.elidedBytes != null && summary.elidedBytes > 0) {
@@ -465,17 +522,21 @@ export class OutputMetaBuilder {
 				artifactTruncatedBytes,
 				artifactFailureDiagnostic,
 				...failureOwner,
+				...renderedArtifactOwner,
 			};
 			return this;
 		}
 
-		const truncatedBy: "lines" | "bytes" = summary.viewCutByLines
-			? "lines"
-			: summary.outputBytes < summary.totalBytes
-				? "bytes"
-				: summary.outputLines < summary.totalLines
+		const truncatedBy: "lines" | "bytes" =
+			options.truncatedBy === "lines" || options.truncatedBy === "bytes"
+				? options.truncatedBy
+				: summary.viewCutByLines
 					? "lines"
-					: "bytes";
+					: summary.outputBytes < summary.totalBytes
+						? "bytes"
+						: summary.outputLines < summary.totalLines
+							? "lines"
+							: "bytes";
 
 		let shownStart: number;
 		let shownEnd: number;
@@ -487,6 +548,14 @@ export class OutputMetaBuilder {
 			shownStart = startLine;
 			shownEnd = startLine + summary.outputLines - 1;
 		}
+		const resolvedShownRange =
+			options.shownRange === null ? undefined : (options.shownRange ?? { start: shownStart, end: shownEnd });
+		const resolvedNextOffset =
+			direction !== "head"
+				? undefined
+				: options.nextOffset === null
+					? undefined
+					: (options.nextOffset ?? (resolvedShownRange ? resolvedShownRange.end + 1 : undefined));
 
 		this.#meta.truncation = {
 			direction,
@@ -498,12 +567,13 @@ export class OutputMetaBuilder {
 			totalBytes: summary.totalBytes,
 			outputLines: summary.outputLines,
 			outputBytes: summary.outputBytes,
-			...(summary.viewFiltered ? {} : { shownRange: { start: shownStart, end: shownEnd } }),
+			...(summary.viewFiltered ? {} : resolvedShownRange === undefined ? {} : { shownRange: resolvedShownRange }),
 			artifactId: summary.artifactId,
 			artifactTruncatedBytes,
 			artifactFailureDiagnostic,
 			...failureOwner,
-			nextOffset: direction === "head" ? shownEnd + 1 : undefined,
+			...renderedArtifactOwner,
+			...(resolvedNextOffset === undefined ? {} : { nextOffset: resolvedNextOffset }),
 		};
 
 		return this;
@@ -1006,7 +1076,7 @@ function synthesizeClampedTruncationMeta(meta: OutputMeta, originalBody: string,
 	return { ...baseMeta, truncation };
 }
 
-/** Trusted body failure notice for a Spotlight result, or a structured body-owned tool notice. */
+/** Trusted body failure notice for a Gill result, or a structured body-owned tool notice. */
 function trustedFailureTail(
 	composedBody: string,
 	bodyFailureNotice: string | undefined,
@@ -1160,7 +1230,8 @@ function appendOutputNotice(
 }
 
 const kUnwrappedExecute = Symbol("OutputMeta.UnwrappedExecute");
-const kSpotlightFailureNotice = Symbol("OutputMeta.SpotlightFailureNotice");
+const kGillFailureNotice = Symbol("OutputMeta.GillFailureNotice");
+const kSpillSavedMaskedArtifact = Symbol("OutputMeta.SpillSavedMaskedArtifact");
 
 const UNTRUSTED_FENCE_OPEN = "<untrusted-content>\n";
 const UNTRUSTED_FENCE_CLOSE = "\n</untrusted-content>";
@@ -1363,6 +1434,12 @@ export function resolveOutputMaxColumns(s: Settings | undefined): number {
 	return s?.get("tools.outputMaxColumns") ?? getDefault("tools.outputMaxColumns");
 }
 
+/** Effective inline cap for exhaustive projection: the 10 KiB default, tightened by `tools.maxInlineResultBytes` when set. */
+export function resolveGillExhaustiveMaxInlineBytes(s: Settings | undefined): number {
+	const configured = getSpillConfig(s).maxInlineBytes;
+	return configured > 0 ? Math.min(GILL_EXHAUSTIVE_MAX_INLINE_BYTES, configured) : GILL_EXHAUSTIVE_MAX_INLINE_BYTES;
+}
+
 function artifactCapabilityForContext(context: AgentToolContext | undefined) {
 	return sessionArtifactCapability(context?.sessionManager);
 }
@@ -1391,16 +1468,382 @@ async function saveToolOutput(capability: SessionArtifactCapability, text: strin
  * is 0, falls back to tail-only truncation. Skips when the tool already
  * saved its own artifact (e.g. bash/python via OutputSink).
  */
+function hasGillExhaustiveProjection(details: unknown): boolean {
+	const meta = (details as { meta?: OutputMeta } | undefined)?.meta;
+	return meta?.gill?.stage === "exhaustive" && meta.gill.outcome === "projected";
+}
+
+function countTextLines(text: string): number {
+	if (text.length === 0) return 0;
+	let newlines = 0;
+	for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) newlines++;
+	return newlines + (text.endsWith("\n") ? 0 : 1);
+}
+
+type SecretMaskReason = "redaction-failed" | "layout-change" | "too-large";
+type SecretMaskOutcome =
+	| { readonly ok: true; readonly text: string }
+	| { readonly ok: false; readonly reason: SecretMaskReason };
+
+function maskResultTextForSecrets(
+	text: string,
+	artifactMasker: ((text: string) => string) | undefined,
+	secretsLoadFailed: boolean,
+): SecretMaskOutcome {
+	if (secretsLoadFailed) return { ok: false, reason: "redaction-failed" };
+	if (!artifactMasker) return { ok: true, text };
+	try {
+		const masked = artifactMasker(text);
+		if (lineBreakLayout(masked) !== lineBreakLayout(text)) {
+			return { ok: false, reason: "layout-change" };
+		}
+		if (Buffer.byteLength(masked, "utf-8") > DEFAULT_ARTIFACT_MAX_BYTES) {
+			return { ok: false, reason: "too-large" };
+		}
+		return { ok: true, text: masked };
+	} catch {
+		return { ok: false, reason: "redaction-failed" };
+	}
+}
+
+function maskStructuredValueForSecrets(
+	value: unknown,
+	masker: ((text: string) => string) | undefined,
+	seen: WeakSet<object>,
+): SecretMaskOutcome & { readonly value?: unknown } {
+	if (masker === undefined) return { ok: true, text: "", value };
+	if (typeof value === "string") {
+		const masked = maskResultTextForSecrets(value, masker, false);
+		return masked.ok ? { ok: true, text: masked.text, value: masked.text } : masked;
+	}
+	if (value === null || typeof value !== "object") {
+		return { ok: true, text: "", value };
+	}
+	if (seen.has(value)) return { ok: true, text: "", value };
+	seen.add(value);
+	try {
+		if (Array.isArray(value)) {
+			let changed = false;
+			const masked: unknown[] = [];
+			for (const item of value) {
+				const result = maskStructuredValueForSecrets(item, masker, seen);
+				if (!result.ok) return result;
+				if (result.value !== item) changed = true;
+				masked.push(result.value);
+			}
+			return { ok: true, text: "", value: changed ? masked : value };
+		}
+		const entries: Array<[string, unknown]> = [];
+		let changed = false;
+		for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+			const result = maskStructuredValueForSecrets(item, masker, seen);
+			if (!result.ok) return result;
+			if (result.value !== item) changed = true;
+			entries.push([key, result.value]);
+		}
+		return { ok: true, text: "", value: changed ? Object.fromEntries(entries) : value };
+	} finally {
+		seen.delete(value);
+	}
+}
+
+function maskStructuredDetailsForSecrets(
+	details: unknown,
+	masker: ((text: string) => string) | undefined,
+): SecretMaskOutcome & { readonly details?: unknown } {
+	if (masker === undefined) return { ok: true, text: "", details };
+	const result = maskStructuredValueForSecrets(details, masker, new WeakSet<object>());
+	if (!result.ok) return result;
+	return { ok: true, text: "", details: result.value };
+}
+
+function maskProgressValueForSecrets(
+	value: unknown,
+	masker: ((text: string) => string) | undefined,
+	plainSecrets: readonly string[],
+	seen: WeakSet<object>,
+): { ok: true; value: unknown } | { ok: false; reason: SecretMaskReason } {
+	if (masker === undefined) return { ok: true, value };
+	if (typeof value === "string") {
+		if (plainSecrets.some(secret => secret.length > 0 && value.includes(secret))) {
+			return { ok: false, reason: "redaction-failed" };
+		}
+		if (hasSecretPrefixSuffix(value, plainSecrets)) return { ok: false, reason: "redaction-failed" };
+		try {
+			const masked = masker(value);
+			if (lineBreakLayout(masked) !== lineBreakLayout(value)) return { ok: false, reason: "layout-change" };
+			if (plainSecrets.some(secret => secret.length > 0 && masked.includes(secret))) {
+				return { ok: false, reason: "redaction-failed" };
+			}
+			if (hasSecretPrefixSuffix(masked, plainSecrets)) return { ok: false, reason: "redaction-failed" };
+			return { ok: true, value: masked };
+		} catch {
+			return { ok: false, reason: "redaction-failed" };
+		}
+	}
+	if (value === null || typeof value !== "object") return { ok: true, value };
+	if (seen.has(value)) return { ok: true, value };
+	seen.add(value);
+	try {
+		if (Array.isArray(value)) {
+			let changed = false;
+			const masked: unknown[] = [];
+			for (const item of value) {
+				const result = maskProgressValueForSecrets(item, masker, plainSecrets, seen);
+				if (!result.ok) return result;
+				if (result.value !== item) changed = true;
+				masked.push(result.value);
+			}
+			return { ok: true, value: changed ? masked : value };
+		}
+		const entries: Array<[string, unknown]> = [];
+		let changed = false;
+		for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+			const result = maskProgressValueForSecrets(item, masker, plainSecrets, seen);
+			if (!result.ok) return result;
+			if (result.value !== item) changed = true;
+			entries.push([key, result.value]);
+		}
+		return { ok: true, value: changed ? Object.fromEntries(entries) : value };
+	} finally {
+		seen.delete(value);
+	}
+}
+
+function hasSecretPrefixSuffix(text: string, secrets: readonly string[]): boolean {
+	if (text.length === 0) return false;
+	for (const secret of secrets) {
+		if (secret.length <= 1) continue;
+		const maxPrefix = Math.min(secret.length - 1, text.length);
+		for (let length = maxPrefix; length >= 1; length -= 1) {
+			if (secret.startsWith(text.slice(-length))) return true;
+		}
+	}
+	return false;
+}
+
+function withheldProgressUpdate(update: AgentToolResult): AgentToolResult {
+	return {
+		...update,
+		content: [{ type: "text", text: "[output withheld: secret redaction failed]" }],
+		details: undefined,
+	};
+}
+
+function maskProgressUpdateForSecrets(
+	update: AgentToolResult,
+	masker: ((text: string) => string) | undefined,
+	plainSecrets: readonly string[],
+	failClosedProgress: boolean,
+): AgentToolResult {
+	if (failClosedProgress || masker === undefined) return withheldProgressUpdate(update);
+	const masked = maskProgressValueForSecrets(update, masker, plainSecrets, new WeakSet<object>());
+	if (!masked.ok) return withheldProgressUpdate(update);
+	return masked.value as AgentToolResult;
+}
+
+function stripDisplayContent(details: Record<string, unknown>): Record<string, unknown> {
+	const { displayContent: _discarded, ...rest } = details;
+	return rest;
+}
+
+function replaceDisplayContent(details: unknown, text: string): unknown {
+	if (!details || typeof details !== "object") return details;
+	const record = details as Record<string, unknown>;
+	if (!("displayContent" in record) || record.displayContent === undefined) return details;
+	if (typeof record.displayContent === "string") {
+		return { ...record, displayContent: text };
+	}
+	// Structured display shapes (for example read's {text,startLine}) cannot be
+	// reconstructed from replacement text; drop them so renderers fall back to
+	// the replaced content instead of showing stale raw source.
+	return stripDisplayContent(record);
+}
+
+function maskDisplayContentDetails(details: unknown, masker: ((text: string) => string) | undefined): unknown {
+	const masked = maskStructuredDetailsForSecrets(details, masker);
+	if (!masked.ok || masked.details === details) return details;
+	return masked.details;
+}
+
+export type CompletionTextRedaction = { ok: true; text: string } | { ok: false; message: string };
+
+export interface CompletionRedactionPlan {
+	readonly redact?: (text: string) => string;
+	readonly carryLines: number;
+	readonly holdAll: boolean;
+}
+
+export type CompletionRedactionResolution =
+	| { ok: true; plan: CompletionRedactionPlan }
+	| { ok: false; message: string };
+
+/** Resolve the same completion-time secret union and stream-hold policy used by streaming redaction. */
+export async function resolveCompletionRedaction(
+	settings: Settings | undefined,
+	options?: { snapshot?: OutboundSecretSnapshot; admissionFailed?: boolean },
+): Promise<CompletionRedactionResolution> {
+	const snapshot = mergeOutboundSecretSnapshots(options?.snapshot, activeOutputSecretSnapshot());
+	const admissionFailed = options?.admissionFailed === true || activeOutputRedactionFailed();
+	const secretsActive =
+		admissionFailed || settings?.get("secrets.enabled") === true || (snapshot?.entries.length ?? 0) > 0;
+	if (!secretsActive) return { ok: true, plan: { carryLines: 0, holdAll: false } };
+	if (admissionFailed || !settings) {
+		return { ok: false, message: "[output withheld: secret redaction failed]" };
+	}
+	try {
+		const plan = await createOutboundRedactionPlan(settings, snapshot);
+		return {
+			ok: true,
+			plan: plan
+				? { redact: plan.redact, carryLines: plan.carryLines, holdAll: plan.holdAll }
+				: { carryLines: 0, holdAll: false },
+		};
+	} catch {
+		return { ok: false, message: "[output withheld: secret redaction failed]" };
+	}
+}
+
+export async function redactCompletionText(
+	settings: Settings | undefined,
+	text: string,
+	options?: { snapshot?: OutboundSecretSnapshot; admissionFailed?: boolean },
+): Promise<CompletionTextRedaction> {
+	const resolution = await resolveCompletionRedaction(settings, options);
+	if (!resolution.ok) return resolution;
+	if (!resolution.plan.redact) return { ok: true, text };
+	try {
+		const masked = resolution.plan.redact(text);
+		if (lineBreakLayout(masked) !== lineBreakLayout(text)) {
+			return { ok: false, message: "[output withheld: secret redaction changed line layout]" };
+		}
+		return { ok: true, text: masked };
+	} catch {
+		return { ok: false, message: "[output withheld: secret redaction failed]" };
+	}
+}
+
+function replaceResultText(result: AgentToolResult, text: string): AgentToolResult {
+	const content: (TextContent | ImageContent)[] = [];
+	let replaced = false;
+	for (const block of result.content) {
+		if (block.type === "text") {
+			if (!replaced) {
+				content.push({ type: "text", text });
+				replaced = true;
+			}
+		} else {
+			content.push(block);
+		}
+	}
+	if (!replaced) content.push({ type: "text", text });
+	const details = replaceDisplayContent(result.details, text);
+	return {
+		...result,
+		content,
+		...(details === result.details ? {} : { details: details as AgentToolResult["details"] }),
+	};
+}
+
+function preserveGillFailureNotice(source: AgentToolResult, target: AgentToolResult): AgentToolResult {
+	const notice = (source as AgentToolResult & { [kGillFailureNotice]?: string })[kGillFailureNotice];
+	if (notice !== undefined) {
+		Object.defineProperty(target, kGillFailureNotice, {
+			value: notice,
+			enumerable: false,
+			configurable: true,
+		});
+	}
+	return target;
+}
+
+function maskResultForSecrets(
+	result: AgentToolResult,
+	masker: ((text: string) => string) | undefined,
+	secretsLoadFailed: boolean,
+): AgentToolResult {
+	if (!masker && !secretsLoadFailed) return result;
+	if (secretsLoadFailed) return withheldSecretResult(result, "redaction-failed");
+	const content: (TextContent | ImageContent)[] = [];
+	for (const block of result.content) {
+		if (block.type !== "text") {
+			content.push(block);
+			continue;
+		}
+		const masked = maskResultTextForSecrets(block.text, masker, secretsLoadFailed);
+		if (!masked.ok) return withheldSecretResult(result, masked.reason);
+		content.push({ ...block, text: masked.text });
+	}
+	const details = maskStructuredDetailsForSecrets(result.details, masker);
+	if (!details.ok) return withheldSecretResult(result, details.reason);
+	return preserveGillFailureNotice(result, {
+		...result,
+		content,
+		...(details.details === result.details ? {} : { details: details.details as AgentToolResult["details"] }),
+	});
+}
+
+function scrubWithheldValue(value: unknown, seen: WeakSet<object>): unknown {
+	if (typeof value === "string") return value.length > 0 ? "[withheld]" : value;
+	if (value === null || typeof value !== "object") return value;
+	if (seen.has(value)) return "[withheld]";
+	seen.add(value);
+	try {
+		if (Array.isArray(value)) return value.map(item => scrubWithheldValue(item, seen));
+		return Object.fromEntries(
+			Object.entries(value as Record<string, unknown>).map(([key, item]) => [key, scrubWithheldValue(item, seen)]),
+		);
+	} finally {
+		seen.delete(value);
+	}
+}
+
+function withheldSecretResult(result: AgentToolResult, reason: SecretMaskReason): AgentToolResult {
+	const message =
+		reason === "layout-change"
+			? "[output withheld: secret redaction changed line layout]"
+			: reason === "too-large"
+				? "[output withheld: secret-redacted output exceeds the artifact size limit]"
+				: "[output withheld: secret redaction failed]";
+	const base = replaceResultText(result, message);
+	const originalDetails = result.details as Record<string, unknown> | undefined;
+	const originalMeta = originalDetails?.meta as OutputMeta | undefined;
+	const cleanMeta: OutputMeta = { redactionFailed: true };
+	if (originalMeta && typeof originalMeta === "object") {
+		for (const [key, value] of Object.entries(originalMeta)) {
+			if (key === "truncation" || key === "shaping" || key === "gill" || key === "spotlight") continue;
+			(cleanMeta as Record<string, unknown>)[key] = scrubWithheldValue(value, new WeakSet<object>());
+		}
+		const originalGill = originalMeta.gill as unknown;
+		if (originalGill && typeof originalGill === "object") {
+			cleanMeta.gill = withheldGillDecision(originalGill) as OutputMeta["gill"];
+		}
+	}
+	const nextDetails: Record<string, unknown> = {};
+	const baseDetails = base.details as Record<string, unknown> | undefined;
+	if (baseDetails && "displayContent" in baseDetails) {
+		nextDetails.displayContent = baseDetails.displayContent;
+	}
+	if (originalMeta) nextDetails.meta = cleanMeta;
+	return {
+		...base,
+		details: nextDetails as AgentToolResult["details"],
+	};
+}
+
 async function spillLargeResultToArtifact(
 	result: AgentToolResult,
 	toolName: string,
 	context: AgentToolContext | undefined,
 	plainSecrets: readonly string[] | undefined,
+	artifactMasker?: (text: string) => string,
+	secretsLoadFailed = false,
 ): Promise<AgentToolResult> {
 	if (toolName === "read" && (result.details as { spillEligible?: boolean } | undefined)?.spillEligible !== true) {
 		return result;
 	}
 	if ((result.details as { meta?: OutputMeta } | undefined)?.meta?.shaping) return result;
+	if (hasGillExhaustiveProjection(result.details)) return result;
 
 	const artifactCapability = artifactCapabilityForContext(context);
 	if (!artifactCapability) return result;
@@ -1425,13 +1868,28 @@ async function spillLargeResultToArtifact(
 	}
 	if (textParts.length === 0) return result;
 
-	const fullText = textParts.length === 1 ? textParts[0] : textParts.join("\n");
-	const totalBytes = Buffer.byteLength(fullText, "utf-8");
-	if (totalBytes <= effectiveThreshold) return result;
+	const rawFullText = textParts.length === 1 ? textParts[0] : textParts.join("\n");
+	if (Buffer.byteLength(rawFullText, "utf-8") <= effectiveThreshold) return result;
+	const maskedFull = maskResultTextForSecrets(rawFullText, artifactMasker, secretsLoadFailed);
+	if (!maskedFull.ok) return withheldSecretResult(result, maskedFull.reason);
+	const fullText = maskedFull.text;
 
 	const { id: artifactId, failure } = await saveToolOutput(artifactCapability, fullText, toolName);
-	if (failure) return inlineExcerpt(result, fullText, context?.settings, undefined, plainSecrets, failure);
-	if (!artifactId) return result;
+	if (failure)
+		return inlineExcerpt(
+			result,
+			rawFullText,
+			context?.settings,
+			undefined,
+			plainSecrets,
+			artifactMasker,
+			secretsLoadFailed,
+			failure,
+		);
+	if (!artifactId) {
+		if (!artifactMasker && !secretsLoadFailed) return result;
+		return replaceResultText(result, fullText);
+	}
 
 	// Truncate: middle elision when a head budget is configured, otherwise tail-only.
 	const useMiddle = headBytes > 0;
@@ -1512,7 +1970,19 @@ async function spillLargeResultToArtifact(
 	const newMeta: OutputMeta = { ...existingBaseMeta, truncation: truncationMeta };
 	const newDetails = { ...(result.details ?? {}), meta: newMeta };
 
-	return { ...result, content: newContent, details: newDetails };
+	const spilled = {
+		...result,
+		content: newContent,
+		details: maskDisplayContentDetails(newDetails, artifactMasker) as AgentToolResult["details"],
+	};
+	if (artifactMasker !== undefined || secretsLoadFailed) {
+		Object.defineProperty(spilled, kSpillSavedMaskedArtifact, {
+			value: true,
+			enumerable: false,
+			configurable: true,
+		});
+	}
+	return spilled;
 }
 
 const BODY_TRUNCATION_FOOTER_KEY = "__bodyTruncationFooter";
@@ -1548,10 +2018,13 @@ async function enforceInlineResultBackstop(
 	toolName: string,
 	context: AgentToolContext | undefined,
 	plainSecrets: readonly string[] | undefined,
+	artifactMasker?: (text: string) => string,
+	secretsLoadFailed = false,
 ): Promise<AgentToolResult> {
 	const { maxInlineBytes } = getSpillConfig(context?.settings);
 	if (maxInlineBytes <= 0) return result;
 	if ((result.details as { meta?: OutputMeta } | undefined)?.meta?.shaping) return result;
+	if (hasGillExhaustiveProjection(result.details)) return result;
 
 	const textParts: string[] = [];
 	for (const block of result.content) {
@@ -1562,29 +2035,62 @@ async function enforceInlineResultBackstop(
 	if (textParts.length === 0) return result;
 
 	const renderedText = textParts.length === 1 ? textParts[0] : textParts.join("\n");
-	const fullText = stripBodyOwnedTruncationFooter(renderedText, result.details);
-	const totalBytes = Buffer.byteLength(fullText, "utf-8");
-	if (totalBytes <= maxInlineBytes) return result;
+	const rawFullText = stripBodyOwnedTruncationFooter(renderedText, result.details);
+	if (Buffer.byteLength(rawFullText, "utf-8") <= maxInlineBytes) return result;
+	const maskedFull = maskResultTextForSecrets(rawFullText, artifactMasker, secretsLoadFailed);
+	if (!maskedFull.ok) return withheldSecretResult(result, maskedFull.reason);
+	const fullText = maskedFull.text;
 
 	// Reuse an existing artifact (avoid double-artifacting); otherwise save the
 	// full output so the truncated view keeps a reference to the complete text.
 	const existingMeta: OutputMeta | undefined = result.details?.meta;
-	let artifactId = existingMeta?.truncation?.artifactId;
+	const spillSavedMaskedArtifact =
+		(result as AgentToolResult & { [kSpillSavedMaskedArtifact]?: boolean })[kSpillSavedMaskedArtifact] === true;
+	const mayReuseExisting = spillSavedMaskedArtifact || (!artifactMasker && !secretsLoadFailed);
+	let artifactId = mayReuseExisting ? existingMeta?.truncation?.artifactId : undefined;
 	const artifactCapability = artifactCapabilityForContext(context);
 	if (!artifactId && existingMeta?.truncation?.artifactFailureDiagnostic) {
-		return inlineExcerpt(result, fullText, context?.settings, undefined, plainSecrets);
+		return inlineExcerpt(
+			result,
+			rawFullText,
+			context?.settings,
+			undefined,
+			plainSecrets,
+			artifactMasker,
+			secretsLoadFailed,
+		);
 	}
 	if (!artifactId && artifactCapability) {
 		const saved = await saveToolOutput(artifactCapability, fullText, toolName);
 		if (saved.failure)
-			return inlineExcerpt(result, fullText, context?.settings, undefined, plainSecrets, saved.failure);
+			return inlineExcerpt(
+				result,
+				rawFullText,
+				context?.settings,
+				undefined,
+				plainSecrets,
+				artifactMasker,
+				secretsLoadFailed,
+				saved.failure,
+			);
 		artifactId = saved.id;
 	}
 	// Without an artifact the elided text would be unrecoverable (e.g. standalone
 	// `gjc read` has no session store), so an uncapped result beats silent loss.
-	if (!artifactId) return result;
+	if (!artifactId) {
+		if (!artifactMasker && !secretsLoadFailed) return result;
+		return replaceResultText(result, fullText);
+	}
 
-	return inlineExcerpt(result, fullText, context?.settings, artifactId, plainSecrets);
+	return inlineExcerpt(
+		result,
+		rawFullText,
+		context?.settings,
+		artifactId,
+		plainSecrets,
+		artifactMasker,
+		secretsLoadFailed,
+	);
 }
 
 export function bashArtifactSaveFailureNotice(diagnostic: string): string {
@@ -1608,6 +2114,8 @@ function inlineExcerpt(
 	settings: Settings | undefined,
 	artifactId: string | undefined,
 	plainSecrets?: readonly string[],
+	artifactMasker?: (text: string) => string,
+	secretsLoadFailed = false,
 	failure?: string,
 ): AgentToolResult {
 	const existingMeta: OutputMeta | undefined = result.details?.meta;
@@ -1617,7 +2125,14 @@ function inlineExcerpt(
 	const headBytes = Math.floor(budgets.headBytes);
 	const tailBytes = Math.floor(budgets.tailBytes);
 	// Mask before cutting so a partial secret cannot bypass downstream redaction.
-	const fullText = plainSecrets ? maskExcerptSecrets(text, plainSecrets) : text;
+	let fullText = text;
+	if (artifactMasker || secretsLoadFailed) {
+		const masked = maskResultTextForSecrets(text, artifactMasker, secretsLoadFailed);
+		if (!masked.ok) return withheldSecretResult(result, masked.reason);
+		fullText = masked.text;
+	} else if (plainSecrets) {
+		fullText = maskExcerptSecrets(text, plainSecrets);
+	}
 	let maxInlineBytes = cap;
 	if (!artifactId) {
 		// Include the failure notice in the budget, even for a tail-only excerpt.
@@ -1788,14 +2303,18 @@ function inlineExcerpt(
 	const { noticeOverride: _noticeOverride, ...existingBaseMeta } = existingMeta ?? {};
 	const newMeta: OutputMeta = { ...existingBaseMeta, truncation: truncationMeta };
 	const newDetails = { ...(result.details ?? {}), meta: newMeta };
-	return { ...result, content: newContent, details: newDetails };
+	return {
+		...result,
+		content: newContent,
+		details: maskDisplayContentDetails(newDetails, artifactMasker) as AgentToolResult["details"],
+	};
 }
 
 // =============================================================================
 // Tool wrapper
 // =============================================================================
 
-interface OutputRedaction {
+export interface OutputRedaction {
 	plainSecrets: readonly string[] | undefined;
 	/** Masks every configured secret type (plain and regex) while preserving line mapping. */
 	artifactMasker: ((text: string) => string) | undefined;
@@ -1803,22 +2322,28 @@ interface OutputRedaction {
 	hasRegex: boolean;
 	/** True when secret loading failed or produced entries without a full-source masker. */
 	redactionIncomplete: boolean;
-	/** Stable tool-start secrets for the Spotlight scorer and call context. */
-	spotlightSecretSnapshot: OutboundSecretSnapshot | undefined;
+	/** Stable tool-start secrets for the Gill scorer and call context. */
+	gillSecretSnapshot: OutboundSecretSnapshot | undefined;
+	/** True when secrets are enabled and loading/parsing failed; Gill must fail closed. */
+	secretsLoadFailed: boolean;
 }
 
-async function outputRedactionFor(settings: Settings): Promise<OutputRedaction> {
+export async function outputRedactionFor(settings: Settings): Promise<OutputRedaction> {
 	const { collectEnvSecrets, createLinePreservingSecretRedactor, loadSecretsWithStatus } = await import("../secrets");
 	const loaded = await loadSecretsWithStatus(settings.getCwd(), settings.getAgentDir());
 	const entries = [...loaded.entries, ...collectEnvSecrets()];
 	const plain: string[] = [];
 	const seen = new Set<string>();
 	for (const entry of entries) {
-		if (entry.type !== "plain" || entry.content.length === 0 || seen.has(entry.content)) continue;
-		seen.add(entry.content);
-		plain.push(entry.content);
+		if (entry.type !== "plain" || entry.content.length === 0) continue;
+		for (const value of [entry.content, sanitizeText(entry.content)]) {
+			if (value.length === 0 || seen.has(value)) continue;
+			seen.add(value);
+			plain.push(value);
+		}
 	}
 	let artifactMasker: ((text: string) => string) | undefined;
+	let secretsLoadFailed = loaded.failed;
 	let hasRegex = false;
 	if (!loaded.failed && entries.length > 0) {
 		try {
@@ -1829,6 +2354,7 @@ async function outputRedactionFor(settings: Settings): Promise<OutputRedaction> 
 			}
 		} catch {
 			artifactMasker = undefined;
+			secretsLoadFailed = true;
 			hasRegex = false;
 		}
 	}
@@ -1836,9 +2362,14 @@ async function outputRedactionFor(settings: Settings): Promise<OutputRedaction> 
 		plainSecrets: plain.length > 0 ? plain : undefined,
 		artifactMasker,
 		hasRegex,
-		redactionIncomplete: loaded.failed || (entries.length > 0 && artifactMasker === undefined),
-		spotlightSecretSnapshot: loaded.failed ? undefined : { entries: [...entries] },
+		redactionIncomplete: secretsLoadFailed || (entries.length > 0 && artifactMasker === undefined),
+		gillSecretSnapshot: secretsLoadFailed ? undefined : { entries: [...entries] },
+		secretsLoadFailed,
 	};
+}
+
+function lineBreakLayout(text: string): string {
+	return text.match(/\r\n|[\r\n\u2028\u2029]/gu)?.join("\u0000") ?? "";
 }
 
 function countNewlineCharacters(text: string): number {
@@ -1857,10 +2388,10 @@ function singleShapeableText(content: readonly (TextContent | ImageContent)[]): 
 	return text && text.length > 0 ? text : undefined;
 }
 
-/** Build truthful truncation metadata for an artifact-complete Spotlight-shaped result. */
-export function spotlightShapedTruncationMeta(input: {
+/** Build truthful truncation metadata for an artifact-complete Gill-shaped result. */
+export function gillShapedTruncationMeta(input: {
 	artifactId: string;
-	shape: SpotlightShapingMeta;
+	shape: GillShapingMeta;
 	totalBytes: number;
 	outputBytes: number;
 }): TruncationMeta {
@@ -1878,13 +2409,13 @@ export function spotlightShapedTruncationMeta(input: {
 	};
 }
 
-function prepareMaskedSpotlightArtifactText(
+function prepareMaskedGillArtifactText(
 	original: string,
 	artifactMasker: ((text: string) => string) | undefined,
 	maxBytes: number,
 ): string | undefined {
 	const savedText = artifactMasker ? artifactMasker(original) : original;
-	if (artifactMasker && countNewlineCharacters(savedText) !== countNewlineCharacters(original)) {
+	if (artifactMasker && lineBreakLayout(savedText) !== lineBreakLayout(original)) {
 		return undefined;
 	}
 	// Never let saveArtifact truncate a masked copy while markers claim it is complete.
@@ -1892,7 +2423,7 @@ function prepareMaskedSpotlightArtifactText(
 	return savedText;
 }
 
-export async function saveMaskedSpotlightArtifact(
+export async function saveMaskedGillArtifact(
 	capability: Pick<SessionArtifactCapability, "saveArtifact">,
 	original: string,
 	artifactMasker: ((text: string) => string) | undefined,
@@ -1900,7 +2431,7 @@ export async function saveMaskedSpotlightArtifact(
 	maxBytes = DEFAULT_ARTIFACT_MAX_BYTES,
 ): Promise<string | undefined> {
 	try {
-		const savedText = prepareMaskedSpotlightArtifactText(original, artifactMasker, maxBytes);
+		const savedText = prepareMaskedGillArtifactText(original, artifactMasker, maxBytes);
 		if (savedText === undefined) return undefined;
 		return await capability.saveArtifact(savedText, toolName);
 	} catch {
@@ -1908,20 +2439,31 @@ export async function saveMaskedSpotlightArtifact(
 	}
 }
 
-interface MaskedSpotlightPublication {
+function attachGillDecision(result: AgentToolResult, decision: GillDecisionMeta): AgentToolResult {
+	const existingDetails = result.details as { meta?: OutputMeta } | undefined;
+	return preserveGillFailureNotice(result, {
+		...result,
+		details: {
+			...(result.details ?? {}),
+			meta: { ...(existingDetails?.meta ?? {}), gill: decision },
+		},
+	});
+}
+
+interface MaskedGillPublication {
 	artifactId?: string;
 	failure?: string;
 }
 
-async function publishMaskedSpotlightArtifact(
+async function publishMaskedGillArtifact(
 	publication: SessionArtifactPublication | undefined,
 	original: string,
 	artifactMasker: ((text: string) => string) | undefined,
 	toolName: string,
 	maxBytes = DEFAULT_ARTIFACT_MAX_BYTES,
-): Promise<MaskedSpotlightPublication> {
+): Promise<MaskedGillPublication> {
 	try {
-		const savedText = prepareMaskedSpotlightArtifactText(original, artifactMasker, maxBytes);
+		const savedText = prepareMaskedGillArtifactText(original, artifactMasker, maxBytes);
 		if (savedText === undefined) return {};
 		if (!publication) return { failure: "no artifact reference is available" };
 		const outcome = await awaitBoundedArtifactOperation(() => publication(savedText, toolName), "tool-result");
@@ -1937,7 +2479,7 @@ async function publishMaskedSpotlightArtifact(
 	return { failure: "no artifact reference is available" };
 }
 
-function spotlightFailureMeta(
+function gillFailureMeta(
 	meta: OutputMeta | undefined,
 	originalText: string,
 	outputText: string,
@@ -1997,7 +2539,7 @@ function spotlightFailureMeta(
 	};
 }
 
-function appendSpotlightArtifactFailure(
+function appendGillArtifactFailure(
 	result: AgentToolResult,
 	failure: string,
 	settings: Settings | undefined,
@@ -2007,7 +2549,7 @@ function appendSpotlightArtifactFailure(
 	const cap = getSpillConfig(settings).maxInlineBytes;
 	const content = [...result.content];
 	const markNotice = (value: AgentToolResult, text: string): AgentToolResult => {
-		Object.defineProperty(value, kSpotlightFailureNotice, { value: text, enumerable: false, configurable: true });
+		Object.defineProperty(value, kGillFailureNotice, { value: text, enumerable: false, configurable: true });
 		return value;
 	};
 	for (let i = content.length - 1; i >= 0; i--) {
@@ -2026,7 +2568,7 @@ function appendSpotlightArtifactFailure(
 				details?.meta && typeof details.meta === "object" ? (details.meta as OutputMeta) : undefined;
 			if (appended.body === block.text) {
 				if (existingMeta?.truncation !== undefined) {
-					const meta = spotlightFailureMeta(existingMeta, block.text, appended.text, suffix);
+					const meta = gillFailureMeta(existingMeta, block.text, appended.text, suffix);
 					return markNotice({ ...result, content, details: { ...(details ?? {}), meta } }, renderedNotice);
 				}
 				if (existingMeta?.noticeOverride !== undefined) {
@@ -2035,7 +2577,7 @@ function appendSpotlightArtifactFailure(
 				}
 				return markNotice({ ...result, content }, renderedNotice);
 			}
-			const meta = spotlightFailureMeta(existingMeta, block.text, appended.text, suffix);
+			const meta = gillFailureMeta(existingMeta, block.text, appended.text, suffix);
 			return markNotice({ ...result, content, details: { ...(details ?? {}), meta } }, renderedNotice);
 		}
 	}
@@ -2045,7 +2587,7 @@ function appendSpotlightArtifactFailure(
 	return markNotice({ ...result, content }, pushed);
 }
 
-async function shapeSearchResultWithSpotlight(args: {
+async function shapeSearchResultWithGill(args: {
 	result: AgentToolResult;
 	sourceText: string;
 	toolName: string;
@@ -2059,7 +2601,7 @@ async function shapeSearchResultWithSpotlight(args: {
 	columnTruncated?: boolean;
 	secretsActive?: boolean;
 	secretSnapshot?: OutboundSecretSnapshot;
-}): Promise<AgentToolResult> {
+}): Promise<{ result: AgentToolResult; decision: GillDecisionMeta }> {
 	const {
 		result,
 		sourceText,
@@ -2071,36 +2613,50 @@ async function shapeSearchResultWithSpotlight(args: {
 		columnTruncated,
 		secretsActive,
 	} = args;
+	const sourceBytes = Buffer.byteLength(sourceText, "utf-8");
+	const config = resolveGillConfig(settings);
+	const triggerBytes = config ? gillTriggerBytes(config, "search") : GILL_SEARCH_TRIGGER_BYTES;
+	const decisionFallbackEnabled =
+		config !== undefined && config.url === undefined && resolveGillDecisionConfig(settings) !== undefined;
+	const stamp = (decision: GillDecisionMeta): GillDecisionMeta =>
+		config ? { ...decision, ...gillConfigProof(config) } : decision;
+	const existingMeta: OutputMeta | undefined = result.details?.meta;
+	const baselineBodyText = singleShapeableText(result.content);
+	const baselineVisibleText = baselineBodyText ? baselineBodyText + formatOutputNotice(existingMeta) : sourceText;
+	const baselineTokens = estimateTextTokensHeuristic(baselineVisibleText);
+	const skip = (reason: GillSkipReason): { result: AgentToolResult; decision: GillDecisionMeta } => ({
+		result,
+		decision: stamp({
+			version: 1,
+			enabled: config !== undefined,
+			stage: config === undefined ? "disabled" : "shaping",
+			outcome: "skipped",
+			reason,
+			sourceBytes,
+			triggerBytes,
+			tokensBefore: baselineTokens,
+			tokensAfter: baselineTokens,
+			decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
+		}),
+	});
 	// Search can cap output before the wrapper captures it; shaping would replace the
 	// upstream truncation notice and publish an incomplete source as "full output".
-	if (sourceAlreadyTruncated) return result;
+	if (sourceAlreadyTruncated) return skip("truncated-source");
 	// Native grep column cuts can split a secret before whole-source or per-item
 	// redaction sees it, so outbound scoring cannot reliably mask those matches.
-	if (columnTruncated && secretsActive) return result;
-	if (Buffer.byteLength(sourceText, "utf-8") > DEFAULT_ARTIFACT_MAX_BYTES) return result;
-	const existingMeta: OutputMeta | undefined = result.details?.meta;
-	if (existingMeta?.shaping) return result;
-	const baselineBodyText = singleShapeableText(result.content);
-	if (!baselineBodyText) return result;
-	if (existingMeta?.truncation?.artifactFailureDiagnostic && !existingMeta.truncation.artifactId) return result;
-	const { truncation: _baselineTruncation, noticeOverride: _noticeOverride, ...restMeta } = existingMeta ?? {};
-	// Match what wrappedExecute's appendOutputNotice will show the model today.
-	const baselineVisibleText = baselineBodyText + formatOutputNotice(existingMeta);
-	const postShapeNotice = formatOutputNotice(restMeta);
-
-	const config = resolveSpotlightConfig(settings);
-	if (!config) return result;
-	const capability = sessionArtifactCapability(context?.sessionManager);
-	let spotlightPublication: SessionArtifactPublication | undefined;
-	if (capability) {
-		try {
-			spotlightPublication = capability.captureArtifactPublication();
-		} catch {
-			spotlightPublication = undefined;
-		}
+	if (columnTruncated && secretsActive) return skip("column-truncated");
+	if (sourceBytes > DEFAULT_ARTIFACT_MAX_BYTES) return skip("too-large");
+	if (existingMeta?.shaping) {
+		return skip("already-shaped");
 	}
-	const scorer = await createSpotlightScorer(settings, config, args.secretSnapshot);
-	if (!scorer) return result;
+	if (!baselineBodyText) return skip("not-eligible");
+	if (existingMeta?.truncation?.artifactFailureDiagnostic && !existingMeta.truncation.artifactId)
+		return skip("artifact-failure");
+	if (!config) return skip("disabled");
+	const { truncation: _baselineTruncation, noticeOverride: _noticeOverride, ...restMeta } = existingMeta ?? {};
+	const postShapeNotice = formatOutputNotice(restMeta);
+	const postShapeNoticeBytes = Buffer.byteLength(postShapeNotice, "utf-8");
+	const exhaustiveBudget = resolveGillExhaustiveMaxInlineBytes(settings) - postShapeNoticeBytes;
 
 	let branch: SessionEntry[] = [];
 	try {
@@ -2108,17 +2664,162 @@ async function shapeSearchResultWithSpotlight(args: {
 	} catch {
 		branch = [];
 	}
-	const callContext = buildSpotlightCallContext({
+	const callContext = buildGillCallContext({
 		branch,
 		toolName,
 		toolCallId: args.toolCallId,
 		params: args.params,
 		redact: artifactMasker,
 	});
+	const capability = sessionArtifactCapability(context?.sessionManager);
+	let gillPublication: SessionArtifactPublication | undefined;
+	if (capability) {
+		try {
+			gillPublication = capability.captureArtifactPublication();
+		} catch {
+			gillPublication = undefined;
+		}
+	}
+
+	if (config.exhaustiveEnabled && isExhaustiveRequest(callContext) && exhaustiveBudget > 0) {
+		let exhaustiveMasker: ((text: string) => string) | undefined;
+		if (settings.get("secrets.enabled") === true || (args.secretSnapshot?.entries.length ?? 0) > 0) {
+			try {
+				exhaustiveMasker = (await createOutboundRedactor(settings, args.secretSnapshot))?.redact;
+			} catch {
+				return skip("redaction-failed");
+			}
+		}
+		let projectionSourceText = sourceText;
+		if (exhaustiveMasker) {
+			const masked = exhaustiveMasker(sourceText);
+			if (lineBreakLayout(masked) !== lineBreakLayout(sourceText)) return skip("redaction-layout-change");
+			if (Buffer.byteLength(masked, "utf-8") > DEFAULT_ARTIFACT_MAX_BYTES) return skip("too-large");
+			projectionSourceText = masked;
+		}
+		const projectionMasker = exhaustiveMasker ?? artifactMasker;
+		const existingDisplayContent = (result.details as { displayContent?: unknown } | undefined)?.displayContent;
+		let projectionDisplayContent = existingDisplayContent;
+		if (exhaustiveMasker && typeof existingDisplayContent === "string") {
+			const maskedDisplay = exhaustiveMasker(existingDisplayContent);
+			if (lineBreakLayout(maskedDisplay) !== lineBreakLayout(existingDisplayContent)) {
+				return skip("redaction-layout-change");
+			}
+			projectionDisplayContent = maskedDisplay;
+		} else if (
+			exhaustiveMasker &&
+			existingDisplayContent &&
+			typeof existingDisplayContent === "object" &&
+			typeof (existingDisplayContent as { text?: unknown }).text === "string"
+		) {
+			const structured = existingDisplayContent as { text: string } & Record<string, unknown>;
+			const maskedDisplayText = exhaustiveMasker(structured.text);
+			if (lineBreakLayout(maskedDisplayText) !== lineBreakLayout(structured.text)) {
+				return skip("redaction-layout-change");
+			}
+			projectionDisplayContent = { ...structured, text: maskedDisplayText };
+		}
+		const projectionResult = await buildExhaustiveProjection({
+			sourceText: projectionSourceText,
+			matchMode:
+				toolName === "search" || toolName === "ast_grep"
+					? "formatted-search"
+					: toolName === "find"
+						? "find-paths"
+						: "all-lines",
+			maxInlineBytes: exhaustiveBudget,
+			signal: args.signal,
+			...(capability
+				? {
+						saveArtifact: async (original: string): Promise<string | undefined> => {
+							const saved = await publishMaskedGillArtifact(
+								gillPublication,
+								original,
+								projectionMasker,
+								toolName,
+							);
+							return saved.artifactId;
+						},
+					}
+				: {}),
+		});
+		if (projectionResult.ok) {
+			const projection = projectionResult.projection;
+			const decision: GillDecisionMeta = stamp({
+				version: 1,
+				enabled: true,
+				stage: "exhaustive",
+				outcome: "projected",
+				reason: projection.completeInOutput ? "complete-list" : "pageable-original",
+				sourceBytes,
+				triggerBytes,
+				tokensBefore: estimateTextTokensHeuristic(baselineVisibleText),
+				tokensAfter: estimateTextTokensHeuristic(projection.text + postShapeNotice),
+				decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
+				exhaustive: {
+					matchedLines: projection.matchedLines,
+					outputBytes: Buffer.byteLength(projection.text, "utf-8"),
+					pageable: projection.pageable,
+					...(projection.pages === undefined ? {} : { pages: projection.pages }),
+					...(projection.artifactId === undefined ? {} : { artifactId: projection.artifactId }),
+					completeInOutput: projection.completeInOutput,
+					...(projection.shownStartLine === undefined ? {} : { shownStartLine: projection.shownStartLine }),
+					...(projection.shownEndLine === undefined ? {} : { shownEndLine: projection.shownEndLine }),
+				},
+				...(projection.artifactId === undefined ? {} : { artifactId: projection.artifactId }),
+			});
+			const projectionLines = countTextLines(projection.text);
+			const projectionBytes = Buffer.byteLength(projection.text, "utf-8");
+			const pageableTruncation = projection.pageable
+				? {
+						direction: "head" as const,
+						noticeOwner: "body" as const,
+						truncatedBy: "lines" as const,
+						totalLines: countTextLines(sourceText),
+						totalBytes: sourceBytes,
+						outputLines: projectionLines,
+						outputBytes: projectionBytes,
+						...(projection.shownStartLine === undefined || projection.shownEndLine === undefined
+							? {}
+							: { shownRange: { start: projection.shownStartLine, end: projection.shownEndLine } }),
+						...(projection.artifactId === undefined ? {} : { artifactId: projection.artifactId }),
+					}
+				: undefined;
+			const newMeta: OutputMeta = {
+				...restMeta,
+				...(pageableTruncation === undefined ? {} : { truncation: pageableTruncation }),
+				gill: decision,
+			};
+			const newContent = result.content.map(block =>
+				block.type === "text" ? { ...block, text: projection.text } : block,
+			);
+			const projectedDetails: Record<string, unknown> = { ...(result.details ?? {}), meta: newMeta };
+			if (existingDisplayContent !== undefined) {
+				projectedDetails.displayContent = projectionDisplayContent;
+			}
+			return {
+				result: {
+					...result,
+					content: newContent,
+					details: projectedDetails as AgentToolResult["details"],
+				},
+				decision,
+			};
+		}
+	}
+
+	const scorerSetup = await createGillScorerDetailed(settings, config, args.secretSnapshot, {
+		...(context?.modelRegistry?.authStorage === undefined ? {} : { authStorage: context.modelRegistry.authStorage }),
+		...(context?.credentialSessionId === undefined ? {} : { credentialSessionId: context.credentialSessionId }),
+	});
+	if (!scorerSetup.scorer) return skip(scorerSetup.failure ?? "scorer-error");
+	const scorer = scorerSetup.scorer;
+	const completionArtifactMasker = scorerSetup.redact ?? artifactMasker;
+	const secretsEnabled = settings.get("secrets.enabled") === true;
 
 	const existingArtifactId = existingMeta?.truncation?.artifactId;
-	let spotlightSaveFailure: string | undefined;
-	const shaped = await shapeSpotlightResult({
+	let gillSaveFailure: string | undefined;
+	const outcome = await shapeGillResultDetailed({
 		text: sourceText,
 		baselineText: baselineVisibleText,
 		baselineTruncated: existingMeta?.truncation !== undefined,
@@ -2128,46 +2829,52 @@ async function shapeSearchResultWithSpotlight(args: {
 		scorer,
 		signal: args.signal,
 		minBytes: config.minBytes,
+		guardsEnabled: config.guardsEnabled,
+		exhaustiveEnabled: config.exhaustiveEnabled,
 		artifact: {
-			// A baseline artifact may hold unmasked output; when secret masking is active,
-			// publish a fresh masked copy and name that artifact in the markers.
-			existingId: artifactMasker ? undefined : existingArtifactId,
+			// A baseline artifact may hold unmasked output; while secret masking is active,
+			// publish a fresh masked copy with the completion-time redactor.
+			existingId: secretsEnabled || completionArtifactMasker ? undefined : existingArtifactId,
 			save: capability
 				? async original => {
-						const saved = await publishMaskedSpotlightArtifact(
-							spotlightPublication,
+						const saved = await publishMaskedGillArtifact(
+							gillPublication,
 							original,
-							artifactMasker,
+							completionArtifactMasker,
 							toolName,
 						);
-						if (saved.failure) spotlightSaveFailure = saved.failure;
+						if (saved.failure) gillSaveFailure = saved.failure;
 						return saved.artifactId;
 					}
 				: undefined,
 		},
 	});
+	const shaped = outcome.shaped;
 	if (!shaped) {
-		return spotlightSaveFailure ? appendSpotlightArtifactFailure(result, spotlightSaveFailure, settings) : result;
+		return {
+			result: gillSaveFailure ? appendGillArtifactFailure(result, gillSaveFailure, settings) : result,
+			decision: stamp(outcome.decision),
+		};
 	}
 
-	const truncation = spotlightShapedTruncationMeta({
+	const truncation = gillShapedTruncationMeta({
 		artifactId: shaped.meta.artifactId,
 		shape: shaped.meta,
-		totalBytes: Buffer.byteLength(sourceText, "utf-8"),
+		totalBytes: sourceBytes,
 		outputBytes: Buffer.byteLength(shaped.text, "utf-8"),
 	});
-	const newMeta: OutputMeta = { ...restMeta, shaping: shaped.meta, truncation };
+	const newMeta: OutputMeta = { ...restMeta, shaping: shaped.meta, truncation, gill: outcome.decision };
 	const newContent = result.content.map(block => (block.type === "text" ? { ...block, text: shaped.text } : block));
 	return {
-		...result,
-		content: newContent,
-		details: {
-			...(result.details ?? {}),
-			meta: newMeta,
-			...(typeof (result.details as { displayContent?: unknown } | undefined)?.displayContent === "string"
-				? { displayContent: shaped.text }
-				: {}),
+		result: {
+			...result,
+			content: newContent,
+			details: replaceDisplayContent(
+				{ ...(result.details ?? {}), meta: newMeta },
+				shaped.text,
+			) as AgentToolResult["details"],
 		},
+		decision: stamp(outcome.decision),
 	};
 }
 
@@ -2180,68 +2887,187 @@ async function wrappedExecute(
 	context?: AgentToolContext,
 ): Promise<AgentToolResult> {
 	const originalExecute = this[kUnwrappedExecute];
+	const settings = context?.settings;
+	let plainSecrets: readonly string[] | undefined;
+	let artifactMasker: ((text: string) => string) | undefined;
+	let hasRegex = false;
+	let redactionIncomplete = false;
+	let gillSecretSnapshot: OutboundSecretSnapshot | undefined;
+	let secretsLoadFailed = false;
 
 	try {
-		const settings = context?.settings;
-		let plainSecrets: readonly string[] | undefined;
-		let artifactMasker: ((text: string) => string) | undefined;
-		let hasRegex = false;
-		let redactionIncomplete = false;
-		let spotlightSecretSnapshot: OutboundSecretSnapshot | undefined;
 		if (settings?.get("secrets.enabled") === true) {
 			const outputRedaction = await outputRedactionFor(settings);
 			plainSecrets = outputRedaction.plainSecrets;
 			artifactMasker = outputRedaction.artifactMasker;
 			hasRegex = outputRedaction.hasRegex;
 			redactionIncomplete = outputRedaction.redactionIncomplete;
-			spotlightSecretSnapshot = outputRedaction.spotlightSecretSnapshot;
+			gillSecretSnapshot = outputRedaction.gillSecretSnapshot;
+			secretsLoadFailed = outputRedaction.secretsLoadFailed;
 			throwIfAborted(signal);
 		}
-		const run = () => originalExecute.call(this, toolCallId, params, signal, onUpdate, context);
+		const secretsActiveForCall =
+			secretsLoadFailed ||
+			redactionIncomplete ||
+			settings?.get("secrets.enabled") === true ||
+			(gillSecretSnapshot?.entries.length ?? 0) > 0 ||
+			artifactMasker !== undefined;
+		const failClosedProgress =
+			secretsLoadFailed ||
+			redactionIncomplete ||
+			hasRegex ||
+			(gillSecretSnapshot?.entries ?? []).some(
+				entry => entry.type === "plain" && /[\r\n\u2028\u2029]/u.test(entry.content),
+			);
+		const progressPlainSecrets = plainSecrets ?? [];
+		const progressUpdater: AgentToolUpdateCallback | undefined =
+			onUpdate && secretsActiveForCall && (artifactMasker !== undefined || failClosedProgress)
+				? update =>
+						onUpdate(
+							maskProgressUpdateForSecrets(update, artifactMasker, progressPlainSecrets, failClosedProgress),
+						)
+				: onUpdate;
+		const run = () => originalExecute.call(this, toolCallId, params, signal, progressUpdater, context);
 		let result =
-			plainSecrets || artifactMasker || redactionIncomplete
-				? await runWithOutputRedaction(plainSecrets ?? [], run, artifactMasker, hasRegex, redactionIncomplete)
+			plainSecrets || artifactMasker || secretsLoadFailed || redactionIncomplete
+				? await runWithOutputRedaction(
+						plainSecrets ?? [],
+						run,
+						artifactMasker,
+						hasRegex,
+						redactionIncomplete,
+						secretsLoadFailed,
+						gillSecretSnapshot,
+					)
 				: await run();
 		const checkDiscovery = this.name === "search" ? takeDiscoveryDeliveryCheck(result) : undefined;
 
-		const spotlightConfig = settings ? resolveSpotlightConfig(settings) : undefined;
-		let spotlightSource: string | undefined;
+		const gillConfig = settings ? resolveGillConfig(settings) : undefined;
+		let gillSource: string | undefined;
+		let gillDecision: GillDecisionMeta | undefined;
 		let searchSourceAlreadyTruncated = false;
 		let searchColumnTruncated = false;
-		if (settings && spotlightConfig && SPOTLIGHT_SEARCH_TOOLS.has(this.name)) {
+		if (settings && GILL_SEARCH_TOOLS.has(this.name)) {
 			const single = singleShapeableText(result.content);
-			if (
+			const sourceBytes = single ? Buffer.byteLength(single, "utf-8") : 0;
+			const decisionFallbackEnabled =
+				gillConfig !== undefined &&
+				gillConfig.url === undefined &&
+				resolveGillDecisionConfig(settings) !== undefined;
+			const approxTokens = single ? estimateTextTokensHeuristic(single) : 0;
+			if (!gillConfig) {
+				gillDecision = {
+					version: 1,
+					enabled: false,
+					stage: "disabled",
+					outcome: "skipped",
+					reason: "disabled",
+					sourceBytes,
+					tokensBefore: approxTokens,
+					tokensAfter: approxTokens,
+					urlConfigured: false,
+					decisionFallback: { enabled: false, attempted: false },
+				};
+			} else if (secretsLoadFailed) {
+				gillDecision = {
+					version: 1,
+					enabled: true,
+					stage: "shaping",
+					outcome: "skipped",
+					reason: "redaction-failed",
+					sourceBytes,
+					triggerBytes: gillTriggerBytes(gillConfig, "search"),
+					tokensBefore: approxTokens,
+					tokensAfter: approxTokens,
+					...gillConfigProof(gillConfig),
+					decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
+				};
+			} else if (
 				single &&
-				Buffer.byteLength(single, "utf-8") >= spotlightTriggerBytes(spotlightConfig, "search") &&
+				Buffer.byteLength(single, "utf-8") >= gillTriggerBytes(gillConfig, "search") &&
 				!isJsonProtocolText(single)
 			) {
-				spotlightSource = single;
+				gillSource = single;
 				const preSpillDetails = result.details as
 					| {
 							meta?: OutputMeta;
 							truncation?: { truncated?: boolean };
 							linesTruncated?: boolean;
+							truncated?: boolean;
+							fileLimitReached?: number;
+							perFileLimitReached?: number;
+							resultLimitReached?: number;
+							limitReached?: boolean;
 					  }
 					| undefined;
 				const preSpillMeta = preSpillDetails?.meta;
 				searchSourceAlreadyTruncated =
-					preSpillMeta?.truncation !== undefined || preSpillDetails?.truncation?.truncated === true;
+					preSpillMeta?.truncation !== undefined ||
+					preSpillDetails?.truncation?.truncated === true ||
+					preSpillDetails?.truncated === true ||
+					preSpillDetails?.fileLimitReached !== undefined ||
+					preSpillDetails?.perFileLimitReached !== undefined ||
+					preSpillDetails?.resultLimitReached !== undefined ||
+					preSpillDetails?.limitReached === true ||
+					preSpillMeta?.limits?.resultLimit !== undefined ||
+					preSpillMeta?.limits?.matchLimit !== undefined ||
+					preSpillMeta?.limits?.headLimit !== undefined;
 				searchColumnTruncated =
 					preSpillDetails?.linesTruncated === true || preSpillMeta?.limits?.columnTruncated !== undefined;
+			} else {
+				gillDecision = {
+					version: 1,
+					enabled: true,
+					stage: "shaping",
+					outcome: "skipped",
+					reason: !single || isJsonProtocolText(single) ? "not-eligible" : "too-small",
+					sourceBytes,
+					triggerBytes: gillTriggerBytes(gillConfig, "search"),
+					tokensBefore: approxTokens,
+					tokensAfter: approxTokens,
+					...gillConfigProof(gillConfig),
+					decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
+				};
+			}
+		}
+
+		let spillMasker = artifactMasker;
+		let spillSecretsFailed = secretsLoadFailed;
+		if (settings && secretsActiveForCall && !secretsLoadFailed) {
+			try {
+				spillMasker = (await createOutboundRedactor(settings, gillSecretSnapshot))?.redact;
+				spillSecretsFailed = false;
+			} catch {
+				spillMasker = undefined;
+				spillSecretsFailed = true;
 			}
 		}
 
 		// Spill large results to artifact, truncate to tail
-		result = await spillLargeResultToArtifact(result, this.name, context, plainSecrets);
+		result = await spillLargeResultToArtifact(
+			result,
+			this.name,
+			context,
+			plainSecrets,
+			spillMasker,
+			spillSecretsFailed,
+		);
 
 		// Absolute inline-size backstop: catches oversized text the threshold spill
 		// skipped (read exemption, tools with pre-existing partial artifact meta).
-		result = await enforceInlineResultBackstop(result, this.name, context, plainSecrets);
+		result = await enforceInlineResultBackstop(
+			result,
+			this.name,
+			context,
+			plainSecrets,
+			spillMasker,
+			spillSecretsFailed,
+		);
 
-		if (spotlightConfig && spotlightSource && settings) {
-			result = await shapeSearchResultWithSpotlight({
+		if (gillConfig && gillSource && settings && !secretsLoadFailed) {
+			const shaped = await shapeSearchResultWithGill({
 				result,
-				sourceText: spotlightSource,
+				sourceText: gillSource,
 				toolName: this.name,
 				toolCallId,
 				params,
@@ -2251,9 +3077,31 @@ async function wrappedExecute(
 				artifactMasker,
 				sourceAlreadyTruncated: searchSourceAlreadyTruncated,
 				columnTruncated: searchColumnTruncated,
-				secretsActive: plainSecrets !== undefined || artifactMasker !== undefined,
-				secretSnapshot: spotlightSecretSnapshot,
+				secretsActive:
+					settings.get("secrets.enabled") === true ||
+					(gillSecretSnapshot?.entries.length ?? 0) > 0 ||
+					plainSecrets !== undefined ||
+					artifactMasker !== undefined,
+				secretSnapshot: gillSecretSnapshot,
 			});
+			result = shaped.result;
+			gillDecision = shaped.decision;
+		}
+		if (gillDecision?.outcome === "skipped") {
+			const finalMeta: OutputMeta | undefined = result.details?.meta;
+			const finalBody = singleShapeableText(result.content);
+			if (finalBody) {
+				const baselineTokens = estimateTextTokensHeuristic(finalBody + formatOutputNotice(finalMeta));
+				gillDecision = {
+					...gillDecision,
+					tokensBefore: baselineTokens,
+					tokensAfter: baselineTokens,
+				};
+			}
+		}
+		if (gillDecision) result = attachGillDecision(result, gillDecision);
+		if (settings && secretsActiveForCall) {
+			result = maskResultForSecrets(result, spillMasker, spillSecretsFailed || redactionIncomplete);
 		}
 
 		if (checkDiscovery) {
@@ -2263,9 +3111,7 @@ async function wrappedExecute(
 
 		// Append notices from meta
 		const meta: OutputMeta | undefined = result.details?.meta;
-		const bodyFailureNotice = (result as AgentToolResult & { [kSpotlightFailureNotice]?: string })[
-			kSpotlightFailureNotice
-		];
+		const bodyFailureNotice = (result as AgentToolResult & { [kGillFailureNotice]?: string })[kGillFailureNotice];
 		if (meta) {
 			const appended = appendOutputNotice(result.content, meta, settings, bodyFailureNotice);
 			return {
@@ -2280,17 +3126,42 @@ async function wrappedExecute(
 		// be classified by the agent telemetry path and genuine failures retain the
 		// frame where they actually occurred. Non-Error throws still need a stable
 		// Error envelope for the agent loop.
+		const redactErrorText = async (text: string): Promise<string> => {
+			const redacted = await redactCompletionText(settings, text, {
+				snapshot: gillSecretSnapshot,
+				admissionFailed: secretsLoadFailed,
+			});
+			return redacted.ok ? redacted.text : redacted.message;
+		};
 		if (e instanceof ToolError) {
-			const rendered = renderError(e);
+			const rendered = await redactErrorText(renderError(e));
 			if (rendered !== e.message) {
 				const renderedError = new ToolError(rendered, e.context);
-				if (e.stack) renderedError.stack = e.stack;
+				if (e.stack) renderedError.stack = await redactErrorText(e.stack);
 				throw renderedError;
 			}
+			if (e.stack) e.stack = await redactErrorText(e.stack);
 			throw e;
 		}
-		if (e instanceof Error) throw e;
-		throw new Error(renderError(e));
+		if (e instanceof ToolAbortError) {
+			const rendered = await redactErrorText(e.message);
+			if (rendered !== e.message) {
+				const renderedError = new ToolAbortError(rendered);
+				if (e.stack) renderedError.stack = await redactErrorText(e.stack);
+				throw renderedError;
+			}
+			if (e.stack) e.stack = await redactErrorText(e.stack);
+			throw e;
+		}
+		if (e instanceof Error) {
+			const rendered = await redactErrorText(e.message);
+			if (rendered !== e.message) {
+				e.message = rendered;
+			}
+			if (e.stack) e.stack = await redactErrorText(e.stack);
+			throw e;
+		}
+		throw new Error(await redactErrorText(renderError(e)));
 	}
 }
 

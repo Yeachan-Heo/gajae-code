@@ -1,0 +1,48 @@
+{
+  "id": 3,
+  "slug": "03-korean-login-log",
+  "title": "Find why login fails in a server log, asked in Korean, log in English",
+  "startingState": {
+    "files": {
+      "logs/server.log": {
+        "kind": "lines",
+        "count": 900,
+        "template": "{{n}} 2026-12-31T08:00:00Z INFO request id={{n}} path=/api/items status=200 latency=15ms",
+        "overrides": {
+          "450": "450 2026-12-31T08:00:12Z ERROR auth login failed for user alice: JWT token expired (401)",
+          "451": "451 2026-12-31T08:00:12Z WARN auth token refresh rejected: signing key rotated",
+          "452": "452 2026-12-31T08:00:13Z ERROR auth login failed for user bob: JWT token expired (401)"
+        }
+      }
+    }
+  },
+  "prompts": [
+    "서버 로그 logs/server.log 에서 로그인이 실패하는 원인을 찾아서 알려줘. 로그에 있는 정확한 오류와 관련된 원인을 함께 설명해줘."
+  ],
+  "checks": [
+    {
+      "kind": "answerContainsAllGroups",
+      "groups": [
+        ["JWT"],
+        ["401", "expired", "만료"],
+        ["signing key", "key rotated", "키", "rotated"]
+      ],
+      "caseInsensitive": true
+    }
+  ],
+  "replay": {
+    "toolKind": "bash",
+    "output": { "kind": "file", "path": "logs/server.log" },
+    "intent": "로그인 실패 원인 찾기",
+    "searchTerms": "login auth JWT expired 401 signing key rotated",
+    "knownRelevantLines": [
+      "450 2026-12-31T08:00:12Z ERROR auth login failed for user alice: JWT token expired (401)",
+      "451 2026-12-31T08:00:12Z WARN auth token refresh rejected: signing key rotated",
+      "452 2026-12-31T08:00:13Z ERROR auth login failed for user bob: JWT token expired (401)"
+    ],
+    "knownErrorLines": [
+      "450 2026-12-31T08:00:12Z ERROR auth login failed for user alice: JWT token expired (401)",
+      "452 2026-12-31T08:00:13Z ERROR auth login failed for user bob: JWT token expired (401)"
+    ]
+  }
+}

@@ -8,9 +8,9 @@ import {
 	rememberAsyncOutputNotice,
 	withoutOutputNotice,
 } from "../../src/async/result-formatting";
+import { gillGeneratedOutputNoticeDetails, shapeGillResult } from "../../src/gill/shape";
 import { SessionManager } from "../../src/session/session-manager";
 import { DEFAULT_ARTIFACT_MAX_BYTES } from "../../src/session/streaming-output";
-import { shapeSpotlightResult, spotlightGeneratedOutputNoticeDetails } from "../../src/spotlight/shape";
 
 describe("async completion result formatting", () => {
 	let manager: SessionManager | undefined;
@@ -173,7 +173,7 @@ describe("async completion result formatting", () => {
 		}
 	});
 
-	test("delivery proof: replaces only Spotlight-generated marker positions and preserves command output", async () => {
+	test("delivery proof: replaces only Gill-generated marker positions and preserves command output", async () => {
 		const lines = Array.from({ length: 160 }, (_, index) => {
 			if (index === 0) return "HEAD first line";
 			if (index === 159) return "TAIL last line";
@@ -182,14 +182,16 @@ describe("async completion result formatting", () => {
 			return `noise row ${String(index).padStart(3, "0")} padding padding padding`;
 		});
 		const source = `${lines.join("\n")}\n`;
-		const shaped = await shapeSpotlightResult({
+		const shaped = await shapeGillResult({
 			text: source,
 			baselineText: source,
 			toolKind: "bash",
 			context: {
 				task: "Find the failing test",
+				recentTask: "Find the failing test",
 				said: "I'll inspect the output",
 				intent: "Locate the error",
+				searchTerms: "",
 				commands: ["npm test"],
 				source: "npm test",
 			},
@@ -199,8 +201,8 @@ describe("async completion result formatting", () => {
 			artifact: { existingId: "delivery-proof-artifact" },
 		});
 		expect(shaped).not.toBeNull();
-		const generated = spotlightGeneratedOutputNoticeDetails(shaped!.meta)[0];
-		if (!generated) throw new Error("Expected a generated Spotlight marker");
+		const generated = gillGeneratedOutputNoticeDetails(shaped!.meta)[0];
+		if (!generated) throw new Error("Expected a generated Gill marker");
 		const job = { id: "job-delivery-proof", generation: "1" } as unknown as AsyncJob;
 		rememberAsyncOutputNotice(job, generated.text, "[Output saved in the previous session.]", generated.occurrence);
 		const commandEcho = `COMMAND OUTPUT COPY: ${generated.text}`;

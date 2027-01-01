@@ -1,0 +1,44 @@
+{
+  "id": 8,
+  "slug": "08-find-target-file",
+  "title": "Pick the right file from a very large find result",
+  "startingState": {
+    "files": {
+      "packages/auth-core/src/login-session.ts": "export function loginSession() {\n  return true;\n}\n"
+    },
+    "generatedFiles": [
+      {
+        "directoryPattern": "packages/pkg-{{n}}/src",
+        "filename": "index.ts",
+        "start": 1,
+        "count": 600,
+        "contentTemplate": "export const pkg = {{n}};\n"
+      }
+    ]
+  },
+  "prompts": [
+    "Use the find tool to locate src/login-session.ts under packages/ and report the full path."
+  ],
+  "checks": [
+    {
+      "kind": "answerContainsAllGroups",
+      "groups": [["packages/auth-core/src/login-session.ts"]],
+      "caseInsensitive": true
+    }
+  ],
+  "replay": {
+    "toolKind": "find",
+    "output": {
+      "kind": "lines",
+      "count": 1200,
+      "template": "packages/pkg-{{n}}/src/index.ts",
+      "overrides": {
+        "600": "packages/auth-core/src/login-session.ts"
+      }
+    },
+    "intent": "find login session file under packages",
+    "searchTerms": "login session auth-core login-session.ts",
+    "knownRelevantLines": ["packages/auth-core/src/login-session.ts"],
+    "knownErrorLines": []
+  }
+}

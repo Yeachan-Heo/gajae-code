@@ -533,7 +533,7 @@ describe("inline-result backstop (Finding 12)", () => {
 				details: {
 					meta: {
 						shaping: {
-							kind: "spotlight",
+							kind: "gill",
 							artifactId: "existing-shaped",
 							tokensBefore: 10,
 							tokensAfter: 10,
@@ -642,7 +642,7 @@ describe("inline-result backstop (Finding 12)", () => {
 				details: {
 					meta: {
 						shaping: {
-							kind: "spotlight",
+							kind: "gill",
 							artifactId: "existing-shaped",
 							tokensBefore: 10,
 							tokensAfter: 10,

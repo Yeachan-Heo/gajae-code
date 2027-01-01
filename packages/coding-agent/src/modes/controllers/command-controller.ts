@@ -39,7 +39,7 @@ import { ContextClearDeliveryError } from "../../session/context-clear";
 import { operatorErrorMessage } from "../../session/operator-error-message";
 import type { NewSessionOptions } from "../../session/session-manager";
 import type { UsageDeniedAccount } from "../../slash-commands/helpers/usage-report";
-import { outputMeta } from "../../tools/output-meta";
+import { exhaustivePageableTruncationOptions, gillShapedTruncationMeta, outputMeta } from "../../tools/output-meta";
 import { resolveToCwd, stripOuterDoubleQuotes } from "../../tools/path-utils";
 import { replaceTabs } from "../../tools/render-utils";
 import { WorkspaceConfinement } from "../../tools/workspace-confine";
@@ -1480,17 +1480,34 @@ export class CommandController {
 			);
 
 			if (this.ctx.bashComponent) {
-				const meta = outputMeta()
-					.truncationFromSummary(result, {
-						direction: "tail",
-						...(result.artifactFailureDiagnostic !== undefined && result.artifactFailureNoticeText !== undefined
-							? {
-									artifactFailureNoticeOwner: "body" as const,
-									artifactFailureNoticeText: result.artifactFailureNoticeText,
-								}
-							: {}),
-					})
-					.get();
+				const shaping = result.shaping;
+				const exhaustiveTruncation = exhaustivePageableTruncationOptions(result.gill, result.totalLines);
+				const artifactFailureNotice =
+					result.artifactFailureDiagnostic !== undefined && result.artifactFailureNoticeText !== undefined
+						? {
+								artifactFailureNoticeOwner: "body" as const,
+								artifactFailureNoticeText: result.artifactFailureNoticeText,
+							}
+						: {};
+				const meta = shaping
+					? outputMeta()
+							.shaping(shaping)
+							.truncationMeta(
+								gillShapedTruncationMeta({
+									artifactId: result.artifactId ?? shaping.artifactId,
+									shape: shaping,
+									totalBytes: result.totalBytes,
+									outputBytes: result.outputBytes,
+								}),
+							)
+							.get()
+					: outputMeta()
+							.truncationFromSummary(result, {
+								direction: exhaustiveTruncation ? "head" : "tail",
+								...(exhaustiveTruncation ?? {}),
+								...artifactFailureNotice,
+							})
+							.get();
 				this.ctx.bashComponent.setComplete(result.exitCode, result.cancelled, {
 					output: result.output,
 					signal: result.signal,

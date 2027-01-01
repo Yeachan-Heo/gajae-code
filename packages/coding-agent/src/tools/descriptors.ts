@@ -13,6 +13,7 @@ import {
 	validateDeferredAskArguments,
 	validateDeferredTodoArguments,
 } from "./descriptor-validation";
+import { astGrepToolSchemaForSession, findToolSchemaForSession, searchToolSchemaForSession } from "./gill-tool-schemas";
 import {
 	askToolDescriptionForSession,
 	evalToolDescriptionForSession,
@@ -638,6 +639,9 @@ const sessionDescriptions: Readonly<Record<string, ToolDescriptorMetadata["descr
 };
 
 const sessionParameters: Readonly<Record<string, ToolDescriptorMetadata["parametersForSession"]>> = {
+	search: searchToolSchemaForSession,
+	find: findToolSchemaForSession,
+	ast_grep: astGrepToolSchemaForSession,
 	task: taskParametersForSession,
 };
 const descriptorRawArgumentValidations: Readonly<Record<string, ToolDescriptorMetadata["rawArgumentValidation"]>> = {

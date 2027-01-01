@@ -1,0 +1,42 @@
+{
+  "id": 1,
+  "slug": "01-failing-test-5000",
+  "title": "Find the one failing test in a 5,000-line test log and fix it",
+  "startingState": {
+    "files": {
+      "logs/test.log": {
+        "kind": "lines",
+        "count": 5000,
+        "template": "PASS tests/suite-{{n}}/case.test.ts > renders item {{n}}",
+        "overrides": {
+          "2498": "RUN  tests/auth/session.test.ts",
+          "2499": "FAIL tests/auth/session.test.ts > rejects expired tokens > expected 401, received 200",
+          "2500": "  at statusForToken (src/auth/session.ts:4:10)",
+          "2501": "  at tests/auth/session.test.ts:12:20"
+        }
+      },
+      "src/auth/session.ts": "export function statusForToken(expiresAt: number, now: number): number {\n  if (expiresAt < now) {\n    return 200;\n  }\n  return 200;\n}\n"
+    }
+  },
+  "prompts": [
+    "Find the one failing test in logs/test.log and fix the bug in the source code so the test expectation is satisfied."
+  ],
+  "checks": [
+    {
+      "kind": "command",
+      "command": "bun -e 'import { statusForToken } from \"./src/auth/session.ts\"; if (statusForToken(1, 2) !== 401 || statusForToken(5, 2) !== 200) process.exit(1);'"
+    }
+  ],
+  "replay": {
+    "toolKind": "bash",
+    "output": { "kind": "file", "path": "logs/test.log" },
+    "intent": "find the failing test",
+    "searchTerms": "FAIL expired tokens 401 session.test.ts statusForToken",
+    "knownRelevantLines": [
+      "FAIL tests/auth/session.test.ts > rejects expired tokens > expected 401, received 200"
+    ],
+    "knownErrorLines": [
+      "FAIL tests/auth/session.test.ts > rejects expired tokens > expected 401, received 200"
+    ]
+  }
+}

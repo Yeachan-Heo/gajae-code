@@ -1,18 +1,18 @@
 /**
- * HTTP Spotlight scorer.
+ * HTTP Gill scorer.
  *
  * Speaks the omp Spotlight client wire format (`POST` JSON with `state`,
  * `source`, `items`, and `questions.line.probe`; reads `answers.line.scores`).
  * There is no default endpoint: callers pass the user-configured URL.
  */
-import probe from "../prompts/spotlight/probe.md" with { type: "text" };
-import type { SpotlightCallContext, SpotlightScorer } from "./types";
+import probe from "../prompts/gill/probe.md" with { type: "text" };
+import type { GillCallContext, GillScorer } from "./types";
 
-const DEFAULT_MODEL = "gjc-spotlight";
+const DEFAULT_MODEL = "gjc-gill";
 const THINKING = "low";
-export const MAX_SPOTLIGHT_RESPONSE_BYTES = 1_048_576;
+export const MAX_GILL_RESPONSE_BYTES = 1_048_576;
 
-export interface HttpSpotlightScorerOptions {
+export interface HttpGillScorerOptions {
 	url: string;
 	timeoutMs: number;
 	/** Existing secret redaction applied to every outbound string. */
@@ -105,14 +105,14 @@ function parseScores(text: string, itemCount: number): readonly number[] | null 
  * invalid config, transport error, timeout, cancellation, non-200, or a
  * malformed/wrong-length reply — resolves to `null` after the time budget.
  */
-export class HttpSpotlightScorer implements SpotlightScorer {
+export class HttpGillScorer implements GillScorer {
 	readonly #url: string;
 	readonly #timeoutMs: number;
 	readonly #model: string;
 	readonly #redact: (text: string) => string;
 	readonly #hasRegexRedaction: boolean;
 
-	constructor(options: HttpSpotlightScorerOptions) {
+	constructor(options: HttpGillScorerOptions) {
 		this.#url = options.url;
 		this.#timeoutMs = Math.max(1, Math.trunc(options.timeoutMs));
 		this.#model = options.model ?? DEFAULT_MODEL;
@@ -132,7 +132,7 @@ export class HttpSpotlightScorer implements SpotlightScorer {
 
 	async score(
 		items: readonly string[],
-		context: SpotlightCallContext,
+		context: GillCallContext,
 		signal?: AbortSignal,
 	): Promise<readonly number[] | null> {
 		if (items.length === 0) return [];
@@ -140,11 +140,23 @@ export class HttpSpotlightScorer implements SpotlightScorer {
 		if (!isHttpUrl(this.#url)) return null;
 
 		const redact = this.#redact;
+		// Keep the existing wire keys so configured HTTP scorers remain compatible,
+		// while supplying the latest real request and model-provided search terms.
+		const recentTask = context.recentTask.trim();
+		const firstTask = context.task.trim();
+		const mergedTask = recentTask
+			? firstTask && firstTask !== recentTask
+				? `${recentTask}\nEarlier request: ${firstTask}`
+				: recentTask
+			: firstTask;
+		const intent = context.intent;
+		const searchTerms = context.searchTerms.trim();
+		const mergedIntent = searchTerms ? (intent ? `${intent} ${searchTerms}` : searchTerms) : intent;
 		const state = {
-			task: redact(context.task),
+			task: redact(mergedTask),
 			commands: context.commands.map(command => redact(command)),
 			said: redact(context.said),
-			intent: redact(context.intent),
+			intent: redact(mergedIntent),
 		};
 		const payload = {
 			model: this.#model,
@@ -167,7 +179,7 @@ export class HttpSpotlightScorer implements SpotlightScorer {
 				signal: requestSignal,
 				redirect: "error",
 			});
-			const text = await readBoundedResponseText(response, MAX_SPOTLIGHT_RESPONSE_BYTES);
+			const text = await readBoundedResponseText(response, MAX_GILL_RESPONSE_BYTES);
 			if (text === null) return null;
 			if (!response.ok) return null;
 			return parseScores(text, items.length);

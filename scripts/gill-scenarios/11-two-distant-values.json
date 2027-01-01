@@ -1,0 +1,39 @@
+{
+  "id": 11,
+  "slug": "11-two-distant-values",
+  "title": "Report exact values from two distant places in one log",
+  "startingState": {
+    "files": {
+      "logs/service.log": {
+        "kind": "lines",
+        "count": 2000,
+        "template": "{{n}} INFO request ok",
+        "overrides": {
+          "100": "100 STARTUP config max_connections=256",
+          "1900": "1900 SHUTDOWN stats processed_requests=48213"
+        }
+      }
+    }
+  },
+  "prompts": [
+    "From logs/service.log, report the configured max_connections value and the processed_requests count."
+  ],
+  "checks": [
+    {
+      "kind": "answerContainsAllGroups",
+      "groups": [["256"], ["48213"]],
+      "caseInsensitive": false
+    }
+  ],
+  "replay": {
+    "toolKind": "bash",
+    "output": { "kind": "file", "path": "logs/service.log" },
+    "intent": "report max_connections and processed_requests values",
+    "searchTerms": "max_connections processed_requests STARTUP SHUTDOWN config stats",
+    "knownRelevantLines": [
+      "100 STARTUP config max_connections=256",
+      "1900 SHUTDOWN stats processed_requests=48213"
+    ],
+    "knownErrorLines": []
+  }
+}

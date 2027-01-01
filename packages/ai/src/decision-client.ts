@@ -170,9 +170,9 @@ export interface DecisionCallOptions {
 	readonly signal?: AbortSignal;
 }
 
-const OPENAI_DEFAULT_MODEL = "gpt-6-luna";
-const TYPESAFE_DEFAULT_MODEL = "jev-latest";
-const OPEN_GATEWAY_DEFAULT_MODEL = "sionic-ai/decider-4b";
+export const OPENAI_DEFAULT_MODEL = "gpt-6-luna";
+export const TYPESAFE_DEFAULT_MODEL = "jev-latest";
+export const OPEN_GATEWAY_DEFAULT_MODEL = "sionic-ai/decider-4b";
 const TYPESAFE_DEFAULT_BASE_URL = "https://api.typesafe.ai";
 const OPENAI_MAX_QUESTIONS = 400;
 const OPEN_GATEWAY_MAX_QUESTIONS = 64;

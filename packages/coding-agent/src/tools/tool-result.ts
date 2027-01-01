@@ -1,7 +1,7 @@
 import type { AgentToolResult } from "@gajae-code/agent-core";
 import type { ImageContent, TextContent } from "@gajae-code/ai/core";
+import type { GillDecisionMeta, GillShapingMeta } from "../gill/types";
 import type { OutputSummary, ReadWindow, TruncationResult } from "../session/streaming-output";
-import type { SpotlightShapingMeta } from "../spotlight/types";
 import type {
 	OutputMeta,
 	TruncationMeta,
@@ -92,8 +92,13 @@ export class ToolResultBuilder<TDetails extends DetailsWithMeta> {
 		return this;
 	}
 
-	shaping(meta: SpotlightShapingMeta): this {
+	shaping(meta: GillShapingMeta): this {
 		this.#meta.shaping(meta);
+		return this;
+	}
+
+	gillDecision(meta: GillDecisionMeta): this {
+		this.#meta.gillDecision(meta);
 		return this;
 	}
 

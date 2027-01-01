@@ -622,12 +622,12 @@ describe("Settings", () => {
 		});
 	});
 
-	it("migrates interruptMode to toolInterruptPolicy and records schema version two", async () => {
+	it("migrates interruptMode to toolInterruptPolicy and records current schema version", async () => {
 		await writeSettings({ interruptMode: "wait" });
 		let settings = await Settings.init({ cwd: projectDir, agentDir });
 		expect(settings.get("toolInterruptPolicy")).toBe("finish_tools");
 		const raw = await readSettings();
-		expect(raw.configSchemaVersion).toBe(2);
+		expect(raw.configSchemaVersion).toBe(3);
 		expect("interruptMode" in raw).toBe(false);
 
 		resetSettingsForTest();
@@ -635,7 +635,7 @@ describe("Settings", () => {
 		expect(settings.get("toolInterruptPolicy")).toBe("finish_tools");
 	});
 
-	it("migrates a schema-version-one file to version two without re-running v0 steps", async () => {
+	it("migrates a schema-version-one file to current version without re-running v0 steps", async () => {
 		// A valid v1 ask.timeout in SECONDS above the v0 millisecond heuristic must
 		// survive: re-running the v0 conversion would divide 3600 down to 4.
 		await writeSettings({ configSchemaVersion: 1, ask: { timeout: 3600 }, interruptMode: "immediate" });
@@ -643,7 +643,7 @@ describe("Settings", () => {
 		expect(settings.get("ask.timeout")).toBe(3600);
 		expect(settings.get("toolInterruptPolicy")).toBe("abort_tools");
 		const raw = await readSettings();
-		expect(raw.configSchemaVersion).toBe(2);
+		expect(raw.configSchemaVersion).toBe(3);
 		expect("interruptMode" in raw).toBe(false);
 	});
 
@@ -654,14 +654,14 @@ describe("Settings", () => {
 		const settings = await Settings.init({ cwd: projectDir, agentDir });
 		expect(settings.get("toolInterruptPolicy")).toBe("finish_tools");
 		const raw = await readSettings();
-		expect(raw.configSchemaVersion).toBe(2);
+		expect(raw.configSchemaVersion).toBe(3);
 		expect("interruptMode" in raw).toBe(false);
 	});
 
 	it("normalizes a fractional schema marker above current instead of skipping migrations", async () => {
 		// The future-schema guard must see the NORMALIZED version: 2.5 floors to 2
 		// (already current) while 1.5 floors to 1 and still runs the v1 -> v2 step.
-		await writeSettings({ configSchemaVersion: 2.5, interruptMode: "wait" });
+		await writeSettings({ configSchemaVersion: 3.5, interruptMode: "wait" });
 		const settings = await Settings.init({ cwd: projectDir, agentDir });
 		expect(settings.get("toolInterruptPolicy")).toBe("abort_tools");
 		expect((await readSettings()).interruptMode).toBe("wait");
@@ -676,8 +676,64 @@ describe("Settings", () => {
 		expect(settings.get("ask.timeout")).toBe(3600);
 		expect(settings.get("toolInterruptPolicy")).toBe("finish_tools");
 		const raw = await readSettings();
-		expect(raw.configSchemaVersion).toBe(2);
+		expect(raw.configSchemaVersion).toBe(3);
 		expect("interruptMode" in raw).toBe(false);
+	});
+
+	it("migrates saved spotlight settings to gill and keeps saved opt-out off", async () => {
+		await writeSettings({
+			configSchemaVersion: 2,
+			spotlight: { enabled: false, preview: { enabled: false, lossy: true }, timeoutMs: 5000 },
+			gill: { timeoutMs: 9000 },
+		});
+		let settings = await Settings.init({ cwd: projectDir, agentDir });
+		expect(settings.get("gill.enabled")).toBe(false);
+		expect(settings.get("gill.preview.enabled")).toBe(false);
+		expect(settings.get("gill.preview.lossy")).toBe(true);
+		expect(settings.get("gill.timeoutMs")).toBe(9000);
+		const raw = await readSettings();
+		expect(raw.configSchemaVersion).toBe(3);
+		expect(raw.spotlight).toBeUndefined();
+		expect(raw.gill).toEqual({
+			enabled: false,
+			preview: { enabled: false, lossy: true },
+			timeoutMs: 9000,
+		});
+		resetSettingsForTest();
+		settings = await Settings.init({ cwd: projectDir, agentDir });
+		expect(settings.get("gill.enabled")).toBe(false);
+	});
+
+	it("lets an explicit gill value win over a legacy spotlight value during migration", async () => {
+		await writeSettings({
+			configSchemaVersion: 2,
+			spotlight: { enabled: false, preview: { enabled: false } },
+			gill: { enabled: true },
+		});
+		const settings = await Settings.init({ cwd: projectDir, agentDir });
+		expect(settings.get("gill.enabled")).toBe(true);
+		expect(settings.get("gill.preview.enabled")).toBe(false);
+		const raw = await readSettings();
+		expect(raw.spotlight).toBeUndefined();
+		expect(raw.gill).toEqual({ enabled: true, preview: { enabled: false } });
+	});
+
+	it("migrates spotlight settings in project config without schema diagnostics", async () => {
+		await Bun.write(
+			path.join(getProjectAgentDir(projectDir), "config.yml"),
+			YAML.stringify(
+				{ configSchemaVersion: 2, spotlight: { enabled: false, url: "https://example.invalid/score" }, gill: {} },
+				null,
+				2,
+			),
+		);
+		const settings = await Settings.loadReadonly({ cwd: projectDir, agentDir });
+		try {
+			const issues = settings.getSchemaReport().issues;
+			expect(issues.some(issue => issue.path === "spotlight" || issue.path.startsWith("gill."))).toBe(false);
+		} finally {
+			await settings.close();
+		}
 	});
 
 	it("drops a malformed legacy interruptMode instead of coercing it", async () => {
@@ -694,7 +750,7 @@ describe("Settings", () => {
 		await writeSettings({ ask: { timeout: 30_000 } });
 		let settings = await Settings.init({ cwd: projectDir, agentDir });
 		expect(settings.get("ask.timeout")).toBe(30);
-		expect((await readSettings()).configSchemaVersion).toBe(2);
+		expect((await readSettings()).configSchemaVersion).toBe(3);
 
 		resetSettingsForTest();
 		settings = await Settings.init({ cwd: projectDir, agentDir });
@@ -1143,7 +1199,7 @@ describe("Settings", () => {
 			expect(settings.get("display.tabWidth")).toBe(3);
 			expect(await Bun.file(getConfigPath()).text()).toBe(malformed);
 
-			await Bun.write(getConfigPath(), "configSchemaVersion: 2\ndisplay:\n  tabWidth: not-a-number\n");
+			await Bun.write(getConfigPath(), "configSchemaVersion: 3\ndisplay:\n  tabWidth: not-a-number\n");
 			await expect(stageConfigReload(settings)).rejects.toMatchObject({
 				diagnostics: {
 					valid: false,
@@ -1152,7 +1208,7 @@ describe("Settings", () => {
 			});
 			expect(settings.get("display.tabWidth")).toBe(3);
 
-			const repaired = "configSchemaVersion: 2\ndisplay:\n  tabWidth: 7\n";
+			const repaired = "configSchemaVersion: 3\ndisplay:\n  tabWidth: 7\n";
 			await Bun.write(getConfigPath(), repaired);
 			const candidate = await stageConfigReload(settings);
 			expect(candidate.diagnostics.valid).toBe(true);
@@ -1190,7 +1246,7 @@ describe("Settings", () => {
 
 	it("preserves pending patches and overrides without changing disk or another owner's presentation", async () => {
 		await writeSettings({
-			configSchemaVersion: 2,
+			configSchemaVersion: 3,
 			display: { tabWidth: 3 },
 			theme: { dark: "red-claw", light: "red-claw" },
 			edit: { mode: "patch" },
@@ -1208,7 +1264,7 @@ describe("Settings", () => {
 			settings.set("theme.light", "blue-crab");
 			unsubscribe = settings.onChanged(settingPath => changedPaths.push(settingPath));
 			const externalConfig =
-				"configSchemaVersion: 2\ndisplay:\n  tabWidth: 7\ntheme:\n  dark: red-claw\n  light: red-claw\nedit:\n  mode: vim\n";
+				"configSchemaVersion: 3\ndisplay:\n  tabWidth: 7\ntheme:\n  dark: red-claw\n  light: red-claw\nedit:\n  mode: vim\n";
 			await Bun.write(getConfigPath(), externalConfig);
 			setDefaultTabWidth(3);
 
@@ -1241,13 +1297,13 @@ describe("Settings", () => {
 	});
 
 	it("rolls back a failed synchronous config/model commit without notifying hooks", async () => {
-		await writeSettings({ configSchemaVersion: 2, display: { tabWidth: 3 }, theme: { dark: "red-claw" } });
+		await writeSettings({ configSchemaVersion: 3, display: { tabWidth: 3 }, theme: { dark: "red-claw" } });
 		const settings = await Settings.loadReadonly({ cwd: projectDir, agentDir });
 		const changedPaths: string[] = [];
 		const unsubscribe = settings.onChanged(settingPath => changedPaths.push(settingPath));
 		try {
 			setDefaultTabWidth(3);
-			const externalConfig = "configSchemaVersion: 2\ndisplay:\n  tabWidth: 7\n";
+			const externalConfig = "configSchemaVersion: 3\ndisplay:\n  tabWidth: 7\n";
 			await Bun.write(getConfigPath(), externalConfig);
 			const candidate = await stageConfigReload(settings);
 
@@ -1274,7 +1330,7 @@ describe("Settings", () => {
 
 	for (const outcome of ["commit failure", "explicit rollback"]) {
 		it(`restores explicit model role removals after config reload ${outcome}`, async () => {
-			await writeSettings({ configSchemaVersion: 2 });
+			await writeSettings({ configSchemaVersion: 3 });
 			const settings = await Settings.loadReadonly({ cwd: projectDir, agentDir });
 			try {
 				settings.override("modelRoles", { plan: "anthropic/claude-opus-4-5" });
@@ -1283,7 +1339,7 @@ describe("Settings", () => {
 					claimOmissions: true,
 				});
 				settings.override("modelRoles", {}, Symbol(), { claimedKeys: ["plan"] });
-				await writeSettings({ configSchemaVersion: 2, display: { tabWidth: 7 } });
+				await writeSettings({ configSchemaVersion: 3, display: { tabWidth: 7 } });
 				const candidate = await stageConfigReload(settings);
 				const commitSync = () => {
 					settings.overrideModelRoles({ plan: "openai/gpt-5.2-codex" });
@@ -1304,7 +1360,7 @@ describe("Settings", () => {
 	}
 
 	it("rejects deletion of a previously accepted global config", async () => {
-		await writeSettings({ configSchemaVersion: 2, display: { tabWidth: 5 } });
+		await writeSettings({ configSchemaVersion: 3, display: { tabWidth: 5 } });
 		const settings = await Settings.loadReadonly({ cwd: projectDir, agentDir });
 		try {
 			fs.rmSync(getConfigPath());
@@ -1323,13 +1379,13 @@ describe("Settings", () => {
 	});
 
 	it("publishes the captured source, rolls back silently, and leaves newer disk content untouched", async () => {
-		await writeSettings({ configSchemaVersion: 2, display: { tabWidth: 3 } });
+		await writeSettings({ configSchemaVersion: 3, display: { tabWidth: 3 } });
 		const settings = await Settings.loadReadonly({ cwd: projectDir, agentDir });
 		const changes: string[] = [];
 		const unsubscribe = settings.onChanged(settingPath => changes.push(settingPath));
 		try {
-			const text = "configSchemaVersion: 2\ndisplay:\n  tabWidth: 7\n";
-			const newerText = "configSchemaVersion: 2\ndisplay:\n  tabWidth: 9\n";
+			const text = "configSchemaVersion: 3\ndisplay:\n  tabWidth: 7\n";
+			const newerText = "configSchemaVersion: 3\ndisplay:\n  tabWidth: 9\n";
 			await Bun.write(getConfigPath(), newerText);
 			const candidate = await settings.stageGlobalConfigReload({ path: getConfigPath(), text, identity: text });
 			expect(candidate.get("display.tabWidth")).toBe(7);
@@ -1347,12 +1403,12 @@ describe("Settings", () => {
 	});
 
 	it("rejects a staged candidate when runtime overrides changed during preflight", async () => {
-		await writeSettings({ configSchemaVersion: 2, display: { tabWidth: 3 }, theme: { dark: "red-claw" } });
+		await writeSettings({ configSchemaVersion: 3, display: { tabWidth: 3 }, theme: { dark: "red-claw" } });
 		const settings = await Settings.loadReadonly({ cwd: projectDir, agentDir });
 		try {
 			await Bun.write(
 				getConfigPath(),
-				"configSchemaVersion: 2\ndisplay:\n  tabWidth: 7\ntheme:\n  dark: red-claw\n",
+				"configSchemaVersion: 3\ndisplay:\n  tabWidth: 7\ntheme:\n  dark: red-claw\n",
 			);
 			const candidate = await stageConfigReload(settings);
 			settings.override("theme.dark", "blue-crab");
@@ -1366,7 +1422,7 @@ describe("Settings", () => {
 	});
 
 	it("stages after an already-reserved local save and preserves its patch", async () => {
-		await writeSettings({ configSchemaVersion: 2, display: { tabWidth: 3 }, theme: { light: "red-claw" } });
+		await writeSettings({ configSchemaVersion: 3, display: { tabWidth: 3 }, theme: { light: "red-claw" } });
 		const settings = await Settings.loadForScope({ cwd: projectDir, agentDir });
 		try {
 			const blockerStarted = Promise.withResolvers<void>();
@@ -1377,7 +1433,7 @@ describe("Settings", () => {
 			});
 			await blockerStarted.promise;
 			settings.set("theme.light", "blue-crab");
-			const text = "configSchemaVersion: 2\ndisplay:\n  tabWidth: 7\ntheme:\n  light: red-claw\n";
+			const text = "configSchemaVersion: 3\ndisplay:\n  tabWidth: 7\ntheme:\n  light: red-claw\n";
 			const candidatePromise = settings.stageGlobalConfigReload({ path: getConfigPath(), text, identity: text });
 			await Bun.write(getConfigPath(), text);
 			unblockQueue.resolve();

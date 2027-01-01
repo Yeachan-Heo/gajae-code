@@ -1,7 +1,7 @@
 /**
- * Spotlight line selection for large Bash and search tool output.
+ * Gill line selection for large Bash and search tool output.
  *
- * Scores lines through a {@link SpotlightScorer}, selects them by rank inside
+ * Scores lines through a {@link GillScorer}, selects them by rank inside
  * the smaller of the per-tool window budget and today's model-visible result,
  * and always keeps the first and last lines and Bash exit/status lines. Bash
  * error/failure lines and search structure lines are kept first but bounded
@@ -11,28 +11,38 @@
  * result. Any failure returns null so the caller keeps the existing output.
  */
 import { estimateTextTokensHeuristic } from "@gajae-code/agent-core/compaction";
-import { SPOTLIGHT_BASH_TRIGGER_BYTES, SPOTLIGHT_SEARCH_TRIGGER_BYTES } from "./config";
-import type { SpotlightCallContext, SpotlightOmittedRange, SpotlightScorer, SpotlightShapingMeta } from "./types";
+import { GILL_BASH_TRIGGER_BYTES, GILL_SEARCH_TRIGGER_BYTES } from "./config";
+import { isEnumerativeRequest } from "./intent";
+import { normalizedLogTemplate } from "./log-preview";
+import type {
+	GillCallContext,
+	GillDecisionFallbackMeta,
+	GillDecisionMeta,
+	GillOmittedRange,
+	GillScorer,
+	GillShapingMeta,
+	GillSkipReason,
+} from "./types";
 
 const FENCE_OPEN = "<untrusted-content>\n";
 const FENCE_CLOSE = "\n</untrusted-content>";
 
-export interface SpotlightGeneratedOutputNotice {
+export interface GillGeneratedOutputNotice {
 	readonly text: string;
 	readonly occurrence: number;
 }
 
-const generatedOutputNotices = new WeakMap<SpotlightShapingMeta, readonly SpotlightGeneratedOutputNotice[]>();
+const generatedOutputNotices = new WeakMap<GillShapingMeta, readonly GillGeneratedOutputNotice[]>();
 
 /** Generated marker notices that carry the final artifact link for this shaping result. */
-export function spotlightGeneratedOutputNotices(meta: SpotlightShapingMeta | undefined): readonly string[] {
+export function gillGeneratedOutputNotices(meta: GillShapingMeta | undefined): readonly string[] {
 	return meta ? (generatedOutputNotices.get(meta)?.map(notice => notice.text) ?? []) : [];
 }
 
 /** Generated marker notices with their exact ordinal among identical text occurrences. */
-export function spotlightGeneratedOutputNoticeDetails(
-	meta: SpotlightShapingMeta | undefined,
-): readonly SpotlightGeneratedOutputNotice[] {
+export function gillGeneratedOutputNoticeDetails(
+	meta: GillShapingMeta | undefined,
+): readonly GillGeneratedOutputNotice[] {
 	return meta ? (generatedOutputNotices.get(meta) ?? []) : [];
 }
 
@@ -41,14 +51,26 @@ const FORCED_TAIL_LINES = 3;
 const CONTEXT_RADIUS = 1;
 const PLACEHOLDER_ARTIFACT_ID = "0".repeat(24);
 
-export const SPOTLIGHT_BASH_WINDOW_BUDGET = 3_000;
-export const SPOTLIGHT_SEARCH_WINDOW_BUDGET = 2_000;
-export const SPOTLIGHT_MIN_SAVED_TOKENS = 100;
+export const GILL_BASH_WINDOW_BUDGET = 3_000;
+export const GILL_SEARCH_WINDOW_BUDGET = 2_000;
+export const GILL_MIN_SAVED_TOKENS = 100;
+export const GILL_RARE_TEMPLATE_MAX_COUNT = 3;
+export const GILL_REPEATED_TEMPLATE_MIN_COUNT = 8;
+export const GILL_EXCEPTION_MAX_LINES = 10_000;
 
 const ERROR_OR_FAILURE_PATTERN =
 	/\b(?:errors?|fail(?:ed|ing|s|ure|ures)?|fatal|exception|panic|traceback|denied|refused|aborted|segmentation\s+fault|assert(?:ion)?\s+failed|not\s+found|no\s+such\s+file|cannot|can't|unable)\b/i;
-const STATUS_PATTERN = /\b(?:exit\s+(?:code|status)|exited\s+with|command\s+exited|status\s*[:=]\s*-?\d+)\b/i;
-const SEARCH_STRUCTURE_PATTERN = /^\s*(?:#{1,6}\s|Showing files\b|Skipped\b)/;
+// Process exit phrases, exit-code-like statuses (negative, <200), and HTTP 4xx/5xx
+// response/access-log forms stay protected. HTTP 2xx/3xx success and redirect
+// statuses are shaped like any other line.
+const STATUS_PATTERN =
+	/\b(?:exit\s+(?:code|status)|exited\s+with|command\s+exited|status(?:_code)?"?\s*[:=]\s*(?:-\d+|\d{1,2}|1\d{2}|[4-9]\d{2})|HTTP\/\d(?:\.\d)?"?\s+[45]\d{2})\b/i;
+/** Prior blanket status guard kept for `gill.guards.enabled: false` ON-only ablation. */
+const LEGACY_STATUS_PATTERN =
+	/\b(?:exit\s+(?:code|status)|exited\s+with|command\s+exited|status(?:_code)?"?\s*[:=]\s*-?\d+|HTTP\/\d(?:\.\d)?"?\s+[45]\d{2})\b/i;
+const SEARCH_NOTICE_PATTERN = /^\s*(?:Showing files\b|Skipped\b|Result limit reached\b|Parse issues(?:\s*\(|:))/;
+const SEARCH_STRUCTURE_PATTERN =
+	/^\s*(?:#{1,6}\s|Showing files\b|Skipped\b|Result limit reached\b|Parse issues(?:\s*\(|:))/;
 
 interface FlagPrefixes {
 	readonly errors: readonly number[];
@@ -120,7 +142,7 @@ function buildSearchHeadingDependencies(lines: readonly string[]): ReadonlyMap<n
 		}
 		if (currentFile === undefined) continue;
 		if (line.trim().length === 0) continue;
-		if (/^\s*(?:Showing files\b|Skipped\b)/.test(line)) continue;
+		if (SEARCH_NOTICE_PATTERN.test(line)) continue;
 		dependencies.set(i, currentDirectory === undefined ? [currentFile] : [currentDirectory, currentFile]);
 	}
 	return dependencies;
@@ -172,9 +194,9 @@ function render(
 	fenced: boolean,
 	toolKind: "bash" | "search",
 	prefixes: FlagPrefixes,
-): { text: string; omittedRanges: SpotlightOmittedRange[]; markers: SpotlightGeneratedOutputNotice[] } {
+): { text: string; omittedRanges: GillOmittedRange[]; markers: GillGeneratedOutputNotice[] } {
 	const pieces: string[] = [];
-	const omittedRanges: SpotlightOmittedRange[] = [];
+	const omittedRanges: GillOmittedRange[] = [];
 	const markerPieces: { text: string; pieceIndex: number }[] = [];
 	let i = 0;
 	while (i < lines.length) {
@@ -230,7 +252,7 @@ function lowerBound(sorted: readonly number[], value: number): number {
 	return lo;
 }
 
-export interface ShapeSpotlightInput {
+export interface ShapeGillInput {
 	readonly text: string;
 	/** Today's model-visible text for this call, including its truncation notice when one is appended. */
 	readonly baselineText?: string;
@@ -239,8 +261,8 @@ export interface ShapeSpotlightInput {
 	/** Text retained after the shaped body by the caller (for example, a preserved limit notice). */
 	readonly visibleSuffix?: string;
 	readonly toolKind: "bash" | "search";
-	readonly context: SpotlightCallContext;
-	readonly scorer: SpotlightScorer;
+	readonly context: GillCallContext;
+	readonly scorer: GillScorer;
 	readonly artifact: {
 		/** An already-published complete artifact holding `text`, if one exists. */
 		readonly existingId?: string;
@@ -249,12 +271,21 @@ export interface ShapeSpotlightInput {
 	};
 	/** User-configured minimum captured bytes; per-tool trigger bytes still apply. */
 	readonly minBytes?: number;
+	/** False restores the legacy blanket status guard for ON-only ablation. */
+	readonly guardsEnabled?: boolean;
+	/** False disables exhaustive bypass/projection for ON-only ablation. */
+	readonly exhaustiveEnabled?: boolean;
 	signal?: AbortSignal;
 }
 
-export interface ShapeSpotlightSuccess {
+export interface ShapeGillSuccess {
 	readonly text: string;
-	readonly meta: SpotlightShapingMeta;
+	readonly meta: GillShapingMeta;
+}
+
+export interface ShapeGillOutcome {
+	readonly shaped: ShapeGillSuccess | null;
+	readonly decision: GillDecisionMeta;
 }
 
 interface SelectionInput {
@@ -265,21 +296,70 @@ interface SelectionInput {
 	readonly artifactId: string;
 	readonly prefixes: FlagPrefixes;
 	readonly alwaysKept: ReadonlySet<number>;
+	readonly softFrame: readonly number[];
 	readonly errorIndexes: readonly number[];
+	readonly exceptionIndexes: readonly number[];
 	readonly structureIndexes: readonly number[];
 	readonly searchDependencies: ReadonlyMap<number, readonly number[]>;
 	readonly ranked: readonly { readonly index: number; readonly score: number }[];
 	readonly scoreByIndex: ReadonlyMap<number, number>;
 	readonly budgetBytes: number;
+	readonly statusPattern: RegExp;
 }
 
 interface SelectionOutcome {
 	readonly text: string;
-	readonly omittedRanges: readonly SpotlightOmittedRange[];
-	readonly markers: readonly SpotlightGeneratedOutputNotice[];
+	readonly omittedRanges: readonly GillOmittedRange[];
+	readonly markers: readonly GillGeneratedOutputNotice[];
 	readonly keptLines: number;
 	readonly kept: Set<number>;
 	readonly removable: readonly number[];
+}
+
+/**
+ * Lines whose normalized template is rare (at most 3 occurrences) inside an
+ * otherwise repetitive Bash log. A one-off event line such as a kernel I/O
+ * hang or a rare JSONL event differs structurally from the background rows,
+ * so it must stay eligible even when its wording has weak lexical overlap
+ * with the query. Non-repetitive output (for example code or diffs) has no
+ * dominant repeated template and returns no exceptional lines.
+ */
+function findExceptionalBashLines(
+	lines: readonly string[],
+	baselineText: string,
+	baselineTruncated: boolean,
+	statusPattern: RegExp,
+): number[] {
+	if (!baselineTruncated || lines.length > GILL_EXCEPTION_MAX_LINES) return [];
+	const counts = new Map<string, number>();
+	for (const line of lines) {
+		if (line.trim().length === 0) continue;
+		const template = normalizedLogTemplate(line);
+		counts.set(template, (counts.get(template) ?? 0) + 1);
+	}
+	let hasRepeatedTemplate = false;
+	for (const count of counts.values()) {
+		if (count >= GILL_REPEATED_TEMPLATE_MIN_COUNT) {
+			hasRepeatedTemplate = true;
+			break;
+		}
+	}
+	if (!hasRepeatedTemplate) return [];
+	const rare: number[] = [];
+	for (let index = 0; index < lines.length; index++) {
+		const line = lines[index]!;
+		if (line.trim().length === 0) continue;
+		// Errors and status lines have their own explicit guards.
+		if (ERROR_OR_FAILURE_PATTERN.test(line) || statusPattern.test(line)) continue;
+		if (!baselineText.includes(line)) continue;
+		if (counts.get(normalizedLogTemplate(line))! <= GILL_RARE_TEMPLATE_MAX_COUNT) {
+			rare.push(index);
+		}
+	}
+	// If most lines are unique, rare-template frequency is not a useful
+	// exception signal; avoid crowding the selection budget with them.
+	if (rare.length === 0 || rare.length > Math.max(8, Math.floor(lines.length / 4))) return [];
+	return rare;
 }
 
 function trackByRank(indexes: readonly number[], scoreByIndex: ReadonlyMap<number, number>): number[] {
@@ -302,10 +382,12 @@ function selectWithinBudget(input: SelectionInput): SelectionOutcome | null {
 		artifactId,
 		prefixes,
 		alwaysKept,
+		softFrame,
 		searchDependencies,
 		ranked,
 		scoreByIndex,
 		budgetBytes,
+		statusPattern,
 	} = input;
 	if (budgetBytes <= 0) return null;
 	const budget = budgetBytes;
@@ -371,11 +453,53 @@ function selectWithinBudget(input: SelectionInput): SelectionOutcome | null {
 		return tryAddGroup([index]);
 	};
 
-	const forcedIndexes = toolKind === "bash" ? input.errorIndexes : input.structureIndexes;
-	for (const index of trackByRank(forcedIndexes, scoreByIndex)) {
+	// Grouped search headings are restored with any selected body line through
+	// searchDependencies; forcing every heading up front lets headers crowd out the
+	// highest-ranked match when the budget or artifact id grows. Keep only pagination
+	// notices unconditional, and let selected lines bring their own headings.
+	const forcedIndexes =
+		toolKind === "bash"
+			? [...input.errorIndexes, ...input.exceptionIndexes]
+			: input.structureIndexes.filter(index => SEARCH_NOTICE_PATTERN.test(lines[index]!));
+	const forcedOrder =
+		toolKind === "bash"
+			? [...trackByRank(input.errorIndexes, scoreByIndex), ...trackByRank(input.exceptionIndexes, scoreByIndex)]
+			: trackByRank(forcedIndexes, scoreByIndex);
+	const exceptionSet = new Set(input.exceptionIndexes);
+	const evictSoftFrameFor = (group: readonly number[]): boolean => {
+		const evicted: number[] = [];
+		for (const candidate of softFrame) {
+			if (!kept.has(candidate) || group.includes(candidate)) continue;
+			if (statusPattern.test(lines[candidate]!) || ERROR_OR_FAILURE_PATTERN.test(lines[candidate]!)) continue;
+			kept.delete(candidate);
+			keptSorted.splice(lowerBound(keptSorted, candidate), 1);
+			evicted.push(candidate);
+			footprint = Buffer.byteLength(
+				render(lines, kept, artifactId, trailingNewline, fenced, toolKind, prefixes).text,
+				"utf-8",
+			);
+			if (tryAddGroup(group)) return true;
+		}
+		// Restore soft frame when the exceptional line still cannot fit.
+		for (const index of evicted) {
+			if (kept.has(index)) continue;
+			kept.add(index);
+			keptSorted.splice(lowerBound(keptSorted, index), 0, index);
+		}
+		footprint = Buffer.byteLength(
+			render(lines, kept, artifactId, trailingNewline, fenced, toolKind, prefixes).text,
+			"utf-8",
+		);
+		return false;
+	};
+	for (const index of forcedOrder) {
 		if (kept.has(index)) continue;
 		// Forced lines claim budget before context so first/last/best-ranked errors stay prioritized.
-		tryAddGroup(toolKind === "search" ? withRequiredHeadings(index) : [index]);
+		const group = toolKind === "search" ? withRequiredHeadings(index) : [index];
+		if (tryAddGroup(group)) continue;
+		// An exceptionally rare line visible in today's truncated baseline matters
+		// more than the optional 2nd/3rd frame lines, so release those before dropping it.
+		if (exceptionSet.has(index)) evictSoftFrameFor(group);
 	}
 
 	const forcedSet = new Set(forcedIndexes);
@@ -404,8 +528,14 @@ function selectWithinBudget(input: SelectionInput): SelectionOutcome | null {
 	const final = render(lines, kept, artifactId, trailingNewline, fenced, toolKind, prefixes);
 	if (Buffer.byteLength(final.text, "utf-8") > budget) return null;
 	const forcedAndAlways = new Set([...alwaysKept, ...forcedIndexes]);
+	const dependencyProtected = new Set<number>();
+	if (toolKind === "search") {
+		for (const index of kept) {
+			for (const dependency of searchDependencies.get(index) ?? []) dependencyProtected.add(dependency);
+		}
+	}
 	const removable = [...kept]
-		.filter(index => !forcedAndAlways.has(index))
+		.filter(index => !forcedAndAlways.has(index) && !dependencyProtected.has(index))
 		.sort((a, b) => (scoreByIndex.get(a) ?? 0) - (scoreByIndex.get(b) ?? 0) || b - a);
 	return {
 		text: final.text,
@@ -423,31 +553,56 @@ function selectWithinBudget(input: SelectionInput): SelectionOutcome | null {
  * scores, no line can be omitted, the artifact cannot be supplied, the forced
  * frame cannot fit, the result would exceed today's visible bytes/tokens, or a
  * fully visible result would not measurably save at least
- * {@link SPOTLIGHT_MIN_SAVED_TOKENS}. Already-truncated Bash only requires not
+ * {@link GILL_MIN_SAVED_TOKENS}. Already-truncated Bash only requires not
  * being larger than today's visible result.
  */
-export async function shapeSpotlightResult(input: ShapeSpotlightInput): Promise<ShapeSpotlightSuccess | null> {
+export async function shapeGillResultDetailed(input: ShapeGillInput): Promise<ShapeGillOutcome> {
+	const sourceBytes = Buffer.byteLength(input.text, "utf-8");
+	const triggerBytes = Math.max(
+		input.minBytes ?? 0,
+		input.toolKind === "search" ? GILL_SEARCH_TRIGGER_BYTES : GILL_BASH_TRIGGER_BYTES,
+	);
+	const fallbackMeta = (): GillDecisionFallbackMeta =>
+		input.scorer.decisionFallbackMeta?.() ?? { enabled: false, attempted: false };
+	const baselineTokensBefore = estimateTextTokensHeuristic(input.baselineText ?? input.text);
+	const skip = (
+		reason: GillSkipReason,
+		extra: Partial<Pick<GillDecisionMeta, "candidateLines" | "protectedLines" | "tokensBefore" | "tokensAfter">> = {},
+	): ShapeGillOutcome => ({
+		shaped: null,
+		decision: {
+			version: 1,
+			enabled: true,
+			stage: "shaping",
+			outcome: "skipped",
+			reason,
+			sourceBytes,
+			triggerBytes,
+			tokensBefore: baselineTokensBefore,
+			tokensAfter: baselineTokensBefore,
+			...extra,
+			decisionFallback: fallbackMeta(),
+		},
+	});
 	try {
-		if (input.signal?.aborted) return null;
-		const sourceBytes = Buffer.byteLength(input.text, "utf-8");
-		const triggerBytes = Math.max(
-			input.minBytes ?? 0,
-			input.toolKind === "search" ? SPOTLIGHT_SEARCH_TRIGGER_BYTES : SPOTLIGHT_BASH_TRIGGER_BYTES,
-		);
-		if (sourceBytes < triggerBytes) return null;
+		if (input.signal?.aborted) return skip("aborted");
+		if (sourceBytes < triggerBytes) return skip("too-small");
+		if (input.exhaustiveEnabled !== false && isEnumerativeRequest(input.context)) {
+			return skip("enumerative-request");
+		}
 		const baselineText = input.baselineText ?? input.text;
 		const suffix = input.visibleSuffix ?? "";
 		const baselineVisibleBytes = Buffer.byteLength(baselineText, "utf-8");
 		const suffixBytes = Buffer.byteLength(suffix, "utf-8");
-		if (baselineVisibleBytes <= 0) return null;
-		const windowBudget = input.toolKind === "search" ? SPOTLIGHT_SEARCH_WINDOW_BUDGET : SPOTLIGHT_BASH_WINDOW_BUDGET;
+		if (baselineVisibleBytes <= 0) return skip("no-saving");
+		const windowBudget = input.toolKind === "search" ? GILL_SEARCH_WINDOW_BUDGET : GILL_BASH_WINDOW_BUDGET;
 		const totalBudget = Math.min(windowBudget, baselineVisibleBytes);
 		const textBudget = totalBudget - suffixBytes;
-		if (textBudget <= 0) return null;
+		if (textBudget <= 0) return skip("no-saving");
 
 		const { body, fenced } = unwrapUntrustedFence(input.text);
 		const { lines, trailingNewline } = splitLines(body);
-		if (lines.length <= FORCED_HEAD_LINES + FORCED_TAIL_LINES) return null;
+		if (lines.length <= FORCED_HEAD_LINES + FORCED_TAIL_LINES) return skip("too-small");
 		const searchDependencies =
 			input.toolKind === "search" ? buildSearchHeadingDependencies(lines) : new Map<number, readonly number[]>();
 
@@ -457,22 +612,27 @@ export async function shapeSpotlightResult(input: ShapeSpotlightInput): Promise<
 		const redactSource = input.scorer.redactSource?.bind(input.scorer);
 		if (redactSource) {
 			const redactedText = redactSource(input.text);
-			if (input.signal?.aborted) return null;
+			if (input.signal?.aborted) return skip("aborted");
 			if (redactedText !== input.text) {
 				const redactedBody = unwrapUntrustedFence(redactedText);
-				if (redactedBody.fenced !== fenced) return null;
+				if (redactedBody.fenced !== fenced) return skip("not-eligible");
 				const redactedLines = splitLines(redactedBody.body).lines;
-				if (redactedLines.length !== lines.length) return null;
+				if (redactedLines.length !== lines.length) return skip("not-eligible");
 				scoringLines = redactedLines;
 			}
 		}
 
+		const renderLines = scoringLines;
 		const alwaysKept = new Set<number>();
 		for (let i = 0; i < FORCED_HEAD_LINES; i++) alwaysKept.add(i);
 		for (let i = lines.length - FORCED_TAIL_LINES; i < lines.length; i++) alwaysKept.add(i);
+		const softFrame: number[] = [];
+		for (let i = FORCED_HEAD_LINES - 1; i >= 1; i--) softFrame.push(i);
+		for (let i = lines.length - FORCED_TAIL_LINES; i < lines.length - 1; i++) softFrame.push(i);
 		if (input.toolKind === "bash") {
+			const statusPattern = input.guardsEnabled === false ? LEGACY_STATUS_PATTERN : STATUS_PATTERN;
 			for (let i = 0; i < lines.length; i++) {
-				if (!alwaysKept.has(i) && STATUS_PATTERN.test(lines[i]!)) alwaysKept.add(i);
+				if (!alwaysKept.has(i) && statusPattern.test(lines[i]!)) alwaysKept.add(i);
 			}
 		}
 		if (input.toolKind === "search") {
@@ -490,17 +650,25 @@ export async function shapeSpotlightResult(input: ShapeSpotlightInput): Promise<
 		for (let i = 0; i < lines.length; i++) {
 			if (alwaysKept.has(i)) continue;
 			if (lines[i]!.trim().length === 0) continue;
+			if (input.toolKind === "search" && SEARCH_STRUCTURE_PATTERN.test(lines[i]!)) continue;
 			itemIndexes.push(i);
 		}
-		if (itemIndexes.length === 0) return null;
+		if (itemIndexes.length === 0) {
+			return skip("all-protected", {
+				candidateLines: 0,
+				protectedLines: lines.filter((line, index) => alwaysKept.has(index) || line.trim().length === 0).length,
+			});
+		}
 
 		const scores = await input.scorer.score(
 			itemIndexes.map(index => scoringLines[index]!),
 			input.context,
 			input.signal,
 		);
-		if (input.signal?.aborted || !scores || scores.length !== itemIndexes.length) return null;
-		if (!scores.every(score => typeof score === "number" && Number.isFinite(score))) return null;
+		if (input.signal?.aborted) return skip("aborted");
+		if (!scores) return skip(input.scorer.lastSkipReason?.() ?? "no-match");
+		if (scores.length !== itemIndexes.length) return skip("scorer-error");
+		if (!scores.every(score => typeof score === "number" && Number.isFinite(score))) return skip("scorer-error");
 
 		const scoreByIndex = new Map<number, number>();
 		for (let i = 0; i < itemIndexes.length; i++) scoreByIndex.set(itemIndexes[i]!, scores[i]!);
@@ -521,6 +689,16 @@ export async function shapeSpotlightResult(input: ShapeSpotlightInput): Promise<
 				if (!alwaysKept.has(i) && structureFlags[i]) structureIndexes.push(i);
 			}
 		}
+		const effectiveStatusPattern = input.guardsEnabled === false ? LEGACY_STATUS_PATTERN : STATUS_PATTERN;
+		const exceptionIndexes =
+			input.toolKind === "bash"
+				? findExceptionalBashLines(
+						lines,
+						baselineText,
+						input.baselineTruncated === true,
+						effectiveStatusPattern,
+					).filter(index => !alwaysKept.has(index))
+				: [];
 		const prefixes: FlagPrefixes = {
 			errors: buildPrefix(errorFlags),
 			structures: buildPrefix(structureFlags),
@@ -529,22 +707,24 @@ export async function shapeSpotlightResult(input: ShapeSpotlightInput): Promise<
 		const capturedTokensBefore = estimateTextTokensHeuristic(input.text);
 		// Bash whose visible result is already truncated gains relevance at the same
 		// or smaller size; other full/visible results must save at least 100 tokens.
-		const minSavedTokens =
-			input.toolKind === "bash" && input.baselineTruncated === true ? 0 : SPOTLIGHT_MIN_SAVED_TOKENS;
+		const minSavedTokens = input.toolKind === "bash" && input.baselineTruncated === true ? 0 : GILL_MIN_SAVED_TOKENS;
 
 		const selectionInputBase = {
-			lines,
+			lines: renderLines,
 			fenced,
 			trailingNewline,
 			toolKind: input.toolKind,
 			prefixes,
 			alwaysKept,
+			softFrame,
 			errorIndexes,
+			exceptionIndexes,
 			structureIndexes,
 			searchDependencies,
 			ranked,
 			scoreByIndex,
 			budgetBytes: textBudget,
+			statusPattern: effectiveStatusPattern,
 		} as const;
 
 		const applyVisibilityConstraint = (
@@ -552,8 +732,8 @@ export async function shapeSpotlightResult(input: ShapeSpotlightInput): Promise<
 			artifactId: string,
 		): {
 			text: string;
-			omittedRanges: readonly SpotlightOmittedRange[];
-			markers: readonly SpotlightGeneratedOutputNotice[];
+			omittedRanges: readonly GillOmittedRange[];
+			markers: readonly GillGeneratedOutputNotice[];
 			keptLines: number;
 			tokensAfter: number;
 		} | null => {
@@ -561,7 +741,7 @@ export async function shapeSpotlightResult(input: ShapeSpotlightInput): Promise<
 			let removalCursor = 0;
 			while (true) {
 				if (kept.size >= lines.length) return null;
-				const final = render(lines, kept, artifactId, trailingNewline, fenced, input.toolKind, prefixes);
+				const final = render(renderLines, kept, artifactId, trailingNewline, fenced, input.toolKind, prefixes);
 				const visible = final.text + suffix;
 				const textBytes = Buffer.byteLength(final.text, "utf-8");
 				const visibleBytes = Buffer.byteLength(visible, "utf-8");
@@ -582,6 +762,27 @@ export async function shapeSpotlightResult(input: ShapeSpotlightInput): Promise<
 					const candidate = outcome.removable[removalCursor]!;
 					removalCursor++;
 					if (kept.delete(candidate)) {
+						if (input.toolKind === "search") {
+							// Recompute heading dependencies to a fixpoint so removing the last
+							// row in a nested group also removes its now-orphaned ## file and # dir
+							// headings, while never deleting always-kept frame headings.
+							let pruned = true;
+							while (pruned) {
+								pruned = false;
+								for (let index = 0; index < lines.length; index++) {
+									if (!kept.has(index) || alwaysKept.has(index) || !/^#{1,2}\s/.test(renderLines[index]!))
+										continue;
+									const stillNeeded = [...kept].some(
+										keptIndex =>
+											keptIndex !== index && (searchDependencies.get(keptIndex) ?? []).includes(index),
+									);
+									if (!stillNeeded) {
+										kept.delete(index);
+										pruned = true;
+									}
+								}
+							}
+						}
 						removed = true;
 						break;
 					}
@@ -593,37 +794,62 @@ export async function shapeSpotlightResult(input: ShapeSpotlightInput): Promise<
 		let artifactId = input.artifact.existingId;
 		if (!artifactId) {
 			const provisional = selectWithinBudget({ ...selectionInputBase, artifactId: PLACEHOLDER_ARTIFACT_ID });
-			if (!provisional) return null;
-			if (!applyVisibilityConstraint(provisional, PLACEHOLDER_ARTIFACT_ID)) return null;
-			if (!input.artifact.save) return null;
+			if (!provisional) return skip("no-saving");
+			if (!applyVisibilityConstraint(provisional, PLACEHOLDER_ARTIFACT_ID)) return skip("no-saving");
+			if (!input.artifact.save) return skip("artifact-failure");
 			const saved = await input.artifact.save(input.text);
-			if (!saved || input.signal?.aborted) return null;
+			if (input.signal?.aborted) return skip("aborted");
+			if (!saved) return skip("artifact-failure");
 			artifactId = saved;
 		}
 
 		const selected = selectWithinBudget({ ...selectionInputBase, artifactId });
-		if (!selected) return null;
+		if (!selected) return skip("no-saving");
 		const finalized = applyVisibilityConstraint(selected, artifactId);
-		if (!finalized) return null;
+		if (!finalized) return skip("no-saving");
 
 		const totalLines = splitLines(input.text).lines.length;
-		const meta: SpotlightShapingMeta = {
-			kind: "spotlight",
-			artifactId,
-			tokensBefore,
-			tokensAfter: finalized.tokensAfter,
-			capturedTokensBefore,
-			totalLines,
-			keptLines: finalized.keptLines,
-			omittedRanges: finalized.omittedRanges,
+		const retainedFenceLines = fenced ? 2 : 0;
+		const shaped: ShapeGillSuccess = {
+			text: finalized.text,
+			meta: {
+				kind: "gill",
+				artifactId,
+				tokensBefore,
+				tokensAfter: finalized.tokensAfter,
+				capturedTokensBefore,
+				totalLines,
+				keptLines: finalized.keptLines + retainedFenceLines,
+				omittedRanges: finalized.omittedRanges,
+			},
 		};
-		generatedOutputNotices.set(meta, finalized.markers);
-		return { text: finalized.text, meta };
+		generatedOutputNotices.set(shaped.meta, finalized.markers);
+		return {
+			shaped,
+			decision: {
+				version: 1,
+				enabled: true,
+				stage: "shaping",
+				outcome: "shaped",
+				sourceBytes,
+				triggerBytes,
+				tokensBefore,
+				tokensAfter: finalized.tokensAfter,
+				candidateLines: itemIndexes.length,
+				protectedLines: lines.length - itemIndexes.length,
+				artifactId,
+				decisionFallback: fallbackMeta(),
+			},
+		};
 	} catch {
-		return null;
+		return skip("scorer-error");
 	}
 }
 
-export function countSpotlightSourceNewlines(text: string): number {
+export async function shapeGillResult(input: ShapeGillInput): Promise<ShapeGillSuccess | null> {
+	return (await shapeGillResultDetailed(input)).shaped;
+}
+
+export function countGillSourceNewlines(text: string): number {
 	return countNewlines(text);
 }

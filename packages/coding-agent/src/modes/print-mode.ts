@@ -30,6 +30,7 @@ import {
 import { isKnownSinkPeerClosedError, logger, sanitizeDisplayLine, sanitizeText } from "@gajae-code/utils";
 import { projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { loadSlashCommands } from "../extensibility/slash-commands";
+import { resolveGillConfig, resolveGillDecisionConfig } from "../gill/config";
 import type { AgentSession } from "../session/agent-session";
 import { isSessionDisposalIncompleteError } from "../session/agent-session";
 import { ManagedAppendIdentityMismatchError } from "../session/internal/managed-session-storage";
@@ -1049,6 +1050,27 @@ function isFilesystemToolTarget(value: string): boolean {
  */
 export async function runPrintMode(session: AgentSession, options: PrintModeOptions): Promise<void> {
 	const { mode, messages = [], initialMessage, initialImages, initialVideos, initialAudios } = options;
+	// Record the effective Gill configuration in the session log before any tool runs.
+	if (session.settings && typeof session.sessionManager.appendCustomEntry === "function") {
+		const gillConfig = resolveGillConfig(session.settings);
+		session.sessionManager.appendCustomEntry("gill-state", {
+			version: 1,
+			enabled: gillConfig !== undefined,
+			...(gillConfig
+				? {
+						scorer: gillConfig.url === undefined ? "bm25" : "http",
+						urlConfigured: gillConfig.url !== undefined,
+						previewEnabled: gillConfig.previewEnabled,
+						exactPreviewNoticeEnabled: gillConfig.exactPreviewNoticeEnabled,
+						firstRequestPreviewEnabled: gillConfig.firstRequestPreviewEnabled,
+						lossyPreviewEnabled: gillConfig.lossyPreviewEnabled,
+						guardsEnabled: gillConfig.guardsEnabled,
+						exhaustiveEnabled: gillConfig.exhaustiveEnabled,
+					}
+				: { urlConfigured: false }),
+			decisionFallbackEnabled: resolveGillDecisionConfig(session.settings) !== undefined,
+		});
+	}
 	// Capture the operator's destination provenance before any workspace activity.
 	const recoverableDestination = captureRecoveryDestination();
 	const stdout = createPrintStdoutOwner();

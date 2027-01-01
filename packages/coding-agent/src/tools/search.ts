@@ -6,8 +6,9 @@ import type { GrepMatch, GrepResult, grep as grepFn } from "@gajae-code/natives"
 import type { Component } from "@gajae-code/tui";
 import { Text } from "@gajae-code/tui";
 import { sanitizeDisplayLine } from "@gajae-code/utils";
-import * as z from "zod/v4";
+import type * as z from "zod/v4";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
+import { loadOutboundSecretSnapshot } from "../gill/config";
 import { ArtifactProtocolHandler } from "../internal-urls/artifact-protocol";
 import { parseInternalUrl } from "../internal-urls/parse";
 import { InternalUrlRouter } from "../internal-urls/router";
@@ -25,7 +26,6 @@ import {
 	type TruncationResult,
 	truncateHead,
 } from "../session/streaming-output";
-import { loadOutboundSecretSnapshot } from "../spotlight/config";
 import { Ellipsis, renderStatusLine, renderTreeList, truncateToWidth } from "../tui";
 import type { ToolSession } from ".";
 import {
@@ -40,6 +40,7 @@ import { artifactReadContext } from "./artifact-read-context";
 import { confinedGrep } from "./confine-walk";
 import { wrapUntrustedContent } from "./fetch";
 import { createFileRecorder, formatResultPath } from "./file-recorder";
+import { type SearchToolSchema, type searchSchemaWithGill, searchToolSchemaForSession } from "./gill-tool-schemas";
 import { formatGroupedFiles } from "./grouped-file-output";
 import { renderGroupedFileTree } from "./grouped-file-tree";
 import { formatMatchLine } from "./match-line-format";
@@ -92,26 +93,6 @@ async function searchNatives(): Promise<{
 	return await searchNativesLoad;
 }
 
-const searchSchema = z
-	.object({
-		pattern: z.string().describe("regex pattern"),
-		paths: z
-			.array(z.string().describe("file, directory, glob, or internal URL to search"))
-			.min(1)
-			.optional()
-			.describe(
-				"files, directories, globs, or internal URLs to search (defaults to the working directory when omitted)",
-			),
-		i: z.boolean().optional().describe("case-insensitive search"),
-		gitignore: z.boolean().optional().describe("respect gitignore"),
-		skip: z
-			.number()
-			.optional()
-			.describe("files to skip before collecting results — use to paginate when the prior call hit the file limit"),
-		timeout: z.number().min(0.5).max(60).default(5).describe("timeout in seconds (0.5–60)").optional(),
-	})
-	.strict();
-
 /**
  * Search formats every match/context line with a line-number gutter, which splits
  * a multiline secret before outbound redaction can match it. Redact each contiguous
@@ -156,7 +137,7 @@ function redactContiguousSearchLines(
 	}
 }
 
-export type SearchToolInput = z.infer<typeof searchSchema>;
+export type SearchToolInput = z.infer<typeof searchSchemaWithGill>;
 
 /** Maximum number of distinct files surfaced in a single response. The
  * agent paginates further pages via `skip`. */
@@ -334,9 +315,9 @@ export interface SearchToolOptions {
 	grep?: typeof grepFn;
 }
 
-type SearchParams = z.infer<typeof searchSchema>;
+type SearchParams = z.infer<typeof searchSchemaWithGill>;
 
-export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDetails> {
+export class SearchTool implements AgentTool<SearchToolSchema, SearchToolDetails> {
 	readonly name = "search";
 	readonly label = "Search";
 	readonly loadMode = "discoverable";
@@ -344,13 +325,16 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 	get description(): string {
 		return searchToolDescriptionForSession(this.session);
 	}
-	readonly parameters = searchSchema;
 	readonly strict = true;
 
 	constructor(
 		private readonly session: ToolSession,
 		private readonly options: SearchToolOptions = {},
 	) {}
+
+	get parameters(): SearchToolSchema {
+		return searchToolSchemaForSession(this.session);
+	}
 
 	async execute(
 		_toolCallId: string,

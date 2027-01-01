@@ -2,11 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentToolContext } from "@gajae-code/agent-core";
+import type { AgentTool, AgentToolContext, AgentToolResult } from "@gajae-code/agent-core";
 import { validateToolArguments } from "@gajae-code/ai/utils/validation";
 import { AsyncJobManager } from "@gajae-code/coding-agent/async";
 import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/settings";
-import { disposeAllShellSessions } from "@gajae-code/coding-agent/exec/bash-executor";
+import { disposeAllShellSessions, executeBash } from "@gajae-code/coding-agent/exec/bash-executor";
 import {
 	DEFAULT_ARTIFACT_MAX_BYTES,
 	MatchSourceBudget,
@@ -15,7 +15,8 @@ import {
 	runWithOutputRedaction,
 } from "@gajae-code/coding-agent/session/streaming-output";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
-import { BashTool, type BashToolInput } from "../../src/tools/bash";
+import { withheldGillDecision } from "../../src/gill/withheld";
+import { BashTool, type BashToolDetails, type BashToolInput } from "../../src/tools/bash";
 import { OutputMetaBuilder, wrapToolWithMetaNotice } from "../../src/tools/output-meta";
 
 async function dumpView(chunks: string[], view: OutputView, maxColumns = 0) {
@@ -346,6 +347,33 @@ describe("OutputSink view", () => {
 		}
 	});
 
+	it("masks a pathname-backed overflowing artifact before opening and publishing it", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bash-output-options-artifact-masked-"));
+		const artifactPath = path.join(dir, "view.log");
+		const secret = "unmasked-path-secret";
+		try {
+			const summary = await runWithOutputRedaction(
+				[secret],
+				async () => {
+					const sink = new OutputSink({
+						view: { maxBytes: 1024 },
+						artifactPath,
+						artifactId: "byte-overflow",
+					});
+					sink.push(`${secret}\n${"x".repeat(2048)}\n`);
+					return sink.dump();
+				},
+				text => text.replaceAll(secret, "[MASKED]"),
+			);
+			expect(summary.artifactId).toBe("byte-overflow");
+			const published = await fs.readFile(artifactPath, "utf8");
+			expect(published).toContain("[MASKED]");
+			expect(published).not.toContain(secret);
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("withholds and discards a pathname-backed view artifact after the writer opened by column truncation", async () => {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bash-output-options-artifact-"));
 		const artifactPath = path.join(dir, "view.log");
@@ -369,6 +397,34 @@ describe("OutputSink view", () => {
 			expect(summary.artifactFailureDiagnostic).toContain("artifact withheld");
 			expect(await fs.readdir(dir)).toEqual([]);
 			await expect(fs.lstat(artifactPath)).rejects.toThrow();
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("publishes a masked pathname-backed artifact for secret-masked column truncation", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bash-output-options-artifact-column-masked-"));
+		const artifactPath = path.join(dir, "view.log");
+		const secret = "unmasked-path-secret";
+		try {
+			const summary = await runWithOutputRedaction(
+				[secret],
+				async () => {
+					const sink = new OutputSink({
+						maxColumns: 4,
+						artifactPath,
+						artifactId: "column-truncation",
+					});
+					sink.push(`abcdef\n${secret}\n`);
+					return sink.dump();
+				},
+				text => text.replaceAll(secret, "[MASKED]"),
+			);
+			expect(summary.truncated).toBe(true);
+			expect(summary.artifactId).toBe("column-truncation");
+			const published = await fs.readFile(artifactPath, "utf8");
+			expect(published).toContain("[MASKED]");
+			expect(published).not.toContain(secret);
 		} finally {
 			await fs.rm(dir, { recursive: true, force: true });
 		}
@@ -560,6 +616,39 @@ describe("bash output option", () => {
 		return result.content.map(block => (block.type === "text" ? block.text : "")).join("");
 	}
 
+	it("masks awaiting-input previews when a long plain secret starts before the raw tail window", async () => {
+		const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "bash-output-options-awaiting-secret-"));
+		const secret = `SECRETPREFIX-${"S".repeat(3000)}-LEAKSUFFIX`;
+		try {
+			await Bun.write(path.join(agentDir, "secrets.yml"), `- type: plain\n  content: ${secret}\n`);
+			settings.override("secrets.enabled", true);
+			const cwdSpy = spyOn(settings, "getCwd").mockReturnValue(dir);
+			const agentDirSpy = spyOn(settings, "getAgentDir").mockReturnValue(agentDir);
+			try {
+				const updates: string[] = [];
+				const command = `printf '%s\\n' '${secret}'; printf 'To authenticate, visit:\\n\\n\\thttps://login.tailscale.com/a/abc123\\n'; sleep 4.2`;
+				await wrapToolWithMetaNotice(createTool()).execute(
+					"awaiting-secret",
+					{ command, timeout: 20 },
+					undefined,
+					(partial: AgentToolResult<BashToolDetails>) => {
+						if (!partial.details?.awaitingInput) return;
+						updates.push(partial.content.map(block => (block.type === "text" ? block.text : "")).join("\n"));
+					},
+					{ settings } as unknown as AgentToolContext,
+				);
+				expect(updates.length).toBe(1);
+				expect(updates[0]).not.toContain("LEAKSUFFIX");
+				expect(updates[0]).not.toContain("S".repeat(128));
+			} finally {
+				cwdSpy.mockRestore();
+				agentDirSpy.mockRestore();
+			}
+		} finally {
+			await fs.rm(agentDir, { recursive: true, force: true });
+		}
+	}, 15_000);
+
 	it("fails closed for a match view when secret loading partially fails", async () => {
 		const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "bash-output-options-agent-"));
 		const secretFirst = "secret-first-line";
@@ -589,6 +678,50 @@ describe("bash output option", () => {
 		} finally {
 			await fs.rm(agentDir, { recursive: true, force: true });
 		}
+	});
+
+	it("normalizes stale Gill metadata and removes artifact references when completion redaction withholds", async () => {
+		expect(
+			withheldGillDecision({
+				version: 1,
+				enabled: true,
+				stage: "exhaustive",
+				outcome: "projected",
+				sourceBytes: 120,
+				tokensBefore: 40,
+				tokensAfter: 12,
+				artifactId: "artifact-7",
+				exhaustive: {
+					matchedLines: 2,
+					outputBytes: 20,
+					pageable: true,
+					artifactId: "artifact-7",
+					completeInOutput: false,
+				},
+			}),
+		).toEqual({
+			version: 1,
+			enabled: true,
+			stage: "exhaustive",
+			outcome: "skipped",
+			reason: "redaction-failed",
+			sourceBytes: 120,
+			tokensBefore: 40,
+			tokensAfter: 40,
+		});
+		const result = await executeBash("printf 'abcdef\\n'", {
+			settings,
+			cwd: dir,
+			oneShot: true,
+			sessionKey: "redaction-failure",
+			gillContextFailureReason: "redaction-failed",
+		});
+		expect(result.output).toContain("output withheld");
+		expect(result.gill?.outcome).toBe("skipped");
+		expect(result.gill?.reason).toBe("redaction-failed");
+		expect(result.gill?.tokensAfter).toBe(result.gill?.tokensBefore);
+		expect(result.shaping).toBeUndefined();
+		expect(result.artifactId).toBeUndefined();
 	});
 
 	it("rejects out-of-range fields", () => {
@@ -674,5 +807,123 @@ describe("bash output option", () => {
 	it("shows the configured default budget in the description", () => {
 		settings.override("tools.bashOutputTailBytes", 5);
 		expect(createTool().description).toContain("only the last 5 KiB of long output");
+	});
+});
+
+describe("tool wrapper secret masking", () => {
+	it("masks structured details and partial streaming updates before exposure", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "wrapper-secret-mask-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const secret = "zzzz-streaming-secret-123";
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		await Bun.write(path.join(agentDir, "config.yml"), "secrets:\n  enabled: true\ngill:\n  enabled: false\n");
+		await Bun.write(path.join(agentDir, "secrets.yml"), `- type: plain\n  content: ${secret}\n`);
+		const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+		const updates: AgentToolResult[] = [];
+		try {
+			const tool = {
+				name: "eval",
+				description: "",
+				parameters: { type: "object", properties: {} },
+				execute: async (
+					_id: string,
+					_params: unknown,
+					_signal?: AbortSignal,
+					onUpdate?: (update: AgentToolResult) => void,
+				) => {
+					onUpdate?.({
+						content: [{ type: "text", text: "zzzz" }],
+						details: { cells: [{ output: "zzzz" }] },
+					});
+					onUpdate?.({
+						content: [{ type: "text", text: "zzzz-streaming-secret-123 complete" }],
+						details: { cells: [{ output: secret }] },
+					});
+					return {
+						content: [{ type: "text", text: `done ${secret}` }],
+						details: {
+							cells: [{ output: secret }],
+							jsonOutputs: [{ value: secret }],
+							statusEvents: [secret],
+						},
+					};
+				},
+			} as unknown as AgentTool;
+			const result = await wrapToolWithMetaNotice(tool).execute(
+				"wrapper-structured-secret",
+				{},
+				undefined,
+				update => updates.push(update),
+				{ settings } as unknown as AgentToolContext,
+			);
+			const exposed = JSON.stringify({ content: result.content, details: result.details, updates });
+			expect(exposed).not.toContain(secret);
+			expect(exposed).not.toContain("zzzz");
+			expect(exposed).toContain("output withheld");
+			expect(exposed).toContain("REDACTED");
+		} finally {
+			await settings.close();
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("clears stale shaping markers and arbitrary details when secret masking withholds", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "wrapper-secret-withheld-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const secret = "zzzz-withheld-secret-456";
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		await Bun.write(path.join(agentDir, "config.yml"), "secrets:\n  enabled: true\ngill:\n  enabled: false\n");
+		await Bun.write(path.join(agentDir, "secrets.yml"), "broken: [yaml\n");
+		const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+		try {
+			const tool = {
+				name: "eval",
+				description: "",
+				parameters: { type: "object", properties: {} },
+				execute: async () => ({
+					content: [{ type: "text", text: secret }],
+					details: {
+						meta: {
+							gill: { version: 1, enabled: true, stage: "shaping", outcome: "shaped", reason: "ok" },
+							shaping: { kind: "gill" },
+							limits: { columnTruncated: true },
+						},
+						cells: [{ output: secret }],
+					},
+				}),
+			} as unknown as AgentTool;
+			const result = await wrapToolWithMetaNotice(tool).execute(
+				"wrapper-withheld-secret",
+				{},
+				undefined,
+				undefined,
+				{ settings } as unknown as AgentToolContext,
+			);
+			const details = result.details as
+				| {
+						cells?: unknown;
+						meta?: {
+							redactionFailed?: boolean;
+							shaping?: unknown;
+							limits?: { columnTruncated?: boolean };
+							gill?: { outcome?: string; reason?: string };
+						};
+				  }
+				| undefined;
+			expect(JSON.stringify({ content: result.content, details: result.details })).not.toContain(secret);
+			expect(details?.cells).toBeUndefined();
+			expect(details?.meta?.redactionFailed).toBe(true);
+			expect(details?.meta?.shaping).toBeUndefined();
+			expect(details?.meta?.limits?.columnTruncated).toBe(true);
+			expect(details?.meta?.gill?.outcome).toBe("skipped");
+			expect(details?.meta?.gill?.reason).toBe("redaction-failed");
+		} finally {
+			await settings.close();
+			await fs.rm(root, { recursive: true, force: true });
+		}
 	});
 });

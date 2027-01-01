@@ -12,7 +12,7 @@ async function findNatives(): Promise<typeof import("@gajae-code/natives")> {
 import type { Component } from "@gajae-code/tui";
 import { Text } from "@gajae-code/tui";
 import { prompt, untilAborted } from "@gajae-code/utils";
-import * as z from "zod/v4";
+import type * as z from "zod/v4";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import { InternalUrlRouter } from "../internal-urls";
 import type { Theme } from "../modes/theme/theme";
@@ -22,6 +22,7 @@ import { Ellipsis, fileHyperlink, renderFileList, renderStatusLine, renderTreeLi
 import type { ToolSession } from ".";
 import { captureArtifactUrlOwner } from "./artifact-owner";
 import { confinedGlob } from "./confine-walk";
+import { type FindToolSchema, type findSchemaWithGill, findToolSchemaForSession } from "./gill-tool-schemas";
 import { applyListLimit } from "./list-limit";
 import { formatFullOutputReference, type OutputMeta } from "./output-meta";
 import {
@@ -50,17 +51,7 @@ import {
 import { ToolAbortError, ToolError, throwIfAborted } from "./tool-errors";
 import { toolResult } from "./tool-result";
 
-const findSchema = z
-	.object({
-		paths: z.array(z.string().describe("glob including search path")).min(1).describe("globs including search paths"),
-		hidden: z.boolean().default(true).describe("include hidden files").optional(),
-		gitignore: z.boolean().default(true).describe("respect gitignore").optional(),
-		limit: z.number().default(1000).describe("max results").optional(),
-		timeout: z.number().min(0.5).max(60).default(5).describe("timeout in seconds (0.5–60)").optional(),
-	})
-	.strict();
-
-export type FindToolInput = z.infer<typeof findSchema>;
+export type FindToolInput = z.infer<typeof findSchemaWithGill>;
 
 const DEFAULT_LIMIT = 1000;
 const DEFAULT_GLOB_TIMEOUT_MS = 5000;
@@ -148,13 +139,12 @@ export interface FindToolOptions {
 	operations?: FindOperations;
 }
 
-export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
+export class FindTool implements AgentTool<FindToolSchema, FindToolDetails> {
 	readonly name = "find";
 	readonly summary = "Find files and directories matching a glob pattern";
 	readonly loadMode = "discoverable";
 	readonly label = "Find";
 	readonly description: string;
-	readonly parameters = findSchema;
 	readonly strict = true;
 
 	readonly #customOps?: FindOperations;
@@ -167,9 +157,13 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 		this.description = prompt.render(findDescription);
 	}
 
+	get parameters(): FindToolSchema {
+		return findToolSchemaForSession(this.session);
+	}
+
 	async execute(
 		_toolCallId: string,
-		params: z.infer<typeof findSchema>,
+		params: z.infer<typeof findSchemaWithGill>,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<FindToolDetails>,
 		_context?: AgentToolContext,
@@ -183,7 +177,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 
 	async #execute(
 		_toolCallId: string,
-		params: z.infer<typeof findSchema>,
+		params: z.infer<typeof findSchemaWithGill>,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<FindToolDetails>,
 		_context?: AgentToolContext,

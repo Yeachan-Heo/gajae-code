@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@gajae-code/agent-core";
+import { estimateTextTokensHeuristic } from "@gajae-code/agent-core/compaction";
 import type { ImageContent, TextContent, VideoMetadataWireOutput, VideoReadMediaWireOutput } from "@gajae-code/ai/core";
 import { getVideoMediaBudget, VIDEO_LIMIT_DIAGNOSTIC } from "@gajae-code/ai/video-limits";
 import type { SummaryResult } from "@gajae-code/natives";
@@ -17,17 +18,40 @@ import {
 } from "@gajae-code/utils";
 import { TempDir } from "@gajae-code/utils/temp";
 import * as z from "zod/v4";
+import type { Settings } from "../config/settings";
 import { isNotebookPath, readEditableNotebookText } from "../edit/notebook";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import { getActiveSkills } from "../extensibility/skills";
+import { gillConfigProof, resolveGillConfig, resolveGillDecisionConfig } from "../gill/config";
+import { buildGillCallContext } from "../gill/context";
+import {
+	computeDeterministicLiteralMatches,
+	extractDeterministicLiteralRequest,
+	extractDeterministicSourcePaths,
+	formatDeterministicLiteralResult,
+	GILL_DETERMINISTIC_MAX_SOURCE_BYTES,
+} from "../gill/deterministic";
+import { consumeGillFirstRequestPreview, renderGillFirstRequestDedupReceipt } from "../gill/first-request-cache";
+import { isEnumerativeRequest, isExhaustiveRequest, isVerificationRequest } from "../gill/intent";
+import {
+	buildExactLogPreview,
+	buildLossyLogPreview,
+	GILL_EXACT_PREVIEW_NOTICE,
+	GILL_LOG_PREVIEW_MAX_BYTES,
+	GILL_LOG_PREVIEW_MAX_LINES,
+} from "../gill/log-preview";
+import type { GillCallContext, GillDecisionMeta, GillSkipReason } from "../gill/types";
 import { InternalUrlRouter } from "../internal-urls";
 import { normalizeInternalUrlInput, parseInternalUrl } from "../internal-urls/parse";
 import type { InternalUrl } from "../internal-urls/types";
 import { getLanguageFromPath, type Theme } from "../modes/theme/theme";
 import readDescription from "../prompts/tools/read.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
+import type { SessionEntry } from "../session/session-manager";
 import type { ReadSegment, ReadWindow, TruncationDirection, TruncationResult } from "../session/streaming-output";
 import {
+	activeOutputRedactionFailed,
+	activeOutputRedactor,
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
 	formatMiddleElisionMarker,
@@ -86,6 +110,7 @@ import {
 	formatFullOutputReference,
 	formatStyledTruncationWarning,
 	type OutputMeta,
+	resolveGillExhaustiveMaxInlineBytes,
 	resolveOutputMaxColumns,
 	stripOutputNotice,
 	type TruncationMeta,
@@ -691,6 +716,170 @@ function formatSummaryCapFooter(
 	const directionPart = direction === "head" ? "" : `; truncation: ${direction}`;
 	return `[Summary truncated at ${Math.ceil(maxBytes / 1024)} KiB${directionPart}; re-read ${readPath}:1-${totalLines} or ${readPath}:raw for the full source]`;
 }
+interface LogPreviewReadApplication {
+	readonly text: string;
+	readonly decision: GillDecisionMeta;
+}
+
+function countLogNewlines(text: string): number {
+	let count = 0;
+	for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) count++;
+	return count;
+}
+
+export async function tryLogReadPreview(args: {
+	readonly readPath: string;
+	readonly fileSize: number;
+	readonly totalFileLines: number;
+	readonly rawCapture: RawByteCapture | undefined;
+	readonly baselineOutputText: string;
+	readonly lineNumbers: boolean;
+	readonly config: ReturnType<typeof resolveGillConfig>;
+	readonly settings: Settings;
+	readonly callContext: GillCallContext;
+	readonly columnTruncated: number;
+}): Promise<LogPreviewReadApplication | null> {
+	const { config } = args;
+	if (!config) return null;
+	const sourceBytes = args.fileSize;
+	const tokensBefore = estimateTextTokensHeuristic(args.baselineOutputText);
+	const decisionFallbackEnabled = config.url === undefined && resolveGillDecisionConfig(args.settings) !== undefined;
+	const stamp = (decision: GillDecisionMeta): GillDecisionMeta => ({
+		...decision,
+		...gillConfigProof(config),
+		decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
+	});
+	const skip = (reason: GillSkipReason): LogPreviewReadApplication => ({
+		text: args.baselineOutputText,
+		decision: stamp({
+			version: 1,
+			enabled: true,
+			stage: "preview",
+			outcome: "skipped",
+			reason,
+			sourceBytes,
+			tokensBefore,
+			tokensAfter: tokensBefore,
+		}),
+	});
+
+	const outputMaxColumns = resolveOutputMaxColumns(args.settings);
+	if (args.columnTruncated > 0) return skip("column-truncated");
+	if (args.rawCapture === undefined || args.rawCapture.overflow) return skip("bytes-limit");
+	if (args.rawCapture.changed === true || args.rawCapture.totalBytes !== args.fileSize) {
+		return skip("file-changed-during-read");
+	}
+	if (sourceBytes > GILL_LOG_PREVIEW_MAX_BYTES) return skip("bytes-limit");
+	const raw = Buffer.concat(args.rawCapture.chunks, args.rawCapture.totalBytes);
+	let source = raw;
+	let decoded: string;
+	try {
+		decoded = new TextDecoder("utf-8", { fatal: true }).decode(raw);
+	} catch {
+		return skip("invalid-utf8");
+	}
+	const logicalLines = decoded.length === 0 ? 0 : countLogNewlines(decoded) + (decoded.endsWith("\n") ? 0 : 1);
+	if (logicalLines > GILL_LOG_PREVIEW_MAX_LINES) return skip("lines-limit");
+	if (decoded.includes("\n<<<<<<< ") || decoded.startsWith("<<<<<<< ")) return skip("conflict-markers");
+	if (activeOutputRedactionFailed()) return skip("redaction-failed");
+	const redactor = activeOutputRedactor();
+	let maskedText = decoded;
+	if (redactor) {
+		const masked = redactor(decoded);
+		if (countLogNewlines(masked) !== countLogNewlines(decoded)) return skip("redaction-layout-change");
+		source = Buffer.from(masked, "utf-8");
+		maskedText = masked;
+		if (source.byteLength > GILL_LOG_PREVIEW_MAX_BYTES) return skip("bytes-limit");
+	}
+	if (outputMaxColumns > 0 && maskedText.split("\n").some(line => line.length > outputMaxColumns)) {
+		return skip("column-truncated");
+	}
+
+	const baselineBytes = Buffer.byteLength(args.baselineOutputText, "utf-8");
+	let exactReason: GillSkipReason = "preview-disabled";
+	if (config.previewEnabled) {
+		const exact = buildExactLogPreview(source, {
+			numbered: args.lineNumbers,
+			baselineBytes,
+		});
+		if (exact.ok) {
+			const preview = exact.preview;
+			let text = preview.text;
+			let outputBytes = preview.outputBytes;
+			let noticeIncluded = false;
+			const noticeAllowed =
+				config.exactPreviewNoticeEnabled &&
+				!isVerificationRequest(args.callContext) &&
+				!isExhaustiveRequest(args.callContext) &&
+				!isEnumerativeRequest(args.callContext);
+			if (noticeAllowed) {
+				const withNotice = `${preview.text}\n${GILL_EXACT_PREVIEW_NOTICE}`;
+				const withNoticeBytes = Buffer.byteLength(withNotice, "utf-8");
+				if (withNoticeBytes < baselineBytes) {
+					text = withNotice;
+					outputBytes = withNoticeBytes;
+					noticeIncluded = true;
+				}
+			}
+			const decision = stamp({
+				version: 1,
+				enabled: true,
+				stage: "preview",
+				outcome: "previewed",
+				reason: "exact-reversible",
+				sourceBytes,
+				tokensBefore,
+				tokensAfter: estimateTextTokensHeuristic(text),
+				preview: {
+					kind: "exact",
+					inputBytes: raw.byteLength,
+					outputBytes,
+					inputLines: preview.inputLines,
+					outputRecords: preview.outputRecords,
+					collapsedRuns: preview.collapsedRuns,
+					...(noticeIncluded ? { notice: true } : {}),
+				},
+			});
+			return { text, decision };
+		} else {
+			exactReason = exact.reason;
+		}
+	}
+
+	if (config.lossyPreviewEnabled) {
+		if (isEnumerativeRequest(args.callContext)) return skip("lossy-not-allowed-enumerative");
+		const lossy = buildLossyLogPreview(source, {
+			numbered: args.lineNumbers,
+			baselineBytes,
+			readPath: args.readPath,
+		});
+		if (lossy.ok) {
+			const preview = lossy.preview;
+			const decision = stamp({
+				version: 1,
+				enabled: true,
+				stage: "lossy-preview",
+				outcome: "previewed",
+				reason: "lossy-high-variation",
+				sourceBytes,
+				tokensBefore,
+				tokensAfter: estimateTextTokensHeuristic(preview.text),
+				preview: {
+					kind: "lossy",
+					inputBytes: raw.byteLength,
+					outputBytes: preview.outputBytes,
+					inputLines: preview.inputLines,
+					outputRecords: preview.outputRecords,
+					collapsedRuns: 0,
+				},
+			});
+			return { text: preview.text, decision };
+		}
+		return skip(`lossy-${lossy.reason}`);
+	}
+	return skip(exactReason);
+}
+
 const READ_CHUNK_SIZE = 8 * 1024;
 
 /**
@@ -727,6 +916,14 @@ function expandRangeWithContext(
 	};
 }
 
+export interface RawByteCapture {
+	readonly maxBytes: number;
+	readonly chunks: Buffer[];
+	totalBytes: number;
+	overflow: boolean;
+	changed?: boolean;
+}
+
 export async function streamLinesFromFile(
 	filePath: string,
 	startLine: number,
@@ -736,6 +933,7 @@ export async function streamLinesFromFile(
 	signal?: AbortSignal,
 	collect: "head" | "tail" | "both" = "head",
 	collectEndExclusive: number | null = null,
+	rawCapture?: RawByteCapture,
 ): Promise<{
 	lines: string[];
 	totalFileLines: number;
@@ -1057,10 +1255,22 @@ export async function streamLinesFromFile(
 
 	try {
 		fileHandle = await openFileInsideActiveWorkspace(filePath);
+		const rawInitialStat = rawCapture ? await fileHandle.stat() : undefined;
 		while (true) {
 			throwIfAborted(signal);
 			const { bytesRead } = await fileHandle.read(bufferChunk, 0, bufferChunk.length, null);
 			if (bytesRead === 0) break;
+			if (rawCapture) {
+				rawCapture.totalBytes += bytesRead;
+				if (!rawCapture.overflow) {
+					if (rawCapture.totalBytes > rawCapture.maxBytes) {
+						rawCapture.overflow = true;
+						rawCapture.chunks.length = 0;
+					} else {
+						rawCapture.chunks.push(Buffer.from(bufferChunk.subarray(0, bytesRead)));
+					}
+				}
+			}
 
 			sawAnyByte = true;
 			const chunk = bufferChunk.subarray(0, bytesRead);
@@ -1076,6 +1286,12 @@ export async function streamLinesFromFile(
 				}
 			}
 			if (start < chunk.length) appendSegment(chunk.subarray(start));
+		}
+		if (rawCapture && rawInitialStat) {
+			const rawFinalStat = await fileHandle.stat();
+			if (rawFinalStat.size !== rawInitialStat.size || rawFinalStat.mtimeMs !== rawInitialStat.mtimeMs) {
+				rawCapture.changed = true;
+			}
 		}
 	} finally {
 		if (fileHandle) await fileHandle.close();
@@ -1788,6 +2004,40 @@ function transcriptionUnavailableReason(error: unknown): string {
 	return "Transcription failed. Check local Whisper with `gjc setup stt --check`.";
 }
 
+interface GillCurrentPromptContext {
+	__gjcCurrentPrompt?: string;
+}
+
+function sessionBranchForCall(_toolContext?: AgentToolContext): SessionEntry[] {
+	try {
+		return _toolContext?.sessionManager?.getBranch() ?? [];
+	} catch {
+		return [];
+	}
+}
+
+function gillBranchForCall(_toolContext?: AgentToolContext): SessionEntry[] {
+	const branch = sessionBranchForCall(_toolContext);
+	const currentPrompt = (_toolContext as unknown as GillCurrentPromptContext | undefined)?.__gjcCurrentPrompt;
+	if (typeof currentPrompt === "string" && currentPrompt.length > 0) {
+		return [
+			...branch,
+			{
+				type: "message",
+				id: "gill-current-prompt",
+				parentId: branch[branch.length - 1]?.id ?? null,
+				timestamp: new Date().toISOString(),
+				message: {
+					role: "user",
+					content: [{ type: "text", text: currentPrompt }],
+					timestamp: Date.now(),
+				},
+			},
+		];
+	}
+	return branch;
+}
+
 export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 	readonly name = "read";
 	readonly label = "Read";
@@ -1810,6 +2060,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 	readonly #autoResizeImages: boolean;
 	readonly #defaultLimit: number;
+	readonly #logPreviewSeen = new Set<string>();
 
 	constructor(private readonly session: ToolSession) {
 		this.#autoResizeImages = session.settings.get("images.autoResize");
@@ -3517,6 +3768,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		let content: Array<TextContent | ImageContent> | undefined;
 		let details: ReadToolDetails = {};
 		let sourcePath: string | undefined;
+		let logPreviewDecision: GillDecisionMeta | undefined;
 		let columnTruncated = 0;
 		let truncationInfo:
 			| {
@@ -3623,7 +3875,31 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			content = [{ type: "text", text: `[Cannot read ${ext} file: ${result.error || "conversion failed"}]` }];
 			details = { spillEligible: false };
 		} else {
+			const deterministicReadCandidate = (() => {
+				if (parsed.kind !== "none" || params.truncation !== undefined) return undefined;
+				const gillConfig = resolveGillConfig(this.session.settings);
+				if (!gillConfig?.exhaustiveEnabled) return undefined;
+				const requestBranch = gillBranchForCall(_toolContext);
+				const requestContext = buildGillCallContext({
+					branch: requestBranch,
+					toolName: "read",
+					toolCallId: _toolCallId,
+					params,
+				});
+				const requestText = requestContext.recentTask.trim() || requestContext.task.trim();
+				const request = extractDeterministicLiteralRequest(requestText);
+				if (!request || request.literal.length === 0) return undefined;
+				const namedPaths = extractDeterministicSourcePaths(requestText);
+				if (namedPaths.length !== 1) return undefined;
+				try {
+					if (resolveReadPath(namedPaths[0]!, this.session.cwd) !== absolutePath) return undefined;
+				} catch {
+					return undefined;
+				}
+				return { requestText, request };
+			})();
 			if (
+				!deterministicReadCandidate &&
 				parsed.kind === "none" &&
 				this.session.settings.get("read.summarize.enabled") &&
 				(this.session.settings.get("read.summarize.prose") || !PROSE_SUMMARY_EXTENSIONS.has(ext))
@@ -3759,6 +4035,178 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					const collectMode = localDirection === "head" ? "head" : localDirection === "last" ? "tail" : "both";
 					const collectEndExclusive =
 						rawSelector || isBareReceipt ? null : startLine + effectiveLimit + leadingContext + trailingContext;
+					const previewConfig = resolveGillConfig(this.session.settings);
+					if (
+						isBareReceipt &&
+						parsed.kind === "none" &&
+						!rawSelector &&
+						params.truncation === undefined &&
+						previewConfig !== undefined &&
+						previewConfig.exhaustiveEnabled
+					) {
+						const deterministicBranch = gillBranchForCall(_toolContext);
+						const deterministicContext = buildGillCallContext({
+							branch: deterministicBranch,
+							toolName: "read",
+							toolCallId: _toolCallId,
+							params,
+						});
+						const deterministicRequestText =
+							deterministicContext.recentTask.trim() || deterministicContext.task.trim();
+						const deterministicRequest = extractDeterministicLiteralRequest(deterministicRequestText);
+						if (deterministicRequest !== undefined && deterministicRequest.literal.length > 0) {
+							const namedPaths = extractDeterministicSourcePaths(deterministicRequestText);
+							let sourceMatches = namedPaths.length === 1;
+							if (sourceMatches) {
+								try {
+									sourceMatches = resolveReadPath(namedPaths[0]!, this.session.cwd) === absolutePath;
+								} catch {
+									sourceMatches = false;
+								}
+							}
+							if (
+								sourceMatches &&
+								fileSize <= GILL_DETERMINISTIC_MAX_SOURCE_BYTES &&
+								!activeOutputRedactionFailed()
+							) {
+								try {
+									const rawBytes = await readFileBytesInsideActiveWorkspace(absolutePath);
+									let sourceText: string | undefined;
+									try {
+										sourceText = new TextDecoder("utf-8", { fatal: true }).decode(rawBytes);
+									} catch {
+										sourceText = undefined;
+									}
+									if (sourceText !== undefined) {
+										const redactor = activeOutputRedactor();
+										if (redactor) {
+											const masked = redactor(sourceText);
+											const countLines = (value: string) =>
+												value.length === 0
+													? 0
+													: value.split(/\r\n|\n|\r/).length - (value.endsWith("\n") ? 1 : 0);
+											if (countLines(masked) !== countLines(sourceText)) sourceText = undefined;
+											else sourceText = masked;
+										}
+									}
+									if (sourceText !== undefined) {
+										const computed = computeDeterministicLiteralMatches(
+											sourceText,
+											deterministicRequest.literal,
+										);
+										const maxColumns = resolveOutputMaxColumns(this.session.settings);
+										const exceedsColumns =
+											maxColumns > 0 &&
+											computed.ok &&
+											computed.matchedLines.some(match => match.text.length > maxColumns);
+										if (computed.ok && !exceedsColumns) {
+											const outputText = formatDeterministicLiteralResult(absolutePath, computed);
+											if (
+												Buffer.byteLength(outputText, "utf-8") <=
+												resolveGillExhaustiveMaxInlineBytes(this.session.settings)
+											) {
+												const details: ReadToolDetails = {
+													resolvedPath: absolutePath,
+													suffixResolution,
+													displayContent: { text: outputText, startLine: 1 },
+												};
+												return toolResult<ReadToolDetails>(details)
+													.text(outputText)
+													.sourcePath(absolutePath)
+													.gillDecision({
+														version: 1,
+														enabled: true,
+														outcome: "computed",
+														stage: "deterministic",
+														reason: "exact-literal",
+														sourceBytes: rawBytes.byteLength,
+														tokensBefore: estimateTextTokensHeuristic(sourceText),
+														tokensAfter: estimateTextTokensHeuristic(outputText),
+													})
+													.done();
+											}
+										}
+									}
+								} catch {
+									// Fall through to the normal read path on unreadable or changed files.
+								}
+							}
+						}
+					}
+					if (
+						isBareReceipt &&
+						parsed.kind === "none" &&
+						!rawSelector &&
+						localTarget.sel === undefined &&
+						params.truncation === undefined &&
+						absolutePath.toLowerCase().endsWith(".log") &&
+						previewConfig?.previewEnabled === true &&
+						previewConfig.firstRequestPreviewEnabled &&
+						!activeOutputRedactionFailed()
+					) {
+						const confinementActive =
+							this.session.filesystemRoot !== undefined || getActiveWorkspaceConfinement() !== undefined;
+						const confinementRoot = confinementActive
+							? (this.session.filesystemRoot ?? this.session.cwd)
+							: undefined;
+						const dedup = await consumeGillFirstRequestPreview({
+							toolSession: this.session,
+							settings: this.session.settings,
+							cwd: this.session.cwd,
+							confinementRoot,
+							sessionId: this.session.getSessionId?.() ?? undefined,
+							absolutePath,
+							branchEntries: sessionBranchForCall(_toolContext),
+						});
+						if (dedup) {
+							const receipt = renderGillFirstRequestDedupReceipt(absolutePath, dedup.version, dedup.policyHash);
+							const outputText = prependSuffixResolutionNotice(receipt, suffixResolution);
+							const dedupDetails: ReadToolDetails = {
+								resolvedPath: absolutePath,
+								suffixResolution,
+								displayContent: { text: outputText, startLine: 1 },
+								spillEligible: false,
+							};
+							return toolResult<ReadToolDetails>(dedupDetails)
+								.text(outputText)
+								.sourcePath(absolutePath)
+								.gillDecision({
+									version: 1,
+									enabled: true,
+									outcome: "deduplicated",
+									stage: "first-request",
+									sourceBytes: fileSize,
+								})
+								.done();
+						}
+					}
+					const logPreviewCandidate =
+						isBareReceipt &&
+						parsed.kind === "none" &&
+						!rawSelector &&
+						params.truncation === undefined &&
+						absolutePath.toLowerCase().endsWith(".log") &&
+						!this.#logPreviewSeen.has(absolutePath) &&
+						previewConfig !== undefined &&
+						(previewConfig.previewEnabled || previewConfig.lossyPreviewEnabled);
+					const rawCapture: RawByteCapture | undefined = logPreviewCandidate
+						? {
+								maxBytes: GILL_LOG_PREVIEW_MAX_BYTES,
+								chunks: [],
+								totalBytes: 0,
+								overflow: false,
+							}
+						: undefined;
+					let logPreviewCallContext: GillCallContext | undefined;
+					if (logPreviewCandidate) {
+						const branch = gillBranchForCall(_toolContext);
+						logPreviewCallContext = buildGillCallContext({
+							branch,
+							toolName: "read",
+							toolCallId: _toolCallId,
+							params,
+						});
+					}
 
 					const streamResult = await streamLinesFromFile(
 						absolutePath,
@@ -3769,6 +4217,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						signal,
 						collectMode,
 						collectEndExclusive,
+						rawCapture,
 					);
 
 					const {
@@ -4021,6 +4470,40 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 						content = [{ type: "text", text: outputText }];
 					}
+					if (
+						logPreviewCandidate &&
+						previewConfig !== undefined &&
+						logPreviewCallContext !== undefined &&
+						details.truncation?.firstLineExceedsLimit !== true
+					) {
+						const firstBlock = content.find((block): block is TextContent => block.type === "text");
+						if (firstBlock) {
+							this.#logPreviewSeen.add(absolutePath);
+							const applied = await tryLogReadPreview({
+								readPath: localReadPath,
+								fileSize,
+								totalFileLines,
+								rawCapture,
+								baselineOutputText: firstBlock.text,
+								lineNumbers: displayMode.lineNumbers,
+								config: previewConfig,
+								settings: this.session.settings,
+								callContext: logPreviewCallContext,
+								columnTruncated,
+							});
+							if (applied) {
+								logPreviewDecision = applied.decision;
+								if (applied.decision.outcome === "previewed") {
+									firstBlock.text = applied.text;
+									details.displayContent = { text: applied.text, startLine: 1 };
+									delete details.truncation;
+									truncationInfo = undefined;
+									directionalWindow = undefined;
+									details.spillEligible = false;
+								}
+							}
+						}
+					}
 				}
 			}
 		}
@@ -4039,6 +4522,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		const resultBuilder = toolResult(details).content(content);
 		if (sourcePath) {
 			resultBuilder.sourcePath(sourcePath);
+		}
+		if (logPreviewDecision) {
+			resultBuilder.gillDecision(logPreviewDecision);
 		}
 		if (truncationInfo) {
 			resultBuilder.truncation(truncationInfo.result, truncationInfo.options);

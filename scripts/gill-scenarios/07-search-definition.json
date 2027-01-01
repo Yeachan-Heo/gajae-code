@@ -1,0 +1,45 @@
+{
+  "id": 7,
+  "slug": "07-search-definition",
+  "title": "Find the right definition among hundreds of search hits",
+  "startingState": {
+    "files": {
+      "src/handlers.ts": {
+        "kind": "lines",
+        "count": 600,
+        "template": "export function handleItem{{n}}() { return {{n}}; }",
+        "overrides": {
+          "300": "export function handleLoginFailure(input: LoginInput): FailureResult {"
+        }
+      }
+    }
+  },
+  "prompts": [
+    "Use the search tool to find the definition of handleLoginFailure in src/ and report the file and line number."
+  ],
+  "checks": [
+    {
+      "kind": "answerContainsAllGroups",
+      "groups": [["src/handlers.ts"], ["handleLoginFailure"], ["300"]],
+      "caseInsensitive": true
+    }
+  ],
+  "replay": {
+    "toolKind": "search",
+    "output": {
+      "kind": "lines",
+      "count": 600,
+      "template": " *{{n}}|export function handleItem{{n}}() { return {{n}}; }",
+      "overrides": {
+        "1": "# src/handlers.ts",
+        "300": "*300|src/handlers.ts:300: export function handleLoginFailure(input: LoginInput): FailureResult {"
+      }
+    },
+    "intent": "find handleLoginFailure definition",
+    "searchTerms": "handleLoginFailure definition export function handlers.ts",
+    "knownRelevantLines": [
+      "*300|src/handlers.ts:300: export function handleLoginFailure(input: LoginInput): FailureResult {"
+    ],
+    "knownErrorLines": []
+  }
+}

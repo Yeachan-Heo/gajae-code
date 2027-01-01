@@ -1,0 +1,59 @@
+{
+  "id": 6,
+  "slug": "06-task-switch-same-session",
+  "title": "Finish task A, then switch to unrelated task B in the same session",
+  "startingState": {
+    "files": {
+      "logs/task-a.log": {
+        "kind": "lines",
+        "count": 300,
+        "template": "{{n}} INFO request ok",
+        "overrides": {
+          "150": "150 ERROR auth login failed: wrong password for user alice"
+        }
+      },
+      "logs/task-b.log": {
+        "kind": "lines",
+        "count": 300,
+        "template": "{{n}} INFO migration step ok",
+        "overrides": {
+          "150": "150 ERROR migration failed: lock timeout while acquiring schema lock"
+        }
+      }
+    }
+  },
+  "prompts": [
+    "In this session, first inspect logs/task-a.log and tell me why login fails.",
+    "Now ignore that and debug logs/task-b.log; why does the database migration fail?"
+  ],
+  "checks": [
+    {
+      "kind": "answerContainsAllGroups",
+      "groups": [["migration"], ["lock timeout", "schema lock"]],
+      "caseInsensitive": true
+    }
+  ],
+  "replay": {
+    "toolKind": "bash",
+    "output": {
+      "kind": "lines",
+      "count": 400,
+      "template": "{{n}} INFO job ok",
+      "overrides": {
+        "120": "120 ERROR auth login failed: wrong password for user alice",
+        "260": "260 ERROR migration failed: lock timeout while acquiring schema lock"
+      }
+    },
+    "task": "In this session, first inspect logs/task-a.log and tell me why login fails.",
+    "recentTask": "Now ignore that and debug logs/task-b.log; why does the database migration fail?",
+    "intent": "read database migration log",
+    "searchTerms": "migration lock timeout schema",
+    "knownRelevantLines": [
+      "260 ERROR migration failed: lock timeout while acquiring schema lock"
+    ],
+    "knownErrorLines": [
+      "120 ERROR auth login failed: wrong password for user alice",
+      "260 ERROR migration failed: lock timeout while acquiring schema lock"
+    ]
+  }
+}

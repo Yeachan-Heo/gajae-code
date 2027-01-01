@@ -18,6 +18,7 @@ import {
 } from "@gajae-code/coding-agent/session/session-manager";
 import { Snowflake, withTimeout } from "@gajae-code/utils";
 import { z } from "zod/v4";
+import * as gillConfig from "../src/gill/config";
 import { MCPManager } from "../src/runtime-mcp/manager";
 import { attachExactMcpControls, getExactMcpControls } from "../src/runtime-mcp/redaction";
 import { reconciliationStorePath } from "../src/sdk/bus/reconciliation-store";
@@ -25,7 +26,6 @@ import * as sdkRuntime from "../src/sdk/host/session-runtime";
 import { ArtifactManager } from "../src/session/artifacts";
 import type { ClientBridge } from "../src/session/client-bridge";
 import type { HostSessionStorage } from "../src/session/host-session-storage";
-import * as spotlightConfig from "../src/spotlight/config";
 import { BUILTIN_TOOL_DESCRIPTORS, LazyAgentTool, type ToolSession } from "../src/tools";
 import { BashTool } from "../src/tools/bash";
 import * as bashUrls from "../src/tools/bash-skill-urls";
@@ -154,10 +154,10 @@ function textOf(result: { content?: ReadonlyArray<{ type?: string; text?: string
 		.join("");
 }
 
-function deferSpotlightSecretSnapshot(): { entered: Promise<void>; proceed: () => void } {
+function deferGillSecretSnapshot(): { entered: Promise<void>; proceed: () => void } {
 	const entered = Promise.withResolvers<void>();
 	const proceed = Promise.withResolvers<void>();
-	vi.spyOn(spotlightConfig, "loadOutboundSecretSnapshot").mockImplementation(async () => {
+	vi.spyOn(gillConfig, "loadOutboundSecretSnapshot").mockImplementation(async () => {
 		entered.resolve();
 		await proceed.promise;
 		return undefined;
@@ -575,7 +575,7 @@ describe("SDK output artifact allocation", () => {
 		}
 	});
 
-	it("lease boundary strips local Spotlight marker links after store replacement", async () => {
+	it("lease boundary strips local Gill marker links after store replacement", async () => {
 		const { session, sessionManager, tempDir } = await createFixture("explicit", {
 			asyncJobs: true,
 			toolNames: ["bash", "job"],
@@ -584,17 +584,19 @@ describe("SDK output artifact allocation", () => {
 			await enableColdRetirement(session);
 			session.settings.set("tools.bashOutputHeadBytes", 0);
 			session.settings.set("tools.bashOutputTailBytes", 1024);
-			session.settings.set("spotlight.enabled", true);
-			session.settings.set("spotlight.url", "http://127.0.0.1:1");
-			session.settings.set("spotlight.timeoutMs", 1_000);
-			session.settings.set("spotlight.minBytes", 100);
-			vi.spyOn(spotlightConfig, "createSpotlightScorer").mockResolvedValue({
-				score: async (lines: readonly string[]) => lines.map(line => (line.includes("needle") ? 1 : 0)),
-				usesRegexRedaction: () => false,
+			session.settings.set("gill.enabled", true);
+			session.settings.set("gill.url", "http://127.0.0.1:1");
+			session.settings.set("gill.timeoutMs", 1_000);
+			session.settings.set("gill.minBytes", 100);
+			vi.spyOn(gillConfig, "createGillScorerDetailed").mockResolvedValue({
+				scorer: {
+					score: async (lines: readonly string[]) => lines.map(line => (line.includes("needle") ? 1 : 0)),
+					usesRegexRedaction: () => false,
+				},
 			} as never);
 			const jobs = session.getAsyncJobManager();
 			const bash = session.getToolByName("bash");
-			if (!jobs || !bash) throw new Error("Expected async Spotlight Bash");
+			if (!jobs || !bash) throw new Error("Expected async Gill Bash");
 			const failure = new Error("cancel provisional fork");
 			let jobId = "";
 			const command = `seq 1 240 | awk 'BEGIN{n=121} { if ($1==n) printf "row %04d needle https://example.invalid/needle artifact:\\057\\05799999 payload padding padding\\n", $1; else printf "row %04d payload padding padding padding padding padding padding\\n", $1 }'; printf 'printed artifact:%s99999 https://example.invalid/tail\\n' '//'`;
@@ -605,7 +607,7 @@ describe("SDK output artifact allocation", () => {
 				});
 				try {
 					const start = await bash.execute(
-						"spotlight-boundary",
+						"gill-boundary",
 						{ command, async: true, timeout: 30 },
 						undefined,
 						undefined,
@@ -614,7 +616,7 @@ describe("SDK output artifact allocation", () => {
 						} as unknown as AgentToolContext,
 					);
 					jobId = (start.details as { async?: { jobId?: string } }).async?.jobId ?? "";
-					await withTimeout(queued.promise, 10_000, "Missing queued Spotlight result");
+					await withTimeout(queued.promise, 10_000, "Missing queued Gill result");
 				} finally {
 					stop();
 				}
@@ -622,14 +624,14 @@ describe("SDK output artifact allocation", () => {
 			});
 			await expect(session.fork()).rejects.toBe(failure);
 			const job = jobs.getJob(jobId);
-			if (!job) throw new Error("Expected completed Spotlight job");
+			if (!job) throw new Error("Expected completed Gill job");
 			const rawResult = job.resultText ?? "";
 			const markers = rawResult
 				.split("\n")
 				.filter(line => line.startsWith("… [") && line.includes("full output: artifact://"));
 			expect(markers.length).toBeGreaterThan(0);
 			const artifactId = markers[0]!.match(/artifact:\/\/(\d+)/u)?.[1] ?? "";
-			if (!artifactId) throw new Error(`Missing generated Spotlight artifact reference: ${rawResult}`);
+			if (!artifactId) throw new Error(`Missing generated Gill artifact reference: ${rawResult}`);
 			expect(rawResult).toContain("printed artifact://99999 https://example.invalid/tail");
 			expect(rawResult).toContain("needle https://example.invalid/needle artifact://99999");
 			sessionManager.adoptArtifactManager(new ArtifactManager(path.join(tempDir, "replacement")));
@@ -646,7 +648,7 @@ describe("SDK output artifact allocation", () => {
 			const jobTool = session.getToolByName("job");
 			if (!jobTool) throw new Error("Expected job tool");
 			for (const query of [{ list: true }, { poll: [jobId] }]) {
-				const snapshot = await jobTool.execute("inspect-spotlight", query);
+				const snapshot = await jobTool.execute("inspect-gill", query);
 				for (const output of [textOf(snapshot), JSON.stringify(snapshot.details)]) {
 					expect(output).not.toContain(`artifact://${artifactId}`);
 					expect(output).not.toContain("full output: artifact://");
@@ -1507,13 +1509,13 @@ describe("SDK output artifact allocation", () => {
 
 	for (const mode of ["async", "foreground"] as const) {
 		for (const race of ["owner", "abort"] as const) {
-			it(`keeps dispatch evidence: ${mode} Bash refuses registration after Spotlight wait loses ${race === "owner" ? "owner" : "cancellation"}`, async () => {
+			it(`keeps dispatch evidence: ${mode} Bash refuses registration after Gill wait loses ${race === "owner" ? "owner" : "cancellation"}`, async () => {
 				const { session } = await createFixture("explicit", { asyncJobs: true, toolNames: ["bash"] });
 				const controller = new AbortController();
-				const deferred = deferSpotlightSecretSnapshot();
+				const deferred = deferGillSecretSnapshot();
 				try {
 					await enableColdRetirement(session);
-					session.settings.set("spotlight.enabled", true);
+					session.settings.set("gill.enabled", true);
 					session.settings.set("secrets.enabled", true);
 					const bash = session.getToolByName("bash");
 					const jobs = session.getAsyncJobManager();
@@ -1530,7 +1532,7 @@ describe("SDK output artifact allocation", () => {
 						undefined,
 						context,
 					);
-					await withTimeout(deferred.entered, 3_000, "Missing Spotlight wait");
+					await withTimeout(deferred.entered, 3_000, "Missing Gill wait");
 					if (race === "owner") expect(await session.fork()).toBe(true);
 					else controller.abort();
 					deferred.proceed();
@@ -1548,13 +1550,13 @@ describe("SDK output artifact allocation", () => {
 	}
 
 	for (const race of ["owner", "abort"] as const) {
-		it(`keeps dispatch evidence: ACP Bash releases capacity and skips terminal creation after Spotlight wait loses ${race === "owner" ? "owner" : "cancellation"}`, async () => {
+		it(`keeps dispatch evidence: ACP Bash releases capacity and skips terminal creation after Gill wait loses ${race === "owner" ? "owner" : "cancellation"}`, async () => {
 			const { session } = await createFixture("explicit", { asyncJobs: true, toolNames: ["bash"] });
 			const controller = new AbortController();
-			const deferred = deferSpotlightSecretSnapshot();
+			const deferred = deferGillSecretSnapshot();
 			try {
 				await enableColdRetirement(session);
-				session.settings.set("spotlight.enabled", true);
+				session.settings.set("gill.enabled", true);
 				session.settings.set("secrets.enabled", true);
 				const createTerminal = vi.fn(async () => {
 					throw new Error("createTerminal must not be called");
@@ -1579,7 +1581,7 @@ describe("SDK output artifact allocation", () => {
 					undefined,
 					context,
 				);
-				await withTimeout(deferred.entered, 3_000, "Missing Spotlight wait");
+				await withTimeout(deferred.entered, 3_000, "Missing Gill wait");
 				expect(reserve).toHaveBeenCalledTimes(1);
 				const admission = reserve.mock.results[0]?.value;
 				if (race === "owner") expect(await session.fork()).toBe(true);
@@ -1600,15 +1602,15 @@ describe("SDK output artifact allocation", () => {
 	}
 
 	for (const race of ["owner", "abort"] as const) {
-		it(`keeps dispatch evidence: direct Bash refuses execution after Spotlight wait loses ${race === "owner" ? "owner" : "cancellation"}`, async () => {
+		it(`keeps dispatch evidence: direct Bash refuses execution after Gill wait loses ${race === "owner" ? "owner" : "cancellation"}`, async () => {
 			const cwd = fs.mkdtempSync(path.join(os.tmpdir(), `pi-sdk-direct-dispatch-${Snowflake.next()}-`));
 			tempDirs.push(cwd);
 			const controller = new AbortController();
-			const deferred = deferSpotlightSecretSnapshot();
+			const deferred = deferGillSecretSnapshot();
 			const sessionId = `direct-dispatch-${Snowflake.next()}`;
 			let owner = Symbol("direct dispatch owner");
 			try {
-				const settings = Settings.isolated({ "spotlight.enabled": true, "secrets.enabled": true });
+				const settings = Settings.isolated({ "gill.enabled": true, "secrets.enabled": true });
 				const session = {
 					cwd,
 					hasUI: false,
@@ -1632,7 +1634,7 @@ describe("SDK output artifact allocation", () => {
 					undefined,
 					context,
 				);
-				await withTimeout(deferred.entered, 3_000, "Missing Spotlight wait");
+				await withTimeout(deferred.entered, 3_000, "Missing Gill wait");
 				if (race === "owner") owner = Symbol("successor direct owner");
 				else controller.abort();
 				deferred.proceed();
@@ -1646,12 +1648,12 @@ describe("SDK output artifact allocation", () => {
 		});
 	}
 
-	it("keeps dispatch evidence: non-interactive PTY Bash refuses execution after Spotlight wait loses its owner", async () => {
+	it("keeps dispatch evidence: non-interactive PTY Bash refuses execution after Gill wait loses its owner", async () => {
 		const { session } = await createFixture("explicit", { asyncJobs: true, toolNames: ["bash"] });
-		const deferred = deferSpotlightSecretSnapshot();
+		const deferred = deferGillSecretSnapshot();
 		try {
 			await enableColdRetirement(session);
-			session.settings.set("spotlight.enabled", true);
+			session.settings.set("gill.enabled", true);
 			session.settings.set("secrets.enabled", true);
 			const bash = session.getToolByName("bash");
 			if (!bash) throw new Error("Expected PTY Bash");
@@ -1666,7 +1668,7 @@ describe("SDK output artifact allocation", () => {
 				undefined,
 				context,
 			);
-			await withTimeout(deferred.entered, 3_000, "Missing Spotlight wait");
+			await withTimeout(deferred.entered, 3_000, "Missing Gill wait");
 			expect(await session.fork()).toBe(true);
 			deferred.proceed();
 			await expect(pending).rejects.toThrow("Tool session owner changed");
