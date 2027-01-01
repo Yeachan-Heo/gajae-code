@@ -88,6 +88,7 @@ import {
 	type OutputMeta,
 	resolveOutputMaxColumns,
 	stripOutputNotice,
+	type TruncationMeta,
 } from "./output-meta";
 import {
 	assertLocalOnlyReadPathsResolved,
@@ -437,6 +438,204 @@ function formatDirectionalFooter(readPath: string, window: ReadWindow): string {
 	}
 	const shown = head?.lines ?? 0;
 	return `[Showing first ${shown} of ${total} lines (~${Math.ceil(shownBytes / 1024)} KiB); re-read ${readPath}:1-${total} or ${readPath}:raw for the full file]`;
+}
+
+type MultiRangeBlockCapReason = "lines" | "bytes" | "middle";
+
+interface CappedMultiRangeBlock {
+	blockStart: number;
+	blockEnd: number;
+	windowKind: ReadWindow["kind"];
+	reason: MultiRangeBlockCapReason;
+	shownStart?: number;
+	shownEnd?: number;
+	tailStart?: number;
+	tailEnd?: number;
+	partialLine?: { line: number; bytes: number; sourceBytes: number };
+	omittedStart?: number;
+	omittedEnd?: number;
+	elidedLines: number;
+	elidedBytes: number;
+	maxBytes?: number;
+}
+
+/**
+ * Describe one capped multi-range block using absolute source line numbers.
+ * Returns undefined for blocks whose window kept the whole requested range.
+ */
+function describeCappedMultiRangeWindow(
+	window: ReadWindow,
+	blockStart: number,
+	blockEnd: number,
+	maxBytes: number,
+): CappedMultiRangeBlock | undefined {
+	if (window.kind === "full") return undefined;
+	const partial = partialTailOf(window);
+	const head = window.head;
+	const tail = window.tail;
+	const reportedReason = windowTruncatedBy(window);
+	const reason: MultiRangeBlockCapReason = reportedReason ?? (window.kind === "middle" ? "middle" : "lines");
+
+	let shownStart: number | undefined;
+	let shownEnd: number | undefined;
+	let tailStart: number | undefined;
+	let tailEnd: number | undefined;
+	let omittedStart: number | undefined;
+	let omittedEnd: number | undefined;
+	let partialLine: CappedMultiRangeBlock["partialLine"];
+
+	if (partial) {
+		partialLine = {
+			line: partial.origin.startLine,
+			bytes: partial.bytes,
+			sourceBytes: partial.sourceLineBytes,
+		};
+		if (head) {
+			shownStart = head.origin.startLine;
+			shownEnd = head.origin.endLine;
+		}
+		if (partial.origin.startLine > blockStart) {
+			omittedStart = blockStart;
+			omittedEnd = partial.origin.startLine - 1;
+		}
+	} else if (window.kind === "head-only") {
+		if (head) {
+			shownStart = head.origin.startLine;
+			shownEnd = head.origin.endLine;
+		}
+		omittedStart = (head ? head.origin.endLine : blockStart - 1) + 1;
+		omittedEnd = blockEnd;
+	} else if (window.kind === "tail-only") {
+		if (tail) {
+			shownStart = tail.origin.startLine;
+			shownEnd = tail.origin.endLine;
+		}
+		omittedStart = blockStart;
+		omittedEnd = (tail ? tail.origin.startLine : blockEnd + 1) - 1;
+	} else if (head && tail) {
+		shownStart = head.origin.startLine;
+		shownEnd = head.origin.endLine;
+		tailStart = tail.origin.startLine;
+		tailEnd = tail.origin.endLine;
+		omittedStart = head.origin.endLine + 1;
+		omittedEnd = tail.origin.startLine - 1;
+	}
+
+	if (omittedStart !== undefined && omittedEnd !== undefined && omittedStart > omittedEnd) {
+		omittedStart = undefined;
+		omittedEnd = undefined;
+	}
+	if (omittedStart !== undefined && omittedEnd === undefined) omittedStart = undefined;
+
+	return {
+		blockStart,
+		blockEnd,
+		windowKind: window.kind,
+		reason,
+		shownStart,
+		shownEnd,
+		tailStart,
+		tailEnd,
+		partialLine,
+		omittedStart,
+		omittedEnd,
+		elidedLines: window.elidedLines,
+		elidedBytes: window.elidedBytes,
+		maxBytes: reason === "bytes" ? maxBytes : undefined,
+	};
+}
+
+/** Inline disclosure appended to a capped multi-range block. */
+function formatMultiRangeBlockDisclosure(readPath: string, block: CappedMultiRangeBlock): string {
+	const rangeLabel =
+		block.blockStart === block.blockEnd ? `${block.blockStart}` : `${block.blockStart}-${block.blockEnd}`;
+	const byteLimit =
+		block.reason === "bytes" && block.maxBytes !== undefined ? ` (${formatBytes(block.maxBytes)} limit)` : "";
+
+	if (block.partialLine) {
+		const partial = block.partialLine;
+		let notice = `[Showing last ${formatBytes(partial.bytes)} of line ${partial.line}`;
+		if (partial.sourceBytes > partial.bytes) {
+			notice += ` (line is ${formatBytes(partial.sourceBytes)})`;
+		}
+		if (block.omittedStart !== undefined && block.omittedEnd !== undefined) {
+			notice += `; omitted lines ${block.omittedStart}-${block.omittedEnd}`;
+		}
+		notice += `; re-read ${readPath}:${rangeLabel} or ${readPath}:raw for the full block]`;
+		return notice;
+	}
+
+	if (
+		block.windowKind === "middle" &&
+		block.shownStart !== undefined &&
+		block.shownEnd !== undefined &&
+		block.tailStart !== undefined &&
+		block.tailEnd !== undefined
+	) {
+		let notice = `[Showing lines ${block.shownStart}-${block.shownEnd} and ${block.tailStart}-${block.tailEnd} of lines ${rangeLabel}${byteLimit}`;
+		if (block.omittedStart !== undefined && block.omittedEnd !== undefined) {
+			notice += `; omitted lines ${block.omittedStart}-${block.omittedEnd}; re-read ${readPath}:${block.omittedStart}-${block.omittedEnd} to continue`;
+		} else {
+			notice += `; re-read ${readPath}:${rangeLabel} to continue`;
+		}
+		return `${notice}]`;
+	}
+
+	const shown =
+		block.shownStart !== undefined && block.shownEnd !== undefined
+			? `Showing lines ${block.shownStart}-${block.shownEnd} of lines ${rangeLabel}`
+			: `Showing 0 lines of lines ${rangeLabel}`;
+	let notice = `[${shown}${byteLimit}`;
+	if (block.omittedStart !== undefined && block.omittedEnd !== undefined) {
+		notice += `; omitted lines ${block.omittedStart}-${block.omittedEnd}; re-read ${readPath}:${block.omittedStart}-${block.omittedEnd} to continue`;
+	}
+	return `${notice}]`;
+}
+
+/** Aggregate truncation metadata for a multi-range result with capped blocks. */
+function buildMultiRangeTruncationMeta(
+	cappedBlocks: readonly CappedMultiRangeBlock[],
+	totalLines: number,
+	totalBytes: number,
+	outputLines: number,
+	outputBytes: number,
+): TruncationMeta | undefined {
+	if (cappedBlocks.length === 0) return undefined;
+	const first = cappedBlocks[0]!;
+	const direction: TruncationMeta["direction"] =
+		first.windowKind === "tail-only" ? "tail" : first.windowKind === "middle" ? "middle" : "head";
+	const truncatedBy: TruncationMeta["truncatedBy"] =
+		first.reason === "bytes" ? "bytes" : first.reason === "middle" ? "middle" : "lines";
+	const meta: TruncationMeta = {
+		direction,
+		truncatedBy,
+		noticeOwner: "body",
+		totalLines,
+		totalBytes,
+		outputLines,
+		outputBytes,
+	};
+	if (first.maxBytes !== undefined) meta.maxBytes = first.maxBytes;
+	if (first.partialLine) {
+		meta.partialLine = first.partialLine;
+	} else if (direction === "middle") {
+		if (first.shownStart !== undefined && first.shownEnd !== undefined) {
+			meta.headRange = { start: first.shownStart, end: first.shownEnd };
+		}
+		if (first.tailStart !== undefined && first.tailEnd !== undefined) {
+			meta.tailRange = { start: first.tailStart, end: first.tailEnd };
+		}
+	} else if (first.shownStart !== undefined && first.shownEnd !== undefined) {
+		meta.shownRange = { start: first.shownStart, end: first.shownEnd };
+	}
+	if (direction === "middle") {
+		meta.elidedLines = cappedBlocks.reduce((sum, block) => sum + block.elidedLines, 0);
+		meta.elidedBytes = cappedBlocks.reduce((sum, block) => sum + block.elidedBytes, 0);
+	}
+	if (direction === "head") {
+		meta.nextOffset = first.omittedStart ?? first.blockStart;
+	}
+	return meta;
 }
 
 function formatListingTruncationNotice(
@@ -2038,6 +2237,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		const parts: string[] = [];
 		let hasPartialSegment = false;
 		const outOfBounds: LineRange[] = [];
+		const cappedBlocks: CappedMultiRangeBlock[] = [];
+		let outputLines = 0;
+		let outputBytes = 0;
+		const disclosurePath = options.sourceInternal ?? options.sourceUrl ?? options.sourcePath ?? options.entityLabel;
 		for (const range of ranges) {
 			if (range.startLine > totalLines) {
 				outOfBounds.push(range);
@@ -2051,13 +2254,16 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			const blockMaxBytes = Math.max(DEFAULT_MAX_BYTES, blockMaxLines * 512);
 			const relative = selectReadWindow(blockText, blockLines, direction, blockMaxLines, blockMaxBytes);
 			const window = rebaseWindow(relative, range.startLine - 1);
+			outputLines += windowOutputLines(window);
+			outputBytes += windowOutputBytes(window);
 			hasPartialSegment ||= windowHasPartialSegment(window);
+			const capped = describeCappedMultiRangeWindow(window, range.startLine, effectiveEnd, blockMaxBytes);
+			if (capped) cappedBlocks.push(capped);
 			const rendered = renderBlockWindow(window);
 			let blockOutput = rendered.text;
-			if (rendered.partialTail) {
-				const disclosurePath =
-					options.sourceInternal ?? options.sourceUrl ?? options.sourcePath ?? options.entityLabel;
-				blockOutput = `${blockOutput}\n\n${formatDirectionalFooter(disclosurePath, window)}`;
+			if (capped) {
+				const disclosure = formatMultiRangeBlockDisclosure(disclosurePath, capped);
+				blockOutput = blockOutput ? `${blockOutput}\n\n${disclosure}` : disclosure;
 			}
 			parts.push(blockOutput);
 		}
@@ -2072,6 +2278,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			notices.length > 0 ? (outputText ? `${outputText}\n${notices.join("\n")}` : notices.join("\n")) : outputText;
 		details.spillEligible = parts.length > 0 && !hasPartialSegment;
 		resultBuilder.text(options.wrapUntrusted ? wrapUntrustedContent(finalText) : finalText);
+		const truncationMeta = buildMultiRangeTruncationMeta(
+			cappedBlocks,
+			totalLines,
+			Buffer.byteLength(text, "utf-8"),
+			outputLines,
+			outputBytes,
+		);
+		if (truncationMeta) resultBuilder.truncationMeta(truncationMeta);
 		if (columnTruncated > 0) resultBuilder.limits({ columnMax: columnTruncated });
 		return resultBuilder.done();
 	}
@@ -2084,6 +2298,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 	 */
 	async #readLocalFileMultiRange(
 		absolutePath: string,
+		fileSize: number,
 		ranges: readonly LineRange[],
 		parsed: ParsedSelector,
 		displayMode: { lineNumbers: boolean },
@@ -2094,6 +2309,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		outputText: string;
 		contentLineCount: number;
 		columnTruncated: number;
+		truncationMeta?: TruncationMeta;
 		bridgeResult?: AgentToolResult<ReadToolDetails>;
 	}> {
 		const rawSelector = isRawSelector(parsed);
@@ -2147,8 +2363,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 		const blocks: string[] = [];
 		const notices: string[] = [];
+		const cappedBlocks: CappedMultiRangeBlock[] = [];
 		let columnTruncated = 0;
 		let contentLineCount = 0;
+		let outputLines = 0;
+		let outputBytes = 0;
+		let totalFileLines = 0;
 
 		for (const range of ranges) {
 			const rangeStart = range.startLine - 1; // 0-indexed
@@ -2164,7 +2384,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				maxLines,
 				signal,
 			);
-			const totalFileLines = streamResult.totalFileLines;
+			totalFileLines = streamResult.totalFileLines;
 
 			if (rangeStart >= totalFileLines) {
 				const bound = range.endLine !== undefined ? `${range.startLine}-${range.endLine}` : `${range.startLine}`;
@@ -2173,6 +2393,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			}
 
 			const collectedLines = streamResult.lines;
+			const collectedBytes = streamResult.collectedBytes;
 			if (!rawSelector && maxColumns > 0) {
 				const clipped = truncateTextWithSecretAwareness(collectedLines.join("\n"), maxColumns);
 				if (clipped.wasTruncated) {
@@ -2182,16 +2403,64 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			}
 
 			contentLineCount += collectedLines.length;
+			outputLines += collectedLines.length;
+			outputBytes += collectedBytes;
+
+			const blockEnd = range.endLine !== undefined ? Math.min(range.endLine, totalFileLines) : totalFileLines;
+			const blockTotalLines = blockEnd - range.startLine + 1;
+			const stoppedByByteLimit = streamResult.stoppedByByteLimit;
+			const capped = collectedLines.length < blockTotalLines || stoppedByByteLimit;
 
 			const blockText = collectedLines.join("\n");
-			blocks.push(formatTextWithMode(blockText, range.startLine, shouldAddLineNumbers));
+			let blockOutput = formatTextWithMode(blockText, range.startLine, shouldAddLineNumbers);
+			if (capped) {
+				const relativeWindow: ReadWindow = {
+					kind: "head-only",
+					...(collectedLines.length > 0
+						? {
+								head: {
+									kind: "lines" as const,
+									content: blockText,
+									lines: collectedLines.length,
+									bytes: collectedBytes,
+									origin: { startLine: 1, endLine: collectedLines.length },
+									lastLinePartial: false as const,
+								},
+							}
+						: {}),
+					overlap: "disjoint",
+					elidedLines: Math.max(0, blockTotalLines - collectedLines.length),
+					elidedBytes: 0,
+					totalLines: blockTotalLines,
+					totalBytes: collectedBytes,
+				};
+				Object.defineProperty(relativeWindow, "truncatedBy", {
+					value: stoppedByByteLimit ? "bytes" : "lines",
+					enumerable: false,
+				});
+				const window = rebaseWindow(relativeWindow, range.startLine - 1);
+				const cappedBlock = describeCappedMultiRangeWindow(window, range.startLine, blockEnd, maxBytesForRead);
+				if (cappedBlock) {
+					cappedBlocks.push(cappedBlock);
+					const disclosure = formatMultiRangeBlockDisclosure(absolutePath, cappedBlock);
+					blockOutput = blockOutput ? `${blockOutput}\n\n${disclosure}` : disclosure;
+				}
+			}
+			blocks.push(blockOutput);
 		}
 
 		let outputText = blocks.join("\n\n…\n\n");
 		if (notices.length > 0) {
 			outputText = outputText ? `${outputText}\n${notices.join("\n")}` : notices.join("\n");
 		}
-		return { outputText, contentLineCount, columnTruncated };
+		const truncationMeta = buildMultiRangeTruncationMeta(
+			cappedBlocks,
+			totalFileLines,
+			fileSize,
+			outputLines,
+			outputBytes,
+		);
+		return { outputText, contentLineCount, columnTruncated, truncationMeta };
 	}
 
 	async #readArchiveDirectory(
@@ -3247,6 +3516,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		let directionalWindow: ReadWindow | undefined;
 		let directionalNoticeOwner: "body" | undefined;
 		let directionalRangeBase: "file" | "window" | undefined;
+		let multiRangeTruncation: TruncationMeta | undefined;
 
 		if (mimeType) {
 			if (params.truncation !== undefined && params.truncation !== "head") {
@@ -3390,6 +3660,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					);
 					const multiResult = await this.#readLocalFileMultiRange(
 						absolutePath,
+						fileSize,
 						parsed.ranges,
 						parsed,
 						displayMode,
@@ -3404,6 +3675,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					if (multiResult.columnTruncated > 0) {
 						columnTruncated = multiResult.columnTruncated;
 					}
+					multiRangeTruncation = multiResult.truncationMeta;
 				} else {
 					// Raw text or line-range mode
 					const { offset, limit } = selToOffsetLimit(parsed);
@@ -3759,6 +4031,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				noticeOwner: directionalNoticeOwner,
 				rangeBase: directionalRangeBase,
 			});
+		}
+		if (multiRangeTruncation) {
+			resultBuilder.truncationMeta(multiRangeTruncation);
 		}
 		if (columnTruncated > 0) {
 			resultBuilder.limits({ columnMax: columnTruncated });

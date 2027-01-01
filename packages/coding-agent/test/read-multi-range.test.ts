@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult } from "@gajae-code/agent-core";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
+import { InternalUrlRouter } from "@gajae-code/coding-agent/internal-urls";
 import type { ClientBridge } from "@gajae-code/coding-agent/session/client-bridge";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
 import type { ReadToolDetails } from "@gajae-code/coding-agent/tools/read";
@@ -253,6 +254,137 @@ describe("read tool multi-range selector", () => {
 			expect(result.details?.meta?.limits?.columnTruncated?.maxColumn).toBe(768);
 			expect(result.details?.spillEligible).toBe(false);
 		}
+	});
+
+	it("discloses line-capped multi-range blocks and attaches truncation metadata across local, in-memory, and URL reads", async () => {
+		const lineCount = 6000;
+		const content = makeNumberedContent(lineCount);
+		const filePath = path.join(tmpDir, "six-thousand.txt");
+		await fs.writeFile(filePath, content);
+		const router = InternalUrlRouter.instance();
+		const resolveSpy = spyOn(router, "resolve").mockResolvedValue({
+			url: "artifact://3",
+			sourcePath: path.join(tmpDir, "artifacts", "3.bash.log"),
+			content,
+			contentType: "text/plain",
+		});
+		try {
+			const diskSession = createSession(tmpDir);
+			diskSession.settings.set("readLineNumbers", true);
+			const acpSession = createSession(tmpDir, {
+				capabilities: { readTextFile: true },
+				readTextFile: async () => content,
+			});
+			acpSession.settings.set("readLineNumbers", true);
+			const urlSession = createSession(tmpDir);
+			urlSession.settings.set("readLineNumbers", true);
+			const cases = [
+				{ name: "local", session: diskSession, base: filePath, disclosurePath: filePath },
+				{ name: "in-memory", session: acpSession, base: filePath, disclosurePath: filePath },
+				{ name: "url", session: urlSession, base: "artifact://3", disclosurePath: "artifact://3" },
+			];
+
+			for (const testCase of cases) {
+				for (const raw of [false, true] as const) {
+					const selector = raw ? `${testCase.base}:1-4000,5000-5001:raw` : `${testCase.base}:1-4000,5000-5001`;
+					const result = await new ReadTool(testCase.session).execute(`line-cap-${testCase.name}-${raw}`, {
+						path: selector,
+					});
+					const text = textOutput(result);
+
+					expect(text).toContain(raw ? "line 1\n" : "1|line 1\n");
+					expect(text).toContain(raw ? "line 3000" : "3000|line 3000");
+					expect(text).toContain(raw ? "line 5000" : "5000|line 5000");
+					expect(text).not.toContain("line 3001");
+					expect(text).toContain("omitted lines 3001-4000");
+					expect(text).toContain(`re-read ${testCase.disclosurePath}:3001-4000 to continue`);
+					expect(result.details?.meta?.truncation).toMatchObject({
+						direction: "head",
+						truncatedBy: "lines",
+						noticeOwner: "body",
+						totalLines: lineCount,
+						shownRange: { start: 1, end: 3000 },
+						nextOffset: 3001,
+					});
+				}
+			}
+		} finally {
+			resolveSpy.mockRestore();
+		}
+	});
+
+	it("discloses byte-capped multi-range blocks and attaches truncation metadata across local, in-memory, and URL reads", async () => {
+		const wideLines = Array.from(
+			{ length: 120 },
+			(_, index) => `w${String(index + 1).padStart(4, "0")}${"x".repeat(1195)}`,
+		);
+		const content = wideLines.join("\n");
+		const filePath = path.join(tmpDir, "wide-six-lines.txt");
+		await fs.writeFile(filePath, content);
+		const router = InternalUrlRouter.instance();
+		const resolveSpy = spyOn(router, "resolve").mockResolvedValue({
+			url: "artifact://3",
+			sourcePath: path.join(tmpDir, "artifacts", "3.bash.log"),
+			content,
+			contentType: "text/plain",
+		});
+		try {
+			const diskSession = createSession(tmpDir);
+			diskSession.settings.set("readLineNumbers", true);
+			const acpSession = createSession(tmpDir, {
+				capabilities: { readTextFile: true },
+				readTextFile: async () => content,
+			});
+			acpSession.settings.set("readLineNumbers", true);
+			const urlSession = createSession(tmpDir);
+			urlSession.settings.set("readLineNumbers", true);
+			const cases = [
+				{ name: "local", session: diskSession, base: filePath, disclosurePath: filePath },
+				{ name: "in-memory", session: acpSession, base: filePath, disclosurePath: filePath },
+				{ name: "url", session: urlSession, base: "artifact://3", disclosurePath: "artifact://3" },
+			];
+
+			for (const testCase of cases) {
+				for (const raw of [false, true] as const) {
+					const selector = raw ? `${testCase.base}:1-100,110-111:raw` : `${testCase.base}:1-100,110-111`;
+					const result = await new ReadTool(testCase.session).execute(`byte-cap-${testCase.name}-${raw}`, {
+						path: selector,
+					});
+					const text = textOutput(result);
+
+					expect(text).toContain("w0001");
+					expect(text).toContain("w0042");
+					expect(text).not.toContain("w0043");
+					expect(text).toContain("w0110");
+					expect(text).toContain("w0111");
+					expect(text).toContain("50.0KB limit");
+					expect(text).toContain("omitted lines 43-100");
+					expect(text).toContain(`re-read ${testCase.disclosurePath}:43-100 to continue`);
+					expect(result.details?.meta?.truncation).toMatchObject({
+						direction: "head",
+						truncatedBy: "bytes",
+						noticeOwner: "body",
+						totalLines: 120,
+						maxBytes: 51200,
+						shownRange: { start: 1, end: 42 },
+						nextOffset: 43,
+					});
+				}
+			}
+		} finally {
+			resolveSpy.mockRestore();
+		}
+	});
+
+	it("leaves multi-range blocks under the cap unchanged and unannotated", async () => {
+		const filePath = path.join(tmpDir, "under-cap.txt");
+		await fs.writeFile(filePath, makeNumberedContent(50));
+
+		const result = await new ReadTool(createSession(tmpDir)).execute("under-cap", {
+			path: `${filePath}:3-5,20-22`,
+		});
+		expect(textOutput(result)).toBe("line 3\nline 4\nline 5\n\n…\n\nline 20\nline 21\nline 22");
+		expect(result.details?.meta?.truncation).toBeUndefined();
 	});
 
 	it("applies the same directional windows to archive multi-range reads", async () => {
