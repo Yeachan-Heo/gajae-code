@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { MANAGED_ARTIFACT_MAX_FILE_BYTES } from "../src/sdk/session-readonly/inspection";
+import { ManagedSessionScopeTestHooks } from "../src/sdk/session-readonly/scope";
 import { observedArtifactId } from "../src/session/artifact-filename";
 import { inventoryArtifactIds } from "../src/session/internal/artifact-id-inventory";
 import { ManagedSessionDescendantStore, managedDirectoryRoot } from "../src/session/internal/managed-session-storage";
@@ -28,6 +29,8 @@ function leaf(store: ManagedSessionDescendantStore, name: string, size = 0): str
 }
 
 afterEach(() => {
+	ManagedSessionScopeTestHooks.platform = undefined;
+	ManagedSessionScopeTestHooks.resolveDirectoryIdentity = undefined;
 	vi.restoreAllMocks();
 	for (const store of stores.splice(0)) {
 		store.close();
@@ -77,6 +80,40 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")("
 			expect(await inventoryArtifactIds(store)).toMatchObject({ distinctIdCount: 0, observedNextIdLowerBound: 0n });
 		} finally {
 			if (platform) Object.defineProperty(process, "platform", platform);
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("uses the managed-storage platform hook for directory device canonicalization", async () => {
+		const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "artifact-inventory-hook-platform-"));
+		const lstatSync = fs.lstatSync.bind(fs);
+		ManagedSessionScopeTestHooks.platform = "win32";
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity = pathname => {
+			const stat = lstatSync(pathname, { bigint: true }) as fs.BigIntStats;
+			return {
+				ok: true,
+				platform: "win32",
+				canonicalPath: String(pathname),
+				dev: "-1",
+				ino: stat.ino.toString(),
+			};
+		};
+		vi.spyOn(fs, "lstatSync").mockImplementation(((target: fs.PathLike, options?: fs.StatSyncOptions) => {
+			const stat = lstatSync(target, options) as fs.BigIntStats;
+			if (typeof stat.dev !== "bigint" || path.resolve(String(target)) !== path.resolve(dir)) return stat;
+			return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: -1n }) as fs.BigIntStats;
+		}) as typeof fs.lstatSync);
+		try {
+			const root = managedDirectoryRoot(dir);
+			expect(root.dev).toBe(0xffffffffn);
+			const store = {
+				dir,
+				subtreeRootAuthority: root,
+				verifyRootSecurity() {},
+				captureArtifactDescriptor: () => null,
+			} as unknown as ManagedSessionDescendantStore;
+			expect(await inventoryArtifactIds(store)).toMatchObject({ distinctIdCount: 0, observedNextIdLowerBound: 0n });
+		} finally {
 			fs.rmSync(dir, { recursive: true, force: true });
 		}
 	});

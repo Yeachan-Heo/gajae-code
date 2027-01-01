@@ -80,6 +80,22 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
 			);
 		});
 
+		it("rejects a late receipt in the shared directory after inspecting its names", async () => {
+			const store = openStore();
+			seedTranscript(store);
+			createPayload(store, 1);
+			const receipt = ".gjc-replace-cleanup-1-2.json";
+			const read = store.readRangeExpectedSync.bind(store);
+			vi.spyOn(store, "readRangeExpectedSync").mockImplementationOnce((...args) => {
+				const range = read(...args);
+				writeLeaf(store.dir, receipt);
+				fs.utimesSync(store.dir, 1, 1);
+				return range;
+			});
+			await expect(inspectLegacyArtifactMigration(store, name, "s")).rejects.toThrow("artifact_inventory_changed");
+			expect(fs.lstatSync(path.join(store.dir, receipt)).size).toBe(0);
+		});
+
 		it("rejects same-byte transcript replacement during a multi-batch payload scan", async () => {
 			const store = openStore();
 			const transcript = seedTranscript(store);
@@ -92,7 +108,8 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
 				if (entry && ++scanned === 65) replaceSameBytes(transcript);
 				return entry;
 			});
-			vi.spyOn(fs, "opendirSync").mockReturnValueOnce(directory);
+			const scope = fs.opendirSync(store.dir);
+			vi.spyOn(fs, "opendirSync").mockReturnValueOnce(scope).mockReturnValueOnce(directory);
 			await expect(inspectLegacyArtifactMigration(store, name, "s")).rejects.toThrow(
 				"managed_range_generation_mismatch",
 			);
@@ -117,7 +134,8 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
 				if (entry && ++scanned === 65) controller.abort(new Error("withdrawn during payload scan"));
 				return entry;
 			});
-			vi.spyOn(fs, "opendirSync").mockReturnValueOnce(directory);
+			const scope = fs.opendirSync(store.dir);
+			vi.spyOn(fs, "opendirSync").mockReturnValueOnce(scope).mockReturnValueOnce(directory);
 			await expect(inspectLegacyArtifactMigration(store, name, "s", controller.signal)).rejects.toThrow(
 				"withdrawn during payload scan",
 			);
