@@ -1,13 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
+import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
 	type ArtifactGroupBody,
 	type HostedArtifactAttemptTarget,
 	inspectHostedArtifactAttempt,
+	inspectHostedWriterWork,
 	inspectPrivateArtifactAttempt,
+	openHostedWorkerPublisher,
 	publishHostedArtifactAttempt,
 } from "../src/session/internal/artifact-group-store";
 import {
@@ -96,6 +99,31 @@ async function hostDigest(fixture: Fixture): Promise<string> {
 	return hash.digest("hex");
 }
 
+async function plantCleanupEvidence(directory: string) {
+	const cleanup = path.join(directory, ".gjc-replace-cleanup-unrelated");
+	const remnant = path.join(directory, ".gjc-exact-unlink-placeholder-1-1");
+	await Bun.write(cleanup, "peer", { mode: 0o600 });
+	await Bun.write(remnant, "", { mode: 0o600 });
+	const old = new Date(Date.now() - 60 * 60 * 1000);
+	fs.utimesSync(remnant, old, old);
+	return [cleanup, remnant].map(file => ({
+		file,
+		bytes: fs.readFileSync(file),
+		ino: fs.statSync(file, { bigint: true }).ino,
+	}));
+}
+
+function watchDirectoryScans(roots: readonly string[]) {
+	const open = vi.spyOn(fs, "opendirSync");
+	const list = vi.spyOn(fs, "readdirSync");
+	const reap = vi.spyOn(fsp, "readdir");
+	const scans = () =>
+		[...open.mock.calls, ...list.mock.calls, ...reap.mock.calls]
+			.map(([target]) => path.resolve(String(target)))
+			.filter(target => roots.some(root => target === root || target.startsWith(`${root}${path.sep}`)));
+	return { scans, open, reap };
+}
+
 afterEach(() => {
 	vi.restoreAllMocks();
 	for (const store of stores.splice(0).reverse()) store.close();
@@ -157,6 +185,32 @@ describe.skipIf(process.platform !== "linux")("hosted artifact attempts", () => 
 		});
 	});
 
+	it("does not attach an earlier commit to a work slot even when all counters reach its end", async () => {
+		const fixture = await issuedFixture();
+		const target = attemptTarget(fixture);
+		const writer = openHostedWorkerPublisher(target);
+		try {
+			const first = writer.publish(target.attemptId, slots);
+			expect(first).toMatchObject({ start: 0, count: 2 });
+			expect(() => writer.publish(target.attemptId, slots)).toThrow("already_exists");
+		} finally {
+			writer.close();
+		}
+		// Deliberately violate exclusive custody: an unrelated reservation lands
+		// exactly at the recorded end, but the ticket still describes [0, 2).
+		expect(await reserveHostedArtifactIds(fixture.target, 2)).toBe(2);
+		expect(hostCount(fixture)).toBe(4);
+		expect(counters(fixture)).toEqual([4, 4]);
+		expect(inspectHostedArtifactAttempt(target)).toMatchObject({ status: "committed", transaction: { start: 0 } });
+		expect(inspectHostedWriterWork({ ...fixture.target, generation: target.generation })).toEqual({
+			status: "located",
+			attemptId: target.attemptId,
+			start: 2,
+			count: 2,
+			inspection: { status: "unknown" },
+		});
+	});
+
 	it("reports unknown and refuses writes for a wrong generation or rolled-back counters", async () => {
 		const fixture = await issuedFixture();
 		const wrong = { ...attemptTarget(fixture), generation: crypto.randomUUID() };
@@ -184,6 +238,66 @@ describe.skipIf(process.platform !== "linux")("hosted artifact attempts", () => 
 		await Bun.write(checkpoint, pastHost);
 		expect(await inspectHostedArtifactSession(target)).toBe("verified");
 		expect(inspectHostedArtifactAttempt(committed)).toEqual({ status: "unknown" });
+	});
+
+	it("refuses a stale publisher after a newer reservation advances the host", async () => {
+		const fixture = await issuedFixture();
+		const writer = openHostedWorkerPublisher(fixture.target);
+		try {
+			const first = writer.publish(crypto.randomUUID(), slots);
+			expect(first).toMatchObject({ start: 0, count: 2 });
+			expect(await reserveHostedArtifactIds(fixture.target, 2)).toBe(2);
+			expect(hostCount(fixture)).toBe(4);
+			expect(counters(fixture)).toEqual([4, 4]);
+			const before = await hostDigest(fixture);
+			expect(() => writer.publish(crypto.randomUUID(), slots)).toThrow("artifact_host_changed");
+			expect(await hostDigest(fixture)).toBe(before);
+			expect(inspectHostedWriterWork({ ...fixture.target, generation: fixture.generation })).toEqual({
+				status: "unknown",
+			});
+		} finally {
+			writer.close();
+		}
+	});
+
+	it("reports worker work unknown after a counter rollback and keeps the rollback fenced", async () => {
+		const fixture = await issuedFixture();
+		const checkpoint = path.join(fixture.dirs.host, "artifact-checkpoint");
+		const pastHost = await Bun.file(checkpoint).bytes();
+		const past = [fixture.local, fixture.witness].map(file => fs.readFileSync(file));
+		const writer = openHostedWorkerPublisher(fixture.target);
+		try {
+			const attempt = crypto.randomUUID();
+			const transaction = writer.publish(attempt, slots);
+			expect(transaction).toMatchObject({ start: 0, count: 2 });
+			const target = { ...fixture.target, generation: fixture.generation, attemptId: attempt };
+			expect(inspectHostedWriterWork({ ...fixture.target, generation: fixture.generation })).toMatchObject({
+				status: "located",
+				attemptId: attempt,
+				start: 0,
+				count: 2,
+				inspection: { status: "committed", transaction },
+			});
+			for (const [index, file] of [fixture.local, fixture.witness].entries())
+				fs.writeFileSync(file, past[index] as Buffer);
+			expect(inspectHostedWriterWork({ ...fixture.target, generation: fixture.generation })).toEqual({
+				status: "unknown",
+			});
+			expect(hostCount(fixture)).toBe(2);
+			expect(counters(fixture)).toEqual([0, 0]);
+			await Bun.write(checkpoint, pastHost);
+			expect(await inspectHostedArtifactSession(fixture.target)).toBe("verified");
+			expect(inspectHostedArtifactAttempt(target)).toEqual({ status: "unknown" });
+			expect(inspectHostedWriterWork({ ...fixture.target, generation: fixture.generation })).toEqual({
+				status: "located",
+				attemptId: attempt,
+				start: 0,
+				count: 2,
+				inspection: { status: "unknown" },
+			});
+		} finally {
+			writer.close();
+		}
 	});
 
 	it.serial("does not follow an intervening exchange after publishing the ticket", async () => {
@@ -253,4 +367,101 @@ describe.skipIf(process.platform !== "linux")("hosted artifact attempts", () => 
 			);
 		});
 	}
+
+	it.serial("pins the single worker slot through inspection without listing or repairing the host", async () => {
+		const fixture = await issuedFixture();
+		const target = attemptTarget(fixture);
+		const writer = openHostedWorkerPublisher(target);
+		try {
+			const work = path.join(fixture.dirs.host, "artifact-work");
+			await plantCleanupEvidence(fixture.dirs.host);
+			const { scans } = watchDirectoryScans([fixture.dirs.host]);
+			const transaction = writer.publish(target.attemptId, slots);
+			const view = { ...fixture.target, generation: target.generation };
+			expect(inspectHostedWriterWork(view)).toMatchObject({
+				status: "located",
+				attemptId: target.attemptId,
+				inspection: { status: "committed", transaction },
+			});
+			expect(scans()).toEqual([]);
+			const proto = ManagedSessionDescendantStore.prototype;
+			const read = proto.readRangeExpectedSync;
+			let swapped = false;
+			vi.spyOn(proto, "readRangeExpectedSync").mockImplementation(function (
+				this: ManagedSessionDescendantStore,
+				...args: Parameters<typeof read>
+			) {
+				const result = read.apply(this, args);
+				if (!swapped && args[0] === "0.commit") {
+					fs.copyFileSync(work, `${work}.next`, fs.constants.COPYFILE_EXCL);
+					fs.chmodSync(`${work}.next`, 0o600);
+					fs.renameSync(`${work}.next`, work);
+					swapped = true;
+				}
+				return result;
+			});
+			expect(inspectHostedWriterWork(view)).toEqual({ status: "unknown" });
+			expect(swapped).toBe(true);
+			expect(inspectHostedArtifactAttempt(target).status).toBe("committed");
+		} finally {
+			writer.close();
+		}
+	});
+
+	it.serial("skips JS cleanup scans for hosted reservation exchanges after issuance", async () => {
+		const fixture = await issuedFixture();
+		const roots = [fixture.dirs.host, fixture.dirs.witness, path.dirname(fixture.local)];
+		for (const key of ["host", "parent", "witness", "transcripts"] as const) fixture.target[key].close();
+		const evidence = (await Promise.all(roots.map(plantCleanupEvidence))).flat();
+		const { scans, open, reap } = watchDirectoryScans(roots);
+
+		const reopened: Fixture = {
+			...fixture,
+			target: {
+				host: openStore(fixture.dirs.host),
+				parent: openStore(fixture.dirs.parent),
+				witness: openStore(fixture.dirs.witness),
+				transcripts: openStore(fixture.dirs.transcripts),
+				sessionId: fixture.target.sessionId,
+				name: fixture.target.name,
+			},
+		};
+		const target = attemptTarget(reopened);
+		const transaction = publishHostedArtifactAttempt(target, slots);
+		expect(transaction.generation).toBe(fixture.generation);
+		expect(transaction.start).toBe(0);
+		expect(transaction.count).toBe(2);
+		expect(hostCount(reopened)).toBe(2);
+		expect(counters(reopened)).toEqual([2, 2]);
+		expect(await inspectHostedArtifactSession(reopened.target)).toBe("verified");
+		const committed = inspectHostedArtifactAttempt(target);
+		expect(committed.status).toBe("committed");
+		if (committed.status !== "committed") throw new Error("expected_commit");
+		expect(committed.transaction).toEqual(transaction);
+		expect(await reserveHostedArtifactIds(reopened.target, 2)).toBe(2);
+		expect(hostCount(reopened)).toBe(4);
+		expect(counters(reopened)).toEqual([4, 4]);
+		expect(await inspectHostedArtifactSession(reopened.target)).toBe("verified");
+		expect(inspectHostedArtifactAttempt(target)).toEqual(committed);
+		expect(scans()).toEqual([]);
+		for (const item of evidence) {
+			expect(fs.readFileSync(item.file)).toEqual(item.bytes);
+			expect(fs.statSync(item.file, { bigint: true }).ino).toBe(item.ino);
+		}
+
+		const checkpoint = reopened.target.host.readExpectedBounded("artifact-checkpoint", 128);
+		if (!checkpoint) throw new Error("Missing host checkpoint");
+		expect(() =>
+			reopened.target.host.replaceExpected(
+				"artifact-checkpoint",
+				checkpoint.bytes,
+				checkpoint,
+				"artifact-id-control",
+			),
+		).toThrow("managed_replace_cleanup_receipt_invalid");
+		expect(hostCount(reopened)).toBe(4);
+		expect(counters(reopened)).toEqual([4, 4]);
+		expect(open).toHaveBeenCalledWith(fixture.dirs.host);
+		expect(reap).toHaveBeenCalledWith(fixture.dirs.host);
+	});
 });

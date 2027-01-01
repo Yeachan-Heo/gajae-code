@@ -17,7 +17,11 @@ import {
 } from "./artifact-group-record";
 import {
 	captureHostedArtifactState,
+	captureHostedWorkerSlot,
 	type HostedArtifactTarget,
+	issueHostedWorkerSlot,
+	openHostedWorkerReservations,
+	type PreparedHostedRange,
 	prepareHostedArtifactRange,
 } from "./artifact-host-checkpoint";
 import { readArtifactSessionReceipt, resumeArtifactSession } from "./artifact-issuance-receipt";
@@ -625,17 +629,69 @@ export function publishHostedArtifactAttempt(
 	slots: readonly (ArtifactGroupBody | null)[],
 ): ArtifactGroupIdentity {
 	const target = { ...input };
-	return publishPrivateAttempt(target, slots, target);
+	return publishPrivateAttempt(target, slots, {
+		host: target.host,
+		prepare: count => prepareHostedArtifactRange(target, count),
+	});
+}
+
+/** Single-owner worker channel; any failed publication terminates this lease. */
+export function openHostedWorkerPublisher(input: HostedArtifactTarget) {
+	const target = { ...input };
+	let state = captureHostedArtifactState(target);
+	const generation = state.generation;
+	if (state.nextId !== 0n) throw new Error("artifact_writer_refused");
+	const slot = issueHostedWorkerSlot(target.host, generation);
+	state.check();
+	const reservations = openHostedWorkerReservations(target);
+	let busy = false;
+	const hosted = {
+		host: target.host,
+		prepare: reservations.prepare,
+		claim(attemptId: string, count: number) {
+			state.check();
+			const check = slot.claim(state.nextId, attemptId, count);
+			state.check();
+			return check;
+		},
+	};
+	return {
+		generation,
+		publish(attemptId: string, slots: readonly (ArtifactGroupBody | null)[]) {
+			if (busy) throw new Error("artifact_writer_busy");
+			busy = true;
+			try {
+				state.check();
+				const tx = publishPrivateAttempt({ ...target, generation, attemptId }, slots, hosted);
+				if (tx.generation !== generation || BigInt(tx.start) !== state.nextId)
+					throw new Error("artifact_host_changed");
+				state = captureHostedArtifactState(target);
+				if (state.generation !== generation || state.nextId !== BigInt(tx.start) + BigInt(tx.count))
+					throw new Error("artifact_host_changed");
+				return tx;
+			} catch (error) {
+				reservations.close();
+				throw error;
+			} finally {
+				busy = false;
+			}
+		},
+		close: reservations.close,
+	};
 }
 
 function publishPrivateAttempt(
 	{ parent, witness, sessionId, generation, attemptId }: PrivateAttempt,
 	slots: readonly (ArtifactGroupBody | null)[],
-	hosted?: HostedArtifactTarget,
+	hosted?: {
+		host: ManagedSessionDescendantStore;
+		prepare(count: number): PreparedHostedRange;
+		claim?(attemptId: string, count: number): () => void;
+	},
 ): ArtifactGroupIdentity {
 	const scope = privateAttemptScope(sessionId, generation, attemptId, !!hosted);
 	const prepared = prepareGroup(slots);
-	const range = hosted && prepareHostedArtifactRange(hosted, prepared.manifest.length);
+	const range = hosted?.prepare(prepared.manifest.length);
 	if (range && range.generation !== generation) throw new Error("artifact_issuance_changed");
 	const tickets = hosted ? hosted.host : witness;
 	const issuance = issuanceIdentity(witness);
@@ -647,10 +703,16 @@ function publishPrivateAttempt(
 	const ticket = issueTicket(generation, prepared.manifest);
 	const bytes = encodePrivateTicket(scope, issuance, ticket);
 	const { key, name } = intentAddress(scope);
+	// The worker's only outstanding dispatch must be discoverable even if the
+	// process dies before linking the ticket or exchanging any counter.
+	const checkWork = hosted?.claim?.(attemptId, prepared.manifest.length);
 	const bucket = tickets.openArtifactBucketForPublication(key);
 	try {
 		const proof = { bytes, fingerprint: fingerprint(bucket.publishImmutableArtifact(name, bytes)) };
-		const check = () => verifyPrivateTicket(witness, tickets, bucket, scope, issuance, proof);
+		const check = () => {
+			verifyPrivateTicket(witness, tickets, bucket, scope, issuance, proof);
+			checkWork?.();
+		};
 		check();
 		const reserved = range?.reserve();
 		const verify = () => {
@@ -709,6 +771,44 @@ export function inspectHostedArtifactAttempt(
 	input: HostedArtifactAttemptTarget,
 ): ArtifactGroupInspection | { readonly status: "unknown" } {
 	return inspectHostedArtifactEvidence(input)?.result ?? { status: "unknown" };
+}
+
+type HostedWriterWork =
+	| { readonly status: "unknown" }
+	| {
+			readonly status: "located";
+			readonly attemptId: string;
+			readonly start: number;
+			readonly count: number;
+			readonly inspection: ArtifactGroupInspection | { readonly status: "unknown" };
+	  };
+
+/** Read only the latest worker dispatch, not the history of accepted attempts.
+ * A located request is never authority to retry, remove evidence or resume writing. */
+export function inspectHostedWriterWork(
+	input: HostedArtifactTarget & { readonly generation: string },
+): HostedWriterWork {
+	try {
+		const target = { ...input };
+		const state = captureHostedArtifactState(target);
+		if (state.generation !== target.generation) return { status: "unknown" };
+		const { attemptId, start, count, end, check } = captureHostedWorkerSlot(target.host, state.generation);
+		if (!UUID.test(attemptId) || (state.nextId !== BigInt(start) && state.nextId !== end))
+			return { status: "unknown" };
+		// A duplicate UUID can fail at the ticket while its earlier group is
+		// still committed. Never attribute that result to a different range.
+		let inspection: ArtifactGroupInspection | { readonly status: "unknown" } = { status: "unknown" };
+		if (state.nextId === end) {
+			const result = inspectHostedArtifactAttempt({ ...target, attemptId });
+			if (result.status !== "unknown" && result.transaction.start === start && result.transaction.count === count)
+				inspection = result;
+		}
+		state.check();
+		check();
+		return { status: "located", attemptId, start, count, inspection };
+	} catch {
+		return { status: "unknown" };
+	}
 }
 
 /** Like private evidence, expose only the ticket fingerprint, never its secret. */

@@ -70,12 +70,19 @@ export function initializeArtifactIdControl(
 /** A nonempty directory vetoes issuance. An empty one does not establish freshness. */
 export function assertEmptyControl(store: ManagedSessionDescendantStore): void {
 	store.assertArtifactCounterSupported();
+	checkEmptyArtifactDirectory(store);
+}
+
+/** Read-only veto before the first writable open. Never establishes freshness or ownership. */
+export function checkEmptyArtifactDirectory(store: ManagedSessionDescendantStore): void {
+	store.assertBound();
 	const directory = fs.opendirSync(store.dir);
 	try {
 		if (directory.readSync()) throw new Error("artifact_id_control_not_empty");
 	} finally {
 		directory.closeSync();
 	}
+	store.assertBound();
 }
 
 function readCounter(
