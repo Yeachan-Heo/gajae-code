@@ -255,6 +255,119 @@ describe("read tool multi-range selector", () => {
 		}
 	});
 
+	it("discloses line-cap omissions and carries truncation metadata for local multi-range reads", async () => {
+		const filePath = path.join(tmpDir, "cap-lines.txt");
+		const lines = Array.from({ length: 6000 }, (_, index) => `line ${index + 1}`);
+		await fs.writeFile(filePath, lines.join("\n"));
+		const tool = new ReadTool(createSession(tmpDir));
+
+		for (const raw of [false, true]) {
+			for (const truncation of ["head", "last", "both"] as const) {
+				const result = await tool.execute(`cap-${raw}-${truncation}`, {
+					path: `${filePath}:1-4000,5000-5001${raw ? ":raw" : ""}`,
+					truncation,
+				});
+				const text = textOutput(result);
+				const omitted = /omitted source lines (\d+)-(\d+)/.exec(text);
+				expect(omitted).not.toBeNull();
+				const [, start, end] = omitted!;
+				expect(text).toContain(`${filePath}:${start}-${end} to continue`);
+				if (truncation === "head") {
+					expect(start).toBe("3001");
+					expect(end).toBe("4000");
+					// The local example from issue #9153: lines 3001-4000 must be disclosed.
+					expect(text).not.toContain("line 3001\n");
+				}
+				if (truncation === "last") {
+					expect(start).toBe("1");
+					expect(end).toBe("1000");
+				}
+				expect(text).toContain("line 5000");
+				const meta = result.details?.meta?.truncation;
+				expect(meta).toBeDefined();
+				expect(meta?.direction).toBe(truncation === "both" ? "middle" : truncation === "last" ? "tail" : "head");
+				expect(meta?.truncatedBy).toBe(truncation === "both" ? "middle" : "lines");
+				expect(meta?.totalLines).toBe(4002);
+				expect(meta?.outputLines).toBeLessThan(meta?.totalLines ?? 0);
+			}
+		}
+	});
+
+	it("leaves multi-range blocks of exactly 3000 lines unchanged", async () => {
+		const filePath = path.join(tmpDir, "exact-3000.txt");
+		const lines = Array.from({ length: 3500 }, (_, index) => `line ${index + 1}`);
+		const source = lines.join("\n");
+		await fs.writeFile(filePath, source);
+		const expectedRaw = `${lines.slice(0, 3000).join("\n")}\n\n…\n\n${lines.slice(3199, 3202).join("\n")}`;
+		for (const session of [
+			createSession(tmpDir),
+			createSession(tmpDir, {
+				capabilities: { readTextFile: true },
+				readTextFile: async () => source,
+			}),
+		]) {
+			for (const raw of [false, true]) {
+				const result = await new ReadTool(session).execute(`exact-3000-${raw}`, {
+					path: `${filePath}:1-3000,3200-3202${raw ? ":raw" : ""}`,
+				});
+				const text = textOutput(result);
+				if (raw) expect(text).toBe(expectedRaw);
+				expect(text).not.toContain("capped");
+				expect(result.details?.meta?.truncation).toBeUndefined();
+			}
+		}
+	});
+
+	it("discloses byte-cap omissions across local, ACP, and archive multi-range reads", async () => {
+		const sourceLines = Array.from({ length: 400 }, (_, index) => `wide ${index + 1} ${"x".repeat(600)}`);
+		const source = sourceLines.join("\n");
+		const filePath = path.join(tmpDir, "cap-wide.txt");
+		const archivePath = path.join(tmpDir, "cap-wide.tar.gz");
+		await fs.writeFile(filePath, source);
+		await fs.writeFile(
+			archivePath,
+			await new Bun.Archive({ "docs/cap-wide.txt": source }, { compress: "gzip" }).bytes(),
+		);
+		const routes = [
+			{ name: "local", session: createSession(tmpDir), selector: filePath },
+			{
+				name: "acp",
+				session: createSession(tmpDir, {
+					capabilities: { readTextFile: true },
+					readTextFile: async () => source,
+				}),
+				selector: filePath,
+			},
+			{
+				name: "archive",
+				session: createSession(tmpDir),
+				selector: `${archivePath}:docs/cap-wide.txt`,
+			},
+		] as const;
+
+		for (const route of routes) {
+			const tool = new ReadTool(route.session);
+			for (const raw of [false, true]) {
+				for (const truncation of ["head", "last", "both"] as const) {
+					const result = await tool.execute(`wide-${route.name}-${raw}-${truncation}`, {
+						path: `${route.selector}:1-300,350-352${raw ? ":raw" : ""}`,
+						truncation,
+					});
+					const text = textOutput(result);
+					const omitted = /omitted source lines (\d+)-(\d+)/.exec(text);
+					expect(omitted).not.toBeNull();
+					const [, start, end] = omitted!;
+					expect(text).toContain(`${route.selector}:${start}-${end} to continue`);
+					const meta = result.details?.meta?.truncation;
+					expect(meta).toBeDefined();
+					expect(meta?.totalLines).toBe(303);
+					if (truncation !== "both") expect(meta?.maxBytes).toBe(300 * 512);
+					expect(meta?.truncatedBy).toBe(truncation === "both" ? "middle" : "bytes");
+				}
+			}
+		}
+	});
+
 	it("applies the same directional windows to archive multi-range reads", async () => {
 		const archiveLines = Array.from(
 			{ length: 200 },

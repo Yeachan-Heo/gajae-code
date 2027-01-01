@@ -348,6 +348,130 @@ describe("read raw line ranges", () => {
 		});
 	});
 
+	it("discloses line and byte caps on internal URL multi-range reads across raw and non-raw modes", async () => {
+		const lineSource = numbered(3004).join("\n");
+		const wideSource = Array.from({ length: 400 }, (_, index) => `wide ${index + 1} ${"x".repeat(600)}`).join("\n");
+		const router = InternalUrlRouter.instance();
+		const previousSkillHandler = router.getHandler("skill");
+		router.register({
+			scheme: "skill",
+			immutable: true,
+			resolve: async url => ({
+				url: url.href,
+				content: url.href.includes("cap-lines") ? lineSource : wideSource,
+				contentType: "text/plain",
+			}),
+		});
+		try {
+			const tool = new ReadTool(createSession(tmpDir));
+			for (const cap of [
+				{ url: "skill://cap-lines", ranges: ":1-3001,3003-3004", totalLines: 3003, byteCap: false },
+				{ url: "skill://cap-bytes", ranges: ":1-300,350-352", totalLines: 303, byteCap: true },
+			]) {
+				for (const raw of [false, true]) {
+					for (const truncation of ["head", "last", "both"] as const) {
+						const result = await tool.execute(`internal-cap-${raw}-${truncation}`, {
+							path: `${cap.url}${cap.ranges}${raw ? ":raw" : ""}`,
+							truncation,
+						});
+						const text = textOf(result);
+						const omitted = /omitted source lines (\d+)-(\d+)/.exec(text);
+						expect(omitted).not.toBeNull();
+						const [, start, end] = omitted!;
+						expect(text).toContain(`${cap.url}:${start}-${end} to continue`);
+						if (!cap.byteCap && truncation === "head") {
+							expect(start).toBe("3001");
+							expect(end).toBe("3001");
+						}
+						const meta = result.details?.meta?.truncation;
+						expect(meta).toBeDefined();
+						expect(meta?.totalLines).toBe(cap.totalLines);
+						expect(meta?.truncatedBy).toBe(truncation === "both" ? "middle" : cap.byteCap ? "bytes" : "lines");
+						if (cap.byteCap && truncation !== "both") expect(meta?.maxBytes).toBe(153600);
+					}
+				}
+			}
+		} finally {
+			if (previousSkillHandler) router.register(previousSkillHandler);
+			else router.unregister("skill");
+		}
+	});
+
+	it("discloses line and byte caps on web URL multi-range reads across raw and non-raw modes", async () => {
+		const lineUrl = "https://8.8.8.8/read-raw-range-cap-lines";
+		const byteUrl = "https://8.8.8.8/read-raw-range-cap-bytes";
+		const lineBody = numbered(3004)
+			.map(line => `body ${line}`)
+			.join("\n");
+		const byteBody = Array.from({ length: 400 }, (_, index) => `body wide ${index + 1} ${"x".repeat(600)}`).join(
+			"\n",
+		);
+		const normalizeUrl = (value: string): string => {
+			const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(value) ? value : `https://${value}`;
+			try {
+				return new URL(withScheme).href;
+			} catch {
+				return value;
+			}
+		};
+		const pages = new Map([
+			[normalizeUrl(lineUrl), lineBody],
+			[normalizeUrl(byteUrl), byteBody],
+		]);
+		const pageSpy = vi.spyOn(scrapers, "loadPage").mockImplementation(async requestedUrl => {
+			const content = pages.get(normalizeUrl(requestedUrl));
+			if (content === undefined) {
+				return { ok: false, status: 404, contentType: "text/plain", finalUrl: requestedUrl, content: "" };
+			}
+			return { ok: true, status: 200, contentType: "text/plain", finalUrl: requestedUrl, content };
+		});
+		try {
+			const tool = new ReadTool(createSession(tmpDir));
+			for (const cap of [
+				{ url: lineUrl, ranges: ":1-3001,3003-3004", totalLines: 3003, byteCap: false },
+				{ url: byteUrl, ranges: ":1-300,350-352", totalLines: 303, byteCap: true },
+			]) {
+				for (const raw of [false, true]) {
+					for (const truncation of ["head", "last", "both"] as const) {
+						const result = await tool.execute(`url-cap-${raw}-${truncation}`, {
+							path: `${cap.url}${cap.ranges}${raw ? ":raw" : ""}`,
+							truncation,
+						});
+						const text = textOf(result);
+						const omitted = /omitted source lines (\d+)-(\d+)/.exec(text);
+						expect(omitted).not.toBeNull();
+						const [, start, end] = omitted!;
+						expect(text).toContain(`${normalizeUrl(cap.url)}:${start}-${end} to continue`);
+						if (!cap.byteCap && truncation === "head") {
+							expect(start).toBe("3001");
+							expect(end).toBe("3001");
+							if (raw) expect(text).not.toContain("body line 2995");
+						}
+						const meta = result.details?.meta?.truncation;
+						expect(meta).toBeDefined();
+						expect(meta?.totalLines).toBe(cap.totalLines);
+						expect(meta?.truncatedBy).toBe(truncation === "both" ? "middle" : cap.byteCap ? "bytes" : "lines");
+						if (cap.byteCap && truncation !== "both") expect(meta?.maxBytes).toBe(153600);
+					}
+				}
+			}
+		} finally {
+			pageSpy.mockRestore();
+		}
+	});
+
+	it("keeps a partial preview for a one-line bounded raw read with truncation both", async () => {
+		const file = path.join(tmpDir, "one-line-both.txt");
+		await fsp.writeFile(file, "G".repeat(3 * 1024 * 1024));
+		const result = await new ReadTool(createSession(tmpDir)).execute("one-line-both", {
+			path: `${file}:1-1:raw`,
+			truncation: "both",
+		});
+		const text = textOf(result);
+		expect(text).toContain("G");
+		expect(result.details?.displayContent?.text ?? "").toContain("G");
+	});
+
 	it("redacts secrets before excerpting bounded raw output", async () => {
 		const root = await fsp.mkdtemp(path.join(os.tmpdir(), "read-raw-secret-"));
 		const cwd = path.join(root, "project");
