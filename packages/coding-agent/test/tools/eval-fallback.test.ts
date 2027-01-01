@@ -7,6 +7,7 @@ import type { AgentToolContext } from "@gajae-code/agent-core";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import * as evalIndex from "@gajae-code/coding-agent/eval";
 import * as pyKernel from "@gajae-code/coding-agent/eval/py/kernel";
+import { createReadonlySessionManager, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
 import { EvalTool } from "@gajae-code/coding-agent/tools/eval";
 import { wrapToolWithMetaNotice } from "@gajae-code/coding-agent/tools/output-meta";
@@ -220,13 +221,14 @@ describe("EvalTool language dispatch", () => {
 describe("EvalTool path-only artifact saves", () => {
 	function artifactSession(
 		allocateOutputArtifact: (toolType: string) => Promise<{ id?: string; path?: string }>,
+		settings = Settings.isolated(),
 	): ToolSession {
 		return {
 			cwd: "/tmp/eval-test",
 			hasUI: false,
 			getSessionFile: () => null,
 			getSessionSpawns: () => null,
-			settings: Settings.isolated(),
+			settings,
 			allocateOutputArtifact,
 		} as ToolSession;
 	}
@@ -239,11 +241,18 @@ describe("EvalTool path-only artifact saves", () => {
 		});
 	}
 
-	function wrappedEval(session: ToolSession) {
+	function wrappedEval(session: ToolSession, context?: AgentToolContext) {
 		const tool = wrapToolWithMetaNotice(new EvalTool(session));
-		return tool.execute("eval-artifact", { cells: [{ language: "js", code: "run()" }] }, undefined, undefined, {
-			settings: session.settings,
-		} as AgentToolContext);
+		return tool.execute(
+			"eval-artifact",
+			{ cells: [{ language: "js", code: "run()" }] },
+			undefined,
+			undefined,
+			context ??
+				({
+					settings: session.settings,
+				} as AgentToolContext),
+		);
 	}
 
 	function textOf(result: { content: Array<{ type: string; text?: string }> }): string {
@@ -355,6 +364,49 @@ describe("EvalTool path-only artifact saves", () => {
 		} finally {
 			stalled.resolve();
 			await run.catch(() => undefined);
+		}
+	});
+
+	it("does not retry a stalled path-only eval reservation through wrapper spill", async () => {
+		for (const overrides of [
+			{ "tools.artifactSpillThreshold": 10 },
+			{ "tools.artifactSpillThreshold": 10, "tools.maxInlineResultBytes": 0 },
+		]) {
+			const settings = Settings.isolated(overrides);
+			const manager = SessionManager.inMemory();
+			const saved: Array<{ content: string; toolType: string }> = [];
+			vi.spyOn(manager, "captureArtifactPublication").mockImplementation(() => async (content, toolType) => {
+				saved.push({ content, toolType });
+				return `wrapper-${saved.length}`;
+			});
+			const stalled = Promise.withResolvers<{ id?: string; path?: string }>();
+			const allocateOutputArtifact = vi.fn(() => stalled.promise);
+			vi.spyOn(evalIndex.jsBackend, "execute").mockResolvedValue({
+				...mockResult,
+				output: "w".repeat(11 * 1024),
+			});
+			const session = artifactSession(allocateOutputArtifact, settings);
+			const context = {
+				settings,
+				sessionManager: createReadonlySessionManager(manager),
+			} as AgentToolContext;
+			const run = wrappedEval(session, context);
+			try {
+				const result = await withTimeout(run, 3_000, "eval wrapper spill reservation blocked");
+				const text = textOf(result);
+				expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+				expect(saved).toHaveLength(0);
+				expect(text).toContain(
+					"Artifact storage failed: save timed out after 1000ms; no artifact reference is available",
+				);
+				expect(text).not.toContain("artifact://");
+				expect(result.details?.meta?.truncation?.artifactFailureDiagnostic).toBe(
+					"save timed out after 1000ms; no artifact reference is available",
+				);
+			} finally {
+				stalled.resolve();
+				await run.catch(() => undefined);
+			}
 		}
 	});
 

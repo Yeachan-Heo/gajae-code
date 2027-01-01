@@ -26,6 +26,7 @@ import { captureToolArtifactOwner } from "./artifact-owner";
 import { publishExplicitArtifactText } from "./fetch";
 import {
 	formatStyledTruncationWarning,
+	resolveArtifactSpillThreshold,
 	resolveOutputMaxColumns,
 	resolveOutputSinkHeadBytes,
 	stripOutputNotice,
@@ -331,6 +332,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const maxInlineResultBytes = Math.floor(
 			(settings.get("tools.maxInlineResultBytes") ?? getDefault("tools.maxInlineResultBytes")) * 1024,
 		);
+		const artifactSpillThreshold = resolveArtifactSpillThreshold(settings);
 		let outputDumped = false;
 		const finalizeOutput = async (): Promise<OutputSummary | undefined> => {
 			if (outputDumped || !outputSink) return outputSummary;
@@ -353,11 +355,14 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			const missingLines = Math.max(0, rawSummary.totalLines - rawSummary.outputLines);
 			const missingBytes = Math.max(0, rawSummary.totalBytes - rawSummary.outputBytes);
 			const finalOutputBytes = Buffer.byteLength(outputText, "utf-8");
+			const wrapperMaySave =
+				(artifactSpillThreshold > 0 && finalOutputBytes > artifactSpillThreshold) ||
+				(maxInlineResultBytes > 0 && finalOutputBytes > maxInlineResultBytes);
 			const failureDiagnostic =
 				reservationFailure &&
 				!rawSummary.artifactId &&
 				!rawSummary.artifactFailureDiagnostic &&
-				(rawSummary.truncated || (maxInlineResultBytes > 0 && finalOutputBytes > maxInlineResultBytes))
+				(rawSummary.truncated || wrapperMaySave)
 					? reservationFailure
 					: rawSummary.artifactFailureDiagnostic;
 			return {

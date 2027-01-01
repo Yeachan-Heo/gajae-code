@@ -2625,10 +2625,25 @@ function buildTextResult(
 	return builder.done();
 }
 
-function formatArtifactOmissionDetail(fullText: string): string {
-	const lines = fullText.length > 0 ? fullText.split("\n").length : 0;
-	const bytes = Buffer.byteLength(fullText, "utf-8");
-	return `Full failed-job logs omitted from inline output: ${lines} lines (${formatBytes(bytes)}).`;
+function formatArtifactOmissionDetail(failedJobLogs: GhFailedJobLog[]): string | undefined {
+	let omittedLines = 0;
+	let omittedBytes = 0;
+	let omittedJobs = 0;
+	for (const entry of failedJobLogs) {
+		if (!entry.available || !entry.full || !entry.tail) continue;
+		const fullLines = entry.full.split("\n");
+		const tailLines = entry.tail.split("\n");
+		const lineDelta = Math.max(0, fullLines.length - tailLines.length);
+		const byteDelta = Math.max(0, Buffer.byteLength(entry.full, "utf-8") - Buffer.byteLength(entry.tail, "utf-8"));
+		if (lineDelta === 0 && byteDelta === 0) continue;
+		omittedLines += lineDelta;
+		omittedBytes += byteDelta;
+		omittedJobs += 1;
+	}
+	if (omittedJobs === 0) return undefined;
+	const lineLabel = `${omittedLines.toLocaleString()} line${omittedLines === 1 ? "" : "s"}`;
+	const jobLabel = `${omittedJobs} job${omittedJobs === 1 ? "" : "s"}`;
+	return `Full failed-job logs omitted from inline output: ${lineLabel} (${formatBytes(omittedBytes)}) across ${jobLabel}.`;
 }
 
 export class GithubTool implements AgentTool<typeof githubSchema, GhToolDetails> {
@@ -3777,7 +3792,7 @@ async function executeRunWatch(
 						artifactId: saved.artifactId,
 						artifactLabel: "Full failed-job logs",
 						artifactFailure: saved.failure,
-						artifactFailureDetail: saved.failure ? formatArtifactOmissionDetail(fullResult) : undefined,
+						artifactFailureDetail: saved.failure ? formatArtifactOmissionDetail(failedJobLogs) : undefined,
 					},
 				);
 			}
@@ -3870,7 +3885,7 @@ async function executeRunWatch(
 					artifactId: saved.artifactId,
 					artifactLabel: "Full failed-job logs",
 					artifactFailure: saved.failure,
-					artifactFailureDetail: saved.failure ? formatArtifactOmissionDetail(fullResult) : undefined,
+					artifactFailureDetail: saved.failure ? formatArtifactOmissionDetail(failedJobLogs) : undefined,
 				},
 			);
 		}

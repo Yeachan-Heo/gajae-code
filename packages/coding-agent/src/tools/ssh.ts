@@ -36,6 +36,7 @@ import {
 	formatArtifactReference,
 	formatStyledTruncationWarning,
 	type OutputMeta,
+	resolveArtifactSpillThreshold,
 	stripOutputNotice,
 } from "./output-meta";
 import { ToolError } from "./tool-errors";
@@ -558,11 +559,15 @@ export class SshTool implements AgentTool<typeof sshSchema, SSHToolDetails> {
 		let ownerCurrent = ownerIsCurrent();
 		let storedArtifactId = ownerCurrent ? result.artifactId : undefined;
 		let storedFailure: string | undefined;
+		const spillThreshold = resolveArtifactSpillThreshold(outputSettings);
+		const wrapperMaySpill =
+			spillThreshold > 0 && Buffer.byteLength(wrapUntrustedContent(remote), "utf-8") > spillThreshold;
 		const needsArtifactSave =
 			remote &&
 			!storedArtifactId &&
 			ownerCurrent &&
-			(exceedsInlineCap(remote, outputSettings) || (reservationFailure !== undefined && result.truncated));
+			(exceedsInlineCap(remote, outputSettings) ||
+				(reservationFailure !== undefined && (result.truncated || wrapperMaySpill)));
 		if (needsArtifactSave) {
 			if (reservationFailure) {
 				storedFailure = reservationFailure;

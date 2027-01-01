@@ -799,6 +799,50 @@ describe("ssh remote output trust boundary", () => {
 		expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
 	});
 
+	it("does not retry a failed path-only SSH reservation through wrapper spill", async () => {
+		const remote = exactWrappedRemote(11 * 1024);
+		for (const overrides of [
+			{ "tools.artifactHeadBytes": 0, "tools.artifactSpillThreshold": 10 },
+			{ "tools.artifactHeadBytes": 0, "tools.artifactSpillThreshold": 10, "tools.maxInlineResultBytes": 0 },
+		]) {
+			const settings = Settings.isolated(overrides);
+			const manager = SessionManager.inMemory();
+			const saved: Array<{ content: string; toolType: string }> = [];
+			vi.spyOn(manager, "captureArtifactPublication").mockImplementation(() => async (content, toolType) => {
+				saved.push({ content, toolType });
+				return `wrapper-${saved.length}`;
+			});
+			const allocateOutputArtifact = vi.fn(async () => {
+				throw new Error("/private/session artifact://bogus");
+			});
+			const session = {
+				settings,
+				allocateOutputArtifact,
+			} as unknown as ToolSession;
+			let runs = 0;
+			ensureHostInfoImpl = async () => linuxHostInfo();
+			executeSSHImpl = async () => {
+				runs += 1;
+				return sshResult(remote, 0);
+			};
+			const wrapped = wrapToolWithMetaNotice(tool(session));
+			const result = await settle(
+				wrapped.execute("ssh-wrapper-spill", { host: "box", command: "cat", timeout: 1 }, undefined, undefined, {
+					settings,
+					sessionManager: createReadonlySessionManager(manager),
+				} as AgentToolContext),
+			);
+			const text = textOf(result);
+			expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+			expect(runs).toBe(1);
+			expect(saved).toHaveLength(0);
+			expect(text).toContain("SSH output artifact storage failed: no artifact reference is available");
+			expect(text).not.toContain("artifact://");
+			expect(text).not.toContain("/private/session");
+			expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
+		}
+	});
+
 	it("does not link a path reservation that finishes late after the session was switched", async () => {
 		const remote = overlongRemote("HEADMARKER", "TAILMARKER");
 		let ownerToken = Symbol("ssh-reserve-owner-a");

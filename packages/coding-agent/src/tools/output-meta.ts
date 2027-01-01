@@ -1310,7 +1310,7 @@ function getSpillConfig(s: Settings | undefined) {
 		| "tools.readArtifactSpillThreshold";
 	const get = <P extends Path>(path: P) => s?.get(path) ?? getDefault(path);
 	return {
-		threshold: Math.floor(get("tools.artifactSpillThreshold") * 1024),
+		threshold: resolveArtifactSpillThreshold(s),
 		readThreshold: Math.floor(get("tools.readArtifactSpillThreshold") * 1024),
 		tailBytes: Math.floor(get("tools.artifactTailBytes") * 1024),
 		tailLines: get("tools.artifactTailLines"),
@@ -1326,6 +1326,11 @@ function getSpillConfig(s: Settings | undefined) {
  */
 export function resolveOutputSinkHeadBytes(s: Settings | undefined): number {
 	return getSpillConfig(s).headBytes;
+}
+
+/** Resolve the wrapper's threshold-based artifact spill size from settings. */
+export function resolveArtifactSpillThreshold(s: Settings | undefined): number {
+	return Math.floor((s?.get("tools.artifactSpillThreshold") ?? getDefault("tools.artifactSpillThreshold")) * 1024);
 }
 
 /**
