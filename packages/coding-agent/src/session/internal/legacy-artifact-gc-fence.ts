@@ -74,7 +74,14 @@ const namespaceNames = new Set([
 	"+0.shards",
 	"artifact-checkpoint",
 	"artifact-binding",
+	"artifact-work",
 ]);
+
+/** Denial evidence for legacy GC and migration, never proof of a valid namespace. */
+export function isArtifactNamespaceMarker(name: string): boolean {
+	return namespaceNames.has(name);
+}
+
 export function isArtifactSweepResidue(name: string): boolean {
 	return (
 		name.startsWith(".gjc-artifact-sweep-") ||
@@ -421,7 +428,7 @@ export class LegacyArtifactGcFence {
 	}
 
 	observe(name: string): void {
-		if (namespaceNames.has(name)) this.#reason = "artifact_namespace_present";
+		if (isArtifactNamespaceMarker(name)) this.#reason = "artifact_namespace_present";
 		if (isArtifactSweepResidue(name)) this.#reason ??= "artifact_quarantine_retained";
 	}
 

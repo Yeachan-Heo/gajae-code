@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as timers from "node:timers/promises";
 import { canonicalDeviceId, canonicalFileId } from "../../sdk/session-readonly/inspection";
 import { observedArtifactId } from "../artifact-filename";
+import { isArtifactNamespaceMarker } from "./legacy-artifact-gc-fence";
 import { type ManagedSessionDescendantStore, managedStoragePlatform } from "./managed-session-storage";
 
 const BATCH_SIZE = 64;
@@ -102,6 +103,7 @@ export async function inventoryArtifactIds(
 	let claimCount = 0;
 	let payloadCount = 0;
 	const recheck = await scanLegacyDirectory(store, signal, name => {
+		if (isArtifactNamespaceMarker(name)) throw new Error("artifact_namespace_present");
 		const claim = name.startsWith(".artifact-id-");
 		const id = observedArtifactId(name);
 		if (id < 0) {

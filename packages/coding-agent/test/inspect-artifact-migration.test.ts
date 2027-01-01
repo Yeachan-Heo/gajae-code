@@ -64,6 +64,19 @@ it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 			});
 			expect(report.text()).not.toContain("private");
 			expect(await fs.readdir(recovery)).toEqual([]);
+			for (const marker of ["artifact-checkpoint", "artifact-work"]) {
+				const checkpoint = path.join(payload, marker);
+				await fs.symlink("absent-host-record", checkpoint);
+				const fenced = await inspect();
+				expect(fenced.exitCode).toBe(1);
+				expect(fenced.text()).toBe("");
+				expect(fenced.stderr.toString()).toBe(
+					"Artifact preflight refused: session or artifact evidence could not be verified.\n",
+				);
+				expect(await fs.readlink(checkpoint)).toBe("absent-host-record");
+				expect(await fs.readdir(recovery)).toEqual([]);
+				await fs.unlink(checkpoint);
+			}
 			await fs.copyFile(transcript, path.join(scope.directoryPath, "other.jsonl"));
 			const ambiguous = await inspect();
 			expect(ambiguous.exitCode).toBe(1);

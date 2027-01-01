@@ -11,9 +11,11 @@ import { ProviderSetupControls } from "../../src/sdk/provider-setup-controls";
 import { AgentSession } from "../../src/session/agent-session";
 import { AuthStorage } from "../../src/session/auth-storage";
 import { SessionManager } from "../../src/session/session-manager";
+import { widenLoopbackDiscoveryTimeouts } from "./loopback-discovery-timeout";
 
 const [scratch, customBaseUrl, vllmBaseUrl] = process.argv.slice(2);
 if (!scratch || !customBaseUrl || !vllmBaseUrl) throw new Error("probe needs a scratch dir and two base URLs");
+widenLoopbackDiscoveryTimeouts();
 await fs.mkdir(scratch, { recursive: true });
 const auth = await AuthStorage.create(path.join(scratch, "auth.db"), { configValueResolver: resolveConfigValue });
 const registry = new ModelRegistry(auth, path.join(scratch, "models.yml"), Settings.isolated());
