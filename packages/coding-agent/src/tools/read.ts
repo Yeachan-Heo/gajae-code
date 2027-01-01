@@ -1879,6 +1879,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					budgetLines,
 					budgetBytes,
 				);
+		let oversizedHeadFallback = false;
 		if (
 			!receipt &&
 			!ignoreResultLimits &&
@@ -1895,18 +1896,28 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				: truncateHeadBytes(targetLine, budgetBytes);
 			if (snippet.text.length > 0) {
 				const totalBytes = Buffer.byteLength(rangeText, "utf-8");
-				const partialSegment: ReadSegment = {
-					kind: "partial-line",
-					content: snippet.text,
-					lines: 1,
-					bytes: snippet.bytes,
-					origin: { startLine: lineIndex + 1, endLine: lineIndex + 1 },
-					sourceLineBytes: targetLineBytes,
-					lastLinePartial: true,
-				};
+				const segment: ReadSegment = useTail
+					? {
+							kind: "partial-line",
+							content: snippet.text,
+							lines: 1,
+							bytes: snippet.bytes,
+							origin: { startLine: lineIndex + 1, endLine: lineIndex + 1 },
+							sourceLineBytes: targetLineBytes,
+							lastLinePartial: true,
+						}
+					: {
+							kind: "lines",
+							content: snippet.text,
+							lines: 1,
+							bytes: snippet.bytes,
+							origin: { startLine: lineIndex + 1, endLine: lineIndex + 1 },
+							lastLinePartial: false,
+						};
+				oversizedHeadFallback = !useTail;
 				const fallback: ReadWindow = {
 					kind: useTail ? "tail-only" : "head-only",
-					...(useTail ? { tail: partialSegment } : { head: partialSegment }),
+					...(useTail ? { tail: segment } : { head: segment }),
 					overlap: "disjoint",
 					elidedLines: Math.max(0, rangeLines.length - 1),
 					elidedBytes: Math.max(0, totalBytes - snippet.bytes),
@@ -1955,7 +1966,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		let outputText = renderedWindow;
 		let truncationResult: TruncationResult | undefined;
 		if (window.kind !== "full" && (!receipt || direction !== "head")) {
-			const windowResult = makeWindowResult(metadataWindow, selectedContent);
+			const baseWindowResult = makeWindowResult(metadataWindow, selectedContent);
+			const windowResult = oversizedHeadFallback
+				? { ...baseWindowResult, firstLineExceedsLimit: true }
+				: baseWindowResult;
 			const baseTruncation =
 				!receipt && direction === "head"
 					? {
@@ -2186,7 +2200,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					: truncateHeadBytes(targetLine, blockMaxBytes);
 				const text =
 					snippet.text.length > 0
-						? formatTextWithMode(snippet.text, lineNumber, shouldAddLineNumbers)
+						? formatTextWithMode(snippet.text, lineNumber, false)
 						: `[Line ${lineNumber} is ${formatBytes(targetBytes)}, exceeds ${formatBytes(blockMaxBytes)} limit. Unable to display a valid UTF-8 snippet.]`;
 				const partialLine =
 					useTail && snippet.text.length > 0
@@ -2296,6 +2310,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 	): Promise<{
 		outputText: string;
 		contentLineCount: number;
+		hasPartialSegment: boolean;
 		columnTruncated: number;
 		truncation?: TruncationResult;
 		bridgeResult?: AgentToolResult<ReadToolDetails>;
@@ -2319,7 +2334,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					const firstText = bridgeResult.content.find((c): c is TextContent => c.type === "text");
 					if (firstText) firstText.text = `${notice}\n${firstText.text}`;
 				}
-				return { outputText: "", contentLineCount: 0, columnTruncated: 0, bridgeResult };
+				return { outputText: "", contentLineCount: 0, hasPartialSegment: false, columnTruncated: 0, bridgeResult };
 			} catch (error) {
 				if (isClientAuthorityDenial(error)) throw error;
 				logger.warn("ACP fs readTextFile failed; falling back to disk", { path: absolutePath, error });
@@ -2343,7 +2358,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				const notice = `[Path '${suffixResolution.from}' not found; resolved to '${suffixResolution.to}' via suffix match]`;
 				firstText.text = `${notice}\n${firstText.text}`;
 			}
-			return { outputText: "", contentLineCount: 0, columnTruncated: 0, bridgeResult: result };
+			return { outputText: "", contentLineCount: 0, hasPartialSegment: false, columnTruncated: 0, bridgeResult: result };
 		}
 
 		const shouldAddLineNumbers = rawSelector ? false : displayMode.lineNumbers;
@@ -2353,6 +2368,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		const notices: string[] = [];
 		let columnTruncated = 0;
 		let contentLineCount = 0;
+		let hasPartialSegment = false;
 		let firstTruncation: TruncationResult | undefined;
 
 		for (const range of ranges) {
@@ -2400,9 +2416,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			const snippet = streamResult.firstLinePreview ?? { text: "", bytes: 0 };
 			let blockOutput = formatTextWithMode(blockText, range.startLine, shouldAddLineNumbers);
 			if (firstLineExceedsLimit) {
+				hasPartialSegment ||= snippet.text.length > 0;
 				blockOutput =
 					snippet.text.length > 0
-						? formatTextWithMode(snippet.text, range.startLine, shouldAddLineNumbers)
+						? formatTextWithMode(snippet.text, range.startLine, false)
 						: `[Line ${range.startLine} is ${formatBytes(streamResult.firstLineByteLength ?? 0)}, exceeds ${formatBytes(maxBytesForRead)} limit. Unable to display a valid UTF-8 snippet.]`;
 			}
 			const blockTruncated =
@@ -2445,7 +2462,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		if (notices.length > 0) {
 			outputText = outputText ? `${outputText}\n${notices.join("\n")}` : notices.join("\n");
 		}
-		return { outputText, contentLineCount, columnTruncated, truncation: firstTruncation };
+		return { outputText, contentLineCount, hasPartialSegment, columnTruncated, truncation: firstTruncation };
 	}
 
 	async #readArchiveDirectory(
@@ -3696,7 +3713,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					content = [{ type: "text", text: multiResult.outputText }];
 					sourcePath = absolutePath;
 					details = {
-						spillEligible: multiResult.contentLineCount > 0,
+						spillEligible: multiResult.contentLineCount > 0 && !multiResult.hasPartialSegment,
 						...(multiResult.truncation ? { truncation: multiResult.truncation } : {}),
 					};
 					if (multiResult.columnTruncated > 0) {
@@ -3847,18 +3864,20 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						}
 						if (rawSelector && window.kind !== "full") {
 							const partialTail = partialTailOf(window);
-							outputText += `\n\n${formatRawReadCapNotice(
+							const rawCapNotice = formatRawReadCapNotice(
 								maxBytesForRead,
 								boundedRawRange ? streamResult.windowBytesTotal : fileSize,
 								windowRetentionDirection(window.kind, localDirection),
-								partialTail
+								partialTail && boundedRawRange
 									? {
 											line: partialTail.origin.startLine,
 											bytes: partialTail.bytes,
 											sourceBytes: partialTail.sourceLineBytes,
 									  }
 									: undefined,
-							)}`;
+							);
+							outputText += `\n\n${rawCapNotice}`;
+							bodyFooter = bodyFooter ? `${bodyFooter}\n\n${rawCapNotice}` : rawCapNotice;
 						}
 						if (
 							!isBareReceipt &&
@@ -4026,11 +4045,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 							outputText += `\n\n${formatReceiptFooter(localReadPath, collectedLines.length, totalFileLines, collectedBytes)}`;
 						}
 						if (rawSelector && truncation.truncated) {
-							outputText += `\n\n${formatRawReadCapNotice(
+							const rawCapNotice = formatRawReadCapNotice(
 								maxBytesForRead,
 								boundedRawRange ? streamResult.windowBytesTotal : fileSize,
 								localDirection,
-							)}`;
+							);
+							outputText += `\n\n${rawCapNotice}`;
+							rememberBodyTruncationFooter(details, rawCapNotice);
 						}
 
 						if (capturedDisplayContent) {

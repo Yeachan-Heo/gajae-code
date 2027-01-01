@@ -1369,6 +1369,14 @@ function inlineExcerpt(
 
 	const outputLines = truncated.outputLines ?? truncated.totalLines;
 	const outputBytes = truncated.outputBytes ?? truncated.totalBytes;
+	const retainedSourceContent = hasOuterUntrustedFence(truncated.content)
+		? truncated.content.slice(
+				UNTRUSTED_FENCE_OPEN.length,
+				truncated.content.length - UNTRUSTED_FENCE_CLOSE.length,
+			)
+		: truncated.content;
+	const retainedSourceLines = retainedSourceContent.length === 0 ? 0 : retainedSourceContent.split("\n").length;
+	const retainedSourceBytes = Buffer.byteLength(retainedSourceContent, "utf-8");
 
 	// If a prior truncation exists from spillLargeResultToArtifact (not from tool-owned window
 	// metadata like read with explicit ranges), preserve its totals instead of using the
@@ -1397,8 +1405,9 @@ function inlineExcerpt(
 	const realTotalBytes = priorTruncation?.totalBytes ?? truncated.totalBytes;
 	const tailShownRange =
 		priorEnd !== undefined
-			? { start: Math.max(priorStart ?? 1, priorEnd - outputLines + 1), end: priorEnd }
-			: { start: realTotalLines - outputLines + 1, end: realTotalLines };
+			? { start: Math.max(priorStart ?? 1, priorEnd - retainedSourceLines + 1), end: priorEnd }
+			: { start: realTotalLines - retainedSourceLines + 1, end: realTotalLines };
+	const priorPartialLine = priorTruncation?.partialLine;
 	const elidedLines = Math.max(0, realTotalLines - outputLines);
 	const elidedBytes = Math.max(0, realTotalBytes - outputBytes);
 
@@ -1442,7 +1451,15 @@ function inlineExcerpt(
 					outputBytes,
 					maxBytes: maxInlineBytes,
 					...rangeBaseProp,
-					shownRange: tailShownRange,
+					...(priorPartialLine
+						? {
+								partialLine: {
+									line: priorPartialLine.line,
+									bytes: Math.min(priorPartialLine.bytes, retainedSourceBytes),
+									sourceBytes: priorPartialLine.sourceBytes,
+								},
+							}
+						: { shownRange: tailShownRange }),
 					artifactId,
 					...nextOffsetProp,
 					...artifactFailureNoticeOwnerProp,

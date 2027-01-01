@@ -262,6 +262,20 @@ describe("read raw line ranges", () => {
 		expect(localText).toContain("line 3");
 		expect(localText).toContain("[Raw read capped at");
 		expect(local.details?.truncation?.firstLineExceedsLimit).toBe(true);
+		expect(local.details?.spillEligible).toBe(false);
+		const firstContentLine = (value: string): string => value.split("\n").find(line => line.length > 0) ?? "";
+		const diskNonRaw = await tool.execute("huge-first-multi-nonraw", { path: `${file}:1-1,3-3` });
+		expect(firstContentLine(textOf(diskNonRaw)).startsWith("h".repeat(100))).toBe(true);
+		expect(diskNonRaw.details?.spillEligible).toBe(false);
+		const acpNonRawSession = createSession(tmpDir);
+		acpNonRawSession.getClientBridge = () => ({
+			capabilities: { readTextFile: true },
+			readTextFile: async () => `${huge}\nline 2\nline 3\n`,
+		});
+		const acpNonRaw = await new ReadTool(acpNonRawSession).execute("huge-first-multi-acp-nonraw", {
+			path: `${file}:1-1,3-3`,
+		});
+		expect(firstContentLine(textOf(acpNonRaw)).startsWith("h".repeat(100))).toBe(true);
 
 		const pdf = path.join(tmpDir, "huge-first.pdf");
 		await fsp.writeFile(pdf, "placeholder");
@@ -321,7 +335,7 @@ describe("read raw line ranges", () => {
 			const archive = path.join(tmpDir, "huge-line.tar.gz");
 			await Bun.write(
 				archive,
-				await new Bun.Archive({ "docs/huge.txt": `line 1\n${huge}\nline 3` }, { compress: "gzip" }).bytes(),
+				await new Bun.Archive({ "docs/huge.txt": `line 1\n${huge}\nline 3\nline 4` }, { compress: "gzip" }).bytes(),
 			);
 			const wrapped = wrapToolWithMetaNotice(new ReadTool(createSession(tmpDir)));
 			const archiveHuge = await wrapped.execute("archive-huge-single-raw", {
@@ -338,6 +352,10 @@ describe("read raw line ranges", () => {
 			expect(textOf(archiveLast)).toContain("Showing last");
 			expect(archiveLast.details?.truncation?.lastLinePartial).toBe(true);
 			expect(archiveLast.details?.meta?.truncation?.partialLine?.line).toBe(2);
+			const archiveNonRaw = await wrapped.execute("archive-huge-nonraw-multi", {
+				path: `${archive}:docs/huge.txt:2-2,4-4`,
+			});
+			expect(firstContentLine(textOf(archiveNonRaw)).startsWith("h".repeat(100))).toBe(true);
 		} finally {
 			convertFileSpy.mockRestore();
 			convertBufferSpy.mockRestore();
@@ -359,6 +377,8 @@ describe("read raw line ranges", () => {
 		});
 		expect(textOf(bridge).length).toBeGreaterThan(1000);
 		expect(bridge.details?.truncation?.truncated).toBe(true);
+		expect(bridge.details?.truncation?.firstLineExceedsLimit).toBe(true);
+		expect(bridge.details?.truncation?.lastLinePartial).toBe(false);
 		expect(formatOutputNotice(bridge.details?.meta)).toContain("2.0MB limit");
 
 		const pdf = path.join(tmpDir, "huge-single.pdf");
@@ -376,11 +396,22 @@ describe("read raw line ranges", () => {
 			});
 			expect(textOf(document).length).toBeGreaterThan(1000);
 			expect(document.details?.truncation?.truncated).toBe(true);
+			expect(document.details?.truncation?.firstLineExceedsLimit).toBe(true);
+			expect(document.details?.truncation?.lastLinePartial).toBe(false);
 			expect(formatOutputNotice(document.details?.meta)).toContain("2.0MB limit");
 		} finally {
 			convertFileSpy.mockRestore();
 			convertBufferSpy.mockRestore();
 		}
+
+		await fsp.writeFile(file, `small\nsmall two\n${hugeLine}`);
+		const openEnded = await new ReadTool(createSession(tmpDir)).execute("huge-single-open-ended", {
+			path: `${file}:3:raw`,
+			truncation: "last",
+		});
+		expect(textOf(openEnded)).toContain("Raw read capped at");
+		expect(textOf(openEnded)).not.toContain("partial line");
+		expect(openEnded.details?.meta?.truncation?.partialLine?.line).toBe(2);
 	});
 
 	it("notes partial raw lines in capped multi-range reads", async () => {
@@ -846,12 +877,9 @@ describe("read raw line ranges", () => {
 			expect(tailMeta?.rangeBase).toBe("window");
 			expect(tailMeta?.outputLines).toBeLessThan(originalTailMeta?.outputLines ?? Infinity);
 			expect(tailMeta?.shownRange?.end).toBe(originalTailMeta?.shownRange?.end);
-			expect(tailMeta?.shownRange?.start).toBe(
-				Math.max(
-					originalTailMeta?.shownRange?.start ?? 1,
-					(originalTailMeta?.shownRange?.end ?? 0) - (tailMeta?.outputLines ?? 0) + 1,
-				),
-			);
+			const firstWideLine = /wide-(\d{3}) /.exec(textOf(tailCapped));
+			expect(firstWideLine).not.toBeNull();
+			expect(Number(firstWideLine?.[1]) + 6).toBe(tailMeta?.shownRange?.start ?? Number.NaN);
 			expect(textOf(tailCapped)).toContain(
 				`Showing lines ${tailMeta?.shownRange?.start}-${tailMeta?.shownRange?.end}`,
 			);
