@@ -33513,6 +33513,13 @@ export class AgentSession {
 			if (fallback?.defaultSelector !== undefined)
 				this.#applyOverride("default", "modelRoles", fallback.defaultSelector);
 			this.#applyOverrides("task.agentModelOverrides", fallback?.agentModelOverrides ?? {});
+			// When a switched session retains the live profile layer, bindings that only
+			// the newer preset installed must not outlive the saved snapshot. Mask them
+			// in this session without mutating shared Settings.
+			for (const role of this.#activeProfileInstalledAgentOverrides.keys()) {
+				if (!Object.hasOwn(fallback?.agentModelOverrides ?? {}, role))
+					this.#applyOverride(role, "task.agentModelOverrides", null);
+			}
 			const warning = `Saved session model preset "${safePreset}" ${liveUnavailable ? `is unavailable: ${liveError}` : missing ? "is no longer defined" : changed ? "changed" : "could not be restored live"}; keeping saved choices.`;
 			this.configWarnings.push(warning);
 			this.emitNotice("warning", warning, "model-profile-restore");

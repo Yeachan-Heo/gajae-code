@@ -3361,6 +3361,76 @@ describe("session-owned model profile state", () => {
 		}
 	});
 
+	it("masks retained preset-only task bindings absent from a changed session snapshot on switch", async () => {
+		const profileName = "vendor-switch";
+		const modelsFile = path.join(tempDir.path(), "models-vendor-switch.yml");
+		await Bun.write(
+			modelsFile,
+			`profiles:
+  ${profileName}:
+    required_providers: [anthropic]
+    model_mapping:
+      default: anthropic/claude-sonnet-4-5
+      executor: anthropic/claude-opus-5-6
+      planner: anthropic/claude-opus-5-6
+`,
+		);
+		const registry = new ModelRegistry(authStorage, modelsFile);
+		const settings = isolatedSettings();
+		settings.set("modelProfile.default", profileName);
+		let session: AgentSession | undefined;
+		try {
+			session = await cold(settings, undefined, undefined, undefined, registry);
+			expect(session.getActiveModelProfile()).toBe(profileName);
+			expect(session.getAgentModelOverrides().planner).toBe("anthropic/claude-opus-5-6");
+
+			const targetManager = SessionManager.create(
+				tempDir.path(),
+				path.join(tempDir.path(), "changed-snapshot-switch-target"),
+			);
+			const oldState = {
+				version: 1 as const,
+				preset: profileName,
+				sessionScoped: true,
+				presetRoles: {
+					defaultSelector: "anthropic/claude-sonnet-4-5",
+					modelRoles: {},
+					agentModelOverrides: { executor: "anthropic/claude-sonnet-4-5" },
+				},
+				roleOverrides: { modelRoles: {}, agentModelOverrides: {} },
+			};
+			targetManager.appendSessionModelProfileState(oldState);
+			targetManager.appendConfiguredModelChain({
+				role: "default",
+				entries: ["anthropic/claude-sonnet-4-5"],
+				origin: "profile-activation",
+				identity: profileName,
+				explicitHead: true,
+				sessionModelProfileState: oldState,
+			});
+			await targetManager.ensureOnDisk();
+			await targetManager.flush();
+			const targetFile = targetManager.getSessionFile();
+			if (!targetFile) throw new Error("Expected changed-snapshot switch target file");
+			await targetManager.close();
+
+			expect(await session.switchSession(targetFile)).toBe(true);
+			expect(session.getActiveModelProfile()).toBe(profileName);
+			expect(session.configWarnings.some(warning => warning.includes("changed"))).toBe(true);
+			expect(session.getAgentModelOverrides().executor).toBe("anthropic/claude-sonnet-4-5");
+			expect(session.getAgentModelOverrides().planner ?? []).toEqual([]);
+			expect(session.resolveRoleModel("planner")).toBeUndefined();
+			expect(settings.get("task.agentModelOverrides")).toMatchObject({
+				executor: "anthropic/claude-opus-5-6",
+				planner: "anthropic/claude-opus-5-6",
+			});
+			expect(settings.getGlobal("modelProfile.default")).toBe(profileName);
+		} finally {
+			await session?.dispose();
+			await settings.close();
+		}
+	});
+
 	it("activates eager task delegation after publishing a session-scoped cross-provider role assignment", async () => {
 		authStorage.setRuntimeApiKey("openai", "test-key");
 		const { registry, sessionFile } = await saveVendorSplitSession(
