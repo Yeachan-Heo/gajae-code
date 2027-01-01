@@ -1176,6 +1176,8 @@ describe("gjc gc --disk (artifact namespace fence)", () => {
 		{ name: "artifact-issuance", directory: false },
 		{ name: "next-id", directory: false },
 		{ name: "+0.shards", directory: true },
+		{ name: "artifact-checkpoint", directory: false },
+		{ name: "artifact-binding", directory: false },
 	] as const;
 	const payload = {
 		"3.bash.log": "older payload below the high-water mark",
@@ -1274,7 +1276,7 @@ describe("gjc gc --disk (artifact namespace fence)", () => {
 		}
 	});
 
-	test("still reclaims 3.bash.log when only artifact-generation.log is present", async () => {
+	test("still reclaims 3.bash.log when only lookalike marker names are present", async () => {
 		const fixture = await makeTestRoot();
 		try {
 			await writeSession(fixture, "repo-a", "recent-control", { ageDays: 7, header: { version: 5 } });
@@ -1284,6 +1286,8 @@ describe("gjc gc --disk (artifact namespace fence)", () => {
 				"recent-control",
 				{
 					"artifact-generation.log": "not namespace evidence",
+					"artifact-checkpoint.log": "not a slot",
+					"artifact-binding.log": "not a binding",
 					".artifact-id-9": "",
 					"3.bash.log": "older payload",
 				},

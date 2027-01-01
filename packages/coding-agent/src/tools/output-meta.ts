@@ -15,6 +15,7 @@ import type { ImageContent, TextContent } from "@gajae-code/ai/core";
 import { getDefault, type Settings } from "../config/settings";
 import { formatGroupedDiagnosticMessages } from "../lsp/utils";
 import type { Theme } from "../modes/theme/theme";
+import { takeDiscoveryDeliveryCheck } from "../session/internal/artifact-discovery";
 import { maskExcerptSecrets } from "../session/internal/mask-excerpt-secrets";
 import {
 	type SessionArtifactCapability,
@@ -1719,6 +1720,7 @@ async function wrappedExecute(
 			plainSecrets || artifactMasker || redactionIncomplete
 				? await runWithOutputRedaction(plainSecrets ?? [], run, artifactMasker, hasRegex, redactionIncomplete)
 				: await run();
+		const checkDiscovery = this.name === "search" ? takeDiscoveryDeliveryCheck(result) : undefined;
 
 		const spotlightConfig = settings ? resolveSpotlightConfig(settings) : undefined;
 		let spotlightSource: string | undefined;
@@ -1770,6 +1772,11 @@ async function wrappedExecute(
 				secretsActive: plainSecrets !== undefined || artifactMasker !== undefined,
 				secretSnapshot: spotlightSecretSnapshot,
 			});
+		}
+
+		if (checkDiscovery) {
+			if (!checkDiscovery()) throw new ToolError("Approved artifact discovery is no longer available");
+			throwIfAborted(signal);
 		}
 
 		// Append notices from meta

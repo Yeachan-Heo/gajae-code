@@ -1437,45 +1437,43 @@ function preparedReceiptLineByteLength(fixture: Fixture): number {
 	);
 }
 
-function exactLimitSessionId(
-	fixture: Fixture,
-	transcriptFileName: string,
-	recordBytes = preparedReceiptLineByteLength(fixture),
-): string | undefined {
-	const pathByteDelta =
-		Buffer.byteLength(transcriptFileName, "utf8") - Buffer.byteLength(path.basename(fixture.transcriptPath), "utf8");
-	const manifest = fixture.evidence.treeSnapshot.entries.find(entry => entry.relativePath === OWNER_MANIFEST);
-	if (!manifest) throw new Error("fixture_owner_manifest_snapshot_missing");
-	const baseManifestSize = BigInt(manifest.size);
-	const baseTranscriptSize = fixture.target.transcriptIdentity.size;
+function exactLimitFixture(): Fixture {
 	const prefix = '\n"\\\u0001é😀\ud800';
-	const encodedContentBytes = (value: string) => Buffer.byteLength(JSON.stringify(value), "utf8") - 2;
-	const addedPrefixBytes = encodedContentBytes(prefix) - encodedContentBytes(fixture.target.sessionId);
-	const sizeForPadding = (padding: number): number => {
-		const delta = addedPrefixBytes + padding;
-		const transcriptSize = baseTranscriptSize + delta;
-		const manifestSize = baseManifestSize + BigInt(delta);
-		return (
-			recordBytes +
-			pathByteDelta +
-			2 * delta +
-			String(transcriptSize).length -
-			String(baseTranscriptSize).length +
-			manifestSize.toString().length -
-			baseManifestSize.toString().length
-		);
+	// The ID occurs twice. Leave room for decimal sizes and inode widths to vary
+	// between fixtures, then tune the path (one occurrence) on the actual file.
+	const limit = MANAGED_SESSION_READ_RANGE_MAX_BYTES;
+	const seedBytes = preparedReceiptLineByteLength(makeFixture(prefix));
+	const padding = Math.floor((limit - seedBytes - 96) / 2);
+	const fixture = makeFixture(prefix + "a".repeat(padding));
+	const extra = limit - preparedReceiptLineByteLength(fixture);
+	if (extra < 0 || extra > 230) throw new Error("fixture_exact_receipt_size_unavailable");
+	return renameFixtureTranscript(fixture, extra);
+}
+
+function renameFixtureTranscript(fixture: Fixture, extra: number): Fixture {
+	const stem = path.basename(fixture.transcriptPath, ".jsonl");
+	const transcriptPath = path.join(fixture.scope.directoryPath, `${stem}${"x".repeat(extra)}.jsonl`);
+	fs.renameSync(fixture.transcriptPath, transcriptPath);
+	const target = bindManagedGcSessionRetirementTarget(fixture.scope, transcriptPath);
+	expect(managedGcRetirementIdentityRecord(target.transcriptIdentity)).toEqual(
+		managedGcRetirementIdentityRecord(fixture.target.transcriptIdentity),
+	);
+	return { ...fixture, transcriptPath, target };
+}
+
+function namedTranscriptFixture(fixture: Fixture, transcriptFileName: string): Fixture {
+	const transcriptPath = path.join(fixture.scope.directoryPath, transcriptFileName);
+	const transcriptStore = openScopeStore(fixture.scope);
+	try {
+		transcriptStore.publishNoReplaceSync(transcriptFileName, fs.readFileSync(fixture.transcriptPath));
+	} finally {
+		transcriptStore.close();
+	}
+	return {
+		...fixture,
+		transcriptPath,
+		target: bindManagedGcSessionRetirementTarget(fixture.scope, transcriptPath),
 	};
-	let low = 0;
-	let high = MANAGED_SESSION_READ_RANGE_MAX_BYTES;
-	while (low < high) {
-		const middle = Math.ceil((low + high) / 2);
-		if (sizeForPadding(middle) <= MANAGED_SESSION_READ_RANGE_MAX_BYTES) low = middle;
-		else high = middle - 1;
-	}
-	for (let padding = Math.max(0, low - 4); padding <= low + 4; padding++) {
-		if (sizeForPadding(padding) === MANAGED_SESSION_READ_RANGE_MAX_BYTES) return `${prefix}${"a".repeat(padding)}`;
-	}
-	return undefined;
 }
 
 function uncertainContinuation(fixture: Fixture): TaskArtifactOwnerRetirementContinuation {
@@ -2346,32 +2344,11 @@ describe("managed GC receipt descriptor admission", () => {
 
 describe("managed GC retirement journal", () => {
 	it("publishes a canonical receipt exactly at the UTF-8 byte limit and rejects limit plus one before encoding", async () => {
-		const seed = makeFixture();
-		let exactChoice: { readonly transcriptFileName: string; readonly sessionId: string } | undefined;
-		for (let extra = 0; extra < 16 && !exactChoice; extra++) {
-			const transcriptFileName = `fixture${"x".repeat(extra)}.jsonl`;
-			const sessionId = exactLimitSessionId(seed, transcriptFileName);
-			if (sessionId !== undefined) exactChoice = { transcriptFileName, sessionId };
-		}
-		if (!exactChoice) throw new Error("fixture_exact_receipt_size_unavailable");
-		let fixture: Fixture | undefined;
-		let exactSessionId = exactChoice.sessionId;
-		let measuredBytes: number | undefined;
-		for (let measurement = 0; measurement < 2; measurement++) {
-			fixture = makeFixture(exactSessionId, exactChoice.transcriptFileName);
-			measuredBytes = preparedReceiptLineByteLength(fixture);
-			if (measuredBytes === MANAGED_SESSION_READ_RANGE_MAX_BYTES) break;
-			if (measurement === 1) throw new Error("fixture_exact_receipt_size_did_not_converge");
-			const corrected = exactLimitSessionId(fixture, exactChoice.transcriptFileName, measuredBytes);
-			if (!corrected) throw new Error("fixture_exact_receipt_size_unavailable");
-			exactSessionId = corrected;
-		}
-		if (!fixture || measuredBytes !== MANAGED_SESSION_READ_RANGE_MAX_BYTES)
-			throw new Error("fixture_exact_receipt_size_unavailable");
-		expect(measuredBytes).toBe(MANAGED_SESSION_READ_RANGE_MAX_BYTES);
+		const fixture = exactLimitFixture();
+		expect(preparedReceiptLineByteLength(fixture)).toBe(MANAGED_SESSION_READ_RANGE_MAX_BYTES);
 		const published = await publishManagedGcSessionRetirementReceipt(fixture.scope, preparedReceipt(fixture));
 		expect(published.state).toBe("prepared");
-		expect(published.sessionId).toBe(exactSessionId);
+		expect(published.sessionId).toBe(fixture.target.sessionId);
 
 		const key = crypto.createHash("sha256").update(path.resolve(fixture.transcriptPath), "utf8").digest("hex");
 		const receiptPath = path.join(
@@ -2391,44 +2368,23 @@ describe("managed GC retirement journal", () => {
 			fs.closeSync(receiptFd);
 		}
 
-		const overName = `${path.basename(exactChoice.transcriptFileName, ".jsonl")}x.jsonl`;
-		const transcriptStore = openScopeStore(fixture.scope);
-		let overTarget: ManagedGcSessionRetirementTarget;
-		try {
-			transcriptStore.publishNoReplaceSync(
-				overName,
-				Buffer.from(
-					`${JSON.stringify({
-						type: "session",
-						id: exactSessionId,
-						cwd: fixture.cwd,
-						version: 3,
-						taskArtifactOwner: fixture.target.taskArtifactOwnerLocator,
-					})}\n`,
-					"utf8",
-				),
-			);
-		} finally {
-			transcriptStore.close();
+		// Rebind a fresh inode so the candidate is not a journaled alias, then size
+		// its name so the encoded path grows to exactly one byte over the limit.
+		let over = namedTranscriptFixture(fixture, `fixture${"x".repeat(120)}.jsonl`);
+		const overLength = preparedReceiptLineByteLength(over);
+		const extra = 120 + (MANAGED_SESSION_READ_RANGE_MAX_BYTES + 1 - overLength);
+		if (extra < 1 || extra > 240) throw new Error("fixture_oversized_receipt_size_unavailable");
+		if (extra !== 120) {
+			const transcriptPath = path.join(fixture.scope.directoryPath, `fixture${"x".repeat(extra)}.jsonl`);
+			fs.renameSync(over.transcriptPath, transcriptPath);
+			over = {
+				...over,
+				transcriptPath,
+				target: bindManagedGcSessionRetirementTarget(fixture.scope, transcriptPath),
+			};
 		}
-		overTarget = bindManagedGcSessionRetirementTarget(
-			fixture.scope,
-			path.join(fixture.scope.directoryPath, overName),
-		);
-		const exactIdentityBytes = Buffer.byteLength(
-			JSON.stringify(managedGcRetirementIdentityRecord(fixture.target.transcriptIdentity)),
-			"utf8",
-		);
-		const overIdentityBytes = Buffer.byteLength(
-			JSON.stringify(managedGcRetirementIdentityRecord(overTarget.transcriptIdentity)),
-			"utf8",
-		);
-		expect(overIdentityBytes).toBe(exactIdentityBytes);
-		const overReceipt: ManagedGcSessionRetirementReceipt = {
-			...overTarget,
-			state: "prepared",
-			taskArtifactOwnerDeletionEvidence: fixture.evidence,
-		};
+		expect(preparedReceiptLineByteLength(over)).toBe(MANAGED_SESSION_READ_RANGE_MAX_BYTES + 1);
+		const overReceipt = preparedReceipt(over);
 		const before = managedReceiptInventory(fixture.scope);
 		const stringify = spyOn(JSON, "stringify");
 		const from = spyOn(Buffer, "from");
@@ -2443,7 +2399,7 @@ describe("managed GC retirement journal", () => {
 			candidateWasStringified = stringify.mock.calls.some(([value]) => {
 				if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
 				const record = value as Record<string, unknown>;
-				return record.transcriptPath === overTarget.transcriptPath && record.state === "prepared";
+				return record.transcriptPath === over.transcriptPath && record.state === "prepared";
 			});
 			candidateBufferWasCreated = from.mock.calls.some(
 				([value]) =>

@@ -32,13 +32,18 @@ export const MAX_PENDING_ARTIFACT_OPERATIONS = 8;
 export const ORIGINAL_ARTIFACT_UNAVAILABLE =
 	"full original output could not be stored because artifact storage is unavailable.";
 
-type BoundedArtifactOperation<T> =
+type StartedArtifactOperation<T> =
 	| { status: "settled"; value: T }
 	| { status: "failed"; error: unknown }
-	| { status: "timed-out" }
-	| { status: "busy" };
+	| { status: "timed-out" };
 
+type BoundedArtifactOperation<T> = StartedArtifactOperation<T> | { status: "busy" };
+
+// Optional context compression must not exhaust the budget for original output.
+// These two slots count against the existing total, not in addition to it.
+const MAX_PENDING_PRE_ADMISSION_SPILLS = 2;
 let pendingArtifactOperations = 0;
+let pendingPreAdmissionSpills = 0;
 
 /**
  * Bound the caller's wait for an artifact finalization operation while keeping
@@ -47,13 +52,33 @@ let pendingArtifactOperations = 0;
  * unsettled operations are capped, and capacity returns only when an operation
  * actually settles (including after the caller already timed out).
  */
-export async function awaitBoundedArtifactOperation<T>(
+export function awaitBoundedArtifactOperation<T>(
 	factory: () => Promise<T>,
+	purpose: "publication" | "pre-admission" = "publication",
 ): Promise<BoundedArtifactOperation<T>> {
-	if (pendingArtifactOperations >= MAX_PENDING_ARTIFACT_OPERATIONS) return { status: "busy" };
-	pendingArtifactOperations += 1;
+	return tryStartArtifactOperation(factory, purpose) ?? Promise.resolve({ status: "busy" });
+}
+
+// Admission is synchronous. A refused caller still owns its unconsumed input.
+function tryStartArtifactOperation<T>(
+	factory: () => Promise<T>,
+	purpose: "publication" | "pre-admission",
+): Promise<StartedArtifactOperation<T>> | undefined {
+	if (pendingArtifactOperations >= MAX_PENDING_ARTIFACT_OPERATIONS) return;
+	if (purpose === "pre-admission") {
+		if (pendingPreAdmissionSpills >= MAX_PENDING_PRE_ADMISSION_SPILLS) return;
+		pendingPreAdmissionSpills++;
+	}
+	pendingArtifactOperations++;
+	return runArtifactOperation(factory, purpose);
+}
+
+async function runArtifactOperation<T>(
+	factory: () => Promise<T>,
+	purpose: "publication" | "pre-admission",
+): Promise<StartedArtifactOperation<T>> {
 	const deadline = performance.now() + DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS;
-	const settled: Promise<BoundedArtifactOperation<T>> = Promise.resolve()
+	const settled: Promise<StartedArtifactOperation<T>> = Promise.resolve()
 		.then(factory)
 		.then(
 			value => ({ status: "settled" as const, value }),
@@ -61,8 +86,9 @@ export async function awaitBoundedArtifactOperation<T>(
 		)
 		.finally(() => {
 			pendingArtifactOperations--;
+			if (purpose === "pre-admission") pendingPreAdmissionSpills--;
 		});
-	const timeout = Promise.withResolvers<BoundedArtifactOperation<T>>();
+	const timeout = Promise.withResolvers<StartedArtifactOperation<T>>();
 	const timer = setTimeout(() => timeout.resolve({ status: "timed-out" }), DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS);
 	try {
 		const result = await Promise.race([settled, timeout.promise]);
@@ -2481,7 +2507,9 @@ export class OutputSink {
 
 	#capArtifactChunk(chunk: string, bytes: number): { chunk: string; bytes: number } | null {
 		if (bytes === 0) return null;
-		if (this.#artifactMaxBytes <= 0 || this.#artifactBytes >= this.#artifactMaxBytes) {
+		// A split UTF-8 code point can leave space after the first omission.
+		// Never fill that gap with bytes from a later chunk.
+		if (this.#artifactTruncatedBytes > 0 || this.#artifactBytes >= this.#artifactMaxBytes) {
 			this.#artifactTruncatedBytes += bytes;
 			return null;
 		}
@@ -2653,7 +2681,9 @@ export class OutputSink {
 		}
 	}
 
-	async #publishTerminalArtifact(): Promise<string | undefined> {
+	// null means no publication was admitted. Unlike a dispatched timeout or
+	// failure, a later explicit dump on the same sink may still publish once.
+	async #publishTerminalArtifact(): Promise<string | null | undefined> {
 		if (
 			!this.#shouldPublishTerminalArtifact() ||
 			this.#artifactPublishAttempted ||
@@ -2661,38 +2691,26 @@ export class OutputSink {
 		) {
 			return this.#publishedArtifactId;
 		}
-		this.#artifactPublishAttempted = true;
 		const pending = this.#pendingArtifactContent;
-		this.#pendingArtifactContent = undefined;
-		let content = pending ? pending.consume() : "";
-		if (this.#hasActiveSecretMasking()) {
-			const masked = this.#maskArtifactContent(content);
-			if (masked.status === "failed") {
-				this.#recordTerminalArtifactDiagnostic("failed", masked.diagnostic);
-				this.#artifactFinalizationFailed = true;
-				return undefined;
-			}
-			content = masked.content;
-		}
+		const totalBytes = this.#totalBytes;
 		const omittedBytes = this.#artifactTruncatedBytes;
+		const operation = tryStartArtifactOperation(async () => {
+			let content = pending ? pending.consume() : "";
+			if (this.#hasActiveSecretMasking()) {
+				const masked = this.#maskArtifactContent(content);
+				if (masked.status === "failed") return { status: "failed" as const, diagnostic: masked.diagnostic };
+				content = masked.content;
+			}
+			return await this.#artifactPublisher!(content, { totalBytes, omittedBytes });
+		}, "publication");
+		if (!operation) return null;
+		this.#artifactPublishAttempted = true;
+		this.#pendingArtifactContent = undefined;
 		const timeoutMs = DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS;
 		try {
-			const outcome = await awaitBoundedArtifactOperation(() =>
-				this.#artifactPublisher!(content, {
-					totalBytes: this.#totalBytes,
-					omittedBytes,
-				}),
-			);
+			const outcome = await operation;
 			if (outcome.status === "timed-out") {
 				this.#recordTerminalArtifactDiagnostic("failed", `terminal publication timed out after ${timeoutMs}ms`);
-				this.#artifactFinalizationFailed = true;
-				return undefined;
-			}
-			if (outcome.status === "busy") {
-				this.#recordTerminalArtifactDiagnostic(
-					"failed",
-					"terminal publication skipped: pending artifact operation limit reached",
-				);
 				this.#artifactFinalizationFailed = true;
 				return undefined;
 			}
@@ -3006,6 +3024,7 @@ export class OutputSink {
 		this.#processedCapture = undefined;
 	}
 
+	/** Await each dump before pushing more data or requesting another summary. */
 	async dump(notice?: string): Promise<OutputSummary> {
 		this.#flushCoalesced();
 		this.#flushPendingChunks();
@@ -3019,11 +3038,15 @@ export class OutputSink {
 		if (view?.omitted) this.#truncated = true;
 
 		let artifactId: string | undefined;
+		let busyDiagnostic: string | undefined;
 		if (this.#finalized) {
 			artifactId = this.#publishedArtifactId ?? this.#artifactId;
 		} else if (!this.#artifactFinalizationFailed) {
 			if (this.#artifactPublisher && !this.#artifactPath) {
-				artifactId = await this.#publishTerminalArtifact();
+				const published = await this.#publishTerminalArtifact();
+				if (published === null)
+					busyDiagnostic = "failed: terminal publication skipped: pending artifact operation limit reached";
+				else artifactId = published;
 			}
 			if (!this.#artifactFinalizationFailed && this.#artifactPath) {
 				if (view?.omitted && this.#hasActiveSecretMasking()) {
@@ -3120,7 +3143,7 @@ export class OutputSink {
 			columnDroppedBytes: this.#columnDroppedBytes > 0 ? this.#columnDroppedBytes : undefined,
 			columnTruncatedLines: this.#columnTruncatedLines > 0 ? this.#columnTruncatedLines : undefined,
 			artifactTruncatedBytes: this.#artifactTruncatedBytes > 0 ? this.#artifactTruncatedBytes : undefined,
-			artifactFailureDiagnostic: this.#artifactFailureDiagnostic,
+			artifactFailureDiagnostic: busyDiagnostic ?? this.#artifactFailureDiagnostic,
 			artifactId,
 			...(this.#view ? { viewBytes: this.#view.maxBytes } : {}),
 			...(this.#view?.match !== undefined ? { viewFiltered: true } : {}),
