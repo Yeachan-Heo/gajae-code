@@ -1514,6 +1514,21 @@ export function buildMarkdown(state: ResultsState): string {
 		);
 	}
 	lines.push("");
+	lines.push("#### Per-task summed runs");
+	lines.push("| Task | Arm | Runs (pass) | Summed uncached in | Summed cached read | Summed total in |");
+	lines.push("| ---: | --- | --- | ---: | ---: | ---: |");
+	for (const [taskId, group] of [...byTask.entries()].sort((a, b) => a[0] - b[0])) {
+		for (const arm of state.arms) {
+			const armRuns = runsFor(group, arm);
+			const passed = armRuns.filter(run => run.passed).length;
+			const sum = (metric: "uncachedInputTokens" | "cachedInputTokens" | "totalInputTokens") =>
+				armRuns.length === 0 ? "n/a" : formatNumber(armRuns.reduce((total, run) => total + run.metrics[metric], 0));
+			lines.push(
+				`| ${taskId} | ${arm} | ${armRuns.length} (${passed}) | ${sum("uncachedInputTokens")} | ${sum("cachedInputTokens")} | ${sum("totalInputTokens")} |`,
+			);
+		}
+	}
+	lines.push("");
 	lines.push("#### Per-task medians");
 	lines.push(
 		"| Task | Arm | Runs (pass) | Median uncached in | Median cached read | Median cache write | Median total in | Median output | Median tool calls | Median follow-up reads | Median reopens (results/calls) | Median wall ms |",

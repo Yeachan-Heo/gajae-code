@@ -149,7 +149,7 @@ to their upstream behavior):
 | --- | --- | --- |
 | `gill.preview.enabled` | `true` | Exact reversible preview on the first plain bare `.log` read (512 KiB / 10k lines / 120 records; `:raw` and explicit ranges unchanged) |
 | `gill.preview.notice.enabled` | `false` | Append the local exact-preview completeness notice only when the preview plus notice stays shorter than today's output |
-| `gill.preview.firstRequest.enabled` | `false` | Attach a versioned, masked, untrusted exact preview before the first model request for one explicitly named authorized `.log` and read-only diagnostic question; never prefetches unnamed paths |
+| `gill.preview.firstRequest.enabled` | `false` | Attach a versioned, masked, untrusted exact preview before the first model request for one explicitly named authorized `.log` and read-only diagnostic question; never prefetches unnamed paths, and the next real bare read is deduplicated once while file version, policy, and scope still match |
 | `gill.preview.lossy` | `false` | Experimental lossy high-variation log preview; never used for full, explicit-range or count requests |
 | `gill.guards.enabled` | `true` | Narrowed status guard (process exit and HTTP 4xx/5xx protected; `status=200` rankable). `false` restores the prior blanket status-line guard for ablation; error/failure lines stay protected |
 | `gill.exhaustive.enabled` | `true` | Exhaustive count/list requests bypass shaping and return an exact count plus a complete list or pageable original artifact |
@@ -186,8 +186,9 @@ bun scripts/gill-live-runner.ts \
 ```
 
 The generated Markdown includes an `Arm settings` table with the exact settings
-for every selected arm, every run and per-task medians for every arm, including
-ordinary follow-up reads counted separately from shaped-artifact reopens. Gate rows
+for every selected arm, every run, per-task summed runs, and per-task medians for
+every arm, including total, cached, and uncached input tokens, and ordinary
+follow-up reads counted separately from shaped-artifact reopens. Gate rows
 that require the `off` and `on` pair are marked `not measured` when those arms
 are absent. The default remains `--arms off,on` (72 runs in full mode).
 
@@ -259,7 +260,8 @@ paths. On completion the runner writes `<results>.md` and prints the same
 paste-ready Markdown comment to stdout:
 
 - HEAD SHA, model, OS, mode, valid-run count, invalid attempt count.
-- Arm settings, every run, and per-task medians for every selected arm.
+- Arm settings, every run, per-task summed runs, and per-task medians (including
+  total, cached, and uncached input) for every selected arm.
 - Every #9115 gate item with `pass`, `fail`, or `not measured` (replay/perf
   items are marked `not measured` by the live runner and are measured by
   `bun scripts/gill-replay.ts`).

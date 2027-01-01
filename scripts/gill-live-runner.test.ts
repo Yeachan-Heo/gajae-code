@@ -171,6 +171,9 @@ describe("Gill live runner fake-server harness", () => {
 		expect(markdown).toContain("fake/test-model");
 		expect(markdown).toContain(process.platform);
 		expect(markdown).toContain("#### Gate items from #9115");
+		expect(markdown).toContain("#### Per-task summed runs");
+		expect(markdown).toContain("| 12 | off | 1 (1) | 120 | 0 | 120 |");
+		expect(markdown).toContain("| 12 | on | 1 (1) | 120 | 0 | 120 |");
 		expect(markdown).toContain("*[repo owner's gaebal-gajae (clawdbot) 🦞]*");
 		expect(result.stdout).toContain("#### Every run");
 		expect(markdown).not.toContain(os.homedir());
@@ -445,6 +448,56 @@ describe("Gill live runner fake-server harness", () => {
 		const partial = extractSessionRecords([assistant(0.25), assistant(undefined), tool], { session: "s2" });
 		expect(partial.costAvailable).toBe(false);
 		expect(partial.actualCostUsd).toBeNull();
+	});
+
+	test("buildMarkdown reports both per-task summed runs and medians for total, cached, and uncached input", () => {
+		const values = [
+			[10, 1, 11],
+			[20, 2, 22],
+			[30, 3, 33],
+		];
+		const runs = values.map(([uncached, cached, total], runIndex) => ({
+			scenarioId: 1,
+			scenarioSlug: "scenario-1",
+			arm: "off" as const,
+			runIndex,
+			orderIndex: runIndex,
+			passed: true,
+			metrics: {
+				uncachedInputTokens: uncached,
+				cachedInputTokens: cached,
+				cacheWriteInputTokens: 0,
+				totalInputTokens: total,
+				outputTokens: 5,
+				toolCalls: 1,
+				followUpReads: 0,
+				reopenedResults: 0,
+				reopenCalls: 0,
+				wallMs: 5,
+			},
+			checks: [],
+		}));
+		const md = buildMarkdown({
+			version: 1,
+			headSha: "b".repeat(40),
+			sourceDirty: false,
+			model: "fake/test-model",
+			platform: process.platform,
+			arch: process.arch,
+			osRelease: os.release(),
+			smoke: false,
+			scenarioIds: [1],
+			runsPerArm: 3,
+			arms: ["off"],
+			createdAt: "",
+			updatedAt: "",
+			runs,
+			invalidAttempts: [],
+		} as unknown as Parameters<typeof buildMarkdown>[0]);
+		expect(md).toContain("#### Per-task summed runs");
+		expect(md).toContain("| 1 | off | 3 (3) | 60 | 6 | 66 |");
+		expect(md).toContain("#### Per-task medians");
+		expect(md).toContain("| 1 | off | 3 (3) | 20 | 2 | 0 | 22 |");
 	});
 
 	test("ON-only full runs do not report a false live-pass gate and strict on-decision proof requires the switch", () => {
