@@ -1765,7 +1765,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		const requestedStart = offset ? Math.max(0, offset - 1) : 0;
 		const ignoreResultLimits = options.ignoreResultLimits ?? false;
 		const requestedEnd = limit !== undefined ? Math.min(requestedStart + limit, allLines.length) : allLines.length;
-		const expanded = isBoundedRawRange(options.raw === true, limit)
+		const boundedRaw = isBoundedRawRange(options.raw === true, limit);
+		const expanded = boundedRaw
 			? { startLine: requestedStart, endLine: requestedEnd }
 			: expandRangeWithContext(
 					requestedStart,
@@ -1799,7 +1800,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		const receipt = options.receiptPath !== undefined;
 		const bodyFooterPath = options.receiptPath ?? options.bodyFooterPath;
 		const preservePrefix =
-			direction !== "head" && options.protectedPrefixChars !== undefined && options.protectedPrefixChars > 0;
+			direction !== "head" &&
+			!boundedRaw &&
+			options.protectedPrefixChars !== undefined &&
+			options.protectedPrefixChars > 0;
 		const protectedPrefix = preservePrefix ? text.slice(0, options.protectedPrefixChars) : "";
 		const protectedPrefixLines = preservePrefix ? protectedPrefix.split("\n").length - 1 : 0;
 		const rangeStart = preservePrefix ? Math.max(startLine, protectedPrefixLines) : startLine;
@@ -1926,7 +1930,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		} else if (
 			!receipt &&
 			window.kind === "full" &&
-			!isBoundedRawRange(options.raw === true, limit) &&
+			!boundedRaw &&
 			userLimitedLines !== undefined &&
 			startLine + userLimitedLines < allLines.length
 		) {

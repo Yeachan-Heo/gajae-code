@@ -243,10 +243,18 @@ describe("read raw line ranges", () => {
 				[":raw:7-8", "url line 1\nurl line 2", 7],
 				[":raw:8-9", "url line 2\nurl line 3", 8],
 			] as const) {
-				const result = await tool.execute("url-range-raw", { path: `${url}${suffix}` });
-				expect(textOf(result)).toBe(`<untrusted-content>\n${selected}\n</untrusted-content>`);
-				expect(result.details?.displayContent).toEqual({ text: selected, startLine });
-				expect(result.details?.truncation).toBeUndefined();
+				for (const truncation of ["head", "last", "both"] as const) {
+					const result = await tool.execute("url-range-raw", { path: `${url}${suffix}`, truncation });
+					expect(textOf(result)).toBe(`<untrusted-content>\n${selected}\n</untrusted-content>`);
+					expect(result.details?.displayContent).toEqual({ text: selected, startLine });
+					expect(result.details?.truncation).toBeUndefined();
+				}
+			}
+
+			for (const truncation of ["last", "both"] as const) {
+				const result = await tool.execute("url-log-range-raw", { path: `${url}:2-3:raw`, truncation });
+				expect(textOf(result)).toBe("<untrusted-content>\nContent-Type: text/plain\nMethod: text\n</untrusted-content>");
+				expect(result.details?.displayContent).toEqual({ text: "Content-Type: text/plain\nMethod: text", startLine: 2 });
 			}
 
 			for (const pathValue of [
@@ -276,6 +284,36 @@ describe("read raw line ranges", () => {
 				{ startLine: 7, endLine: 8 },
 				{ startLine: 10, endLine: 12 },
 			],
+		});
+		expect(parseReadUrlTarget("https://example.com:7-8")).toEqual({
+			path: "https://example.com",
+			raw: false,
+			offset: 7,
+			limit: 2,
+		});
+		expect(parseReadUrlTarget("https://example.com:7+2")).toEqual({
+			path: "https://example.com",
+			raw: false,
+			offset: 7,
+			limit: 2,
+		});
+		expect(parseReadUrlTarget("https://example.com:7-8,10-12")).toEqual({
+			path: "https://example.com",
+			raw: false,
+			ranges: [
+				{ startLine: 7, endLine: 8 },
+				{ startLine: 10, endLine: 12 },
+			],
+		});
+		expect(parseReadUrlTarget("https://example.com:8080:7-8")).toEqual({
+			path: "https://example.com:8080",
+			raw: false,
+			offset: 7,
+			limit: 2,
+		});
+		expect(parseReadUrlTarget("https://example.com:8080")).toEqual({
+			path: "https://example.com:8080",
+			raw: false,
 		});
 	});
 

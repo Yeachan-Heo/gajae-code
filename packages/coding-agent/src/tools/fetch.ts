@@ -329,6 +329,20 @@ function isInUrlAuthorityWithScheme(readPath: string, colonIndex: number): boole
 	return colonIndex > authorityStart && colonIndex < authorityEnd;
 }
 
+function isBareNumericLineSelector(selector: string): boolean {
+	return /^\d+$/.test(selector);
+}
+
+/** True when the explicit-scheme base URL already contains a host:port authority. */
+function hasAuthorityPort(basePath: string): boolean {
+	const schemeMatch = URL_SCHEME_PREFIX_RE.exec(basePath);
+	if (!schemeMatch) return false;
+	const authorityStart = schemeMatch[0].length;
+	const terminator = basePath.slice(authorityStart).search(/[/?#]/);
+	const authorityEnd = terminator === -1 ? basePath.length : authorityStart + terminator;
+	return basePath.slice(authorityStart, authorityEnd).includes(":");
+}
+
 /** Only colons inside the URL pathname are eligible for inner compound-selector peeling. */
 function isInUrlPathname(readPath: string, colonIndex: number): boolean {
 	const authorityStart = urlAuthorityStart(readPath);
@@ -358,7 +372,10 @@ function tryExtractEmbeddedUrlSelector(readPath: string): { path: string; sel?: 
 	if (
 		candidateKind === "range" &&
 		(isAfterUrlQueryOrFragment(readPath, lastColonIndex) ||
-			(baseValid && isInUrlAuthorityWithScheme(readPath, lastColonIndex)))
+			(baseValid &&
+				isBareNumericLineSelector(candidateSelector) &&
+				isInUrlAuthorityWithScheme(readPath, lastColonIndex) &&
+				!hasAuthorityPort(basePath)))
 	) {
 		return null;
 	}
