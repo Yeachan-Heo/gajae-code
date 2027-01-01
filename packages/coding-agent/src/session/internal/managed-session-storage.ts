@@ -112,6 +112,7 @@ export function exactReplaceTransientRetryLimitForTests(): number | undefined {
 }
 
 const REPLACEMENT_CLEANUP_RECEIPT_MAX_BYTES = 64 * 1024;
+const PREPARED_RECEIPT_PREFIX = ".gjc-replace-receipt-prepared-";
 const REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT = MANAGED_ARTIFACT_MAX_FILES;
 const KNOWN_REMNANT_LIMIT = REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT * 2;
 const KNOWN_REMNANT_SLOT_LIMIT = REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT;
@@ -408,6 +409,7 @@ export const ManagedSessionStorageTestHooks: {
 	afterReplaceStep?: (
 		step:
 			| "staging"
+			| "prepared-receipt"
 			| "marker-before-receipt"
 			| "receipt-pending"
 			| "pending-work"
@@ -1053,17 +1055,6 @@ function matchesReplacementSuccessor(named: fs.BigIntStats, successor: ManagedFi
 	);
 }
 
-function matchesReplacementPredecessor(named: fs.BigIntStats, predecessor: ManagedFileSnapshot["identity"]): boolean {
-	return (
-		named.isFile() &&
-		!named.isSymbolicLink() &&
-		canonicalDeviceId(named.dev, managedStoragePlatform()) === predecessor.dev &&
-		canonicalFileId(named.ino) === predecessor.ino &&
-		named.size === BigInt(predecessor.size) &&
-		named.mtimeNs === predecessor.mtimeNs
-	);
-}
-
 function pendingWorkParentKey(root: ManagedDirectoryRoot, parent: string): string {
 	const relative = managedRelativePath(root, parent);
 	return createHash("sha256")
@@ -1144,7 +1135,7 @@ function isSafePreparedReceiptBasename(value: unknown): value is string {
 		value === path.basename(value) &&
 		value !== "." &&
 		value !== ".." &&
-		value.startsWith(".gjc-replace-receipt-prepared-") &&
+		value.startsWith(PREPARED_RECEIPT_PREFIX) &&
 		value.endsWith(".json")
 	);
 }
@@ -1447,7 +1438,7 @@ const SCRUBBED_REMNANT_PREFIXES = [
 	".gjc-receipt-remove-",
 	".gjc-receipt-placeholder-remove-",
 	".gjc-replace-retry-",
-	".gjc-replace-receipt-prepared-",
+	PREPARED_RECEIPT_PREFIX,
 ] as const;
 const EMPTY_FILE_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
@@ -2105,18 +2096,28 @@ export function reapScrubbedProtocolRemnantsSync(
 	// Immutable expected identity only; native reopens and revalidates the parent per unlink.
 	let parentIdentity: ReaperParentIdentity | undefined;
 	for (const name of names) {
-		const terminalRemnant = SCRUBBED_REMNANT_PREFIXES.some(prefix => name.startsWith(prefix));
+		const preparedReceiptCandidate = name.startsWith(PREPARED_RECEIPT_PREFIX);
+		const terminalRemnant =
+			!preparedReceiptCandidate && SCRUBBED_REMNANT_PREFIXES.some(prefix => name.startsWith(prefix));
 		const pinnedStagingCandidate = !terminalRemnant && lockRoleName !== undefined && isPinnedLockStagingName(name);
 		const replacementCandidate = !terminalRemnant && !pinnedStagingCandidate && REPLACEMENT_STAGING_NAME.test(name);
 		const quarantineCandidate = !terminalRemnant && !pinnedStagingCandidate && REAPER_QUARANTINE_NAME.test(name);
-		if (!terminalRemnant && !pinnedStagingCandidate && !replacementCandidate && !quarantineCandidate) continue;
-		const alias = terminalRemnant
-			? undefined
-			: pinnedStagingCandidate
+		if (
+			!terminalRemnant &&
+			!pinnedStagingCandidate &&
+			!replacementCandidate &&
+			!quarantineCandidate &&
+			!preparedReceiptCandidate
+		)
+			continue;
+		const alias =
+			terminalRemnant || preparedReceiptCandidate
 				? undefined
-				: replacementCandidate
-					? stagingAliasesPublishedDestinationSync(directory, name)
-					: remnantReapAliasesPublishedDestinationSync(directory, name);
+				: pinnedStagingCandidate
+					? undefined
+					: replacementCandidate
+						? stagingAliasesPublishedDestinationSync(directory, name)
+						: remnantReapAliasesPublishedDestinationSync(directory, name);
 		const quarantineInertDestination = quarantineCandidate ? remnantReapDestination(name) : undefined;
 		const quarantineInertTerminal =
 			quarantineInertDestination !== undefined &&
@@ -2129,7 +2130,8 @@ export function reapScrubbedProtocolRemnantsSync(
 			quarantineInertDestination !== undefined && (lockRoleName?.(quarantineInertDestination) ?? false);
 		const singleLinkQuarantine =
 			!alias && (quarantineInertTerminal || quarantineInertPinned || quarantineInertLockRole);
-		if (!terminalRemnant && !pinnedStagingCandidate && !alias && !singleLinkQuarantine) continue;
+		if (!terminalRemnant && !pinnedStagingCandidate && !alias && !singleLinkQuarantine && !preparedReceiptCandidate)
+			continue;
 		const pathname = path.join(directory, name);
 		try {
 			// The alias probe already stat'ed the staging entry; reuse that exact
@@ -2137,11 +2139,13 @@ export function reapScrubbedProtocolRemnantsSync(
 			// another window. Identity is enforced at removal by the native
 			// primitive, not by how many times the name is looked up.
 			const named =
-				terminalRemnant || pinnedStagingCandidate || singleLinkQuarantine
+				terminalRemnant || pinnedStagingCandidate || singleLinkQuarantine || preparedReceiptCandidate
 					? fs.lstatSync(pathname, { bigint: true })
 					: alias?.staging;
 			if (!named || !isRegularReaperFile(named)) continue;
 			if (terminalRemnant && (named.nlink !== 1n || named.size !== 0n)) continue;
+			if (preparedReceiptCandidate && (named.nlink !== 1n || named.size > REPLACEMENT_CLEANUP_RECEIPT_MAX_BYTES))
+				continue;
 			if (pinnedStagingCandidate && (named.nlink !== 1n || named.size > 4096n)) continue;
 			if (singleLinkQuarantine && named.nlink !== 1n) continue;
 			if (singleLinkQuarantine && quarantineInertTerminal && named.size !== 0n) continue;
@@ -2181,7 +2185,7 @@ export function reapScrubbedProtocolRemnantsSync(
 				pathname,
 				named,
 				sha256,
-				!terminalRemnant && !pinnedStagingCandidate && !singleLinkQuarantine,
+				!terminalRemnant && !pinnedStagingCandidate && !singleLinkQuarantine && !preparedReceiptCandidate,
 				parentIdentity,
 			);
 			if (removed.ok) reaped += 1;
@@ -2252,19 +2256,29 @@ export async function reapScrubbedProtocolRemnants(
 	let scanned = 0;
 	let parentIdentity: ReaperParentIdentity | undefined;
 	for (const name of names) {
-		const terminalRemnant = SCRUBBED_REMNANT_PREFIXES.some(prefix => name.startsWith(prefix));
+		const preparedReceiptCandidate = name.startsWith(PREPARED_RECEIPT_PREFIX);
+		const terminalRemnant =
+			!preparedReceiptCandidate && SCRUBBED_REMNANT_PREFIXES.some(prefix => name.startsWith(prefix));
 		const pinnedStagingCandidate = !terminalRemnant && lockRoleName !== undefined && isPinnedLockStagingName(name);
 		const replacementCandidate = !terminalRemnant && !pinnedStagingCandidate && REPLACEMENT_STAGING_NAME.test(name);
 		const quarantineCandidate = !terminalRemnant && !pinnedStagingCandidate && REAPER_QUARANTINE_NAME.test(name);
-		if (!terminalRemnant && !pinnedStagingCandidate && !replacementCandidate && !quarantineCandidate) continue;
+		if (
+			!terminalRemnant &&
+			!pinnedStagingCandidate &&
+			!replacementCandidate &&
+			!quarantineCandidate &&
+			!preparedReceiptCandidate
+		)
+			continue;
 		if (++scanned % SCRUBBED_REMNANT_REAP_BATCH_SIZE === 0) await Bun.sleep(0);
-		const alias = terminalRemnant
-			? undefined
-			: pinnedStagingCandidate
+		const alias =
+			terminalRemnant || preparedReceiptCandidate
 				? undefined
-				: replacementCandidate
-					? await stagingAliasesPublishedDestination(directory, name)
-					: await remnantReapAliasesPublishedDestination(directory, name);
+				: pinnedStagingCandidate
+					? undefined
+					: replacementCandidate
+						? await stagingAliasesPublishedDestination(directory, name)
+						: await remnantReapAliasesPublishedDestination(directory, name);
 		const quarantineInertDestination = quarantineCandidate ? remnantReapDestination(name) : undefined;
 		const quarantineInertTerminal =
 			quarantineInertDestination !== undefined &&
@@ -2277,17 +2291,20 @@ export async function reapScrubbedProtocolRemnants(
 			quarantineInertDestination !== undefined && (lockRoleName?.(quarantineInertDestination) ?? false);
 		const singleLinkQuarantine =
 			!alias && (quarantineInertTerminal || quarantineInertPinned || quarantineInertLockRole);
-		if (!terminalRemnant && !pinnedStagingCandidate && !alias && !singleLinkQuarantine) continue;
+		if (!terminalRemnant && !pinnedStagingCandidate && !alias && !singleLinkQuarantine && !preparedReceiptCandidate)
+			continue;
 		const pathname = path.join(directory, name);
 		try {
 			// Same reuse as the sync twin: one probe observation, one identity-bound
 			// removal.
 			const named =
-				terminalRemnant || pinnedStagingCandidate || singleLinkQuarantine
+				terminalRemnant || pinnedStagingCandidate || singleLinkQuarantine || preparedReceiptCandidate
 					? await fsp.lstat(pathname, { bigint: true })
 					: alias?.staging;
 			if (!named || !isRegularReaperFile(named)) continue;
 			if (terminalRemnant && (named.nlink !== 1n || named.size !== 0n)) continue;
+			if (preparedReceiptCandidate && (named.nlink !== 1n || named.size > REPLACEMENT_CLEANUP_RECEIPT_MAX_BYTES))
+				continue;
 			if (pinnedStagingCandidate && (named.nlink !== 1n || named.size > 4096n)) continue;
 			if (singleLinkQuarantine && named.nlink !== 1n) continue;
 			if (singleLinkQuarantine && quarantineInertTerminal && named.size !== 0n) continue;
@@ -2332,7 +2349,7 @@ export async function reapScrubbedProtocolRemnants(
 				pathname,
 				named,
 				sha256,
-				!terminalRemnant && !pinnedStagingCandidate && !singleLinkQuarantine,
+				!terminalRemnant && !pinnedStagingCandidate && !singleLinkQuarantine && !preparedReceiptCandidate,
 				parentIdentity,
 			);
 			if (removed.ok) reaped += 1;
@@ -2851,6 +2868,7 @@ export class ManagedSessionDescendantStore {
 	#deferredRemnantNames = new Set<string>();
 	#unindexedHardLinkAttempts = new Map<string, string>();
 	#deadPublisherColdPassMarkers = new Set<string>();
+	#deadPublisherColdPassRetry = false;
 	readonly #authorityBaseDir: string;
 	/** Logical profile root inherited by nested managed session destinations. */
 	readonly #profileAgentDir: string;
@@ -3200,6 +3218,7 @@ export class ManagedSessionDescendantStore {
 		this.#deferredRemnantNames.clear();
 		this.#unindexedHardLinkAttempts.clear();
 		this.#deadPublisherColdPassMarkers.clear();
+		this.#deadPublisherColdPassRetry = false;
 		if (this.#access === "read-write") {
 			try {
 				this.#sweepOrphanPendingWorkMarkers();
@@ -3802,7 +3821,7 @@ export class ManagedSessionDescendantStore {
 		if (destinationStat.dev === stagingStat.dev && destinationStat.ino === stagingStat.ino) {
 			if (stagingStat.nlink <= 1n) return;
 			allowHardLink = true;
-		} else if (stagingStat.nlink === 1n && matchesReplacementPredecessor(destinationStat, predecessor)) {
+		} else if (stagingStat.nlink === 1n) {
 			allowHardLink = false;
 		} else return;
 		const removed = exactReaperUnlinkSync(staging, stagingStat, successor.sha256, allowHardLink, this.#subtreeRoot);
@@ -4113,15 +4132,15 @@ export class ManagedSessionDescendantStore {
 		const named = lstatBigIntMaybeSync(preparedPath);
 		if (!named?.isFile() || named.isSymbolicLink() || named.nlink !== 1n) return;
 		const match = PENDING_WORK_MARKER_NAME.exec(path.basename(markerPath));
-		if (match?.[1] && match[2]) {
-			const expectedDev = BigInt(`0x${match[1]}`);
-			const expectedIno = BigInt(`0x${match[2]}`);
-			if (
-				canonicalDeviceId(named.dev, managedStoragePlatform()) !== expectedDev ||
-				canonicalFileId(named.ino) !== expectedIno
-			)
-				return;
-		}
+		const markerIdentity = match?.[1]?.split("-");
+		if (markerIdentity?.length !== 2) return;
+		const expectedDev = BigInt(`0x${markerIdentity[0]}`);
+		const expectedIno = BigInt(`0x${markerIdentity[1]}`);
+		if (
+			canonicalDeviceId(named.dev, managedStoragePlatform()) !== expectedDev ||
+			canonicalFileId(named.ino) !== expectedIno
+		)
+			return;
 		removeOwnEntry(
 			preparedPath,
 			{ dev: canonicalDeviceId(named.dev), ino: canonicalFileId(named.ino) },
@@ -4572,13 +4591,20 @@ export class ManagedSessionDescendantStore {
 				return;
 			}
 			const snapshot = this.#loadPendingWorkMarkers();
-			let coldPassAfterDeadPublisherRecovery = false;
+			const coldPassAfterDeadPublisherRecovery = this.#deadPublisherColdPassRetry;
+			const deadPublisherKeys: string[] = [];
 			for (const entry of snapshot.entries) {
-				if (this.#claimDeadPublisherMarkerRecovery(entry)) coldPassAfterDeadPublisherRecovery = true;
+				const key = this.#claimDeadPublisherMarkerRecovery(entry);
+				if (key !== undefined) deadPublisherKeys.push(key);
 				this.#processLoadedPendingWorkMarker(entry);
 			}
 			if (snapshot.keyDir) this.#removeEmptyPendingWorkKeyDir(snapshot.keyDir);
-			if (coldPassAfterDeadPublisherRecovery) this.#coldMigrateReplacementCleanupReceipts();
+			if (coldPassAfterDeadPublisherRecovery || deadPublisherKeys.length > 0) {
+				this.#deadPublisherColdPassRetry = true;
+				this.#coldMigrateReplacementCleanupReceipts();
+				this.#deadPublisherColdPassRetry = false;
+				for (const key of deadPublisherKeys) this.#rememberDeadPublisherColdPassKey(key);
+			}
 		} finally {
 			this.#reconcilingReplacementCleanup = false;
 		}
@@ -4663,17 +4689,27 @@ export class ManagedSessionDescendantStore {
 		return undefined;
 	}
 
-	#forceColdReconcileReplacementCleanupReceipts(): void {
-		if (this.#reconcilingReplacementCleanup) return;
+	#forceColdReconcileReplacementCleanupReceipts(): boolean {
+		if (this.#reconcilingReplacementCleanup) return false;
 		this.#reconcilingReplacementCleanup = true;
 		try {
 			this.#coldMigrateReplacementCleanupReceipts();
+			return true;
 		} finally {
 			this.#reconcilingReplacementCleanup = false;
 		}
 	}
 
-	#claimDeadPublisherMarkerRecovery(entry: LoadedPendingWorkMarker): boolean {
+	#rememberDeadPublisherColdPassKey(key: string): void {
+		if (this.#deadPublisherColdPassMarkers.has(key)) return;
+		if (this.#deadPublisherColdPassMarkers.size >= PENDING_WORK_ORPHAN_SWEEP_ENTRIES) {
+			const oldest = this.#deadPublisherColdPassMarkers.values().next().value;
+			if (oldest !== undefined) this.#deadPublisherColdPassMarkers.delete(oldest);
+		}
+		this.#deadPublisherColdPassMarkers.add(key);
+	}
+
+	#claimDeadPublisherMarkerRecovery(entry: LoadedPendingWorkMarker): string | undefined {
 		const marker = entry.marker;
 		let verifiedDead = false;
 		for (const name of [marker.pendingName, marker.cleanupName]) {
@@ -4692,15 +4728,9 @@ export class ManagedSessionDescendantStore {
 				// detection only needs a readable snapshot.
 			}
 		}
-		if (!verifiedDead) return false;
+		if (!verifiedDead) return undefined;
 		const key = `${entry.markerPath}\0${marker.pendingName ?? ""}\0${marker.cleanupName ?? ""}`;
-		if (this.#deadPublisherColdPassMarkers.has(key)) return false;
-		if (this.#deadPublisherColdPassMarkers.size >= PENDING_WORK_ORPHAN_SWEEP_ENTRIES) {
-			const oldest = this.#deadPublisherColdPassMarkers.values().next().value;
-			if (oldest !== undefined) this.#deadPublisherColdPassMarkers.delete(oldest);
-		}
-		this.#deadPublisherColdPassMarkers.add(key);
-		return true;
+		return this.#deadPublisherColdPassMarkers.has(key) ? undefined : key;
 	}
 
 	#recoverUnexplainedHardLink(relativePath: string, error: unknown): boolean {
@@ -4718,10 +4748,16 @@ export class ManagedSessionDescendantStore {
 		this.#assertBound();
 		const explaining = this.#findExplainingPendingWorkMarker(resolved);
 		if (explaining) {
-			const coldPassAfterDeadPublisherRecovery = this.#claimDeadPublisherMarkerRecovery(explaining.entry);
+			const deadPublisherKey = this.#claimDeadPublisherMarkerRecovery(explaining.entry);
 			this.#processLoadedPendingWorkMarker(explaining.entry);
 			if (explaining.keyDir) this.#removeEmptyPendingWorkKeyDir(explaining.keyDir);
-			if (coldPassAfterDeadPublisherRecovery) this.#forceColdReconcileReplacementCleanupReceipts();
+			if (deadPublisherKey !== undefined) {
+				this.#deadPublisherColdPassRetry = true;
+				if (this.#forceColdReconcileReplacementCleanupReceipts()) {
+					this.#deadPublisherColdPassRetry = false;
+					this.#rememberDeadPublisherColdPassKey(deadPublisherKey);
+				}
+			}
 		} else {
 			this.#forceColdReconcileReplacementCleanupReceipts();
 		}
@@ -7357,7 +7393,7 @@ function publishManagedFileOrReceiptSync(
 	const staging =
 		typeof target === "string"
 			? path.join(parent, `.${basename}.${randomUUID()}.staging`)
-			: path.join(parent, `.gjc-replace-receipt-prepared-${randomUUID()}.json`);
+			: path.join(parent, `${PREPARED_RECEIPT_PREFIX}${randomUUID()}.json`);
 	let fd: number | undefined;
 	const receiptParent = managedDirectoryRoot(parent);
 	let publishedIdentity: ManagedFileSnapshot["identity"] | undefined;
@@ -7655,6 +7691,7 @@ function replaceManagedFileGeneratedSync(
 				undefined,
 				pendingWorkRoot
 					? stagedReceipt => {
+							ManagedSessionStorageTestHooks.afterReplaceStep?.("prepared-receipt", destination);
 							const stagedCleanupPath = replacementReceiptPath(
 								parent,
 								expectedDestination,

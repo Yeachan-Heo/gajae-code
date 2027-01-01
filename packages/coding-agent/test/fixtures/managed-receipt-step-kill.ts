@@ -16,7 +16,12 @@ const destination = path.join(baseDir, targetName);
 await Bun.write(destination, "predecessor\n");
 fs.chmodSync(destination, 0o600);
 ManagedSessionStorageTestHooks.forcePathBacked = true;
-if (step === "old-writer-post-exchange" || step === "current-writer-post-exchange") {
+if (
+	step === "old-writer-post-exchange" ||
+	step === "current-writer-post-exchange" ||
+	step === "old-writer-receipt-pending" ||
+	step === "old-writer-cleanup-receipt"
+) {
 	const before = fs.lstatSync(destination, { bigint: true });
 	const destinationBytes = Buffer.from(await Bun.file(destination).arrayBuffer());
 	const expected = {
@@ -28,10 +33,17 @@ if (step === "old-writer-post-exchange" || step === "current-writer-post-exchang
 		ctimeNs: before.ctimeNs,
 		sha256: createHash("sha256").update(destinationBytes).digest("hex"),
 	};
+	const exchangeStep = step === "old-writer-post-exchange" || step === "current-writer-post-exchange";
 	let obstacle: string | undefined;
 
 	ManagedSessionStorageTestHooks.afterReplaceStep = (current, target) => {
-		if (current !== "cleanup-receipt" || target !== destination) return;
+		if (target !== destination) return;
+		if (!exchangeStep) {
+			const killStep = step === "old-writer-receipt-pending" ? "receipt-pending" : "cleanup-receipt";
+			if (current === killStep) process.kill(process.pid, "SIGKILL");
+			return;
+		}
+		if (current !== "cleanup-receipt") return;
 		// This hook runs synchronously between native cleanup steps and cannot await Bun.file/Bun.write.
 		const receiptName = fs.readdirSync(baseDir).find(name => {
 			if (!name.startsWith(".gjc-replace-cleanup-")) return false;
@@ -76,7 +88,7 @@ if (step === "old-writer-post-exchange" || step === "current-writer-post-exchang
 		}
 		process.kill(process.pid, "SIGKILL");
 	}
-	throw new Error("Old writer did not stop after exchange");
+	throw new Error("Old writer did not stop after interruption");
 }
 const store = new ManagedSessionDescendantStore(managedDirectoryRoot(root), baseDir);
 try {

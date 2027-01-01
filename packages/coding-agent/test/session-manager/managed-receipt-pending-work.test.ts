@@ -506,6 +506,79 @@ describe("pending-work receipt migration and crash recovery", () => {
 		expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-"))).toEqual([]);
 		expect(await Bun.file(path.join(scope, "session.jsonl")).text()).toBe("predecessor\n");
 	});
+
+	it("reclaims a markerless prepared receipt staging file after age", async () => {
+		const scope = createScope(root);
+		const child = spawnKillFixture("prepared-receipt");
+		await child.exited;
+		if (child.exitCode !== null) {
+			throw new Error(
+				`Fixture exited ${child.exitCode} without killing: ${await new Response(child.stderr).text()}`,
+			);
+		}
+		const entries = fs.readdirSync(scope);
+		expect(entries.filter(name => name.startsWith(".gjc-replace-receipt-pending-"))).toEqual([]);
+		expect(entries.filter(name => name.startsWith(".gjc-replace-cleanup-"))).toEqual([]);
+		const prepared = entries.filter(name => name.startsWith(".gjc-replace-receipt-prepared-"));
+		expect(prepared).toHaveLength(1);
+		const preparedPath = path.join(scope, prepared[0]!);
+		expect((await Bun.file(preparedPath).arrayBuffer()).byteLength).toBeGreaterThan(0);
+		expect(markerFiles(root)).toEqual([]);
+
+		const fresh = openStore(root, scope);
+		try {
+			fresh.publishNoReplaceSync("fresh.log", Buffer.from("fresh\n"));
+			await yieldRealIo(50);
+		} finally {
+			fresh.close();
+		}
+		expect(fs.existsSync(preparedPath)).toBe(true);
+
+		const aged = new Date(Date.now() - SCRUBBED_REMNANT_MIN_AGE_MS - 5_000);
+		fs.utimesSync(preparedPath, aged, aged);
+		const reopened = openStore(root, scope);
+		try {
+			reopened.publishNoReplaceSync("reclaimed.log", Buffer.from("reclaimed\n"));
+			await waitForRealIo(() => !fs.existsSync(preparedPath));
+		} finally {
+			reopened.close();
+		}
+		expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-"))).toEqual([]);
+		expect(markerFiles(root)).toEqual([]);
+		expect(await Bun.file(path.join(scope, "session.jsonl")).text()).toBe("predecessor\n");
+	});
+
+	it("does not remove an unrelated prepared-name file when the marker identity differs", async () => {
+		const scope = createScope(root);
+		const child = spawnKillFixture("marker-before-receipt");
+		await child.exited;
+		if (child.exitCode !== null) {
+			throw new Error(
+				`Fixture exited ${child.exitCode} without killing: ${await new Response(child.stderr).text()}`,
+			);
+		}
+		const entries = fs.readdirSync(scope);
+		const prepared = entries.filter(name => name.startsWith(".gjc-replace-receipt-prepared-"));
+		expect(prepared).toHaveLength(1);
+		const preparedPath = path.join(scope, prepared[0]!);
+		const markers = markerFiles(root);
+		expect(markers).toHaveLength(1);
+
+		const unrelatedSource = path.join(scope, "unrelated-source");
+		await writePrivateFile(unrelatedSource, "unrelated\n");
+		fs.renameSync(unrelatedSource, preparedPath);
+		const aged = new Date(Date.now() - SCRUBBED_REMNANT_MIN_AGE_MS - 5_000);
+		fs.utimesSync(markers[0]!, aged, aged);
+		const store = openStore(root, scope);
+		try {
+			store.publishNoReplaceSync("unrelated-control.log", Buffer.from("control\n"));
+		} finally {
+			store.close();
+		}
+		expect(markerFiles(root)).toEqual([]);
+		expect(fs.existsSync(preparedPath)).toBe(true);
+		expect(await Bun.file(preparedPath).text()).toBe("unrelated\n");
+	});
 });
 
 describe("unindexed old-writer recovery and marker failures", () => {
@@ -743,6 +816,66 @@ describe("unindexed old-writer recovery and marker failures", () => {
 		}
 	});
 
+	for (const step of ["old-writer-receipt-pending", "old-writer-cleanup-receipt"] as const) {
+		it(`keeps active reads, saves, and ID allocation correct with ${step} before next cold open`, async () => {
+			const scope = createScope(root);
+			const destination = path.join(scope, "session.jsonl");
+			const warm = openStore(root, scope);
+			try {
+				warm.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
+				const child = spawnKillFixture(step);
+				await child.exited;
+				if (child.exitCode !== null) {
+					throw new Error(
+						`Fixture exited ${child.exitCode} without killing: ${await new Response(child.stderr).text()}`,
+					);
+				}
+				const entries = fs.readdirSync(scope);
+				const leftovers = entries.filter(
+					name => name.startsWith(".gjc-replace-receipt-pending-") || name.startsWith(".gjc-replace-cleanup-"),
+				);
+				expect(leftovers).toHaveLength(1);
+				if (step === "old-writer-receipt-pending")
+					expect(leftovers[0]!.startsWith(".gjc-replace-receipt-pending-")).toBe(true);
+				else expect(leftovers[0]!.startsWith(".gjc-replace-cleanup-")).toBe(true);
+				expect(markerFiles(root)).toEqual([]);
+				const leftoverBytes = Buffer.from(await Bun.file(path.join(scope, leftovers[0]!)).arrayBuffer());
+
+				expect(warm.readExpected("session.jsonl")?.bytes.toString("utf8")).toBe("predecessor\n");
+				warm.replaceSync("session.jsonl", Buffer.from("warm save\n"));
+				warm.publishNoReplaceSync("next-id", Buffer.from("41\n"), "artifact-id-control");
+				expect(warm.readExpected("next-id")?.bytes.toString("utf8")).toBe("41\n");
+				expect(await Bun.file(destination).text()).toBe("warm save\n");
+				expect(Buffer.from(await Bun.file(path.join(scope, leftovers[0]!)).arrayBuffer())).toEqual(leftoverBytes);
+			} finally {
+				warm.close();
+			}
+
+			const leftoversBeforeCold = fs
+				.readdirSync(scope)
+				.filter(
+					name => name.startsWith(".gjc-replace-receipt-pending-") || name.startsWith(".gjc-replace-cleanup-"),
+				);
+			expect(leftoversBeforeCold).toHaveLength(1);
+			const cold = openStore(root, scope);
+			try {
+				expect(cold.readExpected("session.jsonl")?.bytes.toString("utf8")).toBe("warm save\n");
+				cold.replaceSync("session.jsonl", Buffer.from("cold save\n"));
+				expect(await Bun.file(destination).text()).toBe("cold save\n");
+				expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-receipt-pending-"))).toEqual([]);
+				expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-cleanup-"))).toEqual([]);
+				expect(
+					fs
+						.readdirSync(scope)
+						.filter(name => name.startsWith(".session.jsonl.") && name.endsWith(".replacement")),
+				).toEqual([]);
+				expect(markerFiles(root)).toEqual([]);
+			} finally {
+				cold.close();
+			}
+		});
+	}
+
 	it("recovers marker-explained post-exchange residue with one cold pass for the dead publisher", async () => {
 		const scope = createScope(root);
 		const destination = path.join(scope, "session.jsonl");
@@ -790,6 +923,57 @@ describe("unindexed old-writer recovery and marker failures", () => {
 				expect(counter.entries).toBeGreaterThan(0);
 				counter.reset();
 				store.replaceSync("warm.log", Buffer.from("warm again\n"));
+				expect(counter.entries).toBe(0);
+			} finally {
+				counter.restore();
+			}
+			expect(await Bun.file(sessionDestination).text()).toBe("successor\n");
+			expect(await Bun.file(otherDestination).text()).toBe("successor\n");
+			expect(fs.lstatSync(sessionDestination, { bigint: true }).nlink).toBe(1n);
+			expect(fs.lstatSync(otherDestination, { bigint: true }).nlink).toBe(1n);
+			expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-"))).toEqual([]);
+			expect(markerFiles(root)).toEqual([]);
+		} finally {
+			store.close();
+		}
+	});
+
+	it("retries dead-publisher cold reconciliation after a transient failure", async () => {
+		const scope = createScope(root);
+		const sessionDestination = path.join(scope, "session.jsonl");
+		const otherDestination = path.join(scope, "other.jsonl");
+		await writePrivateFile(sessionDestination, "predecessor\n");
+		await writePrivateFile(otherDestination, "predecessor\n");
+		const store = openStore(root, scope);
+		try {
+			store.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
+			await interruptOldWriterAfterExchange("current-writer-post-exchange", "session.jsonl");
+			await interruptOldWriterAfterExchange("old-writer-post-exchange", "other.jsonl");
+			expect(markerFiles(root)).toHaveLength(1);
+			const realOpendirSync = fs.opendirSync;
+			let failed = false;
+			const opendirSpy = vi.spyOn(fs, "opendirSync");
+			opendirSpy.mockImplementation(((target: fs.PathLike, options?: fs.OpenDirOptions) => {
+				if (!failed && path.resolve(String(target)) === path.resolve(scope)) {
+					failed = true;
+					throw new Error("transient cold reconciliation failure");
+				}
+				return realOpendirSync(target, options);
+			}) as typeof fs.opendirSync);
+			try {
+				expect(() => store.replaceSync("warm.log", Buffer.from("transient\n"))).toThrow(
+					"transient cold reconciliation failure",
+				);
+			} finally {
+				opendirSpy.mockRestore();
+			}
+			expect(failed).toBe(true);
+			const counter = installRootEntryCounter(scope);
+			try {
+				store.replaceSync("warm.log", Buffer.from("after retry\n"));
+				expect(counter.entries).toBeGreaterThan(0);
+				counter.reset();
+				store.replaceSync("warm.log", Buffer.from("warm after retry\n"));
 				expect(counter.entries).toBe(0);
 			} finally {
 				counter.restore();
