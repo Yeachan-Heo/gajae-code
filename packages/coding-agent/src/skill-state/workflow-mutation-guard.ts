@@ -3580,11 +3580,23 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 		const token = alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 		const streamAccess = new RegExp(
 			`(?<![\\w$.])${token}\\s*(?:\\.\\s*(?:stdout|stderr)\\b|\\[\\s*["'](?:stdout|stderr)["']\\s*\\])`,
+			"g",
 		);
+		// A parenthesized scalar read (`(sys.stdout.isatty())`) or direct output
+		// write does not expose the mutable stream object to a later rebind; only
+		// a reference used as a value (or via a stream-returning attribute such as
+		// `.buffer`/`.detach()`/`__self__`) stays fail-closed.
+		const safeStreamAccess =
+			/^\s*\.\s*(?:write\s*\(|(?:isatty|fileno|encoding|errors|newlines|line_buffering|write_through|closed|name|mode|readable|writable|seekable)\b)(?!\s*(?:\.\s*(?:__\w+__|buffer|raw|detach)\b|\[))/;
+		for (const match of expression.matchAll(streamAccess)) {
+			const suffix = expression.slice((match.index ?? 0) + match[0].length);
+			if (safeStreamAccess.test(suffix)) continue;
+			return true;
+		}
 		const bareReference = new RegExp(
 			`(?<![\\w$.])${token}(?![\\w$])(?!\\s*(?:\\.\\s*[A-Za-z_]\\w*|\\[\\s*["'][A-Za-z_]\\w*["']\\s*\\]))`,
 		);
-		return streamAccess.test(expression) || bareReference.test(expression);
+		return bareReference.test(expression);
 	};
 	for (const match of code.matchAll(
 		/(?:^|[;\n:])[ \t]*[A-Za-z_]\w*[ \t]*(?::[^=\n;]+?)?[ \t]*=(?![=>])[ \t]*\(([^;\n]*)/g,

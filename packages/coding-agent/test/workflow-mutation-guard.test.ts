@@ -4765,6 +4765,37 @@ describe("unresolved bash mutation guard", () => {
 		}
 	});
 
+	it("keeps parenthesized Python stdout scalar reads read-only", async () => {
+		const cwd = await makeTempRoot();
+		for (const command of [
+			`python3 -c 'import sys; is_tty = (sys.stdout.isatty()); print(is_tty)'`,
+			`python3 -c 'import sys as s; is_tty = (s.stderr.isatty()); print(is_tty)'`,
+			`python3 -c 'import sys; fd = (sys.stdout.fileno()); print(fd)'`,
+			`python3 -c 'import sys; encoding = (sys.stdout.encoding); print(encoding)'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+		const code = "import sys\nis_tty = (sys.stdout.isatty())\nprint(is_tty)\n";
+		const toolDecision = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("python"),
+			args: { code },
+		});
+		expect({ code, blocked: toolDecision.blocked }).toEqual({ code, blocked: false });
+
+		// Parenthesized expressions that still expose an output stream stay fail-closed.
+		for (const command of [
+			`python3 -c 'import sys; stream = (sys.stderr if True else sys.stdout); stream.write = None; print("x")'`,
+			`python3 -c 'import sys; stream = (sys.stdout.isatty(), sys.stdout)[1]; stream.write = None; print("x")'`,
+			`python3 -c 'import sys; stream = (True and sys.stdout.isatty.__self__); stream.write = None; print("x")'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+		}
+	});
+
 	it("keeps deeply nested Python parentheses read-only without reprocessing", async () => {
 		const cwd = await makeTempRoot();
 		const depth = 1000;
