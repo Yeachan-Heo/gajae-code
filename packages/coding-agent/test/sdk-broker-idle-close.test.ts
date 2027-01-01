@@ -354,6 +354,25 @@ function terminatingSignals(kill: { mock: { calls: unknown[][] } }): unknown[][]
 	return kill.mock.calls.filter(([, signal]) => signal === "SIGTERM" || signal === "SIGKILL");
 }
 
+async function findSessionTranscript(dir: string, sessionId: string): Promise<string | undefined> {
+	let entries: string[];
+	try {
+		entries = await fs.readdir(dir);
+	} catch {
+		return undefined;
+	}
+	for (const entry of entries) {
+		const full = path.join(dir, entry);
+		if (entry === `${sessionId}.jsonl` || entry.endsWith(`_${sessionId}.jsonl`)) return full;
+		const stat = await fs.stat(full).catch(() => undefined);
+		if (stat?.isDirectory()) {
+			const found = await findSessionTranscript(full, sessionId);
+			if (found) return found;
+		}
+	}
+	return undefined;
+}
+
 test("an indexed host without a lifecycle request id refuses idle close without signalling", async () => {
 	const host = await fixture();
 	const listSessions = host.broker.index.listSessions.bind(host.broker.index);
@@ -599,6 +618,76 @@ for (const badIncarnation of ["changed", "unreadable"] as const) {
 		}
 	}, 25_000);
 }
+
+test("a Darwin close treats a host that exits before the final recheck as absent and allows deletion", async () => {
+	const host = await fixture();
+	const realKill = process.kill;
+	const kill = spyOn(process, "kill");
+	const signalRoot = spyOn(native.Process.prototype, "signalRoot");
+	const fenceIncarnation = processIncarnation(process.pid);
+	const fence = {
+		sessionId: host.sessionId,
+		locator: { cwd: host.root, worktreeRoot: null, stateRoot: host.agentDir },
+		endpointGeneration: 0,
+		pid: process.pid,
+		...(fenceIncarnation === undefined ? {} : { processIncarnation: fenceIncarnation }),
+	};
+	let hostPid = 0;
+	let recheckReached = false;
+	try {
+		await host.idle();
+		await host.state("slow-close");
+		await host.broker.index.refresh();
+		const row = host.broker.index.listSessions().sessions.find(session => session.sessionId === host.sessionId);
+		if (!row) throw new Error("Missing indexed row");
+		hostPid = row.pid;
+		const incarnation = endpointIncarnation(row, host.sessionId);
+		if (!incarnation) throw new Error("Missing endpoint incarnation");
+		const locator = row.locator;
+		await host.broker.index.append({ type: "host_registered", ...fence });
+		setLifecycleHostPlatformForTest("darwin");
+		setProcessIncarnationForTest(host.broker, candidate => {
+			if (candidate !== hostPid) return processIncarnation(candidate);
+			recheckReached = true;
+			realKill(hostPid, "SIGKILL");
+			const deadline = Date.now() + 2_000;
+			while (processIncarnation(hostPid) !== undefined && Date.now() < deadline) {}
+			return undefined;
+		});
+		const closed = await host.broker.handleRequest(
+			"session.close",
+			{
+				sessionId: host.sessionId,
+				ifIdle: true,
+				endpointGeneration: row.endpointGeneration,
+				endpointIncarnation: incarnation,
+			},
+			"slow-exit-darwin-gone",
+		);
+		expect(recheckReached).toBe(true);
+		expect(terminatingSignals(kill)).toEqual([]);
+		expect(signalRoot).not.toHaveBeenCalled();
+		expect(closed).toMatchObject({ ok: true, result: { sessionId: host.sessionId } });
+		setProcessIncarnationForTest(host.broker, undefined);
+		await host.broker.index.append({ type: "host_unregistered", ...fence });
+		await host.broker.index.refresh();
+		const sessionPath = await findSessionTranscript(host.root, host.sessionId);
+		if (!sessionPath) throw new Error("Missing session transcript");
+		const deleted = await host.broker.handleRequest(
+			"session.delete",
+			{ sessionId: host.sessionId, sessionPath, cwd: locator.cwd },
+			"delete-after-darwin-exit-recheck",
+		);
+		expect(deleted).toEqual({ ok: true, result: { sessionId: host.sessionId } });
+	} finally {
+		setProcessIncarnationForTest(host.broker, undefined);
+		setLifecycleHostPlatformForTest(undefined);
+		kill.mockRestore();
+		signalRoot.mockRestore();
+		await host.broker.index.append({ type: "host_unregistered", ...fence }).catch(() => undefined);
+		await host.cleanup();
+	}
+}, 25_000);
 
 test("a retired target with a reused pid never signals an unregistered successor marker", async () => {
 	const root = await fs.mkdtemp(path.join(import.meta.dirname, ".tmp-retired-pid-"));

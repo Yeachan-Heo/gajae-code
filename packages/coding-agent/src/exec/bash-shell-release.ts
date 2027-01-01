@@ -86,7 +86,8 @@ export type SignalOwnedProcessDeps = {
  * darwin (slightly wider here because of the JS and napi hop), and narrower than
  * `killTree`'s unchecked process-group signal, which this path replaces. The
  * `signalRoot` rule against raw-pid fallback covers broker retirement, where failing
- * closed just spares the broker; here failing closed would leak an owned process.
+ * closed just spares the broker; here and in session.close (`signalVerifiedSession`)
+ * failing closed would leak an owned process.
  * Returns whether a signal was delivered.
  */
 export function signalOwnedProcessAlone(

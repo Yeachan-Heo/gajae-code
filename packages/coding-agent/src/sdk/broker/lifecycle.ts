@@ -6436,8 +6436,12 @@ async function signalVerifiedSession(
 			// kill(2). Recheck the incarnation immediately before the kill and send
 			// nothing unless it still matches the durable proof. The recheck and kill
 			// are not atomic: a PID that exits and is reused between them can still be
-			// signalled. That residual check-to-kill window remains open.
-			if (processIncarnationForBroker(broker, record.pid) !== proof.incarnation) return false;
+			// signalled. That residual check-to-kill window remains open. Failing closed
+			// when retiring a broker only spares the broker; here it would leave an owned
+			// session host running and block its deletion, so this caller makes the same
+			// exception as signalOwnedProcessAlone in exec/bash-shell-release.ts.
+			if (processIncarnationForBroker(broker, record.pid) !== proof.incarnation)
+				return observeProcessIncarnation(record.pid).status === "absent";
 			process.kill(record.pid, signal);
 			return true;
 		}
