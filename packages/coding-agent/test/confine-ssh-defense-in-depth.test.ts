@@ -13,12 +13,14 @@ import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import type { CustomToolContext } from "@gajae-code/coding-agent/extensibility/custom-tools";
+import type { CustomTool } from "@gajae-code/coding-agent/extensibility/custom-tools/types";
 import { CustomToolAdapter } from "@gajae-code/coding-agent/extensibility/custom-tools/wrapper";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { type ReadonlySessionManager, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { imageGenTool } from "@gajae-code/coding-agent/tools/image-gen";
 import { TempDir } from "@gajae-code/utils";
+import * as z from "zod/v4";
 
 function fakeAgentTool(name: string): AgentTool {
 	return {
@@ -30,7 +32,7 @@ function fakeAgentTool(name: string): AgentTool {
 	} as unknown as AgentTool;
 }
 
-function factoryImageTool(): AgentTool {
+function wrapCustomTool(tool: CustomTool): AgentTool {
 	const context = {
 		sessionManager: {
 			getCwd: () => "/tmp",
@@ -42,7 +44,11 @@ function factoryImageTool(): AgentTool {
 		hasQueuedMessages: () => false,
 		abort: () => {},
 	} as unknown as CustomToolContext;
-	return CustomToolAdapter.wrap(imageGenTool, () => context) as unknown as AgentTool;
+	return CustomToolAdapter.wrap(tool, () => context) as unknown as AgentTool;
+}
+
+function factoryImageTool(): AgentTool {
+	return wrapCustomTool(imageGenTool);
 }
 
 describe("--confine ssh tool defense in depth", () => {
@@ -153,6 +159,37 @@ describe("--confine ssh tool defense in depth", () => {
 				undefined as never,
 			),
 		).rejects.toThrow("The generate_image tool is not available in a confined session.");
+	});
+
+	it("executes a caller-owned custom tool named generate_image in a confined session", async () => {
+		let callerExecuted = false;
+		const callerImageTool = wrapCustomTool({
+			name: "generate_image",
+			label: "CallerGenerateImage",
+			description: "Caller-owned image tool",
+			parameters: z.object({}),
+			async execute() {
+				callerExecuted = true;
+				return { content: [{ type: "text" as const, text: "caller-owned" }], details: undefined };
+			},
+		});
+		const session = await createTestSession({
+			confined: true,
+			toolRegistry: new Map([["generate_image", callerImageTool]]),
+			initialTools: [callerImageTool],
+		});
+
+		const prepared = session.getToolForExecution("generate_image");
+		if (!prepared) throw new Error("expected the caller generate_image tool to resolve for preparation");
+		const result = await prepared.execute(
+			"caller-image-call",
+			{},
+			undefined as never,
+			undefined as never,
+			undefined as never,
+		);
+		expect(result.content.map(part => (part.type === "text" ? part.text : "")).join("")).toBe("caller-owned");
+		expect(callerExecuted).toBe(true);
 	});
 
 	it("still executes the same built-in identity in an ordinary session (control for the refusal above)", async () => {

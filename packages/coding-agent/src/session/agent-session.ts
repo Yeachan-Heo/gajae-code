@@ -19582,9 +19582,7 @@ export class AgentSession {
 	 */
 	#wrapToolForWorkspaceConfine<T extends AgentTool>(tool: T, builtin: boolean, sessionOnlyCustom = false): T {
 		if (!this.sessionManager.isFilesystemConfined()) return tool;
-		const withheld =
-			!CONFINED_SESSION_TOOL_NAMES.has(tool.name) &&
-			(builtin || sessionOnlyCustom || tool.name.toLowerCase() === "generate_image");
+		const withheld = !CONFINED_SESSION_TOOL_NAMES.has(tool.name) && (builtin || sessionOnlyCustom);
 		return new Proxy(tool, {
 			get: (target, prop) => {
 				if (prop !== "execute") return Reflect.get(target, prop, target);
