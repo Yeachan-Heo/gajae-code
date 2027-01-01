@@ -152,13 +152,17 @@ function frameFullRemoteOutput(output: string): RemoteFrame {
 }
 
 /**
- * Cut to the inline window, then frame that excerpt. Call only when the full
- * remote text is already stored, so a tail cut cannot drop the opening fence
- * or the only copy of the output.
+ * Cut to a framed window that fits within `cap` bytes after keeping
+ * `reserveBytes` for caller-owned notices. Follows the configured artifact
+ * window budgets.
  */
-function frameShrunkRemoteOutput(output: string, settings: Settings | undefined): RemoteFrame {
-	const cap = inlineCapBytes(settings);
-	const escapedRoom = Math.max(1, cap - UNTRUSTED_FENCE_OVERHEAD - INLINE_MARKER_RESERVE);
+function frameRemoteOutputWithin(
+	output: string,
+	cap: number,
+	settings: Settings | undefined,
+	reserveBytes: number,
+): RemoteFrame {
+	const escapedRoom = Math.max(1, cap - UNTRUSTED_FENCE_OVERHEAD - reserveBytes);
 	// Budget in remote-output bytes so framing and closer escaping cannot distort
 	// the source coordinates reported by truncation metadata.
 	let budget = Math.max(1, Math.floor((escapedRoom * CLOSER_RAW_BYTES) / CLOSER_ESCAPED_BYTES));
@@ -210,6 +214,83 @@ function frameShrunkRemoteOutput(output: string, settings: Settings | undefined)
 		visibleLines: (windows.head?.lines ?? 0) + (windows.tail?.lines ?? 0),
 		visibleBytes: (windows.head?.bytes ?? 0) + (windows.tail?.bytes ?? 0),
 	};
+}
+
+/**
+ * Cut to the inline window, then frame that excerpt. Call only when the full
+ * remote text is already stored, so a tail cut cannot drop the opening fence
+ * or the only copy of the output.
+ */
+function frameShrunkRemoteOutput(output: string, settings: Settings | undefined): RemoteFrame {
+	return frameRemoteOutputWithin(output, inlineCapBytes(settings), settings, INLINE_MARKER_RESERVE);
+}
+
+const MIN_FRAMED_EXCERPT_BYTES = UNTRUSTED_FENCE_OVERHEAD + 1;
+const ERROR_PART_SEPARATOR = "\n\n";
+
+function sshExcerptOmissionNotice(shownBytes: number, totalBytes: number, noArtifact: boolean): string {
+	const omittedBytes = Math.max(0, totalBytes - shownBytes);
+	const unavailable = noArtifact ? "; no artifact is available" : "";
+	return `SSH output excerpt truncated: retained ${shownBytes} of ${totalBytes} bytes; ${omittedBytes} bytes omitted${unavailable}`;
+}
+
+function joinSshErrorParts(parts: Array<string | undefined>): string {
+	return parts.filter((part): part is string => part !== undefined).join(ERROR_PART_SEPARATOR);
+}
+
+interface SshErrorTextInput {
+	framed: RemoteFrame | undefined;
+	remote: string;
+	settings: Settings | undefined;
+	excerptFallback: string;
+	fixedParts: Array<string | undefined>;
+	hasSavedArtifact: boolean;
+}
+
+/**
+ * Keep a cancelled or non-zero SSH error within `tools.maxInlineResultBytes`.
+ * The fixed failure and exit/cancel parts are measured first; the remote
+ * excerpt gets only the remaining room. A cap of 0 disables this. When the
+ * fixed parts alone do not fit, the excerpt is dropped and those notices are
+ * kept intact rather than cut.
+ */
+function composeSshErrorText(input: SshErrorTextInput): string {
+	const fixed = input.fixedParts.filter((part): part is string => part !== undefined);
+	const excerpt = input.framed?.text || input.excerptFallback;
+	const rawText = joinSshErrorParts([excerpt, ...fixed]);
+	const cap = inlineCapBytes(input.settings);
+	if (cap <= 0) return rawText;
+	const byteCap = Math.floor(cap);
+	if (Buffer.byteLength(rawText, "utf-8") <= byteCap) return rawText;
+	if (!input.remote) return rawText;
+
+	const totalBytes = Buffer.byteLength(input.remote, "utf-8");
+	const fixedBytes = fixed.reduce((sum, part) => sum + Buffer.byteLength(part, "utf-8"), 0);
+	// The bounded message is excerpt + omission notice + fixed parts.
+	const separatorsWithExcerpt = 2 * (fixed.length + 1);
+	const omissionFor = (shownBytes: number) =>
+		sshExcerptOmissionNotice(shownBytes, totalBytes, !input.hasSavedArtifact);
+	const omission = omissionFor(0);
+	let budget = byteCap - fixedBytes - separatorsWithExcerpt - Buffer.byteLength(omission, "utf-8");
+	let previousBudget = Number.NaN;
+	while (budget >= MIN_FRAMED_EXCERPT_BYTES && budget !== previousBudget) {
+		previousBudget = budget;
+		const frame = frameRemoteOutputWithin(input.remote, budget, input.settings, 0);
+		if (!frame.shrunk || frame.visibleBytes <= 0) break;
+		const shownBytes = Math.min(totalBytes, frame.visibleBytes);
+		const nextOmission = omissionFor(shownBytes);
+		const message = joinSshErrorParts([frame.text, nextOmission, ...fixed]);
+		const messageBytes = Buffer.byteLength(message, "utf-8");
+		if (messageBytes <= byteCap) return message;
+		const nextBudget = byteCap - fixedBytes - separatorsWithExcerpt - Buffer.byteLength(nextOmission, "utf-8");
+		const overshoot = messageBytes - byteCap;
+		budget = Math.min(budget - 1, nextBudget, budget - overshoot);
+	}
+
+	const withoutExcerpt = omissionFor(0);
+	const withOmission = joinSshErrorParts([withoutExcerpt, ...fixed]);
+	if (Buffer.byteLength(withOmission, "utf-8") <= byteCap) return withOmission;
+	return joinSshErrorParts(fixed);
 }
 
 interface StoredRemoteOutput {
@@ -482,16 +563,16 @@ export class SshTool implements AgentTool<typeof sshSchema, SSHToolDetails> {
 				: undefined;
 		const storedFailureNote = storedFailure ? `SSH output artifact storage failed: ${storedFailure}` : undefined;
 		if (result.cancelled) {
-			const message = [
-				modelText || "Command aborted",
-				storedNote.trim() || undefined,
-				incompleteNote,
-				artifactFailureNote,
-				storedFailureNote,
-			]
-				.filter((part): part is string => part !== undefined)
-				.join("\n\n");
-			throw new ToolError(message);
+			throw new ToolError(
+				composeSshErrorText({
+					framed,
+					remote,
+					settings: outputSettings,
+					excerptFallback: "Command aborted",
+					fixedParts: [storedNote.trim() || undefined, incompleteNote, artifactFailureNote, storedFailureNote],
+					hasSavedArtifact: storedArtifactId !== undefined,
+				}),
+			);
 		}
 
 		const outputText =
@@ -521,16 +602,22 @@ export class SshTool implements AgentTool<typeof sshSchema, SSHToolDetails> {
 		}
 
 		if (result.exitCode !== 0 && result.exitCode !== undefined) {
-			const message = [
-				outputText,
-				storedNote.trim() || undefined,
-				incompleteNote,
-				artifactFailureNote,
-				`Command exited with code ${result.exitCode}`,
-			]
-				.filter((part): part is string => part !== undefined)
-				.join("\n\n");
-			throw new ToolError(message);
+			throw new ToolError(
+				composeSshErrorText({
+					framed,
+					remote,
+					settings: outputSettings,
+					excerptFallback: "(no output)",
+					fixedParts: [
+						storedFailureNote,
+						storedNote.trim() || undefined,
+						incompleteNote,
+						artifactFailureNote,
+						`Command exited with code ${result.exitCode}`,
+					],
+					hasSavedArtifact: storedArtifactId !== undefined,
+				}),
+			);
 		}
 
 		const built = resultBuilder.done();
