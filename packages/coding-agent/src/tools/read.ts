@@ -494,10 +494,8 @@ function describeCappedMultiRangeWindow(
 			shownStart = head.origin.startLine;
 			shownEnd = head.origin.endLine;
 		}
-		if (partial.origin.startLine > blockStart) {
-			omittedStart = blockStart;
-			omittedEnd = partial.origin.startLine - 1;
-		}
+		omittedStart = head ? head.origin.endLine + 1 : blockStart;
+		omittedEnd = partial.origin.startLine - 1;
 	} else if (window.kind === "head-only") {
 		if (head) {
 			shownStart = head.origin.startLine;

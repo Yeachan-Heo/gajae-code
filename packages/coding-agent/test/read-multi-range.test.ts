@@ -256,6 +256,46 @@ describe("read tool multi-range selector", () => {
 		}
 	});
 
+	it("excludes retained head lines from the partial-line omission range in both-direction reads", async () => {
+		const cases = [
+			{
+				name: "adjacent",
+				lines: ["first short line", "second short line", "Z".repeat(60_000)],
+				omittedLines: null,
+			},
+			{
+				name: "gapped",
+				lines: ["first short line", "second short line", "M".repeat(30_000), "Z".repeat(60_000)],
+				omittedLines: "3-3",
+			},
+		] as const;
+
+		for (const testCase of cases) {
+			const filePath = path.join(tmpDir, `partial-head-${testCase.name}.txt`);
+			await fs.writeFile(filePath, testCase.lines.join("\n"));
+			const session = createSession(tmpDir);
+			session.settings.set("readLineNumbers", true);
+			const result = await new ReadTool(session).execute(`partial-head-${testCase.name}`, {
+				path: `${filePath}:1-100,200-200`,
+				truncation: "both",
+			});
+			const text = textOutput(result);
+
+			expect(text).toContain("first short line");
+			expect(text).toContain("second short line");
+			expect(text).toContain("Showing last");
+			if (testCase.omittedLines === null) {
+				expect(text).not.toContain("omitted lines");
+			} else {
+				expect(text).toContain(`omitted lines ${testCase.omittedLines}`);
+				expect(text).not.toContain("omitted lines 1-3");
+			}
+			expect(result.details?.meta?.truncation?.partialLine).toMatchObject({
+				line: testCase.lines.length,
+			});
+		}
+	});
+
 	it("discloses line-capped multi-range blocks and attaches truncation metadata across local, in-memory, and URL reads", async () => {
 		const lineCount = 6000;
 		const content = makeNumberedContent(lineCount);
