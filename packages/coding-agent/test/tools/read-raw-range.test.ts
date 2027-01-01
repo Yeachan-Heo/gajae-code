@@ -378,7 +378,7 @@ describe("read raw line ranges", () => {
 						const omitted = /omitted source lines (\d+)-(\d+)/.exec(text);
 						expect(omitted).not.toBeNull();
 						const [, start, end] = omitted!;
-						expect(text).toContain(`${cap.url}:${start}-${end} to continue`);
+						expect(text).toContain(`${cap.url}:${start}-${end}${raw ? ":raw" : ""} to continue`);
 						if (!cap.byteCap && truncation === "head") {
 							expect(start).toBe("3001");
 							expect(end).toBe("3001");
@@ -441,7 +441,7 @@ describe("read raw line ranges", () => {
 						const omitted = /omitted source lines (\d+)-(\d+)/.exec(text);
 						expect(omitted).not.toBeNull();
 						const [, start, end] = omitted!;
-						expect(text).toContain(`${normalizeUrl(cap.url)}:${start}-${end} to continue`);
+						expect(text).toContain(`${normalizeUrl(cap.url)}:${start}-${end}${raw ? ":raw" : ""} to continue`);
 						if (!cap.byteCap && truncation === "head") {
 							expect(start).toBe("3001");
 							expect(end).toBe("3001");
@@ -455,6 +455,38 @@ describe("read raw line ranges", () => {
 					}
 				}
 			}
+		} finally {
+			pageSpy.mockRestore();
+		}
+	});
+
+	it("keeps URL multi-range continuation selectors replayable when the final URL has a query", async () => {
+		const baseUrl = "https://8.8.8.8/read-raw-range-redirect-cap";
+		const finalUrl = `${baseUrl}?page=2`;
+		const body = numbered(3004)
+			.map(line => `body ${line}`)
+			.join("\n");
+		const pageSpy = vi.spyOn(scrapers, "loadPage").mockImplementation(async requestedUrl => ({
+			ok: true,
+			status: 200,
+			contentType: "text/plain",
+			finalUrl,
+			content: requestedUrl.includes("read-raw-range-redirect-cap") ? body : "",
+		}));
+		try {
+			const tool = new ReadTool(createSession(tmpDir));
+			const result = await tool.execute("redirect-cap", {
+				path: `${baseUrl}:1-3001,3003-3004:raw`,
+				truncation: "head",
+			});
+			const text = textOf(result);
+			expect(text).toContain(`${baseUrl}:3001-3001:raw to continue`);
+			const follow = await tool.execute("redirect-cap-follow", {
+				path: `${baseUrl}:3001-3001:raw`,
+				truncation: "head",
+			});
+			expect(textOf(follow)).toContain("body line");
+			expect(textOf(follow)).not.toContain("failed");
 		} finally {
 			pageSpy.mockRestore();
 		}

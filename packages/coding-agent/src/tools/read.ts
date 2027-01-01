@@ -464,6 +464,8 @@ interface MultiRangeCapRecord {
 	totalBytes: number;
 	outputLines: number;
 	outputBytes: number;
+	elidedLines?: number;
+	elidedBytes?: number;
 	capped: boolean;
 	truncatedBy: "lines" | "bytes";
 	maxBytes?: number;
@@ -472,19 +474,26 @@ interface MultiRangeCapRecord {
 	partialLine?: { line: number; bytes: number; sourceBytes: number };
 }
 
-function formatMultiRangeCapNotice(readPath: string, record: MultiRangeCapRecord): string {
+function formatMultiRangeSelector(readPath: string, start: number, end: number, raw: boolean): string {
+	return `${readPath}:${start}-${end}${raw ? ":raw" : ""}`;
+}
+
+function formatMultiRangeCapNotice(readPath: string, record: MultiRangeCapRecord, raw: boolean): string {
 	const omitted =
 		record.omittedStart !== undefined && record.omittedEnd !== undefined && record.omittedEnd >= record.omittedStart;
-	const partial = record.partialLine
-		? `; line ${record.partialLine.line} shows ${formatBytes(record.partialLine.bytes)} of ${formatBytes(record.partialLine.sourceBytes)}`
-		: "";
+	const partial = record.partialLine;
+	if (omitted && partial) {
+		const line = partial.line;
+		return `[Range ${record.rangeStart}-${record.rangeEnd} capped: omitted source lines ${record.omittedStart}-${record.omittedEnd} and trailing bytes of line ${line}; line ${line} shows ${formatBytes(partial.bytes)} of ${formatBytes(partial.sourceBytes)}; read ${formatMultiRangeSelector(readPath, record.omittedStart!, record.omittedEnd!, raw)} to continue; re-read ${formatMultiRangeSelector(readPath, line, line, true)} for line ${line}]`;
+	}
 	if (omitted) {
-		return `[Range ${record.rangeStart}-${record.rangeEnd} capped: omitted source lines ${record.omittedStart}-${record.omittedEnd}${partial}; read ${readPath}:${record.omittedStart}-${record.omittedEnd} to continue]`;
+		return `[Range ${record.rangeStart}-${record.rangeEnd} capped: omitted source lines ${record.omittedStart}-${record.omittedEnd}; read ${formatMultiRangeSelector(readPath, record.omittedStart!, record.omittedEnd!, raw)} to continue]`;
 	}
-	if (record.partialLine) {
-		return `[Range ${record.rangeStart}-${record.rangeEnd} capped: line ${record.partialLine.line} shows ${formatBytes(record.partialLine.bytes)} of ${formatBytes(record.partialLine.sourceBytes)}; read ${readPath}:${record.rangeStart}-${record.rangeEnd} to continue]`;
+	if (partial) {
+		const line = partial.line;
+		return `[Range ${record.rangeStart}-${record.rangeEnd} capped: omitted trailing bytes of source line ${line}; line ${line} shows ${formatBytes(partial.bytes)} of ${formatBytes(partial.sourceBytes)}; re-read ${formatMultiRangeSelector(readPath, line, line, true)} to continue]`;
 	}
-	return `[Range ${record.rangeStart}-${record.rangeEnd} capped; read ${readPath}:${record.rangeStart}-${record.rangeEnd} to continue]`;
+	return `[Range ${record.rangeStart}-${record.rangeEnd} capped; read ${formatMultiRangeSelector(readPath, record.rangeStart, record.rangeEnd, raw)} to continue]`;
 }
 
 function appendMultiRangeCapNotice(text: string, notice: string | undefined): string {
@@ -495,6 +504,7 @@ function appendMultiRangeCapNotice(text: string, notice: string | undefined): st
 class MultiRangeCapTracker {
 	#direction: TruncationDirection;
 	#readPath: string;
+	#raw: boolean;
 	#capped = false;
 	#anyBytes = false;
 	#maxBytes: number | undefined;
@@ -502,10 +512,14 @@ class MultiRangeCapTracker {
 	#totalBytes = 0;
 	#outputLines = 0;
 	#outputBytes = 0;
+	#elidedLines = 0;
+	#elidedBytes = 0;
+	#partialLine: { line: number; bytes: number; sourceBytes: number } | undefined;
 
-	constructor(direction: TruncationDirection, readPath: string) {
+	constructor(direction: TruncationDirection, readPath: string, raw = false) {
 		this.#direction = direction;
 		this.#readPath = readPath;
+		this.#raw = raw;
 	}
 
 	record(record: MultiRangeCapRecord): string | undefined {
@@ -513,6 +527,9 @@ class MultiRangeCapTracker {
 		this.#totalBytes += record.totalBytes;
 		this.#outputLines += record.outputLines;
 		this.#outputBytes += record.outputBytes;
+		this.#elidedLines += record.elidedLines ?? 0;
+		this.#elidedBytes += record.elidedBytes ?? 0;
+		if (record.partialLine && !this.#partialLine) this.#partialLine = record.partialLine;
 		if (!record.capped) return undefined;
 		this.#capped = true;
 		if (record.truncatedBy === "bytes") {
@@ -521,7 +538,7 @@ class MultiRangeCapTracker {
 				this.#maxBytes = Math.max(this.#maxBytes ?? 0, record.maxBytes);
 			}
 		}
-		return formatMultiRangeCapNotice(this.#readPath, record);
+		return formatMultiRangeCapNotice(this.#readPath, record, this.#raw);
 	}
 
 	get meta(): TruncationMeta | undefined {
@@ -540,8 +557,9 @@ class MultiRangeCapTracker {
 			outputLines,
 			outputBytes,
 			...(this.#maxBytes !== undefined ? { maxBytes: this.#maxBytes } : {}),
+			...(this.#partialLine ? { partialLine: this.#partialLine } : {}),
 			...(direction === "middle"
-				? { elidedLines: Math.max(0, totalLines - outputLines), elidedBytes: Math.max(0, totalBytes - outputBytes) }
+				? { elidedLines: Math.max(0, this.#elidedLines), elidedBytes: Math.max(0, this.#elidedBytes) }
 				: {}),
 		};
 	}
@@ -2107,7 +2125,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			options.sourceUrl ??
 			options.sourcePath ??
 			options.entityLabel;
-		const capTracker = new MultiRangeCapTracker(direction, disclosurePath);
+		const capTracker = new MultiRangeCapTracker(direction, disclosurePath, options.raw === true);
 		let columnTruncated = 0;
 
 		const resultBuilder = toolResult(details);
@@ -2157,6 +2175,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			const effectiveEnd = Math.min(range.endLine ?? totalLines, totalLines);
 			const blockLines = allLines.slice(range.startLine - 1, effectiveEnd);
 			const blockText = blockLines.join("\n");
+			const blockBytes = Buffer.byteLength(blockText, "utf-8");
 			const requestedLength = range.endLine !== undefined ? range.endLine - range.startLine + 1 : this.#defaultLimit;
 			const blockMaxLines = Math.min(requestedLength, DEFAULT_MAX_LINES);
 			const blockMaxBytes = Math.max(DEFAULT_MAX_BYTES, blockMaxLines * 512);
@@ -2165,7 +2184,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			hasPartialSegment ||= windowHasPartialSegment(window);
 			const rendered = renderBlockWindow(window);
 			const capped = window.kind !== "full";
-			const truncatedBy = windowTruncatedBy(window) === "bytes" ? "bytes" : "lines";
+			const windowReason = windowTruncatedBy(window);
+			const truncatedBy =
+				windowReason === "bytes" || (window.kind === "middle" && blockBytes > blockMaxBytes) ? "bytes" : "lines";
 			let omittedStart: number | undefined;
 			let omittedEnd: number | undefined;
 			if (capped) {
@@ -2185,13 +2206,25 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				}
 			}
 			const partialTail = rendered.partialTail;
+			const elidedBytes = partialTail
+				? window.kind === "tail-only"
+					? window.elidedBytes
+					: Math.max(
+							0,
+							window.elidedBytes +
+								Math.max(0, partialTail.sourceLineBytes - partialTail.bytes) -
+								(window.elidedLines === 0 && window.head ? 1 : 0),
+						)
+				: window.elidedBytes;
 			const capNotice = capTracker.record({
 				rangeStart: range.startLine,
 				rangeEnd: effectiveEnd,
 				totalLines: blockLines.length,
-				totalBytes: Buffer.byteLength(blockText, "utf-8"),
+				totalBytes: blockBytes,
 				outputLines: windowOutputLines(window),
 				outputBytes: windowOutputBytes(window),
+				elidedLines: window.elidedLines,
+				elidedBytes,
 				capped,
 				truncatedBy,
 				...(capped && truncatedBy === "bytes" ? { maxBytes: blockMaxBytes } : {}),
@@ -2303,7 +2336,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 		const blocks: string[] = [];
 		const notices: string[] = [];
-		const capTracker = new MultiRangeCapTracker(direction, absolutePath);
+		const capTracker = new MultiRangeCapTracker(direction, absolutePath, rawSelector);
 		let columnTruncated = 0;
 		let contentLineCount = 0;
 
@@ -2318,7 +2351,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				rangeStart,
 				maxLines,
 				maxBytesForRead,
-				requestedLength,
+				range.endLine !== undefined ? requestedLength : null,
 				signal,
 			);
 			const totalFileLines = streamResult.totalFileLines;
@@ -3206,6 +3239,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				return this.#buildInMemoryMultiRangeResult(selectorInput.text, parsedUrlTarget.ranges, {
 					details: { ...cached.details },
 					sourceUrl: cached.details.finalUrl,
+					selectorPath: cached.details.url,
 					entityLabel: "URL output",
 					immutable: true,
 					raw: parsedUrlTarget.raw,

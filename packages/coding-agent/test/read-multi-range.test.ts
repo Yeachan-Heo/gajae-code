@@ -252,7 +252,46 @@ describe("read tool multi-range selector", () => {
 			expect(text).not.toMatch(/^\d+[a-z]{2}\|Z/m);
 			expect(result.details?.meta?.limits?.columnTruncated?.maxColumn).toBe(768);
 			expect(result.details?.spillEligible).toBe(false);
+			expect(text).toContain(":2-2:raw to continue");
+			const partialMeta = result.details?.meta?.truncation;
+			expect(partialMeta?.partialLine).toEqual({
+				line: 2,
+				bytes: expect.any(Number),
+				sourceBytes: 60_000,
+			});
+			expect(partialMeta?.partialLine?.bytes).toBeGreaterThan(0);
+			expect(partialMeta?.elidedBytes).toBeGreaterThan(0);
 		}
+	});
+
+	it("discloses both whole-line and partial-line omissions in capped multi-range blocks", async () => {
+		const source = [
+			...Array.from({ length: 9 }, (_, index) => `line ${index + 1}`),
+			"Z".repeat(60_000),
+			"line 11",
+			"line 12",
+		].join("\n");
+		const filePath = path.join(tmpDir, "partial-and-middle.txt");
+		await fs.writeFile(filePath, source);
+		const result = await new ReadTool(createSession(tmpDir)).execute("partial-and-middle", {
+			path: `${filePath}:1-10,12-12`,
+			truncation: "both",
+		});
+		const text = textOutput(result);
+		const omitted = /omitted source lines (\d+)-(\d+)/.exec(text);
+		expect(omitted).not.toBeNull();
+		expect(Number(omitted![1])).toBeLessThanOrEqual(Number(omitted![2]));
+		expect(text).toContain(`omitted source lines ${omitted![1]}-${omitted![2]} and trailing bytes of line 10`);
+		expect(text).toContain(`${filePath}:${omitted![1]}-${omitted![2]} to continue`);
+		expect(text).toContain(`re-read ${filePath}:10-10:raw for line 10`);
+		const meta = result.details?.meta?.truncation;
+		expect(meta?.partialLine).toEqual({
+			line: 10,
+			bytes: expect.any(Number),
+			sourceBytes: 60_000,
+		});
+		expect(meta?.elidedLines).toBeGreaterThan(0);
+		expect(meta?.elidedBytes).toBeGreaterThan(34_000);
 	});
 
 	it("discloses line-cap omissions and carries truncation metadata for local multi-range reads", async () => {
@@ -271,7 +310,7 @@ describe("read tool multi-range selector", () => {
 				const omitted = /omitted source lines (\d+)-(\d+)/.exec(text);
 				expect(omitted).not.toBeNull();
 				const [, start, end] = omitted!;
-				expect(text).toContain(`${filePath}:${start}-${end} to continue`);
+				expect(text).toContain(`${filePath}:${start}-${end}${raw ? ":raw" : ""} to continue`);
 				if (truncation === "head") {
 					expect(start).toBe("3001");
 					expect(end).toBe("4000");
@@ -289,6 +328,10 @@ describe("read tool multi-range selector", () => {
 				expect(meta?.truncatedBy).toBe(truncation === "both" ? "middle" : "lines");
 				expect(meta?.totalLines).toBe(4002);
 				expect(meta?.outputLines).toBeLessThan(meta?.totalLines ?? 0);
+				if (truncation === "both") {
+					expect(meta?.elidedLines).toBe(1000);
+					expect(meta?.elidedBytes).toBeGreaterThan(0);
+				}
 			}
 		}
 	});
@@ -357,14 +400,54 @@ describe("read tool multi-range selector", () => {
 					const omitted = /omitted source lines (\d+)-(\d+)/.exec(text);
 					expect(omitted).not.toBeNull();
 					const [, start, end] = omitted!;
-					expect(text).toContain(`${route.selector}:${start}-${end} to continue`);
+					expect(text).toContain(`${route.selector}:${start}-${end}${raw ? ":raw" : ""} to continue`);
 					const meta = result.details?.meta?.truncation;
 					expect(meta).toBeDefined();
 					expect(meta?.totalLines).toBe(303);
-					if (truncation !== "both") expect(meta?.maxBytes).toBe(300 * 512);
+					expect(meta?.maxBytes).toBe(300 * 512);
 					expect(meta?.truncatedBy).toBe(truncation === "both" ? "middle" : "bytes");
+					if (truncation === "both") {
+						const marker = /\[… ([\d,]+) lines? elided/.exec(text);
+						expect(marker).not.toBeNull();
+						expect(meta?.elidedLines).toBe(Number(marker![1].replaceAll(",", "")));
+						expect(meta?.elidedBytes).toBeGreaterThan(0);
+					}
 				}
 			}
+		}
+	});
+
+	it("matches local head open-ended multi-range byte totals with ACP", async () => {
+		const lines = Array.from({ length: 1000 }, (_, index) => `line ${index + 1}`);
+		const source = lines.join("\n");
+		const filePath = path.join(tmpDir, "open-ended.txt");
+		await fs.writeFile(filePath, source);
+		const sessions = [
+			createSession(tmpDir),
+			createSession(tmpDir, {
+				capabilities: { readTextFile: true },
+				readTextFile: async () => source,
+			}),
+		] as const;
+		for (const raw of [false, true]) {
+			const metas = [];
+			for (const session of sessions) {
+				const result = await new ReadTool(session).execute(`open-ended-${raw}`, {
+					path: `${filePath}:1-2,5${raw ? ":raw" : ""}`,
+					truncation: "head",
+				});
+				const text = textOutput(result);
+				const omitted = /omitted source lines (\d+)-(\d+)/.exec(text);
+				expect(omitted).not.toBeNull();
+				expect(omitted![1]).toBe("305");
+				expect(omitted![2]).toBe("1000");
+				const meta = result.details?.meta?.truncation;
+				expect(meta).toBeDefined();
+				metas.push(meta);
+			}
+			expect(metas[0]?.totalLines).toBe(998);
+			expect(metas[0]?.totalBytes).toBe(metas[1]?.totalBytes);
+			expect(metas[0]?.totalBytes).toBeGreaterThan(Buffer.byteLength(lines.slice(4, 304).join("\n"), "utf-8"));
 		}
 	});
 
