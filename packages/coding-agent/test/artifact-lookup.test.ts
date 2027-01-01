@@ -598,35 +598,82 @@ describe("named-claim artifact lookup", () => {
 		expect(await manager.readRange("0")).toBe("old-after");
 	});
 
-	it("caches an orphan empty-claim miss until root mtime or ctime changes", async () => {
+	it("lists an empty claim without a payload on every lookup", async () => {
 		const { store, dir } = await openRoot(8);
 		await store.publishNoReplace(".artifact-id-0", new Uint8Array());
-		// Make the directory timestamp clearly older than the listing start.
+		await store.publishNoReplace(".artifact-id-1", new Uint8Array());
+		const past = new Date(Date.now() - 1000);
+		fsSync.utimesSync(dir, past, past);
 		await Bun.sleep(30);
 		const manager = new ArtifactManager(store);
 		const counter = installRootCounter(dir);
+		const reset = () => {
+			counter.visits = 0;
+			counter.listings = 0;
+			counter.asyncListings = 0;
+			counter.syncListings = 0;
+		};
 
 		expect(await manager.exists("0")).toBe(false);
-		expect(counter.listings).toBe(1);
-		expect(counter.visits).toBe(9);
-		counter.visits = 0;
-
+		expect(counter.asyncListings).toBe(1);
+		expect(counter.visits).toBe(10);
+		reset();
 		expect(await manager.exists("0")).toBe(false);
+		expect(counter.asyncListings).toBe(1);
+		expect(counter.visits).toBe(10);
+		reset();
 		expect(await manager.getPath("0")).toBeNull();
+		expect(counter.asyncListings).toBe(1);
+		reset();
 		await expect(manager.readRange("0")).rejects.toThrow("not found");
+		expect(counter.asyncListings).toBe(1);
+		reset();
 		await expect(manager.openReadStream("0")).rejects.toThrow("not found");
-		expect(counter.visits).toBe(0);
-		expect(counter.listings).toBe(1);
+		expect(counter.asyncListings).toBe(1);
 
+		fsSync.unlinkSync(path.join(dir, ".artifact-id-1"));
+		reset();
+		expect(await manager.exists("1")).toBe(false);
+		expect(counter.asyncListings).toBe(1);
+
+		const oldStat = fsSync.lstatSync(dir, { bigint: true });
 		await store.publishNoReplace("0.read.log", Buffer.from("appeared"));
-		expect(await manager.readRange("0")).toBe("appeared");
-		expect(counter.listings).toBeGreaterThan(1);
-		counter.visits = 0;
-		const listings = counter.listings;
-		expect(await manager.exists("0")).toBe(true);
-		expect(await manager.readRange("0")).toBe("appeared");
-		expect(counter.visits).toBe(0);
-		expect(counter.listings).toBe(listings);
+		const original = fsSync.lstatSync.bind(fsSync);
+		const lstatSpy = vi.spyOn(fsSync, "lstatSync").mockImplementation(((
+			...args: Parameters<typeof fsSync.lstatSync>
+		) => {
+			if (path.resolve(String(args[0])) === path.resolve(dir) && typeof args[1] === "object" && args[1]?.bigint)
+				return oldStat;
+			return original(...args);
+		}) as typeof fsSync.lstatSync);
+		try {
+			reset();
+			expect(await manager.readRange("0")).toBe("appeared");
+			expect(counter.asyncListings).toBe(1);
+		} finally {
+			lstatSpy.mockRestore();
+		}
+	});
+
+	it("removes one duplicate and returns the surviving payload", async () => {
+		for (const targetKind of ["plain", "store"] as const) {
+			const { store, dir } = await openRoot(0);
+			fsSync.writeFileSync(path.join(dir, ".artifact-id-5"), "", { flag: "wx", mode: 0o600 });
+			fsSync.writeFileSync(path.join(dir, "5.read.log"), "first", { flag: "wx", mode: 0o600 });
+			fsSync.writeFileSync(path.join(dir, "5.txt"), "second", { flag: "wx", mode: 0o600 });
+			const manager = new ArtifactManager(targetKind === "store" ? store : dir);
+			await expect(manager.readRange("5")).rejects.toThrow("ambiguous id");
+			expect(await manager.removeNamedBestEffort("5.txt")).toBe(true);
+			const namedId = await manager.save("named", "read");
+			const counter = installRootCounter(dir);
+			expect(await manager.readRange("5")).toBe("first");
+			expect(counter.asyncListings).toBe(1);
+			expect(await manager.readRange(namedId)).toBe("named");
+			expect(counter.asyncListings).toBe(1);
+			expect(await manager.readRange("5")).toBe("first");
+			expect(counter.asyncListings).toBe(1);
+			counter.restore();
+		}
 	});
 
 	it("keeps late duplicates of an unclaimed payload ambiguous by listing that lookup", async () => {
@@ -1128,15 +1175,6 @@ describe("named-claim artifact lookup", () => {
 		}
 	}, 120_000);
 
-	it("lists a fresh orphan empty-claim miss once per lookup", async () => {
-		const { store, dir } = await openRoot(4);
-		await store.publishNoReplace(".artifact-id-0", new Uint8Array());
-		const manager = new ArtifactManager(store);
-		const counter = installRootCounter(dir);
-		expect(await manager.exists("0")).toBe(false);
-		expect(counter.asyncListings).toBe(1);
-	});
-
 	it("lists a miss and an empty claim at most once per foreign root change", async () => {
 		const { store, dir } = await openRoot(4);
 		const manager = new ArtifactManager(store);
@@ -1299,6 +1337,173 @@ describe("named-claim artifact lookup", () => {
 			}
 		}
 	}, 120_000);
+
+	it("matches dev lookup results beside out-of-range numeric names", async () => {
+		const outOfRange = "9007199254740992";
+		for (const variant of ["payload", "claim", "both"] as const) {
+			for (const targetKind of ["plain", "store"] as const) {
+				const { store, dir } = await openRoot(0);
+				fsSync.writeFileSync(path.join(dir, ".artifact-id-5"), "", { flag: "wx", mode: 0o600 });
+				fsSync.writeFileSync(path.join(dir, "5.read.log"), "five", { flag: "wx", mode: 0o600 });
+				if (variant !== "claim")
+					fsSync.writeFileSync(path.join(dir, `${outOfRange}.log`), "big", { flag: "wx", mode: 0o600 });
+				if (variant !== "payload")
+					fsSync.writeFileSync(path.join(dir, `.artifact-id-${outOfRange}`), "", {
+						flag: "wx",
+						mode: 0o600,
+					});
+				const manager = new ArtifactManager(targetKind === "store" ? store : dir);
+				expect(await manager.exists("5")).toBe(true);
+				expect(await manager.getPath("5")).toBe(path.join(dir, "5.read.log"));
+				expect(await manager.readRange("5")).toBe("five");
+				expect(await consumeStream(await manager.openReadStream("5"))).toBe("five");
+				if (variant === "claim") {
+					expect(await manager.exists(outOfRange)).toBe(false);
+					expect(await manager.getPath(outOfRange)).toBeNull();
+					await expect(manager.readRange(outOfRange)).rejects.toThrow("not found");
+					await expect(manager.openReadStream(outOfRange)).rejects.toThrow("not found");
+				} else {
+					expect(await manager.exists(outOfRange)).toBe(true);
+					expect(await manager.getPath(outOfRange)).toBe(path.join(dir, `${outOfRange}.log`));
+					expect(await manager.readRange(outOfRange)).toBe("big");
+					expect(await consumeStream(await manager.openReadStream(outOfRange))).toBe("big");
+				}
+				expect(await manager.exists("7")).toBe(false);
+				expect(await manager.getPath("7")).toBeNull();
+				await expect(manager.readRange("7")).rejects.toThrow("not found");
+				await expect(manager.openReadStream("7")).rejects.toThrow("not found");
+			}
+		}
+	});
+
+	it("keeps save, allocatePath and allocateId fail-closed on out-of-range descendants", async () => {
+		const outOfRange = "9007199254740992";
+		const seed = async () => {
+			const { store, dir } = await openRoot(0);
+			fsSync.writeFileSync(path.join(dir, ".artifact-id-5"), "", { flag: "wx", mode: 0o600 });
+			fsSync.writeFileSync(path.join(dir, "5.read.log"), "five", { flag: "wx", mode: 0o600 });
+			fsSync.writeFileSync(path.join(dir, `${outOfRange}.log`), "big", { flag: "wx", mode: 0o600 });
+			return { store, dir };
+		};
+		for (const targetKind of ["plain", "store"] as const) {
+			const make = (store: ManagedSessionDescendantStore, dir: string) =>
+				new ArtifactManager(targetKind === "store" ? store : dir);
+
+			{
+				const { store, dir } = await seed();
+				const manager = make(store, dir);
+				expect(await manager.exists("5")).toBe(true);
+				await expect(manager.save("x", "read")).rejects.toThrow("artifact_id_out_of_range");
+				await expect(manager.allocatePath("read")).rejects.toThrow("artifact_id_out_of_range");
+				expect(() => manager.allocateId()).toThrow("artifact_id_out_of_range");
+			}
+
+			{
+				const { store, dir } = await seed();
+				const saveManager = make(store, dir);
+				await expect(saveManager.save("x", "read")).rejects.toThrow("artifact_id_out_of_range");
+				expect(() => saveManager.allocateId()).toThrow("artifact_id_out_of_range");
+				const pathManager = make(store, dir);
+				await expect(pathManager.allocatePath("read")).rejects.toThrow("artifact_id_out_of_range");
+				expect(() => pathManager.allocateId()).toThrow("artifact_id_out_of_range");
+			}
+		}
+	});
+
+	it("gives a concurrent lookup its result and an allocator its range error from one shared scan", async () => {
+		const outOfRange = "9007199254740992";
+		for (const targetKind of ["plain", "store"] as const) {
+			for (const allocator of ["save", "allocatePath"] as const) {
+				for (const order of ["lookup-first", "allocator-first"] as const) {
+					const { store, dir } = await openRoot(0);
+					fsSync.writeFileSync(path.join(dir, ".artifact-id-5"), "", { flag: "wx", mode: 0o600 });
+					fsSync.writeFileSync(path.join(dir, "5.read.log"), "five", { flag: "wx", mode: 0o600 });
+					fsSync.writeFileSync(path.join(dir, `${outOfRange}.log`), "big", {
+						flag: "wx",
+						mode: 0o600,
+					});
+					const past = new Date(Date.now() - 1000);
+					fsSync.utimesSync(dir, past, past);
+					const manager = new ArtifactManager(targetKind === "store" ? store : dir);
+					const counter = installRootCounter(dir);
+					const startAllocator = () =>
+						allocator === "save" ? manager.save("x", "read") : manager.allocatePath("read");
+					let lookup: Promise<boolean>;
+					let allocation: Promise<unknown>;
+					if (order === "lookup-first") {
+						lookup = manager.exists("5");
+						allocation = startAllocator();
+					} else {
+						allocation = startAllocator();
+						lookup = manager.exists("5");
+					}
+					const [lookupResult, allocationResult] = await Promise.allSettled([lookup, allocation]);
+					expect(lookupResult).toEqual({ status: "fulfilled", value: true });
+					expect(allocationResult.status).toBe("rejected");
+					if (allocationResult.status === "rejected")
+						expect(String(allocationResult.reason)).toContain("artifact_id_out_of_range");
+					expect(counter.asyncListings).toBe(1);
+					const listingsAfterAllocation = counter.listings;
+					expect(() => manager.allocateId()).toThrow("artifact_id_out_of_range");
+					expect(await manager.exists("5")).toBe(true);
+					expect(counter.listings).toBe(listingsAfterAllocation);
+					counter.restore();
+				}
+			}
+		}
+	});
+
+	it("gives a sync allocator its range error while a lookup refresh is in flight", async () => {
+		const outOfRange = "9007199254740992";
+		for (const targetKind of ["plain", "store"] as const) {
+			const { store, dir } = await openRoot(0);
+			fsSync.writeFileSync(path.join(dir, ".artifact-id-5"), "", { flag: "wx", mode: 0o600 });
+			fsSync.writeFileSync(path.join(dir, "5.read.log"), "five", { flag: "wx", mode: 0o600 });
+			fsSync.writeFileSync(path.join(dir, `${outOfRange}.log`), "big", { flag: "wx", mode: 0o600 });
+			const manager = new ArtifactManager(targetKind === "store" ? store : dir);
+			expect(await manager.exists("5")).toBe(true);
+			const past = new Date(Date.now() - 1000);
+			fsSync.utimesSync(dir, past, past);
+			const refresh = manager.exists("5");
+			expect(() => manager.allocateId()).toThrow("artifact_id_out_of_range");
+			expect(await refresh).toBe(true);
+		}
+	});
+
+	it("falls back to listing when a claim file is unusable", async () => {
+		for (const targetKind of ["plain", "store"] as const) {
+			for (const variant of [
+				"symlink",
+				"directory",
+				"oversized",
+				"mismatched",
+				"stale-named",
+				"hardlink",
+			] as const) {
+				const { store, dir } = await openRoot(0);
+				fsSync.writeFileSync(path.join(dir, "5.read.log"), "five", { flag: "wx", mode: 0o600 });
+				const claimPath = path.join(dir, ".artifact-id-5");
+				if (variant === "symlink") fsSync.symlinkSync("5.read.log", claimPath);
+				else if (variant === "directory") fsSync.mkdirSync(claimPath);
+				else if (variant === "oversized")
+					fsSync.writeFileSync(claimPath, "x".repeat(4097), { flag: "wx", mode: 0o600 });
+				else if (variant === "mismatched")
+					fsSync.writeFileSync(claimPath, "6.read.log", { flag: "wx", mode: 0o600 });
+				else if (variant === "stale-named")
+					fsSync.writeFileSync(claimPath, "5.other.log", { flag: "wx", mode: 0o600 });
+				else {
+					const source = path.join(dir, "claim-source");
+					fsSync.writeFileSync(source, "", { flag: "wx", mode: 0o600 });
+					fsSync.linkSync(source, claimPath);
+				}
+				const manager = new ArtifactManager(targetKind === "store" ? store : dir);
+				expect(await manager.exists("5")).toBe(true);
+				expect(await manager.getPath("5")).toBe(path.join(dir, "5.read.log"));
+				expect(await manager.readRange("5")).toBe("five");
+				expect(await consumeStream(await manager.openReadStream("5"))).toBe("five");
+			}
+		}
+	});
 
 	it("keeps sync allocateId claims empty and resolves their published payload", async () => {
 		const { store, dir } = await openRoot(0);

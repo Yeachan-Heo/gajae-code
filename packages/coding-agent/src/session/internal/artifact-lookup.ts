@@ -169,7 +169,6 @@ export interface ArtifactLookupAccess<T> {
 	legacyEntry(id: string): LegacyArtifactEntry | undefined;
 	rootStampChanged(): boolean;
 	listingStampChanged(): boolean;
-	orphanStampChanged(): boolean;
 }
 
 const AMBIGUOUS = (id: string) => new Error(`artifact://${id} ambiguous id`);
@@ -183,13 +182,13 @@ function needsCachedRefresh(
 	if (access.rootStampChanged()) return true;
 	if (claim.kind === "empty") {
 		if (entry === undefined) return true;
-		if (entry.kind === "claimOnly") return access.orphanStampChanged();
+		if (entry.kind === "claimOnly") return true;
 		if (entry.kind === "file" && entry.claimed && entry.claim) {
 			return entry.claim.ino !== claim.identity.ino || entry.claim.ctimeNs !== claim.identity.ctimeNs;
 		}
 		return false;
 	}
-	return entry?.kind === "claimOnly" && access.orphanStampChanged();
+	return entry?.kind === "claimOnly";
 }
 
 /**
@@ -200,7 +199,7 @@ function needsCachedRefresh(
  */
 export async function resolveArtifactById<T>(id: string, access: ArtifactLookupAccess<T>): Promise<T | null> {
 	const claim = access.readClaim(id);
-	if (claim.kind === "named") return access.verifyLeaf(claim.filename);
+	if (claim.kind === "named") return access.verifyLeaf(claim.filename) ?? access.listDirect(id);
 	if (claim.kind === "invalid") return access.listDirect(id);
 
 	let fresh = await access.ensureLegacyState(false);

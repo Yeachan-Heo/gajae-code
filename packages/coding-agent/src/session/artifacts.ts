@@ -21,7 +21,7 @@ import {
 } from "../sdk/session-readonly/inspection";
 import type { SessionStorageStat } from "../sdk/session-readonly/storage";
 import type { EvictedToolOutputHandle } from "../tools/output-meta";
-import { artifactFileId, findArtifactFilename, observedArtifactId } from "./artifact-filename";
+import { artifactFileId, findArtifactFilename } from "./artifact-filename";
 import {
 	type ArtifactLookupAccess,
 	captureLookupRootStamp,
@@ -31,6 +31,7 @@ import {
 	type LookupClaimRead,
 	type LookupRootStamp,
 	MAX_ARTIFACT_CLAIM_BYTES,
+	type ParsedArtifactClaim,
 	parseArtifactClaimBytes,
 	resolveArtifactById,
 	sameLookupRootStamp,
@@ -101,6 +102,13 @@ const MAX_CLAIM_FILENAME_BYTES = 255;
 
 function claimFilenameTooLong(id: string): boolean {
 	return Buffer.byteLength(`${ARTIFACT_CLAIM_PREFIX}${id}`, "utf8") > MAX_CLAIM_FILENAME_BYTES;
+}
+
+function observedAllocationId(name: string): number | null {
+	const match = artifactFileId(name) ?? /^\.artifact-id-(\d+)$/.exec(name)?.[1];
+	if (!match) return -1;
+	const id = Number(match);
+	return Number.isSafeInteger(id) ? id : null;
 }
 
 // An ordinary directory can contain a link to an issued marker or payload.
@@ -186,12 +194,6 @@ function normalizeByteRange(size: number, range: ArtifactByteRange): { start: nu
 
 const ARTIFACT_STREAM_CHUNK_BYTES = 64 * 1024;
 const ARTIFACT_RANGE_READ_CHUNK_BYTES = 64 * 1024 * 1024;
-const LOOKUP_STAMP_TRUST_MARGIN_MS = 20;
-
-function lookupStampClearlyOlderThanListing(stamp: LookupRootStamp, listingStartedMs: number): boolean {
-	const newestMs = Number((stamp.mtimeNs > stamp.ctimeNs ? stamp.mtimeNs : stamp.ctimeNs) / 1_000_000n);
-	return newestMs <= listingStartedMs - LOOKUP_STAMP_TRUST_MARGIN_MS;
-}
 type AttemptStagingCleanupClassification = { kind: "authorized_quarantine" } | { kind: "failure"; error: unknown };
 
 function classifyAttemptStagingCleanupFailure(error: unknown): AttemptStagingCleanupClassification {
@@ -247,6 +249,8 @@ export interface ArtifactByteRange {
  */
 export class ArtifactManager {
 	#nextId = 0;
+	#allocationOutOfRange = false;
+	#outOfRangeNames: string[] = [];
 	readonly #dir: string;
 	readonly #store: ManagedSessionDescendantStore | undefined;
 	#namespaceReservation: ArtifactNamespaceManagerLease | undefined;
@@ -261,7 +265,6 @@ export class ArtifactManager {
 	#ownRootStamp: LookupRootStamp | undefined;
 	#lookupExternalRootChange = false;
 	#lookupExternalRootChangeRevision = 0;
-	#lookupRootStampTrusted = false;
 	#initializedComplete = false;
 	readonly #attemptId: string | undefined;
 	readonly #allocatedIds = new Set<string>();
@@ -444,6 +447,29 @@ export class ArtifactManager {
 			await this.#refreshExistingIds();
 			this.#assertNamespace();
 		}
+		if (this.#allocationOutOfRange) {
+			if (this.#outOfRangeStillPresent()) throw new Error("artifact_id_out_of_range");
+			await this.#refreshExistingIds();
+			this.#assertNamespace();
+			if (this.#allocationOutOfRange) throw new Error("artifact_id_out_of_range");
+		}
+	}
+
+	#outOfRangeStillPresent(): boolean {
+		for (const name of this.#outOfRangeNames) {
+			try {
+				if (
+					fsSync.lstatSync(path.join(this.#dir, name), {
+						bigint: true,
+						throwIfNoEntry: false,
+					})
+				)
+					return true;
+			} catch {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	#refreshExistingIds(): Promise<void> {
@@ -472,6 +498,7 @@ export class ArtifactManager {
 	}
 
 	#takeCandidateBlock(count: number): number {
+		if (this.#allocationOutOfRange) throw new Error("artifact_id_out_of_range");
 		const start = this.#nextId;
 		const last = start + (count - 1);
 		if (start < 0 || !Number.isSafeInteger(last)) throw new Error("artifact_id_out_of_range");
@@ -525,6 +552,11 @@ export class ArtifactManager {
 	#claimNextIdSync(): number {
 		if (!this.#initializedComplete)
 			throw new Error("ArtifactManager must be initialized before synchronous allocation");
+		if (this.#allocationOutOfRange) {
+			if (this.#outOfRangeStillPresent()) throw new Error("artifact_id_out_of_range");
+			this.#refreshExistingIdsSync();
+			if (this.#allocationOutOfRange) throw new Error("artifact_id_out_of_range");
+		}
 		let conflicts = 0;
 		for (let attempt = 0; attempt < MAX_ID_CLAIM_ATTEMPTS; attempt++) {
 			const id = this.#takeCandidateBlock(1);
@@ -851,6 +883,7 @@ export class ArtifactManager {
 			}
 			// Only a confirmed explicit rollback retires the body proof. Keep the ID reserved.
 			if (proof && this.#savedFiles.get(filename) === proof) this.#savedFiles.delete(filename);
+			this.#noteOwnRawPayload(filename);
 			this.#noteOwnMutation();
 			return true;
 		} catch {
@@ -858,12 +891,23 @@ export class ArtifactManager {
 		}
 	}
 
-	#buildLegacyLookupState(names: readonly string[]): { maxId: number; map: LegacyArtifactMap } {
+	#buildLegacyLookupState(names: readonly string[]): {
+		maxId: number;
+		map: LegacyArtifactMap;
+		allocationOutOfRange: boolean;
+		outOfRangeNames: string[];
+	} {
 		let maxId = -1;
+		let allocationOutOfRange = false;
+		const outOfRangeNames: string[] = [];
 		const payloads = new Map<string, string[]>();
 		const claims = new Set<string>();
 		for (const name of names) {
-			maxId = Math.max(maxId, observedArtifactId(name));
+			const observed = observedAllocationId(name);
+			if (observed === null) {
+				allocationOutOfRange = true;
+				outOfRangeNames.push(name);
+			} else maxId = Math.max(maxId, observed);
 			const payloadId = artifactFileId(name);
 			if (payloadId !== undefined) {
 				let files = payloads.get(payloadId);
@@ -887,10 +931,15 @@ export class ArtifactManager {
 				entries.push({ kind: "file", id, filename: files[0]!, claimed: false });
 				continue;
 			}
-			const claimStat = fsSync.lstatSync(path.join(this.#dir, `.artifact-id-${id}`), {
-				bigint: true,
-				throwIfNoEntry: false,
-			});
+			let claimStat: fsSync.BigIntStats | undefined;
+			try {
+				claimStat = fsSync.lstatSync(path.join(this.#dir, `${ARTIFACT_CLAIM_PREFIX}${id}`), {
+					bigint: true,
+					throwIfNoEntry: false,
+				});
+			} catch {
+				claimStat = undefined;
+			}
 			if (claimStat?.isFile() && !claimStat.isSymbolicLink()) {
 				entries.push({
 					kind: "file",
@@ -904,7 +953,7 @@ export class ArtifactManager {
 			}
 		}
 		for (const id of claims) if (!payloads.has(id)) entries.push({ kind: "claimOnly", id });
-		return { maxId, map: LegacyArtifactMap.build(entries) };
+		return { maxId, map: LegacyArtifactMap.build(entries), allocationOutOfRange, outOfRangeNames };
 	}
 
 	#lookupEntry(id: string): LegacyArtifactEntry | undefined {
@@ -948,12 +997,6 @@ export class ArtifactManager {
 		return current === null || !sameLookupRootStamp(current, this.#lookupRootStamp);
 	}
 
-	#lookupOrphanStampChanged(): boolean {
-		if (!this.#lookupRootStampTrusted || !this.#lookupRootStamp) return true;
-		const current = captureLookupRootStamp(this.#dir);
-		return current === null || !sameLookupRootStamp(current, this.#lookupRootStamp);
-	}
-
 	#notePreOwnMutation(): void {
 		if (!this.#legacyArtifacts || !this.#lookupRootStamp) return;
 		const current = captureLookupRootStamp(this.#dir);
@@ -969,16 +1012,20 @@ export class ArtifactManager {
 	}
 
 	#installLegacyLookupState(
-		built: { maxId: number; map: LegacyArtifactMap },
+		built: {
+			maxId: number;
+			map: LegacyArtifactMap;
+			allocationOutOfRange: boolean;
+			outOfRangeNames: string[];
+		},
 		rootBefore: LookupRootStamp | null,
-		listingStartedMs: number,
 		externalRevision: number,
 	): void {
 		this.#nextId = Math.max(this.#nextId, built.maxId + 1);
+		this.#allocationOutOfRange = built.allocationOutOfRange;
+		this.#outOfRangeNames = built.outOfRangeNames;
 		this.#legacyArtifacts = built.map;
 		this.#lookupRootStamp = rootBefore ?? undefined;
-		this.#lookupRootStampTrusted =
-			rootBefore !== null && lookupStampClearlyOlderThanListing(rootBefore, listingStartedMs);
 		this.#initializedComplete = true;
 		this.#ownRootStamp = undefined;
 		if (this.#lookupExternalRootChangeRevision === externalRevision) this.#lookupExternalRootChange = false;
@@ -996,7 +1043,6 @@ export class ArtifactManager {
 		// Only root names are hints for the next no-replace claim. A full tree
 		// snapshot is bounded for copy/deletion and may reject a large session;
 		// treating that failure as an empty directory replays every prior claim.
-		const listingStartedMs = Date.now();
 		const rootBefore = captureLookupRootStamp(this.#dir);
 		const externalRevision = this.#lookupExternalRootChangeRevision;
 		this.#store?.assertBound();
@@ -1005,11 +1051,10 @@ export class ArtifactManager {
 		this.#store?.assertBound();
 		const built = this.#buildLegacyLookupState(names);
 		this.#store?.assertBound();
-		this.#installLegacyLookupState(built, rootBefore, listingStartedMs, externalRevision);
+		this.#installLegacyLookupState(built, rootBefore, externalRevision);
 	}
 
 	#refreshExistingIdsSync(): void {
-		const listingStartedMs = Date.now();
 		const rootBefore = captureLookupRootStamp(this.#dir);
 		const externalRevision = this.#lookupExternalRootChangeRevision;
 		this.#store?.assertBound();
@@ -1023,7 +1068,7 @@ export class ArtifactManager {
 		this.#store?.assertBound();
 		const built = this.#buildLegacyLookupState(names);
 		this.#store?.assertBound();
-		this.#installLegacyLookupState(built, rootBefore, listingStartedMs, externalRevision);
+		this.#installLegacyLookupState(built, rootBefore, externalRevision);
 	}
 
 	/**
@@ -1859,29 +1904,29 @@ export class ArtifactManager {
 				fd = fsSync.openSync(claimPath, O_RDONLY | (O_NOFOLLOW ?? 0) | (O_NONBLOCK ?? 0));
 			} catch (error) {
 				if ((error as NodeJS.ErrnoException).code === "ENOENT") return { kind: "absent" };
-				throw error;
+				return { kind: "invalid" };
 			}
 			try {
 				const before = fsSync.fstatSync(fd, { bigint: true });
-				if (!before.isFile() || before.nlink !== 1n) throw new Error("source_changed");
+				if (!before.isFile() || before.nlink !== 1n) return { kind: "invalid" };
 				if (process.platform !== "win32") {
 					const uid = process.geteuid?.();
 					if ((uid !== undefined && before.uid !== BigInt(uid)) || (before.mode & 0o077n) !== 0n)
-						throw new Error("mode_mismatch");
+						return { kind: "invalid" };
 				}
 				if (before.size > BigInt(MAX_ARTIFACT_CLAIM_BYTES)) return { kind: "invalid" };
-				if (!Number.isSafeInteger(Number(before.size)) || before.size < 0n) throw new Error("source_changed");
+				if (!Number.isSafeInteger(Number(before.size)) || before.size < 0n) return { kind: "invalid" };
 				if (before.size === 0n) return { kind: "empty", identity: { ino: before.ino, ctimeNs: before.ctimeNs } };
 				const bytes = Buffer.alloc(Number(before.size));
 				let offset = 0;
 				while (offset < bytes.byteLength) {
 					const count = fsSync.readSync(fd, bytes, offset, bytes.byteLength - offset, offset);
-					if (count === 0) throw new Error("source_changed");
+					if (count === 0) return { kind: "invalid" };
 					offset += count;
 				}
 				const after = fsSync.fstatSync(fd, { bigint: true });
 				const named = fsSync.lstatSync(claimPath, { bigint: true, throwIfNoEntry: false });
-				if (!named) throw new Error("source_changed");
+				if (!named) return { kind: "invalid" };
 				if (
 					!named.isFile() ||
 					named.isSymbolicLink() ||
@@ -1891,36 +1936,46 @@ export class ArtifactManager {
 					named.dev !== before.dev ||
 					named.ino !== before.ino
 				)
-					throw new Error("source_changed");
+					return { kind: "invalid" };
 				const parsed = parseArtifactClaimBytes(bytes, id);
 				return parsed.kind === "empty"
 					? { kind: "empty", identity: { ino: before.ino, ctimeNs: before.ctimeNs } }
 					: parsed;
+			} catch {
+				return { kind: "invalid" };
 			} finally {
-				fsSync.closeSync(fd);
+				try {
+					fsSync.closeSync(fd);
+				} catch {}
 			}
 		}
 		const root = plainRoot!;
 		const claimPath = path.join(root.canonicalPath, claimName);
-		const stat = fsSync.lstatSync(claimPath, { bigint: true, throwIfNoEntry: false });
+		let stat: fsSync.BigIntStats | undefined;
+		try {
+			stat = fsSync.lstatSync(claimPath, { bigint: true, throwIfNoEntry: false });
+		} catch {
+			return { kind: "invalid" };
+		}
 		if (!stat) return { kind: "absent" };
-		if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n) throw new Error("source_changed");
+		if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n) return { kind: "invalid" };
 		if (stat.size > BigInt(MAX_ARTIFACT_CLAIM_BYTES)) return { kind: "invalid" };
 		if (stat.size === 0n) return { kind: "empty", identity: { ino: stat.ino, ctimeNs: stat.ctimeNs } };
 		let lease: ExplicitArtifactRead | null = null;
+		let parsed: ParsedArtifactClaim = { kind: "invalid" };
 		try {
 			lease = openVerifiedArtifact(root, claimName);
 			const bytes = lease.readRange(0, lease.size);
-			const parsed = parseArtifactClaimBytes(bytes, id);
-			return parsed.kind === "empty"
-				? { kind: "empty", identity: { ino: stat.ino, ctimeNs: stat.ctimeNs } }
-				: parsed;
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return { kind: "absent" };
-			throw error;
-		} finally {
-			lease?.close();
+			parsed = parseArtifactClaimBytes(bytes, id);
+		} catch {
+			parsed = { kind: "invalid" };
 		}
+		try {
+			lease?.close();
+		} catch {
+			parsed = { kind: "invalid" };
+		}
+		return parsed.kind === "empty" ? { kind: "empty", identity: { ino: stat.ino, ctimeNs: stat.ctimeNs } } : parsed;
 	}
 
 	async #resolveOrdinaryStore(id: string): Promise<StoreArtifactCapture | null> {
@@ -1953,7 +2008,6 @@ export class ArtifactManager {
 			legacyEntry: id => this.#lookupEntry(id),
 			rootStampChanged: () => this.#lookupRootStampChanged(),
 			listingStampChanged: () => this.#lookupListingStampChanged(),
-			orphanStampChanged: () => this.#lookupOrphanStampChanged(),
 		};
 		const resolved = await resolveArtifactById(id, access);
 		store.assertBound();
@@ -2000,7 +2054,6 @@ export class ArtifactManager {
 			legacyEntry: id => this.#lookupEntry(id),
 			rootStampChanged: () => this.#lookupRootStampChanged(),
 			listingStampChanged: () => this.#lookupListingStampChanged(),
-			orphanStampChanged: () => this.#lookupOrphanStampChanged(),
 		};
 		const resolved = await resolveArtifactById(id, access);
 		assertManagedDirectoryRoot(root);
