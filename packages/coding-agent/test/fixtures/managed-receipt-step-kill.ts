@@ -8,11 +8,11 @@ import {
 	replaceManagedFileSync,
 } from "../../src/session/internal/managed-session-storage";
 
-const [root, step] = process.argv.slice(2);
+const [root, step, targetName = "session.jsonl"] = process.argv.slice(2);
 if (!root || !step) throw new Error("Invalid fixture arguments");
 const baseDir = path.join(root, "scope");
 fs.mkdirSync(baseDir, { recursive: true, mode: 0o700 });
-const destination = path.join(baseDir, "session.jsonl");
+const destination = path.join(baseDir, targetName);
 await Bun.write(destination, "predecessor\n");
 fs.chmodSync(destination, 0o600);
 ManagedSessionStorageTestHooks.forcePathBacked = true;
@@ -33,7 +33,17 @@ if (step === "old-writer-post-exchange" || step === "current-writer-post-exchang
 	ManagedSessionStorageTestHooks.afterReplaceStep = (current, target) => {
 		if (current !== "cleanup-receipt" || target !== destination) return;
 		// This hook runs synchronously between native cleanup steps and cannot await Bun.file/Bun.write.
-		const receiptName = fs.readdirSync(baseDir).find(name => name.startsWith(".gjc-replace-cleanup-"));
+		const receiptName = fs.readdirSync(baseDir).find(name => {
+			if (!name.startsWith(".gjc-replace-cleanup-")) return false;
+			try {
+				const candidate = JSON.parse(fs.readFileSync(path.join(baseDir, name), "utf8")) as {
+					destination?: unknown;
+				};
+				return candidate.destination === destination;
+			} catch {
+				return false;
+			}
+		});
 		if (!receiptName) throw new Error("Old writer cleanup receipt is missing");
 		const receipt = JSON.parse(fs.readFileSync(path.join(baseDir, receiptName), "utf8")) as { staging?: unknown };
 		if (typeof receipt.staging !== "string") throw new Error("Old writer receipt staging is missing");

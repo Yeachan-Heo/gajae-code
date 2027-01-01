@@ -128,14 +128,17 @@ function markerFiles(targetRoot: string): string[] {
 	return files;
 }
 
-function spawnKillFixture(step: string) {
-	return Bun.spawn([process.execPath, "--no-env-file", killFixture, root, step], {
-		cwd: repoRoot,
-		env: { ...process.env, GJC_SDK_DISABLE: "1", RAYON_NUM_THREADS: "1", UV_THREADPOOL_SIZE: "1" },
-		stdin: "ignore",
-		stdout: "ignore",
-		stderr: "pipe",
-	});
+function spawnKillFixture(step: string, targetName?: string) {
+	return Bun.spawn(
+		[process.execPath, "--no-env-file", killFixture, root, step, ...(targetName === undefined ? [] : [targetName])],
+		{
+			cwd: repoRoot,
+			env: { ...process.env, GJC_SDK_DISABLE: "1", RAYON_NUM_THREADS: "1", UV_THREADPOOL_SIZE: "1" },
+			stdin: "ignore",
+			stdout: "ignore",
+			stderr: "pipe",
+		},
+	);
 }
 
 interface ManagedFileSnapshot {
@@ -216,7 +219,11 @@ describe("pending-work receipt migration and crash recovery", () => {
 			} else if (step === "receipt-pending") {
 				expect(pending).toHaveLength(1);
 				expect(cleanup).toEqual([]);
-				expect(markers).toEqual([]);
+				expect(markers).toHaveLength(1);
+				expect(JSON.parse(await Bun.file(markers[0]!).text())).toMatchObject({
+					version: 1,
+					pendingName: pending[0],
+				});
 				expect(destinationText).toBe("predecessor\n");
 			} else if (step === "pending-work") {
 				expect(pending).toHaveLength(1);
@@ -274,7 +281,7 @@ describe("pending-work receipt migration and crash recovery", () => {
 		});
 	}
 
-	it("aborts before mutation when durable marker registration fails, then recovers the pending receipt cold", async () => {
+	it("aborts before publishing a receipt when durable marker registration fails, then recovers cleanly", async () => {
 		const scope = createScope(root);
 		const destination = path.join(scope, "session.jsonl");
 		await writePrivateFile(destination, "predecessor\n");
@@ -294,11 +301,12 @@ describe("pending-work receipt migration and crash recovery", () => {
 			const afterFailure = await snapshot(destination);
 			expect(afterFailure.ino).toBe(before.ino);
 			expect(afterFailure.sha256).toBe(before.sha256);
-			expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-receipt-pending-"))).toHaveLength(1);
+			expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-"))).toEqual([]);
 		} finally {
 			store.close();
 		}
 		fs.unlinkSync(path.join(root, ".gjc-pending-work"));
+		expect(markerFiles(root)).toEqual([]);
 		const recovered = openStore(root, scope);
 		try {
 			recovered.replaceSync("session.jsonl", Buffer.from("recovered\n"));
@@ -307,7 +315,7 @@ describe("pending-work receipt migration and crash recovery", () => {
 			recovered.close();
 		}
 		expect(await Bun.file(destination).text()).toBe("recovered again\n");
-		expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-cleanup-"))).toEqual([]);
+		expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-"))).toEqual([]);
 		expect(markerFiles(root)).toEqual([]);
 	});
 
@@ -342,7 +350,7 @@ describe("pending-work receipt migration and crash recovery", () => {
 		expect(markerFiles(root)).toEqual([]);
 	});
 
-	it("finds a marker left by a killed process without walking the root", async () => {
+	it("recovers a killed process's dead-publisher marker with one cold pass", async () => {
 		const scope = createScope(root);
 		const destination = path.join(scope, "session.jsonl");
 		await writePrivateFile(destination, "predecessor\n");
@@ -358,11 +366,14 @@ describe("pending-work receipt migration and crash recovery", () => {
 			const counter = installRootEntryCounter(scope);
 			try {
 				live.replaceSync("session.jsonl", Buffer.from("live recovered\n"));
+				expect(counter.entries).toBeGreaterThan(0);
+				counter.reset();
+				live.replaceSync("session.jsonl", Buffer.from("live warm again\n"));
 				expect(counter.entries).toBe(0);
 			} finally {
 				counter.restore();
 			}
-			expect(await Bun.file(destination).text()).toBe("live recovered\n");
+			expect(await Bun.file(destination).text()).toBe("live warm again\n");
 			expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-"))).toEqual([]);
 			expect(markerFiles(root)).toEqual([]);
 		} finally {
@@ -401,6 +412,14 @@ describe("pending-work receipt migration and crash recovery", () => {
 			try {
 				warm.replaceSync("session.jsonl", Buffer.from("warm save\n"));
 				expect(counter.entries).toBe(0);
+				counter.reset();
+				expect(warm.readExpected("session.jsonl")?.bytes.toString("utf8")).toBe("warm save\n");
+				expect(counter.entries).toBe(0);
+				warm.publishNoReplaceSync("next-id", Buffer.from("41\n"), "artifact-id-control");
+				expect(counter.entries).toBe(0);
+				expect(await Bun.file(path.join(scope, "next-id")).text()).toBe("41\n");
+				expect(warm.readExpected("next-id")?.bytes.toString("utf8")).toBe("41\n");
+				expect(counter.entries).toBe(0);
 			} finally {
 				counter.restore();
 			}
@@ -425,6 +444,7 @@ describe("pending-work receipt migration and crash recovery", () => {
 				counter.restore();
 			}
 			expect(await Bun.file(destination).text()).toBe("cold recovered again\n");
+			expect(await Bun.file(path.join(scope, "next-id")).text()).toBe("41\n");
 			expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-receipt-pending-"))).toEqual([]);
 			expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-cleanup-"))).toEqual([]);
 			expect(markerFiles(root)).toEqual([]);
@@ -432,13 +452,68 @@ describe("pending-work receipt migration and crash recovery", () => {
 			reopened.close();
 		}
 	});
+
+	it("keeps a durable pre-publication marker across concurrent sweeps and removes it later", async () => {
+		const scope = createScope(root);
+		const child = spawnKillFixture("marker-before-receipt");
+		await child.exited;
+		if (child.exitCode !== null) {
+			throw new Error(
+				`Fixture exited ${child.exitCode} without killing: ${await new Response(child.stderr).text()}`,
+			);
+		}
+		const entries = fs.readdirSync(scope);
+		expect(entries.filter(name => name.startsWith(".gjc-replace-receipt-pending-"))).toEqual([]);
+		expect(entries.filter(name => name.startsWith(".gjc-replace-cleanup-"))).toEqual([]);
+		const prepared = entries.filter(name => name.startsWith(".gjc-replace-receipt-prepared-"));
+		expect(prepared).toHaveLength(1);
+		const markers = markerFiles(root);
+		expect(markers).toHaveLength(1);
+		const record = JSON.parse(await Bun.file(markers[0]!).text()) as Record<string, unknown>;
+		expect(record).toMatchObject({
+			version: 1,
+			parentComponents: ["scope"],
+			preparedName: prepared[0],
+		});
+		const pendingName = record.pendingName as string;
+		const cleanupName = record.cleanupName as string;
+		expect(pendingName.startsWith(".gjc-replace-receipt-pending-")).toBe(true);
+		expect(cleanupName.startsWith(".gjc-replace-cleanup-")).toBe(true);
+		expect(fs.existsSync(path.join(scope, pendingName))).toBe(false);
+		expect(fs.existsSync(path.join(scope, cleanupName))).toBe(false);
+
+		const concurrent = openStore(root, scope);
+		try {
+			concurrent.publishNoReplaceSync("concurrent.log", Buffer.from("concurrent\n"));
+		} finally {
+			concurrent.close();
+		}
+		expect(markerFiles(root)).toEqual(markers);
+		expect(fs.existsSync(path.join(scope, prepared[0]!))).toBe(true);
+		expect(fs.existsSync(path.join(scope, pendingName))).toBe(false);
+		expect(fs.existsSync(path.join(scope, cleanupName))).toBe(false);
+
+		const aged = new Date(Date.now() - SCRUBBED_REMNANT_MIN_AGE_MS - 5_000);
+		fs.utimesSync(markers[0]!, aged, aged);
+		const later = openStore(root, scope);
+		try {
+			later.publishNoReplaceSync("later.log", Buffer.from("later\n"));
+		} finally {
+			later.close();
+		}
+		expect(markerFiles(root)).toEqual([]);
+		expect(fs.existsSync(path.join(scope, prepared[0]!))).toBe(false);
+		expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-"))).toEqual([]);
+		expect(await Bun.file(path.join(scope, "session.jsonl")).text()).toBe("predecessor\n");
+	});
 });
 
 describe("unindexed old-writer recovery and marker failures", () => {
 	async function interruptOldWriterAfterExchange(
 		step: "old-writer-post-exchange" | "current-writer-post-exchange" = "old-writer-post-exchange",
+		targetName?: string,
 	): Promise<void> {
-		const child = spawnKillFixture(step);
+		const child = spawnKillFixture(step, targetName);
 		await child.exited;
 		if (child.exitCode !== null) {
 			throw new Error(
@@ -513,6 +588,70 @@ describe("unindexed old-writer recovery and marker failures", () => {
 		},
 	);
 
+	it.skipIf(process.platform === "win32")(
+		"resolves a differently cased literal-backslash root alias by filesystem identity",
+		async () => {
+			const realNative = fs.realpathSync.native;
+			vi.spyOn(fs.realpathSync, "native").mockImplementation(((pathname: fs.PathLike) => {
+				if (String(pathname).includes("\\")) {
+					const error = new Error("ENOENT: no such file or directory") as NodeJS.ErrnoException;
+					error.code = "ENOENT";
+					throw error;
+				}
+				return realNative(pathname);
+			}) as typeof fs.realpathSync.native);
+			const actualRoot = path.join(root, "CaseRoot\\Managed");
+			const actualScope = path.join(actualRoot, "scope");
+			fs.mkdirSync(actualScope, { recursive: true, mode: 0o700 });
+			const aliasRoot = path.join(root, "caseroot\\managed");
+			const aliasScope = path.join(aliasRoot, "scope");
+			// Linux is case-sensitive; simulate a case-insensitive volume by mapping the
+			// differently cased root prefix to the same directories in lstat.
+			const realLstat = fs.lstatSync;
+			vi.spyOn(fs, "lstatSync").mockImplementation(((target: fs.PathLike, options?: fs.StatSyncOptions) => {
+				const resolved = path.resolve(String(target));
+				if (resolved === aliasRoot || resolved.startsWith(`${aliasRoot}${path.sep}`)) {
+					const mapped = path.join(actualRoot, path.relative(aliasRoot, resolved));
+					return realLstat(mapped, options as never);
+				}
+				return realLstat(target, options as never);
+			}) as typeof fs.lstatSync);
+			const authority = managedDirectoryRoot(actualRoot);
+			const aliased = new ManagedSessionDescendantStore(authority, aliasScope);
+			try {
+				aliased.publishNoReplaceSync("saved.log", Buffer.from("via alias\n"));
+				expect(await Bun.file(path.join(actualScope, "saved.log")).text()).toBe("via alias\n");
+			} finally {
+				aliased.close();
+			}
+			vi.restoreAllMocks();
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"keeps differently cased literal-backslash directories distinct on a case-sensitive volume",
+		async () => {
+			const realNative = fs.realpathSync.native;
+			vi.spyOn(fs.realpathSync, "native").mockImplementation(((pathname: fs.PathLike) => {
+				if (String(pathname).includes("\\")) {
+					const error = new Error("ENOENT: no such file or directory") as NodeJS.ErrnoException;
+					error.code = "ENOENT";
+					throw error;
+				}
+				return realNative(pathname);
+			}) as typeof fs.realpathSync.native);
+			const upperRoot = path.join(root, "CaseDistinct\\Root");
+			const lowerRoot = path.join(root, "casedistinct\\root");
+			fs.mkdirSync(path.join(upperRoot, "scope"), { recursive: true, mode: 0o700 });
+			fs.mkdirSync(path.join(lowerRoot, "scope"), { recursive: true, mode: 0o700 });
+			const authority = managedDirectoryRoot(upperRoot);
+			expect(() => new ManagedSessionDescendantStore(authority, path.join(lowerRoot, "scope"))).toThrow(
+				"Managed path escapes configured root",
+			);
+			vi.restoreAllMocks();
+		},
+	);
+
 	it("leaves a failed marker registration discoverable by the active store's next mutation", async () => {
 		const scope = createScope(root);
 		const destination = path.join(scope, "session.jsonl");
@@ -529,8 +668,9 @@ describe("unindexed old-writer recovery and marker failures", () => {
 				"managed_replace_cleanup_receipt_invalid",
 			);
 			delete ManagedSessionStorageTestHooks.afterReplaceStep;
-			expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-receipt-pending-"))).toHaveLength(1);
+			expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-"))).toEqual([]);
 			fs.unlinkSync(path.join(root, ".gjc-pending-work"));
+			expect(markerFiles(root)).toEqual([]);
 			store.replaceSync("session.jsonl", Buffer.from("recovered\n"));
 			expect(await Bun.file(destination).text()).toBe("recovered\n");
 			expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-"))).toEqual([]);
@@ -603,7 +743,7 @@ describe("unindexed old-writer recovery and marker failures", () => {
 		}
 	});
 
-	it("repairs marker-explained post-exchange residue without walking the root", async () => {
+	it("recovers marker-explained post-exchange residue with one cold pass for the dead publisher", async () => {
 		const scope = createScope(root);
 		const destination = path.join(scope, "session.jsonl");
 		const store = openStore(root, scope);
@@ -617,7 +757,7 @@ describe("unindexed old-writer recovery and marker failures", () => {
 			try {
 				const descriptor = store.descriptorExpected("session.jsonl");
 				expect(descriptor?.size).toBe(Buffer.byteLength("successor\n"));
-				expect(counter.entries).toBe(0);
+				expect(counter.entries).toBeGreaterThan(0);
 				expect(fs.lstatSync(destination, { bigint: true }).nlink).toBe(1n);
 				counter.reset();
 				expect(store.readExpected("session.jsonl")?.bytes.toString("utf8")).toBe("successor\n");
@@ -625,6 +765,40 @@ describe("unindexed old-writer recovery and marker failures", () => {
 			} finally {
 				counter.restore();
 			}
+			expect(markerFiles(root)).toEqual([]);
+		} finally {
+			store.close();
+		}
+	});
+
+	it("finds an unmarked receipt beside a dead publisher's marker on a warm store", async () => {
+		const scope = createScope(root);
+		const sessionDestination = path.join(scope, "session.jsonl");
+		const otherDestination = path.join(scope, "other.jsonl");
+		await writePrivateFile(sessionDestination, "predecessor\n");
+		await writePrivateFile(otherDestination, "predecessor\n");
+		const store = openStore(root, scope);
+		try {
+			store.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
+			await interruptOldWriterAfterExchange("current-writer-post-exchange", "session.jsonl");
+			await interruptOldWriterAfterExchange("old-writer-post-exchange", "other.jsonl");
+			expect(markerFiles(root)).toHaveLength(1);
+			expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-cleanup-"))).toHaveLength(2);
+			const counter = installRootEntryCounter(scope);
+			try {
+				store.replaceSync("warm.log", Buffer.from("after evidence\n"));
+				expect(counter.entries).toBeGreaterThan(0);
+				counter.reset();
+				store.replaceSync("warm.log", Buffer.from("warm again\n"));
+				expect(counter.entries).toBe(0);
+			} finally {
+				counter.restore();
+			}
+			expect(await Bun.file(sessionDestination).text()).toBe("successor\n");
+			expect(await Bun.file(otherDestination).text()).toBe("successor\n");
+			expect(fs.lstatSync(sessionDestination, { bigint: true }).nlink).toBe(1n);
+			expect(fs.lstatSync(otherDestination, { bigint: true }).nlink).toBe(1n);
+			expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-"))).toEqual([]);
 			expect(markerFiles(root)).toEqual([]);
 		} finally {
 			store.close();
@@ -1068,6 +1242,28 @@ describe("pending-work placement and orphan reclamation", () => {
 });
 
 describe("pending-work bounded root accounting", () => {
+	it("keeps repeated awaited path-backed publishNoReplace warm calls at zero root entries", async () => {
+		const scope = createScope(root);
+		const store = openStore(root, scope);
+		try {
+			store.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
+			const counter = installRootEntryCounter(scope);
+			try {
+				for (let index = 0; index < 6; index++) {
+					await store.publishNoReplace(`async-${index}.log`, Buffer.from(`async body ${index}\n`));
+					expect(counter.entries).toBe(0);
+				}
+			} finally {
+				counter.restore();
+			}
+			for (let index = 0; index < 6; index++) {
+				expect(await Bun.file(path.join(scope, `async-${index}.log`)).text()).toBe(`async body ${index}\n`);
+			}
+		} finally {
+			store.close();
+		}
+	});
+
 	for (const siblingCount of [8, 50_001]) {
 		it(`visits zero root entries on warm saves with ${siblingCount} inert siblings`, async () => {
 			const scope = createScope(root);
