@@ -113,7 +113,11 @@ async function consumeStream(stream: ReadableStream<Uint8Array>): Promise<string
 	return await new Response(stream).text();
 }
 
-function mutateNextAsyncListing(dir: string, mutation: () => void): { readonly mutated: boolean; restore(): void } {
+function mutateNextAsyncListing(
+	dir: string,
+	mutation: () => void,
+	placement: "first" | "end" = "first",
+): { readonly mutated: boolean; restore(): void } {
 	const target = path.resolve(dir);
 	let intercepted = false;
 	let mutated = false;
@@ -128,11 +132,15 @@ function mutateNextAsyncListing(dir: string, mutation: () => void): { readonly m
 					let first = true;
 					for await (const entry of directory) {
 						yield entry;
-						if (first) {
+						if (placement === "first" && first) {
 							first = false;
 							mutated = true;
 							mutation();
 						}
+					}
+					if (placement === "end") {
+						mutated = true;
+						mutation();
 					}
 				},
 				close: () => directory.close(),
@@ -148,7 +156,11 @@ function mutateNextAsyncListing(dir: string, mutation: () => void): { readonly m
 	};
 }
 
-function mutateNextSyncListing(dir: string, mutation: () => void): { readonly mutated: boolean; restore(): void } {
+function mutateNextSyncListing(
+	dir: string,
+	mutation: () => void,
+	placement: "first" | "end" = "first",
+): { readonly mutated: boolean; restore(): void } {
 	const target = path.resolve(dir);
 	let intercepted = false;
 	let mutated = false;
@@ -156,13 +168,17 @@ function mutateNextSyncListing(dir: string, mutation: () => void): { readonly mu
 	const spy = vi.spyOn(fsSync, "opendirSync").mockImplementation(((...args: Parameters<typeof fsSync.opendirSync>) => {
 		const directory = original(...args);
 		if (path.resolve(String(args[0])) !== target || intercepted) return directory;
+		if (!(new Error().stack ?? "").includes("refreshExistingIdsSync")) return directory;
 		intercepted = true;
 		let first = true;
 		return {
 			readSync: () => {
 				const entry = directory.readSync();
-				if (first) {
+				if (placement === "first" && first) {
 					first = false;
+					mutated = true;
+					mutation();
+				} else if (placement === "end" && !entry && !mutated) {
 					mutated = true;
 					mutation();
 				}
@@ -190,8 +206,8 @@ function mutateRoot(dir: string, kind: "file" | "claim"): void {
 	fsSync.utimesSync(dir, past, past);
 }
 
-function seedConflictClaims(dir: string): void {
-	for (let id = 0; id < 16; id++) {
+function seedConflictClaims(dir: string, start = 0): void {
+	for (let id = start; id < start + 16; id++) {
 		fsSync.writeFileSync(path.join(dir, `.artifact-id-${id}`), "", { flag: "wx", mode: 0o600 });
 	}
 }
@@ -786,6 +802,68 @@ describe("named-claim artifact lookup", () => {
 			}
 		});
 	}
+
+	it("refreshes the next lookup when a foreign raw payload appears during an internal refresh listing", async () => {
+		const addRawPayload = (dir: string) => {
+			fsSync.writeFileSync(path.join(dir, "700.read.log"), "raw", { flag: "wx", mode: 0o600 });
+			const past = new Date(Date.now() - 1000);
+			fsSync.utimesSync(dir, past, past);
+		};
+
+		const conflict = await openRoot(1);
+		const conflictManager = new ArtifactManager(conflict.store);
+		expect(await conflictManager.exists("999999")).toBe(false);
+		seedConflictClaims(conflict.dir);
+		const conflictPause = mutateNextAsyncListing(conflict.dir, () => addRawPayload(conflict.dir), "end");
+		const saved = await conflictManager.save("refreshed", "read");
+		conflictPause.restore();
+		expect(conflictPause.mutated).toBe(true);
+		expect(await conflictManager.readRange(saved)).toBe("refreshed");
+		const conflictCounter = installRootCounter(conflict.dir);
+		expect(await conflictManager.exists("111111")).toBe(false);
+		expect(conflictCounter.asyncListings).toBe(1);
+		conflictCounter.restore();
+		expect(await conflictManager.readRange("700")).toBe("raw");
+
+		const sync = await openRoot(1);
+		const syncManager = new ArtifactManager(sync.store);
+		expect(await syncManager.exists("999999")).toBe(false);
+		seedConflictClaims(sync.dir);
+		const syncPause = mutateNextSyncListing(sync.dir, () => addRawPayload(sync.dir), "end");
+		const allocated = syncManager.allocateId();
+		syncPause.restore();
+		expect(syncPause.mutated).toBe(true);
+		syncManager.publishAllocatedSync(String(allocated), "read", Buffer.from("sync"));
+		const syncCounter = installRootCounter(sync.dir);
+		expect(await syncManager.exists("111111")).toBe(false);
+		expect(syncCounter.asyncListings).toBe(1);
+		syncCounter.restore();
+		expect(await syncManager.readRange("700")).toBe("raw");
+		expect(await syncManager.readRange(String(allocated))).toBe("sync");
+	});
+
+	it("sees a foreign duplicate raw payload added during an internal refresh as ambiguous", async () => {
+		const { store, dir } = await openRoot(1);
+		fsSync.writeFileSync(path.join(dir, ".artifact-id-5"), "", { flag: "wx", mode: 0o600 });
+		fsSync.writeFileSync(path.join(dir, "5.read.log"), "old", { flag: "wx", mode: 0o600 });
+		const manager = new ArtifactManager(store);
+		expect(await manager.readRange("5")).toBe("old");
+		seedConflictClaims(dir, 6);
+		const paused = mutateNextAsyncListing(
+			dir,
+			() => {
+				fsSync.writeFileSync(path.join(dir, "5.bash.log"), "duplicate", { flag: "wx", mode: 0o600 });
+				const past = new Date(Date.now() - 1000);
+				fsSync.utimesSync(dir, past, past);
+			},
+			"end",
+		);
+		const saved = await manager.save("refreshed", "read");
+		paused.restore();
+		expect(paused.mutated).toBe(true);
+		expect(await manager.readRange(saved)).toBe("refreshed");
+		await expect(manager.readRange("5")).rejects.toThrow("ambiguous id");
+	});
 
 	it("refreshes before an own commit when beforePublish adds an external payload", async () => {
 		const { store } = await openRoot(4);

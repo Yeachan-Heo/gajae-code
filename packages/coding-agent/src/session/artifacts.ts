@@ -969,6 +969,10 @@ export class ArtifactManager {
 		this.#initializedComplete = true;
 		this.#ownRootStamp = undefined;
 		if (this.#lookupExternalRootChangeRevision === externalRevision) this.#lookupExternalRootChange = false;
+		const rootAfter = captureLookupRootStamp(this.#dir);
+		const changedDuringListing =
+			rootBefore === null ? rootAfter !== null : rootAfter === null || !sameLookupRootStamp(rootBefore, rootAfter);
+		if (changedDuringListing) this.#markLookupExternalRootChange();
 	}
 
 	/**
@@ -1061,6 +1065,7 @@ export class ArtifactManager {
 		this.#notePreOwnMutation();
 		this.#publishBytesSync(bytes, filename);
 		this.#reserveOwnArtifactId(filename);
+		this.#noteOwnRawPayload(filename);
 		this.#noteOwnMutation();
 		if (this.#stagingParent) this.#savedFiles.set(filename, { size: bytes.byteLength, digest: sha256(bytes) });
 	}
