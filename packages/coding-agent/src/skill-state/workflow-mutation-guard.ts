@@ -3629,11 +3629,15 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 	// receiver is a proven `sys` or stream alias; an unrelated object with an
 	// attribute named `stdout`/`stderr`/`write` must not trigger the guard.
 	const delattrStreamTarget = new RegExp(`(?:^|[^\\w])delattr\\s*\\(\\s*(?:${streamAliasSource})\\b`);
-	// A `del` statement only compromises stream provenance when a deletion target
-	// root is a proven `sys` or stream alias. Deleting an unrelated object's
-	// `stdout` attribute (for example a `SimpleNamespace`) or an in-memory mapping
-	// keyed by a sys value (`del data[sys.platform]`) is ordinary in-memory work
-	// and must stay usable; index expressions are reads, not deleted receivers.
+	// A `del` statement compromises stream provenance only when it removes a
+	// proven stream binding: a stream alias itself, or a `sys` module target that
+	// resolves to `stdout`/`stderr`. Deleting unrelated state rooted in `sys`
+	// (`del sys.argv[0]`, `del sys.path[...]`) or an unrelated object's `stdout`
+	// attribute (for example a `SimpleNamespace`) or an in-memory mapping keyed by
+	// a sys value (`del data[sys.platform]`) is ordinary in-memory work and must
+	// stay usable; index expressions are reads, not deleted receivers. Keep each
+	// target's access chain so a bare `sys` root does not treat all module data as
+	// stream state, while dynamic module keys and `sys.__dict__` fail closed.
 	const matchingClose = (source: string, openAt: number): number => {
 		const stack: string[] = [];
 		for (let index = openAt; index < source.length; index++) {
@@ -3647,8 +3651,9 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 		}
 		return -1;
 	};
-	const deletionTargetRoots = (statement: string): string[] => {
-		const roots: string[] = [];
+	type DeletedTargetAccess = { kind: "attr" | "key"; name: string | undefined };
+	const deletionTargets = (statement: string): Array<{ root: string; accesses: DeletedTargetAccess[] }> => {
+		const targets: Array<{ root: string; accesses: DeletedTargetAccess[] }> = [];
 		const visitTargetList = (source: string): void => {
 			let depth = 0;
 			let start = 0;
@@ -3673,15 +3678,53 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 				}
 			}
 			const root = /^([A-Za-z_]\w*)/.exec(value);
-			if (root) roots.push(root[1]!);
+			if (!root) return;
+			const accesses: DeletedTargetAccess[] = [];
+			let cursor = root[0].length;
+			for (;;) {
+				while (value[cursor] === " " || value[cursor] === "\t") cursor += 1;
+				const character = value[cursor];
+				if (character === ".") {
+					cursor += 1;
+					while (value[cursor] === " " || value[cursor] === "\t") cursor += 1;
+					const attribute = /^[A-Za-z_]\w*/.exec(value.slice(cursor));
+					if (!attribute) break;
+					accesses.push({ kind: "attr", name: attribute[0] });
+					cursor += attribute[0].length;
+					continue;
+				}
+				if (character === "[") {
+					const close = matchingClose(value, cursor);
+					if (close < 0) break;
+					const content = value.slice(cursor + 1, close).trim();
+					const literal = /^(["'])([A-Za-z_]\w*)\1$/.exec(content);
+					accesses.push({ kind: "key", name: literal?.[2] });
+					cursor = close + 1;
+					continue;
+				}
+				break;
+			}
+			targets.push({ root: root[1]!, accesses });
 		};
 		visitTargetList(statement);
-		return roots;
+		return targets;
+	};
+	const deletedTargetCompromisesStream = (root: string, accesses: DeletedTargetAccess[]): boolean => {
+		if (streamAliases.has(root)) return true;
+		if (!sysAliases.has(root)) return false;
+		const first = accesses[0];
+		if (!first) return false;
+		if (first.kind === "attr" && first.name !== "stdout" && first.name !== "stderr") {
+			if (first.name !== "__dict__") return false;
+			const second = accesses[1];
+			if (!second) return true;
+			return second.name === undefined || second.name === "stdout" || second.name === "stderr";
+		}
+		return first.name === undefined || first.name === "stdout" || first.name === "stderr";
 	};
 	for (const statement of code.matchAll(/(?:^|[^\w$])del\s+([^;\n]*)/g)) {
-		const targets = (statement[1] ?? "").replace(/(["'])[^"']*\1/g, " ");
-		for (const root of deletionTargetRoots(targets)) {
-			if (sysAliases.has(root) || streamAliases.has(root)) {
+		for (const target of deletionTargets(statement[1] ?? "")) {
+			if (deletedTargetCompromisesStream(target.root, target.accesses)) {
 				compromised = true;
 				break;
 			}

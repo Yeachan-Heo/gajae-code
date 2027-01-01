@@ -5121,4 +5121,39 @@ print(config)'`,
 			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
 		}
 	});
+
+	it("allows in-memory sys deletions while keeping stream deletions fail-closed", async () => {
+		const cwd = await makeTempRoot();
+		const argvDeletionCode = "import sys\ndel sys.argv[0]\nprint(sys.argv)";
+		for (const command of [
+			`python3 -c 'import sys; del sys.argv[0]; print(sys.argv)'`,
+			`python3 -c 'import sys; del sys.argv[0]; sys.stdout.write("ok")'`,
+			`python3 -c 'import sys as s; del s.argv[0]; print(s.argv)'`,
+			`python3 -c 'import sys; del sys.path[0]; print(sys.path)'`,
+			`python3 -c '${argvDeletionCode}'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+		const toolDecision = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("python"),
+			args: { code: argvDeletionCode },
+		});
+		expect({ code: argvDeletionCode, blocked: toolDecision.blocked }).toEqual({
+			code: argvDeletionCode,
+			blocked: false,
+		});
+
+		for (const command of [
+			`python3 -c 'import sys; del sys.stdout; print("x")'`,
+			`python3 -c 'import sys; del sys["stdout"]; print("x")'`,
+			`python3 -c 'import sys; del sys.__dict__["stderr"]; print("x")'`,
+			`python3 -c 'import sys; key = "stdout"; del sys[key]; print("x")'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+		}
+	});
 });
