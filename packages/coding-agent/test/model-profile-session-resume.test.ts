@@ -3930,6 +3930,52 @@ describe("session-owned model profile state", () => {
 		}
 	});
 
+	it("resolves a restored unqualified canonical IMAGE role with the session sticky variant at execution", async () => {
+		const saved = await createSavedSession("session-a");
+		let resumed: AgentSession | undefined;
+		const settings = isolatedSettings();
+		const credentialSessionId = `image-canonical-scope-${crypto.randomUUID()}`;
+		const stickyVariant = resolveModel("claude-opus-5-6");
+		const credentialRankedVariant = resolveModel("claude-sonnet-4-6");
+		const resolveCanonical = vi.spyOn(modelRegistry, "resolveCanonicalModel");
+		const getAvailable = vi.spyOn(modelRegistry, "getAvailable");
+		try {
+			const selectedImage = "claude-opus-5-6";
+			expect(saved.session.setSessionModelRoleAssignments(new Map([["image", selectedImage]]))).toBe(true);
+			await saveFile(saved.session);
+			await saved.session.dispose();
+			resumed = await cold(settings, saved.file, undefined, undefined, modelRegistry, {
+				toolNames: ["read"],
+				credentialSessionId,
+			});
+			expect(resumed.credentialSessionId).toBe(credentialSessionId);
+			expect(resumed.sessionId).not.toBe(credentialSessionId);
+			resolveCanonical.mockImplementation((canonicalId, options) => {
+				if (canonicalId !== selectedImage) return undefined;
+				return options?.sessionId === resumed!.sessionId ? stickyVariant : credentialRankedVariant;
+			});
+			const imageTool = resumed.agent.state.tools.find(tool => tool.name === "generate_image");
+			expect(imageTool).toBeDefined();
+			await expect(imageTool!.execute("image-canonical-call", { subject: "a cat" })).rejects.toMatchObject({
+				code: "unsupported_image_provider",
+				provider: stickyVariant.provider,
+				modelId: stickyVariant.id,
+			});
+			expect(resolveCanonical).toHaveBeenCalledWith(
+				selectedImage,
+				expect.objectContaining({ sessionId: resumed.sessionId, credentialSessionId }),
+			);
+			expect(getAvailable).toHaveBeenCalledWith(credentialSessionId);
+		} finally {
+			resolveCanonical.mockRestore();
+			getAvailable.mockRestore();
+			await resumed?.dispose();
+			await saved.session.dispose();
+			await saved.settings.close();
+			await settings.close();
+		}
+	});
+
 	it("preserves a completed base-format staged session role cycle on cold resume", async () => {
 		const saved = await createSavedSession("session-a");
 		let resumed: AgentSession | undefined;

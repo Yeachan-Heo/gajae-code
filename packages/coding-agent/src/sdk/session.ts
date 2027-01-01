@@ -1126,6 +1126,9 @@ function createCustomToolContext(
 		get credentialSessionId() {
 			return ctx.credentialSessionId;
 		},
+		get canonicalSessionId() {
+			return ctx.canonicalSessionId ?? ctx.sessionManager.getSessionId();
+		},
 		model: ctx.model,
 		isIdle: ctx.isIdle,
 		hasQueuedMessages: ctx.hasPendingMessages,
@@ -6718,6 +6721,7 @@ async function createRegisteredSession(
 				},
 				settings,
 				() => session?.credentialSessionId ?? credentialSessionId,
+				() => session?.sessionId ?? sessionManager.getSessionId(),
 			);
 		}
 
@@ -6739,6 +6743,9 @@ async function createRegisteredSession(
 			modelRegistry,
 			get credentialSessionId() {
 				return session.credentialSessionId;
+			},
+			get canonicalSessionId() {
+				return session?.sessionId ?? sessionManager.getSessionId();
 			},
 			model: agent.state.model,
 			isIdle: () => !session.isStreaming,
@@ -6770,6 +6777,9 @@ async function createRegisteredSession(
 				modelRegistry,
 				get credentialSessionId() {
 					return session?.credentialSessionId ?? credentialSessionId;
+				},
+				get canonicalSessionId() {
+					return session?.sessionId ?? sessionManager.getSessionId();
 				},
 				model: agent?.state.model,
 				isIdle: () => !session?.isStreaming,

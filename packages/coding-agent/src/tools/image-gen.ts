@@ -934,12 +934,20 @@ export function googleImageApiKeyFromEnvForTest(): string | undefined {
 async function findImageApiKey(
 	modelRegistry: ModelRegistry,
 	settings: ModelRoleSettings,
-	sessionId?: string,
-	credentialSessionId?: string,
+	options: {
+		sessionId?: string;
+		credentialSessionId?: string;
+		credentialLookupSessionId?: string;
+	},
 ): Promise<(ImageApiKey & { model: Model }) | null> {
-	const imageModel = resolveImageRoleModel(settings, modelRegistry, { sessionId, credentialSessionId });
+	const imageModel = resolveImageRoleModel(settings, modelRegistry, {
+		sessionId: options.sessionId,
+		credentialSessionId: options.credentialSessionId,
+	});
 	if (!imageModel) return null;
-	const credentials = await resolveCredentialsForImageModel(imageModel, modelRegistry, sessionId);
+	const credentialLookupSessionId =
+		options.credentialLookupSessionId ?? options.credentialSessionId ?? options.sessionId;
+	const credentials = await resolveCredentialsForImageModel(imageModel, modelRegistry, credentialLookupSessionId);
 	return credentials ? { ...credentials, model: imageModel } : null;
 }
 
@@ -1669,11 +1677,16 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 	async execute(_toolCallId, params, _onUpdate, ctx, signal) {
 		return untilAborted(signal, async () => {
 			const sessionId = ctx.credentialSessionId ?? ctx.sessionManager.getSessionId();
+			const canonicalSessionId = ctx.canonicalSessionId ?? ctx.sessionManager.getSessionId();
 			const settings = ctx.settings;
 			if (!settings) {
 				throw new Error("Image generation requires session settings to resolve the image model role.");
 			}
-			const apiKey = await findImageApiKey(ctx.modelRegistry, settings, sessionId, ctx.credentialSessionId);
+			const apiKey = await findImageApiKey(ctx.modelRegistry, settings, {
+				sessionId: canonicalSessionId,
+				credentialSessionId: ctx.credentialSessionId,
+				credentialLookupSessionId: sessionId,
+			});
 			if (!apiKey) {
 				throw new Error(
 					"No image model configured. Set an image-capable model via /model (image role) to enable image generation.",

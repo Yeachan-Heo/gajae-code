@@ -72,6 +72,8 @@ export interface CustomToolContext {
 	modelRegistry: ModelRegistry;
 	/** Credential-selection identity for provider authentication. */
 	credentialSessionId?: string;
+	/** Canonical session identity for session-sticky model selection. */
+	canonicalSessionId?: string;
 	/** Current model (may be undefined if no model is selected yet) */
 	model: Model | undefined;
 	/** Whether the agent is idle (not streaming) */
