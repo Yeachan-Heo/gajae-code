@@ -315,7 +315,7 @@ export class OutputMetaBuilder {
 			const headBytes = windows.head?.bytes ?? 0;
 			const separatorBytes = windows.head ? 1 : 0;
 			const markerBytes =
-				windows.elidedLines > 0
+				windows.kind === "middle" && windows.elidedLines > 0
 					? Buffer.byteLength(formatMiddleElisionMarker(windows.elidedLines, windows.elidedBytes), "utf-8") + 1
 					: 0;
 			this.#meta.truncation = {
