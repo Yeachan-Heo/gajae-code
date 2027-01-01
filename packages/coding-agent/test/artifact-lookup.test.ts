@@ -456,6 +456,59 @@ describe("named-claim artifact lookup", () => {
 		expect(other.allocateId()).toBe(2);
 	});
 
+	it("fails closed when a conflict retry refresh is unstable", async () => {
+		const { store, dir } = await openRoot(1);
+		const manager = new ArtifactManager(store);
+		expect(await manager.exists("999999")).toBe(false);
+		const publish = store.publishNoReplace.bind(store);
+		let conflicted = false;
+		const publishSpy = vi.spyOn(store, "publishNoReplace").mockImplementation(async (name, bytes) => {
+			if (!conflicted && name === ".artifact-id-0") {
+				conflicted = true;
+				throw new Error("destination_conflict");
+			}
+			await publish(name, bytes);
+		});
+		restores.push(() => publishSpy.mockRestore());
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let intercepted = false;
+		const original = fsp.opendir;
+		const spy = vi.spyOn(fsp, "opendir").mockImplementation(((...args: Parameters<typeof fsp.opendir>) => {
+			const pending = original(...args);
+			if (path.resolve(String(args[0])) !== path.resolve(dir) || intercepted) return pending;
+			intercepted = true;
+			return pending.then(directory => {
+				const wrapper = {
+					async *[Symbol.asyncIterator]() {
+						let first = true;
+						for await (const entry of directory) {
+							yield entry;
+							if (first) {
+								first = false;
+								entered.resolve();
+								await release.promise;
+							}
+						}
+					},
+					close: () => directory.close(),
+				};
+				return wrapper as unknown as typeof directory;
+			});
+		}) as typeof fsp.opendir);
+		restores.push(() => spy.mockRestore());
+
+		const saving = manager.save("next", "read").catch(error => error);
+		await entered.promise;
+		await publish("1.old.log", Buffer.from("old"));
+		const past = new Date(Date.now() - 1000);
+		fsSync.utimesSync(dir, past, past);
+		release.resolve();
+		const failure = await saving;
+		expect(failure).toBeInstanceOf(Error);
+		expect((failure as Error).message).toBe("artifact_lookup_state_unstable");
+	});
+
 	it("retries an unstable cold scan before allocating", async () => {
 		const { store, dir } = await openRoot(1);
 		const manager = new ArtifactManager(store);

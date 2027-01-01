@@ -510,7 +510,11 @@ export class ArtifactManager {
 			} catch (error) {
 				if (!(error instanceof Error) || error.message !== "destination_conflict") throw error;
 				// A peer may have published many IDs since we last allocated.
-				if (attempt === 0 || attempt === MAX_ID_CLAIM_ATTEMPTS / 2) await this.#refreshExistingIds();
+				if (attempt === 0 || attempt === MAX_ID_CLAIM_ATTEMPTS / 2) {
+					await this.#refreshExistingIds();
+					if (!this.#initializedComplete || !this.#legacyArtifacts || !this.#lookupRootStamp)
+						throw new Error("artifact_lookup_state_unstable");
+				}
 			}
 		}
 		throw new Error("artifact_id_claim_limit_exceeded");
