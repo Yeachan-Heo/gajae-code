@@ -172,7 +172,9 @@ segments (including newline-prefixed tails and final flushes), and PTY owner
 teardown publishes its masked failure synchronously before cancellation while
 preserving masked retained output even when the agent id is undefined. Direct
 unwrapped foreground PTY and master-spawn results use the same completion
-redaction.
+redaction. `executeBash()` streaming callbacks and SDK operator deltas pass
+through the same admission-aware masked stream batcher, preserving multiline
+secret boundaries and withholding on admission failure or overflow.
 **Outbound masking applies only when `secrets.enabled` is on**; with it off,
 HTTP scorer output is sent and artifacts are saved as-is. The built-in BM25
 scorer makes no outbound request.

@@ -67,6 +67,7 @@ import {
 } from "../tools/output-meta";
 import { getOrCreateSnapshot } from "../utils/shell-snapshot";
 import { IsolatedShell } from "./isolated-shell";
+import { createMaskedStreamBatcher } from "./masked-stream-batcher";
 import { NON_INTERACTIVE_ENV } from "./non-interactive-env";
 
 type NativeShellConstructor = new (options?: ShellOptions | null) => NativeShell;
@@ -405,6 +406,12 @@ export interface BashExecutorOptions {
 	 * `onChunk` cheap for UI/progress rendering.
 	 */
 	onRawChunk?: (chunk: string) => void;
+	/**
+	 * Internal BashTool consumers either route raw chunks through their own
+	 * admission-aware masker or use them only for non-user-visible input
+	 * detection. External callers receive admission-masked chunks.
+	 */
+	internalRawChunk?: boolean;
 	signal?: AbortSignal;
 	/** Session settings used for shell policy and output limits. */
 	settings?: Settings;
@@ -838,7 +845,24 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		}
 	}
 
+	const streamRedaction = {
+		snapshot: spotlightSecretSnapshot,
+		admissionFailed: spotlightSecretSnapshotFailed,
+	};
+	const streamChunkBatcher = options?.onChunk
+		? createMaskedStreamBatcher({ settings, redaction: streamRedaction, emit: options.onChunk })
+		: undefined;
+	const streamRawBatcher =
+		options?.onRawChunk && !options.internalRawChunk
+			? createMaskedStreamBatcher({ settings, redaction: streamRedaction, emit: options.onRawChunk })
+			: undefined;
+	const flushStreamingCallbacks = async (): Promise<void> => {
+		await streamChunkBatcher?.flush();
+		await streamRawBatcher?.flush();
+	};
+
 	const maskExitResult = async (result: BashResult): Promise<BashResult> => {
+		await flushStreamingCallbacks();
 		const redacted = await redactCompletionText(settings, result.output, {
 			snapshot: spotlightSecretSnapshot,
 			admissionFailed: spotlightSecretSnapshotFailed,
@@ -871,8 +895,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 
 	// Create output sink for truncation and artifact handling
 	const sink = new OutputSink({
-		onChunk: options?.onChunk,
-		onRawChunk: options?.onRawChunk,
+		onChunk: streamChunkBatcher ? chunk => streamChunkBatcher.push(chunk) : options?.onChunk,
+		onRawChunk: streamRawBatcher ? chunk => streamRawBatcher.push(chunk) : options?.onRawChunk,
 		artifactPath: options?.artifactPath,
 		artifactId: options?.artifactId,
 		artifactPublisher: options?.artifactPublisher,
@@ -1553,6 +1577,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		resetSession = true;
 		if (shellSession && shellSessions.get(sessionKey) === shellSession) shellSessions.delete(sessionKey);
 		void activeShell?.close().catch(() => undefined);
+		await flushStreamingCallbacks();
 		throw err;
 	} finally {
 		if (timeoutTimer) {

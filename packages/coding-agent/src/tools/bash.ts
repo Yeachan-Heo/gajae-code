@@ -16,6 +16,7 @@ import {
 	executeBash,
 	shapeBashWithSpotlight,
 } from "../exec/bash-executor";
+import { createMaskedStreamBatcher } from "../exec/masked-stream-batcher";
 import { NON_INTERACTIVE_ENV } from "../exec/non-interactive-env";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import { buildGjcRuntimeSessionEnv, GJC_SKIP_PROJECT_SETTINGS_ENV } from "../gjc-runtime/goal-mode-request";
@@ -114,7 +115,6 @@ import { longSleepAdvisory } from "./bash-sleep-advisory";
 import { checkComposerBashPolicy } from "./composer-bash-policy";
 import {
 	bashArtifactSaveFailureNotice,
-	type CompletionTextRedaction,
 	exhaustivePageableTruncationOptions,
 	formatArtifactReference,
 	formatOutputNotice,
@@ -597,143 +597,10 @@ async function maskArtifactForRedaction(
 	return { ok: true, text: masked };
 }
 
-const BACKGROUND_STREAM_MAX_PENDING_CHARS = 64 * 1024;
-const BACKGROUND_STREAM_WITHHELD =
-	"[Output withheld because background output redaction failed or exceeded buffering limits.]";
-
 function truncateBackgroundLabel(label: string, max = 120): string {
 	return label.length > max ? `${label.slice(0, max - 3)}...` : label;
 }
 
-function indexAfterNthNewline(text: string, count: number): number {
-	if (count <= 0) return 0;
-	let seen = 0;
-	for (let i = 0; i < text.length; i += 1) {
-		if (text.charCodeAt(i) !== 10) continue;
-		seen += 1;
-		if (seen === count) return i + 1;
-	}
-	return text.length;
-}
-
-export function createMaskedStreamBatcher(options: {
-	settings: Settings;
-	redaction: BashAdmissionRedaction;
-	emit: (text: string) => void;
-	redact?: (text: string) => Promise<CompletionTextRedaction>;
-}): { push: (chunk: string) => void; flush: () => Promise<void>; idle: () => Promise<void> } {
-	const active =
-		options.redaction.admissionFailed === true ||
-		options.settings.get("secrets.enabled") === true ||
-		(options.redaction.snapshot?.entries.length ?? 0) > 0;
-	if (!active) {
-		return {
-			push: chunk => {
-				if (chunk) options.emit(chunk);
-			},
-			flush: async () => {},
-			idle: async () => {},
-		};
-	}
-	let holdAll = false;
-	let carryLines = 0;
-	for (const entry of options.redaction.snapshot?.entries ?? []) {
-		if (entry.type === "regex") {
-			holdAll = true;
-			continue;
-		}
-		if (entry.type !== "plain") continue;
-		const lines = entry.content.split(/\r\n|\r|\n/).length - 1;
-		if (lines > carryLines) carryLines = lines;
-	}
-	let pending = "";
-	let withheld = false;
-	let chain = Promise.resolve();
-	const enqueue = (operation: () => Promise<void>): Promise<void> => {
-		const next = chain.then(operation).catch(error => {
-			logger.warn("Background output redaction failed", {
-				error: error instanceof Error ? error.message : String(error),
-			});
-		});
-		chain = next;
-		return next;
-	};
-	const withhold = (message = BACKGROUND_STREAM_WITHHELD): void => {
-		if (withheld) return;
-		withheld = true;
-		pending = "";
-		options.emit(message);
-	};
-	const cutFor = (text: string, final: boolean): number => {
-		if (final) return text.length;
-		if (holdAll) return 0;
-		const totalNewlines = countNewlines(text);
-		if (totalNewlines <= carryLines) return 0;
-		return indexAfterNthNewline(text, totalNewlines - carryLines);
-	};
-	const processPending = async (final: boolean): Promise<void> => {
-		if (withheld || pending.length === 0) return;
-		if (pending.length > BACKGROUND_STREAM_MAX_PENDING_CHARS) {
-			withhold();
-			return;
-		}
-		const snapshot = pending;
-		const cut = cutFor(snapshot, final);
-		if (cut <= 0) return;
-		const rawPart = snapshot.slice(0, cut);
-		// Detach the raw prefix before awaiting redaction so chunks pushed during
-		// secret-file I/O are never overwritten; they remain after maskedTail.
-		pending = "";
-		const redacted = await (options.redact
-			? options.redact(snapshot)
-			: redactCompletionText(options.settings, snapshot, options.redaction));
-		if (withheld) return;
-		if (!redacted.ok) {
-			withhold(redacted.message);
-			return;
-		}
-		if (final) {
-			if (redacted.text) options.emit(redacted.text);
-			return;
-		}
-		const maskedCut = indexAfterNthNewline(redacted.text, countNewlines(rawPart));
-		const emitPart = redacted.text.slice(0, maskedCut);
-		const maskedTail = redacted.text.slice(maskedCut);
-		pending = maskedTail + pending;
-		if (pending.length > BACKGROUND_STREAM_MAX_PENDING_CHARS) {
-			withhold();
-			return;
-		}
-		if (emitPart) options.emit(emitPart);
-	};
-	return {
-		push(chunk: string): void {
-			if (withheld || !chunk) return;
-			pending += chunk;
-			if (pending.length > BACKGROUND_STREAM_MAX_PENDING_CHARS && cutFor(pending, false) <= 0) {
-				withheld = true;
-				pending = "";
-				void enqueue(async () => {
-					options.emit(BACKGROUND_STREAM_WITHHELD);
-				});
-				return;
-			}
-			if (cutFor(pending, false) > 0) void enqueue(() => processPending(false));
-		},
-		async flush(): Promise<void> {
-			while (!withheld) {
-				await enqueue(() => processPending(true));
-				if (withheld) break;
-				await chain;
-				if (pending.length === 0) break;
-			}
-			await chain;
-		},
-		async idle(): Promise<void> {
-			await chain;
-		},
-	};
-}
 interface BashAdmissionRedaction {
 	readonly snapshot?: OutboundSecretSnapshot;
 	readonly admissionFailed?: boolean;
@@ -1779,6 +1646,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								disableShellSnapshot: true,
 								// onChunk is throttled and drops chunks inside the window; the
 								// detector must see every chunk, so it reads the raw stream.
+								internalRawChunk: true,
 								onRawChunk: chunk => {
 									awaitingInput.push(chunk);
 									outputBatcher.push(chunk);
@@ -2559,6 +2427,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						disableShellSnapshot: true,
 						spotlightSecretSnapshot: monitorInvocation?.secretSnapshot,
 						spotlightContextFailureReason: monitorInvocation?.contextFailureReason,
+						internalRawChunk: true,
 						onRawChunk: chunk => outputBatcher.push(chunk),
 						onMinimizedSave: originalText =>
 							publishBashOriginalArtifact(
@@ -3016,8 +2885,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						await runBoundedCleanup(lateHandle, () => lateHandle.kill(), "kill");
 						await runBoundedCleanup(lateHandle, () => lateHandle.release(), "release");
 					})
-					.catch((error: unknown) => {
-						logger.warn("ACP terminal late create cleanup failed", { error });
+					.catch(async (error: unknown) => {
+						logger.warn("ACP terminal late create cleanup failed", {
+							error: await redactAcpFailure(error instanceof Error ? error.message : String(error)),
+						});
 					});
 				if (clientAdmission) ownedManager?.releaseCapacity(clientAdmission);
 				if (createOutcome.kind === "aborted") throw new ToolAbortError("Command aborted");
@@ -4209,6 +4080,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					headBytes,
 					onChunk: chunk => previewBatcher.push(chunk),
 					// onChunk is throttled and drops chunks; the detector needs all of them.
+					internalRawChunk: true,
 					onRawChunk: chunk => awaitingInput.push(chunk),
 					onMinimizedSave: originalText =>
 						publishBashOriginalArtifact(artifactPublication, originalText, this.session.settings, {

@@ -11,8 +11,10 @@ import { AsyncJobManager } from "../../src/async";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import { type BashResult, executeBash, setShellFactoryForTests } from "../../src/exec/bash-executor";
+import { createMaskedStreamBatcher } from "../../src/exec/masked-stream-batcher";
 import { getSettingsForTab } from "../../src/modes/components/settings-defs";
 import * as masterCli from "../../src/sdk/cli/master-cli";
+import { createSdkOperatorControls } from "../../src/sdk/operator-controls";
 import { wrapCursorPerCallSearchTool } from "../../src/sdk/session";
 import { loadSecretsWithStatus } from "../../src/secrets";
 import { AgentSession } from "../../src/session/agent-session";
@@ -42,7 +44,7 @@ import {
 } from "../../src/spotlight/shape";
 import type { SpotlightCallContext, SpotlightScorer, SpotlightShapingMeta } from "../../src/spotlight/types";
 import type { ToolSession } from "../../src/tools";
-import { BashTool, createMaskedStreamBatcher, saveBashOriginalArtifactForTests } from "../../src/tools/bash";
+import { BashTool, saveBashOriginalArtifactForTests } from "../../src/tools/bash";
 import { MonitorTool } from "../../src/tools/monitor";
 import {
 	formatOutputNotice,
@@ -3524,6 +3526,239 @@ describe("Spotlight security and route regressions", () => {
 		}
 	}, 30_000);
 
+	test("executeBash streaming callbacks redact plain, multiline, and regex secrets", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-exec-stream-secrets-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const payloadPath = path.join(root, "payload.txt");
+		const plain = "stream-plain-secret-1010101010";
+		const multiline = ["multi-alpha-2020202020", "multi-beta-3030303030"];
+		const regexSecret = "tok_abc12345";
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		await Bun.write(
+			path.join(agentDir, "secrets.yml"),
+			[
+				`- type: plain\n  content: ${JSON.stringify(plain)}`,
+				`- type: plain\n  content: ${JSON.stringify(multiline.join("\n"))}`,
+				'- type: regex\n  content: "tok_[a-z0-9]{8}"',
+			].join("\n") + "\n",
+		);
+		await Bun.write(
+			payloadPath,
+			[`row ${plain} tail`, `line ${multiline[0]}`, `${multiline[1]} tail`, `row ${regexSecret} tail`].join("\n") +
+				"\n",
+		);
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: false\n",
+			);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			try {
+				const command = `head -n 1 '${payloadPath}'; sleep 0.05; sed -n '2,3p' '${payloadPath}'; sleep 0.05; tail -n 1 '${payloadPath}'`;
+				const chunks: string[] = [];
+				const rawChunks: string[] = [];
+				const result = await executeBash(command, {
+					settings,
+					timeout: 10_000,
+					onChunk: chunk => chunks.push(chunk),
+					onRawChunk: chunk => rawChunks.push(chunk),
+				});
+				for (const text of [result.output, chunks.join(""), rawChunks.join("")]) {
+					expect(text).not.toContain(plain);
+					expect(text).not.toContain(multiline[0]!);
+					expect(text).not.toContain(multiline[1]!);
+					expect(text).not.toContain(regexSecret);
+				}
+				expect(chunks.join("")).toContain("REDACTED");
+				expect(rawChunks.join("")).toContain("REDACTED");
+			} finally {
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("AgentSession.executeBash and SDK operator controls mask live streaming secrets", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-session-stream-secrets-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const plain = "session-stream-secret-4040404040";
+		const multiline = ["session-alpha-5050505050", "session-beta-6060606060"];
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		await Bun.write(
+			path.join(agentDir, "secrets.yml"),
+			[
+				`- type: plain\n  content: ${JSON.stringify(plain)}`,
+				`- type: plain\n  content: ${JSON.stringify(multiline.join("\n"))}`,
+			].join("\n") + "\n",
+		);
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: false\n",
+			);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			const authStorage = await AuthStorage.create(path.join(root, "testauth.db"));
+			try {
+				const modelRegistry = new ModelRegistry(authStorage);
+				const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+				if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+				const session = new AgentSession({
+					agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
+					sessionManager: SessionManager.inMemory(),
+					settings,
+					modelRegistry,
+				});
+				try {
+					const command = `printf 'row ${plain} tail\\nheartbeat\\n'; sleep 0.5; printf 'line ${multiline[0]}\\n${multiline[1]} tail\\n'; sleep 0.2`;
+					const chunks: string[] = [];
+					const result = await session.executeBash(command, chunk => chunks.push(chunk));
+					expect(result.output).not.toContain(plain);
+					expect(result.output).not.toContain(multiline[0]!);
+					expect(result.output).not.toContain(multiline[1]!);
+					expect(chunks.join("")).not.toContain(plain);
+					expect(chunks.join("")).not.toContain(multiline[0]!);
+					expect(chunks.join("")).not.toContain(multiline[1]!);
+					expect(chunks.join("")).toContain("REDACTED");
+					const controls = createSdkOperatorControls(session);
+					try {
+						const accepted = controls.execute({ text: `! ${command}` });
+						const operationId = accepted.operation.operationId;
+						const observed: string[] = [];
+						let terminal = false;
+						const deadline = Date.now() + 8_000;
+						while (Date.now() < deadline) {
+							const snapshot = controls.read({ operationId });
+							for (const delta of snapshot.deltas) observed.push(delta.text);
+							observed.push(snapshot.operation.output);
+							if (snapshot.operation.terminal) {
+								terminal = true;
+								break;
+							}
+							await Bun.sleep(20);
+						}
+						expect(terminal).toBe(true);
+						const observedText = observed.join("\n");
+						expect(observedText).not.toContain(plain);
+						expect(observedText).not.toContain(multiline[0]!);
+						expect(observedText).not.toContain(multiline[1]!);
+						expect(observedText).toContain("REDACTED");
+					} finally {
+						controls.dispose();
+					}
+				} finally {
+					await session.dispose();
+				}
+			} finally {
+				authStorage.close();
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("executeBash and SDK operator controls mask regex secrets and withhold admission failures", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-stream-admission-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const regexSecret = "tok_abc12345";
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		await Bun.write(path.join(agentDir, "secrets.yml"), '- type: regex\n  content: "tok_[a-z0-9]{8}"\n');
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: false\n",
+			);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			const authStorage = await AuthStorage.create(path.join(root, "testauth.db"));
+			try {
+				const modelRegistry = new ModelRegistry(authStorage);
+				const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+				if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+				const session = new AgentSession({
+					agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
+					sessionManager: SessionManager.inMemory(),
+					settings,
+					modelRegistry,
+				});
+				try {
+					const command = `printf 'row ${regexSecret} tail\\nheartbeat\\n'; sleep 0.2`;
+					const chunks: string[] = [];
+					const result = await session.executeBash(command, chunk => chunks.push(chunk));
+					expect(result.output).not.toContain(regexSecret);
+					expect(chunks.join("")).not.toContain(regexSecret);
+					expect(chunks.join("")).toContain("REDACTED");
+					const controls = createSdkOperatorControls(session);
+					try {
+						const pollOperator = async (text: string): Promise<string> => {
+							const accepted = controls.execute({ text });
+							const operationId = accepted.operation.operationId;
+							const observed: string[] = [];
+							let terminal = false;
+							const deadline = Date.now() + 8_000;
+							while (Date.now() < deadline) {
+								const snapshot = controls.read({ operationId });
+								for (const delta of snapshot.deltas) observed.push(delta.text);
+								observed.push(snapshot.operation.output);
+								if (snapshot.operation.terminal) {
+									terminal = true;
+									break;
+								}
+								await Bun.sleep(20);
+							}
+							expect(terminal).toBe(true);
+							return observed.join("\n");
+						};
+						const regexObserved = await pollOperator(`! ${command}`);
+						expect(regexObserved).not.toContain(regexSecret);
+						expect(regexObserved).toContain("REDACTED");
+						const admissionSecret = "admission-failed-secret-7070707070";
+						await Bun.write(path.join(agentDir, "secrets.yml"), '- type: regex\n  content: "[invalid"\n');
+						const failChunks: string[] = [];
+						const failRawChunks: string[] = [];
+						const failCommand = `printf 'row ${admissionSecret} tail\\n'`;
+						const failed = await executeBash(failCommand, {
+							settings,
+							timeout: 10_000,
+							onChunk: chunk => failChunks.push(chunk),
+							onRawChunk: chunk => failRawChunks.push(chunk),
+						});
+						expect(failed.output).not.toContain(admissionSecret);
+						expect(failed.output).toContain("withheld");
+						expect(failChunks.join("")).not.toContain(admissionSecret);
+						expect(failChunks.join("")).toContain("withheld");
+						expect(failRawChunks.join("")).not.toContain(admissionSecret);
+						expect(failRawChunks.join("")).toContain("withheld");
+						const failSessionChunks: string[] = [];
+						const failedSession = await session.executeBash(failCommand, chunk => failSessionChunks.push(chunk));
+						expect(failedSession.output).not.toContain(admissionSecret);
+						expect(failedSession.output).toContain("withheld");
+						expect(failSessionChunks.join("")).not.toContain(admissionSecret);
+						expect(failSessionChunks.join("")).toContain("withheld");
+						const failedOperator = await pollOperator(`! ${failCommand}`);
+						expect(failedOperator).not.toContain(admissionSecret);
+						expect(failedOperator).toContain("withheld");
+					} finally {
+						controls.dispose();
+					}
+				} finally {
+					await session.dispose();
+				}
+			} finally {
+				authStorage.close();
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
 	test("records skipped Search token metadata against the post-spill visible baseline", async () => {
 		const manager = SessionManager.inMemory();
 		const input = Array.from(
@@ -4475,13 +4710,15 @@ describe("Spotlight security and route regressions", () => {
 					signal: controller.signal,
 					onRawChunk: chunk => {
 						seen += chunk;
-						if (seen.includes(secret)) controller.abort();
+						if (seen.includes("payload")) controller.abort();
 					},
 					timeout: 10_000,
 				});
 				expect(result.cancelled).toBe(true);
 				expect(result.output).not.toContain(secret);
 				expect(result.output).toContain("REDACTED");
+				expect(seen).not.toContain(secret);
+				expect(seen).toContain("REDACTED");
 			} finally {
 				await abortSettings.close();
 			}

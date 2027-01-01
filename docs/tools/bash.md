@@ -103,7 +103,7 @@ Direct SDK `AgentSession.executeBash()` also captures its minimized-original pub
 1. Foreground non-PTY
    - Default path.
    - Uses `executeBash()`.
-   - Streams tail-only updates through `streamTailUpdates()` and `TailBuffer(DEFAULT_MAX_BYTES)`.
+   - Streams tail-only updates through a `createMaskedStreamBatcher()` feeding a `TailBuffer` (admission-masked preview text, throttled by `executeBash()`'s 50 ms `onChunk` window; direct streaming callbacks are masked by the same batcher).
 2. Foreground PTY
    - Requires `pty: true`, UI context, and `GJC_NO_PTY !== "1"`.
    - Uses `runInteractiveBashPty()` and a `PtySession` overlay; observer disposal is non-owning, while Escape or `job cancel` kills the session.
