@@ -13,7 +13,11 @@ import type { CustomTool } from "@gajae-code/coding-agent/extensibility/custom-t
 import { ModelSelectorComponent } from "@gajae-code/coding-agent/modes/components/model-selector";
 import { setThemeInstance, theme } from "@gajae-code/coding-agent/modes/theme/theme";
 import { AgentRegistry } from "@gajae-code/coding-agent/registry/agent-registry";
-import { createAgentSession, createEmbeddedAgentSession } from "@gajae-code/coding-agent/sdk";
+import {
+	createAgentSession,
+	createEmbeddedAgentSession,
+	type EmbeddedAgentSessionResult,
+} from "@gajae-code/coding-agent/sdk";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionAppendPersistenceError, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
@@ -4088,7 +4092,7 @@ describe("session-owned model profile state", () => {
 		const m = resolveModel("claude-sonnet-4-6");
 		const s1 = initialState("session-a");
 		let first: AgentSession | undefined;
-		let embedded: Awaited<ReturnType<typeof embeddedResume>> | undefined;
+		let embedded: EmbeddedAgentSessionResult | undefined;
 		try {
 			first = await cold(s1, undefined, undefined, m);
 			const file = await saveFile(first);
@@ -4165,7 +4169,7 @@ describe("session-owned model profile state", () => {
 		const pickSettings = isolatedSettings();
 		const picker = makeSession(resolveModel("claude-sonnet-4-5"), pickSettings);
 		let source: AgentSession | undefined;
-		let embedded: Awaited<ReturnType<typeof embeddedResume>> | undefined;
+		let embedded: EmbeddedAgentSessionResult | undefined;
 		const switchSettings = initialState("session-a");
 		try {
 			picker.sessionManager.appendModelChange("anthropic/claude-sonnet-4-5", "default");
@@ -4209,7 +4213,7 @@ describe("session-owned model profile state", () => {
 		const saved = await createSavedSession("session-a");
 		let resumed: AgentSession | undefined;
 		let source: AgentSession | undefined;
-		let embedded: Awaited<ReturnType<typeof embeddedResume>> | undefined;
+		let embedded: EmbeddedAgentSessionResult | undefined;
 		const settings = initialState("session-b");
 		try {
 			resumed = await cold(settings, saved.file);
@@ -4301,7 +4305,7 @@ describe("session-owned model profile state", () => {
 		let first: AgentSession | undefined;
 		let coldResume: AgentSession | undefined;
 		let source: AgentSession | undefined;
-		let embedded: Awaited<ReturnType<typeof embeddedResume>> | undefined;
+		let embedded: EmbeddedAgentSessionResult | undefined;
 		const s2 = initialState("session-b");
 		const switchSettings = initialState("session-b");
 		try {
@@ -4356,7 +4360,7 @@ describe("session-owned model profile state", () => {
 		let first: AgentSession | undefined;
 		let coldResume: AgentSession | undefined;
 		let source: AgentSession | undefined;
-		let embedded: Awaited<ReturnType<typeof embeddedResume>> | undefined;
+		let embedded: EmbeddedAgentSessionResult | undefined;
 		const s2 = isolatedSettings();
 		const switchSettings = isolatedSettings();
 		try {
