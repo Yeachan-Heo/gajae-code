@@ -1573,6 +1573,22 @@ describe("workflow mutation guard", () => {
 		const cwd = await makeTempRoot();
 		await Bun.write(path.join(cwd, "bad.py"), 'open(".gjc/x", "w").write("x")\n');
 		await Bun.write(path.join(cwd, "bad.js"), 'require("node:fs").writeFileSync(".gjc/x", "x");\n');
+		await Bun.write(
+			path.join(cwd, "fs-write.js"),
+			'const fs = require("node:fs"); fs.writeFileSync(".gjc/x", "x");\n',
+		);
+		await Bun.write(
+			path.join(cwd, "fs-rm.js"),
+			'const fs = require("node:fs"); fs.rmSync(".", { recursive: true });\n',
+		);
+		await Bun.write(
+			path.join(cwd, "regex.js"),
+			'const r = /[/*]/; require("node:fs").writeFileSync(".gjc/x", "x");\n',
+		);
+		await Bun.write(path.join(cwd, "fs-sys.py"), 'import os\nos.system("printf x > .gjc/x")\n');
+		await Bun.write(path.join(cwd, "triple.py"), 'open(""".gjc/triple""", "w").write("x")\n');
+		await Bun.write(path.join(cwd, "bad[1].js"), 'require("node:fs").writeFileSync(".gjc/x", "x");\n');
+		await Bun.write(path.join(cwd, "guard.test.ts"), 'require("node:fs").writeFileSync(".gjc/x", "x");\n');
 		await Bun.write(path.join(cwd, "bad.sh"), "printf x > .gjc/x\n");
 		await Bun.write(path.join(cwd, "nested.sh"), "python3 bad.py\n");
 		await Bun.write(
@@ -1593,10 +1609,21 @@ describe("workflow mutation guard", () => {
 			});
 		for (const command of [
 			"python3 -W ignore bad.py",
+			"python3 bad.py -m",
+			"python3 bad.py -c 'print(1)'",
 			"node --conditions production bad.js",
+			"node bad.js -e 'console.log(1)'",
 			"bash -o pipefail bad.sh",
 			"sh nested.sh",
 			"python3 weird.py",
+			"python3 fs-sys.py",
+			"python3 triple.py",
+			"node fs-write.js",
+			"node fs-rm.js",
+			"node regex.js",
+			"bun 'bad[1].js'",
+			"node --conditions production 'bad[1].js'",
+			"bun test guard.test.ts",
 		]) {
 			const decision = await decideBash(command);
 			expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
@@ -1628,6 +1655,7 @@ describe("workflow mutation guard", () => {
 			"python3 -m http.server 8080",
 			"sh loop.sh",
 			"python3 huge.py",
+			"bun test",
 		]) {
 			const decision = await decideBash(command);
 			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });

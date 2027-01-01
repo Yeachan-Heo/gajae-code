@@ -6,4 +6,4 @@
 
 ### Changed
 
-- Guard refusals now tell the agent that a workable alternative is resolvable and does not justify `human_blocked`, a pause, an `ask`, or completion without verification. Ultragoal records an unresolved guard refusal structurally in its ledger; `classify-blocker --classification human_blocked`, pause, ask, and completion are refused until durable progress clears it. The try-harder nudge no longer tells the agent to run a focused test or replay the refused command.
+- Guard refusals now tell the agent that a workable alternative is resolvable and does not justify `human_blocked`, a pause, an `ask`, or completion without verification. Ultragoal records an unresolved guard refusal structurally in its ledger; `classify-blocker --classification human_blocked`, pause, ask, and completion are refused until a later durable goal checkpoint clears it. The try-harder nudge no longer tells the agent to run a focused test or replay the refused command.

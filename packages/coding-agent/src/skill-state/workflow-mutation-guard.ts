@@ -853,6 +853,30 @@ function stripShellCommentNoise(source: string): string {
 	return result;
 }
 
+function pythonTripleQuoteEnd(code: string, start: number, triple: string): number {
+	let cursor = start + 3;
+	while (cursor < code.length && !code.startsWith(triple, cursor)) {
+		cursor += code[cursor] === "\\" ? 2 : 1;
+	}
+	return Math.min(code.length, cursor + 3);
+}
+
+function isStandalonePythonTripleString(code: string, start: number, end: number): boolean {
+	const lineStart = code.lastIndexOf("\n", start - 1) + 1;
+	if (code.slice(lineStart, start).trim().length > 0) return false;
+	let cursor = end;
+	while (cursor < code.length && code[cursor] !== "\n") {
+		const ch = code[cursor]!;
+		if (ch === " " || ch === "\t" || ch === "\r") {
+			cursor++;
+			continue;
+		}
+		if (ch === "#") break;
+		return false;
+	}
+	return true;
+}
+
 /** Remove interpreter comments/docstrings while preserving string literals that may name `.gjc`. */
 function stripInterpreterNoiseForReferences(code: string, language: "py" | "js"): string {
 	let result = "";
@@ -866,14 +890,24 @@ function stripInterpreterNoiseForReferences(code: string, language: "py" | "js")
 			}
 			const triple = code.startsWith('"""', index) ? '"""' : code.startsWith("'''", index) ? "'''" : null;
 			if (triple) {
-				index += 3;
-				while (index < code.length && !code.startsWith(triple, index)) {
-					index += code[index] === "\\" ? 2 : 1;
+				const end = pythonTripleQuoteEnd(code, index, triple);
+				if (isStandalonePythonTripleString(code, index, end)) {
+					index = end;
+					continue;
 				}
-				index += triple.length;
+				result += code.slice(index, end);
+				index = end;
 				continue;
 			}
 		} else {
+			if (ch === "/" && code[index + 1] !== "/" && code[index + 1] !== "*") {
+				const end = skipJavaScriptRegex(code, index);
+				if (end !== undefined && end > index) {
+					result += code.slice(index, end);
+					index = end;
+					continue;
+				}
+			}
 			if (ch === "/" && code[index + 1] === "/") {
 				while (index < code.length && code[index] !== "\n") index++;
 				continue;
@@ -3208,19 +3242,28 @@ function collectInterpreterOneLinerWrites(
 			}
 		}
 		const options = interpreterCodeOptions(binary);
+		const valueOptions = interpreterValueOptions(binary);
 		// An option-shaped word this scanner does not model may consume the next word as its
 		// value, including a literal `--` (Bun `--conditions --`), so a later `--` is not
 		// proof that option parsing ended.
 		let sawUnmodeledOption = false;
 		let sawCodeOption = false;
 		let moduleMode = false;
+		let scriptSeen = false;
+		let optionTerminator = false;
 		const positionals: string[] = [];
 		for (let index = 0; index < parts.length; index++) {
 			const part = parts[index] ?? "";
+			const originalWord = words[index] ?? part;
 			// The shell concatenates quoted spans, so `--im'port'=x` reaches Node as a preload
 			// flag, `-"-"` as the terminator, and `''--title` as that option: compare the
 			// dequoted word everywhere the shell's concatenation matters.
 			const flagWord = part.replace(/['"]/g, "");
+			if (optionTerminator) {
+				positionals.push(originalWord);
+				scriptSeen = true;
+				continue;
+			}
 			// Module/debugger switches, including bundled -wM, run unscanned code.
 			if (binary === "perl" && /^-[^eEImMd]*[mMd]/.test(part)) {
 				targets.explicitMutation = true;
@@ -3229,7 +3272,12 @@ function collectInterpreterOneLinerWrites(
 			}
 			// Python `-m` runs a module and its remaining arguments are module argv,
 			// not a script operand to read as a file.
-			if (/^(?:python|pypy)/.test(binary) && (flagWord === "-m" || flagWord.startsWith("-m"))) {
+			if (
+				/^(?:python|pypy)/.test(binary) &&
+				!sawUnmodeledOption &&
+				!scriptSeen &&
+				(flagWord === "-m" || flagWord.startsWith("-m"))
+			) {
 				moduleMode = true;
 				if (flagWord === "-m") index++;
 				continue;
@@ -3239,18 +3287,33 @@ function collectInterpreterOneLinerWrites(
 			if (/^(?:node|bun)$/.test(binary)) {
 				// `--` ends Node/Bun option parsing and the remaining words are the program's
 				// own argv, unless an option this scanner cannot model came first.
-				if (flagWord === "--" && !sawUnmodeledOption) break;
+				if (flagWord === "--" && !sawUnmodeledOption) {
+					optionTerminator = true;
+					continue;
+				}
 				if (NODE_PRELOAD_FLAG_RE.test(flagWord)) {
 					targets.explicitMutation = true;
 					targets.unknown = true;
 					return;
 				}
 			}
+			if (!scriptSeen && (valueOptions.has(flagWord) || valueOptions.has(part))) {
+				if (index + 1 < parts.length) index++;
+				continue;
+			}
+			if (
+				!scriptSeen &&
+				[...valueOptions].some(candidate => candidate.startsWith("--") && part.startsWith(`${candidate}=`))
+			) {
+				continue;
+			}
 			let rawScript: string | undefined;
-			const option = options.find(
-				candidate =>
-					part === candidate || (candidate.length === 2 && part.startsWith(candidate) && part.length > 2),
-			);
+			const option = scriptSeen
+				? undefined
+				: options.find(
+						candidate =>
+							part === candidate || (candidate.length === 2 && part.startsWith(candidate) && part.length > 2),
+					);
 			if (option && part === option) {
 				sawCodeOption = true;
 				rawScript = words[++index];
@@ -3259,17 +3322,19 @@ function collectInterpreterOneLinerWrites(
 				const rawWord = words[index] ?? "";
 				rawScript = rawWord.startsWith("-") ? rawWord.slice(option.length) : part.slice(option.length);
 			} else {
-				const equalsFormOption = options.find(
-					candidate => candidate.startsWith("--") && part.startsWith(`${candidate}=`),
-				);
+				const equalsFormOption = scriptSeen
+					? undefined
+					: options.find(candidate => candidate.startsWith("--") && part.startsWith(`${candidate}=`));
 				if (!equalsFormOption) {
 					// Words the shell still expands, substitutes, or globs (`$'...'`, `$(...)`,
 					// backticks, `*`, `?`, `[`) stay opaque here: keep scanning past a later `--`
 					// instead of assuming the shell produced a plain operand. Check the original shell word
 					// `words[index]` for unquoted glob characters, not the dequoted `flagWord`, so that quoted
 					// globs like `--require="[a-z]"` are treated as literal strings, not glob patterns.
-					const originalWord = words[index] ?? part;
-					if (!flagWord.startsWith("-")) positionals.push(originalWord);
+					if (!flagWord.startsWith("-")) {
+						positionals.push(originalWord);
+						if (!sawUnmodeledOption) scriptSeen = true;
+					}
 					if (
 						flagWord.startsWith("-") ||
 						hasUnquotedGlobCharacters(originalWord) ||
@@ -3327,21 +3392,25 @@ function collectInterpreterOneLinerWrites(
 				return;
 			}
 		}
-		if (sawCodeOption || moduleMode || positionals.length === 0) continue;
+		if (moduleMode || positionals.length === 0) continue;
+		if (sawCodeOption && !sawUnmodeledOption) continue;
 		const first = cleanShellWord(positionals[0] ?? "") ?? "";
 		if (binary === "bun" || binary === "deno") {
 			const nonScriptSubcommands = binary === "bun" ? BUN_NON_SCRIPT_SUBCOMMANDS : DENO_NON_SCRIPT_SUBCOMMANDS;
-			if (!sawUnmodeledOption && nonScriptSubcommands.has(first)) continue;
-			const operands = sawUnmodeledOption
-				? positionals
-				: [first === "run" || first === "exec" ? positionals[1] : positionals[0]].filter(
-						(value): value is string => value !== undefined,
-					);
+			const isTestSubcommand = first === "test";
+			if (!sawUnmodeledOption && nonScriptSubcommands.has(first) && !isTestSubcommand) continue;
+			const operands = isTestSubcommand
+				? positionals.slice(1)
+				: sawUnmodeledOption
+					? positionals
+					: [first === "run" || first === "exec" ? positionals[1] : positionals[0]].filter(
+							(value): value is string => value !== undefined,
+						);
 			for (const rawOperand of operands) {
 				const operand = cleanShellWord(rawOperand);
-				if (!operand || operand === "run" || operand === "exec") continue;
-				if (sawUnmodeledOption && nonScriptSubcommands.has(operand)) continue;
-				addFileBackedInterpreter(targets, operand, "js");
+				if (!operand || operand === "run" || operand === "exec" || operand.startsWith("-")) continue;
+				if (sawUnmodeledOption && !isTestSubcommand && nonScriptSubcommands.has(operand)) continue;
+				addFileBackedInterpreter(targets, rawOperand, "js");
 			}
 			continue;
 		}
@@ -3358,13 +3427,31 @@ function collectInterpreterOneLinerWrites(
 			// candidates are ignored when the files are scanned.
 			for (const rawOperand of positionals) {
 				const operand = cleanShellWord(rawOperand);
-				if (operand && !operand.startsWith("-")) addFileBackedInterpreter(targets, operand, language);
+				if (operand && !operand.startsWith("-")) addFileBackedInterpreter(targets, rawOperand, language);
 			}
 			continue;
 		}
 		const scriptOperand = positionals[0];
 		if (scriptOperand) addFileBackedInterpreter(targets, scriptOperand, language);
 	}
+}
+
+function interpreterValueOptions(binary: string): Set<string> {
+	if (/^(?:python|pypy)/.test(binary)) return new Set(["-W", "-X", "-Q"]);
+	if (/^(?:node|nodejs|bun)$/.test(binary)) {
+		return new Set([
+			"--conditions",
+			"--title",
+			"--input-type",
+			"--max-old-space-size",
+			"--test-reporter",
+			"--env-file",
+			"--cwd",
+			"--config",
+		]);
+	}
+	if (/^(?:bash|ash|sh|zsh|dash|ksh|fish)$/.test(binary)) return new Set(["-o", "+o", "-O", "+O"]);
+	return new Set();
 }
 
 function interpreterCodeOptions(binary: string): string[] {
@@ -5428,6 +5515,12 @@ function extractGithubTargets(args: unknown): ExtractedTargets {
 
 function simpleLiteral(raw: string): string | null {
 	const trimmed = raw.trim();
+	const triple = trimmed.startsWith('"""') ? '"""' : trimmed.startsWith("'''") ? "'''" : undefined;
+	if (triple) {
+		if (trimmed.length < 6 || !trimmed.endsWith(triple)) return null;
+		const body = trimmed.slice(3, -3);
+		return /[\\\n]/.test(body) ? null : body;
+	}
 	const quote = trimmed[0];
 	if ((quote !== "'" && quote !== '"') || trimmed.length < 2 || trimmed[trimmed.length - 1] !== quote) return null;
 	const body = trimmed.slice(1, -1);
@@ -5482,6 +5575,10 @@ function readArg(code: string, index: number): { raw: string; end: number } | nu
 		else if (character === ")") depth -= 1;
 		else if (character === "'" || character === '"') {
 			const quote = character;
+			if (code.startsWith(quote.repeat(3), cursor)) {
+				cursor = pythonTripleQuoteEnd(code, cursor, quote.repeat(3));
+				continue;
+			}
 			cursor += 1;
 			while (cursor < code.length && code[cursor] !== quote) cursor += code[cursor] === "\\" ? 2 : 1;
 		}
@@ -5522,6 +5619,11 @@ function nextCallArg(code: string, end: number): { raw: string; end: number } | 
 	while (/\s/.test(code[cursor] ?? "")) cursor += 1;
 	if (code[cursor] !== ",") return null;
 	return readArg(code, cursor + 1);
+}
+
+function hasRecursiveOptionAfter(code: string, end: number): boolean {
+	const second = nextCallArg(code, end);
+	return second !== null && /\brecursive\s*:\s*true\b/.test(second.raw);
 }
 
 function openModeWrites(code: string, first: { raw: string; end: number }): boolean | null {
@@ -5728,6 +5830,13 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 	const recognizedPathMethodIndexes = new Set<number>();
 	const pythonAliases = language === "py" ? collectPythonFileImportAliases(code) : undefined;
 	while (index < code.length) {
+		if (language === "js" && code[index] === "/" && code[index + 1] !== "/" && code[index + 1] !== "*") {
+			const regexEnd = skipJavaScriptRegex(code, index);
+			if (regexEnd !== undefined && regexEnd > index) {
+				index = regexEnd;
+				continue;
+			}
+		}
 		const trivia = skipNoise(code, index, language);
 		if (trivia !== index) {
 			if (language === "py" && pythonFStringContainsDynamicExecution(code, index, trivia)) {
@@ -5818,7 +5927,10 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 				(importedDirect === undefined && moduleName !== undefined && PY_OS_MUTATORS.has(dotted)) ||
 				starMutator);
 		const jsCall =
-			language === "js" && ((JS_FS_MUTATORS.has(name) && dotted === "") || (name === "Bun" && dotted === "write"));
+			language === "js" &&
+			((JS_FS_MUTATORS.has(name) && dotted === "") ||
+				JS_FS_MUTATORS.has(dotted) ||
+				(name === "Bun" && dotted === "write"));
 		if (!paren || (!helper && !(open && dotted === "") && !pathCtor && !osCall && !jsCall)) {
 			index += name.length;
 			continue;
@@ -5876,7 +5988,16 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 			index = Math.max(first.end, index + 1);
 			continue;
 		}
+		const recursiveDelete =
+			(language === "py" && (dotted === "rmtree" || effectiveName === "rmtree")) ||
+			(language === "js" &&
+				(dotted === "rmSync" || (dotted === "" && effectiveName === "rmSync")) &&
+				hasRecursiveOptionAfter(code, first.end));
 		literalWrite(targets, first.raw, true);
+		if (recursiveDelete) {
+			const literal = simpleLiteral(first.raw);
+			if (literal && literal.length > 0) addRecursivePath(targets, literal);
+		}
 		let end = first.end;
 		if (TWO_ARG_MUTATORS.has(dotted || effectiveName)) {
 			const second = nextCallArg(code, first.end);
@@ -6206,10 +6327,13 @@ function scanFileBackedScriptTargets(script: string, language: "py" | "js" | "sh
 		};
 	}
 	scanInterpreterWrites(script, language, scanned);
+	if (language === "py") collectPythonSystemWrites(script, scanned, 0, false);
 	return {
 		paths: scanned.paths,
 		unknown: false,
+		...(scanned.recursivePaths ? { recursivePaths: scanned.recursivePaths } : {}),
 		...(scanned.aliasSources ? { aliasSources: scanned.aliasSources } : {}),
+		...(scanned.fileBackedInterpreters ? { fileBackedInterpreters: scanned.fileBackedInterpreters } : {}),
 	};
 }
 
@@ -6229,7 +6353,7 @@ async function collectFileBackedInterpreterScriptTargets(
 		const script = await readFileBackedScript(cwd, fact.operand);
 		if (script === undefined) return;
 		const scanned = scanFileBackedScriptTargets(script, fact.language);
-		// Shell words can carry expansions/globs; Python/JS literal strings keep
+		// Shell words can carry shell expansions; Python/JS literal strings keep
 		// their exact filename characters (`[`, `$`, `{`, etc.).
 		const literalScriptPath = (rawPath: string): boolean =>
 			rawPath.trim().length > 0 && !(fact.language === "shell" && hasUnresolvedShellExpansion(rawPath));

@@ -632,31 +632,22 @@ export const HUMAN_BLOCKED_ASK_RELEASED_EVENT = "human_blocked_ask_released";
 export const HUMAN_BLOCKED_ASK_ANSWERED_EVENT = "human_blocked_ask_answered";
 export const ULTRAGOAL_GUARD_REFUSAL_EVENT = "guard_refusal";
 
-const GUARD_REFUSAL_TRANSPARENT_EVENTS = new Set([
-	"nudge",
-	"blocker_classified",
-	"steering_rejected",
-	"reconcile_failed",
-	CRITIC_VERDICT_EVENT,
-	CRITIC_GATE_HARD_STOP_EVENT,
-	CRITIC_GATE_OVERRIDE_EVENT,
-	HUMAN_BLOCKED_ASK_RESERVED_EVENT,
-	HUMAN_BLOCKED_ASK_RELEASED_EVENT,
-	HUMAN_BLOCKED_ASK_ANSWERED_EVENT,
-]);
-
 /**
  * A guard refusal is runtime-owned evidence that a command has a workable
- * alternative and is resolvable. It remains unresolved until a later durable
- * progress event (checkpoint, steering, review-blocker record) exists.
+ * alternative and is resolvable. Only later durable goal progress (a
+ * checkpoint) clears it; annotations, classifications, nudges, and critic
+ * verdicts are not proof that the refused action was worked around.
  */
 export function unresolvedUltragoalGuardRefusal(
 	ledger: readonly UltragoalLedgerEvent[],
 ): UltragoalLedgerEvent | undefined {
 	for (let index = ledger.length - 1; index >= 0; index--) {
 		const event = ledger[index];
-		if (!event?.event || GUARD_REFUSAL_TRANSPARENT_EVENTS.has(event.event)) continue;
-		return event.event === ULTRAGOAL_GUARD_REFUSAL_EVENT ? event : undefined;
+		if (!event?.event) continue;
+		if (event.event === ULTRAGOAL_GUARD_REFUSAL_EVENT) return event;
+		if (event.event === "goal_checkpointed" && (event.status === "active" || event.status === "complete")) {
+			return undefined;
+		}
 	}
 	return undefined;
 }

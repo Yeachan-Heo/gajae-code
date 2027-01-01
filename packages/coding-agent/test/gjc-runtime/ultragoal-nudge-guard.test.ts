@@ -390,8 +390,8 @@ describe("ultragoal nudge guard", () => {
 			}),
 		).rejects.toThrow(/does not justify human_blocked/);
 
-		// Durable progress clears the guard refusal; a genuine human-only blocker keeps the audited exit.
-		const steered = await runNativeUltragoalCommand(
+		// A bare annotation is not work and must not clear the refusal.
+		const annotated = await runNativeUltragoalCommand(
 			[
 				"steer",
 				"--kind",
@@ -403,7 +403,29 @@ describe("ultragoal nudge guard", () => {
 			],
 			cwd,
 		);
-		expect(steered.status).toBe(0);
+		expect(annotated.status).toBe(0);
+		await expect(
+			recordUltragoalBlockerClassification({
+				cwd,
+				classification: "human_blocked",
+				evidence: "The guard refused the test run",
+			}),
+		).rejects.toThrow(/does not justify human_blocked/);
+
+		// A durable goal checkpoint clears the guard refusal; a genuine human-only blocker keeps the audited exit.
+		const checkpointed = await runNativeUltragoalCommand(
+			[
+				"checkpoint",
+				"--goal-id",
+				"G001",
+				"--status",
+				"active",
+				"--evidence",
+				"continued with the workable alternative after the guard refusal",
+			],
+			cwd,
+		);
+		expect(checkpointed.status).toBe(0);
 		const classification = await recordUltragoalBlockerClassification({
 			cwd,
 			classification: "human_blocked",
