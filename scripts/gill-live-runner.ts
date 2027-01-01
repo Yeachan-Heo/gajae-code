@@ -882,7 +882,11 @@ function parseGillState(value: unknown): GillStateEntry | undefined {
 function parseToolGill(meta: unknown): ToolGillEvidence | undefined {
 	if (!isRecord(meta)) return undefined;
 	const shaping = isRecord(meta.shaping) ? meta.shaping : undefined;
-	const gill = isRecord(meta.gill) ? meta.gill : undefined;
+	const gill = isRecord(meta.gill)
+		? meta.gill
+		: isRecord(meta.spotlight)
+			? meta.spotlight
+			: undefined;
 	if (!shaping && !gill) return undefined;
 	return {
 		...(typeof meta.toolName === "string" ? { toolName: meta.toolName } : {}),

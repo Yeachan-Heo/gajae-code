@@ -36,9 +36,12 @@ The core and opt-in fallback settings are visible under `/settings` →
 
 Earlier OMP Spotlight builds used `spotlight.*` settings and `src/spotlight/`;
 this version uses the `gill.*` namespace and `packages/coding-agent/src/gill/`.
-Existing global config entries must be renamed from `spotlight.*` to `gill.*`;
-historical measurements below retain the original Spotlight naming so older
-claims remain traceable.
+Config schema v3 migrates saved `spotlight.*` settings to `gill.*` automatically
+(preserving a saved `spotlight.enabled: false` opt-out; an explicit `gill.*`
+value wins). Saved session records carrying the legacy `spotlight` shaping
+marker remain readable by the exporter and artifact-reopen analysis. Historical
+measurements below retain the original Spotlight naming so older claims remain
+traceable.
 
 To turn Gill off, open `/settings` → **Tools** and disable **Gill
 Output Shaping**, or set `gill.enabled: false` in the global operator

@@ -471,6 +471,44 @@ describe("Gill live runner fake-server harness", () => {
 		expect(exported.records[0]?.artifactReopens).toBe(1);
 	});
 
+	test("reads saved session records with the legacy spotlight metadata marker", () => {
+		const legacy = JSON.stringify({
+			type: "message",
+			message: {
+				role: "toolResult",
+				toolName: "search",
+				details: {
+					meta: {
+						spotlight: { enabled: true, outcome: "shaped", reason: "selected", stage: "shaping" },
+						shaping: { kind: "spotlight", artifactId: "art-legacy" },
+					},
+				},
+			},
+		});
+		const reopen = JSON.stringify({
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						id: "r1",
+						name: "read",
+						arguments: { path: "artifact:" + "//" + "art-legacy" },
+					},
+				],
+			},
+		});
+		const exported = extractSessionRecords([legacy, reopen], { session: "legacy" });
+		expect(exported.records).toHaveLength(1);
+		expect(exported.records[0]).toMatchObject({
+			toolName: "search",
+			stage: "shaping",
+			outcome: "shaped",
+			artifactReopens: 1,
+		});
+	});
+
 	test("exports session cost from assistant usage.cost.total and marks partial cost unavailable", () => {
 		const assistant = (costTotal: unknown) =>
 			JSON.stringify({

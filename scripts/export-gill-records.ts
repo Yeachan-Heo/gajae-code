@@ -181,9 +181,13 @@ export function extractSessionRecords(
 		const messageMeta = isRecord(message.meta) ? message.meta : undefined;
 		const gill = isRecord(detailsMeta?.gill)
 			? detailsMeta.gill
-			: isRecord(messageMeta?.gill)
-				? messageMeta.gill
-				: undefined;
+			: isRecord(detailsMeta?.spotlight)
+				? detailsMeta.spotlight
+				: isRecord(messageMeta?.gill)
+					? messageMeta.gill
+					: isRecord(messageMeta?.spotlight)
+						? messageMeta.spotlight
+						: undefined;
 		if (!gill) continue;
 		const callId = typeof message.toolCallId === "string" ? message.toolCallId : undefined;
 		const call = callId ? pendingCalls.get(callId) : undefined;
