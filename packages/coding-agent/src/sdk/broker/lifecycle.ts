@@ -8701,9 +8701,11 @@ type RecoverableUncertainClose = EffectMarker;
  * row proves creation succeeded. Its exact indexed identity, recorded
  * incarnation, and a unique source-root generation make it recoverable through
  * the ordinary close path; uncertain creates, forced stale releases, and
- * idle-fenced requests keep the existing refusal. Spawn-launched children close
- * through spawn authority before the generic close path and do not leave this
- * index row; any idle-fenced spawn close likewise keeps its existing refusal.
+ * idle-fenced requests keep the existing refusal. A spawn-launched child's
+ * ordinary close routes through spawn authority before this path and leaves
+ * neither this index row nor a lifecycle close record, even when close fails or
+ * the broker dies mid-close. Idle-fenced or release_idle requests bypass that
+ * pre-route and can leave saved uncertainty, which keeps the existing refusal.
  */
 function recoverableUncertainCloseAuthority(
 	broker: Broker,
