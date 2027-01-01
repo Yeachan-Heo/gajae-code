@@ -135,9 +135,9 @@ export interface GillExhaustiveMeta {
 export interface GillDecisionMeta {
 	readonly version: 1;
 	readonly enabled: boolean;
-	readonly outcome: "shaped" | "skipped" | "previewed" | "projected";
+	readonly outcome: "shaped" | "skipped" | "previewed" | "projected" | "deduplicated";
 	/** Local pipeline stage that produced this record. */
-	readonly stage?: "shaping" | "preview" | "lossy-preview" | "exhaustive" | "decision" | "disabled";
+	readonly stage?: "shaping" | "preview" | "lossy-preview" | "exhaustive" | "decision" | "disabled" | "first-request";
 	readonly reason?: GillSkipReason;
 	readonly sourceBytes: number;
 	readonly triggerBytes?: number;

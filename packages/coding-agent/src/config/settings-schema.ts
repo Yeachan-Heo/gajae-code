@@ -3043,7 +3043,7 @@ export const SETTINGS_SCHEMA = {
 			tab: "tools",
 			label: "Gill first-request log preview",
 			description:
-				"Before the first model request of a session, attach a versioned, masked, untrusted exact preview when the user explicitly names exactly one authorized .log file with a read-only question. Uses normal read checks and masking, never prefetches unnamed paths, reuses the preview only while file version, policy and scope match, and never changes tool schemas. Off by default until live comparison.",
+				"Before the first model request of a session, attach a versioned, masked, untrusted exact preview when the user explicitly names exactly one authorized .log file with a read-only question. Uses normal read checks and masking, never prefetches unnamed paths, reuses the preview only while file version, policy and scope match, deduplicates the next bare read once while they still match, and never changes tool schemas; explicit ranges, `:raw`, explicit truncation, and denied/changed reads use the normal path. Off by default until live comparison.",
 		},
 	},
 	"gill.preview.lossy": {

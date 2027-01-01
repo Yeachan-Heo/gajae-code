@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { AgentToolContext, AgentToolResult } from "@gajae-code/agent-core";
 import { Settings } from "../../src/config/settings";
 import {
 	createGillFirstRequestPreviewContributor,
@@ -10,6 +11,8 @@ import {
 } from "../../src/gill/first-request";
 import { createReadonlySessionManager, SessionManager } from "../../src/session/session-manager";
 import type { ToolSession } from "../../src/tools";
+import { wrapToolWithMetaNotice } from "../../src/tools/output-meta";
+import { ReadTool, type ReadToolDetails } from "../../src/tools/read";
 
 const tempRoots: string[] = [];
 
@@ -24,12 +27,13 @@ afterEach(async () => {
 	for (const dir of tempRoots.splice(0)) await fs.rm(dir, { recursive: true, force: true });
 });
 
-function createToolSession(cwd: string, settings: Settings, filesystemRoot?: string): ToolSession {
+function createToolSession(cwd: string, settings: Settings, filesystemRoot?: string, sessionId?: string): ToolSession {
 	const sessionFile = path.join(cwd, "session.jsonl");
 	const sessionDir = path.join(cwd, "session");
 	return {
 		cwd,
 		filesystemRoot,
+		getSessionId: sessionId ? () => sessionId : undefined,
 		hasUI: false,
 		getSessionFile: () => sessionFile,
 		getSessionSpawns: () => "*",
@@ -52,6 +56,21 @@ function numberedLog(extra?: string): string {
 	return `${lines.join("\n")}\n`;
 }
 
+function textOf(result: AgentToolResult): string {
+	return result.content
+		.filter((block): block is { type: "text"; text: string } => block.type === "text")
+		.map(block => block.text)
+		.join("\n");
+}
+
+function readDecision(result: AgentToolResult<ReadToolDetails>) {
+	return result.details?.meta?.gill;
+}
+
+function demoReadTool(toolSession: ToolSession): ReadTool {
+	return wrapToolWithMetaNotice(new ReadTool(toolSession));
+}
+
 function makeContributor(
 	root: string,
 	settings: Settings,
@@ -62,10 +81,11 @@ function makeContributor(
 	},
 ) {
 	const manager = options?.manager ?? SessionManager.inMemory();
-	const toolSession = createToolSession(root, settings, options?.filesystemRoot);
 	const sessionId = options?.sessionId ?? "session-a";
+	const toolSession = createToolSession(root, settings, options?.filesystemRoot, sessionId);
 	return {
 		manager,
+		toolSession,
 		contributor: createGillFirstRequestPreviewContributor({
 			toolSession,
 			settings,
@@ -156,7 +176,7 @@ describe("Gill first-request preview contributor", () => {
 		);
 		const settings = await Settings.loadReadonly({ cwd: project, agentDir });
 		try {
-			const toolSession = createToolSession(project, settings);
+			const toolSession = createToolSession(project, settings, undefined, "secret-session");
 			const manager = SessionManager.inMemory();
 			const contributor = createGillFirstRequestPreviewContributor({
 				toolSession,
@@ -172,6 +192,23 @@ describe("Gill first-request preview contributor", () => {
 			expect(result.content).toContain("[Gill first-request preview]");
 			expect(result.content).not.toContain(secret);
 			expect(result.content).toContain("[REDACTED]");
+
+			const reader = demoReadTool(toolSession);
+			const context = { settings } as AgentToolContext;
+			const deduplicated = await reader.execute(
+				"secret-dedup",
+				{ path: "logs/app.log" },
+				undefined,
+				undefined,
+				context,
+			);
+			expect(textOf(deduplicated)).toContain("[Gill first-request preview deduplicated]");
+			expect(textOf(deduplicated)).not.toContain(secret);
+			expect(readDecision(deduplicated)?.outcome).toBe("deduplicated");
+			const normal = await reader.execute("secret-normal", { path: "logs/app.log" }, undefined, undefined, context);
+			expect(textOf(normal)).not.toContain("[Gill first-request preview deduplicated]");
+			expect(textOf(normal)).not.toContain(secret);
+			expect(textOf(normal)).toContain("[REDACTED]");
 		} finally {
 			await settings.close();
 		}
@@ -258,6 +295,157 @@ describe("Gill first-request preview contributor", () => {
 			const priorTurn = makeContributor(root, settings, { manager });
 			expect(await priorTurn.contributor({ prompt: "Why is logs/a.log failing?" })).toBeUndefined();
 		} finally {
+			await settings.close();
+		}
+	});
+
+	test("deduplicates the next bare ReadTool call once while version, policy, and scope match", async () => {
+		const root = await makeTemp("gill-first-request-dedup-");
+		await fs.mkdir(path.join(root, "logs"), { recursive: true });
+		await fs.writeFile(path.join(root, "logs/app.log"), numberedLog("payment handler failed token=abc"));
+		const settings = Settings.isolated({
+			"gill.enabled": true,
+			"gill.preview.firstRequest.enabled": true,
+		});
+		try {
+			const { contributor, toolSession } = makeContributor(root, settings);
+			const preview = await contributor({ prompt: "Why is logs/app.log failing?" });
+			expect(preview?.content).toContain("payment handler failed");
+			const reader = demoReadTool(toolSession);
+			const context = { settings } as AgentToolContext;
+
+			const next = await reader.execute("read-next", { path: "logs/app.log" }, undefined, undefined, context);
+			expect(textOf(next)).toContain("[Gill first-request preview deduplicated]");
+			expect(textOf(next)).not.toContain("payment handler failed");
+			expect(readDecision(next)).toMatchObject({ outcome: "deduplicated", stage: "first-request" });
+
+			const after = await reader.execute("read-after", { path: "logs/app.log" }, undefined, undefined, context);
+			expect(textOf(after)).not.toContain("[Gill first-request preview deduplicated]");
+			expect(textOf(after)).toContain("payment handler failed");
+			expect(readDecision(after)?.outcome).toBe("previewed");
+		} finally {
+			await settings.close();
+		}
+	});
+
+	test("bypasses dedup when the file version, policy, or scope changes", async () => {
+		const root = await makeTemp("gill-first-request-dedup-mismatch-");
+		await fs.mkdir(path.join(root, "logs"), { recursive: true });
+		const logPath = path.join(root, "logs/app.log");
+		await fs.writeFile(logPath, numberedLog("old failure marker"));
+		const settings = Settings.isolated({
+			"gill.enabled": true,
+			"gill.preview.firstRequest.enabled": true,
+		});
+		try {
+			const first = makeContributor(root, settings);
+			await first.contributor({ prompt: "Why is logs/app.log failing?" });
+			const context = { settings } as AgentToolContext;
+
+			await Bun.sleep(20);
+			await fs.writeFile(logPath, numberedLog("new failure marker changed"));
+			const changed = await demoReadTool(first.toolSession).execute(
+				"read-changed",
+				{ path: "logs/app.log" },
+				undefined,
+				undefined,
+				context,
+			);
+			expect(textOf(changed)).not.toContain("[Gill first-request preview deduplicated]");
+			expect(textOf(changed)).toContain("new failure marker changed");
+
+			await first.contributor({ prompt: "Why is logs/app.log failing?" });
+			settings.set("gill.preview.notice.enabled", true);
+			const policyChanged = await demoReadTool(first.toolSession).execute(
+				"read-policy-changed",
+				{ path: "logs/app.log" },
+				undefined,
+				undefined,
+				context,
+			);
+			expect(textOf(policyChanged)).not.toContain("[Gill first-request preview deduplicated]");
+			expect(textOf(policyChanged)).toContain("new failure marker changed");
+
+			await first.contributor({ prompt: "Why is logs/app.log failing?" });
+			const otherScope = makeContributor(root, settings, { sessionId: "session-b" });
+			const scopeChanged = await demoReadTool(otherScope.toolSession).execute(
+				"read-scope-changed",
+				{ path: "logs/app.log" },
+				undefined,
+				undefined,
+				context,
+			);
+			expect(textOf(scopeChanged)).not.toContain("[Gill first-request preview deduplicated]");
+			expect(textOf(scopeChanged)).toContain("new failure marker changed");
+		} finally {
+			await settings.close();
+		}
+	});
+
+	test("goes through the normal path for explicit ranges, full ranges, :raw, and explicit truncation", async () => {
+		const root = await makeTemp("gill-first-request-dedup-selectors-");
+		await fs.mkdir(path.join(root, "logs"), { recursive: true });
+		await fs.writeFile(path.join(root, "logs/app.log"), numberedLog("selector marker"));
+		const settings = Settings.isolated({
+			"gill.enabled": true,
+			"gill.preview.firstRequest.enabled": true,
+		});
+		try {
+			const { contributor, toolSession } = makeContributor(root, settings);
+			const context = { settings } as AgentToolContext;
+			const reader = demoReadTool(toolSession);
+
+			for (const selector of [":1-5", ":1-220", ":raw"]) {
+				resetGillFirstRequestPreviewCache();
+				await contributor({ prompt: "Why is logs/app.log failing?" });
+				const result = await reader.execute(
+					`read-selector-${selector}`,
+					{ path: `logs/app.log${selector}` },
+					undefined,
+					undefined,
+					context,
+				);
+				expect(textOf(result)).not.toContain("[Gill first-request preview deduplicated]");
+				expect(textOf(result)).toContain(selector === ":1-5" ? "request id=1" : "selector marker");
+			}
+
+			resetGillFirstRequestPreviewCache();
+			await contributor({ prompt: "Why is logs/app.log failing?" });
+			const truncation = await reader.execute(
+				"read-truncation",
+				{ path: "logs/app.log", truncation: "head" },
+				undefined,
+				undefined,
+				context,
+			);
+			expect(textOf(truncation)).not.toContain("[Gill first-request preview deduplicated]");
+			expect(textOf(truncation)).toContain("request id=1");
+		} finally {
+			await settings.close();
+		}
+	});
+
+	test("does not deduplicate after read permission is denied", async () => {
+		const root = await makeTemp("gill-first-request-dedup-denied-");
+		await fs.mkdir(path.join(root, "logs"), { recursive: true });
+		const logPath = path.join(root, "logs/app.log");
+		await fs.writeFile(logPath, numberedLog("permission marker"));
+		const settings = Settings.isolated({
+			"gill.enabled": true,
+			"gill.preview.firstRequest.enabled": true,
+		});
+		try {
+			const { contributor, toolSession } = makeContributor(root, settings);
+			await contributor({ prompt: "Why is logs/app.log failing?" });
+			await fs.chmod(logPath, 0o000);
+			const reader = demoReadTool(toolSession);
+			await expect(
+				reader.execute("read-denied", { path: "logs/app.log" }, undefined, undefined, {
+					settings,
+				} as AgentToolContext),
+			).rejects.toThrow();
+		} finally {
+			await fs.chmod(logPath, 0o600).catch(() => {});
 			await settings.close();
 		}
 	});

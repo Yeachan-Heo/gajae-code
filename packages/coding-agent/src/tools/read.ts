@@ -30,6 +30,7 @@ import {
 	extractDeterministicSourcePaths,
 	formatDeterministicLiteralResult,
 } from "../gill/deterministic";
+import { consumeGillFirstRequestPreview, renderGillFirstRequestDedupReceipt } from "../gill/first-request-cache";
 import { isEnumerativeRequest, isExhaustiveRequest, isVerificationRequest } from "../gill/intent";
 import {
 	buildExactLogPreview,
@@ -3771,6 +3772,52 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 									// Fall through to the normal read path on unreadable or changed files.
 								}
 							}
+						}
+					}
+					if (
+						isBareReceipt &&
+						parsed.kind === "none" &&
+						!rawSelector &&
+						localTarget.sel === undefined &&
+						params.truncation === undefined &&
+						absolutePath.toLowerCase().endsWith(".log") &&
+						previewConfig?.previewEnabled === true &&
+						previewConfig.firstRequestPreviewEnabled &&
+						!activeOutputRedactionFailed()
+					) {
+						const confinementActive =
+							this.session.filesystemRoot !== undefined || getActiveWorkspaceConfinement() !== undefined;
+						const confinementRoot = confinementActive
+							? (this.session.filesystemRoot ?? this.session.cwd)
+							: undefined;
+						const dedup = await consumeGillFirstRequestPreview({
+							toolSession: this.session,
+							settings: this.session.settings,
+							cwd: this.session.cwd,
+							confinementRoot,
+							sessionId: this.session.getSessionId?.() ?? undefined,
+							absolutePath,
+						});
+						if (dedup) {
+							const receipt = renderGillFirstRequestDedupReceipt(absolutePath, dedup.version, dedup.policyHash);
+							const outputText = prependSuffixResolutionNotice(receipt, suffixResolution);
+							const dedupDetails: ReadToolDetails = {
+								resolvedPath: absolutePath,
+								suffixResolution,
+								displayContent: { text: outputText, startLine: 1 },
+								spillEligible: false,
+							};
+							return toolResult<ReadToolDetails>(dedupDetails)
+								.text(outputText)
+								.sourcePath(absolutePath)
+								.gillDecision({
+									version: 1,
+									enabled: true,
+									outcome: "deduplicated",
+									stage: "first-request",
+									sourceBytes: fileSize,
+								})
+								.done();
 						}
 					}
 					const logPreviewCandidate =
