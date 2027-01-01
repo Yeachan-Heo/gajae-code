@@ -492,6 +492,8 @@ export interface ExtensionContext {
 	settings?: ExtensionSettings;
 	/** Credential-selection identity, distinct from logical/provider cache identity. */
 	credentialSessionId?: string;
+	/** Canonical session identity for session-sticky model selection. */
+	canonicalSessionId?: string;
 	/** Current model (may be undefined) */
 	model: Model | undefined;
 	/** Whether the agent is idle (not streaming) */
@@ -1727,6 +1729,7 @@ export interface ExtensionActions {
 export interface ExtensionContextActions {
 	getModel: () => Model | undefined;
 	getCredentialSessionId?: () => string;
+	getCanonicalSessionId?: () => string;
 	isIdle: () => boolean;
 	/** Stable resource ownership identifier for the active prompt run. */
 	getActivePromptHandle?: () => string | undefined;
