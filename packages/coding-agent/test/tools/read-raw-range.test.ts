@@ -78,7 +78,10 @@ describe("read raw line ranges", () => {
 			for (const truncation of ["head", "last", "both"] as const) {
 				const result = await tool.execute("local-range-raw", { path: `${file}${suffix}`, truncation });
 				expect(textOf(result)).toBe(expected);
-				expect(result.details?.displayContent).toEqual({ text: expected, startLine: slice[0] === "line 3" ? 3 : 1 });
+				expect(result.details?.displayContent).toEqual({
+					text: expected,
+					startLine: slice[0] === "line 3" ? 3 : 1,
+				});
 				expect(result.details?.truncation).toBeUndefined();
 			}
 		}
@@ -91,9 +94,7 @@ describe("read raw line ranges", () => {
 		const tool = new ReadTool(createSession(tmpDir));
 
 		expect(textOf(await tool.execute("plain-raw", { path: `${file}:raw` }))).toBe(lines.join("\n"));
-		expect(textOf(await tool.execute("open-ended-raw", { path: `${file}:5-:raw` }))).toBe(
-			lines.slice(3).join("\n"),
-		);
+		expect(textOf(await tool.execute("open-ended-raw", { path: `${file}:5-:raw` }))).toBe(lines.slice(3).join("\n"));
 	});
 
 	it("keeps raw multi-range formatting exact on local and ACP reads", async () => {
@@ -102,18 +103,26 @@ describe("read raw line ranges", () => {
 		await fsp.writeFile(file, lines.join("\n"));
 		const expected = "line 2\nline 3\nline 4\n\n…\n\nline 10\nline 11\nline 12";
 
-		expect(textOf(await new ReadTool(createSession(tmpDir)).execute("local-multi-raw", {
-			path: `${file}:2-4,10-12:raw`,
-		}))).toBe(expected);
+		expect(
+			textOf(
+				await new ReadTool(createSession(tmpDir)).execute("local-multi-raw", {
+					path: `${file}:2-4,10-12:raw`,
+				}),
+			),
+		).toBe(expected);
 
 		const bridgeSession = createSession(tmpDir);
 		bridgeSession.getClientBridge = () => ({
 			capabilities: { readTextFile: true },
 			readTextFile: async () => lines.join("\n"),
 		});
-		expect(textOf(await new ReadTool(bridgeSession).execute("bridge-multi-raw", {
-			path: `${file}:2-4,10-12:raw`,
-		}))).toBe(expected);
+		expect(
+			textOf(
+				await new ReadTool(bridgeSession).execute("bridge-multi-raw", {
+					path: `${file}:2-4,10-12:raw`,
+				}),
+			),
+		).toBe(expected);
 	});
 
 	it("returns exact bounded raw lines from the ACP bridge", async () => {
@@ -146,9 +155,9 @@ describe("read raw line ranges", () => {
 			const result = await tool.execute("archive-raw", { path: `${archive}:docs/poem.txt${suffix}` });
 			expect(textOf(result)).toBe(expected);
 		}
-		expect(
-			textOf(await tool.execute("archive-multi-raw", { path: `${archive}:docs/poem.txt:2-4,10-12:raw` })),
-		).toBe("line 2\nline 3\nline 4\n\n…\n\nline 10\nline 11\nline 12");
+		expect(textOf(await tool.execute("archive-multi-raw", { path: `${archive}:docs/poem.txt:2-4,10-12:raw` }))).toBe(
+			"line 2\nline 3\nline 4\n\n…\n\nline 10\nline 11\nline 12",
+		);
 	});
 
 	it("returns exact bounded raw lines for converted documents and notebooks", async () => {
@@ -174,12 +183,16 @@ describe("read raw line ranges", () => {
 		}
 
 		const notebook = path.join(tmpDir, "note.ipynb");
-		const notebookLines = ['{', '  "cells": [],', '  "metadata": {},', '  "nbformat": 4', "}"];
+		const notebookLines = ["{", '  "cells": [],', '  "metadata": {},', '  "nbformat": 4', "}"];
 		await fsp.writeFile(notebook, notebookLines.join("\n"));
 		for (const suffix of [":2-3:raw", ":raw:2-3"]) {
-			expect(textOf(await new ReadTool(createSession(tmpDir)).execute("notebook-raw", {
-				path: `${notebook}${suffix}`,
-			}))).toBe(notebookLines.slice(1, 3).join("\n"));
+			expect(
+				textOf(
+					await new ReadTool(createSession(tmpDir)).execute("notebook-raw", {
+						path: `${notebook}${suffix}`,
+					}),
+				),
+			).toBe(notebookLines.slice(1, 3).join("\n"));
 		}
 	});
 
@@ -199,9 +212,13 @@ describe("read raw line ranges", () => {
 				const result = await tool.execute("internal-raw", { path: `skill://raw-range${suffix}` });
 				expect(textOf(result)).toBe(expected);
 			}
-			expect(textOf(await tool.execute("internal-multi-raw", {
-				path: "skill://raw-range:2-4,10-12:raw",
-			}))).toBe("line 2\nline 3\nline 4\n\n…\n\nline 10\nline 11\nline 12");
+			expect(
+				textOf(
+					await tool.execute("internal-multi-raw", {
+						path: "skill://raw-range:2-4,10-12:raw",
+					}),
+				),
+			).toBe("line 2\nline 3\nline 4\n\n…\n\nline 10\nline 11\nline 12");
 		} finally {
 			if (previousSkillHandler) router.register(previousSkillHandler);
 			else router.unregister("skill");
@@ -212,7 +229,9 @@ describe("read raw line ranges", () => {
 		const url = "https://8.8.8.8/read-raw-range-url";
 		const page = "url line 1\nurl line 2\nurl line 3";
 		const multiUrl = "https://8.8.8.8/read-raw-range-multi";
-		const multiBody = numbered(12).map(line => `body ${line}`).join("\n");
+		const multiBody = numbered(12)
+			.map(line => `body ${line}`)
+			.join("\n");
 		const normalizeUrl = (value: string): string => {
 			const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(value) ? value : `https://${value}`;
 			try {
@@ -253,14 +272,16 @@ describe("read raw line ranges", () => {
 
 			for (const truncation of ["last", "both"] as const) {
 				const result = await tool.execute("url-log-range-raw", { path: `${url}:2-3:raw`, truncation });
-				expect(textOf(result)).toBe("<untrusted-content>\nContent-Type: text/plain\nMethod: text\n</untrusted-content>");
-				expect(result.details?.displayContent).toEqual({ text: "Content-Type: text/plain\nMethod: text", startLine: 2 });
+				expect(textOf(result)).toBe(
+					"<untrusted-content>\nContent-Type: text/plain\nMethod: text\n</untrusted-content>",
+				);
+				expect(result.details?.displayContent).toEqual({
+					text: "Content-Type: text/plain\nMethod: text",
+					startLine: 2,
+				});
 			}
 
-			for (const pathValue of [
-				`${multiUrl}:7-8,10-12:raw`,
-				`${multiUrl}:raw:7-8,10-12`,
-			]) {
+			for (const pathValue of [`${multiUrl}:7-8,10-12:raw`, `${multiUrl}:raw:7-8,10-12`]) {
 				expect(textOf(await tool.execute("url-multi-raw", { path: pathValue }))).toBe(
 					"<untrusted-content>\nbody line 1\nbody line 2\n\n…\n\nbody line 4\nbody line 5\nbody line 6\n</untrusted-content>",
 				);

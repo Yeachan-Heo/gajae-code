@@ -3499,16 +3499,22 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					const isBareReceipt = parsed.kind === "none" && !content;
 					const DEFAULT_LIMIT = this.#defaultLimit;
 					const effectiveLimit = rawSelector
-						? (boundedRawRange ? limit! : Number.MAX_SAFE_INTEGER)
+						? boundedRawRange
+							? limit!
+							: Number.MAX_SAFE_INTEGER
 						: (limit ?? DEFAULT_LIMIT);
 					const receiptBudgetBytes = this.#receiptKib() * 1024;
 					const maxLinesToCollect = rawSelector
-						? (boundedRawRange ? limit! : Number.MAX_SAFE_INTEGER)
+						? boundedRawRange
+							? limit!
+							: Number.MAX_SAFE_INTEGER
 						: isBareReceipt
 							? this.#receiptLines()
 							: Math.min(effectiveLimit + leadingContext + trailingContext, DEFAULT_MAX_LINES);
 					const selectedLineLimit = rawSelector
-						? (boundedRawRange ? limit! : null)
+						? boundedRawRange
+							? limit!
+							: null
 						: effectiveLimit + leadingContext + trailingContext;
 					const maxBytesForRead = rawSelector
 						? Math.max(
