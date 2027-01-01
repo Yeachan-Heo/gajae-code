@@ -6771,26 +6771,25 @@ async function waitForClose(
 			)
 				return false;
 			if (!(await endpointRemoved(record.locator.stateRoot, id))) return false;
-			const released =
-				mode === "recover_uncertain"
-					? record.indexSeq !== undefined &&
-						(await broker.index.closeTerminalUncertainIfCurrent({
-							sessionId: id,
-							locator: record.locator,
-							endpointGeneration: record.endpointGeneration,
-							pid: record.pid,
-							indexSeq: record.indexSeq,
-							...(record.endpointMtimeMs === undefined ? {} : { endpointMtimeMs: record.endpointMtimeMs }),
-							...(record.endpointFileId === undefined ? {} : { endpointFileId: record.endpointFileId }),
-							...(record.lifecycleRequestId === undefined
-								? {}
-								: { lifecycleRequestId: record.lifecycleRequestId }),
-							...(record.processIncarnation === undefined
-								? {}
-								: { processIncarnation: record.processIncarnation }),
-							...(record.hostIncarnation === undefined ? {} : { hostIncarnation: record.hostIncarnation }),
-						}))
-					: await broker.index.unregisterIfCurrent(registration);
+			let released: boolean;
+			if (mode === "recover_uncertain") {
+				if (record.indexSeq === undefined) return false;
+				const recoveredCloseIdentity = {
+					sessionId: id,
+					locator: record.locator,
+					endpointGeneration: record.endpointGeneration,
+					pid: record.pid,
+					indexSeq: record.indexSeq,
+					...(record.endpointMtimeMs === undefined ? {} : { endpointMtimeMs: record.endpointMtimeMs }),
+					...(record.endpointFileId === undefined ? {} : { endpointFileId: record.endpointFileId }),
+					...(record.lifecycleRequestId === undefined ? {} : { lifecycleRequestId: record.lifecycleRequestId }),
+					...(record.processIncarnation === undefined ? {} : { processIncarnation: record.processIncarnation }),
+					...(record.hostIncarnation === undefined ? {} : { hostIncarnation: record.hostIncarnation }),
+				};
+				released =
+					(await broker.index.closeTerminalUncertainIfCurrent(recoveredCloseIdentity)) ||
+					(await broker.index.isTerminalUncertainRecoveredMatch(recoveredCloseIdentity));
+			} else released = await broker.index.unregisterIfCurrent(registration);
 			if (!released) return false;
 			return await endpointRemoved(record.locator.stateRoot, id);
 		}
@@ -8773,7 +8772,11 @@ function classifyRecoverableUncertainCloseHost(
 }
 
 async function settleRecoveredUncertainCloseLedger(broker: Broker, id: string, identity: string): Promise<void> {
-	for (const uncertainIdentity of broker.ledger.uncertainCloseIdentitiesForSession(id, identity)) {
+	const identities = new Set([
+		...broker.ledger.uncertainCloseIdentitiesForSession(id, identity),
+		...broker.ledger.uncertainPreEffectDeleteIdentitiesForSession(id, identity),
+	]);
+	for (const uncertainIdentity of identities) {
 		const entry = broker.ledger.get(uncertainIdentity);
 		if (entry?.state !== "terminal_uncertain") continue;
 		const response = entry.response ?? {
@@ -8785,6 +8788,38 @@ async function settleRecoveredUncertainCloseLedger(broker: Broker, id: string, i
 		};
 		await broker.ledger.transition(uncertainIdentity, "terminal_error", { response });
 	}
+}
+
+/**
+ * Retry ledger settlement when a previous close recovery already recorded the
+ * exact terminal index identity but crashed or failed before settling ledger
+ * fences. Delete and repeated close use this path so the settlement cannot
+ * become unreachable once the uncertain index row is gone.
+ */
+async function settleAlreadyRecoveredTerminalSession(
+	broker: Broker,
+	id: string,
+	excludingIdentity: string,
+): Promise<boolean> {
+	await broker.index.refresh();
+	const record = broker.index.listSessions().sessions.find(session => session.sessionId === id);
+	if (
+		!record?.terminal ||
+		record.terminalUncertain === true ||
+		record.ambiguous ||
+		record.terminalUncertainRecovered !== true
+	)
+		return false;
+	const identities = broker.index.listSessionIdentities(new Map(), new Set([id]));
+	if (
+		identities.some(
+			session =>
+				session.sessionId === id && (!session.terminal || session.endpointGeneration > record.endpointGeneration),
+		)
+	)
+		return false;
+	await settleRecoveredUncertainCloseLedger(broker, id, excludingIdentity);
+	return true;
 }
 
 async function closeRecoverableUncertainSession(
@@ -8809,7 +8844,7 @@ async function closeRecoverableUncertainSession(
 		if (!closed)
 			return fail(
 				"terminal_uncertain",
-				"Session did not unregister, remove its endpoint, and exit after bounded shutdown escalation.",
+				"The session host had already exited, but its endpoint could not be removed and its terminal close could not be recorded.",
 			);
 		await settleRecoveredUncertainCloseLedger(broker, id, identity);
 		return { ok: true, result: { sessionId: id } };
@@ -8987,8 +9022,12 @@ async function executeLifecycleResponse(
 		operation === "session.delete" &&
 		requestedSessionId &&
 		broker.ledger.hasUncertainCleanupForSession(requestedSessionId, identity)
-	)
-		return fail("terminal_uncertain", "Prior cleanup authority for this session is corrupt or incomplete.");
+	) {
+		if (!(await settleAlreadyRecoveredTerminalSession(broker, requestedSessionId, identity)))
+			return fail("terminal_uncertain", "Prior cleanup authority for this session is corrupt or incomplete.");
+		if (broker.ledger.hasUncertainCleanupForSession(requestedSessionId, identity))
+			return fail("terminal_uncertain", "Prior cleanup authority for this session is corrupt or incomplete.");
+	}
 	const requestedSourceSessionId = text(input.sourceSessionId) ?? text(input.sourceId);
 	if (requestedSourceSessionId !== undefined && !isCanonicalSessionId(requestedSourceSessionId))
 		return fail("invalid_input", "sourceSessionId must be a canonical safe identifier.");
@@ -9861,6 +9900,15 @@ async function executeLifecycleResponse(
 		if (input.ifIdle === true && (input.forceRetireStale === true || input.forceReleaseStaleWorktree === true))
 			return fail("invalid_input", "Idle-fenced close cannot force stale retirement.");
 		if (!record) return fail("not_found", "session is not indexed");
+		if (record.terminal && record.terminalUncertainRecovered === true) {
+			const requestedAuthority = requestedCloseAuthority(input);
+			if ("error" in requestedAuthority) return requestedAuthority.error;
+			if (requestedAuthority.authority && !sameCloseAuthority(requestedAuthority.authority, record, id))
+				return fail("endpoint_stale", "session endpoint is stale");
+			if (await settleAlreadyRecoveredTerminalSession(broker, id, identity))
+				return { ok: true, result: { sessionId: id } };
+			return fail("endpoint_stale", "session endpoint is stale");
+		}
 		// A forced stop of a session whose endpoint is already stale (its coordinator
 		// service went away mid-run) cannot reach the runtime to prove teardown. The
 		// caller has explicitly requested force, so when the endpoint proves stale

@@ -983,6 +983,45 @@ export class LifecycleLedger {
 			!this.#entries.some(row => row.identity === entry.identity && EFFECT_WITNESS_STATES.has(row.state))
 		);
 	}
+	/**
+	 * True only for a `session.delete` terminal_uncertain row refused before any
+	 * delete effect started. Every delete effect begins with an `effect_started`
+	 * transition carrying a cleanup_pending response; a later terminal_uncertain
+	 * row preserves that response or an unresolvedCleanupResponse witness. A
+	 * pre-effect refusal has neither, no effect marker, no effect intent, no
+	 * cleanup/synthesis fence fields, and no retained effect witness row.
+	 */
+	#isUncertainPreEffectDeleteRefusal(entry: LifecycleLedgerEntry): boolean {
+		if (entry.state !== "terminal_uncertain") return false;
+		if (entry.operationKey?.startsWith("session.delete\u0000") !== true) return false;
+		if (entry.intendedSessionId === undefined || entry.resultSessionId !== undefined) return false;
+		if (
+			entry.effectMarker !== undefined ||
+			entry.effectIntent !== undefined ||
+			entry.durableEffects !== undefined ||
+			entry.startupFailure !== undefined ||
+			entry.endpointGeneration !== undefined ||
+			entry.closeAuthorityBound === true ||
+			entry.spawnAnchor === true
+		)
+			return false;
+		if (
+			entry.unresolvedCleanupResponse !== undefined ||
+			entry.unresolvedCleanupResponseDigest !== undefined ||
+			entry.uncertainCleanupSessionId !== undefined ||
+			(entry.uncertainCleanupSessionIds?.length ?? 0) > 0
+		)
+			return false;
+		const response = plainRecord(entry.response);
+		const error = plainRecord(response?.error);
+		if (response?.ok !== false || error?.code !== "terminal_uncertain" || error?.cleanup !== undefined) return false;
+		if (pendingCleanupSessionId(entry.response) !== undefined) return false;
+		return !this.#entries.some(
+			row =>
+				row.identity === entry.identity &&
+				(row.state === "effect_started" || row.state === "awaiting_ready" || row.state === "terminal_ok"),
+		);
+	}
 	/** Sessions recorded by terminal legacy rows, for deriving key-reuse identities. */
 	terminalLegacySessionIds(): Set<string> {
 		const sessionIds = new Set<string>();
@@ -1480,6 +1519,16 @@ export class LifecycleLedger {
 				...(current.uncertainCleanupSessionIds ?? []),
 			];
 			if (fencedSessions.includes(sessionId)) identities.push(current.identity);
+		}
+		return identities;
+	}
+
+	/** Identities of pre-effect refused delete rows safe to settle after close recovery. */
+	uncertainPreEffectDeleteIdentitiesForSession(sessionId: string, excludingIdentity: string): string[] {
+		const identities: string[] = [];
+		for (const current of this.#byIdentity.values()) {
+			if (current.identity === excludingIdentity || current.intendedSessionId !== sessionId) continue;
+			if (this.#isUncertainPreEffectDeleteRefusal(current)) identities.push(current.identity);
 		}
 		return identities;
 	}

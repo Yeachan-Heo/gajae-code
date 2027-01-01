@@ -177,6 +177,8 @@ export interface SessionIndexEvent {
 	closeCapability?: string;
 	hostUnregisteredReason?: HostUnregisteredReason;
 	terminalUncertain?: boolean;
+	/** Broker-private proof that an ordinary close recovery settled this row. */
+	terminalUncertainRecovered?: true;
 	/**
 	 * Distinguishes the terminal-uncertain claim written by a forced stop of a
 	 * stale-endpoint session from the one written by the fail-closed tail of an
@@ -227,6 +229,8 @@ export interface IndexedSession {
 	closeCapability?: string;
 	hostUnregisteredReason?: HostUnregisteredReason;
 	terminalUncertain?: boolean;
+	/** Broker-private proof that an ordinary close recovery settled this row. */
+	terminalUncertainRecovered?: true;
 	/** True only for a terminal-uncertain claim written by a forced stale-worktree release. */
 	forcedStaleRelease?: boolean;
 	hostIncarnation?: string;
@@ -778,6 +782,7 @@ function projectIdentity(
 		...(latest.closeCapability === undefined ? {} : { closeCapability: latest.closeCapability }),
 		...(hostUnregisteredReason === undefined ? {} : { hostUnregisteredReason }),
 		terminalUncertain,
+		...(latest.terminalUncertainRecovered === true ? { terminalUncertainRecovered: true as const } : {}),
 		...(latest.forcedStaleRelease === true ? { forcedStaleRelease: true } : {}),
 		indexSeq: latest.indexSeq,
 		hostIncarnation: latest.hostIncarnation,
@@ -2931,6 +2936,7 @@ export class SessionIndex {
 					...(target.endpointFileId === undefined ? {} : { endpointFileId: target.endpointFileId }),
 					...(target.lifecycleRequestId === undefined ? {} : { lifecycleRequestId: target.lifecycleRequestId }),
 					hostUnregisteredReason: "process_exited",
+					terminalUncertainRecovered: true,
 				};
 				const event: SessionIndexEvent = { ...unsigned, checksum: sessionIndexChecksum(unsigned) };
 				await appendSync(logFor(this.#agentDir), JSON.stringify(event));
@@ -2938,6 +2944,62 @@ export class SessionIndex {
 				await this.#recordExitReceiptUnderLock(event);
 				if ((await fs.stat(logFor(this.#agentDir))).size >= ROTATE_BYTES) await this.#rotate();
 				return true;
+			});
+		});
+	}
+
+	/**
+	 * True when an exact close-recovered terminal identity already exists after a
+	 * concurrent recovery or a restart before ledger settlement. Other unresolved
+	 * identities or a newer generation keep the answer false.
+	 */
+	async isTerminalUncertainRecoveredMatch(expected: {
+		sessionId: string;
+		locator: SessionLocatorV2;
+		endpointGeneration: number;
+		pid: number;
+		indexSeq: number;
+		endpointMtimeMs?: number;
+		endpointFileId?: string;
+		lifecycleRequestId?: string;
+		processIncarnation?: string;
+		hostIncarnation?: string;
+	}): Promise<boolean> {
+		const indexPath = path.resolve(logFor(this.#agentDir));
+		return await SessionIndex.#enqueue(indexPath, async () => {
+			await fs.mkdir(dirFor(this.#agentDir), { recursive: true, mode: 0o700 });
+			return await withSessionIndexLock("recovered terminal uncertain match", this.#agentDir, async () => {
+				await this.#replayUnderLock();
+				if (this.#corruptSuffix)
+					throw new Error("Cannot inspect a recovered terminal-uncertain session from a corrupt session index");
+				const identities = this.listSessionIdentities(new Map(), new Set([expected.sessionId]));
+				const expectedRoot = resolveEquivalentPath(expected.locator.stateRoot);
+				const expectedCwd = resolveEquivalentPath(expected.locator.cwd);
+				const target = identities.find(
+					session =>
+						session.sessionId === expected.sessionId &&
+						session.endpointGeneration === expected.endpointGeneration &&
+						session.pid === expected.pid &&
+						session.endpointMtimeMs === expected.endpointMtimeMs &&
+						session.endpointFileId === expected.endpointFileId &&
+						session.lifecycleRequestId === expected.lifecycleRequestId &&
+						session.processIncarnation === expected.processIncarnation &&
+						session.hostIncarnation === expected.hostIncarnation &&
+						session.indexSeq > expected.indexSeq &&
+						resolveEquivalentPath(session.locator.cwd) === expectedCwd &&
+						resolveEquivalentPath(session.locator.stateRoot) === expectedRoot &&
+						session.terminal === true &&
+						session.terminalUncertain !== true &&
+						session.ambiguous !== true &&
+						session.terminalUncertainRecovered === true,
+				);
+				if (!target) return false;
+				return !identities.some(
+					session =>
+						session.sessionId === expected.sessionId &&
+						session !== target &&
+						(!session.terminal || session.endpointGeneration > target.endpointGeneration),
+				);
 			});
 		});
 	}

@@ -418,6 +418,68 @@ async function seedBaseFailedCloseLedger(broker: Broker, sessionId: string, key:
 	return identity;
 }
 
+async function seedBaseRefusedDeleteLedger(broker: Broker, sessionId: string, key: string): Promise<string> {
+	const identity = `base-refused-delete-${key}`;
+	await broker.ledger.begin(identity, `base-delete-request-${key}`, {
+		operationKey: `session.delete\u0000${key}`,
+		fingerprint: `base-delete-fingerprint-${key}`,
+	});
+	await broker.ledger.transition(identity, "terminal_uncertain", {
+		intendedSessionId: sessionId,
+		response: {
+			ok: false,
+			error: {
+				code: "terminal_uncertain",
+				message: "Prior cleanup authority for this session is corrupt or incomplete.",
+			},
+		},
+	});
+	return identity;
+}
+
+async function seedBaseEffectStartedDeleteLedger(
+	broker: Broker,
+	sessionId: string,
+	root: string,
+	transcriptPath: string,
+	key: string,
+): Promise<string> {
+	const identity = `base-effect-delete-${key}`;
+	await broker.ledger.begin(identity, `base-effect-delete-request-${key}`, {
+		operationKey: `session.delete\u0000${key}`,
+		fingerprint: `base-effect-delete-fingerprint-${key}`,
+	});
+	await broker.ledger.transition(identity, "effect_started", {
+		intendedSessionId: sessionId,
+		response: {
+			ok: false,
+			error: {
+				code: "cleanup_pending",
+				message: "Saved session cleanup is preauthorized for durable reconciliation.",
+				cleanup: {
+					cleanupReceiptVersion: 1,
+					phase: "artifacts",
+					sessionId,
+					sessionsRoot: root,
+					transcriptPath,
+					cwd: root,
+					retainedArtifactsSideAuthority: "none",
+				},
+			},
+		},
+	});
+	await broker.ledger.transition(identity, "terminal_uncertain", {
+		response: {
+			ok: false,
+			error: {
+				code: "terminal_uncertain",
+				message: "Session cleanup authority is incomplete or corrupt.",
+			},
+		},
+	});
+	return identity;
+}
+
 async function findSessionTranscript(dir: string, sessionId: string): Promise<string | undefined> {
 	let entries: string[];
 	try {
@@ -920,6 +982,263 @@ test("a response-less uncertain close ledger row stays valid after recovery and 
 	} finally {
 		kill.mockRestore();
 		signalRoot.mockRestore();
+		if (hostPid) {
+			try {
+				realKill(hostPid, "SIGKILL");
+			} catch {}
+			await waitForProcessAbsent(hostPid).catch(() => undefined);
+		}
+		await host.cleanup();
+	}
+}, 30_000);
+
+test("a base refused delete is settled by close recovery and delete is accepted", async () => {
+	const host = await fixture();
+	const realKill = process.kill;
+	let hostPid = 0;
+	try {
+		await host.idle();
+		const row = await seedBaseFailedCloseRow(host);
+		hostPid = row.pid;
+		const locator = row.locator;
+		const closeIdentity = await seedBaseFailedCloseLedger(host.broker, host.sessionId, "refused-delete-close");
+		const deleteIdentity = await seedBaseRefusedDeleteLedger(host.broker, host.sessionId, "refused-delete");
+		realKill(hostPid, "SIGKILL");
+		await waitForProcessAbsent(hostPid);
+		await host.broker.stop();
+		await host.broker.start();
+		expect(host.broker.ledger.get(deleteIdentity)).toMatchObject({ state: "terminal_uncertain" });
+		const closed = await host.broker.handleRequest(
+			"session.close",
+			{ sessionId: host.sessionId },
+			"recover-with-refused-delete",
+		);
+		expect(closed).toEqual({ ok: true, result: { sessionId: host.sessionId } });
+		expect(host.broker.ledger.get(closeIdentity)).toMatchObject({ state: "terminal_error" });
+		expect(host.broker.ledger.get(deleteIdentity)).toMatchObject({ state: "terminal_error" });
+		const sessionPath = await findSessionTranscript(host.root, host.sessionId);
+		if (!sessionPath) throw new Error("Missing session transcript");
+		const deleted = await host.broker.handleRequest(
+			"session.delete",
+			{ sessionId: host.sessionId, sessionPath, cwd: locator.cwd },
+			"delete-after-refused-delete-recovery",
+		);
+		expect(deleted).toEqual({ ok: true, result: { sessionId: host.sessionId } });
+	} finally {
+		if (hostPid) {
+			try {
+				realKill(hostPid, "SIGKILL");
+			} catch {}
+			await waitForProcessAbsent(hostPid).catch(() => undefined);
+		}
+		await host.cleanup();
+	}
+}, 30_000);
+
+test("a delete that may have removed files stays fenced after close recovery", async () => {
+	const host = await fixture();
+	const realKill = process.kill;
+	let hostPid = 0;
+	try {
+		await host.idle();
+		const row = await seedBaseFailedCloseRow(host);
+		hostPid = row.pid;
+		const locator = row.locator;
+		await seedBaseFailedCloseLedger(host.broker, host.sessionId, "effect-delete-close");
+		const sessionPath = await findSessionTranscript(host.root, host.sessionId);
+		if (!sessionPath) throw new Error("Missing session transcript");
+		const deleteIdentity = await seedBaseEffectStartedDeleteLedger(
+			host.broker,
+			host.sessionId,
+			host.root,
+			sessionPath,
+			"effect-delete",
+		);
+		realKill(hostPid, "SIGKILL");
+		await waitForProcessAbsent(hostPid);
+		await host.broker.stop();
+		await host.broker.start();
+		expect(host.broker.ledger.get(deleteIdentity)).toMatchObject({ state: "terminal_uncertain" });
+		const closed = await host.broker.handleRequest(
+			"session.close",
+			{ sessionId: host.sessionId },
+			"recover-with-effect-delete",
+		);
+		expect(closed).toEqual({ ok: true, result: { sessionId: host.sessionId } });
+		expect(host.broker.ledger.get(deleteIdentity)).toMatchObject({ state: "terminal_uncertain" });
+		const deleted = await host.broker.handleRequest(
+			"session.delete",
+			{ sessionId: host.sessionId, sessionPath, cwd: locator.cwd },
+			"delete-stays-fenced",
+		);
+		expect(deleted).toMatchObject({ ok: false, error: { code: "terminal_uncertain" } });
+	} finally {
+		if (hostPid) {
+			try {
+				realKill(hostPid, "SIGKILL");
+			} catch {}
+			await waitForProcessAbsent(hostPid).catch(() => undefined);
+		}
+		await host.cleanup();
+	}
+}, 30_000);
+
+test("close recovery settles after a broker restart between index close and ledger settlement", async () => {
+	for (const retry of ["close", "delete"] as const) {
+		const host = await fixture();
+		const realKill = process.kill;
+		let hostPid = 0;
+		try {
+			await host.idle();
+			const row = await seedBaseFailedCloseRow(host);
+			hostPid = row.pid;
+			const locator = row.locator;
+			const closeIdentity = await seedBaseFailedCloseLedger(host.broker, host.sessionId, `restart-${retry}`);
+			realKill(hostPid, "SIGKILL");
+			await waitForProcessAbsent(hostPid);
+			await host.broker.stop();
+			await host.broker.start();
+			const originalTransition = host.broker.ledger.transition.bind(host.broker.ledger);
+			const failedSettlement = spyOn(host.broker.ledger, "transition").mockImplementation(async (...args) => {
+				if (args[0] === closeIdentity && args[1] === "terminal_error")
+					throw new Error("simulated crash before ledger settlement");
+				return await originalTransition(...args);
+			});
+			try {
+				await host.broker
+					.handleRequest("session.close", { sessionId: host.sessionId }, `crash-between-index-close-${retry}`)
+					.catch(() => undefined);
+			} finally {
+				failedSettlement.mockRestore();
+			}
+			expect(host.broker.ledger.get(closeIdentity)).toMatchObject({ state: "terminal_uncertain" });
+			await host.broker.stop();
+			await host.broker.start();
+			if (retry === "close") {
+				const reclosed = await host.broker.handleRequest(
+					"session.close",
+					{ sessionId: host.sessionId },
+					"reclose-after-crash-settlement",
+				);
+				expect(reclosed).toEqual({ ok: true, result: { sessionId: host.sessionId } });
+			}
+			const sessionPath = await findSessionTranscript(host.root, host.sessionId);
+			if (!sessionPath) throw new Error("Missing session transcript");
+			const deleted = await host.broker.handleRequest(
+				"session.delete",
+				{ sessionId: host.sessionId, sessionPath, cwd: locator.cwd },
+				`delete-after-crash-settlement-${retry}`,
+			);
+			expect(deleted).toEqual({ ok: true, result: { sessionId: host.sessionId } });
+			expect(host.broker.ledger.get(closeIdentity)).toMatchObject({ state: "terminal_error" });
+		} finally {
+			if (hostPid) {
+				try {
+					realKill(hostPid, "SIGKILL");
+				} catch {}
+				await waitForProcessAbsent(hostPid).catch(() => undefined);
+			}
+			await host.cleanup();
+		}
+	}
+}, 45_000);
+
+test("two concurrent closes recover one exact uncertain row and allow deletion", async () => {
+	const host = await fixture();
+	const realKill = process.kill;
+	let hostPid = 0;
+	try {
+		await host.idle();
+		const row = await seedBaseFailedCloseRow(host);
+		hostPid = row.pid;
+		const locator = row.locator;
+		await seedBaseFailedCloseLedger(host.broker, host.sessionId, "concurrent-close");
+		await host.broker.index.refresh();
+		const recorded = host.broker.index.listSessions().sessions.find(session => session.sessionId === host.sessionId);
+		const incarnation = recorded ? endpointIncarnation(recorded, host.sessionId) : undefined;
+		if (!incarnation) throw new Error("Missing endpoint incarnation");
+		realKill(hostPid, "SIGKILL");
+		await waitForProcessAbsent(hostPid);
+		await host.broker.stop();
+		await host.broker.start();
+		const originalClose = host.broker.index.closeTerminalUncertainIfCurrent.bind(host.broker.index);
+		const gate = Promise.withResolvers<void>();
+		let arrivals = 0;
+		const barrier = spyOn(host.broker.index, "closeTerminalUncertainIfCurrent").mockImplementation(async expected => {
+			arrivals += 1;
+			if (arrivals === 2) gate.resolve();
+			await gate.promise;
+			return await originalClose(expected);
+		});
+		try {
+			const responses = await Promise.all([
+				host.broker.handleRequest("session.close", { sessionId: host.sessionId }, "concurrent-close-a"),
+				host.broker.handleRequest(
+					"session.close",
+					{
+						sessionId: host.sessionId,
+						endpointGeneration: row.endpointGeneration,
+						endpointIncarnation: incarnation,
+					},
+					"concurrent-close-b",
+				),
+			]);
+			for (const response of responses)
+				expect(response).toEqual({ ok: true, result: { sessionId: host.sessionId } });
+		} finally {
+			barrier.mockRestore();
+		}
+		expect(arrivals).toBe(2);
+		const sessionPath = await findSessionTranscript(host.root, host.sessionId);
+		if (!sessionPath) throw new Error("Missing session transcript");
+		const deleted = await host.broker.handleRequest(
+			"session.delete",
+			{ sessionId: host.sessionId, sessionPath, cwd: locator.cwd },
+			"delete-after-concurrent-close",
+		);
+		expect(deleted).toEqual({ ok: true, result: { sessionId: host.sessionId } });
+	} finally {
+		if (hostPid) {
+			try {
+				realKill(hostPid, "SIGKILL");
+			} catch {}
+			await waitForProcessAbsent(hostPid).catch(() => undefined);
+		}
+		await host.cleanup();
+	}
+}, 30_000);
+
+test("already-exited close cleanup failure does not claim shutdown escalation", async () => {
+	const host = await fixture();
+	const realKill = process.kill;
+	let hostPid = 0;
+	try {
+		await host.idle();
+		const row = await seedBaseFailedCloseRow(host);
+		hostPid = row.pid;
+		await seedBaseFailedCloseLedger(host.broker, host.sessionId, "exited-cleanup-failure");
+		realKill(hostPid, "SIGKILL");
+		await waitForProcessAbsent(hostPid);
+		await host.broker.stop();
+		await host.broker.start();
+		const release = spyOn(host.broker.index, "closeTerminalUncertainIfCurrent").mockResolvedValue(false);
+		try {
+			const closed = await host.broker.handleRequest(
+				"session.close",
+				{ sessionId: host.sessionId },
+				"exited-cleanup-failure",
+			);
+			expect(closed).toMatchObject({
+				ok: false,
+				error: { code: "terminal_uncertain" },
+			});
+			const rendered = JSON.stringify(closed);
+			expect(rendered).toContain("already exited");
+			expect(rendered).not.toContain("shutdown escalation");
+		} finally {
+			release.mockRestore();
+		}
+	} finally {
 		if (hostPid) {
 			try {
 				realKill(hostPid, "SIGKILL");
