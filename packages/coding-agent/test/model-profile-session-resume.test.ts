@@ -148,7 +148,7 @@ describe("session-owned model profile state", () => {
 		mpreset?: string,
 		startupModel?: Model,
 		registry: ModelRegistry = modelRegistry,
-		options?: { toolNames?: string[]; credentialSessionId?: string },
+		options?: { toolNames?: string[]; credentialSessionId?: string; customTools?: CustomTool[] },
 	) {
 		const manager = file ? await SessionManager.open(file) : SessionManager.create(tempDir.path(), tempDir.path());
 		const created = await createAgentSession({
@@ -159,6 +159,7 @@ describe("session-owned model profile state", () => {
 			settings,
 			...(startupModel ? { model: startupModel } : {}),
 			...(options?.credentialSessionId ? { credentialSessionId: options.credentialSessionId } : {}),
+			...(options?.customTools ? { customTools: options.customTools } : {}),
 			sessionManager: manager,
 			agentId: `profile-resume-${crypto.randomUUID()}`,
 			agentRegistry: new AgentRegistry(),
@@ -4012,6 +4013,42 @@ describe("session-owned model profile state", () => {
 			expect(resumed.getEffectiveModelRole("image")).toBe(selectedImage);
 			expect(resumed.getActiveToolNames()).not.toContain("generate_image");
 			expect(resumed.agent.state.tools.some(tool => tool.name === "generate_image")).toBe(false);
+		} finally {
+			await resumed?.dispose();
+			await saved.session.dispose();
+			await saved.settings.close();
+			await settings.close();
+		}
+	});
+
+	it("preserves a caller-supplied generate_image tool when restoring a session without a resolvable IMAGE role", async () => {
+		const saved = await createSavedSession("session-a");
+		let resumed: AgentSession | undefined;
+		const settings = isolatedSettings();
+		try {
+			const file = await saveFile(saved.session);
+			await saved.session.dispose();
+			let callerExecuted = false;
+			const callerTool: CustomTool = {
+				name: "generate_image",
+				label: "CallerGenerateImage",
+				description: "Caller-owned image tool",
+				parameters: z.object({}),
+				async execute() {
+					callerExecuted = true;
+					return { content: [{ type: "text" as const, text: "caller-owned" }], details: undefined };
+				},
+			};
+			resumed = await cold(settings, file, undefined, undefined, modelRegistry, {
+				toolNames: ["read"],
+				customTools: [callerTool],
+			});
+			expect(resumed.getEffectiveModelRole("image")).toBeUndefined();
+			const imageTool = resumed.agent.state.tools.find(tool => tool.name === "generate_image");
+			expect(imageTool).toBeDefined();
+			expect(resumed.getActiveToolNames()).toContain("generate_image");
+			await imageTool!.execute("caller-image-call", {});
+			expect(callerExecuted).toBe(true);
 		} finally {
 			await resumed?.dispose();
 			await saved.session.dispose();

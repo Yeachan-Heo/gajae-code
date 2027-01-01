@@ -5994,6 +5994,8 @@ export class AgentSession {
 	#constructorMCPToolSelection: string[] | undefined;
 	#constructorDiscoveredBuiltinToolSelection: string[] | undefined;
 	#explicitEmptyToolSelection = false;
+	/** Identity of the built-in image adapter this session registered; caller tools can share its name. */
+	#ownedImageGenTool: AgentTool | undefined;
 	#recoveryHydrationContext: RecoveryHydrationContext | undefined;
 	#memoryGuardClaimsLease: MemoryGuardClaimsLease | undefined;
 
@@ -33603,18 +33605,27 @@ export class AgentSession {
 					this.#extensionRunner ? new ExtensionToolWrapper(wrapped, this.#extensionRunner) : wrapped
 				) as AgentTool;
 				this.#toolRegistry.set(finalTool.name, finalTool);
+				this.#ownedImageGenTool = finalTool;
 				insertedTools.set(finalTool.name, finalTool);
 			}
 		}
+		const ownedRegisteredImageTool =
+			this.#ownedImageGenTool &&
+			this.#toolRegistry.get(this.#ownedImageGenTool.name) === this.#ownedImageGenTool
+				? this.#ownedImageGenTool
+				: undefined;
 		const activeToolNames = this.getActiveToolNames();
 		const nextActiveToolNames = shouldActivate
 			? [
 					...activeToolNames,
-					...tools
-						.map(customTool => customTool.name)
-						.filter(name => this.#toolRegistry.has(name) && !activeToolNames.includes(name)),
+					...(ownedRegisteredImageTool && !activeToolNames.includes(ownedRegisteredImageTool.name)
+						? [ownedRegisteredImageTool.name]
+						: []),
 				]
-			: activeToolNames.filter(name => name.toLowerCase() !== "generate_image");
+			: activeToolNames.filter(
+					name =>
+						!ownedRegisteredImageTool || name.toLowerCase() !== ownedRegisteredImageTool.name.toLowerCase(),
+				);
 		const desiredChanged =
 			nextActiveToolNames.length !== activeToolNames.length ||
 			nextActiveToolNames.some((name, index) => name !== activeToolNames[index]);
@@ -33622,7 +33633,10 @@ export class AgentSession {
 		const fence: SessionViewRestoreFence = { isCurrent, onApplied: () => {} };
 		const rollbackInsertedTools = (): void => {
 			for (const [name, tool] of insertedTools) {
-				if (this.#toolRegistry.get(name) === tool) this.#toolRegistry.delete(name);
+				if (this.#toolRegistry.get(name) === tool) {
+					this.#toolRegistry.delete(name);
+					if (this.#ownedImageGenTool === tool) this.#ownedImageGenTool = undefined;
+				}
 			}
 		};
 		let applied: number | undefined;
