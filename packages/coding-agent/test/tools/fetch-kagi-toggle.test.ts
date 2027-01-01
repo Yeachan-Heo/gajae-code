@@ -4,7 +4,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type SettingPath, Settings } from "@gajae-code/coding-agent/config/settings";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
-import { escapeUntrustedContent, loadReadUrlCacheEntry, WRAP_PREFIX_CHARS } from "@gajae-code/coding-agent/tools/fetch";
+import {
+	escapeUntrustedContent,
+	loadReadUrlCacheEntry,
+	parseReadUrlTarget,
+	WRAP_PREFIX_CHARS,
+} from "@gajae-code/coding-agent/tools/fetch";
 import { ReadTool } from "@gajae-code/coding-agent/tools/read";
 import * as imageResize from "@gajae-code/coding-agent/utils/image-resize";
 import * as toolsManager from "@gajae-code/coding-agent/utils/tools-manager";
@@ -13,6 +18,7 @@ import * as scrapers from "@gajae-code/coding-agent/web/scrapers/types";
 import * as scraperUtils from "@gajae-code/coding-agent/web/scrapers/utils";
 import * as natives from "@gajae-code/natives";
 import { hookFetch, ptree, Snowflake } from "@gajae-code/utils";
+import * as urlGuard from "../../src/web/insane/url-guard";
 
 const withMissingSystemPython = () => {
 	const whichSpy = vi.spyOn(Bun, "which").mockImplementation(() => null);
@@ -111,6 +117,110 @@ describe("read tool URL selector shorthands", () => {
 		// Read tool widens the window by ±3 unanchored context lines.
 		expect(loadPageSpy).toHaveBeenCalledTimes(1);
 		expect(loadPageSpy).toHaveBeenCalledWith(pageUrl, expect.anything());
+	});
+
+	it("keeps URL ports and userinfo instead of parsing them as line numbers", () => {
+		expect(parseReadUrlTarget("https://example.com:8080")).toEqual({
+			path: "https://example.com:8080",
+			raw: false,
+		});
+		expect(parseReadUrlTarget("https://[::1]:8080")).toEqual({
+			path: "https://[::1]:8080",
+			raw: false,
+		});
+		expect(parseReadUrlTarget("https://user:pass@example.com:80")).toEqual({
+			path: "https://user:pass@example.com:80",
+			raw: false,
+		});
+		// A bare scheme-less host:port is a URL with a port, never a line selector.
+		expect(parseReadUrlTarget("www.example.com:8080")).toEqual({
+			path: "www.example.com:8080",
+			raw: false,
+		});
+	});
+
+	it("keeps line ranges and raw selectors after a path or port", () => {
+		expect(parseReadUrlTarget("https://example.com/docs:10-20")).toEqual({
+			path: "https://example.com/docs",
+			raw: false,
+			offset: 10,
+			limit: 11,
+		});
+		expect(parseReadUrlTarget("https://example.com:8080/docs:10-20")).toEqual({
+			path: "https://example.com:8080/docs",
+			raw: false,
+			offset: 10,
+			limit: 11,
+		});
+		expect(parseReadUrlTarget("https://example.com:8080/:10-20")).toEqual({
+			path: "https://example.com:8080/",
+			raw: false,
+			offset: 10,
+			limit: 11,
+		});
+		expect(parseReadUrlTarget("https://[::1]:8080/docs:10-20")).toEqual({
+			path: "https://[::1]:8080/docs",
+			raw: false,
+			offset: 10,
+			limit: 11,
+		});
+		expect(parseReadUrlTarget("https://user:pass@example.com:80/docs:raw")).toEqual({
+			path: "https://user:pass@example.com:80/docs",
+			raw: true,
+		});
+		expect(parseReadUrlTarget("www.example.com:8080/docs:10-20")).toEqual({
+			path: "www.example.com:8080/docs",
+			raw: false,
+			offset: 10,
+			limit: 11,
+		});
+	});
+
+	it("fetches the port-bearing URL and applies a line range after the port", async () => {
+		const session = createSession();
+		vi.spyOn(urlGuard, "validatePublicHttpUrl").mockImplementation(async rawUrl => {
+			const url = new URL(rawUrl);
+			return { ok: true, url, addresses: ["93.184.216.34"] };
+		});
+		const pageUrl = "https://example.com:8080/docs";
+		const loadPageSpy = vi.spyOn(scrapers, "loadPage").mockImplementation(async requestedUrl => {
+			if (requestedUrl !== pageUrl) throw new Error(`Unexpected URL: ${requestedUrl}`);
+			return {
+				ok: true,
+				status: 200,
+				contentType: "text/plain",
+				finalUrl: pageUrl,
+				content: "Line 1\nLine 2\nLine 3",
+			};
+		});
+
+		const result = await new ReadTool(session).execute("fetch-port-range", { path: `${pageUrl}:8-9` });
+		const text = result.content.find(content => content.type === "text")?.text;
+
+		expect(loadPageSpy).toHaveBeenCalledWith(pageUrl, expect.anything());
+		expect(text).toContain("Line 2");
+		expect(text).toContain("Line 3");
+	});
+
+	it("fetches a bare www host:port URL without treating the port as a line selector", async () => {
+		const session = createSession();
+		vi.spyOn(urlGuard, "validatePublicHttpUrl").mockImplementation(async rawUrl => {
+			const url = new URL(rawUrl);
+			return { ok: true, url, addresses: ["93.184.216.34"] };
+		});
+		const loadPageSpy = vi.spyOn(scrapers, "loadPage").mockImplementation(async requestedUrl => ({
+			ok: true,
+			status: 200,
+			contentType: "text/plain",
+			finalUrl: requestedUrl,
+			content: "Line 1\nLine 2\nLine 3",
+		}));
+
+		const result = await new ReadTool(session).execute("fetch-www-port", { path: "www.example.com:8080" });
+		const text = result.content.find(content => content.type === "text")?.text;
+
+		expect(loadPageSpy).toHaveBeenCalledWith("https://www.example.com:8080/", expect.anything());
+		expect(text).toContain("Line 1");
 	});
 });
 

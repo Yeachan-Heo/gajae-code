@@ -228,6 +228,7 @@ For supported [Astra audio inputs](../models.md#local-audio-with-gpt-63-astra), 
 - Plain URL reads call `executeReadUrl()` in `packages/coding-agent/src/tools/fetch.ts`.
 - `:raw` means raw HTML/body fallback path; plain URL reads prefer rendered/reader-friendly output.
 - `:N`, `:A-B`, `:A+C` do not refetch. They page over cached output from the prior or current URL render.
+- A colon inside the URL authority is the port (or userinfo separator), never a selector: `https://example.com:8080`, `https://[::1]:8080`, `https://user:pass@example.com:80`, and `www.example.com:8080` all fetch their stated host:port with no line offset. Add a trailing slash before a selector on a bare host URL: `https://example.com/:80` reads line 80 of `https://example.com/`.
 - URL render pipeline in `renderUrl()`:
   1. normalize scheme (`https://` added for bare `www.`)
   2. try special handlers for known sites unless raw
