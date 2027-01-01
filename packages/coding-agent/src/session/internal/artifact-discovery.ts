@@ -1,61 +1,34 @@
-import { createHash } from "node:crypto";
+import * as crypto from "node:crypto";
 import * as path from "node:path";
 import { type SecretEntry, secretEntryKey } from "../../secrets";
 import { loadOutboundSecretSnapshot } from "../../spotlight/config";
 import type { ToolSession } from "../../tools";
 import type { AcceptedArtifactSearchScope } from "./accepted-artifact-search";
-
-interface DiscoveryGrant {
-	readonly scope: AcceptedArtifactSearchScope;
-	readonly signal: AbortSignal;
-}
-
-// Never copy a grant into a child, a cloned ToolSession or another session
-// with the same transcript. A revoked session object cannot be rebound.
-const grants = new WeakMap<object, DiscoveryGrant | null>();
-
-// Keep lease callbacks out of serialized results. The output wrapper can await
-// after SearchTool returns; it must check the same grant at that boundary.
-const deliveries = new WeakMap<object, () => boolean>();
-
-const revokers = new WeakMap<object, () => void>();
-// Effective configured-policy fingerprint for a bound grant. Any later policy
-// change invalidates the grant instead of silently dropping redaction entries.
-const policies = new WeakMap<object, string>();
+import {
+	activateDiscoveryGrant,
+	artifactDiscoveryFor,
+	clearDiscoveryGrant,
+	discoveryPolicyFor,
+	reserveDiscoveryGrant,
+	revokeArtifactDiscovery,
+} from "./artifact-discovery-registry";
 
 function policyFingerprint(entries: readonly SecretEntry[]): string {
 	const seen = new Set<string>();
 	for (const entry of entries) seen.add(secretEntryKey(entry));
-	return createHash("sha256")
+	return crypto
+		.createHash("sha256")
 		.update(JSON.stringify([...seen].sort()))
 		.digest("hex");
 }
 
 export function retainDiscoverySecretPolicy(session: object, secretEntries: readonly SecretEntry[]): void {
-	if (!grants.get(session)) throw new Error("Session artifact discovery is unavailable");
-	const current = policies.get(session);
+	if (!artifactDiscoveryFor(session)) throw new Error("Session artifact discovery is unavailable");
+	const current = discoveryPolicyFor(session);
 	if (current === undefined || current !== policyFingerprint(secretEntries)) {
-		revokers.get(session)?.();
+		revokeArtifactDiscovery(session);
 		throw new Error("Session artifact discovery is unavailable");
 	}
-}
-
-export function revokeArtifactDiscovery(session: object): void {
-	revokers.get(session)?.();
-}
-
-export function guardDiscoveryDelivery(result: object, check: () => boolean): void {
-	deliveries.set(result, check);
-}
-
-export function takeDiscoveryDeliveryCheck(result: object): (() => boolean) | undefined {
-	const check = deliveries.get(result);
-	if (check) deliveries.delete(result);
-	return check;
-}
-
-export function artifactDiscoveryFor(session: object): DiscoveryGrant | undefined {
-	return grants.get(session) ?? undefined;
 }
 
 /** Trusted offline hosts only. Bind before createTools. Exclude writers and GC
@@ -65,9 +38,8 @@ export async function bindArtifactDiscovery(
 	input: AcceptedArtifactSearchScope,
 ): Promise<() => void> {
 	const refuse = () => new Error("Session artifact discovery is unavailable");
-	if (grants.has(session)) throw refuse();
 	// Reserve the object before consulting any host callbacks, including getters.
-	grants.set(session, null);
+	if (!reserveDiscoveryGrant(session)) throw refuse();
 	const epoch = session.getSessionIdentityGeneration?.();
 	const cwd = session.cwd;
 	const source = input.target;
@@ -84,9 +56,7 @@ export async function bindArtifactDiscovery(
 	const current = input.isCurrent;
 	const controller = new AbortController();
 	const revoke = () => {
-		grants.set(session, null);
-		revokers.delete(session);
-		policies.delete(session);
+		clearDiscoveryGrant(session);
 		controller.abort();
 	};
 	const isCurrent = () => {
@@ -139,8 +109,6 @@ export async function bindArtifactDiscovery(
 		throw refuse();
 	}
 	if (!isCurrent()) throw refuse();
-	grants.set(session, Object.freeze({ scope, signal: controller.signal }));
-	revokers.set(session, revoke);
-	policies.set(session, baseline);
+	activateDiscoveryGrant(session, Object.freeze({ scope, signal: controller.signal }), revoke, baseline);
 	return revoke;
 }

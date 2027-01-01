@@ -13,13 +13,13 @@ import { parseInternalUrl } from "../internal-urls/parse";
 import { InternalUrlRouter } from "../internal-urls/router";
 import type { Theme } from "../modes/theme/theme";
 import { searchAcceptedArtifacts } from "../session/internal/accepted-artifact-search";
+import { retainDiscoverySecretPolicy } from "../session/internal/artifact-discovery";
 import {
 	artifactDiscoveryFor,
 	guardDiscoveryDelivery,
-	retainDiscoverySecretPolicy,
 	revokeArtifactDiscovery,
 	takeDiscoveryDeliveryCheck,
-} from "../session/internal/artifact-discovery";
+} from "../session/internal/artifact-discovery-registry";
 import {
 	activeOutputRedactor,
 	DEFAULT_MAX_COLUMN,

@@ -16,7 +16,7 @@ import askDescription from "../prompts/tools/ask.md" with { type: "text" };
 import evalDescription from "../prompts/tools/eval.md" with { type: "text" };
 import searchDescription from "../prompts/tools/search.md" with { type: "text" };
 import taskDescription from "../prompts/tools/task.md" with { type: "text" };
-import { artifactDiscoveryFor } from "../session/internal/artifact-discovery";
+import { artifactDiscoveryFor } from "../session/internal/artifact-discovery-registry";
 import { getTaskSimpleModeCapabilities, type TaskSimpleMode } from "../task/simple-mode";
 import { getTaskSchema, type TaskToolSchemaInstance } from "../task/types";
 import { resolveFileDisplayMode } from "../utils/file-display-mode";

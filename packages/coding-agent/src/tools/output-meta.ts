@@ -15,7 +15,7 @@ import type { ImageContent, TextContent } from "@gajae-code/ai/core";
 import { getDefault, type Settings } from "../config/settings";
 import { formatGroupedDiagnosticMessages } from "../lsp/utils";
 import type { Theme } from "../modes/theme/theme";
-import { takeDiscoveryDeliveryCheck } from "../session/internal/artifact-discovery";
+import { takeDiscoveryDeliveryCheck } from "../session/internal/artifact-discovery-registry";
 import { maskExcerptSecrets } from "../session/internal/mask-excerpt-secrets";
 import {
 	type SessionArtifactCapability,

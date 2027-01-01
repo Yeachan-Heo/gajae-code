@@ -1,4 +1,4 @@
-import { isDeepStrictEqual } from "node:util";
+import * as util from "node:util";
 import * as threads from "node:worker_threads";
 import type { AcceptedSearchRequest, AcceptedSearchResult } from "./accepted-artifact-search";
 import { ApprovedArtifactSearch } from "./approved-artifact-search";
@@ -30,7 +30,7 @@ async function search(
 			? () => inspectAcceptedHostedArtifactGroup(target, lifetime.signal)
 			: () => inspectAcceptedArtifactGroup(target);
 	const group = await inspect();
-	if (!group || !isDeepStrictEqual(group.transaction, request.transaction)) return null;
+	if (!group || !util.isDeepStrictEqual(group.transaction, request.transaction)) return null;
 	const binding = readArtifactSessionReceipt(parent, witness, sessionId);
 	if (binding.generation !== generation) return null;
 	const approved = new Set(request.approvedIds);
@@ -59,7 +59,7 @@ async function search(
 			const member = members.get(id);
 			if (owner !== sessionId || !member) return null;
 			const current = readCommittedArtifactReadOnly(parent, binding, member.id);
-			if (!current || !isDeepStrictEqual(current.item, member)) return null;
+			if (!current || !util.isDeepStrictEqual(current.item, member)) return null;
 			const body = decoder.decode(current.bytes);
 			if (body.includes("\0")) return null;
 			return { id, generation, digest: member.digest, body };
@@ -72,7 +72,7 @@ async function search(
 			await index.drain();
 		}
 		const result = index.search(request.query);
-		return isDeepStrictEqual(group, await inspect()) ? result : null;
+		return util.isDeepStrictEqual(group, await inspect()) ? result : null;
 	} finally {
 		index.close();
 	}

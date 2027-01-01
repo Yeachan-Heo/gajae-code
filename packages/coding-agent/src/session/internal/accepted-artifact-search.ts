@@ -1,7 +1,7 @@
 import { isEmbeddedCompiledModule } from "@gajae-code/utils/env";
 import { type SecretEntry, secretEntryKey } from "../../secrets";
 import type { ArtifactAcceptanceTarget, HostedArtifactAcceptanceTarget } from "./artifact-acceptance";
-import { guardDiscoveryDelivery } from "./artifact-discovery";
+import { guardDiscoveryDelivery } from "./artifact-discovery-registry";
 import { type ArtifactGroupIdentity, validateArtifactGroupIdentity } from "./artifact-group-record";
 import { captureHostedArtifactState } from "./artifact-host-checkpoint";
 import type { ManagedDirectoryRoot } from "./managed-session-storage";
