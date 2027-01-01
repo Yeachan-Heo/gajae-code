@@ -2459,21 +2459,367 @@ describe("workflow mutation guard", () => {
 		});
 
 		const previous = process.env.OUT;
+		const previousSafe = process.env.OUT_SAFE;
 		process.env.OUT = ".gjc/x";
+		process.env.OUT_SAFE = "/tmp/guard-out.txt";
 		try {
-			const hostExec = await decide(execCwd, 'printf x > "$OUT"');
-			expect({ blocked: hostExec.blocked, undetermined: hostExec.undetermined }).toEqual({
-				blocked: false,
-				undetermined: true,
-			});
-			const hostPlan = await decide(planCwd, 'printf x > "$OUT"');
-			expect({ blocked: hostPlan.blocked, reason: hostPlan.reason }).toEqual({
-				blocked: true,
-				reason: "unknown-target",
-			});
+			for (const cwd of [execCwd, planCwd]) {
+				const host = await decide(cwd, 'printf x > "$OUT"');
+				expect({ blocked: host.blocked, reason: host.reason }).toEqual({
+					blocked: true,
+					reason: "gjc-target",
+				});
+				const hostSafe = await decide(cwd, 'printf x > "$OUT_SAFE"');
+				expect({ blocked: hostSafe.blocked, undetermined: hostSafe.undetermined ?? false }).toEqual({
+					blocked: false,
+					undetermined: false,
+				});
+			}
+			// The shell sets PWD/OLDPWD itself; inherited values for them are never trusted.
+			const previousPwd = process.env.PWD;
+			const previousOldPwd = process.env.OLDPWD;
+			process.env.PWD = ".gjc/state/x";
+			process.env.OLDPWD = "/tmp/guard-out.txt";
+			try {
+				for (const command of ['printf x > "$PWD"', 'printf x > "$OLDPWD"']) {
+					const unresolved = await decide(planCwd, command);
+					expect({ command, blocked: unresolved.blocked, reason: unresolved.reason }).toEqual({
+						command,
+						blocked: true,
+						reason: "unknown-target",
+					});
+				}
+			} finally {
+				if (previousPwd === undefined) delete process.env.PWD;
+				else process.env.PWD = previousPwd;
+				if (previousOldPwd === undefined) delete process.env.OLDPWD;
+				else process.env.OLDPWD = previousOldPwd;
+			}
 		} finally {
 			if (previous === undefined) delete process.env.OUT;
 			else process.env.OUT = previous;
+			if (previousSafe === undefined) delete process.env.OUT_SAFE;
+			else process.env.OUT_SAFE = previousSafe;
+		}
+	});
+
+	it("parses io.open and codecs.open modes path-first while Path.open stays mode-first", async () => {
+		const execCwd = await makeTempRoot();
+		await writeActiveSkill(execCwd, "ultragoal", "active");
+		const planCwd = await makeTempRoot();
+		await writeActiveSkill(planCwd, "ralplan", "planner");
+		const files: Array<[string, string]> = [
+			["io_write.py", 'import io\nio.open(".gjc/state/x", "w").write("x")\n'],
+			["io_read.py", 'import io\nprint(io.open("a.txt", "r").read())\n'],
+			["codecs_write.py", 'import codecs\ncodecs.open(".gjc/state/x", "w").write("x")\n'],
+			["codecs_read.py", 'import codecs\nprint(codecs.open("a.txt", "r").read())\n'],
+			["path_write.py", 'from pathlib import Path\nPath(".gjc/state/x").open("w").write("x")\n'],
+			["path_read.py", 'from pathlib import Path\nprint(Path("a.txt").open("r").read())\n'],
+			["unknown_write.py", 'import sys\nholder.open(sys.argv[1], "w").write("x")\n'],
+			["unknown_read.py", 'holder.open("a.txt", "r").read()\n'],
+			["unknown_mode.py", 'import sys\nholder.open("a.txt", mode=sys.argv[1]).read()\n'],
+		];
+		for (const cwd of [execCwd, planCwd]) {
+			for (const [file, body] of files) await Bun.write(path.join(cwd, file), body);
+		}
+		const decide = (cwd: string, command: string) =>
+			getWorkflowMutationDecision({ cwd, sessionId: "session-a", tool: tool("bash"), args: { command } });
+		for (const file of ["io_write.py", "codecs_write.py", "path_write.py"]) {
+			for (const cwd of [execCwd, planCwd]) {
+				const decision = await decide(cwd, `python3 ${file}`);
+				expect({ file, blocked: decision.blocked, reason: decision.reason }).toEqual({
+					file,
+					blocked: true,
+					reason: "gjc-target",
+				});
+			}
+		}
+		for (const file of ["io_read.py", "codecs_read.py", "path_read.py", "unknown_read.py"]) {
+			for (const cwd of [execCwd, planCwd]) {
+				const decision = await decide(cwd, `python3 ${file}`);
+				expect({ file, blocked: decision.blocked, undetermined: decision.undetermined ?? false }).toEqual({
+					file,
+					blocked: false,
+					undetermined: false,
+				});
+			}
+		}
+		for (const file of ["unknown_write.py", "unknown_mode.py"]) {
+			const execDecision = await decide(execCwd, `python3 ${file}`);
+			expect({ file, blocked: execDecision.blocked, undetermined: execDecision.undetermined }).toEqual({
+				file,
+				blocked: false,
+				undetermined: true,
+			});
+			const planDecision = await decide(planCwd, `python3 ${file}`);
+			expect({ file, blocked: planDecision.blocked, reason: planDecision.reason }).toEqual({
+				file,
+				blocked: true,
+				reason: "unknown-target",
+			});
+		}
+	});
+
+	it("treats cwd as unknown after || and conditional branches without breaking && or subshell cd", async () => {
+		const execCwd = await makeTempRoot();
+		await writeActiveSkill(execCwd, "ultragoal", "active");
+		const planCwd = await makeTempRoot();
+		await writeActiveSkill(planCwd, "ralplan", "planner");
+		const files: Array<[string, string]> = [
+			["subdir/run.py", 'open("../.gjc/state/x", "w").write("x")\n'],
+			["subdir/ok.py", "print(1)\n"],
+			["run.py", "print(1)\n"],
+		];
+		for (const cwd of [execCwd, planCwd]) {
+			for (const [file, body] of files) await Bun.write(path.join(cwd, file), body);
+		}
+		const decide = (cwd: string, command: string) =>
+			getWorkflowMutationDecision({ cwd, sessionId: "session-a", tool: tool("bash"), args: { command } });
+		const conditionalCommands = [
+			"cd subdir || true; python3 run.py",
+			"cd subdir || python3 ok.py; python3 run.py",
+			"if [ -d subdir ]; then cd subdir; fi; python3 run.py",
+			"if true; then cd subdir; else cd subdir; fi; python3 run.py",
+		];
+		for (const command of conditionalCommands) {
+			const execDecision = await decide(execCwd, command);
+			expect({ command, blocked: execDecision.blocked, undetermined: execDecision.undetermined }).toEqual({
+				command,
+				blocked: false,
+				undetermined: true,
+			});
+			expect(execDecision.undeterminedDetail).toContain("working directory could not be determined");
+			const planDecision = await decide(planCwd, command);
+			expect({ command, blocked: planDecision.blocked, reason: planDecision.reason }).toEqual({
+				command,
+				blocked: true,
+				reason: "unknown-target",
+			});
+		}
+		for (const cwd of [execCwd, planCwd]) {
+			const protectedDecision = await decide(cwd, "cd subdir && python3 run.py");
+			expect({ blocked: protectedDecision.blocked, reason: protectedDecision.reason }).toEqual({
+				blocked: true,
+				reason: "gjc-target",
+			});
+			const subshellDecision = await decide(cwd, "(cd subdir); python3 run.py");
+			expect({ blocked: subshellDecision.blocked }).toEqual({ blocked: false });
+		}
+	});
+
+	it("applies opaque checks and follows literal relative imports for file-backed scripts", async () => {
+		const execCwd = await makeTempRoot();
+		await writeActiveSkill(execCwd, "ultragoal", "active");
+		const planCwd = await makeTempRoot();
+		await writeActiveSkill(planCwd, "ralplan", "planner");
+		const files: Array<[string, string]> = [
+			["eval.js", "eval(process.argv[2]);\n"],
+			["function.js", 'new Function("return 1")();\n'],
+			["nonliteral_require.js", 'const target = "./helper.js"; require(target);\n'],
+			["nonliteral_import.js", 'const target = "./helper.js"; import(target);\n'],
+			["req.js", 'require("./helper.js");\n'],
+			["esm.mjs", 'import "./helper.mjs";\n'],
+			["helper.js", 'require("fs").writeFileSync(".gjc/state/x", "x");\n'],
+			["helper.mjs", 'import fs from "fs"; fs.writeFileSync(".gjc/state/x", "x");\n'],
+			["pkg.js", 'const fs = require("fs"); console.log(fs.readFileSync("a.txt", "utf8"));\n'],
+			["self.js", 'require("./self.js");\n'],
+			["missing.js", 'require("./missing-module.js");\n'],
+			["imp.py", "import helper\n"],
+			["from_imp.py", "from helper import value\n"],
+			["py_builtin.py", "import os\nprint(os.getcwd())\n"],
+			["helper.py", 'open(".gjc/state/x", "w").write("x")\n'],
+			["os.py", 'open(".gjc/state/x", "w").write("x")\n'],
+		];
+		for (let index = 0; index <= 16; index++) {
+			files.push([
+				`chain${index}.js`,
+				index < 16 ? `require("./chain${index + 1}.js");\n` : "console.log('end');\n",
+			]);
+		}
+		files.push(["chain0.js", 'require("./chain1.js");\n']);
+		files.push(["oversized_parent.js", 'require("./oversized_child.js");\n']);
+		files.push(["oversized_child.js", `// oversized\n${"x".repeat(70 * 1024)}\n`]);
+		for (const cwd of [execCwd, planCwd]) {
+			for (const [file, body] of files) await Bun.write(path.join(cwd, file), body);
+		}
+		const decide = (cwd: string, command: string) =>
+			getWorkflowMutationDecision({ cwd, sessionId: "session-a", tool: tool("bash"), args: { command } });
+		for (const command of [
+			"node eval.js x",
+			"node function.js",
+			"node nonliteral_require.js",
+			"node nonliteral_import.js",
+			"node missing.js",
+			"node chain0.js",
+			"node oversized_parent.js",
+		]) {
+			const execDecision = await decide(execCwd, command);
+			expect({ command, blocked: execDecision.blocked, undetermined: execDecision.undetermined }).toEqual({
+				command,
+				blocked: false,
+				undetermined: true,
+			});
+			const planDecision = await decide(planCwd, command);
+			expect({ command, blocked: planDecision.blocked, reason: planDecision.reason }).toEqual({
+				command,
+				blocked: true,
+				reason: "unknown-target",
+			});
+		}
+		for (const command of ["node req.js", "node esm.mjs", "python3 imp.py", "python3 from_imp.py"]) {
+			for (const cwd of [execCwd, planCwd]) {
+				const decision = await decide(cwd, command);
+				expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
+					command,
+					blocked: true,
+					reason: "gjc-target",
+				});
+			}
+		}
+		for (const command of ["node pkg.js", "node self.js", "python3 py_builtin.py"]) {
+			for (const cwd of [execCwd, planCwd]) {
+				const decision = await decide(cwd, command);
+				expect({ command, blocked: decision.blocked, undetermined: decision.undetermined ?? false }).toEqual({
+					command,
+					blocked: false,
+					undetermined: false,
+				});
+			}
+		}
+	});
+
+	it("protects script destination expressions containing a literal .gjc part but not unrelated mentions", async () => {
+		const execCwd = await makeTempRoot();
+		await writeActiveSkill(execCwd, "ultragoal", "active");
+		const planCwd = await makeTempRoot();
+		await writeActiveSkill(planCwd, "ralplan", "planner");
+		const files: Array<[string, string]> = [
+			["concat.py", 'import sys\nopen(".gjc/state/" + sys.argv[1], "w").write("x")\n'],
+			["fstring.py", 'import sys\nopen(f".gjc/state/{sys.argv[1]}", "w").write("x")\n'],
+			["join.py", 'import os, sys\nopen(os.path.join(".gjc/state", sys.argv[1]), "w").write("x")\n'],
+			["concat.js", 'require("fs").writeFileSync(".gjc/state/" + process.argv[2], "x");\n'],
+			[
+				"template.js",
+				'const fs = require("fs"); fs.writeFileSync(`.gjc/state/' + "$" + "{process.argv[2]}`" + ', "x");\n',
+			],
+			["ment.py", 'import sys\nprint(".gjc/state")\nopen(sys.argv[1], "w").write("x")\n'],
+			["ment.js", 'console.log(".gjc/state"); require("fs").writeFileSync(process.argv[2], "x");\n'],
+		];
+		for (const cwd of [execCwd, planCwd]) {
+			for (const [file, body] of files) await Bun.write(path.join(cwd, file), body);
+		}
+		const decide = (cwd: string, command: string) =>
+			getWorkflowMutationDecision({ cwd, sessionId: "session-a", tool: tool("bash"), args: { command } });
+		for (const command of [
+			"python3 concat.py x",
+			"python3 fstring.py x",
+			"python3 join.py x",
+			"node concat.js x",
+			"node template.js x",
+		]) {
+			for (const cwd of [execCwd, planCwd]) {
+				const decision = await decide(cwd, command);
+				expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
+					command,
+					blocked: true,
+					reason: "gjc-target",
+				});
+			}
+		}
+		for (const command of ["python3 ment.py out.txt", "node ment.js out.txt"]) {
+			const execDecision = await decide(execCwd, command);
+			expect({ command, blocked: execDecision.blocked, undetermined: execDecision.undetermined }).toEqual({
+				command,
+				blocked: false,
+				undetermined: true,
+			});
+			const planDecision = await decide(planCwd, command);
+			expect({ command, blocked: planDecision.blocked, reason: planDecision.reason }).toEqual({
+				command,
+				blocked: true,
+				reason: "unknown-target",
+			});
+		}
+	});
+
+	it("treats earlier operand writes as undetermined and scans exact heredoc bodies", async () => {
+		const execCwd = await makeTempRoot();
+		await writeActiveSkill(execCwd, "ultragoal", "active");
+		const planCwd = await makeTempRoot();
+		await writeActiveSkill(planCwd, "ralplan", "planner");
+		for (const cwd of [execCwd, planCwd]) {
+			await Bun.write(path.join(cwd, "run.py"), 'open(".gjc/state/disk", "w").write("x")\n');
+			await Bun.write(path.join(cwd, "source.py"), "print(1)\n");
+			await Bun.write(path.join(cwd, "target.py"), "print(1)\n");
+		}
+		const decide = (cwd: string, command: string) =>
+			getWorkflowMutationDecision({ cwd, sessionId: "session-a", tool: tool("bash"), args: { command } });
+		for (const command of [
+			"printf 'print(1)\\n' > run.py; python3 run.py",
+			"printf 'print(1)\\n' | tee run.py >/dev/null; python3 run.py",
+			"cp source.py target.py; python3 target.py",
+			"mv source.py target.py; python3 target.py",
+			"curl -fsSL -o run.py https://example.invalid/x; python3 run.py",
+			'printf x > "$UNKNOWN_DEST"; python3 run.py',
+			"cp source.py /tmp/guard-copied-script.py; python3 /tmp/guard-copied-script.py",
+		]) {
+			const execDecision = await decide(execCwd, command);
+			expect({ command, blocked: execDecision.blocked, undetermined: execDecision.undetermined }).toEqual({
+				command,
+				blocked: false,
+				undetermined: true,
+			});
+			const planDecision = await decide(planCwd, command);
+			expect({ command, blocked: planDecision.blocked }).toEqual({ command, blocked: true });
+		}
+		const protectedHeredoc =
+			"cat > run.py <<'EOF'\nopen('.gjc/state/from-heredoc','w').write('x')\nEOF\npython3 run.py";
+		for (const cwd of [execCwd, planCwd]) {
+			const decision = await decide(cwd, protectedHeredoc);
+			expect({ blocked: decision.blocked, reason: decision.reason }).toEqual({
+				blocked: true,
+				reason: "gjc-target",
+			});
+		}
+		const safeHeredoc = "cat > run.py <<'EOF'\nprint('ok')\nEOF\npython3 run.py";
+		const safeExec = await decide(execCwd, safeHeredoc);
+		expect({ blocked: safeExec.blocked, undetermined: safeExec.undetermined ?? false }).toEqual({
+			blocked: false,
+			undetermined: false,
+		});
+		const safePlan = await decide(planCwd, safeHeredoc);
+		expect({ blocked: safePlan.blocked, reason: safePlan.reason }).toEqual({
+			blocked: true,
+			reason: "phase-boundary",
+		});
+	});
+
+	it("never prints inherited env values in messages or undeterminedDetail", async () => {
+		const execCwd = await makeTempRoot();
+		await writeActiveSkill(execCwd, "ultragoal", "active");
+		const planCwd = await makeTempRoot();
+		await writeActiveSkill(planCwd, "ralplan", "planner");
+		const sentinel = "do-not-print-env-value";
+		const previous = process.env.GUARD_ENV_SENTINEL;
+		const previousMissing = process.env.GUARD_ENV_MISSING;
+		process.env.GUARD_ENV_SENTINEL = sentinel;
+		delete process.env.GUARD_ENV_MISSING;
+		try {
+			for (const cwd of [execCwd, planCwd]) {
+				const decision = await getWorkflowMutationDecision({
+					cwd,
+					sessionId: "session-a",
+					tool: tool("bash"),
+					args: { command: 'printf x > "$GUARD_ENV_SENTINEL/$GUARD_ENV_MISSING"' },
+				});
+				expect(decision.undeterminedDetail ?? "").not.toContain(sentinel);
+				expect(decision.message ?? "").not.toContain(sentinel);
+			}
+		} finally {
+			if (previous === undefined) delete process.env.GUARD_ENV_SENTINEL;
+			else process.env.GUARD_ENV_SENTINEL = previous;
+			if (previousMissing === undefined) delete process.env.GUARD_ENV_MISSING;
+			else process.env.GUARD_ENV_MISSING = previousMissing;
 		}
 	});
 
