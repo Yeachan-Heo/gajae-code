@@ -817,11 +817,7 @@ export class ArtifactManager {
 		}
 	}
 
-	#buildLegacyLookupState(names: readonly string[]): {
-		maxId: number;
-		map: LegacyArtifactMap;
-		stamp: LookupRootStamp | undefined;
-	} {
+	#buildLegacyLookupState(names: readonly string[]): { maxId: number; map: LegacyArtifactMap } {
 		let maxId = -1;
 		const payloads = new Map<string, string[]>();
 		const claims = new Set<string>();
@@ -846,13 +842,28 @@ export class ArtifactManager {
 				entries.push({ kind: "ambiguous", id });
 				continue;
 			}
-			const filename = files[0]!;
-			const claimPath = path.join(this.#dir, `.artifact-id-${id}`);
-			const claimed = fsSync.lstatSync(claimPath, { throwIfNoEntry: false }) !== undefined;
-			entries.push({ kind: "file", id, filename, claimed });
+			if (!claims.has(id)) {
+				entries.push({ kind: "file", id, filename: files[0]!, claimed: false });
+				continue;
+			}
+			const claimStat = fsSync.lstatSync(path.join(this.#dir, `.artifact-id-${id}`), {
+				bigint: true,
+				throwIfNoEntry: false,
+			});
+			if (claimStat?.isFile() && !claimStat.isSymbolicLink()) {
+				entries.push({
+					kind: "file",
+					id,
+					filename: files[0]!,
+					claimed: true,
+					claim: { ino: claimStat.ino, ctimeNs: claimStat.ctimeNs },
+				});
+			} else {
+				entries.push({ kind: "file", id, filename: files[0]!, claimed: false });
+			}
 		}
 		for (const id of claims) if (!payloads.has(id)) entries.push({ kind: "claimOnly", id });
-		return { maxId, map: LegacyArtifactMap.build(entries), stamp: captureLookupRootStamp(this.#dir) ?? undefined };
+		return { maxId, map: LegacyArtifactMap.build(entries) };
 	}
 
 	async #ensureLegacyLookupState(refresh: boolean): Promise<boolean> {
@@ -862,9 +873,13 @@ export class ArtifactManager {
 	}
 
 	#lookupRootStampChanged(): boolean {
-		if (!this.#lookupRootStamp || !this.#lookupRootStampTrusted) return true;
+		if (!this.#lookupRootStamp) return true;
 		const current = captureLookupRootStamp(this.#dir);
 		return current === null || !sameLookupRootStamp(current, this.#lookupRootStamp);
+	}
+
+	#lookupOrphanStampChanged(): boolean {
+		return !this.#lookupRootStampTrusted || this.#lookupRootStampChanged();
 	}
 
 	/**
@@ -876,22 +891,25 @@ export class ArtifactManager {
 		// snapshot is bounded for copy/deletion and may reject a large session;
 		// treating that failure as an empty directory replays every prior claim.
 		const listingStartedMs = Date.now();
+		const rootBefore = captureLookupRootStamp(this.#dir);
 		this.#store?.assertBound();
 		const names: string[] = [];
 		for await (const { name: file } of await fs.opendir(this.#dir)) names.push(file);
 		this.#store?.assertBound();
 		const built = this.#buildLegacyLookupState(names);
+		this.#store?.assertBound();
+		const rootAfter = captureLookupRootStamp(this.#dir);
+		const stable = rootBefore !== null && rootAfter !== null && sameLookupRootStamp(rootBefore, rootAfter);
 		this.#nextId = Math.max(this.#nextId, built.maxId + 1);
-		this.#legacyArtifacts = built.stamp ? built.map : undefined;
-		this.#lookupRootStamp = built.stamp;
-		this.#lookupRootStampTrusted = built.stamp
-			? lookupStampClearlyOlderThanListing(built.stamp, listingStartedMs)
-			: false;
+		this.#legacyArtifacts = stable ? built.map : undefined;
+		this.#lookupRootStamp = stable ? rootAfter : undefined;
+		this.#lookupRootStampTrusted = stable ? lookupStampClearlyOlderThanListing(rootAfter, listingStartedMs) : false;
 		this.#initializedComplete = true;
 	}
 
 	#refreshExistingIdsSync(): void {
 		const listingStartedMs = Date.now();
+		const rootBefore = captureLookupRootStamp(this.#dir);
 		this.#store?.assertBound();
 		const names: string[] = [];
 		const directory = fsSync.opendirSync(this.#dir);
@@ -902,12 +920,13 @@ export class ArtifactManager {
 		}
 		this.#store?.assertBound();
 		const built = this.#buildLegacyLookupState(names);
+		this.#store?.assertBound();
+		const rootAfter = captureLookupRootStamp(this.#dir);
+		const stable = rootBefore !== null && rootAfter !== null && sameLookupRootStamp(rootBefore, rootAfter);
 		this.#nextId = Math.max(this.#nextId, built.maxId + 1);
-		this.#legacyArtifacts = built.stamp ? built.map : undefined;
-		this.#lookupRootStamp = built.stamp;
-		this.#lookupRootStampTrusted = built.stamp
-			? lookupStampClearlyOlderThanListing(built.stamp, listingStartedMs)
-			: false;
+		this.#legacyArtifacts = stable ? built.map : undefined;
+		this.#lookupRootStamp = stable ? rootAfter : undefined;
+		this.#lookupRootStampTrusted = stable ? lookupStampClearlyOlderThanListing(rootAfter, listingStartedMs) : false;
 	}
 
 	/**
@@ -1729,7 +1748,7 @@ export class ArtifactManager {
 				}
 				if (before.size > BigInt(MAX_ARTIFACT_CLAIM_BYTES)) return { kind: "invalid" };
 				if (!Number.isSafeInteger(Number(before.size)) || before.size < 0n) throw new Error("source_changed");
-				if (before.size === 0n) return { kind: "empty" };
+				if (before.size === 0n) return { kind: "empty", identity: { ino: before.ino, ctimeNs: before.ctimeNs } };
 				const bytes = Buffer.alloc(Number(before.size));
 				let offset = 0;
 				while (offset < bytes.byteLength) {
@@ -1750,7 +1769,10 @@ export class ArtifactManager {
 					named.ino !== before.ino
 				)
 					throw new Error("source_changed");
-				return parseArtifactClaimBytes(bytes, id);
+				const parsed = parseArtifactClaimBytes(bytes, id);
+				return parsed.kind === "empty"
+					? { kind: "empty", identity: { ino: before.ino, ctimeNs: before.ctimeNs } }
+					: parsed;
 			} finally {
 				fsSync.closeSync(fd);
 			}
@@ -1761,12 +1783,15 @@ export class ArtifactManager {
 		if (!stat) return { kind: "absent" };
 		if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n) throw new Error("source_changed");
 		if (stat.size > BigInt(MAX_ARTIFACT_CLAIM_BYTES)) return { kind: "invalid" };
-		if (stat.size === 0n) return { kind: "empty" };
+		if (stat.size === 0n) return { kind: "empty", identity: { ino: stat.ino, ctimeNs: stat.ctimeNs } };
 		let lease: ExplicitArtifactRead | null = null;
 		try {
 			lease = openVerifiedArtifact(root, claimName);
 			const bytes = lease.readRange(0, lease.size);
-			return parseArtifactClaimBytes(bytes, id);
+			const parsed = parseArtifactClaimBytes(bytes, id);
+			return parsed.kind === "empty"
+				? { kind: "empty", identity: { ino: stat.ino, ctimeNs: stat.ctimeNs } }
+				: parsed;
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return { kind: "absent" };
 			throw error;
@@ -1803,6 +1828,8 @@ export class ArtifactManager {
 			ensureLegacyState: refresh => this.#ensureLegacyLookupState(refresh),
 			legacyEntry: id => this.#legacyArtifacts?.get(id),
 			rootStampChanged: () => this.#lookupRootStampChanged(),
+			orphanStampChanged: () => this.#lookupOrphanStampChanged(),
+			discard: () => {},
 		};
 		const resolved = await resolveArtifactById(id, access);
 		store.assertBound();
@@ -1816,9 +1843,8 @@ export class ArtifactManager {
 		if (!root) return null;
 		const currentStamp = captureLookupRootStamp(root.canonicalPath);
 		if (
-			currentStamp &&
-			this.#lookupRootStamp &&
-			(currentStamp.dev !== this.#lookupRootStamp.dev || currentStamp.ino !== this.#lookupRootStamp.ino)
+			this.#legacyArtifacts !== undefined &&
+			(!currentStamp || !this.#lookupRootStamp || !sameLookupRootStamp(currentStamp, this.#lookupRootStamp))
 		) {
 			this.#legacyArtifacts = undefined;
 			this.#lookupRootStamp = undefined;
@@ -1857,6 +1883,10 @@ export class ArtifactManager {
 			},
 			legacyEntry: id => this.#legacyArtifacts?.get(id),
 			rootStampChanged: () => this.#lookupRootStampChanged(),
+			orphanStampChanged: () => this.#lookupOrphanStampChanged(),
+			discard: result => {
+				result.close();
+			},
 		};
 		const resolved = await resolveArtifactById(id, access);
 		assertManagedDirectoryRoot(root);

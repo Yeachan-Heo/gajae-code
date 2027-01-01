@@ -332,7 +332,7 @@ describe("named-claim artifact lookup", () => {
 		expect(await fsp.readFile(path.join(dir, `.artifact-id-${id}`), "utf8")).toBe(`${id}.bash.log`);
 	});
 
-	it("serves a claimed payload after GC removes its claim and reports a removed payload as miss", async () => {
+	it("lists a payload after GC removes its claim and reports a removed payload as miss", async () => {
 		const { store, dir } = await openRoot(8);
 		const first = new ArtifactManager(store);
 		const id = await first.save("gc-payload", "read");
@@ -341,12 +341,117 @@ describe("named-claim artifact lookup", () => {
 		fsSync.unlinkSync(path.join(dir, `.artifact-id-${id}`));
 		const counter = installRootCounter(dir);
 		expect(await second.readRange(id)).toBe("gc-payload");
-		expect(counter.visits).toBe(0);
+		expect(counter.visits).toBeGreaterThan(0);
 
 		fsSync.unlinkSync(path.join(dir, `${id}.read.log`));
-		counter.visits = 0;
 		await expect(second.readRange(id)).rejects.toThrow("not found");
-		expect(counter.visits).toBe(0);
+	});
+
+	it("does not let a cached claimed file hide a reused ID after GC removes claim and payload", async () => {
+		const { store, dir } = await openRoot(4);
+		await store.publishNoReplace(".artifact-id-0", new Uint8Array());
+		await store.publishNoReplace("0.read.log", Buffer.from("old"));
+		const manager = new ArtifactManager(store);
+		expect(await manager.readRange("0")).toBe("old");
+
+		fsSync.unlinkSync(path.join(dir, ".artifact-id-0"));
+		fsSync.unlinkSync(path.join(dir, "0.read.log"));
+		await store.publishNoReplace(".artifact-id-0", new Uint8Array());
+		await store.publishNoReplace("0.bash.log", Buffer.from("reused"));
+		expect(await manager.readRange("0")).toBe("reused");
+	});
+
+	it("keeps a stale reused ID ambiguous when the old payload survives", async () => {
+		const { store, dir } = await openRoot(4);
+		await store.publishNoReplace(".artifact-id-0", new Uint8Array());
+		await store.publishNoReplace("0.read.log", Buffer.from("old"));
+		const manager = new ArtifactManager(store);
+		expect(await manager.readRange("0")).toBe("old");
+
+		fsSync.unlinkSync(path.join(dir, ".artifact-id-0"));
+		await store.publishNoReplace(".artifact-id-0", new Uint8Array());
+		await store.publishNoReplace("0.bash.log", Buffer.from("reused"));
+		await expect(manager.readRange("0")).rejects.toThrow("ambiguous id");
+	});
+
+	it("keeps a named claim ambiguous with a surviving cached legacy payload", async () => {
+		const { store, dir } = await openRoot(4);
+		await store.publishNoReplace(".artifact-id-0", new Uint8Array());
+		await store.publishNoReplace("0.read.log", Buffer.from("old"));
+		const manager = new ArtifactManager(store);
+		expect(await manager.readRange("0")).toBe("old");
+
+		fsSync.unlinkSync(path.join(dir, ".artifact-id-0"));
+		await store.publishNoReplace(".artifact-id-0", Buffer.from("0.bash.log"));
+		await store.publishNoReplace("0.bash.log", Buffer.from("reused"));
+		await expect(manager.readRange("0")).rejects.toThrow("ambiguous id");
+	});
+
+	it("invalidates a cached plain map when directory content changes", async () => {
+		const root = await fsp.mkdtemp(path.join(fsSync.realpathSync(os.tmpdir()), "gjc-plain-change-"));
+		directories.push(root);
+		const dir = path.join(root, "artifacts");
+		await fsp.mkdir(dir, { mode: 0o700 });
+		await fsp.writeFile(path.join(dir, ".artifact-id-5"), "", { flag: "wx", mode: 0o600 });
+		await fsp.writeFile(path.join(dir, "5.read.log"), "old", { flag: "wx", mode: 0o600 });
+		const manager = new ArtifactManager(dir);
+		expect(await manager.readRange("5")).toBe("old");
+
+		await fsp.writeFile(path.join(dir, "5.bash.log"), "second", { flag: "wx", mode: 0o600 });
+		const past = new Date(Date.now() - 1000);
+		fsSync.utimesSync(dir, past, past);
+		await expect(manager.readRange("5")).rejects.toThrow("ambiguous id");
+	});
+
+	it("drops a plain cold scan when the directory is replaced during listing", async () => {
+		const root = await fsp.mkdtemp(path.join(fsSync.realpathSync(os.tmpdir()), "gjc-plain-scan-"));
+		directories.push(root);
+		const dir = path.join(root, "artifacts");
+		await fsp.mkdir(dir, { mode: 0o700 });
+		await fsp.writeFile(path.join(dir, ".artifact-id-5"), "", { flag: "wx", mode: 0o600 });
+		await fsp.writeFile(path.join(dir, "5.old.log"), "old", { flag: "wx", mode: 0o600 });
+		const manager = new ArtifactManager(dir);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let intercepted = false;
+		const original = fsp.opendir;
+		const spy = vi.spyOn(fsp, "opendir").mockImplementation(((...args: Parameters<typeof fsp.opendir>) => {
+			const pending = original(...args);
+			if (path.resolve(String(args[0])) !== path.resolve(dir) || intercepted) return pending;
+			intercepted = true;
+			return pending.then(directory => {
+				const wrapper = {
+					async *[Symbol.asyncIterator]() {
+						let first = true;
+						for await (const entry of directory) {
+							yield entry;
+							if (first) {
+								first = false;
+								entered.resolve();
+								await release.promise;
+							}
+						}
+					},
+					close: () => directory.close(),
+				};
+				return wrapper as unknown as typeof directory;
+			});
+		}) as typeof fsp.opendir);
+		restores.push(() => spy.mockRestore());
+
+		const first = manager.readRange("5").then(
+			() => null,
+			error => error,
+		);
+		await entered.promise;
+		fsSync.renameSync(dir, path.join(root, "old-artifacts"));
+		await fsp.mkdir(dir, { mode: 0o700 });
+		await fsp.writeFile(path.join(dir, ".artifact-id-5"), "", { flag: "wx", mode: 0o600 });
+		await fsp.writeFile(path.join(dir, "5.new.log"), "new", { flag: "wx", mode: 0o600 });
+		release.resolve();
+		const firstFailure = await first;
+		expect(firstFailure).toBeInstanceOf(Error);
+		expect(await manager.readRange("5")).toBe("new");
 	});
 
 	it("rejects a deleted managed artifact root instead of reporting not found", async () => {
