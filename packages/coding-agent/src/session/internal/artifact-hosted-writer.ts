@@ -52,9 +52,9 @@ export type WriterReply =
 // Bound both the synchronous snapshot and the structured clone. Never transfer
 // a caller's backing buffer or queue a second publication behind a native write.
 function snapshot(slots: readonly (ArtifactGroupBody | null)[]): (ArtifactGroupBody | null)[] {
+	if (!Array.isArray(slots)) throw new RangeError("invalid_artifact_id_count");
 	const count = slots.length;
-	if (!Array.isArray(slots) || !Number.isSafeInteger(count) || count < 1 || count > 64)
-		throw new RangeError("invalid_artifact_id_count");
+	if (!Number.isSafeInteger(count) || count < 1 || count > 64) throw new RangeError("invalid_artifact_id_count");
 	const result: (ArtifactGroupBody | null)[] = [];
 	let remaining = 1024 * 1024;
 	for (let i = 0; i < count; i++) {

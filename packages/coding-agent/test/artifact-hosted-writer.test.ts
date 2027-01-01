@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -135,6 +135,20 @@ function expectWorkRecord(prepared: PreparedHostedArtifactWriter): string {
 	return file;
 }
 
+function openFdsUnder(roots: readonly string[]): string[] {
+	if (!fs.existsSync("/proc/self/fd")) return [];
+	const links: string[] = [];
+	for (const entry of fs.readdirSync("/proc/self/fd")) {
+		try {
+			const link = fs.readlinkSync(`/proc/self/fd/${entry}`);
+			if (roots.some(root => link === root || link.startsWith(`${root}${path.sep}`))) links.push(link);
+		} catch {
+			// A descriptor can close between listing and reading during worker teardown.
+		}
+	}
+	return links;
+}
+
 afterEach(() => {
 	for (const store of stores.splice(0).reverse()) store.close();
 	for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
@@ -233,6 +247,66 @@ describe.skipIf(process.platform !== "linux")("hosted artifact writer", () => {
 		}
 	});
 
+	it("closes retained worker handles on close, lifetime revocation and worker crash", async () => {
+		const fdRoots = (prepared: PreparedHostedArtifactWriter) =>
+			[prepared.target.host, prepared.target.parent, prepared.target.witness, prepared.target.transcripts].map(
+				store => store.dir,
+			);
+		const prepared = preparedFixture();
+		const roots = fdRoots(prepared);
+		expect(openFdsUnder(roots)).toEqual([]);
+		const active = await prepared.start(new AbortController().signal);
+		await active.publish(attemptId(1), [{ tool: "bash", bytes: Buffer.from("held") }], new AbortController().signal);
+		expect(openFdsUnder(roots).length).toBeGreaterThan(0);
+		await active.close();
+		expect(openFdsUnder(roots)).toEqual([]);
+
+		const aborting = preparedFixture();
+		const abortRoots = fdRoots(aborting);
+		const lifetime = new AbortController();
+		const abortActive = await aborting.start(lifetime.signal);
+		const pending = abortActive.publish(
+			attemptId(1),
+			[{ tool: "bash", bytes: Buffer.from("aborted") }],
+			new AbortController().signal,
+		);
+		lifetime.abort();
+		expect(await pending.catch((reason: unknown) => reason)).toEqual(new Error("artifact_writer_unknown"));
+		await abortActive.close();
+		expect(openFdsUnder(abortRoots)).toEqual([]);
+
+		const crashing = preparedFixture();
+		const crashRoots = fdRoots(crashing);
+		const crashActive = await crashing.start(new AbortController().signal);
+		await crashActive.publish(
+			attemptId(1),
+			[{ tool: "bash", bytes: Buffer.from("before crash") }],
+			new AbortController().signal,
+		);
+		expect(openFdsUnder(crashRoots).length).toBeGreaterThan(0);
+		const post = Worker.prototype.postMessage;
+		const crash = vi.spyOn(Worker.prototype, "postMessage").mockImplementation(function (
+			this: Worker,
+			message: unknown,
+		) {
+			if ((message as { kind?: string } | null)?.kind === "publish") throw new Error("simulated_worker_crash");
+			post.call(this, message);
+		});
+		try {
+			expect(
+				await crashActive
+					.publish(attemptId(2), [{ tool: "ssh", bytes: Buffer.from("crash") }], new AbortController().signal)
+					.catch((reason: unknown) => reason),
+			).toEqual(new Error("artifact_writer_unknown"));
+			await crashActive.close();
+		} finally {
+			crash.mockRestore();
+		}
+		expect(openFdsUnder(crashRoots)).toEqual([]);
+		const replacement = await preparedFixture().start(new AbortController().signal);
+		await replacement.close();
+	}, 20_000);
+
 	it("keeps ids untouched on pre-dispatch abort and rejects slots over 64 or one MiB", async () => {
 		const prepared = preparedFixture();
 		const lifetime = new AbortController();
@@ -276,6 +350,10 @@ describe.skipIf(process.platform !== "linux")("hosted artifact writer", () => {
 			await expect(active.publish(largeAttempt, largeSlots, signal)).rejects.toThrow(
 				"artifact_group_capacity_exceeded",
 			);
+			const invalidAttempt = attemptId(6);
+			await expect(
+				active.publish(invalidAttempt, null as unknown as readonly (ArtifactGroupBody | null)[], signal),
+			).rejects.toThrow("invalid_artifact_id_count");
 
 			const validAttempt = attemptId(5);
 			const valid = await active.publish(validAttempt, [{ tool: "read", bytes: Buffer.from("valid") }], signal);
@@ -285,7 +363,7 @@ describe.skipIf(process.platform !== "linux")("hosted artifact writer", () => {
 			expect(validResult.items.map(item => [item.id, item.tool, item.size, item.digest])).toEqual([
 				[64, "read", 5, sha256("valid")],
 			]);
-			for (const rejected of [preAbortAttempt, manyAttempt, largeAttempt]) {
+			for (const rejected of [preAbortAttempt, manyAttempt, largeAttempt, invalidAttempt]) {
 				expect(inspectAttempt(prepared, generation, rejected)).toEqual({ status: "unknown" });
 			}
 		} finally {

@@ -330,8 +330,11 @@ export function openHostedWorkerReservations(input: HostedArtifactTarget) {
 		close() {
 			if (worker.closed) return;
 			worker.closed = true;
-			worker.namespace.close();
-			worker.recovery?.close();
+			try {
+				worker.namespace.close();
+			} finally {
+				worker.recovery?.close();
+			}
 		},
 	};
 }

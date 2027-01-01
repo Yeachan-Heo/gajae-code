@@ -231,7 +231,7 @@ describe.skipIf(process.platform !== "linux")("hosted artifact writer admission"
 		}
 	});
 
-	it("preserves an old recovery candidate and a last-child fault without issuing or reaping", async () => {
+	it("preserves an old recovery candidate without issuing or reaping", async () => {
 		const fixture = makeContainers();
 		const prepared = prepare(fixture);
 		const recovery = path.join(prepared.target.host.dir, ".gjc-recovery");
@@ -245,8 +245,6 @@ describe.skipIf(process.platform !== "linux")("hosted artifact writer admission"
 		fs.utimesSync(candidate, stale, stale);
 		const candidateBytes = fs.readFileSync(candidate);
 		const candidateIno = fs.lstatSync(candidate, { bigint: true }).ino;
-		const lastChild = prepared.target.transcripts.dir;
-		fs.symlinkSync("missing-target", path.join(lastChild, ".last-fault"));
 		await expectStartRefusal(fixture, prepared);
 		expect(fs.readFileSync(candidate)).toEqual(candidateBytes);
 		expect(fs.lstatSync(candidate, { bigint: true }).ino).toBe(candidateIno);
@@ -256,7 +254,31 @@ describe.skipIf(process.platform !== "linux")("hosted artifact writer admission"
 				.readdirSync(fixture.dirs.host, { recursive: true, encoding: "utf8" })
 				.filter(entry => path.basename(entry) === ".gjc-reaper-cursor"),
 		).toEqual([]);
-		expect(fs.readlinkSync(path.join(lastChild, ".last-fault"))).toBe("missing-target");
+	});
+
+	it("rejects a last-child fault without repairing or deleting it", async () => {
+		const fixture = makeContainers();
+		const prepared = prepare(fixture);
+		const lastChild = prepared.target.transcripts.dir;
+		const fault = path.join(lastChild, ".last-fault");
+		fs.symlinkSync("missing-target", fault);
+		await expectStartRefusal(fixture, prepared);
+		expect(fs.readlinkSync(fault)).toBe("missing-target");
+		expect(fs.readdirSync(lastChild)).toEqual([".last-fault"]);
+	});
+
+	it("does not start after a provisioning fence is replaced with identical bytes", async () => {
+		const fixture = makeContainers();
+		const prepared = prepare(fixture);
+		const marker = path.join(fixture.dirs.transcripts, "artifact-generation");
+		await Bun.write(`${marker}.replacement`, await Bun.file(marker).bytes(), { mode: 0o600 });
+		fs.renameSync(`${marker}.replacement`, marker);
+		const before = await containerDigest(fixture);
+		const signal = new AbortController().signal;
+		await expect(prepared.start(signal)).rejects.toThrow("artifact_writer_refused");
+		expect(await containerDigest(fixture)).toBe(before);
+		assertNoIssuance(fixture);
+		await expect(prepared.start(signal)).rejects.toThrow("artifact_writer_closed");
 	});
 
 	it("does not dispatch after a provisioning fence is replaced with identical bytes", async () => {
@@ -293,5 +315,54 @@ describe.skipIf(process.platform !== "linux")("hosted artifact writer admission"
 		expect(await containerDigest(aborted)).toBe(before);
 		assertNoIssuance(aborted);
 		await expect(abortedPrepared.start(new AbortController().signal)).rejects.toThrow("artifact_writer_closed");
+	});
+});
+
+describe("hosted artifact writer production isolation", () => {
+	it("keeps the writer and its worker unreachable from production modules", () => {
+		const src = path.resolve(import.meta.dir, "../src");
+		const tokens = [
+			"artifact-hosted-writer",
+			"prepareHostedArtifactWriter",
+			"openHostedWorkerPublisher",
+			"issueHostedWorkerSlot",
+			"captureHostedWorkerSlot",
+			"openHostedWorkerReservations",
+			"inspectHostedWriterWork",
+		];
+		const expected = new Map<string, string[]>([
+			["session/internal/artifact-hosted-writer-worker.ts", ["artifact-hosted-writer", "openHostedWorkerPublisher"]],
+			["session/internal/artifact-hosted-writer.ts", ["artifact-hosted-writer", "prepareHostedArtifactWriter"]],
+			[
+				"session/internal/artifact-host-checkpoint.ts",
+				["issueHostedWorkerSlot", "captureHostedWorkerSlot", "openHostedWorkerReservations"],
+			],
+			[
+				"session/internal/artifact-group-store.ts",
+				[
+					"openHostedWorkerPublisher",
+					"issueHostedWorkerSlot",
+					"captureHostedWorkerSlot",
+					"openHostedWorkerReservations",
+					"inspectHostedWriterWork",
+				],
+			],
+		]);
+		const runtimeImport = /(?:^|\n)\s*import\s+(?!type\b)[^\n]*from\s+["'][^"']*artifact-hosted-writer["']/;
+		const dynamicImport = /import\(\s*["'][^"']*artifact-hosted-writer["']/;
+		const workerSpawn = /new Worker\([\s\S]{0,200}artifact-hosted-writer-worker\.ts/;
+		const hits = new Map<string, string[]>();
+		for (const entry of fs
+			.readdirSync(src, { recursive: true, encoding: "utf8" })
+			.filter(file => file.endsWith(".ts") && file !== path.join("internal-urls", "docs-index.generated.ts"))) {
+			const relative = entry.split(path.sep).join("/");
+			const text = fs.readFileSync(path.join(src, entry), "utf8");
+			const found = tokens.filter(token => text.includes(token));
+			if (found.length) hits.set(relative, found);
+			expect(runtimeImport.test(text), `${relative} imports the writer at runtime`).toBe(false);
+			expect(dynamicImport.test(text), `${relative} dynamically imports the writer`).toBe(false);
+			if (workerSpawn.test(text)) expect(relative).toBe("session/internal/artifact-hosted-writer.ts");
+		}
+		expect(Object.fromEntries(hits)).toEqual(Object.fromEntries(expected));
 	});
 });

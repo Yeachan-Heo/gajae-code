@@ -8,6 +8,7 @@ import {
 	type HostedArtifactAttemptTarget,
 	inspectHostedArtifactAttempt,
 	inspectHostedWriterWork,
+	openHostedWorkerPublisher,
 	publishHostedArtifactAttempt,
 } from "../src/session/internal/artifact-group-store";
 import {
@@ -300,6 +301,13 @@ proto.replaceExpected = function (...args) {
 	if (lane && stop === lane + "-replace") kill();
 	return result;
 };
+const publishNoReplace = proto.publishNoReplaceSync;
+proto.publishNoReplaceSync = function (relativePath, bytes, ...rest) {
+	if (stop === "work-before" && relativePath === "artifact-work") kill();
+	const result = publishNoReplace.call(this, relativePath, bytes, ...rest);
+	if (stop === "work-init" && relativePath === "artifact-work") kill();
+	return result;
+};
 const slots = [
 	{ tool: "bash", bytes: Buffer.from("left") },
 	{ tool: "ssh", bytes: Buffer.from("right") },
@@ -309,7 +317,7 @@ else publishHostedArtifactAttempt(target, slots);
 `;
 
 async function crashPublish(
-	stage: CrashStage | "work-replace",
+	stage: CrashStage | "work-before" | "work-init" | "work-replace",
 	hosted: HostedRoots,
 	generation: string,
 	attemptId: string,
@@ -348,7 +356,7 @@ afterEach(() => {
 });
 
 describe.skipIf(process.platform !== "linux")("hosted artifact group crash recovery", () => {
-	for (const stage of ["work-replace", ...scenarios.map(s => s.stage)] as const) {
+	for (const stage of ["work-before", "work-init", "work-replace", ...scenarios.map(s => s.stage)] as const) {
 		it.serial(
 			`locates worker work without an attempt ID after SIGKILL at ${stage}`,
 			async () => {
@@ -358,13 +366,18 @@ describe.skipIf(process.platform !== "linux")("hosted artifact group crash recov
 				const scenario = scenarios.find(s => s.stage === stage);
 				const expected = scenario?.counters ?? [0n, 0n, 0n];
 				expect(await counters(hosted)).toEqual(expected);
-				expect(fs.existsSync(hostedTicketPath(hosted.host, generation, attemptId))).toBe(stage !== "work-replace");
+				expect(fs.existsSync(hostedTicketPath(hosted.host, generation, attemptId))).toBe(
+					stage !== "work-before" && stage !== "work-init" && stage !== "work-replace",
+				);
 				const file = path.join(hosted.host, "artifact-work");
-				const before = await leafEvidence(file);
+				const exists = fs.existsSync(file);
+				expect(exists).toBe(stage !== "work-before");
+				const before = exists ? await leafEvidence(file) : null;
 				const reader = openTarget(hosted, true);
 				try {
 					const result = inspectHostedWriterWork({ ...reader, generation });
-					if (scenario?.checkpoint === "unknown") expect(result).toEqual({ status: "unknown" });
+					if (stage === "work-before" || stage === "work-init") expect(result).toEqual({ status: "unknown" });
+					else if (scenario?.checkpoint === "unknown") expect(result).toEqual({ status: "unknown" });
 					else {
 						expect(result).toMatchObject({
 							status: "located",
@@ -381,8 +394,31 @@ describe.skipIf(process.platform !== "linux")("hosted artifact group crash recov
 				} finally {
 					closeTarget(reader);
 				}
-				expect(await leafEvidence(file)).toEqual(before);
+				expect(exists ? await leafEvidence(file) : null).toEqual(before);
 				expect(await counters(hosted)).toEqual(expected);
+				if (stage === "work-before") {
+					const writable = openTarget(hosted, false);
+					try {
+						const writer = openHostedWorkerPublisher(writable);
+						try {
+							const transaction = writer.publish(attemptId, [{ tool: "bash", bytes: Buffer.from("resumed") }]);
+							expect(transaction).toMatchObject({ start: 0, count: 1 });
+						} finally {
+							writer.close();
+						}
+					} finally {
+						closeTarget(writable);
+					}
+					expect(await counters(hosted)).toEqual([1n, 1n, 1n]);
+				} else if (stage === "work-init" || stage === "work-replace") {
+					const writable = openTarget(hosted, false);
+					try {
+						expect(() => openHostedWorkerPublisher(writable)).toThrow("destination_conflict");
+					} finally {
+						closeTarget(writable);
+					}
+					expect(await counters(hosted)).toEqual(expected);
+				}
 			},
 			15000,
 		);

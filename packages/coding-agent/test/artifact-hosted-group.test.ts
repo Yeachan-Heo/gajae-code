@@ -240,6 +240,66 @@ describe.skipIf(process.platform !== "linux")("hosted artifact attempts", () => 
 		expect(inspectHostedArtifactAttempt(committed)).toEqual({ status: "unknown" });
 	});
 
+	it("refuses a stale publisher after a newer reservation advances the host", async () => {
+		const fixture = await issuedFixture();
+		const writer = openHostedWorkerPublisher(fixture.target);
+		try {
+			const first = writer.publish(crypto.randomUUID(), slots);
+			expect(first).toMatchObject({ start: 0, count: 2 });
+			expect(await reserveHostedArtifactIds(fixture.target, 2)).toBe(2);
+			expect(hostCount(fixture)).toBe(4);
+			expect(counters(fixture)).toEqual([4, 4]);
+			const before = await hostDigest(fixture);
+			expect(() => writer.publish(crypto.randomUUID(), slots)).toThrow("artifact_host_changed");
+			expect(await hostDigest(fixture)).toBe(before);
+			expect(inspectHostedWriterWork({ ...fixture.target, generation: fixture.generation })).toEqual({
+				status: "unknown",
+			});
+		} finally {
+			writer.close();
+		}
+	});
+
+	it("reports worker work unknown after a counter rollback and keeps the rollback fenced", async () => {
+		const fixture = await issuedFixture();
+		const checkpoint = path.join(fixture.dirs.host, "artifact-checkpoint");
+		const pastHost = await Bun.file(checkpoint).bytes();
+		const past = [fixture.local, fixture.witness].map(file => fs.readFileSync(file));
+		const writer = openHostedWorkerPublisher(fixture.target);
+		try {
+			const attempt = crypto.randomUUID();
+			const transaction = writer.publish(attempt, slots);
+			expect(transaction).toMatchObject({ start: 0, count: 2 });
+			const target = { ...fixture.target, generation: fixture.generation, attemptId: attempt };
+			expect(inspectHostedWriterWork({ ...fixture.target, generation: fixture.generation })).toMatchObject({
+				status: "located",
+				attemptId: attempt,
+				start: 0,
+				count: 2,
+				inspection: { status: "committed", transaction },
+			});
+			for (const [index, file] of [fixture.local, fixture.witness].entries())
+				fs.writeFileSync(file, past[index] as Buffer);
+			expect(inspectHostedWriterWork({ ...fixture.target, generation: fixture.generation })).toEqual({
+				status: "unknown",
+			});
+			expect(hostCount(fixture)).toBe(2);
+			expect(counters(fixture)).toEqual([0, 0]);
+			await Bun.write(checkpoint, pastHost);
+			expect(await inspectHostedArtifactSession(fixture.target)).toBe("verified");
+			expect(inspectHostedArtifactAttempt(target)).toEqual({ status: "unknown" });
+			expect(inspectHostedWriterWork({ ...fixture.target, generation: fixture.generation })).toEqual({
+				status: "located",
+				attemptId: attempt,
+				start: 0,
+				count: 2,
+				inspection: { status: "unknown" },
+			});
+		} finally {
+			writer.close();
+		}
+	});
+
 	it.serial("does not follow an intervening exchange after publishing the ticket", async () => {
 		const fixture = await issuedFixture();
 		const target = attemptTarget(fixture);

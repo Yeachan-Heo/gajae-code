@@ -40,9 +40,13 @@ function openTarget(issue: WriterIssue, access: "read-only" | "read-write"): Hos
 }
 let closePublisher: (() => void) | undefined;
 function release() {
-	closePublisher?.();
+	const close = closePublisher;
 	closePublisher = undefined;
-	for (const store of stores.splice(0).reverse()) store.close();
+	try {
+		close?.();
+	} finally {
+		for (const store of stores.splice(0).reverse()) store.close();
+	}
 }
 
 async function issueWriter(issue: WriterIssue) {
