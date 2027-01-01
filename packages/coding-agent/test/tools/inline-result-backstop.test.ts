@@ -634,7 +634,7 @@ describe("inline-result backstop (Finding 12)", () => {
 
 	test("non-settling clamp loop finalizes metadata and notice for the emitted body", async () => {
 		const saved: Array<{ content: string; toolType: string }> = [];
-		const capBytes = 10_242;
+		const capBytes = 10_286;
 		const body = "x".repeat(12_000);
 		const tool = wrapToolWithMetaNotice(
 			makeTool("mytool", {
@@ -676,6 +676,7 @@ describe("inline-result backstop (Finding 12)", () => {
 		expect(truncation?.outputLines).toBe(emittedBody.length === 0 ? 0 : emittedBody.split("\n").length);
 		expect(truncation?.outputBytes).toBeLessThanOrEqual(truncation?.totalBytes ?? 0);
 		expect(formatOutputNotice(meta)).toContain("rendered output after truncation");
+		expect(formatOutputNotice(meta)).not.toContain("10.0KB");
 	});
 
 	test("fractional backstop caps floor UTF-8 budgets for non-ASCII artifact excerpts", async () => {
