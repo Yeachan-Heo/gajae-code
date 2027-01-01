@@ -224,6 +224,8 @@ import {
 } from "./provider-send-freshness";
 import { createSessionWorkLease, type SessionWorkLease, type SessionWorkLeaseHandle } from "./session-work-lease";
 import {
+	activeOutputRedactionFailed,
+	activeOutputSecretSnapshot,
 	awaitBoundedArtifactOperation,
 	boundArtifactSaveDiagnostic,
 	DEFAULT_ARTIFACT_MAX_BYTES,
@@ -446,6 +448,7 @@ import { MAX_EDIT_FILE_BYTES } from "../edit/read-file";
 import { disposeKernelSessionsByOwnerIfLoaded, disposeVmContextsByOwnerIfLoaded } from "../eval/owner-cleanup";
 import type { PythonResult } from "../eval/py/executor";
 import { type BashArtifactSaveResult, type BashResult, executeBash as executeBashCommand } from "../exec/bash-executor";
+import { createMaskedStreamBatcher } from "../exec/masked-stream-batcher";
 import type { TtsrInjectionRecord, TtsrManager, TtsrMatchContext } from "../export/ttsr";
 import type { LoadedCustomCommand } from "../extensibility/custom-commands";
 import type { CustomTool, CustomToolContext } from "../extensibility/custom-tools/types";
@@ -476,6 +479,8 @@ import {
 	type ContextUsage,
 	createCustomToolSettings,
 	type ExtensionTranscriptEntry,
+	type UserBashEventResult,
+	type UserPythonEventResult,
 } from "../extensibility/extensions/types";
 import { ExtensionToolWrapper } from "../extensibility/extensions/wrapper";
 import {
@@ -725,6 +730,7 @@ import {
 	exhaustivePageableTruncationOptions,
 	outputMeta,
 	outputRedactionFor,
+	redactCompletionText,
 	spotlightShapedTruncationMeta,
 	wrapToolWithMetaNotice,
 } from "../tools/output-meta";
@@ -738,7 +744,7 @@ import {
 import { closePendingAsks } from "../tools/pending-asks";
 import { registerResourceGcSession } from "../tools/resource-gc";
 import { getLatestTodoPhasesFromEntries, type TodoItem, type TodoPhase } from "../tools/todo-write";
-import { ToolAbortError, ToolError } from "../tools/tool-errors";
+import { renderError, ToolAbortError, ToolError } from "../tools/tool-errors";
 import { clampTimeout } from "../tools/tool-timeouts";
 import { guardToolForUltragoalAsk } from "../tools/ultragoal-ask-guard";
 import { WorkspaceConfinement } from "../tools/workspace-confine";
@@ -4190,6 +4196,96 @@ function allowedModelChainRegistry(modelRegistry: ModelRegistry, allowedModels: 
 
 type SessionRoleOverrides = Readonly<Record<string, ModelSelectorValue | null>>;
 type RoleWritePath = ModelProfileRoleWriteSettingsPath;
+
+function needsCompletionRedaction(
+	settings: Settings,
+	redaction: { snapshot?: OutboundSecretSnapshot; admissionFailed: boolean },
+): boolean {
+	return (
+		redaction.admissionFailed ||
+		(redaction.snapshot?.entries.length ?? 0) > 0 ||
+		settings.get("secrets.enabled") === true ||
+		activeOutputSecretSnapshot() !== undefined ||
+		activeOutputRedactionFailed()
+	);
+}
+
+async function redactAgentSessionError(
+	error: unknown,
+	settings: Settings,
+	redaction: { snapshot?: OutboundSecretSnapshot; admissionFailed: boolean },
+): Promise<unknown> {
+	const redactText = async (text: string): Promise<string> => {
+		const redacted = await redactCompletionText(settings, text, redaction);
+		return redacted.ok ? redacted.text : redacted.message;
+	};
+	if (error instanceof ToolError) {
+		const rendered = await redactText(renderError(error));
+		if (rendered === error.message) {
+			if (error.stack) error.stack = await redactText(error.stack);
+			return error;
+		}
+		const next = new ToolError(rendered, error.context);
+		if (error.stack) next.stack = await redactText(error.stack);
+		return next;
+	}
+	if (error instanceof ToolAbortError) {
+		const rendered = await redactText(error.message);
+		if (rendered === error.message) {
+			if (error.stack) error.stack = await redactText(error.stack);
+			return error;
+		}
+		const next = new ToolAbortError(rendered);
+		if (error.stack) next.stack = await redactText(error.stack);
+		return next;
+	}
+	if (error instanceof Error) {
+		const rendered = await redactText(error.message);
+		if (rendered !== error.message) error.message = rendered;
+		if (error.stack) error.stack = await redactText(error.stack);
+		return error;
+	}
+	return new Error(await redactText(renderError(error)));
+}
+
+type AgentSessionRedactionContext = {
+	readonly snapshot?: OutboundSecretSnapshot;
+	readonly admissionFailed: boolean;
+};
+
+async function maskExecutionOutput<T extends { output: string; outputBytes: number }>(
+	result: T,
+	settings: Settings,
+	redaction: AgentSessionRedactionContext,
+): Promise<T> {
+	const redacted = await redactCompletionText(settings, result.output, redaction);
+	if (redacted.ok) {
+		return redacted.text === result.output
+			? result
+			: { ...result, output: redacted.text, outputBytes: Buffer.byteLength(redacted.text, "utf-8") };
+	}
+	const {
+		shaping: _shaping,
+		artifactId: _artifactId,
+		artifactTruncatedBytes: _artifactTruncatedBytes,
+		artifactFailureDiagnostic: _artifactFailureDiagnostic,
+		...rest
+	} = result as T & {
+		shaping?: unknown;
+		artifactId?: unknown;
+		artifactTruncatedBytes?: unknown;
+		artifactFailureDiagnostic?: unknown;
+	};
+	return {
+		...rest,
+		...(Object.hasOwn(rest, "displayOutputs") ? { displayOutputs: [] } : {}),
+		output: redacted.message,
+		truncated: false,
+		outputLines: 1,
+		outputBytes: Buffer.byteLength(redacted.message, "utf-8"),
+	} as unknown as T;
+}
+
 export class AgentSession {
 	readonly #inheritedContext: InheritedContextGate | undefined;
 	#inheritedCredentialBoundary: CredentialBoundary | undefined;
@@ -43730,15 +43826,31 @@ export class AgentSession {
 				const retainedBytes = truncateHeadBytes(masked, DEFAULT_ARTIFACT_MAX_BYTES).bytes;
 				return { artifactId, omittedBytes: maskedBytes - retainedBytes };
 			};
+			const admissionRedaction = {
+				snapshot: outputRedaction?.spotlightSecretSnapshot,
+				admissionFailed: secretsLoadFailed,
+			};
 			let result: BashResult | undefined;
 			if (!signal.aborted && ownsSession() && this.#extensionRunner?.hasHandlers("user_bash")) {
-				const hookResult = await this.#extensionRunner.emitUserBash({
-					type: "user_bash",
-					command,
-					excludeFromContext,
-					cwd,
-				});
-				result = hookResult?.result;
+				let hookResult: UserBashEventResult | undefined;
+				try {
+					hookResult = await this.#extensionRunner.emitUserBash({
+						type: "user_bash",
+						command,
+						excludeFromContext,
+						cwd,
+					});
+				} catch (error) {
+					if (needsCompletionRedaction(this.settings, admissionRedaction)) {
+						throw await redactAgentSessionError(error, this.settings, admissionRedaction);
+					}
+					throw error;
+				}
+				if (hookResult?.result !== undefined) {
+					result = needsCompletionRedaction(this.settings, admissionRedaction)
+						? await maskExecutionOutput(hookResult.result, this.settings, admissionRedaction)
+						: hookResult.result;
+				}
 			}
 
 			if (signal.aborted || !ownsSession()) {
@@ -43862,6 +43974,9 @@ export class AgentSession {
 					: await runExecute();
 			}
 
+			if (needsCompletionRedaction(this.settings, admissionRedaction)) {
+				result = await maskExecutionOutput(result, this.settings, admissionRedaction);
+			}
 			if (ownsSession()) {
 				this.recordBashResult(command, result, options);
 				if (result.exitCode === 0 && !result.cancelled) {
@@ -44044,41 +44159,76 @@ export class AgentSession {
 			if (operationSignal?.aborted) throw operationSignal.reason;
 			this.assertEvalExecutionAllowed();
 			if (signal.aborted || !ownsSession()) return cancelledResult();
-			let result: PythonResult | undefined;
-			if (this.#extensionRunner?.hasHandlers("user_python")) {
-				const hookResult = await this.#extensionRunner.emitUserPython({
-					type: "user_python",
-					code,
-					excludeFromContext,
-					cwd,
-				});
-				if (operationSignal?.aborted) throw operationSignal.reason;
-				this.assertEvalExecutionAllowed();
-				if (signal.aborted || !ownsSession()) return cancelledResult();
-				result = hookResult?.result;
-			}
+			const secretsEnabled = settings.get("secrets.enabled") === true;
+			const outputRedaction = secretsEnabled ? await outputRedactionFor(settings) : undefined;
+			const secretsLoadFailed = outputRedaction?.secretsLoadFailed === true;
+			const admissionRedaction = {
+				snapshot: outputRedaction?.spotlightSecretSnapshot,
+				admissionFailed: secretsLoadFailed,
+			};
+			const streamBatcher = onChunk
+				? createMaskedStreamBatcher({
+						settings,
+						redaction: admissionRedaction,
+						emit: chunk => {
+							if (ownsSession()) onChunk(chunk);
+						},
+					})
+				: undefined;
+			try {
+				let result: PythonResult | undefined;
+				if (this.#extensionRunner?.hasHandlers("user_python")) {
+					let hookResult: UserPythonEventResult | undefined;
+					try {
+						hookResult = await this.#extensionRunner.emitUserPython({
+							type: "user_python",
+							code,
+							excludeFromContext,
+							cwd,
+						});
+					} catch (error) {
+						throw await redactAgentSessionError(error, settings, admissionRedaction);
+					}
+					if (operationSignal?.aborted) throw operationSignal.reason;
+					this.assertEvalExecutionAllowed();
+					if (signal.aborted || !ownsSession()) return cancelledResult();
+					result = hookResult?.result;
+				}
 
-			if (!result) {
-				const { executePython: executePythonCommand } = await import("../eval/py/executor");
-				result = await executePythonCommand(code, {
-					cwd,
-					sessionId: kernelSessionId,
-					kernelOwnerId,
-					kernelMode,
-					settings,
-					onChunk: onChunk
-						? chunk => {
-								if (ownsSession()) onChunk(chunk);
-							}
-						: undefined,
-					signal,
-				});
+				if (!result) {
+					const { executePython: executePythonCommand } = await import("../eval/py/executor");
+					result = await executePythonCommand(code, {
+						cwd,
+						sessionId: kernelSessionId,
+						kernelOwnerId,
+						kernelMode,
+						settings,
+						onChunk: streamBatcher
+							? chunk => streamBatcher.push(chunk)
+							: onChunk
+								? chunk => {
+										if (ownsSession()) onChunk(chunk);
+									}
+								: undefined,
+						signal,
+					});
+				}
+				await streamBatcher?.flush();
+				// Keep tracking the backend until it settles, but never publish its
+				// result into a successor session or expose stale completion output.
+				if (!ownsSession()) return cancelledResult();
+				if (needsCompletionRedaction(settings, admissionRedaction)) {
+					result = await maskExecutionOutput(result, settings, admissionRedaction);
+				}
+				this.recordPythonResult(code, result, options);
+				return result;
+			} catch (error) {
+				await streamBatcher?.flush();
+				if (needsCompletionRedaction(settings, admissionRedaction)) {
+					throw await redactAgentSessionError(error, settings, admissionRedaction);
+				}
+				throw error;
 			}
-			// Keep tracking the backend until it settles, but never publish its
-			// result into a successor session or expose stale completion output.
-			if (!ownsSession()) return cancelledResult();
-			this.recordPythonResult(code, result, options);
-			return result;
 		});
 		return await this.trackEvalExecution(execution, abortController);
 	}

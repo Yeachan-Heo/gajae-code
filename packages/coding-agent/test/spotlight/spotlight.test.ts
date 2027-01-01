@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test, vi } from "bun:test";
+import { afterEach, describe, expect, spyOn, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -10,8 +10,11 @@ import type { GrepResult, grep as grepFn } from "@gajae-code/natives";
 import { AsyncJobManager } from "../../src/async";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
+import * as pythonExecutor from "../../src/eval/py/executor";
 import { type BashResult, executeBash, setShellFactoryForTests } from "../../src/exec/bash-executor";
 import { createMaskedStreamBatcher } from "../../src/exec/masked-stream-batcher";
+import { ExtensionRuntime } from "../../src/extensibility/extensions/loader";
+import { ExtensionRunner } from "../../src/extensibility/extensions/runner";
 import { getSettingsForTab } from "../../src/modes/components/settings-defs";
 import * as masterCli from "../../src/sdk/cli/master-cli";
 import { createSdkOperatorControls } from "../../src/sdk/operator-controls";
@@ -3748,6 +3751,263 @@ describe("Spotlight security and route regressions", () => {
 						controls.dispose();
 					}
 				} finally {
+					await session.dispose();
+				}
+			} finally {
+				authStorage.close();
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("AgentSession.executePython and SDK $/$$ masks streaming output, results, and user_python hooks", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-python-admission-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const plain = "python-plain-secret-313131";
+		const multiline = "python-multi-alpha-323232\npython-multi-beta-333333";
+		const regexSecret = "tok_abc12345";
+		const secretsPath = path.join(agentDir, "secrets.yml");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: false\n",
+			);
+			await Bun.write(
+				secretsPath,
+				[
+					`- type: plain\n  content: ${JSON.stringify(plain)}`,
+					`- type: plain\n  content: ${JSON.stringify(multiline)}`,
+					'- type: regex\n  content: "tok_[a-z0-9]{8}"',
+				].join("\n") + "\n",
+			);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			const authStorage = await AuthStorage.create(path.join(root, "testauth.db"));
+			try {
+				const manager = SessionManager.inMemory(project);
+				const modelRegistry = new ModelRegistry(authStorage);
+				const runner = new ExtensionRunner([], new ExtensionRuntime(), project, manager, modelRegistry);
+				const session = new AgentSession({
+					agent: new Agent({ initialState: { systemPrompt: ["Test"], tools: [], messages: [] } }),
+					sessionManager: manager,
+					settings,
+					modelRegistry,
+					extensionRunner: runner,
+				});
+				const restores: Array<() => void> = [];
+				try {
+					const pythonResult = (output: string): pythonExecutor.PythonResult => ({
+						output,
+						exitCode: 0,
+						cancelled: false,
+						truncated: false,
+						totalLines: 1,
+						totalBytes: Buffer.byteLength(output, "utf-8"),
+						outputLines: 1,
+						outputBytes: Buffer.byteLength(output, "utf-8"),
+						displayOutputs: [],
+						stdinRequested: false,
+					});
+					const execute = spyOn(pythonExecutor, "executePython").mockImplementation(async (_code, options) => {
+						for (const piece of [
+							"row ",
+							plain,
+							"\n",
+							multiline.split("\n")[0]!,
+							"\n",
+							multiline.split("\n")[1]!,
+							"\n",
+							regexSecret,
+							"\n",
+						]) {
+							options?.onChunk?.(piece);
+						}
+						return pythonResult(`row ${plain}\n${multiline}\n${regexSecret}\n`);
+					});
+					restores.push(() => execute.mockRestore());
+					const controls = createSdkOperatorControls(session);
+					try {
+						const pollOperator = async (text: string): Promise<string> => {
+							const accepted = controls.execute({ text });
+							const operationId = accepted.operation.operationId;
+							const observed: string[] = [];
+							let terminal = false;
+							const deadline = Date.now() + 8_000;
+							while (Date.now() < deadline) {
+								const snapshot = controls.read({ operationId });
+								for (const delta of snapshot.deltas) observed.push(delta.text);
+								observed.push(snapshot.operation.output);
+								if (snapshot.operation.terminal) {
+									terminal = true;
+									break;
+								}
+								await Bun.sleep(20);
+							}
+							expect(terminal).toBe(true);
+							return observed.join("\n");
+						};
+						for (const prefix of ["$", "$$"] as const) {
+							const observed = await pollOperator(`${prefix} print('secret')`);
+							expect(observed).not.toContain(plain);
+							expect(observed).not.toContain(multiline.split("\n")[0]!);
+							expect(observed).not.toContain(multiline.split("\n")[1]!);
+							expect(observed).not.toContain(regexSecret);
+							expect(observed).toContain("REDACTED");
+						}
+						const pythonMessages = session.agent.state.messages.filter(
+							message => message.role === "pythonExecution",
+						) as Array<{
+							output?: string;
+							excludeFromContext?: boolean;
+						}>;
+						expect(pythonMessages.length).toBe(2);
+						expect(pythonMessages[0]?.excludeFromContext).toBe(false);
+						expect(pythonMessages[1]?.excludeFromContext).toBe(true);
+						for (const message of pythonMessages) {
+							expect(message.output).not.toContain(plain);
+							expect(message.output).not.toContain(multiline.split("\n")[0]!);
+							expect(message.output).not.toContain(regexSecret);
+						}
+
+						await Bun.write(secretsPath, '- type: regex\n  content: "[invalid"\n');
+						const admissionSecret = "python-admission-secret-343434";
+						execute.mockImplementation(async (_code, options) => {
+							options?.onChunk?.(`row ${admissionSecret}\n`);
+							return pythonResult(`row ${admissionSecret}\n`);
+						});
+						const failedObserved = await pollOperator("$ print('admission')");
+						expect(failedObserved).not.toContain(admissionSecret);
+						expect(failedObserved).toContain("withheld");
+						const failedMessages = session.agent.state.messages.filter(
+							message => message.role === "pythonExecution",
+						) as Array<{
+							output?: string;
+						}>;
+						expect(failedMessages.at(-1)?.output).not.toContain(admissionSecret);
+						expect(failedMessages.at(-1)?.output).toContain("withheld");
+
+						await Bun.write(secretsPath, `- type: plain\n  content: ${JSON.stringify(plain)}\n`);
+						const hasHandlers = spyOn(runner, "hasHandlers").mockImplementation(event => event === "user_python");
+						const hook = spyOn(runner, "emitUserPython").mockResolvedValue({
+							result: pythonResult(`hook ${plain}`),
+						});
+						restores.push(
+							() => hasHandlers.mockRestore(),
+							() => hook.mockRestore(),
+						);
+						const hookResult = await session.executePython("print(secret)");
+						expect(hookResult.output).not.toContain(plain);
+						expect(hookResult.output).toContain("REDACTED");
+						hook.mockRejectedValueOnce(new Error(`hook failed ${plain}`));
+						let hookError: unknown;
+						try {
+							await session.executePython("print(secret)");
+						} catch (error) {
+							hookError = error;
+						}
+						expect(hookError).toBeInstanceOf(Error);
+						expect((hookError as Error).message).not.toContain(plain);
+						expect((hookError as Error).message).toContain("REDACTED");
+					} finally {
+						controls.dispose();
+					}
+				} finally {
+					for (const restore of restores.splice(0)) restore();
+					await session.dispose();
+				}
+			} finally {
+				authStorage.close();
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("AgentSession.executeBash masks user_bash hook results and errors", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-user-bash-hook-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const secret = "user-bash-hook-secret-353535";
+		const secretsPath = path.join(agentDir, "secrets.yml");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: false\n",
+			);
+			await Bun.write(secretsPath, `- type: plain\n  content: ${JSON.stringify(secret)}\n`);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			const authStorage = await AuthStorage.create(path.join(root, "testauth.db"));
+			try {
+				const manager = SessionManager.inMemory(project);
+				const modelRegistry = new ModelRegistry(authStorage);
+				const runner = new ExtensionRunner([], new ExtensionRuntime(), project, manager, modelRegistry);
+				const session = new AgentSession({
+					agent: new Agent({ initialState: { systemPrompt: ["Test"], tools: [], messages: [] } }),
+					sessionManager: manager,
+					settings,
+					modelRegistry,
+					extensionRunner: runner,
+				});
+				const hasHandlers = spyOn(runner, "hasHandlers").mockImplementation(event => event === "user_bash");
+				const hook = spyOn(runner, "emitUserBash").mockResolvedValue({
+					result: {
+						output: `hook ${secret}`,
+						exitCode: 0,
+						cancelled: false,
+						truncated: false,
+						totalLines: 1,
+						totalBytes: Buffer.byteLength(`hook ${secret}`, "utf-8"),
+						outputLines: 1,
+						outputBytes: Buffer.byteLength(`hook ${secret}`, "utf-8"),
+					},
+				});
+				try {
+					const result = await session.executeBash("! hook");
+					expect(result.output).not.toContain(secret);
+					expect(result.output).toContain("REDACTED");
+					const bashMessages = session.agent.state.messages.filter(
+						message => message.role === "bashExecution",
+					) as Array<{
+						output?: string;
+					}>;
+					expect(bashMessages[0]?.output).not.toContain(secret);
+					expect(bashMessages[0]?.output).toContain("REDACTED");
+					hook.mockRejectedValueOnce(new Error(`hook failed ${secret}`));
+					let hookError: unknown;
+					try {
+						await session.executeBash("! hook");
+					} catch (error) {
+						hookError = error;
+					}
+					expect(hookError).toBeInstanceOf(Error);
+					expect((hookError as Error).message).not.toContain(secret);
+					expect((hookError as Error).message).toContain("REDACTED");
+					await Bun.write(secretsPath, '- type: regex\n  content: "[invalid"\n');
+					hook.mockResolvedValue({
+						result: {
+							output: `hook ${secret}`,
+							exitCode: 0,
+							cancelled: false,
+							truncated: false,
+							totalLines: 1,
+							totalBytes: Buffer.byteLength(`hook ${secret}`, "utf-8"),
+							outputLines: 1,
+							outputBytes: Buffer.byteLength(`hook ${secret}`, "utf-8"),
+						},
+					});
+					const failed = await session.executeBash("! hook");
+					expect(failed.output).not.toContain(secret);
+					expect(failed.output).toContain("withheld");
+				} finally {
+					hasHandlers.mockRestore();
+					hook.mockRestore();
 					await session.dispose();
 				}
 			} finally {
