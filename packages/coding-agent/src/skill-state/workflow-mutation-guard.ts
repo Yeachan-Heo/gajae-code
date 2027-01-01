@@ -2760,13 +2760,20 @@ function pythonSystemCallArguments(script: string): { starts: number[]; unclassi
 			index++;
 		}
 	}
-	code = code.replace(/\\\r?\n/g, " ");
-	const callableCode = `${code}\n${interpolatedCode}`.replace(/\\\r?\n/g, " ");
+	code = collapsePythonReferenceParens(code.replace(/\\\r?\n/g, " "));
+	const callableCode = collapsePythonReferenceParens(`${code}\n${interpolatedCode}`.replace(/\\\r?\n/g, " "));
 	const subprocessMethods = "run|Popen|call|check_call|check_output|getoutput|getstatusoutput|fork_exec";
 	const osLaunchMethods = "popen|spawn[a-zA-Z_]*|exec[a-zA-Z_]*|posix_spawn[a-zA-Z_]*|forkpty|fork";
 	// asyncio spawns through its own module functions and through event-loop methods;
 	// both start a child outside the runner's process group.
 	const asyncioLaunchMethods = "create_subprocess_exec|create_subprocess_shell|subprocess_exec|subprocess_shell";
+	// A method launch on a still-parenthesized receiver cannot be attributed to a module.
+	if (
+		new RegExp(
+			`\\)\\s*\\.\\s*(?:system|${subprocessMethods}|${osLaunchMethods}|${asyncioLaunchMethods})\\s*\\(`,
+		).test(callableCode)
+	)
+		unclassifiable = true;
 	const subprocessModules = new Set<string>(["subprocess"]);
 	const osModules = new Set<string>(["os", "posix"]);
 	const asyncioModules = new Set<string>(["asyncio"]);
@@ -3228,6 +3235,63 @@ function isEvalBridgeToolCall(script: string, index: number): boolean {
 	return /(?:^|[^\w$.])\(?\s*tool\s*\)?\s*\.\s*$/.test(script.slice(0, index));
 }
 
+const PYTHON_SIMPLE_REFERENCE_RE =
+	/^[A-Za-z_]\w*(?:\s*(?:\.\s*[A-Za-z_]\w*|\[\s*(?:"[A-Za-z_]\w*"|'[A-Za-z_]\w*')\s*\]))*$/;
+
+function pythonClosingParen(code: string, openAt: number): number {
+	let depth = 0;
+	for (let index = openAt; index < code.length; ) {
+		const next = skipNoise(code, index, "py");
+		if (next !== index) {
+			index = next;
+			continue;
+		}
+		const character = code[index];
+		if (character === "(") depth += 1;
+		else if (character === ")") {
+			depth -= 1;
+			if (depth === 0) return index;
+		}
+		index += 1;
+	}
+	return -1;
+}
+
+/**
+ * Remove grouping parentheses around a simple Python module/stream reference
+ * (`(sys)`, `((sp)).Popen`, `(sys.stdout)`), preserving strings/comments. A
+ * non-simple parenthesized expression stays intact so callers fail closed when
+ * they cannot extract a reference or target from it.
+ */
+function collapsePythonReferenceParens(code: string): string {
+	let result = "";
+	for (let index = 0; index < code.length; ) {
+		const next = skipNoise(code, index, "py");
+		if (next !== index) {
+			result += code.slice(index, next);
+			index = next;
+			continue;
+		}
+		if (code[index] === "(") {
+			let before = index - 1;
+			while (before >= 0 && /\s/.test(code[before] ?? "")) before -= 1;
+			const callParen = before >= 0 && /[\w)\]]/.test(code[before] ?? "");
+			const closing = callParen ? -1 : pythonClosingParen(code, index);
+			if (closing > index) {
+				const inner = collapsePythonReferenceParens(code.slice(index + 1, closing)).trim();
+				if (PYTHON_SIMPLE_REFERENCE_RE.test(inner)) {
+					result += inner;
+					index = closing + 1;
+					continue;
+				}
+			}
+		}
+		result += code[index];
+		index += 1;
+	}
+	return result;
+}
+
 interface PythonOutputStreamProvenance {
 	compromised: boolean;
 	redirected: boolean;
@@ -3272,7 +3336,7 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 		code += script[index];
 		index++;
 	}
-	code = code.replace(/\\\r?\n/g, " ");
+	code = collapsePythonReferenceParens(code.replace(/\\\r?\n/g, " "));
 
 	if (
 		/(?:^|[^\w])(?:setattr|delattr|__setattr__|__delattr__)\s*\(/.test(code) ||
@@ -3281,6 +3345,85 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 	) {
 		compromised = true;
 	}
+	if (/\b(?:redirect_stdout|redirect_stderr)\b/.test(code)) redirected = true;
+
+	const parameterListBindsSys = (params: string): boolean => {
+		let depth = 0;
+		let start = 0;
+		const segments: string[] = [];
+		for (let index = 0; index < params.length; index++) {
+			const character = params[index];
+			if (character === "(" || character === "[" || character === "{") depth += 1;
+			else if (character === ")" || character === "]" || character === "}") depth = Math.max(0, depth - 1);
+			else if (character === "," && depth === 0) {
+				segments.push(params.slice(start, index));
+				start = index + 1;
+			}
+		}
+		segments.push(params.slice(start));
+		return segments.some(segment => /^[*\s]*([A-Za-z_]\w*)/.exec(segment.trim())?.[1] === "sys");
+	};
+	let sysShadowed = false;
+	for (const match of code.matchAll(/\bdef\s+[A-Za-z_]\w*\s*\(/g)) {
+		const openAt = (match.index ?? 0) + match[0].length - 1;
+		const closeAt = pythonClosingParen(code, openAt);
+		if (closeAt < 0 || parameterListBindsSys(code.slice(openAt + 1, closeAt))) {
+			sysShadowed = true;
+			break;
+		}
+	}
+	if (!sysShadowed) {
+		for (const match of code.matchAll(/\blambda\b/g)) {
+			const start = (match.index ?? 0) + match[0].length;
+			let depth = 0;
+			let end = -1;
+			for (let index = start; index < code.length; index++) {
+				const character = code[index];
+				if (character === "(" || character === "[" || character === "{") depth += 1;
+				else if (character === ")" || character === "]" || character === "}") {
+					if (depth === 0) break;
+					depth -= 1;
+				} else if (character === ":" && depth === 0) {
+					end = index;
+					break;
+				} else if (character === ";" && depth === 0) break;
+			}
+			if (end >= 0 && parameterListBindsSys(code.slice(start, end))) {
+				sysShadowed = true;
+				break;
+			}
+		}
+	}
+	if (!sysShadowed) {
+		for (const match of code.matchAll(/\bfor\s+([^;\n]*?)\s+in\b/g)) {
+			if (/\bsys\b/.test(match[1] ?? "")) {
+				sysShadowed = true;
+				break;
+			}
+		}
+	}
+	if (!sysShadowed && (/\bas\s+sys\b/.test(code) || /\b(?:def|class)\s+sys\b/.test(code))) sysShadowed = true;
+	if (!sysShadowed) {
+		for (const match of code.matchAll(/\bfrom\s+([A-Za-z_][\w.]*)\s+import\s+(?:\(([^)]*)\)|([^\n;]+))/g)) {
+			if (match[1] === "sys") continue;
+			const names = match[2] ?? match[3] ?? "";
+			for (const item of names.split(",")) {
+				const parsed = /^\s*([A-Za-z_]\w*|\*)(?:\s+as\s+([A-Za-z_]\w*))?\s*$/.exec(item.trim());
+				if (!parsed) continue;
+				if (parsed[1] === "sys" || parsed[1] === "*" || parsed[2] === "sys") {
+					sysShadowed = true;
+					break;
+				}
+			}
+			if (sysShadowed) break;
+		}
+	}
+	if (sysShadowed) compromised = true;
+	if (
+		/(?:^|[;\n])[ \t]*[A-Za-z_]\w*[ \t]*(?::[^=\n;]+?)?[ \t]*=(?![=>])[ \t]*\([^;\n]*\bsys\b/.test(code) ||
+		/\)\s*\.\s*(?:stdout|stderr|write)\b\s*(?:\|\|=|&&=|\?\?=|[+\-*/%&|^@]?=)(?!=|>)/.test(code)
+	)
+		compromised = true;
 
 	const sysAliases = new Set<string>(["sys"]);
 	const streamAliases = new Set<string>();
@@ -5663,7 +5806,7 @@ function pathlibOpenModeWrites(code: string, methodAt: number): boolean | null {
 	return unknownMode ? null : modeWrites(mode);
 }
 
-type PythonFileImportModule = "os" | "shutil" | "pathlib" | "zipfile";
+type PythonFileImportModule = "os" | "shutil" | "pathlib" | "zipfile" | "io";
 
 interface PythonFileImportAliases {
 	direct: Map<string, { module: PythonFileImportModule; name: string }>;
@@ -5684,14 +5827,18 @@ function collectPythonFileImportAliases(code: string): PythonFileImportAliases {
 			index += 1;
 		}
 	}
-	sanitized = sanitized.replace(/\\\r?\n/g, " ");
+	sanitized = collapsePythonReferenceParens(sanitized.replace(/\\\r?\n/g, " "));
 	const direct = new Map<string, { module: PythonFileImportModule; name: string }>();
 	const modules = new Map<string, PythonFileImportModule>();
 	const star = new Set<PythonFileImportModule>();
 	const known = (value: string): PythonFileImportModule | undefined => {
 		// CPython exposes the POSIX filesystem primitives through both `os` and `posix`.
 		const normalized = value === "posix" ? "os" : value;
-		return normalized === "os" || normalized === "shutil" || normalized === "pathlib" || normalized === "zipfile"
+		return normalized === "os" ||
+			normalized === "shutil" ||
+			normalized === "pathlib" ||
+			normalized === "zipfile" ||
+			normalized === "io"
 			? normalized
 			: undefined;
 	};
@@ -5704,7 +5851,7 @@ function collectPythonFileImportAliases(code: string): PythonFileImportAliases {
 		}
 	}
 	for (const statement of sanitized.matchAll(
-		/(?:^|[;\n])\s*from\s+(os|posix|shutil|pathlib|zipfile)\s+import\s+(?:\(([^)]*)\)|([^\n;]+))/g,
+		/(?:^|[;\n])\s*from\s+(os|posix|shutil|pathlib|zipfile|io)\s+import\s+(?:\(([^)]*)\)|([^\n;]+))/g,
 	)) {
 		const module = known(statement[1] ?? "") as PythonFileImportModule;
 		for (const rawItem of (statement[2] ?? statement[3] ?? "").split(",")) {
@@ -5729,14 +5876,29 @@ function collectPythonFileImportAliases(code: string): PythonFileImportAliases {
 			const target = statement[1]!;
 			const sourceRoot = statement[2]!;
 			const sourceAttr = statement[3];
-			const isZipFileReference = sourceAttr
-				? sourceAttr === "ZipFile" &&
+			let reference: { module: PythonFileImportModule; name: string } | undefined;
+			if (sourceAttr) {
+				if (
+					sourceAttr === "ZipFile" &&
 					(sourceRoot === "zipfile" || modules.get(sourceRoot) === "zipfile" || star.has("zipfile"))
-				: sourceRoot === "ZipFile" ||
-					(direct.get(sourceRoot)?.module === "zipfile" && direct.get(sourceRoot)?.name === "ZipFile");
-			if (!isZipFileReference) continue;
-			if (direct.get(target)?.module === "zipfile" && direct.get(target)?.name === "ZipFile") continue;
-			direct.set(target, { module: "zipfile", name: "ZipFile" });
+				) {
+					reference = { module: "zipfile", name: "ZipFile" };
+				} else if (
+					sourceAttr === "open" &&
+					(sourceRoot === "io" || modules.get(sourceRoot) === "io" || star.has("io"))
+				) {
+					reference = { module: "io", name: "open" };
+				}
+			} else if (sourceRoot === "ZipFile") {
+				reference = { module: "zipfile", name: "ZipFile" };
+			} else if (sourceRoot === "open") {
+				reference = { module: "io", name: "open" };
+			} else {
+				reference = direct.get(sourceRoot);
+			}
+			if (!reference) continue;
+			if (direct.get(target)?.module === reference.module && direct.get(target)?.name === reference.name) continue;
+			direct.set(target, reference);
 			changed = true;
 		}
 	}
@@ -5744,7 +5906,8 @@ function collectPythonFileImportAliases(code: string): PythonFileImportAliases {
 }
 
 /** Calls inside strings or comments are skipped. A non-literal write path fails closed. */
-function scanInterpreterWrites(code: string, language: "py" | "js", targets: ExtractedTargets): void {
+function scanInterpreterWrites(inputCode: string, language: "py" | "js", targets: ExtractedTargets): void {
+	const code = language === "py" ? collapsePythonReferenceParens(inputCode) : inputCode;
 	if (language === "py" && pythonOutputStreamProvenance(code).compromised) {
 		targets.explicitMutation = true;
 		targets.unknown = true;
@@ -5826,7 +5989,13 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 		const importedModule = language === "py" ? pythonAliases?.modules.get(name) : undefined;
 		const effectiveName = importedDirect?.name ?? name;
 		const helper = (effectiveName === "write" || effectiveName === "append") && dotted === "";
-		const open = (name === "open" && language === "py") || (name === "openSync" && language === "js");
+		const openCall =
+			language === "py"
+				? (name === "open" && dotted === "") ||
+					(dotted === "" && importedDirect?.module === "io" && importedDirect.name === "open") ||
+					(dotted === "open" &&
+						(name === "io" || importedModule === "io" || (pythonAliases?.star.has("io") ?? false)))
+				: name === "openSync";
 		const pathCtor =
 			(dotted === "" &&
 				(name === "Path" || (importedDirect?.module === "pathlib" && importedDirect.name === "Path"))) ||
@@ -5837,7 +6006,12 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 				(name === "ZipFile" || (importedDirect?.module === "zipfile" && importedDirect.name === "ZipFile"))) ||
 				(dotted === "ZipFile" &&
 					(name === "zipfile" || importedModule === "zipfile" || (pythonAliases?.star.has("zipfile") ?? false))));
-		const moduleName = importedModule ?? (name === "os" || name === "shutil" ? (name as "os" | "shutil") : undefined);
+		const moduleName =
+			importedModule === "os" || importedModule === "shutil"
+				? importedModule
+				: name === "os" || name === "shutil"
+					? (name as "os" | "shutil")
+					: undefined;
 		const starMutator =
 			dotted === "" &&
 			((pythonAliases?.star.has("os") ?? false) || (pythonAliases?.star.has("shutil") ?? false)) &&
@@ -5851,7 +6025,7 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 				starMutator);
 		const jsCall =
 			language === "js" && ((JS_FS_MUTATORS.has(name) && dotted === "") || (name === "Bun" && dotted === "write"));
-		if (!paren || (!helper && !(open && dotted === "") && !pathCtor && !zipFileCtor && !osCall && !jsCall)) {
+		if (!paren || (!helper && !openCall && !pathCtor && !zipFileCtor && !osCall && !jsCall)) {
 			index += name.length;
 			continue;
 		}
@@ -5903,7 +6077,7 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 			index = Math.max(argAt, index + 1);
 			continue;
 		}
-		if ((open && dotted === "") || zipFileCtor) {
+		if (openCall || zipFileCtor) {
 			literalWrite(targets, first.raw, openModeWrites(code, first));
 			index = Math.max(first.end, index + 1);
 			continue;

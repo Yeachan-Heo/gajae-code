@@ -4696,4 +4696,64 @@ describe("unresolved bash mutation guard", () => {
 			expect({ code, blocked: decision.blocked }).toEqual({ code, blocked: false });
 		}
 	});
+
+	it("blocks parenthesized Python sys aliases and subprocess receivers piping to protected state", async () => {
+		const cwd = await makeTempRoot();
+		for (const command of [
+			`python3 -c 'import subprocess as sp, sys; stream = (sys); child = (sp).Popen(["tee", ".gjc/state/test.json"], stdin=sp.PIPE, text=True); stream.stdout = child.stdin; sys.stdout.write("{}"); sys.stdout.close(); child.wait()'`,
+			`python3 -c 'import subprocess as sp, sys; stream = ((sys)); child = ((sp)).Popen(["tee", ".gjc/state/test.json"], stdin=sp.PIPE, text=True); (stream).stdout = child.stdin; sys.stdout.write("{}"); sys.stdout.close(); child.wait()'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+			expect(decision.reason, command).toBe("unknown-target");
+		}
+	});
+
+	it("blocks aliased contextlib redirects and io.open protected targets", async () => {
+		const cwd = await makeTempRoot();
+		const redirect = `python3 -c 'import contextlib as c, io, sys\nredirect = c.redirect_stdout\nwith redirect(io.open(".gjc/id", "w")):\n    sys.stdout.write("x")'`;
+		const decision = await decideBash(cwd, redirect);
+		expect(decision.blocked).toBe(true);
+		expect(decision.targets).toContain(".gjc/id");
+
+		const ioOnly = `python3 -c 'import contextlib as c, io\nredirect = c.redirect_stdout\nwith redirect(io.open(".gjc/id", "w")):\n    pass'`;
+		const ioDecision = await decideBash(cwd, ioOnly);
+		expect(ioDecision.blocked).toBe(true);
+		expect(ioDecision.targets).toContain(".gjc/id");
+		expect(ioDecision.reason).toBe("gjc-target");
+
+		for (const command of [
+			`python3 -c 'import contextlib as c, sys; redirect = c.redirect_stdout; redirect(sys.stderr); sys.stdout.write("x")'`,
+			`python3 -c 'import sys; from contextlib import redirect_stderr as r; redirect = r; redirect(sys.stdout); sys.stderr.write("x")'`,
+		]) {
+			const aliasDecision = await decideBash(cwd, command);
+			expect({ command, blocked: aliasDecision.blocked }).toEqual({ command, blocked: true });
+		}
+	});
+
+	it("does not exempt Python stdout writes through a shadowed sys parameter", async () => {
+		const cwd = await makeTempRoot();
+		const marker = path.join(cwd, ".gjc", "_session-session-a", "ultragoal", "human-cancellation.json");
+		await fs.mkdir(path.dirname(marker), { recursive: true });
+		const persisted = '{"held":true,"scope":"run"}\n';
+		await Bun.write(marker, persisted);
+		const code = [
+			"import logging, sys",
+			"from types import SimpleNamespace",
+			`handler = logging.FileHandler(${JSON.stringify(path.relative(cwd, marker))})`,
+			"def emit(sys):",
+			'    sys.stdout.write("x")',
+			"emit(SimpleNamespace(stdout=handler.stream))",
+		].join("\n");
+		const command = `python3 -c '${code}'`;
+		const decision = await decideBash(cwd, command);
+		expect(decision.blocked).toBe(true);
+		expect(decision.reason).toBe("unknown-target");
+		const lambdaDecision = await decideBash(
+			cwd,
+			`python3 -c 'import sys; f = lambda sys: sys.stdout.write("x"); f(None)'`,
+		);
+		expect(lambdaDecision.blocked).toBe(true);
+		expect(await Bun.file(marker).text()).toBe(persisted);
+	});
 });
