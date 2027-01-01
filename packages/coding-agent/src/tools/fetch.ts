@@ -222,6 +222,15 @@ export function parseReadUrlTarget(readPath: string): ParsedReadUrlTarget | null
 	return { path: urlPath, raw };
 }
 
+function isParsableReadableUrl(value: string): boolean {
+	try {
+		new URL(normalizeUrl(value));
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 function urlAuthorityEndIndex(readPath: string): number | null {
 	const schemeMatch = /^https?:\/\//i.exec(readPath);
 	let authorityStart: number;
@@ -233,9 +242,11 @@ function urlAuthorityEndIndex(readPath: string): number | null {
 		return null;
 	}
 
+	// HTTP(S) URL parsing (including scheme-less www. targets, normalized to https)
+	// treats a backslash as a path separator too.
 	for (let index = authorityStart; index < readPath.length; index++) {
 		const char = readPath[index];
-		if (char === "/" || char === "?" || char === "#") {
+		if (char === "/" || char === "\\" || char === "?" || char === "#") {
 			return index;
 		}
 	}
@@ -251,8 +262,16 @@ function tryExtractEmbeddedUrlSelector(readPath: string): { path: string; sel?: 
 	// Colons in userinfo (`user:pass@host`) and host:port (`host:8080`, `[::1]:8080`)
 	// belong to the authority. Treating them as selectors drops the port from the fetch URL.
 	const authorityEnd = urlAuthorityEndIndex(readPath);
-	if (authorityEnd === null || lastColonIndex < authorityEnd) {
+	if (authorityEnd === null) {
 		return null;
+	}
+	if (lastColonIndex < authorityEnd) {
+		// With no path/query/fragment delimiter, a trailing selector can still follow a
+		// complete authority (`host:raw`, `host:8080:10-20`). A valid URL means the final
+		// colon is an actual numeric port, not a selector.
+		if (authorityEnd < readPath.length || isParsableReadableUrl(readPath)) {
+			return null;
+		}
 	}
 
 	const candidateSelector = readPath.slice(lastColonIndex + 1);
@@ -266,12 +285,10 @@ function tryExtractEmbeddedUrlSelector(readPath: string): { path: string; sel?: 
 		return null;
 	}
 
-	try {
-		new URL(basePath.startsWith("http://") || basePath.startsWith("https://") ? basePath : `https://${basePath}`);
-		return { path: basePath, sel: candidateSelector };
-	} catch {
+	if (!isParsableReadableUrl(basePath)) {
 		return null;
 	}
+	return { path: basePath, sel: candidateSelector };
 }
 
 /**

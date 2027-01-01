@@ -176,6 +176,135 @@ describe("read tool URL selector shorthands", () => {
 		});
 	});
 
+	it("extracts selectors that cannot belong to a valid numeric authority without a trailing slash", () => {
+		expect(parseReadUrlTarget("https://example.com:raw")).toEqual({
+			path: "https://example.com",
+			raw: true,
+		});
+		expect(parseReadUrlTarget("https://example.com:10-20")).toEqual({
+			path: "https://example.com",
+			raw: false,
+			offset: 10,
+			limit: 11,
+		});
+		expect(parseReadUrlTarget("https://example.com:10+5")).toEqual({
+			path: "https://example.com",
+			raw: false,
+			offset: 10,
+			limit: 5,
+		});
+		expect(parseReadUrlTarget("https://example.com:8080:10-20")).toEqual({
+			path: "https://example.com:8080",
+			raw: false,
+			offset: 10,
+			limit: 11,
+		});
+		expect(parseReadUrlTarget("https://example.com:8080:raw")).toEqual({
+			path: "https://example.com:8080",
+			raw: true,
+		});
+		expect(parseReadUrlTarget("https://example.com:8080:10")).toEqual({
+			path: "https://example.com:8080",
+			raw: false,
+			offset: 10,
+		});
+		expect(parseReadUrlTarget("https://[::1]:8080:10-20")).toEqual({
+			path: "https://[::1]:8080",
+			raw: false,
+			offset: 10,
+			limit: 11,
+		});
+		expect(parseReadUrlTarget("www.example.com:raw")).toEqual({
+			path: "www.example.com",
+			raw: true,
+		});
+		expect(parseReadUrlTarget("www.example.com:8080:10-20")).toEqual({
+			path: "www.example.com:8080",
+			raw: false,
+			offset: 10,
+			limit: 11,
+		});
+		// Ambiguous single numeric suffixes remain the port when valid; invalid ports are selectors.
+		expect(parseReadUrlTarget("https://example.com:10")).toEqual({
+			path: "https://example.com:10",
+			raw: false,
+		});
+		expect(parseReadUrlTarget("https://example.com:99999")).toEqual({
+			path: "https://example.com",
+			raw: false,
+			offset: 99999,
+		});
+	});
+
+	it("extracts selectors after HTTP(S) backslash paths", () => {
+		expect(parseReadUrlTarget("https://example.com\\docs:10")).toEqual({
+			path: "https://example.com\\docs",
+			raw: false,
+			offset: 10,
+		});
+		expect(parseReadUrlTarget("https://example.com:8080\\docs:raw")).toEqual({
+			path: "https://example.com:8080\\docs",
+			raw: true,
+		});
+		expect(parseReadUrlTarget("www.example.com\\docs:10-20")).toEqual({
+			path: "www.example.com\\docs",
+			raw: false,
+			offset: 10,
+			limit: 11,
+		});
+	});
+
+	it("fetches raw content from a bare host selector without a trailing slash", async () => {
+		const session = createSession();
+		vi.spyOn(urlGuard, "validatePublicHttpUrl").mockImplementation(async rawUrl => {
+			const url = new URL(rawUrl);
+			return { ok: true, url, addresses: ["93.184.216.34"] };
+		});
+		const loadPageSpy = vi.spyOn(scrapers, "loadPage").mockResolvedValue({
+			ok: true,
+			status: 200,
+			contentType: "text/html",
+			finalUrl: "https://example.com/",
+			content: "<html><body>Raw bare host</body></html>",
+		});
+
+		const result = await new ReadTool(session).execute("fetch-bare-raw", { path: "https://example.com:raw" });
+		const textBlock = result.content.find(content => content.type === "text");
+
+		expect(loadPageSpy).toHaveBeenCalledWith("https://example.com/", expect.anything());
+		expect(result.details?.method).toBe("raw");
+		expect(textBlock?.type).toBe("text");
+		expect(textBlock?.text).toContain("Raw bare host");
+	});
+
+	it("extracts a line selector after a HTTP(S) backslash path", async () => {
+		const session = createSession();
+		vi.spyOn(urlGuard, "validatePublicHttpUrl").mockImplementation(async rawUrl => {
+			const url = new URL(rawUrl);
+			return { ok: true, url, addresses: ["93.184.216.34"] };
+		});
+		const pageUrl = "https://example.com/docs";
+		const loadPageSpy = vi.spyOn(scrapers, "loadPage").mockImplementation(async requestedUrl => {
+			if (requestedUrl !== pageUrl) throw new Error(`Unexpected URL: ${requestedUrl}`);
+			return {
+				ok: true,
+				status: 200,
+				contentType: "text/plain",
+				finalUrl: pageUrl,
+				content: "Line 1\nLine 2\nLine 3",
+			};
+		});
+
+		const result = await new ReadTool(session).execute("fetch-backslash-range", {
+			path: "https://example.com\\docs:8-9",
+		});
+		const text = result.content.find(content => content.type === "text")?.text;
+
+		expect(loadPageSpy).toHaveBeenCalledWith(pageUrl, expect.anything());
+		expect(text).toContain("Line 2");
+		expect(text).toContain("Line 3");
+	});
+
 	it("fetches the port-bearing URL and applies a line range after the port", async () => {
 		const session = createSession();
 		vi.spyOn(urlGuard, "validatePublicHttpUrl").mockImplementation(async rawUrl => {

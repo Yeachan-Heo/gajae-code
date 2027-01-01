@@ -228,7 +228,7 @@ For supported [Astra audio inputs](../models.md#local-audio-with-gpt-63-astra), 
 - Plain URL reads call `executeReadUrl()` in `packages/coding-agent/src/tools/fetch.ts`.
 - `:raw` means raw HTML/body fallback path; plain URL reads prefer rendered/reader-friendly output.
 - `:N`, `:A-B`, `:A+C` do not refetch. They page over cached output from the prior or current URL render.
-- A colon inside the URL authority is the port (or userinfo separator), never a selector: `https://example.com:8080`, `https://[::1]:8080`, `https://user:pass@example.com:80`, and `www.example.com:8080` all fetch their stated host:port with no line offset. Add a trailing slash before a selector on a bare host URL: `https://example.com/:80` reads line 80 of `https://example.com/`.
+- For URL parsing, a colon inside the URL authority is the port (or userinfo separator), never a selector: `https://example.com:8080`, `https://[::1]:8080`, `https://user:pass@example.com:80`, and `www.example.com:8080` all parse with their stated host:port and no line offset. Selector suffixes that cannot belong to a valid authority (such as `:raw`, a line range, or a selector following an existing port) are still extracted; for an ambiguous numeric selector on a bare host URL, add a trailing slash so `https://example.com/:80` reads line 80 of `https://example.com/`. Parsing does not bypass fetch eligibility: `validatePublicHttpUrl()` still rejects URL credentials and private, loopback, link-local, or reserved targets before any request, so the credentialed and IP-literal examples remain blocked even though their host:port is parsed faithfully.
 - URL render pipeline in `renderUrl()`:
   1. normalize scheme (`https://` added for bare `www.`)
   2. try special handlers for known sites unless raw
