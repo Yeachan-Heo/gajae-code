@@ -219,6 +219,53 @@ describe("session-owned model profile state", () => {
 		return created.session;
 	}
 
+	async function saveVendorSplitSession(profileName: string, modelsFileName: string) {
+		const modelsFile = path.join(tempDir.path(), modelsFileName);
+		await Bun.write(
+			modelsFile,
+			`profiles:
+  ${profileName}:
+    required_providers: [openai, anthropic]
+    model_mapping:
+      default: openai/gpt-4o-mini
+      executor: openai/gpt-4o-mini
+      planner: openai/gpt-4o-mini
+`,
+		);
+		const registry = new ModelRegistry(authStorage, modelsFile);
+		const sessionDir = path.join(tempDir.path(), `${profileName}-sessions`);
+		const savedManager = SessionManager.create(tempDir.path(), sessionDir);
+		const profileState = {
+			version: 1 as const,
+			preset: profileName,
+			sessionScoped: true,
+			presetRoles: {
+				defaultSelector: "openai/gpt-4o-mini",
+				modelRoles: {},
+				agentModelOverrides: {
+					executor: "openai/gpt-4o-mini",
+					planner: "openai/gpt-4o-mini",
+				},
+			},
+			roleOverrides: { modelRoles: {}, agentModelOverrides: {} },
+		};
+		savedManager.appendSessionModelProfileState(profileState);
+		savedManager.appendConfiguredModelChain({
+			role: "default",
+			entries: ["openai/gpt-4o-mini"],
+			origin: "profile-activation",
+			identity: profileName,
+			explicitHead: true,
+			sessionModelProfileState: profileState,
+		});
+		await savedManager.ensureOnDisk();
+		await savedManager.flush();
+		const sessionFile = savedManager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected saved vendor-split session file");
+		await savedManager.close();
+		return { registry, sessionFile };
+	}
+
 	async function saveFile(session: AgentSession): Promise<string> {
 		await session.sessionManager.ensureOnDisk();
 		await session.sessionManager.flush();
@@ -3308,6 +3355,68 @@ describe("session-owned model profile state", () => {
 			expect(resumed.configWarnings.some(warning => warning.includes("changed"))).toBe(true);
 			expect(resumed.getActiveToolNames()).toContain("task");
 			expect(resumed.systemPrompt.join("\n")).toContain("Delegate by default for multi-file changes");
+		} finally {
+			await resumed?.dispose();
+			await settings.close();
+		}
+	});
+
+	it("activates eager task delegation after publishing a session-scoped cross-provider role assignment", async () => {
+		authStorage.setRuntimeApiKey("openai", "test-key");
+		const { registry, sessionFile } = await saveVendorSplitSession(
+			"vendor-split-live-edit",
+			"models-vendor-split-live-edit.yml",
+		);
+		const settings = isolatedSettings({ "compaction.enabled": false, "tools.discoveryMode": "all" });
+		let resumed: AgentSession | undefined;
+		try {
+			resumed = await coldResumeWithDiscoveredTools(settings, sessionFile, registry);
+			expect(resumed.getActiveModelProfile()).toBe("vendor-split-live-edit");
+			expect(resumed.getActiveToolNames()).not.toContain("task");
+			expect(resumed.systemPrompt.join("\n")).not.toContain("Delegate by default for multi-file changes");
+			const materialized = await materializeActiveModelProfileAssignments({
+				session: resumed,
+				settings,
+				assignments: new Map([["executor", "anthropic/claude-opus-5-6"]]),
+			});
+			expect(materialized).toBe(true);
+			expect(resumed.getAgentModelOverrides().executor).toBe("anthropic/claude-opus-5-6");
+			expect(resumed.getActiveToolNames()).toContain("task");
+			expect(resumed.systemPrompt.join("\n")).toContain("Delegate by default for multi-file changes");
+		} finally {
+			await resumed?.dispose();
+			await settings.close();
+		}
+	});
+
+	it("keeps delegation dirty when eager sync fails after a session-scoped role assignment", async () => {
+		authStorage.setRuntimeApiKey("openai", "test-key");
+		const { registry, sessionFile } = await saveVendorSplitSession(
+			"vendor-split-sync-failure",
+			"models-vendor-split-sync-failure.yml",
+		);
+		const settings = isolatedSettings({ "compaction.enabled": false, "tools.discoveryMode": "all" });
+		let resumed: AgentSession | undefined;
+		try {
+			resumed = await coldResumeWithDiscoveredTools(settings, sessionFile, registry);
+			const sync = vi
+				.spyOn(resumed, "syncEagerDelegation")
+				.mockRejectedValueOnce(new Error("injected sync failure"));
+			try {
+				const materialized = await materializeActiveModelProfileAssignments({
+					session: resumed,
+					settings,
+					assignments: new Map([["executor", "anthropic/claude-opus-5-6"]]),
+				});
+				expect(materialized).toBe(true);
+			} finally {
+				sync.mockRestore();
+			}
+			expect(resumed.getAgentModelOverrides().executor).toBe("anthropic/claude-opus-5-6");
+			expect(resumed.getActiveToolNames()).not.toContain("task");
+			await expect(resumed.sendUserMessage("probe dirty delegation", { deliverAs: "followUp" })).rejects.toThrow(
+				"Session delegation is not ready",
+			);
 		} finally {
 			await resumed?.dispose();
 			await settings.close();

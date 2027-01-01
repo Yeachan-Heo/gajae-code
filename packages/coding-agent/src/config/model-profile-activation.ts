@@ -445,6 +445,7 @@ export interface MaterializeModelProfileAssignmentsOptions {
 		| "getUserModelSelectionRevision"
 		| "isSessionScopedModelProfileSelection"
 		| "setSessionModelRoleAssignments"
+		| "syncEagerDelegation"
 	>;
 	settings: Pick<
 		Settings,
@@ -1325,7 +1326,19 @@ export async function materializeActiveModelProfileAssignments(
 		const assignments = new Map<GjcModelAssignmentTargetId, ModelSelectorValue | null>();
 		for (const [role, value] of getMaterializedAssignments(options.assignments)) assignments.set(role, value ?? null);
 		for (const role of options.clearRoles ?? []) assignments.set(role, null);
-		return options.session.setSessionModelRoleAssignments?.(assignments) === true;
+		const applied = options.session.setSessionModelRoleAssignments?.(assignments) === true;
+		if (!applied) return false;
+		// Publishing session-owned role overlays bypasses the settings reload that
+		// otherwise recomputes eager delegation, so refresh the live tool policy and
+		// base prompt here. A failed refresh leaves delegation dirty for prompt admission.
+		try {
+			await options.session.syncEagerDelegation?.();
+		} catch (error) {
+			logger.warn("Failed to sync eager delegation after session model-role assignment", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+		return true;
 	}
 	const materializedAssignments = getMaterializedAssignments(options.assignments);
 	const clearRoles = options.clearRoles ?? [];

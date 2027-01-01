@@ -33378,6 +33378,7 @@ export class AgentSession {
 		}
 		if (plan.defaultAssignment) this.#applyOverride("default", "modelRoles", plan.defaultAssignment.stored);
 		for (const override of plan.overrides) this.#applyOverride(override.role, override.targetPath, override.value);
+		if (plan.defaultAssignment || plan.overrides.length > 0) this.#markEagerDelegationDirty();
 		return true;
 	}
 	#isProfileCatalogMissError(error: unknown): boolean {
