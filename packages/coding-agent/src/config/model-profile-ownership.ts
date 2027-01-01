@@ -49,6 +49,7 @@ export const MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY = "$materializationReceip
 // proves the writer saw a generation: the generation itself must be persisted so a
 // later writer cannot preserve the opaque receipt across a default-role write.
 export const MODEL_PROFILE_MATERIALIZATION_RECEIPT_GENERATION_KEY = "$materializationReceiptGeneration";
+export const MODEL_PROFILE_ACTIVATION_RECEIPT_KEY = "$activationReceipt";
 
 export type ModelProfileRoleWriteSettingsPath = "modelRoles" | "task.agentModelOverrides";
 
@@ -166,6 +167,7 @@ export function readDurableModelProfileRoleWrites(value: unknown): Record<string
 	const generations = { ...validated.generations };
 	delete generations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY];
 	delete generations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_GENERATION_KEY];
+	delete generations[MODEL_PROFILE_ACTIVATION_RECEIPT_KEY];
 	// Strip the retired pre-receipt schema marker from older ledgers.
 	delete generations.$receiptSchema;
 	return generations;
@@ -199,6 +201,82 @@ export function readDurableModelProfileMaterializationReceipt(
 	return currentDefaultGeneration === receipt.defaultRoleGeneration ? receipt : undefined;
 }
 
+function readStoredModelProfileActivationReceiptDigest(value: unknown): number | undefined {
+	const digest = validateDurableModelProfileRoleWrites(value)?.generations?.[MODEL_PROFILE_ACTIVATION_RECEIPT_KEY];
+	return typeof digest === "number" && Number.isSafeInteger(digest) && digest >= 0 ? digest : undefined;
+}
+
+export function readDurableModelProfileActivationReceiptDigest(value: unknown): number | undefined {
+	return readStoredModelProfileActivationReceiptDigest(value);
+}
+
+export function createModelProfileActivationReceiptDigest(input: {
+	sessionId: string | undefined;
+	transcriptIdentity: string | undefined;
+	previousChainEntryId: string | undefined;
+	ownershipVersion: number;
+	marker: ModelProfileOwnershipMarker;
+	stateFingerprint: string | undefined;
+}): number | undefined {
+	if (!input.sessionId || input.sessionId.trim() === "") return undefined;
+	if (!input.transcriptIdentity || input.transcriptIdentity.trim() === "") return undefined;
+	if (!Number.isSafeInteger(input.ownershipVersion) || input.ownershipVersion < 0) return undefined;
+	const marker = input.marker.kind === "profile" ? ["profile", input.marker.profile] : [input.marker.kind];
+	const payload = JSON.stringify([
+		"gjc.model-profile.activation-receipt.v1",
+		input.sessionId,
+		input.transcriptIdentity,
+		input.previousChainEntryId ?? null,
+		input.ownershipVersion,
+		marker,
+		input.stateFingerprint ?? null,
+	]);
+	const digest = createHash("sha256").update(payload).digest("hex");
+	return Number.parseInt(digest.slice(0, 13), 16);
+}
+
+/** Attach or replace the durable activation receipt without dropping role-write generations. */
+export function attachModelProfileActivationReceipt(
+	current: Readonly<Record<string, unknown>> | undefined,
+	patches: readonly SettingsAtomicPatch[],
+	digest: number | undefined,
+): readonly SettingsAtomicPatch[] {
+	if (digest === undefined || !Number.isSafeInteger(digest) || digest < 0) return [...patches];
+	const roleWritesIndex = patches.findIndex(
+		patch => patch.path === MODEL_PROFILE_ROLE_WRITES_SETTING_PATH && patch.op === "set",
+	);
+	if (roleWritesIndex !== -1) {
+		return patches.map((patch, index) => {
+			if (index !== roleWritesIndex || patch.op !== "set") return patch;
+			const value = patch.value as DurableModelProfileRoleWrites;
+			return {
+				...patch,
+				value: {
+					schemaVersion: 1,
+					generations: { ...value.generations, [MODEL_PROFILE_ACTIVATION_RECEIPT_KEY]: digest },
+				} satisfies DurableModelProfileRoleWrites,
+			};
+		});
+	}
+	if (!current) return [...patches];
+	const roles = modelProfileRoleWriteRolesForPatches(current, patches);
+	const roleWritePatch = buildDurableModelProfileRoleWritePatch(current, roles);
+	const rawRoleWrites = rawValueAtPath(current, MODEL_PROFILE_ROLE_WRITES_SETTING_PATH);
+	const existingGenerations =
+		roleWritePatch?.op === "set"
+			? validateDurableModelProfileRoleWrites(roleWritePatch.value)?.generations
+			: validateDurableModelProfileRoleWrites(rawRoleWrites)?.generations;
+	const generations = { ...(existingGenerations ?? {}), [MODEL_PROFILE_ACTIVATION_RECEIPT_KEY]: digest };
+	return [
+		...patches,
+		{
+			path: MODEL_PROFILE_ROLE_WRITES_SETTING_PATH,
+			op: "set",
+			value: { schemaVersion: 1, generations } satisfies DurableModelProfileRoleWrites,
+		},
+	];
+}
+
 export function readConfiguredModelChainEntryId(
 	branch: readonly ConfiguredModelChainEntryLike[],
 	role = "default",
@@ -219,6 +297,7 @@ export function buildDurableModelProfileRoleWritePatch(
 ): SettingsAtomicPatch | undefined {
 	const rawRoleWrites = rawValueAtPath(current, MODEL_PROFILE_ROLE_WRITES_SETTING_PATH);
 	const generations = readDurableModelProfileRoleWrites(rawRoleWrites);
+	const activationReceipt = readStoredModelProfileActivationReceiptDigest(rawRoleWrites);
 	const materializationReceipt = readStoredModelProfileMaterializationReceipt(rawRoleWrites);
 	let changed = false;
 	let defaultRoleWritten = false;
@@ -253,6 +332,7 @@ export function buildDurableModelProfileRoleWritePatch(
 		generations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY] = materializationReceipt.digest;
 		generations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_GENERATION_KEY] = materializationReceipt.defaultRoleGeneration;
 	}
+	if (activationReceipt !== undefined) generations[MODEL_PROFILE_ACTIVATION_RECEIPT_KEY] = activationReceipt;
 	return {
 		path: MODEL_PROFILE_ROLE_WRITES_SETTING_PATH,
 		op: "set",
@@ -805,6 +885,10 @@ export async function commitDurableModelProfileOwnershipWithResult(
 	extraPatches: DurableModelProfileOwnershipExtraPatches = [],
 	validateCurrent?: (current?: Readonly<Record<string, unknown>>) => Promise<void> | void,
 	observedOwnership?: DurableModelProfileOwnership,
+	postCommitPatches?: (
+		current: Readonly<Record<string, unknown>>,
+		ownership: DurableModelProfileOwnership,
+	) => readonly SettingsAtomicPatch[],
 ): Promise<DurableModelProfileOwnershipCommit> {
 	const requestedMarker = validateModelProfileOwnershipMarker(marker);
 	if (!requestedMarker) throw new InvalidModelProfileOwnershipError();
@@ -830,12 +914,15 @@ export async function commitDurableModelProfileOwnershipWithResult(
 		}
 		result = nextDurableModelProfileOwnership(actual, requestedMarker);
 		wrote = true;
+		const postPatches = postCommitPatches?.(current, result) ?? [];
+		assertOwnershipExtraPatchPaths(postPatches);
 		return [
 			{ path: "modelProfile.ownership", op: "set", value: result },
 			requestedMarker.kind === "profile"
 				? { path: "modelProfile.default", op: "set", value: requestedMarker.profile }
 				: { path: "modelProfile.default", op: "unset" },
 			...patches,
+			...postPatches,
 		];
 	});
 	return { ownership: result, wrote };

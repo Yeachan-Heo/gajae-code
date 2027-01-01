@@ -12,6 +12,8 @@ const forbiddenPaths = new Set([
 	path.join(srcRoot, "task", "index.ts"),
 ]);
 
+const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".js", ".jsx"]);
+
 async function resolveSourcePath(importerPath: string, specifier: string): Promise<string | undefined> {
 	if (!specifier.startsWith(".")) return undefined;
 	const basePath = path.resolve(path.dirname(importerPath), specifier);
@@ -189,6 +191,9 @@ describe("session descriptions import boundaries", () => {
 				if (specifier.endsWith(".md")) continue;
 				const resolved = await resolveSourcePath(current.sourcePath, specifier);
 				if (!resolved || !isWithinSrc(resolved)) continue;
+				// Data imports such as theme JSON carry no imports of their own, and the
+				// TypeScript scanner cannot parse them.
+				if (!SOURCE_EXTENSIONS.has(path.extname(resolved))) continue;
 				const chain = [...current.chain, resolved];
 				expect(
 					forbiddenPaths.has(resolved),

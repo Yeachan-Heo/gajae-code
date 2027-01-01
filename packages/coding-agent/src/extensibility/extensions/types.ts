@@ -390,14 +390,18 @@ function cloneAndFreeze<T>(value: T): T {
 
 /** Create an extension-safe settings facade without exposing credentials or mutation APIs. */
 export function createExtensionSettings(
-	settings: Pick<Settings, "getModelRole"> & Pick<Settings, "get">,
+	settings: Pick<Settings, "getModelRole"> & {
+		get<P extends SettingPath>(path: P): SettingValue<P> | undefined;
+	},
+	getModelRoleOverride?: (role: string) => ModelSelectorValue | undefined,
 ): ExtensionSettings {
+	const readModelRole = getModelRoleOverride ?? ((role: string) => settings.getModelRole(role));
 	return Object.freeze({
 		get: <P extends SettingPath>(path: P): SettingValue<P> | undefined => {
 			if (!isExtensionSettingReadable(path)) return undefined;
 			return cloneAndFreeze(settings.get(path));
 		},
-		getModelRole: (role: string): ModelSelectorValue | undefined => cloneAndFreeze(settings.getModelRole(role)),
+		getModelRole: (role: string): ModelSelectorValue | undefined => cloneAndFreeze(readModelRole(role)),
 	});
 }
 
@@ -418,15 +422,19 @@ const CUSTOM_TOOL_SETTINGS_BLOCKED_MESSAGE = "Custom tool settings are read-only
  * mutation APIs or unrestricted settings reads at runtime.
  */
 
-export function createCustomToolSettings(settings: Settings | ExtensionSettings): Settings {
+export function createCustomToolSettings(
+	settings: Settings | ExtensionSettings,
+	getModelRoleOverride?: (role: string) => ModelSelectorValue | undefined,
+): Settings {
 	const blockedMethod = (): never => {
 		throw new Error(CUSTOM_TOOL_SETTINGS_BLOCKED_MESSAGE);
 	};
+	const extensionSettings = createExtensionSettings(settings, getModelRoleOverride);
 	if (!("getCwd" in settings)) {
 		return new Proxy(Object.create(null) as Settings, {
 			get(_target, property) {
-				if (property === "get") return settings.get;
-				if (property === "getModelRole") return settings.getModelRole;
+				if (property === "get") return extensionSettings.get;
+				if (property === "getModelRole") return extensionSettings.getModelRole;
 				return blockedMethod;
 			},
 			set: () => blockedMethod(),
@@ -435,7 +443,6 @@ export function createCustomToolSettings(settings: Settings | ExtensionSettings)
 			setPrototypeOf: () => blockedMethod(),
 		});
 	}
-	const extensionSettings = createExtensionSettings(settings);
 
 	return new Proxy(settings, {
 		get(target, property, receiver) {

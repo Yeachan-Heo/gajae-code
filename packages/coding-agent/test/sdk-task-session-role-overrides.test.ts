@@ -124,6 +124,27 @@ test("SDK task dispatch uses isolated selections and clearing reveals shared set
 	}
 });
 
+test("SDK task dispatch expands pi/default through the session-effective default role", async () => {
+	const settings = Settings.isolated({
+		modelRoles: { default: "openai/gpt-4o-mini" },
+		"task.agentModelOverrides": { executor: "pi/default" },
+	});
+	const f = await fixture(settings, ["job"]);
+	try {
+		const effectiveDefault = "anthropic/claude-sonnet-4-5";
+		const effectiveRole = vi
+			.spyOn(f.session, "getEffectiveModelRole")
+			.mockImplementation(role => (role === "default" ? effectiveDefault : settings.getModelRole(role)));
+		const { tool, captured } = await captureTool(f.adapter);
+		await dispatch(tool, f.adapter, "alias");
+		expect(captured[0]?.selector).toEqual([effectiveDefault]);
+		expect(settings.getModelRole("default")).toBe("openai/gpt-4o-mini");
+		expect(effectiveRole).toHaveBeenCalledWith("default");
+	} finally {
+		await f.session.dispose();
+	}
+});
+
 test("in-flight task snapshots selection and profile ownership before the session changes", async () => {
 	const settings = Settings.isolated({
 		"task.agentModelOverrides": { executor: ["openai/inherited", "openai/fallback"] },

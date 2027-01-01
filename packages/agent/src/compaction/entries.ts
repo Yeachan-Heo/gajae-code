@@ -134,6 +134,8 @@ export interface ConfiguredModelChainEntry extends SessionEntryBase {
 	cleared?: boolean;
 	/** Effective thinking level committed alongside a staged model selection. */
 	selectionThinkingLevel?: string | null;
+	/** Session-profile state atomically paired with a profile-activation chain; null clears it. */
+	sessionModelProfileState?: unknown;
 }
 
 export interface CustomCompactionSessionEntries {}

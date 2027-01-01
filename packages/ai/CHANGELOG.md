@@ -2,6 +2,33 @@
 
 ## [Unreleased]
 
+## [0.24.4] - 2027-01-01
+
+### Added
+
+- Add OpenGateway as a `DecisionClient` backend using System One requests on `/v1/decisions` and reusing the existing `opengateway` provider id, default base URL (plus captured `OPENGATEWAY_BASE_URL` routing) and `OPENGATEWAY_API_KEY`/`AuthStorage` resolution.
+- Accept JSON object or array evidence in `DecisionClient` requests, with recursive redaction of every string value and object key before sending, and `--model` plus OpenGateway support in the decision-client live-check script.
+
+- Add an opt-in typed decision-model client in `packages/ai` with OpenAI Decisions (`POST /v1/decisions`) and TypeSafe System One (`POST /v1/systemone`) backends. It returns validated predicate, choice, score or refusal answers in question order, reuses provider credential and base-URL resolution, batches OpenAI requests above 400 questions, and enforces redaction, timeout/abort, response-size limits, redirect refusal and strict response validation without exposing raw response bodies or keys, by [@snowykr](https://github.com/snowykr).
+
+- Gemini models on the official Google Generative AI and Google AI Ultra Interactions routes now send verified local videos inline as base64 instead of only sampled frames. The accepted MIME types and complete-request 20 MB budget follow the official Gemini video-understanding guide; oversized, unsupported-MIME, changed, deleted, or unverified-route videos fall back to sampled frames or a short note. Inline bytes are re-read with source-identity checks and redacted from HTTP request dumps.
+- Model input modality accepts `video` in the generated catalog and model configuration/preset schemas.
+
+### Changed
+
+- Apply per-endpoint question limits: 400 for OpenAI's default endpoint, 64 for OpenGateway, no count limit for TypeSafe, and a conservative 64 for unknown custom endpoints; callers can lower the limit with `maxQuestionsPerRequest`, and HTTP 400 responses are never retried blindly.
+- Fail cross-batch decision calls explicitly with `model_mismatch` when batches report different model names, and strengthen tests for service-specific choice/score criteria, score legends, confidence, usage fields, extra response fields, error envelopes and refusal support.
+
+- Sampled video frames now work for image-capable, tool-calling models (excluding Kiro and Devin ACP), not only GPT-6.3 Astra on Codex. Eligible providers that accept images carry timestamped preview and follow-up `video_read` frames through their regular image path, including tool-result images where supported; providers whose API cannot place images in tool results keep their existing image handling. Kiro's wire messages cannot reliably deliver sampled frames, and Devin ACP runs its own tools so it cannot call the local `video_read` tool.
+- Native OpenAI Responses video references and audio support are unchanged for GPT-6.3 Astra. Other models and proxies use local `video_read` and sampled frames, and models without verified audio support are told that sound was not included.
+
+### Fixed
+
+- An auth-broker client no longer drops an account's access-denied state because of a report from an older broker, which can carry a later time than the provider's answer. The state ends on this client's own successful check, a new login, or a report from an updated broker.
+- Access-denied records kept in memory while their file could not be written are now saved once the file is usable again, instead of being lost on restart.
+
+- A Chat Completions error with the code `invalid_tool_call` now sets that code as `errorCode` on the assistant message, so the session can recognize it.
+
 ## [0.24.3] - 2026-12-30
 
 ### Fixed

@@ -51,6 +51,11 @@ export interface EagerTaskDelegationInput {
 	profile?: ModelProfileDefinition;
 	/** Authoritative merged task role selectors for a live session. */
 	agentModelOverrides?: Readonly<Record<string, ModelSelectorValue>>;
+	/**
+	 * Session-effective default selector when it differs from shared Settings.
+	 * `null` clears an inherited profile default; `undefined` falls back to shared Settings.
+	 */
+	sessionDefaultRole?: ModelSelectorValue | null;
 }
 
 /**
@@ -59,8 +64,13 @@ export interface EagerTaskDelegationInput {
  */
 export function collectEffectiveRoleSelectors(input: EagerTaskDelegationInput): RoleSelectorMap {
 	const mapping: RoleSelectorMap = { ...input.profile?.modelMapping };
-	const defaultRole = input.settings.getModelRole("default");
-	if (defaultRole !== undefined) mapping.default = defaultRole;
+	if (input.sessionDefaultRole !== undefined) {
+		if (input.sessionDefaultRole === null) delete mapping.default;
+		else mapping.default = input.sessionDefaultRole;
+	} else {
+		const defaultRole = input.settings.getModelRole("default");
+		if (defaultRole !== undefined) mapping.default = defaultRole;
+	}
 	const agentModelOverrides = input.agentModelOverrides ?? input.settings.get("task.agentModelOverrides");
 	for (const role of VENDOR_SEPARATION_WORKER_ROLES) {
 		const override = agentModelOverrides[role];
