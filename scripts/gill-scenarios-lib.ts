@@ -33,13 +33,22 @@ export interface GeneratedFileSpec {
 }
 
 export interface ScenarioCheck {
-	kind: "command" | "answerContainsAllGroups" | "answerNotContains" | "fileContains";
+	kind:
+		| "command"
+		| "answerContainsAllGroups"
+		| "answerNotContains"
+		| "answerContainsOrderedRecords"
+		| "fileContains";
 	command?: string;
 	groups?: string[][];
 	values?: string[];
 	caseInsensitive?: boolean;
 	path?: string;
 	text?: string;
+	/** Substring used to select ordered records from `path` (blank selects every non-empty line). */
+	contains?: string;
+	/** Explicit ordered records; when absent, records are selected from `path` by `contains`. */
+	records?: string[];
 }
 
 export interface ScenarioReplay {

@@ -4,7 +4,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { extractSessionRecords } from "./export-gill-records";
 import { analyzeSessionLines } from "./gill-artifact-reopen";
-import { buildMarkdown, proofValidation, gillArmYaml, gillEnabledYaml } from "./gill-live-runner";
+import {
+	answerContainsOrderedRecords,
+	buildMarkdown,
+	proofValidation,
+	gillArmYaml,
+	gillEnabledYaml,
+	plannedSlots,
+} from "./gill-live-runner";
 
 const RUNNER = path.join(import.meta.dir, "gill-live-runner.ts");
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
@@ -383,6 +390,35 @@ describe("Gill live runner fake-server harness", () => {
 		expect(analyzeSessionLines(lines)).toMatchObject({ shaped: 2, reopenedResults: 2, reopenCalls: 2 });
 	});
 
+	test("records ordinary follow-up reads separately from shaped artifact reopens", () => {
+		const shaped = JSON.stringify({
+			type: "message",
+			message: {
+				role: "toolResult",
+				toolName: "search",
+				details: {
+					resolvedPath: "/work/logs/app.log",
+					meta: { gill: { enabled: true, outcome: "shaped", reason: "selected", stage: "shaping" }, shaping: { kind: "gill", artifactId: "art-1" } },
+				},
+			},
+		});
+		const readCall = (id: string, filePath: string) =>
+			JSON.stringify({
+				type: "message",
+				message: {
+					role: "assistant",
+					content: [{ type: "toolCall", id, name: "read", arguments: { path: filePath } }],
+				},
+			});
+		const exported = extractSessionRecords(
+			[shaped, readCall("r1", "/work/logs/app.log"), readCall("r2", "artifact://art-1")],
+			{ session: "split" },
+		);
+		expect(exported.records).toHaveLength(1);
+		expect(exported.records[0]?.followUpReads).toBe(1);
+		expect(exported.records[0]?.artifactReopens).toBe(1);
+	});
+
 	test("exports session cost from assistant usage.cost.total and marks partial cost unavailable", () => {
 		const assistant = (costTotal: unknown) =>
 			JSON.stringify({
@@ -429,6 +465,7 @@ describe("Gill live runner fake-server harness", () => {
 						totalInputTokens: 100,
 						outputTokens: 10,
 						toolCalls: 1,
+						followUpReads: 1,
 						reopenedResults: 0,
 						reopenCalls: 0,
 						wallMs: 5,
@@ -471,6 +508,7 @@ describe("Gill live runner fake-server harness", () => {
 			finalAnswer: "",
 			providerErrors: [],
 			toolGill: [],
+			followUpReads: 0,
 			reopenedResults: 0,
 			reopenCalls: 0,
 		};
@@ -479,6 +517,8 @@ describe("Gill live runner fake-server harness", () => {
 			scorer: "bm25",
 			urlConfigured: false,
 			previewEnabled: true,
+			exactPreviewNoticeEnabled: false,
+			firstRequestPreviewEnabled: false,
 			lossyPreviewEnabled: false,
 			guardsEnabled: true,
 			exhaustiveEnabled: true,
@@ -506,6 +546,101 @@ describe("Gill live runner fake-server harness", () => {
 		expect(arm).toContain("theme: dark\n");
 		expect(arm).toContain("  enabled: true\n  preview:\n    enabled: true\n");
 		expect(arm).toContain("  decision:\n    enabled: false\n    model: tiny\n");
-		expect(arm).toContain("  preview:\n    enabled: true\n    lossy: false\n");
+		expect(arm).toContain("  preview:\n    enabled: true\n    notice: { enabled: false }\n    firstRequest: { enabled: false }\n    lossy: false\n");
+		const noticeArm = gillArmYaml(nested, "on-preview-notice");
+		expect(noticeArm).toContain("    notice: { enabled: true }\n    firstRequest: { enabled: false }\n");
+		const firstRequestArm = gillArmYaml(nested, "on-first-request");
+		expect(firstRequestArm).toContain("    notice: { enabled: false }\n    firstRequest: { enabled: true }\n");
+	});
+
+	test("new preview arms alternate both start orders and proof validates their switches", () => {
+		const scenario = {
+			id: 1,
+			slug: "one",
+			title: "one",
+			startingState: { files: {} },
+			prompts: ["prompt"],
+			checks: [],
+			replay: { toolKind: "bash" as const, output: { kind: "rawText" as const, text: "" }, intent: "", searchTerms: "", knownErrorLines: [] },
+		};
+		const slots = plannedSlots([scenario, scenario, scenario], 2, ["on", "on-preview-notice"]);
+		expect(slots.filter(slot => slot.runIndex === 0 && slot.orderIndex === 0).map(slot => slot.arm)).toEqual([
+			"on",
+			"on-preview-notice",
+			"on",
+		]);
+		expect(slots.filter(slot => slot.runIndex === 1 && slot.orderIndex === 2).map(slot => slot.arm)).toEqual([
+			"on-preview-notice",
+			"on",
+			"on-preview-notice",
+		]);
+		for (const arm of ["on-preview-notice", "on-first-request"] as const) {
+			expect(gillArmYaml("gill:\n  enabled: false\n", arm)).toContain("preview:");
+		}
+		const usage = {
+			uncachedInputTokens: 0,
+			cachedInputTokens: 0,
+			cacheWriteInputTokens: 0,
+			outputTokens: 0,
+			totalTokens: 0,
+		};
+		const baseAnalysis = {
+			lines: [],
+			usage,
+			toolCalls: 0,
+			finalAnswer: "",
+			providerErrors: [],
+			toolGill: [],
+			followUpReads: 0,
+			reopenedResults: 0,
+			reopenCalls: 0,
+		};
+		const state = {
+			enabled: true,
+			scorer: "bm25",
+			urlConfigured: false,
+			previewEnabled: true,
+			exactPreviewNoticeEnabled: true,
+			firstRequestPreviewEnabled: false,
+			lossyPreviewEnabled: false,
+			guardsEnabled: true,
+			exhaustiveEnabled: true,
+			decisionFallbackEnabled: false,
+		};
+		expect(proofValidation({ ...baseAnalysis, gillStates: [state] }, "on-preview-notice")).toEqual({ ok: true });
+		expect(
+			proofValidation({ ...baseAnalysis, gillStates: [{ ...state, exactPreviewNoticeEnabled: false }] }, "on-preview-notice"),
+		).toEqual({ ok: false, reason: "preview-notice-switch-mismatch" });
+		expect(
+			proofValidation(
+				{ ...baseAnalysis, gillStates: [{ ...state, exactPreviewNoticeEnabled: false, firstRequestPreviewEnabled: true }] },
+				"on-first-request",
+			),
+		).toEqual({ ok: true });
+	});
+
+	test("ordered-record check rejects missing duplicates, numeric mismatches, and wrong order", () => {
+		const records = ["50 EVENT_APPLY ordinal=0 status=ok", "50 EVENT_APPLY ordinal=0 status=ok"];
+		expect(answerContainsOrderedRecords("answer\n" + records.join("\n") + "\n", records)).toBe(true);
+		expect(answerContainsOrderedRecords("answer\n" + records[0], records)).toBe(false);
+		expect(
+			answerContainsOrderedRecords("answer\n50 EVENT_APPLY ordinal=1 status=ok\n50 EVENT_APPLY ordinal=0 status=ok", records),
+		).toBe(false);
+		expect(
+			answerContainsOrderedRecords("50 EVENT_APPLY ordinal=0 status=ok\n50 EVENT_APPLY ordinal=1 status=ok", records),
+		).toBe(false);
+		expect(
+			answerContainsOrderedRecords(
+				"50 EVENT_APPLY ordinal=0 status=ok\n85 EVENT_APPLY ordinal=1 status=ok",
+				["50 EVENT_APPLY ordinal=0 status=ok", "85 EVENT_APPLY ordinal=1 status=ok"],
+			),
+		).toBe(true);
+		// Reverse order must fail even when every record is present.
+		expect(
+			answerContainsOrderedRecords(
+				"85 EVENT_APPLY ordinal=1 status=ok\n50 EVENT_APPLY ordinal=0 status=ok",
+				["50 EVENT_APPLY ordinal=0 status=ok", "85 EVENT_APPLY ordinal=1 status=ok"],
+			),
+		).toBe(false);
 	});
 });

@@ -20,7 +20,8 @@ interface ToolCallInfo {
 interface PendingRecord {
 	readonly record: ExportRecord;
 	readonly entryIndex: number;
-	readonly targets: readonly string[];
+	readonly ordinaryTargets: readonly string[];
+	readonly artifactTargets: readonly string[];
 }
 
 export interface ExportRecord {
@@ -34,6 +35,7 @@ export interface ExportRecord {
 	readonly tokensBefore: number | null;
 	readonly tokensAfter: number | null;
 	readonly followUpReads: number;
+	readonly artifactReopens: number;
 	readonly decisionModelRequests: number;
 	readonly mainModelRequests: number;
 	readonly modelRequests: number;
@@ -88,21 +90,41 @@ function pathFromArguments(argsText: string): string | undefined {
 	return match?.[1];
 }
 
-function targetsFor(message: Record<string, unknown>, meta: Record<string, unknown>, argsText: string): string[] {
-	const targets = new Set<string>();
-	const artifacts = [meta.artifactId, isRecord(meta.exhaustive) ? meta.exhaustive.artifactId : undefined];
-	for (const artifact of artifacts) {
-		if (typeof artifact === "string" && artifact.length > 0) targets.add(`artifact://${artifact}`);
-	}
+function targetsFor(
+	message: Record<string, unknown>,
+	meta: Record<string, unknown>,
+	argsText: string,
+): { ordinaryTargets: string[]; artifactTargets: string[] } {
+	const ordinaryTargets = new Set<string>();
+	const artifactTargets = new Set<string>();
 	const details = isRecord(message.details) ? message.details : undefined;
-	if (details) {
-		if (typeof details.resolvedPath === "string") targets.add(details.resolvedPath);
-		const source = details.source;
-		if (isRecord(source) && typeof source.value === "string") targets.add(source.value);
+	const detailsMeta = details && isRecord(details.meta) ? details.meta : undefined;
+	const messageMeta = isRecord(message.meta) ? message.meta : undefined;
+	const shaping = isRecord(detailsMeta?.shaping)
+		? detailsMeta.shaping
+		: isRecord(messageMeta?.shaping)
+			? messageMeta.shaping
+			: undefined;
+	const artifacts = [
+		meta.artifactId,
+		shaping?.artifactId,
+		isRecord(meta.exhaustive) ? meta.exhaustive.artifactId : undefined,
+	];
+	for (const artifact of artifacts) {
+		if (typeof artifact === "string" && artifact.length > 0) artifactTargets.add(`artifact://${artifact}`);
 	}
-	const callPath = pathFromArguments(argsText);
-	if (callPath) targets.add(callPath);
-	return [...targets];
+	const addOrdinary = (target: unknown) => {
+		if (typeof target !== "string" || target.length === 0) return;
+		if (target.startsWith("artifact://")) artifactTargets.add(target);
+		else ordinaryTargets.add(target);
+	};
+	if (details) {
+		addOrdinary(details.resolvedPath);
+		const source = details.source;
+		if (isRecord(source)) addOrdinary(source.value);
+	}
+	addOrdinary(pathFromArguments(argsText));
+	return { ordinaryTargets: [...ordinaryTargets], artifactTargets: [...artifactTargets] };
 }
 
 export function extractSessionRecords(
@@ -198,6 +220,7 @@ export function extractSessionRecords(
 			tokensBefore: finiteOrNull(gill.tokensBefore),
 			tokensAfter: finiteOrNull(gill.tokensAfter),
 			followUpReads: 0,
+			artifactReopens: 0,
 			decisionModelRequests: decisionRequests,
 			mainModelRequests: 0,
 			modelRequests: 0,
@@ -207,7 +230,7 @@ export function extractSessionRecords(
 		pendingRecords.push({
 			record,
 			entryIndex,
-			targets: targetsFor(message, gill, call?.argsText ?? ""),
+			...targetsFor(message, gill, call?.argsText ?? ""),
 		});
 	}
 
@@ -216,15 +239,21 @@ export function extractSessionRecords(
 	const records: ExportRecord[] = [];
 	for (const pending of pendingRecords) {
 		let followUpReads = 0;
+		let artifactReopens = 0;
 		for (const call of readCalls) {
 			if (call.entryIndex <= pending.entryIndex) continue;
-			if (pending.targets.length === 0) continue;
-			if (pending.targets.some(target => call.argsText.includes(target))) followUpReads++;
+			if (pending.artifactTargets.some(target => call.argsText.includes(target))) {
+				artifactReopens++;
+				continue;
+			}
+			if (pending.ordinaryTargets.length === 0) continue;
+			if (pending.ordinaryTargets.some(target => call.argsText.includes(target))) followUpReads++;
 		}
 		decisionModelRequests += pending.record.decisionModelRequests;
 		records.push({
 			...pending.record,
 			followUpReads,
+			artifactReopens,
 			mainModelRequests,
 			modelRequests: mainModelRequests + decisionModelRequests,
 			actualCostUsd: costAvailable ? costTotal : null,

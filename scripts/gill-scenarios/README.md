@@ -6,7 +6,9 @@ These 12 JSON files are the fixed scenarios for issue #9115. Each file records:
   `template`, `overrides`, optional `marks`), and optional generated file trees.
 - `prompts`: the exact user prompt(s), in order.
 - `checks`: scripted pass/fail checks (`command`, `answerContainsAllGroups`,
-  `answerNotContains`, `fileContains`).
+  `answerNotContains`, `answerContainsOrderedRecords`, `fileContains`).
+  Task 10's ordered-record check verifies every matching line in original file
+  order (including numeric prefixes and duplicate records), not just the count.
 - `replay`: the fixed tool output sample and query context used by
   `scripts/gill-replay.ts` (`toolKind`, output, intent, search terms,
   known relevant lines/patterns, and known error lines).
@@ -56,7 +58,7 @@ run; do not put `gill.url` in that config for a built-in BM25 run.
 
 Each run must prove its effective Gill state from its session log:
 print-mode start records a local `gill-state` custom entry (enabled state,
-scorer, URL proof, and the preview/lossy/guards/exhaustive/decision switches),
+scorer, URL proof, and the preview/notice/first-request/lossy/guards/exhaustive/decision switches),
 and tool results record local `details.meta.gill` metadata. Off runs are
 invalid if Gill is active or shaping occurs; ON runs are invalid unless
 Gill is active with the built-in BM25 scorer, no configured
@@ -146,6 +148,8 @@ to their upstream behavior):
 | Setting | Default | Effect |
 | --- | --- | --- |
 | `gill.preview.enabled` | `true` | Exact reversible preview on the first plain bare `.log` read (512 KiB / 10k lines / 120 records; `:raw` and explicit ranges unchanged) |
+| `gill.preview.notice.enabled` | `false` | Append the local exact-preview completeness notice only when the preview plus notice stays shorter than today's output |
+| `gill.preview.firstRequest.enabled` | `false` | Attach a versioned, masked, untrusted exact preview before the first model request for one explicitly named authorized `.log` and read-only diagnostic question; never prefetches unnamed paths |
 | `gill.preview.lossy` | `false` | Experimental lossy high-variation log preview; never used for full, explicit-range or count requests |
 | `gill.guards.enabled` | `true` | Narrowed status guard (process exit and HTTP 4xx/5xx protected; `status=200` rankable). `false` restores the prior blanket status-line guard for ablation; error/failure lines stay protected |
 | `gill.exhaustive.enabled` | `true` | Exhaustive count/list requests bypass shaping and return an exact count plus a complete list or pageable original artifact |
@@ -161,8 +165,10 @@ config or turn it off in `/settings` → **Tools**.
 | Arm profile | Exact settings written under `gill:` |
 | --- | --- |
 | `off` | `enabled: false` (all other gill keys unchanged) |
-| `on` | `enabled: true`, `preview.enabled: true`, `preview.lossy: false`, `guards.enabled: true`, `exhaustive.enabled: true`, `decision.enabled: false` |
+| `on` | `enabled: true`, `preview.enabled: true`, `preview.notice.enabled: false`, `preview.firstRequest.enabled: false`, `preview.lossy: false`, `guards.enabled: true`, `exhaustive.enabled: true`, `decision.enabled: false` |
 | `on-no-preview` | same as `on`, except `preview.enabled: false` |
+| `on-preview-notice` | same as `on`, except `preview.notice.enabled: true` |
+| `on-first-request` | same as `on`, except `preview.firstRequest.enabled: true` |
 | `on-no-guards` | same as `on`, except `guards.enabled: false` |
 | `on-no-exhaustive` | same as `on`, except `exhaustive.enabled: false` |
 | `on-no-features` | same as `on`, except preview, guards and exhaustive are all `false` |
@@ -180,7 +186,8 @@ bun scripts/gill-live-runner.ts \
 ```
 
 The generated Markdown includes an `Arm settings` table with the exact settings
-for every selected arm, every run and per-task medians for every arm. Gate rows
+for every selected arm, every run and per-task medians for every arm, including
+ordinary follow-up reads counted separately from shaped-artifact reopens. Gate rows
 that require the `off` and `on` pair are marked `not measured` when those arms
 are absent. The default remains `--arms off,on` (72 runs in full mode).
 
@@ -188,9 +195,9 @@ are absent. The default remains `--arms off,on` (72 runs in full mode).
 
 Every tool result persists local-only `details.meta.gill` metadata. The
 exporter turns session JSONL files or directories into JSON records containing
-stage, reason, tokens before/after, follow-up reads, model requests (main +
-decision fallback), decision requests, and the session's actual assistant-message
-cost when the provider recorded it:
+stage, reason, tokens before/after, ordinary follow-up reads, shaped-artifact
+reopens, model requests (main + decision fallback), decision requests, and the
+session's actual assistant-message cost when the provider recorded it:
 
 ```sh
 # Export from a dedicated test agent's session directory.
@@ -245,7 +252,8 @@ result file resumable. A token-cap or proof failure is not retried.
 
 `--results <file>` stores runner state and every completed run's pass/fail,
 uncached/cached/cache-write input tokens, total input tokens, output tokens,
-tool calls, full-output reopen counts, wall time, and per-check pass/fail.
+tool calls, ordinary follow-up reads, full-output artifact reopen counts, wall
+time, and per-check pass/fail.
 The state contains no prompts/answers, session ids, secrets, or absolute home
 paths. On completion the runner writes `<results>.md` and prints the same
 paste-ready Markdown comment to stdout:

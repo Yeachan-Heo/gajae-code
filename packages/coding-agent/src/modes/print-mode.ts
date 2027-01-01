@@ -1061,6 +1061,8 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 						scorer: gillConfig.url === undefined ? "bm25" : "http",
 						urlConfigured: gillConfig.url !== undefined,
 						previewEnabled: gillConfig.previewEnabled,
+						exactPreviewNoticeEnabled: gillConfig.exactPreviewNoticeEnabled,
+						firstRequestPreviewEnabled: gillConfig.firstRequestPreviewEnabled,
 						lossyPreviewEnabled: gillConfig.lossyPreviewEnabled,
 						guardsEnabled: gillConfig.guardsEnabled,
 						exhaustiveEnabled: gillConfig.exhaustiveEnabled,

@@ -35,6 +35,8 @@ const GATE_FOOTER = "—\n*[repo owner's gaebal-gajae (clawdbot) 🦞]*";
 interface ArmSettings {
 	readonly enabled: boolean;
 	readonly previewEnabled?: boolean;
+	readonly exactPreviewNoticeEnabled?: boolean;
+	readonly firstRequestPreviewEnabled?: boolean;
 	readonly lossyPreviewEnabled?: boolean;
 	readonly guardsEnabled?: boolean;
 	readonly exhaustiveEnabled?: boolean;
@@ -46,6 +48,8 @@ const ARM_SETTINGS = {
 	on: {
 		enabled: true,
 		previewEnabled: true,
+		exactPreviewNoticeEnabled: false,
+		firstRequestPreviewEnabled: false,
 		lossyPreviewEnabled: false,
 		guardsEnabled: true,
 		exhaustiveEnabled: true,
@@ -54,6 +58,28 @@ const ARM_SETTINGS = {
 	"on-no-preview": {
 		enabled: true,
 		previewEnabled: false,
+		exactPreviewNoticeEnabled: false,
+		firstRequestPreviewEnabled: false,
+		lossyPreviewEnabled: false,
+		guardsEnabled: true,
+		exhaustiveEnabled: true,
+		decisionEnabled: false,
+	},
+	"on-preview-notice": {
+		enabled: true,
+		previewEnabled: true,
+		exactPreviewNoticeEnabled: true,
+		firstRequestPreviewEnabled: false,
+		lossyPreviewEnabled: false,
+		guardsEnabled: true,
+		exhaustiveEnabled: true,
+		decisionEnabled: false,
+	},
+	"on-first-request": {
+		enabled: true,
+		previewEnabled: true,
+		exactPreviewNoticeEnabled: false,
+		firstRequestPreviewEnabled: true,
 		lossyPreviewEnabled: false,
 		guardsEnabled: true,
 		exhaustiveEnabled: true,
@@ -62,6 +88,8 @@ const ARM_SETTINGS = {
 	"on-no-guards": {
 		enabled: true,
 		previewEnabled: true,
+		exactPreviewNoticeEnabled: false,
+		firstRequestPreviewEnabled: false,
 		lossyPreviewEnabled: false,
 		guardsEnabled: false,
 		exhaustiveEnabled: true,
@@ -70,6 +98,8 @@ const ARM_SETTINGS = {
 	"on-no-exhaustive": {
 		enabled: true,
 		previewEnabled: true,
+		exactPreviewNoticeEnabled: false,
+		firstRequestPreviewEnabled: false,
 		lossyPreviewEnabled: false,
 		guardsEnabled: true,
 		exhaustiveEnabled: false,
@@ -78,6 +108,8 @@ const ARM_SETTINGS = {
 	"on-no-features": {
 		enabled: true,
 		previewEnabled: false,
+		exactPreviewNoticeEnabled: false,
+		firstRequestPreviewEnabled: false,
 		lossyPreviewEnabled: false,
 		guardsEnabled: false,
 		exhaustiveEnabled: false,
@@ -86,6 +118,8 @@ const ARM_SETTINGS = {
 	"on-lossy": {
 		enabled: true,
 		previewEnabled: true,
+		exactPreviewNoticeEnabled: false,
+		firstRequestPreviewEnabled: false,
 		lossyPreviewEnabled: true,
 		guardsEnabled: true,
 		exhaustiveEnabled: true,
@@ -94,6 +128,8 @@ const ARM_SETTINGS = {
 	"on-decision": {
 		enabled: true,
 		previewEnabled: true,
+		exactPreviewNoticeEnabled: false,
+		firstRequestPreviewEnabled: false,
 		lossyPreviewEnabled: false,
 		guardsEnabled: true,
 		exhaustiveEnabled: true,
@@ -129,6 +165,7 @@ interface RunMetrics {
 	readonly totalInputTokens: number;
 	readonly outputTokens: number;
 	readonly toolCalls: number;
+	readonly followUpReads: number;
 	readonly reopenedResults: number;
 	readonly reopenCalls: number;
 	readonly wallMs: number;
@@ -184,6 +221,8 @@ interface GillStateEntry {
 	readonly urlConfigured?: boolean;
 	readonly decisionFallbackEnabled?: boolean;
 	readonly previewEnabled?: boolean;
+	readonly exactPreviewNoticeEnabled?: boolean;
+	readonly firstRequestPreviewEnabled?: boolean;
 	readonly lossyPreviewEnabled?: boolean;
 	readonly guardsEnabled?: boolean;
 	readonly exhaustiveEnabled?: boolean;
@@ -215,6 +254,7 @@ interface SessionAnalysis {
 	readonly providerErrors: readonly string[];
 	readonly gillStates: readonly GillStateEntry[];
 	readonly toolGill: readonly ToolGillEvidence[];
+	readonly followUpReads: number;
 	readonly reopenedResults: number;
 	readonly reopenCalls: number;
 }
@@ -747,6 +787,20 @@ export function gillArmYaml(original: string | undefined, arm: Arm): string {
 	let next = setGillLeafYaml(original, ["enabled"], settings.enabled ? "true" : "false");
 	if (settings.enabled) {
 		next = setGillLeafYaml(next, ["preview", "enabled"], settings.previewEnabled ? "true" : "false");
+		if (settings.exactPreviewNoticeEnabled !== undefined) {
+			next = setGillLeafYaml(
+				next,
+				["preview", "notice"],
+				`{ enabled: ${settings.exactPreviewNoticeEnabled ? "true" : "false"} }`,
+			);
+		}
+		if (settings.firstRequestPreviewEnabled !== undefined) {
+			next = setGillLeafYaml(
+				next,
+				["preview", "firstRequest"],
+				`{ enabled: ${settings.firstRequestPreviewEnabled ? "true" : "false"} }`,
+			);
+		}
 		next = setGillLeafYaml(next, ["preview", "lossy"], settings.lossyPreviewEnabled ? "true" : "false");
 		next = setGillLeafYaml(next, ["guards", "enabled"], settings.guardsEnabled ? "true" : "false");
 		next = setGillLeafYaml(next, ["exhaustive", "enabled"], settings.exhaustiveEnabled ? "true" : "false");
@@ -799,6 +853,12 @@ function parseGillState(value: unknown): GillStateEntry | undefined {
 			? { decisionFallbackEnabled: value.decisionFallbackEnabled }
 			: {}),
 		...(typeof value.previewEnabled === "boolean" ? { previewEnabled: value.previewEnabled } : {}),
+		...(typeof value.exactPreviewNoticeEnabled === "boolean"
+			? { exactPreviewNoticeEnabled: value.exactPreviewNoticeEnabled }
+			: {}),
+		...(typeof value.firstRequestPreviewEnabled === "boolean"
+			? { firstRequestPreviewEnabled: value.firstRequestPreviewEnabled }
+			: {}),
 		...(typeof value.lossyPreviewEnabled === "boolean" ? { lossyPreviewEnabled: value.lossyPreviewEnabled } : {}),
 		...(typeof value.guardsEnabled === "boolean" ? { guardsEnabled: value.guardsEnabled } : {}),
 		...(typeof value.exhaustiveEnabled === "boolean" ? { exhaustiveEnabled: value.exhaustiveEnabled } : {}),
@@ -931,6 +991,9 @@ function parseSessionLines(lines: readonly string[]): SessionAnalysis {
 	}
 
 	const analysis = analyzeSessionLines(lines, "<session>");
+	const exported = extractSessionRecords(lines, { session: "<session>" });
+	let followUpReads = 0;
+	for (const record of exported.records) followUpReads += record.followUpReads;
 	return {
 		lines: [...lines],
 		usage,
@@ -939,6 +1002,7 @@ function parseSessionLines(lines: readonly string[]): SessionAnalysis {
 		providerErrors,
 		gillStates,
 		toolGill,
+		followUpReads,
 		reopenedResults: analysis.reopenedResults,
 		reopenCalls: analysis.reopenCalls,
 	};
@@ -1030,6 +1094,12 @@ export function proofValidation(
 			if (state.previewEnabled !== settings.previewEnabled) {
 				return { ok: false, reason: "preview-switch-mismatch" };
 			}
+			if ((state.exactPreviewNoticeEnabled ?? false) !== (settings.exactPreviewNoticeEnabled ?? false)) {
+				return { ok: false, reason: "preview-notice-switch-mismatch" };
+			}
+			if ((state.firstRequestPreviewEnabled ?? false) !== (settings.firstRequestPreviewEnabled ?? false)) {
+				return { ok: false, reason: "first-request-preview-switch-mismatch" };
+			}
 			if (state.lossyPreviewEnabled !== settings.lossyPreviewEnabled) {
 				return { ok: false, reason: "lossy-preview-switch-mismatch" };
 			}
@@ -1086,6 +1156,18 @@ function makeFakeAnswerChecking(
 	});
 }
 
+export function answerContainsOrderedRecords(answer: string, records: readonly string[]): boolean {
+	if (records.length === 0) return false;
+	let cursor = 0;
+	for (const record of records) {
+		if (record.length === 0) return false;
+		const index = answer.indexOf(record, cursor);
+		if (index < 0) return false;
+		cursor = index + record.length;
+	}
+	return true;
+}
+
 async function runCommandCheck(command: string, cwd: string): Promise<boolean> {
 	const child = Bun.spawn(["bash", "-lc", command], {
 		cwd,
@@ -1125,6 +1207,19 @@ async function evaluateChecks(
 		let pass = false;
 		if (check.kind === "answerContainsAllGroups" || check.kind === "answerNotContains") {
 			pass = makeFakeAnswerChecking(check, analysis.finalAnswer, check.kind);
+		} else if (check.kind === "answerContainsOrderedRecords") {
+			let records = check.records ?? [];
+			if (records.length === 0 && check.path) {
+				try {
+					const fileText = await Bun.file(path.join(projectDir, check.path)).text();
+					records = fileText
+						.split(/\r?\n/)
+						.filter(line => line.length > 0 && (check.contains === undefined || line.includes(check.contains)));
+				} catch {
+					records = [];
+				}
+			}
+			pass = answerContainsOrderedRecords(analysis.finalAnswer, records);
 		} else if (check.kind === "fileContains" && check.path && check.text !== undefined) {
 			try {
 				pass = (await Bun.file(path.join(projectDir, check.path)).text()).includes(check.text);
@@ -1273,7 +1368,7 @@ function classifyInvalidRun(args: {
 	return undefined;
 }
 
-function plannedSlots(
+export function plannedSlots(
 	scenarios: readonly Scenario[],
 	runsPerArm: number,
 	arms: readonly Arm[],
@@ -1398,32 +1493,32 @@ export function buildMarkdown(state: ResultsState): string {
 	lines.push(`- Invalid attempts retried: ${state.invalidAttempts.length}`);
 	lines.push("");
 	lines.push("#### Arm settings");
-	lines.push("| Arm | gill.enabled | gill.preview.enabled | gill.preview.lossy | gill.guards.enabled | gill.exhaustive.enabled | gill.decision.enabled |");
-	lines.push("| --- | --- | --- | --- | --- | --- | --- |");
+	lines.push("| Arm | gill.enabled | gill.preview.enabled | gill.preview.notice.enabled | gill.preview.firstRequest.enabled | gill.preview.lossy | gill.guards.enabled | gill.exhaustive.enabled | gill.decision.enabled |");
+	lines.push("| --- | --- | --- | --- | --- | --- | --- | --- | --- |");
 	for (const arm of state.arms) {
 		const settings: ArmSettings = ARM_SETTINGS[arm];
 		const show = (value: boolean | undefined) => (value === undefined ? "unchanged" : value ? "true" : "false");
 		lines.push(
-			`| ${arm} | ${settings.enabled ? "true" : "false"} | ${show(settings.previewEnabled)} | ${show(settings.lossyPreviewEnabled)} | ${show(settings.guardsEnabled)} | ${show(settings.exhaustiveEnabled)} | ${show(settings.decisionEnabled)} |`,
+			`| ${arm} | ${settings.enabled ? "true" : "false"} | ${show(settings.previewEnabled)} | ${show(settings.exactPreviewNoticeEnabled)} | ${show(settings.firstRequestPreviewEnabled)} | ${show(settings.lossyPreviewEnabled)} | ${show(settings.guardsEnabled)} | ${show(settings.exhaustiveEnabled)} | ${show(settings.decisionEnabled)} |`,
 		);
 	}
 	lines.push("");
 	lines.push("#### Every run");
 	lines.push(
-		"| Task | Arm | Run | Pass | Uncached in | Cached read | Cache write | Total in | Output | Tool calls | Reopens (results/calls) | Wall ms |",
+		"| Task | Arm | Run | Pass | Uncached in | Cached read | Cache write | Total in | Output | Tool calls | Follow-up reads | Reopens (results/calls) | Wall ms |",
 	);
-	lines.push("| ---: | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+	lines.push("| ---: | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
 	for (const run of runs) {
 		lines.push(
-			`| ${run.scenarioId} | ${run.arm} | ${run.runIndex + 1} | ${run.passed ? "pass" : "fail"} | ${formatNumber(run.metrics.uncachedInputTokens)} | ${formatNumber(run.metrics.cachedInputTokens)} | ${formatNumber(run.metrics.cacheWriteInputTokens)} | ${formatNumber(run.metrics.totalInputTokens)} | ${formatNumber(run.metrics.outputTokens)} | ${formatNumber(run.metrics.toolCalls)} | ${run.metrics.reopenedResults}/${run.metrics.reopenCalls} | ${formatNumber(run.metrics.wallMs)} |`,
+			`| ${run.scenarioId} | ${run.arm} | ${run.runIndex + 1} | ${run.passed ? "pass" : "fail"} | ${formatNumber(run.metrics.uncachedInputTokens)} | ${formatNumber(run.metrics.cachedInputTokens)} | ${formatNumber(run.metrics.cacheWriteInputTokens)} | ${formatNumber(run.metrics.totalInputTokens)} | ${formatNumber(run.metrics.outputTokens)} | ${formatNumber(run.metrics.toolCalls)} | ${formatNumber(run.metrics.followUpReads)} | ${run.metrics.reopenedResults}/${run.metrics.reopenCalls} | ${formatNumber(run.metrics.wallMs)} |`,
 		);
 	}
 	lines.push("");
 	lines.push("#### Per-task medians");
 	lines.push(
-		"| Task | Arm | Runs (pass) | Median uncached in | Median cached read | Median cache write | Median total in | Median output | Median tool calls | Median reopens (results/calls) | Median wall ms |",
+		"| Task | Arm | Runs (pass) | Median uncached in | Median cached read | Median cache write | Median total in | Median output | Median tool calls | Median follow-up reads | Median reopens (results/calls) | Median wall ms |",
 	);
-	lines.push("| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+	lines.push("| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
 	for (const [taskId, group] of [...byTask.entries()].sort((a, b) => a[0] - b[0])) {
 		for (const arm of state.arms) {
 			const armRuns = runsFor(group, arm);
@@ -1435,7 +1530,7 @@ export function buildMarkdown(state: ResultsState): string {
 				return result === null ? "n/a" : formatNumber(result);
 			};
 			lines.push(
-				`| ${taskId} | ${arm} | ${armRuns.length} (${passed}) | ${value("uncachedInputTokens")} | ${value("cachedInputTokens")} | ${value("cacheWriteInputTokens")} | ${value("totalInputTokens")} | ${value("outputTokens")} | ${value("toolCalls")} | ${reopenResults === null ? "n/a" : formatNumber(reopenResults)}/${reopenCalls === null ? "n/a" : formatNumber(reopenCalls)} | ${value("wallMs")} |`,
+				`| ${taskId} | ${arm} | ${armRuns.length} (${passed}) | ${value("uncachedInputTokens")} | ${value("cachedInputTokens")} | ${value("cacheWriteInputTokens")} | ${value("totalInputTokens")} | ${value("outputTokens")} | ${value("toolCalls")} | ${value("followUpReads")} | ${reopenResults === null ? "n/a" : formatNumber(reopenResults)}/${reopenCalls === null ? "n/a" : formatNumber(reopenCalls)} | ${value("wallMs")} |`,
 			);
 		}
 	}
@@ -1613,6 +1708,7 @@ async function runOneAttempt(args: {
 				analysis.usage.cacheWriteInputTokens,
 			outputTokens: analysis.usage.outputTokens,
 			toolCalls: analysis.toolCalls,
+			followUpReads: analysis.followUpReads,
 			reopenedResults: analysis.reopenedResults,
 			reopenCalls: analysis.reopenCalls,
 			wallMs: raw.wallMs,

@@ -26,6 +26,11 @@
     {
       "kind": "answerContainsAllGroups",
       "groups": [["137"]]
+    },
+    {
+      "kind": "answerContainsOrderedRecords",
+      "path": "data/events.log",
+      "contains": "EVENT_APPLY"
     }
   ],
   "replay": {
