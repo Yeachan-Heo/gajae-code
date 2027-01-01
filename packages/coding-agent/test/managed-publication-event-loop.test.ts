@@ -970,7 +970,9 @@ for (const mode of publicationModes) {
 									receiptIno = fs.statSync(receiptPath, { bigint: true }).ino;
 								});
 							try {
-								await manager.save("blocked body", "task");
+								await expect(manager.save("blocked body", "task")).rejects.toThrow(
+									"managed_replace_cleanup_receipt_invalid",
+								);
 							} finally {
 								publish.mockRestore();
 							}
@@ -983,21 +985,22 @@ for (const mode of publicationModes) {
 							expect(fs.existsSync(claimPath)).toBe(true);
 							expect(fs.statSync(claimPath, { bigint: true }).ino).toEqual(claimIno);
 							expect(fs.statSync(claimPath).size).toBe(0);
-							// A warm store no longer walks the root to discover an unregistered
-							// peer receipt; its own marker lookup completes the publication.
-							expect(await fsp.readFile(path.join(artifactsDir, bodyName), "utf8")).toBe("blocked body");
+							// The warm store discovers the unregistered peer receipt before the next
+							// mutation and fails closed without removing the preserved evidence.
+							expect(fs.existsSync(path.join(artifactsDir, bodyName))).toBe(false);
 							expect(fs.statSync(receiptPath, { bigint: true }).ino).toEqual(receiptIno);
 							expect(await fsp.readFile(receiptPath)).toEqual(malformed.bytes);
 							expect(await fsp.readFile(path.join(artifactsDir, `${seedId}.task.log`), "utf8")).toBe(
 								"warm seed",
 							);
-							const retryId = await manager.save("retry body", "task");
-							expect(fs.readFileSync(path.join(artifactsDir, `${retryId}.task.log`), "utf8")).toBe("retry body");
+							await expect(manager.save("retry body", "task")).rejects.toThrow(
+								"managed_replace_cleanup_receipt_invalid",
+							);
 							const beforeReopen = fs.readdirSync(artifactsDir).sort();
 							expect(beforeReopen).toContain(malformed.name);
 
-							// The malformed peer receipt is found by the next cold open and keeps
-							// every mutation fail-closed without removing the preserved evidence.
+							// The malformed peer receipt keeps both warm and cold stores fail-closed
+							// without removing the preserved evidence.
 							store.close();
 							const reopened = new ManagedSessionDescendantStore(managedDirectoryRoot(dir), artifactsDir);
 							try {

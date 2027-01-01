@@ -963,6 +963,12 @@ function pendingWorkInvalid(): Error {
 	return new Error("managed_replace_cleanup_receipt_invalid");
 }
 
+function baseDirChangeSignature(stat: fs.BigIntStats): string {
+	return `${stat.dev.toString(16)}:${stat.ino.toString(16)}:${stat.mtimeNs.toString()}:${stat.ctimeNs.toString()}`;
+}
+
+const MANAGED_BASE_DIR_BASELINE_MTIME = new Date("2000-01-01T00:00:00.000Z");
+
 function lstatMaybeSync(pathname: string): fs.Stats | undefined {
 	try {
 		return fs.lstatSync(pathname);
@@ -1061,17 +1067,50 @@ function isSafeCleanupReceiptBasename(value: unknown): value is string {
 	);
 }
 
-function validatePendingWorkParentRelative(value: unknown): string {
+function encodePendingWorkParentRelative(components: readonly string[]): string {
+	return components.map(component => encodeURIComponent(component)).join("/");
+}
+
+function decodePendingWorkParentRelative(value: unknown): readonly string[] {
 	if (
 		typeof value !== "string" ||
 		value.length === 0 ||
 		value.length > 1024 ||
-		path.isAbsolute(value) ||
 		value.includes("\\") ||
-		value.split("/").some(part => part === "" || part === "." || part === "..")
+		path.isAbsolute(value)
 	)
 		throw pendingWorkInvalid();
-	return value;
+	const encoded = value.split("/");
+	if (encoded.some(part => part.length === 0)) throw pendingWorkInvalid();
+	const components: string[] = [];
+	for (const part of encoded) {
+		let component: string;
+		try {
+			component = decodeURIComponent(part);
+		} catch {
+			throw pendingWorkInvalid();
+		}
+		if (
+			component.length === 0 ||
+			component === "." ||
+			component === ".." ||
+			component.includes("/") ||
+			component.includes("\0") ||
+			encodeURIComponent(component) !== part
+		)
+			throw pendingWorkInvalid();
+		// Windows reinterprets `\` as a separator and `:` as drive/stream syntax;
+		// a POSIX component carrying either cannot be reconstructed safely there.
+		if (process.platform === "win32" && (component.includes("\\") || component.includes(":")))
+			throw pendingWorkInvalid();
+		components.push(component);
+	}
+	return components;
+}
+
+function validatePendingWorkParentRelative(value: unknown): string {
+	decodePendingWorkParentRelative(value);
+	return value as string;
 }
 
 function validatePendingWorkMarkerNames(names: PendingWorkMarkerNames): PendingWorkMarkerNames {
@@ -1195,7 +1234,9 @@ function registerPendingWorkMarker(input: {
 	const names = validatePendingWorkMarkerNames({
 		...(input.pendingName === undefined ? {} : { pendingName: input.pendingName }),
 		...(input.cleanupName === undefined ? {} : { cleanupName: input.cleanupName }),
-		parentRelative: validatePendingWorkParentRelative(managedRelativePath(input.root, input.parent).join("/")),
+		parentRelative: validatePendingWorkParentRelative(
+			encodePendingWorkParentRelative(managedRelativePath(input.root, input.parent)),
+		),
 	});
 	const receiptKey = pendingWorkReceiptKey(input.receiptIdentity);
 	const markerName = `.marker-${receiptKey}.json`;
@@ -2698,6 +2739,8 @@ export class ManagedSessionDescendantStore {
 	#namespaceCounter = false;
 	#reconcilingReplacementCleanup = false;
 	#replacementCleanupReconciled = false;
+	#mutationRootSignatureTracking = false;
+	#lastBaseDirChangeSignature: string | undefined;
 	#remnantReapInFlight = false;
 	#remnantReapTimer: NodeJS.Timeout | undefined;
 	#knownRemnants = new Map<string, number>();
@@ -3175,7 +3218,10 @@ export class ManagedSessionDescendantStore {
 					platform,
 					managedStorageIdentityResolver(),
 				);
-				if (validation.match === "same") return;
+				if (validation.match === "same") {
+					this.#markBaseDirBaseline(named);
+					return;
+				}
 				if (validation.match !== "volume_renumbered") throw new Error("Managed descendant root binding changed");
 				const previousDev = this.#subtreeRoot.dev;
 				const volumeGuid = validation.identity.volumeGuid ?? this.#subtreeRoot.volumeGuid;
@@ -3190,7 +3236,9 @@ export class ManagedSessionDescendantStore {
 					...(volumeGuid === undefined ? {} : { volumeGuid }),
 				});
 				this.#verifiedSerialRebindings.push({ previousDev, currentDev: validation.identity.dev });
+				this.#markBaseDirBaseline(named);
 			}
+			this.#markBaseDirBaseline(named);
 			return;
 		}
 		const named = fs.lstatSync(this.#baseDir, { bigint: true });
@@ -3215,6 +3263,29 @@ export class ManagedSessionDescendantStore {
 			retained.identity.ino !== canonicalFileId(named.ino).toString()
 		) {
 			throw new Error("Managed descendant root binding changed");
+		}
+		if (this.#mutationRootSignatureTracking) this.#markBaseDirBaseline(named);
+	}
+
+	#markBaseDirBaseline(named: fs.BigIntStats): void {
+		if (!this.#mutationRootSignatureTracking) return;
+		const current = baseDirChangeSignature(named);
+		if (this.#lastBaseDirChangeSignature === current) return;
+		try {
+			fs.utimesSync(this.#baseDir, MANAGED_BASE_DIR_BASELINE_MTIME, MANAGED_BASE_DIR_BASELINE_MTIME);
+			this.#lastBaseDirChangeSignature = baseDirChangeSignature(fs.lstatSync(this.#baseDir, { bigint: true }));
+		} catch {
+			this.#lastBaseDirChangeSignature = current;
+		}
+	}
+
+	#stampBaseDirBaseline(): void {
+		if (this.#access === "read-only") return;
+		try {
+			fs.utimesSync(this.#baseDir, MANAGED_BASE_DIR_BASELINE_MTIME, MANAGED_BASE_DIR_BASELINE_MTIME);
+			this.#lastBaseDirChangeSignature = baseDirChangeSignature(fs.lstatSync(this.#baseDir, { bigint: true }));
+		} catch {
+			this.#lastBaseDirChangeSignature = baseDirChangeSignature(fs.lstatSync(this.#baseDir, { bigint: true }));
 		}
 	}
 
@@ -3977,8 +4048,12 @@ export class ManagedSessionDescendantStore {
 					keep = true;
 					continue;
 				}
-				const parentPath = path.join(markerAuthority.canonicalPath, ...marker.parentRelative.split("/"));
+				let parentPath: string;
 				try {
+					parentPath = path.join(
+						markerAuthority.canonicalPath,
+						...decodePendingWorkParentRelative(marker.parentRelative),
+					);
 					relativeWithinManagedRoot(markerAuthority.canonicalPath, parentPath);
 				} catch {
 					keep = true;
@@ -4237,7 +4312,11 @@ export class ManagedSessionDescendantStore {
 		// it was needed: a scope over the limit failed every mutation forever and
 		// could never reclaim the inert remnants blocking eviction. Reaping is
 		// asynchronous and never fails the triggering mutation.
-		if (reapCandidates.length > 0) this.#scheduleRemnantReap([...reapCandidates, ...pendingSlotNames]);
+		if (reapCandidates.length > 0) {
+			const candidates = [...reapCandidates, ...pendingSlotNames];
+			this.#noteColdDiscoveredRemnantNames(candidates);
+			this.#scheduleRemnantReap(candidates);
+		}
 		if (examined > REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT)
 			throw new Error("managed_replace_cleanup_receipt_limit_exceeded");
 		if (!markerAuthority) {
@@ -4262,6 +4341,7 @@ export class ManagedSessionDescendantStore {
 		this.#replacementCleanupReconciled = true;
 		for (const entry of snapshot.entries) this.#processLoadedPendingWorkMarker(entry);
 		if (snapshot.keyDir) this.#removeEmptyPendingWorkKeyDir(snapshot.keyDir);
+		this.#stampBaseDirBaseline();
 	}
 
 	#reconcileReplacementCleanupReceipts(): void {
@@ -4277,10 +4357,50 @@ export class ManagedSessionDescendantStore {
 				return;
 			}
 			const snapshot = this.#loadPendingWorkMarkers();
+			if (snapshot.entries.length === 0 && this.#baseDirChangedSinceLastReconcile()) {
+				this.#coldMigrateReplacementCleanupReceipts();
+				return;
+			}
 			for (const entry of snapshot.entries) this.#processLoadedPendingWorkMarker(entry);
 			if (snapshot.keyDir) this.#removeEmptyPendingWorkKeyDir(snapshot.keyDir);
 		} finally {
 			this.#reconcilingReplacementCleanup = false;
+		}
+	}
+
+	#baseDirChangedSinceLastReconcile(): boolean {
+		const current = baseDirChangeSignature(fs.lstatSync(this.#baseDir, { bigint: true }));
+		return this.#lastBaseDirChangeSignature === undefined || current !== this.#lastBaseDirChangeSignature;
+	}
+
+	#notePendingWorkUnindexed(): void {
+		this.#replacementCleanupReconciled = false;
+		this.#lastBaseDirChangeSignature = undefined;
+	}
+
+	#reconcileUnindexedReplacementCleanupReceipts(): void {
+		if (this.#reconcilingReplacementCleanup) return;
+		this.#reconcilingReplacementCleanup = true;
+		try {
+			this.#coldMigrateReplacementCleanupReceipts();
+		} finally {
+			this.#reconcilingReplacementCleanup = false;
+		}
+	}
+
+	#recoverAliasedPath(pathname: string): void {
+		if (this.#access === "read-only") return;
+		const named = lstatBigIntMaybeSync(pathname);
+		if (!named?.isFile() || named.isSymbolicLink() || named.nlink <= 1n) return;
+		try {
+			this.#reconcileUnindexedReplacementCleanupReceipts();
+		} catch (error) {
+			logger.warn("Managed unindexed replacement recovery failed", { error: String(error) });
+		}
+		try {
+			reapScrubbedProtocolRemnantsSync(this.#baseDir, SCRUBBED_REMNANT_MIN_AGE_MS);
+		} catch (error) {
+			logger.warn("Managed aliased capture remnant reaping failed", { error: String(error) });
 		}
 	}
 
@@ -4290,9 +4410,14 @@ export class ManagedSessionDescendantStore {
 
 	#beforeMutation(): void {
 		this.#assertWritable();
+		this.#mutationRootSignatureTracking = false;
 		this.#assertBound();
 		this.#reconcileReplacementCleanupReceipts();
 		this.#assertBound();
+		this.#mutationRootSignatureTracking = true;
+		queueMicrotask(() => {
+			this.#mutationRootSignatureTracking = false;
+		});
 	}
 
 	#armRemnantReapTimer(): void {
@@ -4331,6 +4456,22 @@ export class ManagedSessionDescendantStore {
 			if (!this.#knownRemnants.has(name)) this.#knownRemnants.set(name, dueAt);
 		}
 		this.#armRemnantReapTimer();
+	}
+
+	#noteColdDiscoveredRemnantNames(names: readonly string[]): void {
+		if (this.#closed) return;
+		const now = Date.now();
+		let registered = false;
+		for (const name of names) {
+			if (!isRemnantReapCandidateName(name) || name !== path.basename(name)) continue;
+			const named = lstatBigIntMaybeSync(path.join(this.#baseDir, name));
+			if (!named) continue;
+			const dueAt = Math.max(now + 1_000, Number(named.mtimeNs / 1_000_000n) + SCRUBBED_REMNANT_MIN_AGE_MS + 1_000);
+			const previous = this.#knownRemnants.get(name);
+			if (previous === undefined || dueAt < previous) this.#knownRemnants.set(name, dueAt);
+			registered = true;
+		}
+		if (registered) this.#armRemnantReapTimer();
 	}
 
 	#scheduleRemnantReap(names?: readonly string[]): void {
@@ -4514,6 +4655,7 @@ export class ManagedSessionDescendantStore {
 				this.#assertBound();
 			};
 			try {
+				this.#recoverAliasedPath(resolved);
 				const expected = captureManagedFileNoFollow(resolved);
 				replaceManagedFileSync(
 					resolved,
@@ -4526,6 +4668,7 @@ export class ManagedSessionDescendantStore {
 					{
 						pendingWorkRoot: this.#pendingWorkRoot,
 						onRemnantNames: names => this.#noteCreatedRemnantNames(names),
+						onPendingWorkUnindexed: () => this.#notePendingWorkUnindexed(),
 					},
 				);
 			} catch (error) {
@@ -4550,6 +4693,7 @@ export class ManagedSessionDescendantStore {
 		this.#assertBound();
 		const resolved = this.#resolve(relativePath);
 		if (!this.#authority) {
+			this.#recoverAliasedPath(resolved);
 			const current = captureManagedFileIdentityStreamingNoFollow(resolved);
 			if (!sameManagedIdentity(current, expected)) throw new Error("managed_replace_identity_mismatch");
 			if (mode && expected.sha256 !== current.sha256) throw new Error("managed_replace_identity_mismatch");
@@ -4564,6 +4708,7 @@ export class ManagedSessionDescendantStore {
 				{
 					pendingWorkRoot: this.#pendingWorkRoot,
 					onRemnantNames: names => this.#noteCreatedRemnantNames(names),
+					onPendingWorkUnindexed: () => this.#notePendingWorkUnindexed(),
 				},
 			);
 			this.#assertBound();
@@ -4646,6 +4791,7 @@ export class ManagedSessionDescendantStore {
 		const resolved = this.#resolve(relativePath);
 		if (!this.#authority) {
 			if (control === "witnessed-reservation") throw new Error("artifact_namespace_requires_retained_owner");
+			this.#recoverAliasedPath(resolved);
 			const current = control
 				? captureManagedFileNoFollowBounded(resolved, expected.identity.size)
 				: captureManagedFileNoFollow(resolved);
@@ -4662,6 +4808,7 @@ export class ManagedSessionDescendantStore {
 				{
 					pendingWorkRoot: this.#pendingWorkRoot,
 					onRemnantNames: names => this.#noteCreatedRemnantNames(names),
+					onPendingWorkUnindexed: () => this.#notePendingWorkUnindexed(),
 				},
 			);
 			return;
@@ -4691,6 +4838,7 @@ export class ManagedSessionDescendantStore {
 		const resolved = this.#resolve(relativePath);
 		if (!this.#authority) {
 			try {
+				this.#recoverAliasedPath(resolved);
 				const expected = captureManagedFileNoFollow(resolved);
 				replaceManagedFileSync(
 					resolved,
@@ -4703,6 +4851,7 @@ export class ManagedSessionDescendantStore {
 					{
 						pendingWorkRoot: this.#pendingWorkRoot,
 						onRemnantNames: names => this.#noteCreatedRemnantNames(names),
+						onPendingWorkUnindexed: () => this.#notePendingWorkUnindexed(),
 					},
 				);
 			} catch (error) {
@@ -4718,9 +4867,11 @@ export class ManagedSessionDescendantStore {
 
 	captureBoundedAppendExpectation(relativePath: string): ManagedBoundedAppendExpectation | undefined {
 		this.#assertBound();
+		const resolved = this.#resolve(relativePath);
+		if (!this.#authority) this.#recoverAliasedPath(resolved);
 		let identity: ManagedFileSnapshot["identity"];
 		try {
-			identity = captureManagedFileIdentityStreamingNoFollow(this.#resolve(relativePath));
+			identity = captureManagedFileIdentityStreamingNoFollow(resolved);
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
 			throw error;
@@ -4746,7 +4897,9 @@ export class ManagedSessionDescendantStore {
 		this.#assertBound();
 		let appendExpectation = expected;
 		if (!this.#authority) {
-			const current = captureManagedFileIdentityStreamingNoFollow(this.#resolve(relativePath));
+			const resolved = this.#resolve(relativePath);
+			this.#recoverAliasedPath(resolved);
+			const current = captureManagedFileIdentityStreamingNoFollow(resolved);
 			const identityMatches =
 				current.dev.toString() === expected.dev &&
 				current.ino.toString() === expected.ino &&
@@ -4769,6 +4922,7 @@ export class ManagedSessionDescendantStore {
 				mode,
 				this.#pendingWorkRoot,
 				names => this.#noteCreatedRemnantNames(names),
+				() => this.#notePendingWorkUnindexed(),
 			);
 			this.#assertBound();
 			return managedAppendReceiptFromIdentity(appended);
@@ -4888,6 +5042,7 @@ export class ManagedSessionDescendantStore {
 		// fixed 64 KiB buffer into an exact-replacement staging file, append the new
 		// record bytes, and publish through the existing cleanup-receipt protocol.
 		// The transcript-linear disk pass is unavoidable; resident memory is bounded.
+		this.#recoverAliasedPath(resolved);
 		const successor = appendManagedFileStreamingSync(
 			resolved,
 			bytes,
@@ -4897,6 +5052,7 @@ export class ManagedSessionDescendantStore {
 			undefined,
 			this.#pendingWorkRoot,
 			names => this.#noteCreatedRemnantNames(names),
+			() => this.#notePendingWorkUnindexed(),
 		);
 		const receipt = managedAppendReceiptFromIdentity(successor);
 		this.#assertBound();
@@ -5116,6 +5272,7 @@ export class ManagedSessionDescendantStore {
 				canonicalFileId(rootBefore.ino) !== this.#subtreeRoot.ino
 			)
 				throw new Error("Managed descendant root binding changed");
+			this.#recoverAliasedPath(resolved);
 			let fd: number;
 			try {
 				fd = fs.openSync(
@@ -5239,6 +5396,7 @@ export class ManagedSessionDescendantStore {
 			throw new Error("Managed descendant root binding changed");
 		const resolved = this.#resolve(relativePath);
 		const relative = this.#relative(resolved);
+		if (!this.#authority) this.#recoverAliasedPath(resolved);
 		const retained = this.#authority?.stat(relative);
 		if (retained && !retained.ok) {
 			if (retained.code === "not_found")
@@ -5474,6 +5632,7 @@ export class ManagedSessionDescendantStore {
 		if (!this.#authority) {
 			try {
 				this.#assertPathBackedDirectoryChain(resolved);
+				this.#recoverAliasedPath(resolved);
 				const captured = captureManagedFileNoFollow(resolved);
 				this.#assertBound();
 				return captured;
@@ -5689,6 +5848,7 @@ export class ManagedSessionDescendantStore {
 		if (!this.#authority) {
 			try {
 				this.#assertPathBackedDirectoryChain(resolved);
+				this.#recoverAliasedPath(resolved);
 				const captured = captureManagedFileNoFollowBounded(resolved, maxBytes, admitSize);
 				this.#assertBound();
 				return captured;
@@ -5761,6 +5921,8 @@ export class ManagedSessionDescendantStore {
 		this.#beforeMutation();
 		this.#assertBound();
 		if (!this.#authority) {
+			const resolved = this.#resolve(relativePath);
+			this.#recoverAliasedPath(resolved);
 			removePublishedFileExpected(
 				this.#resolve(relativePath),
 				expected.identity,
@@ -5788,6 +5950,7 @@ export class ManagedSessionDescendantStore {
 		this.#beforeMutation();
 		this.#assertBound();
 		const resolved = this.#resolve(relativePath);
+		if (!this.#authority) this.#recoverAliasedPath(resolved);
 		let named: fs.BigIntStats;
 		try {
 			named = fs.lstatSync(resolved, { bigint: true });
@@ -5836,6 +5999,7 @@ export class ManagedSessionDescendantStore {
 		}
 		let snapshot: ManagedFileSnapshot;
 		try {
+			this.#recoverAliasedPath(resolved);
 			snapshot = captureManagedFileNoFollow(resolved);
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
@@ -6965,6 +7129,7 @@ function replaceManagedFileGeneratedSync(
 	control?: "artifact-id-control" | "staged",
 	pendingWorkRoot?: ManagedDirectoryRoot,
 	onRemnantNames?: (names: readonly string[]) => void,
+	onPendingWorkUnindexed?: () => void,
 ): ManagedFileSnapshot["identity"] {
 	const parent = path.dirname(destination);
 	ensureManagedDirectory(parent, root, policy);
@@ -7066,14 +7231,20 @@ function replaceManagedFileGeneratedSync(
 			const receiptPath = replacementReceiptPath(parent, expectedDestination, publishedReceiptIdentity);
 			ManagedSessionStorageTestHooks.afterReplaceStep?.("receipt-pending", destination);
 			if (pendingWorkRoot) {
-				const marker = registerPendingWorkMarker({
-					root: pendingWorkRoot,
-					parent,
-					policy,
-					pendingName: path.basename(receiptStagingPath),
-					cleanupName: path.basename(receiptPath),
-					receiptIdentity: { dev: publishedReceiptIdentity.dev, ino: publishedReceiptIdentity.ino },
-				});
+				let marker: { readonly keyDir: string; readonly markerPath: string };
+				try {
+					marker = registerPendingWorkMarker({
+						root: pendingWorkRoot,
+						parent,
+						policy,
+						pendingName: path.basename(receiptStagingPath),
+						cleanupName: path.basename(receiptPath),
+						receiptIdentity: { dev: publishedReceiptIdentity.dev, ino: publishedReceiptIdentity.ino },
+					});
+				} catch (error) {
+					onPendingWorkUnindexed?.();
+					throw error;
+				}
 				pendingWorkMarker = {
 					keyDir: marker.keyDir,
 					markerPath: marker.markerPath,
@@ -7327,6 +7498,7 @@ export function replaceManagedFileSync(
 	options: {
 		readonly pendingWorkRoot?: ManagedDirectoryRoot;
 		readonly onRemnantNames?: (names: readonly string[]) => void;
+		readonly onPendingWorkUnindexed?: () => void;
 	} = {},
 ): ManagedFileSnapshot["identity"] {
 	if (bytes.byteLength > MANAGED_ARTIFACT_MAX_FILE_BYTES) throw new Error("content_too_large");
@@ -7352,6 +7524,7 @@ export function replaceManagedFileSync(
 		control,
 		options.pendingWorkRoot,
 		options.onRemnantNames,
+		options.onPendingWorkUnindexed,
 	);
 }
 
@@ -7364,6 +7537,7 @@ function appendManagedFileStreamingSync(
 	mode?: "staged",
 	pendingWorkRoot?: ManagedDirectoryRoot,
 	onRemnantNames?: (names: readonly string[]) => void,
+	onPendingWorkUnindexed?: () => void,
 ): ManagedFileSnapshot["identity"] {
 	if (predecessor.size > MANAGED_ARTIFACT_MAX_FILE_BYTES - appendedBytes.byteLength)
 		throw new Error("content_too_large");
@@ -7424,6 +7598,7 @@ function appendManagedFileStreamingSync(
 		mode,
 		pendingWorkRoot,
 		onRemnantNames,
+		onPendingWorkUnindexed,
 	);
 }
 

@@ -9,7 +9,18 @@ import {
 	ManagedSessionStorageTestHooks,
 	managedDirectoryRoot,
 	replaceManagedFileSync,
+	SCRUBBED_REMNANT_MIN_AGE_MS,
 } from "../../src/session/internal/managed-session-storage";
+
+interface FileSnapshot {
+	readonly dev: string;
+	readonly ino: string;
+	readonly nlink: string;
+	readonly size: string;
+	readonly mtimeNs: string;
+	readonly ctimeNs: string;
+	readonly sha256: string;
+}
 
 const killFixture = path.join(import.meta.dir, "../fixtures/managed-receipt-step-kill.ts");
 const repoRoot = path.resolve(import.meta.dir, "../../../..");
@@ -116,7 +127,7 @@ function spawnKillFixture(step: string) {
 	});
 }
 
-function snapshot(file: string) {
+function snapshot(file: string): FileSnapshot {
 	const stat = fs.lstatSync(file, { bigint: true });
 	return {
 		dev: stat.dev.toString(),
@@ -129,7 +140,7 @@ function snapshot(file: string) {
 	};
 }
 
-function canonicalCleanupReceiptName(predecessor: ReturnType<typeof snapshot>, receipt: ReturnType<typeof snapshot>) {
+function canonicalCleanupReceiptName(predecessor: FileSnapshot, receipt: FileSnapshot) {
 	return `.gjc-replace-cleanup-${BigInt(predecessor.dev).toString(16)}-${BigInt(predecessor.ino).toString(16)}-receipt-${BigInt(receipt.dev).toString(16)}-${BigInt(receipt.ino).toString(16)}.json`;
 }
 
@@ -335,7 +346,7 @@ describe("pending-work receipt migration and crash recovery", () => {
 		}
 	});
 
-	it("discovers an older version's unregistered receipts only on the next cold open, safely", () => {
+	it("discovers an older version's unregistered receipts on an already-migrated store", () => {
 		const scope = createScope(root);
 		const destination = path.join(scope, "session.jsonl");
 		fs.writeFileSync(destination, "warm destination\n", { mode: 0o600 });
@@ -357,45 +368,164 @@ describe("pending-work receipt migration and crash recovery", () => {
 				}),
 				{ mode: 0o600 },
 			);
-			const pendingBytes = fs.readFileSync(pending);
 			const tempCleanup = path.join(root, `.cleanup-seed-${randomUUID()}`);
 			fs.writeFileSync(tempCleanup, "old unregistered cleanup receipt\n", { mode: 0o600 });
 			const cleanupPath = path.join(scope, canonicalCleanupReceiptName(predecessor, snapshot(tempCleanup)));
 			fs.renameSync(tempCleanup, cleanupPath);
-			const cleanupBytes = fs.readFileSync(cleanupPath);
 			const counter = installRootEntryCounter(scope);
 			try {
-				warm.replaceSync("session.jsonl", Buffer.from("warm save\n"));
-				expect(counter.entries).toBe(0);
-			} finally {
-				counter.restore();
-			}
-			expect(fs.readFileSync(destination, "utf8")).toBe("warm save\n");
-			expect(fs.readFileSync(pending)).toEqual(pendingBytes);
-			expect(fs.readFileSync(cleanupPath)).toEqual(cleanupBytes);
-			expect(markerFiles(root)).toEqual([]);
-		} finally {
-			warm.close();
-		}
-
-		const reopened = openStore(root, scope);
-		try {
-			const counter = installRootEntryCounter(scope);
-			try {
-				reopened.replaceSync("session.jsonl", Buffer.from("cold recovered\n"));
+				warm.replaceSync("session.jsonl", Buffer.from("active recovered\n"));
 				expect(counter.entries).toBeGreaterThan(0);
 				counter.reset();
-				reopened.replaceSync("session.jsonl", Buffer.from("cold recovered again\n"));
+				warm.replaceSync("session.jsonl", Buffer.from("active recovered again\n"));
 				expect(counter.entries).toBe(0);
 			} finally {
 				counter.restore();
 			}
-			expect(fs.readFileSync(destination, "utf8")).toBe("cold recovered again\n");
+			expect(fs.readFileSync(destination, "utf8")).toBe("active recovered again\n");
 			expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-receipt-pending-"))).toEqual([]);
 			expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-cleanup-"))).toEqual([]);
 			expect(markerFiles(root)).toEqual([]);
 		} finally {
-			reopened.close();
+			warm.close();
+		}
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"round-trips a POSIX parent component containing a literal backslash",
+		() => {
+			const literalParent = path.join(root, "scope\\with-backslash");
+			fs.mkdirSync(literalParent, { mode: 0o700 });
+			const destination = path.join(literalParent, "session.jsonl");
+			fs.writeFileSync(destination, "predecessor\n", { mode: 0o600 });
+			const store = openStore(root, literalParent);
+			try {
+				ManagedSessionStorageTestHooks.afterReplaceStep = (step, target) => {
+					if (step === "pending-work" && target === destination) throw new Error("stop after backslash marker");
+				};
+				expect(() => store.replaceSync("session.jsonl", Buffer.from("successor\n"))).toThrow(
+					"stop after backslash marker",
+				);
+				delete ManagedSessionStorageTestHooks.afterReplaceStep;
+				const markers = markerFiles(root);
+				expect(markers).toHaveLength(1);
+				const marker = JSON.parse(fs.readFileSync(markers[0], "utf8")) as { parentRelative: string };
+				expect(marker.parentRelative).toBe("scope%5Cwith-backslash");
+				const otherScope = path.join(root, "other-scope");
+				fs.mkdirSync(otherScope, { mode: 0o700 });
+				const other = openStore(root, otherScope);
+				try {
+					other.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
+					expect(markerFiles(root)).toHaveLength(1);
+				} finally {
+					other.close();
+				}
+				store.replaceSync("session.jsonl", Buffer.from("recovered\n"));
+				store.replaceSync("session.jsonl", Buffer.from("recovered again\n"));
+				expect(fs.readFileSync(destination, "utf8")).toBe("recovered again\n");
+				expect(markerFiles(root)).toEqual([]);
+			} finally {
+				store.close();
+			}
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"recovers an old-version writer's unregistered receipt and staged alias after migration",
+		() => {
+			const scope = createScope(root);
+			const destination = path.join(scope, "session.jsonl");
+			fs.writeFileSync(destination, "predecessor\n", { mode: 0o600 });
+			const store = openStore(root, scope);
+			try {
+				store.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
+				store.replaceSync("session.jsonl", Buffer.from("head\n"));
+				const predecessor = snapshot(destination);
+				const staging = path.join(scope, `.session.jsonl.${randomUUID()}.replacement`);
+				fs.writeFileSync(staging, "old writer successor\n", { mode: 0o600 });
+				fs.unlinkSync(destination);
+				fs.linkSync(staging, destination);
+				const aged = new Date(Date.now() - SCRUBBED_REMNANT_MIN_AGE_MS - 60_000);
+				fs.utimesSync(staging, aged, aged);
+				const successor = snapshot(staging);
+				const tempReceipt = path.join(root, `.receipt-seed-${randomUUID()}`);
+				fs.writeFileSync(
+					tempReceipt,
+					JSON.stringify({ version: 3, staging, destination, predecessor, successor }),
+					{ mode: 0o600 },
+				);
+				const receiptPath = path.join(scope, canonicalCleanupReceiptName(predecessor, snapshot(tempReceipt)));
+				fs.renameSync(tempReceipt, receiptPath);
+				const recovered = store.readExpected("session.jsonl");
+				expect(recovered?.bytes.toString("utf8")).toBe("old writer successor\n");
+				expect(fs.existsSync(staging)).toBe(false);
+				expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-cleanup-"))).toEqual([]);
+				expect(fs.lstatSync(destination).nlink).toBe(1);
+			} finally {
+				store.close();
+			}
+		},
+	);
+
+	it("keeps failed marker registration discoverable for the active store", () => {
+		const scope = createScope(root);
+		const destination = path.join(scope, "session.jsonl");
+		fs.writeFileSync(destination, "predecessor\n", { mode: 0o600 });
+		const store = openStore(root, scope);
+		const markerRoot = path.join(root, ".gjc-pending-work");
+		try {
+			store.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
+			ManagedSessionStorageTestHooks.afterReplaceStep = (step, target) => {
+				if (step === "staging" && target === destination)
+					fs.writeFileSync(markerRoot, "not a directory", { mode: 0o600 });
+			};
+			expect(() => store.replaceSync("session.jsonl", Buffer.from("blocked\n"))).toThrow();
+			delete ManagedSessionStorageTestHooks.afterReplaceStep;
+			expect(fs.readFileSync(destination, "utf8")).toBe("predecessor\n");
+			fs.unlinkSync(markerRoot);
+			store.replaceSync("session.jsonl", Buffer.from("active recovered\n"));
+			store.replaceSync("session.jsonl", Buffer.from("active recovered again\n"));
+			expect(fs.readFileSync(destination, "utf8")).toBe("active recovered again\n");
+			expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-receipt-pending-"))).toEqual([]);
+			expect(fs.readdirSync(scope).filter(name => name.startsWith(".gjc-replace-cleanup-"))).toEqual([]);
+			expect(markerFiles(root)).toEqual([]);
+		} finally {
+			store.close();
+		}
+	});
+
+	it("retries a young cold-discovered remnant after it reaches the reap age", async () => {
+		const scope = createScope(root);
+		fs.writeFileSync(path.join(scope, "session.jsonl"), "predecessor\n", { mode: 0o600 });
+		const remnant = path.join(scope, ".gjc-receipt-remove-young");
+		fs.writeFileSync(remnant, "", { mode: 0o600 });
+		const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+		const store = openStore(root, scope);
+		try {
+			store.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
+			const delayed = setTimeoutSpy.mock.calls.find(([, delay]) => {
+				return (
+					typeof delay === "number" &&
+					delay >= SCRUBBED_REMNANT_MIN_AGE_MS &&
+					delay <= SCRUBBED_REMNANT_MIN_AGE_MS + 10_000
+				);
+			});
+			expect(delayed).toBeDefined();
+			const callback = delayed?.[0];
+			if (typeof callback !== "function") throw new Error("Expected a delayed remnant reap callback");
+			// Let the immediate pass finish skipping the young remnant before the delayed timer fires.
+			await Bun.sleep(50);
+			const now = Date.now();
+			const nowSpy = vi.spyOn(Date, "now").mockReturnValue(now + SCRUBBED_REMNANT_MIN_AGE_MS + 5_000);
+			try {
+				callback();
+			} finally {
+				nowSpy.mockRestore();
+			}
+			await waitFor(() => !fs.existsSync(remnant));
+		} finally {
+			setTimeoutSpy.mockRestore();
+			store.close();
 		}
 	});
 });
@@ -473,7 +603,7 @@ describe("pending-work placement and orphan reclamation", () => {
 			const counter = installRootEntryCounter(artifactsDir);
 			try {
 				broadStore.replaceSync("session.jsonl", Buffer.from("broad save\n"));
-				expect(counter.entries).toBe(0);
+				expect(counter.entries).toBeGreaterThan(0);
 			} finally {
 				counter.restore();
 			}
