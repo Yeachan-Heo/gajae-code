@@ -1509,7 +1509,7 @@ async function spillLargeResultToArtifact(
 	}
 
 	const { noticeOverride: _noticeOverride, ...existingBaseMeta } = existingMeta ?? {};
-	const carried = carryBodyCapNotice(truncationMeta, existingMeta?.truncation);
+	const carried = carryBodyCapNotice(truncationMeta, existingMeta, truncated.content);
 	const newMeta: OutputMeta = {
 		...existingBaseMeta,
 		truncation: carried.truncation,
@@ -1522,22 +1522,34 @@ async function spillLargeResultToArtifact(
 
 function carryBodyCapNotice(
 	truncation: TruncationMeta,
-	prior: TruncationMeta | undefined,
+	existingMeta: OutputMeta | undefined,
+	retainedContent: string,
 ): { truncation: TruncationMeta; noticeOverride?: string } {
+	const prior = existingMeta?.truncation;
 	if (!prior?.bodyNotice) return { truncation };
+	const carried: TruncationMeta = {
+		...truncation,
+		noticeOwner: "body",
+		bodyNotice: prior.bodyNotice,
+		...(prior.maxBytes !== undefined ? { maxBytes: prior.maxBytes } : {}),
+		...(prior.partialLine !== undefined ? { partialLine: prior.partialLine } : {}),
+		...(prior.elidedLines !== undefined ? { elidedLines: prior.elidedLines } : {}),
+		...(prior.elidedBytes !== undefined ? { elidedBytes: prior.elidedBytes } : {}),
+		...(prior.rangeBase !== undefined ? { rangeBase: prior.rangeBase } : {}),
+	};
+	const missingNotices = prior.bodyNotice
+		.split("\n\n")
+		.filter(notice => notice.length > 0 && !retainedContent.includes(notice));
 	const wrapperNotice = formatTruncationMetaNotice(truncation);
+	const { noticeOverride: _priorOverride, truncation: _priorTruncation, ...otherBase } = existingMeta ?? {};
+	const otherNotice = formatOutputNotice({ ...otherBase, truncation: carried });
+	const sections: string[] = [];
+	if (missingNotices.length > 0) sections.push(missingNotices.join("\n\n"));
+	if (wrapperNotice.length > 0) sections.push(`[${wrapperNotice}]`);
+	const noticeOverride = sections.map(section => `\n\n${section}`).join("") + otherNotice;
 	return {
-		truncation: {
-			...truncation,
-			noticeOwner: "body",
-			bodyNotice: prior.bodyNotice,
-			...(prior.maxBytes !== undefined ? { maxBytes: prior.maxBytes } : {}),
-			...(prior.partialLine !== undefined ? { partialLine: prior.partialLine } : {}),
-			...(prior.elidedLines !== undefined ? { elidedLines: prior.elidedLines } : {}),
-			...(prior.elidedBytes !== undefined ? { elidedBytes: prior.elidedBytes } : {}),
-			...(prior.rangeBase !== undefined ? { rangeBase: prior.rangeBase } : {}),
-		},
-		noticeOverride: `\n\n${prior.bodyNotice}\n\n[${wrapperNotice}]`,
+		truncation: carried,
+		...(noticeOverride.length > 0 ? { noticeOverride } : {}),
 	};
 }
 
@@ -1635,6 +1647,8 @@ function inlineExcerpt(
 	artifactId: string | undefined,
 	plainSecrets?: readonly string[],
 	failure?: string,
+	noticeReserve = 0,
+	pass = 0,
 ): AgentToolResult {
 	const existingMeta: OutputMeta | undefined = result.details?.meta;
 	const { maxInlineBytes: configuredCap, tailLines } = getSpillConfig(settings);
@@ -1649,16 +1663,20 @@ function inlineExcerpt(
 		// Include the failure notice in the budget, even for a tail-only excerpt.
 		maxInlineBytes = Math.max(0, Math.min(cap || Infinity, headBytes + tailBytes) - 256);
 	}
+	const contentCap =
+		existingMeta?.truncation?.bodyNotice !== undefined && cap > 0
+			? Math.max(0, maxInlineBytes - noticeReserve)
+			: maxInlineBytes;
 
 	// Budget head+tail below the cap, reserving room for the elision marker so the
 	// composed `<head>\n<marker>\n<tail>` view never exceeds the configured cap.
 	// Each side is also capped by the result's own retention budget, so the shared
 	// cap only ever shrinks an excerpt, never widens it past what the tool keeps.
 	const MARKER_RESERVE = 256;
-	const budget = maxInlineBytes - MARKER_RESERVE;
+	const budget = contentCap - MARKER_RESERVE;
 	const headBudget = Math.max(0, Math.min(headBytes, Math.floor(budget / 2)));
 	const tailBudget = Math.max(0, Math.min(tailBytes, budget - headBudget));
-	const tailOnlyBytes = Math.min(maxInlineBytes, tailBytes);
+	const tailOnlyBytes = Math.min(contentCap, tailBytes);
 	const useMiddle = headBudget > 0 && (artifactId !== undefined || !fullText.includes(UNTRUSTED_FENCE_OPEN));
 	let truncated = useMiddle
 		? truncateMiddle(fullText, {
@@ -1670,7 +1688,7 @@ function inlineExcerpt(
 		: truncateTailKeepingUntrustedFence(fullText, { maxBytes: tailOnlyBytes, maxLines: tailLines });
 
 	// Defensive clamp: guarantee the contract even for pathological marker sizes.
-	if (Buffer.byteLength(truncated.content, "utf-8") > maxInlineBytes) {
+	if (Buffer.byteLength(truncated.content, "utf-8") > contentCap) {
 		truncated = truncateTailKeepingUntrustedFence(fullText, { maxBytes: tailOnlyBytes, maxLines: tailLines });
 	}
 
@@ -1812,13 +1830,33 @@ function inlineExcerpt(
 			: priorArtifactFailureDiagnostic;
 	if (artifactFailureDiagnostic !== undefined) truncationMeta.artifactFailureDiagnostic = artifactFailureDiagnostic;
 	const { noticeOverride: _noticeOverride, ...existingBaseMeta } = existingMeta ?? {};
-	const carried = carryBodyCapNotice(truncationMeta, existingMeta?.truncation);
+	const carried = carryBodyCapNotice(truncationMeta, existingMeta, truncated.content);
 	const newMeta: OutputMeta = {
 		...existingBaseMeta,
 		truncation: carried.truncation,
 		...(carried.noticeOverride !== undefined ? { noticeOverride: carried.noticeOverride } : {}),
 	};
 	const newDetails = { ...(result.details ?? {}), meta: newMeta };
+	if (existingMeta?.truncation?.bodyNotice !== undefined && cap > 0 && pass < 3) {
+		const contentBytes = newContent.reduce(
+			(total, block) => total + (block.type === "text" ? Buffer.byteLength(block.text, "utf-8") : 0),
+			0,
+		);
+		const noticeBytes = Buffer.byteLength(formatOutputNotice(newMeta), "utf-8");
+		const excess = contentBytes + noticeBytes - cap;
+		if (excess > 0) {
+			return inlineExcerpt(
+				result,
+				text,
+				settings,
+				artifactId,
+				plainSecrets,
+				failure,
+				noticeReserve + excess + 64,
+				pass + 1,
+			);
+		}
+	}
 	return { ...result, content: newContent, details: newDetails };
 }
 

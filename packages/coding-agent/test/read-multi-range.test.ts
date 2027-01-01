@@ -492,6 +492,52 @@ describe("read tool multi-range selector", () => {
 		expect(meta?.artifactId).toBeDefined();
 	});
 
+	it("does not duplicate retained cap notices and stays within the inline cap", async () => {
+		const filePath = path.join(tmpDir, "wrapped-retained.txt");
+		const lines = Array.from({ length: 9000 }, (_, index) => `line ${index + 1}`);
+		await fs.writeFile(filePath, lines.join("\n"));
+		const session = createSession(tmpDir);
+		const tool = wrapToolWithMetaNotice(new ReadTool(session));
+		const result = await tool.execute(
+			"wrapped-retained",
+			{ path: `${filePath}:1-4000,5000-9000`, truncation: "head" },
+			undefined,
+			undefined,
+			createContext(session.settings, tmpDir),
+		);
+		const text = textOutput(result);
+		expect(text.match(/\[Range 1-4000 capped:/g)?.length).toBe(1);
+		expect(text.match(/\[Range 5000-9000 capped:/g)?.length).toBe(1);
+		expect(text).toContain("omitted source lines 3001-4000");
+		expect(text).toContain("omitted source lines 8000-9000");
+		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(12 * 1024);
+		const meta = result.details?.meta?.truncation;
+		expect(meta?.noticeOwner).toBe("body");
+		expect(meta?.bodyNotice).toContain("omitted source lines 3001-4000");
+		expect(meta?.bodyNotice).toContain("omitted source lines 8000-9000");
+	});
+
+	it("keeps column limits notices and inline cap when wrapping capped output", async () => {
+		const filePath = path.join(tmpDir, "wrapped-columns.txt");
+		const lines = Array.from({ length: 202 }, (_, index) => `wide ${index + 1} ${"x".repeat(1000)}`);
+		await fs.writeFile(filePath, lines.join("\n"));
+		const session = createSession(tmpDir);
+		const tool = wrapToolWithMetaNotice(new ReadTool(session));
+		const result = await tool.execute(
+			"wrapped-columns",
+			{ path: `${filePath}:1-200,202-202`, truncation: "head" },
+			undefined,
+			undefined,
+			createContext(session.settings, tmpDir),
+		);
+		const text = textOutput(result);
+		const maxColumn = result.details?.meta?.limits?.columnTruncated?.maxColumn;
+		expect(maxColumn).toBeGreaterThan(0);
+		expect(text).toContain(`Some lines truncated to ${maxColumn} chars`);
+		expect(text.match(/\[Range 1-200 capped:/g)?.length).toBe(1);
+		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(12 * 1024);
+	});
+
 	it("preserves body-owned partial-line cap metadata through output-meta wrapping", async () => {
 		const filePath = path.join(tmpDir, "wrapped-partial.txt");
 		await fs.writeFile(filePath, ["alpha", "Z".repeat(60_000), "gamma", "delta"].join("\n"));
@@ -516,7 +562,7 @@ describe("read tool multi-range selector", () => {
 
 	it("preserves multi-range cap notices through threshold spill", async () => {
 		const filePath = path.join(tmpDir, "spilled-cap.txt");
-		const lines = Array.from({ length: 6000 }, (_, index) => `line ${index + 1}`);
+		const lines = Array.from({ length: 9000 }, (_, index) => `line ${index + 1}`);
 		await fs.writeFile(filePath, lines.join("\n"));
 		const session = createSession(tmpDir);
 		session.settings.set("tools.readArtifactSpillThreshold", 1);
@@ -524,7 +570,7 @@ describe("read tool multi-range selector", () => {
 		const result = await tool.execute(
 			"spilled-cap",
 			{
-				path: `${filePath}:1-4000,5000-6000`,
+				path: `${filePath}:1-4000,5000-9000`,
 				truncation: "head",
 			},
 			undefined,
@@ -533,9 +579,14 @@ describe("read tool multi-range selector", () => {
 		);
 		const text = textOutput(result);
 		expect(text.match(/\[Range 1-4000 capped:/g)?.length).toBe(1);
+		expect(text.match(/\[Range 5000-9000 capped:/g)?.length).toBe(1);
 		expect(text).toContain("omitted source lines 3001-4000");
-		expect(result.details?.meta?.truncation?.noticeOwner).toBe("body");
-		expect(result.details?.meta?.truncation?.artifactId).toBeDefined();
+		expect(text).toContain("omitted source lines 8000-9000");
+		const meta = result.details?.meta?.truncation;
+		expect(meta?.noticeOwner).toBe("body");
+		expect(meta?.artifactId).toBeDefined();
+		expect(meta?.bodyNotice).toContain("omitted source lines 3001-4000");
+		expect(meta?.bodyNotice).toContain("omitted source lines 8000-9000");
 	});
 
 	it("applies the same directional windows to archive multi-range reads", async () => {
