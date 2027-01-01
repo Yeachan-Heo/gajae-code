@@ -4538,6 +4538,49 @@ describe("session-owned model profile state", () => {
 		}
 	});
 
+	it("does not reactivate generate_image after an explicit active-tool selection excludes it", async () => {
+		const settings = isolatedSettings();
+		settings.setModelRole("image", "anthropic/claude-opus-5-6");
+		const readTool: AgentTool = {
+			name: "read",
+			label: "Read",
+			description: "Read tool",
+			parameters: z.object({ value: z.string() }),
+			strict: true,
+			async execute() {
+				return { content: [{ type: "text", text: "read executed" }] };
+			},
+		};
+		const toolRegistry = new Map<string, AgentTool>([["read", readTool]]);
+		const manager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "image-reconcile-explicit"));
+		const session = new AgentSession({
+			agent: new Agent({
+				initialState: { model: resolveModel("claude-sonnet-4-5"), systemPrompt: ["Test"], tools: [], messages: [] },
+			}),
+			sessionManager: manager,
+			settings,
+			modelRegistry,
+			toolRegistry,
+		});
+		try {
+			await session.syncEagerDelegation();
+			expect(session.getActiveToolNames()).toContain("generate_image");
+			await session.setActiveToolsByName(["read"], { persistMCPSelection: false });
+			expect(session.getActiveToolNames()).toEqual(["read"]);
+			await session.syncEagerDelegation();
+			expect(session.getActiveToolNames()).toEqual(["read"]);
+			expect(session.getActiveToolNames()).not.toContain("generate_image");
+			await session.setActiveToolsByName([], { persistMCPSelection: false });
+			expect(session.getActiveToolNames()).toEqual([]);
+			await session.syncEagerDelegation();
+			expect(session.getActiveToolNames()).toEqual([]);
+			expect(session.getAllToolNames()).toContain("generate_image");
+		} finally {
+			await session.dispose();
+			await settings.close();
+		}
+	});
+
 	it("rebases image tool reconciliation after an internal active-set change during prompt rebuild", async () => {
 		const settings = isolatedSettings();
 		settings.setModelRole("image", "anthropic/claude-opus-5-6");

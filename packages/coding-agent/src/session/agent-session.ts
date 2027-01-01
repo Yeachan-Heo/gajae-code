@@ -33894,7 +33894,10 @@ export class AgentSession {
 				});
 		if (!isCurrent()) return;
 		const resolvable = !confined && tools.length > 0;
-		const shouldActivate = resolvable && !this.#explicitEmptyToolSelection;
+		// A caller-authored active selection owns the active set for this session context.
+		// The constructor's initial empty selection only suppresses automatic activation; it
+		// must not deactivate an adapter the caller later selected explicitly.
+		const callerAuthoredSelection = this.#hasExplicitActiveToolSelectionForContext;
 		const existingImageTool = this.#toolRegistry.get("generate_image");
 		if (
 			existingImageTool &&
@@ -33946,12 +33949,18 @@ export class AgentSession {
 						? this.#ownedImageGenTool
 						: undefined;
 				const activeToolNames = this.getActiveToolNames();
+				const ownedImageActivated =
+					ownedRegisteredImageTool !== undefined && activeToolNames.includes(ownedRegisteredImageTool.name);
+				// Automatic activation is suppressed by the constructor's initial empty
+				// selection and by any caller-authored active selection. Once the caller
+				// selected the image adapter, keep it active while the role is resolvable;
+				// when the role is unavailable, reconciliation still deactivates it.
+				const shouldActivate =
+					resolvable && (callerAuthoredSelection ? ownedImageActivated : !this.#explicitEmptyToolSelection);
 				const nextActiveToolNames = shouldActivate
 					? [
 							...activeToolNames,
-							...(ownedRegisteredImageTool && !activeToolNames.includes(ownedRegisteredImageTool.name)
-								? [ownedRegisteredImageTool.name]
-								: []),
+							...(ownedRegisteredImageTool && !ownedImageActivated ? [ownedRegisteredImageTool.name] : []),
 						]
 					: activeToolNames.filter(
 							name =>
