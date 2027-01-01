@@ -8,6 +8,12 @@ import type * as z from "zod/v4";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import type { Theme } from "../modes/theme/theme";
 import astGrepDescription from "../prompts/tools/ast-grep.md" with { type: "text" };
+import {
+	activeOutputRedactionFailed,
+	activeOutputRedactor,
+	activeOutputSecretSnapshot,
+} from "../session/streaming-output";
+import { createOutboundRedactor } from "../spotlight/config";
 import { Ellipsis, renderStatusLine, truncateToWidth } from "../tui";
 import type { ToolSession } from ".";
 import { confinedAstGrep } from "./confine-walk";
@@ -143,6 +149,48 @@ function decimalDigitCount(value: number): number {
 	return String(value).length;
 }
 
+function countNewlines(text: string): number {
+	let count = 0;
+	for (let i = 0; i < text.length; i += 1) {
+		if (text.charCodeAt(i) === 10) count += 1;
+	}
+	return count;
+}
+
+function redactPreservingLineCount(text: string, redact: (value: string) => string): string {
+	const redacted = redact(text);
+	if (redacted === text) return text;
+	if (countNewlines(redacted) !== countNewlines(text)) {
+		return text
+			.split("\n")
+			.map(() => "[REDACTED]")
+			.join("\n");
+	}
+	return redacted;
+}
+
+async function resolveAstGrepRedactor(
+	settings: ToolSession["settings"],
+): Promise<((text: string) => string) | undefined> {
+	const active = activeOutputRedactor();
+	const snapshot = activeOutputSecretSnapshot();
+	const secretsActive =
+		activeOutputRedactionFailed() ||
+		active !== undefined ||
+		settings.get("secrets.enabled") === true ||
+		(snapshot?.entries.length ?? 0) > 0;
+	if (!secretsActive) return undefined;
+	if (activeOutputRedactionFailed()) {
+		throw new ToolError("[output withheld: secret redaction failed]");
+	}
+	try {
+		const completion = await createOutboundRedactor(settings, snapshot);
+		return completion?.redact ?? active;
+	} catch {
+		throw new ToolError("[output withheld: secret redaction failed]");
+	}
+}
+
 export class AstGrepTool implements AgentTool<AstGrepToolSchema, AstGrepToolDetails> {
 	readonly name = "ast_grep";
 	readonly label = "AST Grep";
@@ -272,12 +320,25 @@ export class AstGrepTool implements AgentTool<AstGrepToolSchema, AstGrepToolDeta
 					.done();
 			}
 
+			const redactor = await resolveAstGrepRedactor(this.session.settings);
 			let outputLines: string[];
 			let displayLines: string[];
 			const renderMatchesForFile = (relativePath: string): { model: string[]; display: string[] } => {
 				const modelOut: string[] = [];
 				const displayOut: string[] = [];
-				const fileMatches = matchesByFile.get(relativePath) ?? [];
+				const fileMatches = (matchesByFile.get(relativePath) ?? []).map(match => {
+					if (!redactor) return match;
+					const text = redactPreservingLineCount(match.text, redactor);
+					const metaVariables = match.metaVariables
+						? Object.fromEntries(
+								Object.entries(match.metaVariables).map(([key, value]) => [
+									key,
+									redactPreservingLineCount(value, redactor),
+								]),
+							)
+						: undefined;
+					return { ...match, text, ...(metaVariables === undefined ? {} : { metaVariables }) };
+				});
 				const count = fileMatches.length;
 				const splitLines: Array<string[] | undefined> = new Array(count);
 				let maxLineNumber = 0;

@@ -47,6 +47,7 @@ import {
 } from "../../src/spotlight/shape";
 import type { SpotlightCallContext, SpotlightScorer, SpotlightShapingMeta } from "../../src/spotlight/types";
 import type { ToolSession } from "../../src/tools";
+import { AstGrepTool } from "../../src/tools/ast-grep";
 import { BashTool, saveBashOriginalArtifactForTests } from "../../src/tools/bash";
 import { MonitorTool } from "../../src/tools/monitor";
 import {
@@ -4134,6 +4135,86 @@ describe("Spotlight security and route regressions", () => {
 				const artifact = await Bun.file(artifactPath!).text();
 				expect(artifact).not.toContain(rotatedSecret);
 				expect(artifact).toContain("REDACTED");
+			} finally {
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("AstGrepTool masks multiline secrets before gutter formatting and HTTP Spotlight scoring", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-ast-grep-multiline-secret-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const alpha = "ast-grep-alpha-secret-818181";
+		const beta = "ast-grep-beta-secret-929292";
+		const multiline = `${alpha}\n${beta}`;
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		const server = scoringServer();
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "Find the needle assignment and inspect the matches." }],
+			timestamp: Date.now(),
+		});
+		try {
+			await Bun.write(
+				path.join(agentDir, "secrets.yml"),
+				`- type: plain\n  content: ${JSON.stringify(multiline)}\n`,
+			);
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				`secrets:\n  enabled: true\nspotlight:\n  enabled: true\n  url: ${server.url}\n  timeoutMs: 1000\n  minBytes: 100\ntools:\n  artifactSpillThreshold: 100000\n  maxInlineResultBytes: 100000\n`,
+			);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			try {
+				const rows = Array.from({ length: 30 }, (_, i) => {
+					if (i === 10)
+						return 'const target = "needle payload padding padding padding padding padding padding padding padding";';
+					if (i === 20) return `const secret = \`needle ${multiline}\`;`;
+					return `const row${i} = "payload padding padding padding padding padding padding padding padding ${i}";`;
+				});
+				const sourcePath = path.join(project, "sample.ts");
+				await Bun.write(sourcePath, `${rows.join("\n")}\n`);
+				const toolSession = {
+					cwd: project,
+					hasUI: false,
+					skills: [],
+					getSessionFile: () => null,
+					settings,
+					getSessionSpawns: () => "*",
+					getSessionId: () => "ast-grep-multiline-secret",
+					getAgentId: () => "0-Main",
+					getAsyncJobManager: () => undefined,
+					captureArtifactPublication: () => undefined,
+					getArtifactsDir: () => path.join(project, ".artifacts"),
+				} as unknown as ToolSession;
+				const context = {
+					settings,
+					sessionManager: createReadonlySessionManager(manager),
+				} as unknown as AgentToolContext;
+				const result = await wrapToolWithMetaNotice(new AstGrepTool(toolSession)).execute(
+					"ast-grep-multiline-secret",
+					{ pat: "const $A = $B", paths: [sourcePath] },
+					undefined,
+					undefined,
+					context,
+				);
+				expect(server.requests.length).toBeGreaterThan(0);
+				const requestText = JSON.stringify(server.requests);
+				expect(requestText).not.toContain(alpha);
+				expect(requestText).not.toContain(beta);
+				expect(requestText).toContain("REDACTED");
+				const text = textOf(result);
+				expect(text).not.toContain(alpha);
+				expect(text).not.toContain(beta);
+				expect(text).toContain("REDACTED");
+				const displayContent = (result.details as { displayContent?: unknown } | undefined)?.displayContent;
+				expect(JSON.stringify(displayContent)).not.toContain(alpha);
+				expect(JSON.stringify(displayContent)).not.toContain(beta);
+				expect(JSON.stringify(displayContent)).toContain("REDACTED");
 			} finally {
 				await settings.close();
 			}

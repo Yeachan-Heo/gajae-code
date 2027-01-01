@@ -155,9 +155,7 @@ BM25 scorer. Shaped output renders the verified redacted lines (not the raw
 lines), so omitted secret fragments cannot reappear around gap markers. Spotlight
 captures the active secret set when the tool is admitted and unions it with the
 completion-time load, so a secrets file that is removed or rewritten while a
-command runs cannot drop redaction for that command's egress or artifacts. Search
-and Bash artifacts saved by Spotlight use the same line-preserving masker before
-storing them; a masked copy that cannot preserve line mapping or exceeds the
+command runs cannot drop redaction for that command's egress or artifacts. Search and AST match lines are masked while still contiguous before line-number gutters are inserted, so multiline secrets do not leak through decorated output or the Spotlight scorer; Search and Bash artifacts saved by Spotlight use the same line-preserving masker before storing them; a masked copy that cannot preserve line mapping or exceeds the
 artifact byte cap is rejected rather than saved as an incomplete “full output”. A
 missing secrets file is a valid empty configuration, while any read, parse, or
 validation failure refuses the Spotlight scorer and masked artifact save and
