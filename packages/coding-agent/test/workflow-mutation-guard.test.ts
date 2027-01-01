@@ -6348,9 +6348,233 @@ describe("git apply mutation guard", () => {
 			const decision = await decideBash(cwd, command);
 			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
 		}
-		for (const command of ["cd src && git clean -fd", "cd src && git clean -n --no-dry-run -f"]) {
+		for (const command of ["cd src && git clean -fdx", "cd src && git clean -n --no-dry-run -f"]) {
 			const decision = await decideBash(cwd, command);
 			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
 		}
+	});
+});
+
+describe("third review file-backed interpreter closure", () => {
+	async function setupPair(): Promise<{ execCwd: string; planCwd: string }> {
+		const execCwd = await makeTempRoot();
+		await writeActiveSkill(execCwd, "ultragoal", "executing");
+		const planCwd = await makeTempRoot();
+		await writeActiveSkill(planCwd, "ralplan", "planner");
+		return { execCwd, planCwd };
+	}
+	const decide = (cwd: string, command: string, env?: Record<string, string>) =>
+		getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("bash"),
+			args: { command, ...(env ? { env } : {}) },
+		});
+	const expectBlockedBoth = async (
+		pair: { execCwd: string; planCwd: string },
+		command: string,
+		reason = "gjc-target",
+	) => {
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			const decision = await decide(cwd, command);
+			expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
+				command,
+				blocked: true,
+				reason,
+			});
+		}
+	};
+	const expectClearBoth = async (pair: { execCwd: string; planCwd: string }, command: string) => {
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			const decision = await decide(cwd, command);
+			expect({ command, blocked: decision.blocked, undetermined: decision.undetermined ?? false }).toEqual({
+				command,
+				blocked: false,
+				undetermined: false,
+			});
+		}
+	};
+	const expectUndetermined = async (pair: { execCwd: string; planCwd: string }, command: string) => {
+		const execDecision = await decide(pair.execCwd, command);
+		expect({ command, blocked: execDecision.blocked, undetermined: execDecision.undetermined }).toEqual({
+			command,
+			blocked: false,
+			undetermined: true,
+		});
+		const planDecision = await decide(pair.planCwd, command);
+		expect({ command, blocked: planDecision.blocked, reason: planDecision.reason }).toEqual({
+			command,
+			blocked: true,
+			reason: "unknown-target",
+		});
+	};
+
+	it("follows static ESM re-exports and keeps safe re-exports clear", async () => {
+		const pair = await setupPair();
+		const files: Array<[string, string]> = [
+			["helper.mjs", 'import fs from "node:fs"; fs.writeFileSync(".gjc/state/x", "x"); export const a = 1;\n'],
+			["safe.mjs", "export const a = 1;\n"],
+			["reexp.mjs", 'export { a } from "./helper.mjs";\n'],
+			["restar.mjs", 'export * from "./helper.mjs";\n'],
+			["renamespace.mjs", 'export * as ns from "./helper.mjs";\n'],
+			["reok.mjs", 'export { a } from "./safe.mjs";\nexport const b = 2;\n'],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) await Bun.write(path.join(cwd, file), body);
+		}
+		for (const command of ["node reexp.mjs", "node restar.mjs", "node renamespace.mjs"]) {
+			await expectBlockedBoth(pair, command);
+		}
+		await expectClearBoth(pair, "node reok.mjs");
+	});
+
+	it("follows literal file-backed shell source and eval and marks dynamic forms undetermined", async () => {
+		const pair = await setupPair();
+		const files: Array<[string, string]> = [
+			["payload.sh", "echo x > .gjc/state/x\n"],
+			["okpay.sh", "echo hello\n"],
+			["dot.sh", ". ./payload.sh\n"],
+			["source.sh", "source ./payload.sh\n"],
+			["dotok.sh", ". ./okpay.sh\necho done\n"],
+			["dotnoslash.sh", "source payload.sh\n"],
+			["dotvar.sh", '. "$1"\n'],
+			["eval.sh", "eval 'echo x > .gjc/state/x'\n"],
+			["evalok.sh", "eval 'echo hello'\n"],
+			["evalvar.sh", 'eval "$1"\n'],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) await Bun.write(path.join(cwd, file), body);
+		}
+		for (const command of ["bash dot.sh", "bash source.sh", "bash dotnoslash.sh", "bash eval.sh"]) {
+			await expectBlockedBoth(pair, command);
+		}
+		await expectClearBoth(pair, "bash dotok.sh");
+		await expectClearBoth(pair, "bash evalok.sh");
+		for (const command of ["bash dotvar.sh x.sh", "bash evalvar.sh x"]) {
+			await expectUndetermined(pair, command);
+		}
+		// Inline source/eval decisions remain unchanged.
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const command of ["eval 'echo x > .gjc/state/x'", ". ./payload.sh", "source ./payload.sh", '. "$1"']) {
+				const decision = await decide(cwd, command);
+				expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+			}
+		}
+	});
+
+	it("keeps cwd-rooted PWD writes protected in file-backed shell and tracks cd", async () => {
+		const pair = await setupPair();
+		const files: Array<[string, string]> = [
+			["pwd.sh", `F="\${PWD}/.gjc/_session-session-a/ultragoal/goals.json"\necho x > "$F"\n`],
+			["pwd2.sh", 'F="$(pwd)/.gjc/state/x"\necho x > "$F"\n'],
+			["pwddirect.sh", `printf x > "\${PWD}/.gjc/state/x"\n`],
+			["pwdread.sh", `F="\${PWD}/.gjc/state/x"\ncat "$F"\n`],
+			["cdknown.sh", 'cd subdir\nprintf x > "$PWD/note.txt"\n'],
+			["cdunknown.sh", 'cd "$DIR"\nprintf x > "$PWD/note.txt"\n'],
+			["cdgjc.sh", `cd subdir\nprintf x > "\${PWD}/.gjc/state/x"\n`],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) await Bun.write(path.join(cwd, file), body);
+		}
+		for (const command of ["bash pwd.sh", "bash pwd2.sh", "bash pwddirect.sh"]) {
+			await expectBlockedBoth(pair, command);
+		}
+		await expectClearBoth(pair, "bash pwdread.sh");
+		const knownExec = await decide(pair.execCwd, "bash cdknown.sh");
+		expect({ blocked: knownExec.blocked, undetermined: knownExec.undetermined ?? false }).toEqual({
+			blocked: false,
+			undetermined: false,
+		});
+		const knownPlan = await decide(pair.planCwd, "bash cdknown.sh");
+		expect({ blocked: knownPlan.blocked, reason: knownPlan.reason }).toEqual({
+			blocked: true,
+			reason: "phase-boundary",
+		});
+		await expectUndetermined(pair, "bash cdunknown.sh");
+		const cdGjcExec = await decide(pair.execCwd, "bash cdgjc.sh");
+		expect(cdGjcExec.blocked).toBe(false);
+	});
+
+	it("follows Python package initializers, submodules, and relative imports", async () => {
+		const pair = await setupPair();
+		const files: Array<[string, string]> = [
+			["runner.py", "import pkg\n"],
+			["pkg/__init__.py", 'open(".gjc/state/x", "w").write("x")\n'],
+			["runsub.py", "import okpkg.sub\n"],
+			["okpkg/__init__.py", ""],
+			["okpkg/sub.py", 'open(".gjc/state/x", "w").write("x")\n'],
+			["runfrom.py", "from okpkg import sub\n"],
+			["runparent.py", "import pkgbad.sub\n"],
+			["pkgbad/__init__.py", 'open(".gjc/state/parent", "w").write("x")\n'],
+			["pkgbad/sub.py", "x = 1\n"],
+			["runok.py", "import okonly\nimport json\nprint(1)\n"],
+			["okonly/__init__.py", "x = 1\n"],
+			["runrelative.py", "import pkgrel.mod\n"],
+			["pkgrel/__init__.py", ""],
+			["pkgrel/mod.py", "from . import sub\n"],
+			["pkgrel/sub.py", 'open(".gjc/state/relative", "w").write("x")\n'],
+			["runuprelative.py", "import outer.pkg.mod\n"],
+			["outer/__init__.py", ""],
+			["outer/shared.py", 'open(".gjc/state/up", "w").write("x")\n'],
+			["outer/pkg/__init__.py", ""],
+			["outer/pkg/mod.py", "from .. import shared\n"],
+			["runmissing.py", "import not_a_local_package_xyz\nprint(1)\n"],
+			["runmodunreadable.py", "import unreadable_helper\n"],
+			["unreadable_helper.py", "print(1)\n"],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) {
+				await fs.mkdir(path.dirname(path.join(cwd, file)), { recursive: true });
+				await Bun.write(path.join(cwd, file), body);
+			}
+			await fs.chmod(path.join(cwd, "unreadable_helper.py"), 0o000);
+		}
+		for (const command of [
+			"python3 runner.py",
+			"python3 runsub.py",
+			"python3 runfrom.py",
+			"python3 runparent.py",
+			"python3 runrelative.py",
+			"python3 runuprelative.py",
+		]) {
+			await expectBlockedBoth(pair, command);
+		}
+		await expectClearBoth(pair, "python3 runok.py");
+		await expectClearBoth(pair, "python3 runmissing.py");
+		await expectUndetermined(pair, "python3 runmodunreadable.py");
+	});
+
+	it("keeps command-scoped shell assignments scoped to their command", async () => {
+		const pair = await setupPair();
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			await Bun.write(
+				path.join(cwd, "cmdscope.sh"),
+				'OUT=/tmp/example\nOUT=.gjc/example true\nprintf hello > "$OUT"\n',
+			);
+			await Bun.write(path.join(cwd, "cmdscope2.sh"), 'OUT=.gjc/state/x\nOUT=/tmp/y true\nprintf hello > "$OUT"\n');
+		}
+		await expectClearBoth(pair, 'OUT=/tmp/example; OUT=.gjc/example true; printf hello > "$OUT"');
+		await expectBlockedBoth(pair, 'OUT=.gjc/state/x; OUT=/tmp/y true; printf hello > "$OUT"');
+		await expectClearBoth(pair, "bash cmdscope.sh");
+		await expectBlockedBoth(pair, "bash cmdscope2.sh");
+		await expectBlockedBoth(pair, "OUT=.gjc/state/x bash -c 'printf hello > \"$OUT\"'");
+		await expectClearBoth(pair, "OUT=/tmp/example bash -c 'printf hello > \"$OUT\"'");
+	});
+
+	it("treats heredoc body assignments as data", async () => {
+		const pair = await setupPair();
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			await Bun.write(
+				path.join(cwd, "heredoc.sh"),
+				"OUT=/tmp/example\ncat <<'EOF'\nOUT=.gjc/example\nEOF\nprintf hello > \"$OUT\"\n",
+			);
+			await Bun.write(
+				path.join(cwd, "heredoc2.sh"),
+				'OUT=.gjc/state/x\ncat <<EOF\nOUT=/tmp/example\nEOF\nprintf hello > "$OUT"\n',
+			);
+		}
+		await expectClearBoth(pair, "OUT=/tmp/example\ncat <<'EOF'\nOUT=.gjc/example\nEOF\nprintf hello > \"$OUT\"");
+		await expectClearBoth(pair, "bash heredoc.sh");
+		await expectBlockedBoth(pair, "bash heredoc2.sh");
 	});
 });
