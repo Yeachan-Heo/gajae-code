@@ -358,23 +358,25 @@ function spawnLookupWorker(root: string, dir: string): LookupWorkerHandle {
 }
 
 describe("named-claim artifact lookup", () => {
-	it("treats an overlong numeric ID as absent without listing", async () => {
+	it("treats an overlong claim filename as absent and preserves legacy payload lookup", async () => {
 		const { store, dir } = await openRoot(1);
-		const overlong = "1".repeat(250);
-		const counter = installRootCounter(dir);
+		const prefix = "0".repeat(249);
+		const id = `${prefix}5`;
+		const missing = `${prefix}6`;
+		expect(Buffer.byteLength(`${id}.log`)).toBeLessThanOrEqual(255);
+		expect(Buffer.byteLength(`.artifact-id-${id}`)).toBeGreaterThan(255);
+		fsSync.writeFileSync(path.join(dir, `${id}.log`), "legacy-long-id", { flag: "wx", mode: 0o600 });
 		for (const target of [store, dir]) {
-			counter.visits = 0;
-			counter.listings = 0;
-			counter.asyncListings = 0;
-			counter.syncListings = 0;
 			const manager = new ArtifactManager(target);
-			expect(await manager.exists(overlong)).toBe(false);
-			expect(await manager.getPath(overlong)).toBeNull();
-			await expect(manager.readRange(overlong)).rejects.toThrow(`artifact://${overlong} not found`);
-			await expect(manager.openReadStream(overlong)).rejects.toThrow(`artifact://${overlong} not found`);
-			expect(counter.listings).toBe(0);
+			expect(await manager.exists(id)).toBe(true);
+			expect(await manager.getPath(id)).toBe(path.join(dir, `${id}.log`));
+			expect(await manager.readRange(id)).toBe("legacy-long-id");
+			expect(await consumeStream(await manager.openReadStream(id))).toBe("legacy-long-id");
+			expect(await manager.exists(missing)).toBe(false);
+			expect(await manager.getPath(missing)).toBeNull();
+			await expect(manager.readRange(missing)).rejects.toThrow(`artifact://${missing} not found`);
+			await expect(manager.openReadStream(missing)).rejects.toThrow(`artifact://${missing} not found`);
 		}
-		counter.restore();
 	});
 
 	it("finds a foreign payload without a claim added while save waits for its claim or payload", async () => {
