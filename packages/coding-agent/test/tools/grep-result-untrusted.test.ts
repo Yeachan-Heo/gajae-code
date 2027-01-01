@@ -153,10 +153,11 @@ function spillContext(overrides: Record<string, number>): {
 } {
 	const manager = SessionManager.inMemory();
 	const saved: Array<{ content: string; toolType: string }> = [];
-	vi.spyOn(manager, "saveArtifact").mockImplementation(async (content: string, toolType: string) => {
+	const publish = async (content: string, toolType: string) => {
 		saved.push({ content, toolType });
 		return `art-${saved.length}`;
-	});
+	};
+	vi.spyOn(manager, "captureArtifactPublication").mockImplementation(() => publish);
 	return {
 		saved,
 		context: {

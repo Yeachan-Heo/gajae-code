@@ -322,6 +322,7 @@ describe("executeBash", () => {
 		expect(result.output).toContain("minimized\n");
 		expect(result.output).toContain("Bash output artifact save failed: artifact save rejected");
 		expect(result.output).not.toContain("artifact://");
+		expect(result.artifactFailureNoticeText).toBe("Bash output artifact save failed: artifact save rejected");
 	});
 
 	it("does not leak a long sensitive rejection message while preserving exit and failure diagnostic", async () => {

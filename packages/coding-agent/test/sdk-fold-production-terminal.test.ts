@@ -994,9 +994,13 @@ describe("SDK production ACP fold path", () => {
 		test(`ordinary unowned large completion queues and wakes with ${storage} storage`, async () => {
 			const mock = await createSession();
 			if (!created || !sessionManager) throw new Error("expected SDK fixture");
-			const save = vi.spyOn(sessionManager, "saveArtifact");
-			if (storage === "unavailable") save.mockResolvedValue(undefined);
-			if (storage === "refused") save.mockRejectedValue(new Error("private refusal"));
+			const originalPublication = sessionManager.captureArtifactPublication();
+			const publish = vi.fn((content: string, toolType: string) => {
+				if (storage === "unavailable") return Promise.resolve(undefined);
+				if (storage === "refused") return Promise.reject(new Error("private refusal"));
+				return originalPublication(content, toolType);
+			});
+			vi.spyOn(sessionManager, "captureArtifactPublication").mockImplementation(() => publish);
 			const manager = AsyncJobManager.instance();
 			if (!manager) throw new Error("expected SDK async manager");
 			const output = "ordinary large completion\n".repeat(1_000);
@@ -1008,7 +1012,7 @@ describe("SDK production ACP fold path", () => {
 			await withTimeout(queued, 5_000, "Ordinary completion did not reach the yield queue");
 			await created.session.yieldQueue.flush("idle");
 			expect(mock.calls.length).toBe(callsBeforeWake + 1);
-			expect(save).toHaveBeenCalledWith(output, "async");
+			expect(publish).toHaveBeenCalledWith(output, "async");
 			const wakeMessages = JSON.stringify(mock.calls[mock.calls.length - 1]?.context.messages);
 			expect(wakeMessages).toContain("ordinary large completion");
 			if (storage === "secured") {
@@ -1032,8 +1036,12 @@ describe("SDK production ACP fold path", () => {
 		const mock = await createSession();
 		if (!created || !sessionManager) throw new Error("expected SDK fixture");
 		const output = storage === "inline" ? "folded output\n" : "folded output\n".repeat(1_000);
-		const save = vi.spyOn(sessionManager, "saveArtifact");
-		if (storage === "refused") save.mockRejectedValue(new Error("private folded refusal"));
+		const originalPublication = sessionManager.captureArtifactPublication();
+		const publish = vi.fn((content: string, toolType: string) => {
+			if (storage === "refused") return Promise.reject(new Error("private folded refusal"));
+			return originalPublication(content, toolType);
+		});
+		vi.spyOn(sessionManager, "captureArtifactPublication").mockImplementation(() => publish);
 
 		const exit = Promise.withResolvers<{ exitCode: number | null; signal: string | null }>();
 		const released = Promise.withResolvers<void>();
@@ -1097,12 +1105,12 @@ describe("SDK production ACP fold path", () => {
 		expect(wakeMessages).toContain("folded output");
 		expect(wakeMessages).toContain("folded client-terminal wait");
 		if (storage === "refused") {
-			expect(save).toHaveBeenCalledWith(expect.stringContaining("folded output"), "async");
+			expect(publish).toHaveBeenCalledWith(expect.stringContaining("folded output"), "async");
 			expect(wakeMessages).toContain("storage unavailable");
 			expect(wakeMessages).not.toContain("artifact://");
 			expect(wakeMessages).not.toContain("private folded refusal");
 		} else {
-			expect(save).not.toHaveBeenCalled();
+			expect(publish).not.toHaveBeenCalled();
 		}
 		await created.session.yieldQueue.flush("idle");
 		expect(mock.calls.length).toBe(callsBeforeWake + 1);
