@@ -517,10 +517,8 @@ export class ArtifactManager {
 	#maxClaimContentBytes(): number {
 		const pathLimit = FILESYSTEM_PATH_MAX_BYTES - 1;
 		const directoryBytes = Buffer.byteLength(this.#dir, "utf8");
-		if (this.#store?.hasRetainedAuthority()) {
-			if (directoryBytes + 1 + STORE_PUBLICATION_TEMPORARY_BASENAME_BYTES > pathLimit) return 0;
+		if (this.#store?.hasRetainedAuthority())
 			return Math.max(0, Math.min(MAX_ARTIFACT_FILENAME_BYTES, pathLimit - directoryBytes - 1));
-		}
 		return Math.max(
 			0,
 			Math.min(
@@ -554,12 +552,17 @@ export class ArtifactManager {
 				}
 			}
 			let claimPath = path.join(this.#dir, claimName);
+			let usesDirectoryFd = false;
 			if (Buffer.byteLength(claimPath, "utf8") >= FILESYSTEM_PATH_MAX_BYTES) {
-				if (process.platform === "win32") return;
-				const fdRoot = process.platform === "linux" ? "/proc/self/fd" : "/dev/fd";
-				const { O_RDONLY, O_DIRECTORY } = fsSync.constants;
-				directoryFd = fsSync.openSync(this.#dir, O_RDONLY | (O_DIRECTORY ?? 0));
-				claimPath = path.join(fdRoot, String(directoryFd), claimName);
+				if (process.platform === "win32") {
+					claimPath = path.toNamespacedPath(claimPath);
+				} else {
+					const fdRoot = process.platform === "linux" ? "/proc/self/fd" : "/dev/fd";
+					const { O_RDONLY, O_DIRECTORY } = fsSync.constants;
+					directoryFd = fsSync.openSync(this.#dir, O_RDONLY | (O_DIRECTORY ?? 0));
+					claimPath = path.join(fdRoot, String(directoryFd), claimName);
+					usesDirectoryFd = true;
+				}
 			}
 			const stat = fsSync.lstatSync(claimPath, { bigint: true, throwIfNoEntry: false });
 			if (
@@ -569,7 +572,7 @@ export class ArtifactManager {
 				stat.size > BigInt(MAX_ARTIFACT_CLAIM_BYTES)
 			)
 				return;
-			const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fsSync.constants;
+			const { O_RDONLY, O_WRONLY, O_NOFOLLOW, O_NONBLOCK } = fsSync.constants;
 			const readFlags = O_RDONLY | (O_NOFOLLOW ?? 0) | (O_NONBLOCK ?? 0);
 			let fd: number;
 			try {
@@ -581,9 +584,11 @@ export class ArtifactManager {
 				fd = fsSync.openSync(claimPath, readFlags);
 			}
 			let bytes: Buffer;
+			let identity: { dev: bigint; ino: bigint };
 			try {
 				const before = fsSync.fstatSync(fd, { bigint: true });
 				if (!before.isFile() || before.nlink !== 1n || before.size !== stat.size) return;
+				identity = { dev: before.dev, ino: before.ino };
 				bytes = Buffer.alloc(Number(before.size));
 				let offset = 0;
 				while (offset < bytes.byteLength) {
@@ -595,6 +600,28 @@ export class ArtifactManager {
 				fsSync.closeSync(fd);
 			}
 			if (!matches(parseArtifactClaimBytes(bytes, id))) return;
+			if (usesDirectoryFd) {
+				const writeFlags = O_WRONLY | (O_NOFOLLOW ?? 0) | (O_NONBLOCK ?? 0);
+				let writableFd: number;
+				try {
+					writableFd = fsSync.openSync(claimPath, writeFlags);
+				} catch (error) {
+					const code = (error as NodeJS.ErrnoException | undefined)?.code;
+					if (code !== "EACCES" && code !== "EPERM") throw error;
+					fsSync.chmodSync(claimPath, Number(stat.mode & 0o777n) | 0o600);
+					writableFd = fsSync.openSync(claimPath, writeFlags);
+				}
+				try {
+					const after = fsSync.fstatSync(writableFd, { bigint: true });
+					if (!after.isFile() || after.nlink !== 1n || after.dev !== identity.dev || after.ino !== identity.ino)
+						return;
+					fsSync.fchmodSync(writableFd, 0o600);
+					fsSync.ftruncateSync(writableFd, 0);
+				} finally {
+					fsSync.closeSync(writableFd);
+				}
+				return;
+			}
 			const writeEmpty = () => writeExplicitOwnerOnlyTextSync(claimPath, "");
 			try {
 				writeEmpty();
@@ -776,10 +803,10 @@ export class ArtifactManager {
 			assertNamespaceNamedArtifactAllowed(filename);
 		}
 		using _write = this.#beginWrite();
+		this.#demoteClaimForNamedArtifact(filename);
 		await this.#ensureDir([filename]);
 		this.#assertNamespace();
 		this.#notePreOwnMutation();
-		this.#demoteClaimForNamedArtifact(filename);
 		if (this.#store) await this.#store.replace(filename, Buffer.from(content, "utf8"));
 		else if (this.#issuedPathRoot) this.#replaceAttemptBytes(filename, Buffer.from(content, "utf8"));
 		else {
@@ -801,10 +828,10 @@ export class ArtifactManager {
 			assertNamespaceNamedArtifactAllowed(filename);
 		}
 		using _write = this.#beginWrite();
+		this.#demoteClaimForNamedArtifact(filename);
 		await this.#ensureDir([filename]);
 		this.#assertNamespace();
 		this.#notePreOwnMutation();
-		this.#demoteClaimForNamedArtifact(filename);
 		if (this.#store) await this.#store.replace(filename, bytes);
 		else if (this.#issuedPathRoot) this.#replaceAttemptBytes(filename, bytes);
 		else {
@@ -956,10 +983,10 @@ export class ArtifactManager {
 			assertNamespaceNamedArtifactAllowed(filename);
 		}
 		using _write = this.#beginWrite();
+		this.#demoteClaimForNamedArtifact(filename);
 		await this.#ensureDir([filename]);
 		this.#assertNamespace();
 		this.#notePreOwnMutation();
-		this.#demoteClaimForNamedArtifact(filename);
 		const id = /^(\d+)\.[a-zA-Z0-9_-]+\.log$/.exec(filename)?.[1];
 		const proof =
 			id && this.#stagingParent && this.#allocatedIds.has(id)
@@ -1279,39 +1306,50 @@ export class ArtifactManager {
 	async save(content: string, toolType: string, options: ArtifactSaveOptions = {}): Promise<string> {
 		const assertOwner = options.assertOwner;
 		using _write = this.#beginWrite();
-		assertOwner?.();
-		await this.#ensureDir();
-		assertOwner?.();
-		this.#assertNamespace();
-		this.#notePreOwnMutation();
-		const id = String(
-			await this.#claimIdBlock(1, candidate => this.#claimFilenameForToolType(candidate, toolType), assertOwner),
-		);
-		assertOwner?.();
-		this.#assertNamespace();
-		this.#noteOwnMutation();
-		this.#allocatedIds.add(id);
-		const maxBytes = Math.max(0, options.maxBytes ?? DEFAULT_ARTIFACT_MAX_BYTES);
-		const contentBytes = Buffer.byteLength(content, "utf-8");
-		const published =
-			contentBytes > maxBytes
-				? (() => {
-						const truncated = truncateHeadBytes(content, maxBytes);
-						return `${truncated.text}\n[artifact truncated after ${truncated.bytes} bytes; omitted at least ${contentBytes - truncated.bytes} bytes]\n`;
-					})()
-				: content;
-		const filename = this.#filename(id, toolType);
-		this.#trackNamespaceToolType(id, toolType);
-		// A direct save never grants an external publication right.
-		const bytes = Buffer.from(published, "utf8");
-		assertOwner?.();
-		await this.#publishBytes(bytes, filename, undefined, assertOwner);
-		assertOwner?.();
-		this.#assertNamespace();
-		this.#reserveOwnArtifactId(filename);
-		this.#noteOwnMutation();
-		if (this.#stagingParent) this.#savedFiles.set(filename, { size: bytes.byteLength, digest: sha256(bytes) });
-		return id;
+		let id: string | undefined;
+		try {
+			assertOwner?.();
+			await this.#ensureDir();
+			assertOwner?.();
+			this.#assertNamespace();
+			this.#notePreOwnMutation();
+			id = String(
+				await this.#claimIdBlock(1, candidate => this.#claimFilenameForToolType(candidate, toolType), assertOwner),
+			);
+			assertOwner?.();
+			this.#assertNamespace();
+			this.#noteOwnMutation();
+			this.#allocatedIds.add(id);
+			const maxBytes = Math.max(0, options.maxBytes ?? DEFAULT_ARTIFACT_MAX_BYTES);
+			const contentBytes = Buffer.byteLength(content, "utf-8");
+			const published =
+				contentBytes > maxBytes
+					? (() => {
+							const truncated = truncateHeadBytes(content, maxBytes);
+							return `${truncated.text}\n[artifact truncated after ${truncated.bytes} bytes; omitted at least ${contentBytes - truncated.bytes} bytes]\n`;
+						})()
+					: content;
+			const filename = this.#filename(id, toolType);
+			this.#trackNamespaceToolType(id, toolType);
+			// A direct save never grants an external publication right.
+			const bytes = Buffer.from(published, "utf8");
+			assertOwner?.();
+			await this.#publishBytes(bytes, filename, undefined, assertOwner);
+			assertOwner?.();
+			this.#assertNamespace();
+			this.#reserveOwnArtifactId(filename);
+			this.#noteOwnMutation();
+			if (this.#stagingParent) this.#savedFiles.set(filename, { size: bytes.byteLength, digest: sha256(bytes) });
+			return id;
+		} catch (error) {
+			// A malformed receipt is fail-closed evidence and must keep the published claim intact.
+			if (
+				id !== undefined &&
+				!(error instanceof Error && error.message === "managed_replace_cleanup_receipt_invalid")
+			)
+				this.#demoteClaimToEmpty(id);
+			throw error;
+		}
 	}
 
 	/**

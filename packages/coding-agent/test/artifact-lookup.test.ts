@@ -1704,6 +1704,86 @@ describe("named-claim artifact lookup", () => {
 		}
 	});
 
+	it.skipIf(process.platform !== "linux")("clears a deep named claim before a failed plain named write", async () => {
+		const { root } = await openRoot(0);
+		const short = path.join(root, "short");
+		await fsp.mkdir(short, { mode: 0o700 });
+		fsSync.writeFileSync(path.join(short, ".artifact-id-0"), "0.read.log", { flag: "wx", mode: 0o600 });
+		fsSync.writeFileSync(path.join(short, "0.read.log"), "one", { flag: "wx", mode: 0o600 });
+		fsSync.writeFileSync(path.join(short, "0.a"), "old", { flag: "wx", mode: 0o600 });
+		let parent = path.join(root, "deep");
+		await fsp.mkdir(parent, { mode: 0o700 });
+		while (Buffer.byteLength(parent) < 3900) {
+			parent = path.join(parent, "d".repeat(100));
+			await fsp.mkdir(parent, { mode: 0o700 });
+		}
+		const tail = 4085 - Buffer.byteLength(parent) - 1;
+		const deep = path.join(parent, "e".repeat(tail));
+		expect(Buffer.byteLength(deep)).toBe(4085);
+		fsSync.renameSync(short, deep);
+		try {
+			const manager = new ArtifactManager(deep);
+			await expect(manager.replaceNamed("0.a", "two")).rejects.toThrow("ENAMETOOLONG");
+		} finally {
+			fsSync.renameSync(deep, short);
+		}
+		expect(fsSync.readFileSync(path.join(short, ".artifact-id-0"))).toEqual(Buffer.alloc(0));
+		const fresh = new ArtifactManager(short);
+		await expect(fresh.readRange("0")).rejects.toThrow("artifact://0 ambiguous id");
+	});
+
+	it.skipIf(process.platform !== "linux")("writes a named claim for a retained-store save near PATH_MAX", async () => {
+		const { root } = await openRoot(0);
+		let dir = path.join(root, "deep");
+		await fsp.mkdir(dir, { mode: 0o700 });
+		while (Buffer.byteLength(dir) < 3900) {
+			dir = path.join(dir, "d".repeat(100));
+			await fsp.mkdir(dir, { mode: 0o700 });
+		}
+		const remaining = 4045 - Buffer.byteLength(dir) - 1;
+		if (remaining > 0) {
+			dir = path.join(dir, "e".repeat(remaining));
+			await fsp.mkdir(dir, { mode: 0o700 });
+		}
+		expect(Buffer.byteLength(dir)).toBe(4045);
+		const store = new ManagedSessionDescendantStore(managedDirectoryRoot(root), dir);
+		stores.push(store);
+		const manager = new ArtifactManager(store);
+		expect(await manager.save("deep", "read")).toBe("0");
+		expect(await fsp.readFile(path.join(dir, ".artifact-id-0"), "utf8")).toBe("0.read.log");
+		expect(await manager.readRange("0")).toBe("deep");
+	});
+
+	it("empties a claim when save fails after claim publication", async () => {
+		{
+			const { store, dir } = await openRoot(0);
+			const manager = new ArtifactManager(store);
+			let calls = 0;
+			const assertOwner = () => {
+				if (++calls === 7) throw new Error("Tool session owner changed");
+			};
+			await expect(manager.save("hello", "read", { assertOwner })).rejects.toThrow("Tool session owner changed");
+			expect(fsSync.readFileSync(path.join(dir, ".artifact-id-0"))).toEqual(Buffer.alloc(0));
+		}
+		{
+			const { store, dir } = await openRoot(0);
+			const manager = new ArtifactManager(store);
+			const realPublish = store.publishNoReplace.bind(store);
+			const publish = vi
+				.spyOn(store, "publishNoReplace")
+				.mockImplementation(async (relativePath, bytes, onPublished) => {
+					if (!relativePath.startsWith(".artifact-id-")) throw new Error("body publication failed");
+					await realPublish(relativePath, bytes, onPublished);
+				});
+			try {
+				await expect(manager.save("hello", "read")).rejects.toThrow("body publication failed");
+			} finally {
+				publish.mockRestore();
+			}
+			expect(fsSync.readFileSync(path.join(dir, ".artifact-id-0"))).toEqual(Buffer.alloc(0));
+		}
+	});
+
 	it("leaves an empty claim when a plain staging filename exceeds NAME_MAX", async () => {
 		const toolType = "a".repeat(204);
 		expect(Buffer.byteLength(`0.${toolType}.log`)).toBe(210);
