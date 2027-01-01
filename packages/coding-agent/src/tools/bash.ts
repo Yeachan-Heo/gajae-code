@@ -11,15 +11,27 @@ import { projectSafeSpawnEnv, stripProjectSpawnHooks } from "@gajae-code/utils/s
 import * as z from "zod/v4";
 import { AsyncJobManager, type FoldReason } from "../async";
 import type { Settings } from "../config/settings";
-import {
-	type BashArtifactSaveResult,
-	type BashResult,
-	executeBash,
-	shapeBashWithSpotlight,
-} from "../exec/bash-executor";
+import { type BashArtifactSaveResult, type BashResult, executeBash, shapeBashWithGill } from "../exec/bash-executor";
 import { createMaskedStreamBatcher } from "../exec/masked-stream-batcher";
 import { NON_INTERACTIVE_ENV } from "../exec/non-interactive-env";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
+import {
+	createOutboundRedactor,
+	createOutboundRedactorFromSnapshot,
+	gillConfigProof,
+	gillTriggerBytes,
+	isJsonProtocolText,
+	loadOutboundSecretSnapshot,
+	mergeOutboundSecretSnapshots,
+	type OutboundSecretSnapshot,
+	resolveGillConfig,
+	resolveGillDecisionConfig,
+} from "../gill/config";
+import { buildGillCallContext } from "../gill/context";
+import { buildExhaustiveProjection } from "../gill/exhaustive";
+import { isExhaustiveRequest } from "../gill/intent";
+import { GILL_SEARCH_TERMS_FIELD, gillSearchTermsSchema } from "../gill/schema";
+import type { GillCallContext, GillDecisionMeta, GillSkipReason } from "../gill/types";
 import { buildGjcRuntimeSessionEnv, GJC_SKIP_PROJECT_SETTINGS_ENV } from "../gjc-runtime/goal-mode-request";
 import {
 	MANAGED_OWNER_PREDECESSOR_GENERATION_ENV,
@@ -81,23 +93,6 @@ import {
 	registerOwnedIfLineaged,
 	unregisterOwnedRegistration,
 } from "../session/terminal-abort";
-import {
-	createOutboundRedactor,
-	createOutboundRedactorFromSnapshot,
-	isJsonProtocolText,
-	loadOutboundSecretSnapshot,
-	mergeOutboundSecretSnapshots,
-	type OutboundSecretSnapshot,
-	resolveSpotlightConfig,
-	resolveSpotlightDecisionConfig,
-	spotlightConfigProof,
-	spotlightTriggerBytes,
-} from "../spotlight/config";
-import { buildSpotlightCallContext } from "../spotlight/context";
-import { buildExhaustiveProjection } from "../spotlight/exhaustive";
-import { isExhaustiveRequest } from "../spotlight/intent";
-import { SPOTLIGHT_SEARCH_TERMS_FIELD, spotlightSearchTermsSchema } from "../spotlight/schema";
-import type { SpotlightCallContext, SpotlightDecisionMeta, SpotlightSkipReason } from "../spotlight/types";
 import { renderStatusLine } from "../tui";
 import { CachedOutputBlock, getOutputBlockContentWidth } from "../tui/output-block";
 import { truncateToWidth } from "../tui/utils";
@@ -123,14 +118,14 @@ import {
 	formatArtifactReference,
 	formatOutputNotice,
 	formatStyledTruncationWarning,
+	gillShapedTruncationMeta,
 	hasBashArtifactFailureNotice,
 	type OutputMeta,
 	OutputMetaBuilder,
 	redactCompletionText,
 	resolveBashOutputSinkHeadBytes,
 	resolveBashOutputSinkTailBytes,
-	resolveSpotlightExhaustiveMaxInlineBytes,
-	spotlightShapedTruncationMeta,
+	resolveGillExhaustiveMaxInlineBytes,
 	stripOutputNotice,
 } from "./output-meta";
 import { pathKindInsideActiveWorkspace, resolveToCwd, runWithWorkspaceConfine } from "./path-utils";
@@ -955,12 +950,12 @@ const bashAsyncFields = {
 		.describe("Wait without model polling for all awaited jobs; requires async:true. End the turn after launching."),
 };
 const awaitRequiresAsync = (input: { await?: boolean; async?: boolean }) => !input.await || input.async === true;
-const bashSchemaBaseSpotlight = bashSchemaBase.extend({ [SPOTLIGHT_SEARCH_TERMS_FIELD]: spotlightSearchTermsSchema });
+const bashSchemaBaseGill = bashSchemaBase.extend({ [GILL_SEARCH_TERMS_FIELD]: gillSearchTermsSchema });
 const bashSchemaWithAsync = bashSchemaBase.extend(bashAsyncFields).refine(awaitRequiresAsync, {
 	message: "await:true requires async:true",
 	path: ["await"],
 });
-const bashSchemaWithAsyncSpotlight = bashSchemaBaseSpotlight.extend(bashAsyncFields).refine(awaitRequiresAsync, {
+const bashSchemaWithAsyncGill = bashSchemaBaseGill.extend(bashAsyncFields).refine(awaitRequiresAsync, {
 	message: "await:true requires async:true",
 	path: ["await"],
 });
@@ -968,8 +963,8 @@ const bashSchemaWithAsyncSpotlight = bashSchemaBaseSpotlight.extend(bashAsyncFie
 type BashToolSchema =
 	| typeof bashSchemaBase
 	| typeof bashSchemaWithAsync
-	| typeof bashSchemaBaseSpotlight
-	| typeof bashSchemaWithAsyncSpotlight;
+	| typeof bashSchemaBaseGill
+	| typeof bashSchemaWithAsyncGill;
 
 export interface BashToolInput {
 	command: string;
@@ -984,7 +979,7 @@ export interface BashToolInput {
 	output?: BashOutputOptions;
 	/** Accepted activity declaration, mirrored into {@link BashToolDetails.activity}. */
 	activity?: BashActivityDeclaration;
-	/** Optional Spotlight ranking terms; present in the schema only when Spotlight is enabled. */
+	/** Optional Gill ranking terms; present in the schema only when Gill is enabled. */
 	searchTerms?: string;
 }
 
@@ -1400,10 +1395,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	}
 
 	get parameters(): BashToolSchema {
-		const spotlightEnabled = this.session.settings.get("spotlight.enabled") === true;
-		if (this.#asyncEnabled && spotlightEnabled) return bashSchemaWithAsyncSpotlight;
+		const gillEnabled = this.session.settings.get("gill.enabled") === true;
+		if (this.#asyncEnabled && gillEnabled) return bashSchemaWithAsyncGill;
 		if (this.#asyncEnabled) return bashSchemaWithAsync;
-		if (spotlightEnabled) return bashSchemaBaseSpotlight;
+		if (gillEnabled) return bashSchemaBaseGill;
 		return bashSchemaBase;
 	}
 
@@ -1475,14 +1470,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const resultBuilder = toolResult(details)
 			.text(outputText)
 			.retention("bash", (result as OutputSummary).viewBytes);
-		const spotlightMeta = "spotlight" in result ? (result as BashResult).spotlight : undefined;
-		if (spotlightMeta) resultBuilder.spotlightDecision(spotlightMeta);
+		const gillMeta = "gill" in result ? (result as BashResult).gill : undefined;
+		if (gillMeta) resultBuilder.gillDecision(gillMeta);
 		const shapingMeta = "shaping" in result ? (result as BashResult).shaping : undefined;
 		if (shapingMeta) {
 			const shapedResult = result as BashResult;
 			resultBuilder.shaping(shapingMeta);
 			resultBuilder.truncationMeta(
-				spotlightShapedTruncationMeta({
+				gillShapedTruncationMeta({
 					artifactId: shapedResult.artifactId ?? shapingMeta.artifactId,
 					shape: shapingMeta,
 					totalBytes: shapedResult.totalBytes,
@@ -1490,7 +1485,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				}),
 			);
 		} else {
-			const exhaustiveTruncation = exhaustivePageableTruncationOptions(spotlightMeta, result.totalLines);
+			const exhaustiveTruncation = exhaustivePageableTruncationOptions(gillMeta, result.totalLines);
 			resultBuilder.truncationFromSummary(result, {
 				direction: exhaustiveTruncation ? "head" : "tail",
 				...(shortArtifactInBody || exhaustiveTruncation ? { noticeOwner: "body" } : {}),
@@ -1500,24 +1495,24 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}
 		this.#buildResultText(result, timeoutSec, outputText);
 		const built = resultBuilder.done();
-		if (!spotlightMeta || (spotlightMeta.outcome !== "skipped" && spotlightMeta.stage !== undefined)) {
+		if (!gillMeta || (gillMeta.outcome !== "skipped" && gillMeta.stage !== undefined)) {
 			return built;
 		}
 		const builtDetails = built.details as BashToolDetails | undefined;
 		const finalMeta = builtDetails?.meta;
 		const finalVisibleText = outputText + formatOutputNotice(finalMeta);
 		const finalTokens = estimateTextTokensHeuristic(finalVisibleText);
-		const disabled = spotlightMeta.enabled === false || this.session.settings.get("spotlight.enabled") !== true;
-		const finalizedSpotlight: SpotlightDecisionMeta = {
-			...spotlightMeta,
-			stage: spotlightMeta.stage ?? (disabled ? "disabled" : "shaping"),
-			...(spotlightMeta.outcome === "skipped" ? { tokensBefore: finalTokens, tokensAfter: finalTokens } : {}),
+		const disabled = gillMeta.enabled === false || this.session.settings.get("gill.enabled") !== true;
+		const finalizedGill: GillDecisionMeta = {
+			...gillMeta,
+			stage: gillMeta.stage ?? (disabled ? "disabled" : "shaping"),
+			...(gillMeta.outcome === "skipped" ? { tokensBefore: finalTokens, tokensAfter: finalTokens } : {}),
 		};
 		return {
 			...built,
 			details: {
 				...(builtDetails ?? { timeoutSeconds: timeoutSec }),
-				meta: { ...(finalMeta ?? {}), spotlight: finalizedSpotlight },
+				meta: { ...(finalMeta ?? {}), gill: finalizedGill },
 			},
 		};
 	}
@@ -1572,24 +1567,24 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		return result.content.find(block => block.type === "text")?.text ?? "";
 	}
 
-	async #spotlightContextFor(
+	async #gillContextFor(
 		command: string,
 		toolCallId: string | undefined,
 		ctx: AgentToolContext | undefined,
 		searchTerms?: string,
 	): Promise<
 		| {
-				readonly context: () => Promise<SpotlightCallContext | undefined>;
+				readonly context: () => Promise<GillCallContext | undefined>;
 				readonly secretSnapshot: OutboundSecretSnapshot | undefined;
 				readonly authStorage: DecisionCredentialStore | undefined;
 				readonly credentialSessionId: string | undefined;
-				readonly contextFailureReason?: SpotlightSkipReason;
+				readonly contextFailureReason?: GillSkipReason;
 		  }
 		| undefined
 	> {
 		const settings = this.session.settings;
-		const spotlightContextEnabled = settings.get("spotlight.enabled") === true && ctx?.sessionManager !== undefined;
-		const sessionManager = spotlightContextEnabled ? ctx?.sessionManager : undefined;
+		const gillContextEnabled = settings.get("gill.enabled") === true && ctx?.sessionManager !== undefined;
+		const sessionManager = gillContextEnabled ? ctx?.sessionManager : undefined;
 		// Pin the branch and secrets at tool admission so a long/background command cannot
 		// pick up later branch text or lose redaction when its secrets file disappears.
 		const branch = sessionManager ? [...sessionManager.getBranch()] : [];
@@ -1623,7 +1618,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			authStorage: ctx?.modelRegistry?.authStorage as DecisionCredentialStore | undefined,
 			credentialSessionId: ctx?.credentialSessionId,
 			context: async () => {
-				if (!spotlightContextEnabled || !sessionManager) return undefined;
+				if (!gillContextEnabled || !sessionManager) return undefined;
 				let redact = admissionRedactor?.redact;
 				if (settings.get("secrets.enabled") === true) {
 					try {
@@ -1632,7 +1627,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						return undefined;
 					}
 				}
-				return buildSpotlightCallContext({
+				return buildGillCallContext({
 					branch,
 					toolName: "bash",
 					toolCallId,
@@ -1665,12 +1660,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		outputView?: OutputView;
 		/** Accepted activity declaration, mirrored into job progress and result details. */
 		activity?: BashActivityDeclaration;
-		/** Lazy Spotlight call context for shaping large Bash output when enabled. */
-		spotlightContext?: () => SpotlightCallContext | undefined | Promise<SpotlightCallContext | undefined>;
-		spotlightSecretSnapshot?: OutboundSecretSnapshot;
-		spotlightAuthStorage?: DecisionCredentialStore;
-		spotlightCredentialSessionId?: string;
-		spotlightContextFailureReason?: SpotlightSkipReason;
+		/** Lazy Gill call context for shaping large Bash output when enabled. */
+		gillContext?: () => GillCallContext | undefined | Promise<GillCallContext | undefined>;
+		gillSecretSnapshot?: OutboundSecretSnapshot;
+		gillAuthStorage?: DecisionCredentialStore;
+		gillCredentialSessionId?: string;
+		gillContextFailureReason?: GillSkipReason;
 	}): Promise<ManagedBashJobHandle> {
 		const manager = this.#resolveOwnedJobManager();
 		if (!manager) {
@@ -1678,8 +1673,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}
 
 		const jobRedaction: BashAdmissionRedaction = {
-			snapshot: options.spotlightSecretSnapshot,
-			admissionFailed: options.spotlightContextFailureReason === "redaction-failed",
+			snapshot: options.gillSecretSnapshot,
+			admissionFailed: options.gillContextFailureReason === "redaction-failed",
 		};
 		const rawLabel = options.directMasterSpawn ? "gjc sdk spawn" : options.command;
 		const label = truncateBackgroundLabel(
@@ -1775,12 +1770,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 										this.session.settings,
 										jobRedaction,
 									),
-								spotlightContext: options.spotlightContext,
-								spotlightSecretSnapshot: options.spotlightSecretSnapshot,
-								spotlightAuthStorage: options.spotlightAuthStorage,
-								spotlightCredentialSessionId: options.spotlightCredentialSessionId,
-								spotlightContextFailureReason: options.spotlightContextFailureReason,
-								spotlightNoticeText: formatBashNoticeReserve(options.notices),
+								gillContext: options.gillContext,
+								gillSecretSnapshot: options.gillSecretSnapshot,
+								gillAuthStorage: options.gillAuthStorage,
+								gillCredentialSessionId: options.gillCredentialSessionId,
+								gillContextFailureReason: options.gillContextFailureReason,
+								gillNoticeText: formatBashNoticeReserve(options.notices),
 								baselineIncludesTruncationNotice: true,
 							});
 					await outputBatcher.flush();
@@ -2443,7 +2438,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}
 		const artifactPublication = this.session.captureArtifactPublication?.();
 		const prepared = await this.#prepareBashExecution(input, opts.ctx, opts.signal);
-		const monitorInvocation = await this.#spotlightContextFor(prepared.command, opts.toolCallId, opts.ctx);
+		const monitorInvocation = await this.#gillContextFor(prepared.command, opts.toolCallId, opts.ctx);
 		const monitorRedaction: BashAdmissionRedaction = {
 			snapshot: monitorInvocation?.secretSnapshot,
 			admissionFailed: monitorInvocation?.contextFailureReason === "redaction-failed",
@@ -2543,8 +2538,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						oneShot: true,
 						ignoreShellPrefix: this.#isolateRestrictedShell() || prepared.directMasterSpawn,
 						disableShellSnapshot: true,
-						spotlightSecretSnapshot: monitorInvocation?.secretSnapshot,
-						spotlightContextFailureReason: monitorInvocation?.contextFailureReason,
+						gillSecretSnapshot: monitorInvocation?.secretSnapshot,
+						gillContextFailureReason: monitorInvocation?.contextFailureReason,
 						internalRawChunk: true,
 						onRawChunk: chunk => outputBatcher.push(chunk),
 						onMinimizedSave: originalText =>
@@ -2674,10 +2669,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			throw new ToolError("The output option is not supported for direct master spawn; retry without it.");
 		}
 		if (directMasterSpawn && masterCapability !== undefined && !asyncRequested) {
-			const spotlightInvocation = await this.#spotlightContextFor(command, toolCallId, ctx, searchTerms);
+			const gillInvocation = await this.#gillContextFor(command, toolCallId, ctx, searchTerms);
 			const directRedaction: BashAdmissionRedaction = {
-				snapshot: spotlightInvocation?.secretSnapshot,
-				admissionFailed: spotlightInvocation?.contextFailureReason === "redaction-failed",
+				snapshot: gillInvocation?.secretSnapshot,
+				admissionFailed: gillInvocation?.contextFailureReason === "redaction-failed",
 			};
 			try {
 				return await this.#executeDirectMasterSpawn(
@@ -2706,7 +2701,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			if (!asyncManager) {
 				throw new ToolError("Async job manager unavailable for this session.");
 			}
-			const spotlightInvocation = await this.#spotlightContextFor(command, toolCallId, ctx, searchTerms);
+			const gillInvocation = await this.#gillContextFor(command, toolCallId, ctx, searchTerms);
 			const job = await this.#startManagedBashJob({
 				await: awaitRequested,
 				command,
@@ -2725,11 +2720,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				artifactPublication,
 				outputView,
 				activity,
-				spotlightContext: spotlightInvocation?.context,
-				spotlightSecretSnapshot: spotlightInvocation?.secretSnapshot,
-				spotlightAuthStorage: spotlightInvocation?.authStorage,
-				spotlightCredentialSessionId: spotlightInvocation?.credentialSessionId,
-				spotlightContextFailureReason: spotlightInvocation?.contextFailureReason,
+				gillContext: gillInvocation?.context,
+				gillSecretSnapshot: gillInvocation?.secretSnapshot,
+				gillAuthStorage: gillInvocation?.authStorage,
+				gillCredentialSessionId: gillInvocation?.credentialSessionId,
+				gillContextFailureReason: gillInvocation?.contextFailureReason,
 			});
 			const jobGeneration = asyncManager.getJob(job.jobId)?.generation ?? job.jobId;
 			job.setBackgrounded(true);
@@ -2768,7 +2763,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				: undefined;
 			const startBackgrounded = autoBackgroundWaitMs === 0;
 			const foreground = new BashForeground();
-			const spotlightInvocation = await this.#spotlightContextFor(command, toolCallId, ctx, searchTerms);
+			const gillInvocation = await this.#gillContextFor(command, toolCallId, ctx, searchTerms);
 			const job = await this.#startManagedBashJob({
 				command,
 				commandCwd,
@@ -2791,11 +2786,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				artifactPublication,
 				outputView,
 				activity,
-				spotlightContext: spotlightInvocation?.context,
-				spotlightSecretSnapshot: spotlightInvocation?.secretSnapshot,
-				spotlightAuthStorage: spotlightInvocation?.authStorage,
-				spotlightCredentialSessionId: spotlightInvocation?.credentialSessionId,
-				spotlightContextFailureReason: spotlightInvocation?.contextFailureReason,
+				gillContext: gillInvocation?.context,
+				gillSecretSnapshot: gillInvocation?.secretSnapshot,
+				gillAuthStorage: gillInvocation?.authStorage,
+				gillCredentialSessionId: gillInvocation?.credentialSessionId,
+				gillContextFailureReason: gillInvocation?.contextFailureReason,
 			});
 			const jobGeneration = ownedManager.getJob(job.jobId)?.generation ?? job.jobId;
 			if (startBackgrounded) {
@@ -2881,15 +2876,15 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						outputView?.maxBytes,
 					);
 					const redacted = await redactCompletionText(this.session.settings, failure, {
-						snapshot: spotlightInvocation?.secretSnapshot,
-						admissionFailed: spotlightInvocation?.contextFailureReason === "redaction-failed",
+						snapshot: gillInvocation?.secretSnapshot,
+						admissionFailed: gillInvocation?.contextFailureReason === "redaction-failed",
 					});
 					throw new ToolAbortError(redacted.ok ? redacted.text : redacted.message);
 				}
 				const failure = formatManagedAbortFailure(undefined, undefined, job.getLatestText(), outputView?.maxBytes);
 				const redacted = await redactCompletionText(this.session.settings, failure, {
-					snapshot: spotlightInvocation?.secretSnapshot,
-					admissionFailed: spotlightInvocation?.contextFailureReason === "redaction-failed",
+					snapshot: gillInvocation?.secretSnapshot,
+					admissionFailed: gillInvocation?.contextFailureReason === "redaction-failed",
 				});
 				throw new ToolAbortError(redacted.ok ? redacted.text : redacted.message);
 			}
@@ -2910,7 +2905,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}
 		if (clientBridge?.capabilities.terminal && clientBridge.createTerminal && !pty) {
 			const clientAdmission = ownedManager?.reserveCapacity();
-			const spotlightInvocation = await this.#spotlightContextFor(command, toolCallId, ctx, searchTerms);
+			const gillInvocation = await this.#gillContextFor(command, toolCallId, ctx, searchTerms);
 			const prepareAcpTerminalOutput = (
 				current: ClientBridgeTerminalOutput,
 				publication: SessionArtifactPublication | undefined,
@@ -2918,13 +2913,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			) =>
 				prepareClientTerminalOutput(this.session, current, publication, outputView, {
 					...options,
-					snapshot: spotlightInvocation?.secretSnapshot,
-					admissionFailed: spotlightInvocation?.contextFailureReason === "redaction-failed",
+					snapshot: gillInvocation?.secretSnapshot,
+					admissionFailed: gillInvocation?.contextFailureReason === "redaction-failed",
 				});
 			const redactAcpFailure = async (message: string): Promise<string> => {
 				const redacted = await redactCompletionText(this.session.settings, message, {
-					snapshot: spotlightInvocation?.secretSnapshot,
-					admissionFailed: spotlightInvocation?.contextFailureReason === "redaction-failed",
+					snapshot: gillInvocation?.secretSnapshot,
+					admissionFailed: gillInvocation?.contextFailureReason === "redaction-failed",
 				});
 				return redacted.ok ? redacted.text : redacted.message;
 			};
@@ -3079,8 +3074,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			const acpOutputBatcher = createMaskedStreamBatcher({
 				settings: this.session.settings,
 				redaction: {
-					snapshot: spotlightInvocation?.secretSnapshot,
-					admissionFailed: spotlightInvocation?.contextFailureReason === "redaction-failed",
+					snapshot: gillInvocation?.secretSnapshot,
+					admissionFailed: gillInvocation?.contextFailureReason === "redaction-failed",
 				},
 				emit: text => {
 					if (bridgeJobId) ownedManager?.appendOutput(bridgeJobId, text);
@@ -3482,21 +3477,19 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					cancelled: false,
 				};
 
-				const spotlightConfig =
-					spotlightInvocation && !outputView ? resolveSpotlightConfig(this.session.settings) : undefined;
+				const gillConfig = gillInvocation && !outputView ? resolveGillConfig(this.session.settings) : undefined;
 				let bridgeExhaustiveProjection = false;
 				if (
 					!finalOutput.truncated &&
-					spotlightConfig &&
+					gillConfig &&
 					prepared.processedOutput?.complete &&
 					prepared.processedOutput.text.length > 0
 				) {
-					const spotlightSourceText = prepared.processedOutput.text;
-					const spotlightSourceBytes = Buffer.byteLength(spotlightSourceText, "utf-8");
-					const spotlightTrigger = spotlightTriggerBytes(spotlightConfig, "bash");
+					const gillSourceText = prepared.processedOutput.text;
+					const gillSourceBytes = Buffer.byteLength(gillSourceText, "utf-8");
+					const gillTrigger = gillTriggerBytes(gillConfig, "bash");
 					const decisionFallbackEnabled =
-						spotlightConfig.url === undefined &&
-						resolveSpotlightDecisionConfig(this.session.settings) !== undefined;
+						gillConfig.url === undefined && resolveGillDecisionConfig(this.session.settings) !== undefined;
 					const baselineMeta = new OutputMetaBuilder();
 					baselineMeta.truncationFromSummary(prepared.summary, { direction: "tail" });
 					const baselineText = `${prepared.summary.output}${formatOutputNotice(baselineMeta.get())}`;
@@ -3513,61 +3506,61 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					bridgeBaselineNotices.push(...bridgeShapeNotices);
 					const baselineVisibleText = baselineText + formatBashNoticeReserve(bridgeBaselineNotices);
 					const shapeVisibleSuffix = formatBashNoticeReserve(bridgeShapeNotices);
-					const context = await spotlightInvocation?.context();
+					const context = await gillInvocation?.context();
 					if (!context) {
 						const baselineTokens = estimateTextTokensHeuristic(baselineVisibleText);
 						bridgeResult = {
 							...bridgeResult,
-							spotlight: {
+							gill: {
 								version: 1,
 								enabled: true,
 								stage: "shaping",
 								outcome: "skipped",
-								reason: spotlightInvocation?.contextFailureReason ?? "redaction-failed",
-								sourceBytes: spotlightSourceBytes,
-								triggerBytes: spotlightTrigger,
+								reason: gillInvocation?.contextFailureReason ?? "redaction-failed",
+								sourceBytes: gillSourceBytes,
+								triggerBytes: gillTrigger,
 								tokensBefore: baselineTokens,
 								tokensAfter: baselineTokens,
-								...spotlightConfigProof(spotlightConfig),
+								...gillConfigProof(gillConfig),
 								decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
 							},
 						};
 					} else {
 						const artifactPublisher = createBashArtifactPublisher(artifactPublication, this.session.settings, {
-							snapshot: spotlightInvocation?.secretSnapshot,
-							admissionFailed: spotlightInvocation?.contextFailureReason === "redaction-failed",
+							snapshot: gillInvocation?.secretSnapshot,
+							admissionFailed: gillInvocation?.contextFailureReason === "redaction-failed",
 						});
-						let spotlightHandled = false;
+						let gillHandled = false;
 						let acpArtifactMasker: ((text: string) => string) | undefined;
 						let acpRedactionFailed = false;
-						let acpProjectionSource = spotlightSourceText;
+						let acpProjectionSource = gillSourceText;
 						if (
 							this.session.settings.get("secrets.enabled") === true ||
-							(spotlightInvocation?.secretSnapshot?.entries.length ?? 0) > 0
+							(gillInvocation?.secretSnapshot?.entries.length ?? 0) > 0
 						) {
 							try {
 								acpArtifactMasker = (
-									await createOutboundRedactor(this.session.settings, spotlightInvocation?.secretSnapshot)
+									await createOutboundRedactor(this.session.settings, gillInvocation?.secretSnapshot)
 								)?.redact;
 							} catch {
 								acpRedactionFailed = true;
 							}
 						}
 						if (acpArtifactMasker) {
-							const maskedSource = acpArtifactMasker(spotlightSourceText);
-							if (countNewlines(maskedSource) !== countNewlines(spotlightSourceText)) {
+							const maskedSource = acpArtifactMasker(gillSourceText);
+							if (countNewlines(maskedSource) !== countNewlines(gillSourceText)) {
 								acpRedactionFailed = true;
 							} else {
 								acpProjectionSource = maskedSource;
 							}
 						}
 						const acpRawNewlines = Math.max(0, (prepared.summary.totalLines ?? 0) - 1);
-						const acpSourceNewlines = countNewlines(spotlightSourceText);
+						const acpSourceNewlines = countNewlines(gillSourceText);
 						if (
-							spotlightConfig.exhaustiveEnabled &&
+							gillConfig.exhaustiveEnabled &&
 							isExhaustiveRequest(context) &&
-							spotlightSourceBytes >= spotlightTrigger &&
-							spotlightSourceBytes === prepared.summary.totalBytes &&
+							gillSourceBytes >= gillTrigger &&
+							gillSourceBytes === prepared.summary.totalBytes &&
 							(prepared.summary.columnTruncatedLines ?? 0) === 0 &&
 							(prepared.summary.artifactTruncatedBytes ?? 0) === 0 &&
 							acpSourceNewlines === acpRawNewlines &&
@@ -3585,7 +3578,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								sourceText: acpProjectionSource,
 								matchMode: "all-lines",
 								maxInlineBytes:
-									resolveSpotlightExhaustiveMaxInlineBytes(this.session.settings) -
+									resolveGillExhaustiveMaxInlineBytes(this.session.settings) -
 									Buffer.byteLength(reservedNoticeText, "utf-8"),
 								signal: runSignal ?? signal,
 								saveArtifact: async (original: string): Promise<string | undefined> => {
@@ -3630,11 +3623,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 									reason: projection.completeInOutput
 										? ("complete-list" as const)
 										: ("pageable-original" as const),
-									sourceBytes: spotlightSourceBytes,
-									triggerBytes: spotlightTrigger,
+									sourceBytes: gillSourceBytes,
+									triggerBytes: gillTrigger,
 									tokensBefore: estimateTextTokensHeuristic(baselineVisibleText),
 									tokensAfter: estimateTextTokensHeuristic(projection.text + reservedNoticeText),
-									...spotlightConfigProof(spotlightConfig),
+									...gillConfigProof(gillConfig),
 									decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
 									exhaustive: {
 										matchedLines: projection.matchedLines,
@@ -3669,69 +3662,69 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 									outputBytes: Buffer.byteLength(projection.text, "utf-8"),
 									...(projection.artifactId === undefined ? {} : { artifactId: projection.artifactId }),
 									truncated: projection.pageable,
-									spotlight: projectionMeta,
+									gill: projectionMeta,
 								};
 								bridgeExhaustiveProjection = true;
-								spotlightHandled = true;
+								gillHandled = true;
 							} else if (projectionResult.reason === "aborted") {
 								bridgeResult = {
 									...bridgeResult,
-									spotlight: {
+									gill: {
 										version: 1,
 										enabled: true,
 										stage: "shaping",
 										outcome: "skipped",
 										reason: "aborted",
-										sourceBytes: spotlightSourceBytes,
-										triggerBytes: spotlightTrigger,
-										...spotlightConfigProof(spotlightConfig),
+										sourceBytes: gillSourceBytes,
+										triggerBytes: gillTrigger,
+										...gillConfigProof(gillConfig),
 										decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
 									},
 								};
-								spotlightHandled = true;
+								gillHandled = true;
 							}
 						}
-						if (!spotlightHandled) {
-							const spotlightOutcome = await shapeBashWithSpotlight({
+						if (!gillHandled) {
+							const gillOutcome = await shapeBashWithGill({
 								settings: this.session.settings,
-								config: spotlightConfig,
+								config: gillConfig,
 								context,
-								sourceText: spotlightSourceText,
+								sourceText: gillSourceText,
 								baselineText: baselineVisibleText,
 								...(shapeVisibleSuffix.length === 0 ? {} : { visibleSuffix: shapeVisibleSuffix }),
 								baselineTruncated: prepared.summary.truncated,
 								baseline: prepared.summary,
 								artifactPublisher,
-								secretSnapshot: spotlightInvocation?.secretSnapshot,
+								secretSnapshot: gillInvocation?.secretSnapshot,
 								decisionAuth: {
-									...(spotlightInvocation?.authStorage === undefined
+									...(gillInvocation?.authStorage === undefined
 										? {}
-										: { authStorage: spotlightInvocation.authStorage }),
-									...(spotlightInvocation?.credentialSessionId === undefined
+										: { authStorage: gillInvocation.authStorage }),
+									...(gillInvocation?.credentialSessionId === undefined
 										? {}
-										: { credentialSessionId: spotlightInvocation.credentialSessionId }),
+										: { credentialSessionId: gillInvocation.credentialSessionId }),
 								},
 								signal: runSignal ?? signal,
 							});
-							bridgeResult = { ...bridgeResult, spotlight: spotlightOutcome.decision };
-							const spotlightShape = spotlightOutcome.shaped;
-							if (spotlightShape) {
+							bridgeResult = { ...bridgeResult, gill: gillOutcome.decision };
+							const gillShape = gillOutcome.shaped;
+							if (gillShape) {
 								bridgeResult = {
 									...bridgeResult,
-									output: spotlightShape.text,
-									outputLines: spotlightShape.outputLines,
-									outputBytes: spotlightShape.outputBytes,
-									artifactId: spotlightShape.artifactId,
+									output: gillShape.text,
+									outputLines: gillShape.outputLines,
+									outputBytes: gillShape.outputBytes,
+									artifactId: gillShape.artifactId,
 									truncated: true,
-									shaping: spotlightShape.meta,
+									shaping: gillShape.meta,
 								};
 							}
 						}
 					}
-				} else if (spotlightConfig) {
-					const spotlightSourceText = prepared.processedOutput?.text ?? "";
-					const spotlightSourceBytes = Buffer.byteLength(spotlightSourceText, "utf-8");
-					const spotlightTrigger = spotlightTriggerBytes(spotlightConfig, "bash");
+				} else if (gillConfig) {
+					const gillSourceText = prepared.processedOutput?.text ?? "";
+					const gillSourceBytes = Buffer.byteLength(gillSourceText, "utf-8");
+					const gillTrigger = gillTriggerBytes(gillConfig, "bash");
 					const baselineMeta = new OutputMetaBuilder();
 					baselineMeta.truncationFromSummary(prepared.summary, { direction: "tail" });
 					const baselineText = `${prepared.summary.output}${formatOutputNotice(baselineMeta.get())}`;
@@ -3744,32 +3737,31 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						baselineText + formatBashNoticeReserve(fallbackNotices),
 					);
 					const decisionFallbackEnabled =
-						spotlightConfig.url === undefined &&
-						resolveSpotlightDecisionConfig(this.session.settings) !== undefined;
+						gillConfig.url === undefined && resolveGillDecisionConfig(this.session.settings) !== undefined;
 					const reason =
-						spotlightInvocation?.contextFailureReason ??
+						gillInvocation?.contextFailureReason ??
 						(finalOutput.truncated
 							? "truncated-source"
 							: prepared.processedOutput?.complete !== true
 								? "not-eligible"
-								: spotlightSourceText.length === 0
+								: gillSourceText.length === 0
 									? "too-small"
-									: spotlightSourceBytes < spotlightTrigger
+									: gillSourceBytes < gillTrigger
 										? "too-small"
 										: "not-eligible");
 					bridgeResult = {
 						...bridgeResult,
-						spotlight: {
+						gill: {
 							version: 1,
 							enabled: true,
 							stage: "shaping",
 							outcome: "skipped",
 							reason,
-							sourceBytes: spotlightSourceBytes,
-							triggerBytes: spotlightTrigger,
+							sourceBytes: gillSourceBytes,
+							triggerBytes: gillTrigger,
 							tokensBefore: baselineTokens,
 							tokensAfter: baselineTokens,
-							...spotlightConfigProof(spotlightConfig),
+							...gillConfigProof(gillConfig),
 							decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
 						},
 					};
@@ -3778,8 +3770,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				bridgeResult = await maskAcpBridgeOutput(
 					bridgeResult,
 					this.session.settings,
-					spotlightInvocation?.secretSnapshot,
-					spotlightInvocation?.contextFailureReason === "redaction-failed",
+					gillInvocation?.secretSnapshot,
+					gillInvocation?.contextFailureReason === "redaction-failed",
 				);
 
 				const bridgeNotices: string[] = [];
@@ -3986,8 +3978,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						outputView?.maxBytes,
 					);
 					const redacted = await redactCompletionText(this.session.settings, failure, {
-						snapshot: spotlightInvocation?.secretSnapshot,
-						admissionFailed: spotlightInvocation?.contextFailureReason === "redaction-failed",
+						snapshot: gillInvocation?.secretSnapshot,
+						admissionFailed: gillInvocation?.contextFailureReason === "redaction-failed",
 					});
 					throw new ToolAbortError(redacted.ok ? redacted.text : redacted.message);
 				}
@@ -3998,8 +3990,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					outputView?.maxBytes,
 				);
 				const redacted = await redactCompletionText(this.session.settings, failure, {
-					snapshot: spotlightInvocation?.secretSnapshot,
-					admissionFailed: spotlightInvocation?.contextFailureReason === "redaction-failed",
+					snapshot: gillInvocation?.secretSnapshot,
+					admissionFailed: gillInvocation?.contextFailureReason === "redaction-failed",
 				});
 				throw new ToolAbortError(redacted.ok ? redacted.text : redacted.message);
 			}
@@ -4028,10 +4020,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				"Interactive PTY execution is unavailable in a confined session because the PTY shell starts before the sandbox. Run the command without pty.",
 			);
 		}
-		const spotlightInvocation = await this.#spotlightContextFor(command, toolCallId, ctx, searchTerms);
+		const gillInvocation = await this.#gillContextFor(command, toolCallId, ctx, searchTerms);
 		const ptyRedaction: BashAdmissionRedaction = {
-			snapshot: spotlightInvocation?.secretSnapshot,
-			admissionFailed: spotlightInvocation?.contextFailureReason === "redaction-failed",
+			snapshot: gillInvocation?.secretSnapshot,
+			admissionFailed: gillInvocation?.contextFailureReason === "redaction-failed",
 		};
 
 		// Track masked output for streaming previews (tail only)
@@ -4321,15 +4313,15 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					},
 					onMinimizedSave: originalText =>
 						publishBashOriginalArtifact(artifactPublication, originalText, this.session.settings, {
-							snapshot: spotlightInvocation?.secretSnapshot,
-							admissionFailed: spotlightInvocation?.contextFailureReason === "redaction-failed",
+							snapshot: gillInvocation?.secretSnapshot,
+							admissionFailed: gillInvocation?.contextFailureReason === "redaction-failed",
 						}),
-					spotlightContext: spotlightInvocation?.context,
-					spotlightSecretSnapshot: spotlightInvocation?.secretSnapshot,
-					spotlightAuthStorage: spotlightInvocation?.authStorage,
-					spotlightCredentialSessionId: spotlightInvocation?.credentialSessionId,
-					spotlightContextFailureReason: spotlightInvocation?.contextFailureReason,
-					spotlightNoticeText: formatBashNoticeReserve(pendingNotices),
+					gillContext: gillInvocation?.context,
+					gillSecretSnapshot: gillInvocation?.secretSnapshot,
+					gillAuthStorage: gillInvocation?.authStorage,
+					gillCredentialSessionId: gillInvocation?.credentialSessionId,
+					gillContextFailureReason: gillInvocation?.contextFailureReason,
+					gillNoticeText: formatBashNoticeReserve(pendingNotices),
 					baselineIncludesTruncationNotice: true,
 					ignoreShellPrefix: this.#isolateRestrictedShell() || directMasterSpawn,
 					// Even an ordinary command name could be a destructive snapshot alias.

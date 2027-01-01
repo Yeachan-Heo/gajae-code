@@ -6,6 +6,7 @@ import { Text } from "@gajae-code/tui";
 import { prompt, untilAborted } from "@gajae-code/utils";
 import type * as z from "zod/v4";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
+import { createOutboundRedactor } from "../gill/config";
 import type { Theme } from "../modes/theme/theme";
 import astGrepDescription from "../prompts/tools/ast-grep.md" with { type: "text" };
 import {
@@ -13,12 +14,12 @@ import {
 	activeOutputRedactor,
 	activeOutputSecretSnapshot,
 } from "../session/streaming-output";
-import { createOutboundRedactor } from "../spotlight/config";
 import { Ellipsis, renderStatusLine, truncateToWidth } from "../tui";
 import type { ToolSession } from ".";
 import { confinedAstGrep } from "./confine-walk";
 import { wrapUntrustedContent } from "./fetch";
 import { createFileRecorder, formatResultPath } from "./file-recorder";
+import { type AstGrepToolSchema, type astGrepSchemaWithGill, astGrepToolSchemaForSession } from "./gill-tool-schemas";
 import { formatGroupedFiles } from "./grouped-file-output";
 import { renderGroupedFileTree } from "./grouped-file-tree";
 import { formatMatchLine } from "./match-line-format";
@@ -37,11 +38,6 @@ import {
 	PREVIEW_LIMITS,
 	splitGroupsByBlankLine,
 } from "./render-utils";
-import {
-	type AstGrepToolSchema,
-	type astGrepSchemaWithSpotlight,
-	astGrepToolSchemaForSession,
-} from "./spotlight-tool-schemas";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 
@@ -209,7 +205,7 @@ export class AstGrepTool implements AgentTool<AstGrepToolSchema, AstGrepToolDeta
 
 	async execute(
 		_toolCallId: string,
-		params: z.infer<typeof astGrepSchemaWithSpotlight>,
+		params: z.infer<typeof astGrepSchemaWithGill>,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<AstGrepToolDetails>,
 		_context?: AgentToolContext,

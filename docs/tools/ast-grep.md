@@ -21,7 +21,7 @@
 | `pat` | `string` | Yes | Single AST pattern. The wrapper trims it and rejects empty strings. |
 | `paths` | `string[]` | Yes | One or more files, directories, globs, or internal URLs with backing files. Empty entries are rejected. Globs are forbidden for internal URLs. |
 | `skip` | `number` | No | Match offset. Defaults to `0`, then `Math.floor(...)`; negatives and non-finite values fail. |
-| `searchTerms` | `string` | No | Present in the schema only when `spotlight.enabled` is true. Optional words expected in relevant output lines, in the output's language. Used only for Spotlight ranking; never changes the AST pattern or matches. |
+| `searchTerms` | `string` | No | Present in the schema only when `gill.enabled` is true. Optional words expected in relevant output lines, in the output's language. Used only for Gill ranking; never changes the AST pattern or matches. |
 
 Pattern grammar and language support exposed to the model:
 - `$NAME` — capture one AST node.

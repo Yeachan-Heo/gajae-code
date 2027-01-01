@@ -3005,73 +3005,73 @@ export const SETTINGS_SCHEMA = {
 		default: 4 * 1024 * 1024,
 	},
 
-	// Spotlight tool-output shaping (enabled by default; no default remote endpoint)
-	"spotlight.enabled": {
+	// GJC Gill tool-output shaping (enabled by default; no default remote endpoint)
+	"gill.enabled": {
 		type: "boolean",
 		default: true,
 		ui: {
 			tab: "tools",
-			label: "Spotlight Output Shaping",
+			label: "GJC Gill Output Shaping",
 			description:
-				"Rank lines of large Bash and search results against the current task and keep only relevant lines, with gap markers and the full original saved as an artifact. Non-exhaustive shaped output is never larger in bytes or tokens than today's visible result. With no spotlight.url, a built-in local BM25 scorer runs in-process with no network access; setting spotlight.url uses the HTTP scorer instead. With the default 1 KB Bash tail, Bash gains relevance rather than size; direct token savings are mainly in search-type results. Turn Spotlight off in /settings -> Tools or set spotlight.enabled: false in global config; decision fallback and lossy preview remain separate opt-in switches. Outbound tool output is masked only when secrets.enabled is on.",
+				"Rank lines of large Bash and search results against the current task, keeping relevant lines with gap markers and saving the full original as an artifact (enabled by default; local BM25 scorer unless gill.url is set).",
 		},
 	},
-	"spotlight.preview.enabled": {
+	"gill.preview.enabled": {
 		type: "boolean",
 		default: true,
 		ui: {
 			tab: "tools",
-			label: "Spotlight exact log read preview",
+			label: "Gill exact log read preview",
 			description:
-				"When Spotlight is enabled, a plain bare read of a .log file may collapse runs of 8+ identical or line-numbered lines into an exact reversible preview (limited to 512 KiB, 10,000 lines and 120 records). The preview is used only after it decodes back byte-for-byte shorter than today's read output; explicit line ranges and :raw reads are unchanged. Separate switch for ON-only ablation. Off disables only the exact preview; the experimental lossy preview remains controlled separately by spotlight.preview.lossy.",
+				"When Gill is enabled, a plain bare read of a .log file may collapse runs of 8+ identical or line-numbered lines into an exact reversible preview (limited to 512 KiB, 10,000 lines and 120 records). The preview is used only after it decodes back byte-for-byte shorter than today's read output; explicit line ranges and :raw reads are unchanged. Separate switch for ON-only ablation. Off disables only the exact preview; the experimental lossy preview remains controlled separately by gill.preview.lossy.",
 		},
 	},
-	"spotlight.preview.lossy": {
+	"gill.preview.lossy": {
 		type: "boolean",
 		default: false,
 		ui: {
 			tab: "tools",
-			label: "Spotlight experimental lossy log preview",
+			label: "Gill experimental lossy log preview",
 			description:
 				"Experimental high-variation log preview that keeps first/last, rare templates, warning/error lines with neighbors and latency extremes, and marks omitted ranges with original ranges/:raw recovery. Off by default. Never used for full, explicit range, or count requests.",
 		},
 	},
-	"spotlight.guards.enabled": {
+	"gill.guards.enabled": {
 		type: "boolean",
 		default: true,
 		ui: {
 			tab: "tools",
-			label: "Spotlight narrowed status guards",
+			label: "Gill narrowed status guards",
 			description:
 				"Use the narrowed Bash status guard: HTTP 2xx/3xx lines remain rankable while process exit/status lines and HTTP 4xx/5xx stay protected. Error/failure lines are always protected. Off restores blanket status-line protection for ON-only ablation.",
 		},
 	},
-	"spotlight.exhaustive.enabled": {
+	"gill.exhaustive.enabled": {
 		type: "boolean",
 		default: true,
 		ui: {
 			tab: "tools",
-			label: "Spotlight exhaustive request handling",
+			label: "Gill exhaustive request handling",
 			description:
-				"For requests that ask for every match or an exact count, bypass Spotlight shaping and return a deterministic exact count plus a complete compact list, or a pageable original artifact when the list is too large. Off restores normal shaping for ON-only ablation.",
+				"For requests that ask for every match or an exact count, bypass Gill shaping and return a deterministic exact count plus a complete compact list, or a pageable original artifact when the list is too large. Off restores normal shaping for ON-only ablation.",
 		},
 	},
-	"spotlight.url": {
+	"gill.url": {
 		type: "string",
 		default: undefined,
 		ui: {
 			tab: "tools",
-			label: "Spotlight scorer URL",
+			label: "Gill scorer URL",
 			description:
 				"Optional HTTP endpoint that receives tool output lines for relevance ranking. Empty (default) uses the built-in local BM25 scorer with no network access. Prefer a loopback server such as http://127.0.0.1:PORT; a non-loopback URL sends tool output off this machine, so only set one you trust. Outbound masking applies only when secrets.enabled is on.",
 		},
 	},
-	"spotlight.timeoutMs": {
+	"gill.timeoutMs": {
 		type: "number",
 		default: 2_000,
 		ui: {
 			tab: "tools",
-			label: "Spotlight timeout (ms)",
+			label: "Gill timeout (ms)",
 			description:
 				"Time budget for one scorer request; on timeout the result falls back to normal output unchanged.",
 			options: [
@@ -3083,12 +3083,12 @@ export const SETTINGS_SCHEMA = {
 			],
 		},
 	},
-	"spotlight.minBytes": {
+	"gill.minBytes": {
 		type: "number",
 		default: 2_600,
 		ui: {
 			tab: "tools",
-			label: "Spotlight minimum size (bytes)",
+			label: "Gill minimum size (bytes)",
 			description:
 				"Minimum trigger floor. Search results trigger at max(this floor, 2,600 bytes) and Bash output at max(this floor, 3,900 bytes); smaller results are left untouched.",
 			options: [
@@ -3100,23 +3100,23 @@ export const SETTINGS_SCHEMA = {
 			],
 		},
 	},
-	"spotlight.decision.enabled": {
+	"gill.decision.enabled": {
 		type: "boolean",
 		default: false,
 		ui: {
 			tab: "tools",
-			label: "Spotlight decision-model fallback",
+			label: "Gill decision-model fallback",
 			description:
 				"Opt-in outbound fallback when local BM25 has no signal on a large result. Sends bounded blocks of tool output lines to the selected decision provider only when explicitly enabled; off means zero decision requests. Uses existing provider credentials and outbound secret redaction. On failure or timeout the result stays today's output unchanged.",
 		},
 	},
-	"spotlight.decision.backend": {
+	"gill.decision.backend": {
 		type: "enum",
 		values: ["openai", "typesafe", "opengateway"] as const,
 		default: "openai",
 		ui: {
 			tab: "tools",
-			label: "Spotlight decision-model backend",
+			label: "Gill decision-model backend",
 			description:
 				"Decision provider for the opt-in fallback: openai uses the existing OpenAI credential/base-URL resolution; typesafe uses the existing TypeSafe credential resolution; opengateway uses the existing OpenGateway credential/base-URL resolution and sends at most 64 questions per call.",
 			options: [
@@ -3126,32 +3126,32 @@ export const SETTINGS_SCHEMA = {
 			],
 		},
 	},
-	"spotlight.decision.model": {
+	"gill.decision.model": {
 		type: "string",
 		default: undefined,
 		ui: {
 			tab: "tools",
-			label: "Spotlight decision-model name",
+			label: "Gill decision-model name",
 			description:
 				"Optional model override for the opt-in decision fallback. Empty uses the backend default (gpt-6-luna for openai, jev-latest for typesafe, sionic-ai/decider-4b for opengateway).",
 		},
 	},
-	"spotlight.decision.baseUrl": {
+	"gill.decision.baseUrl": {
 		type: "string",
 		default: undefined,
 		ui: {
 			tab: "tools",
-			label: "Spotlight decision-model base URL",
+			label: "Gill decision-model base URL",
 			description:
 				"Optional base URL for the opt-in decision fallback. Empty uses existing OpenAI base-URL resolution for openai, https://api.typesafe.ai for typesafe, or existing OpenGateway base-URL resolution for opengateway. Only set a loopback/local fake server unless you intend to send tool output to that endpoint.",
 		},
 	},
-	"spotlight.decision.timeoutMs": {
+	"gill.decision.timeoutMs": {
 		type: "number",
 		default: 10_000,
 		ui: {
 			tab: "tools",
-			label: "Spotlight decision-model timeout (ms)",
+			label: "Gill decision-model timeout (ms)",
 			description:
 				"Time budget for the opt-in decision-model fallback, capped at 30,000 ms. On timeout the result stays today's output unchanged.",
 			options: [

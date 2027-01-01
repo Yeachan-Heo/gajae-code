@@ -8,6 +8,7 @@ import { Text } from "@gajae-code/tui";
 import { sanitizeDisplayLine } from "@gajae-code/utils";
 import type * as z from "zod/v4";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
+import { loadOutboundSecretSnapshot } from "../gill/config";
 import { ArtifactProtocolHandler } from "../internal-urls/artifact-protocol";
 import { parseInternalUrl } from "../internal-urls/parse";
 import { InternalUrlRouter } from "../internal-urls/router";
@@ -25,7 +26,6 @@ import {
 	type TruncationResult,
 	truncateHead,
 } from "../session/streaming-output";
-import { loadOutboundSecretSnapshot } from "../spotlight/config";
 import { Ellipsis, renderStatusLine, renderTreeList, truncateToWidth } from "../tui";
 import type { ToolSession } from ".";
 import {
@@ -39,6 +39,7 @@ import { artifactReadContext } from "./artifact-read-context";
 import { confinedGrep } from "./confine-walk";
 import { wrapUntrustedContent } from "./fetch";
 import { createFileRecorder, formatResultPath } from "./file-recorder";
+import { type SearchToolSchema, type searchSchemaWithGill, searchToolSchemaForSession } from "./gill-tool-schemas";
 import { formatGroupedFiles } from "./grouped-file-output";
 import { renderGroupedFileTree } from "./grouped-file-tree";
 import { formatMatchLine } from "./match-line-format";
@@ -63,11 +64,6 @@ import {
 	splitGroupsByBlankLine,
 } from "./render-utils";
 import { searchToolDescriptionForSession } from "./session-descriptions";
-import {
-	type SearchToolSchema,
-	type searchSchemaWithSpotlight,
-	searchToolSchemaForSession,
-} from "./spotlight-tool-schemas";
 import { ToolAbortError, ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 
@@ -140,7 +136,7 @@ function redactContiguousSearchLines(
 	}
 }
 
-export type SearchToolInput = z.infer<typeof searchSchemaWithSpotlight>;
+export type SearchToolInput = z.infer<typeof searchSchemaWithGill>;
 
 /** Maximum number of distinct files surfaced in a single response. The
  * agent paginates further pages via `skip`. */
@@ -318,7 +314,7 @@ export interface SearchToolOptions {
 	grep?: typeof grepFn;
 }
 
-type SearchParams = z.infer<typeof searchSchemaWithSpotlight>;
+type SearchParams = z.infer<typeof searchSchemaWithGill>;
 
 export class SearchTool implements AgentTool<SearchToolSchema, SearchToolDetails> {
 	readonly name = "search";

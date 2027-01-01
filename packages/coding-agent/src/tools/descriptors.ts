@@ -12,6 +12,7 @@ import {
 	validateDeferredAskArguments,
 	validateDeferredTodoArguments,
 } from "./descriptor-validation";
+import { astGrepToolSchemaForSession, findToolSchemaForSession, searchToolSchemaForSession } from "./gill-tool-schemas";
 import {
 	askToolDescriptionForSession,
 	evalToolDescriptionForSession,
@@ -19,11 +20,6 @@ import {
 	searchToolDescriptionForSession,
 	taskParametersForSession,
 } from "./session-descriptions";
-import {
-	astGrepToolSchemaForSession,
-	findToolSchemaForSession,
-	searchToolSchemaForSession,
-} from "./spotlight-tool-schemas";
 import { SubsessionTool } from "./subsession";
 import { TOOL_CATALOG, type ToolCatalogEntry } from "./tool-catalog.generated";
 import { ToolAbortError, ToolError } from "./tool-errors";

@@ -22,6 +22,16 @@ import type { Settings } from "../config/settings";
 import { isNotebookPath, readEditableNotebookText } from "../edit/notebook";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import { getActiveSkills } from "../extensibility/skills";
+import { gillConfigProof, resolveGillConfig, resolveGillDecisionConfig } from "../gill/config";
+import { buildGillCallContext } from "../gill/context";
+import { isEnumerativeRequest } from "../gill/intent";
+import {
+	buildExactLogPreview,
+	buildLossyLogPreview,
+	GILL_LOG_PREVIEW_MAX_BYTES,
+	GILL_LOG_PREVIEW_MAX_LINES,
+} from "../gill/log-preview";
+import type { GillCallContext, GillDecisionMeta, GillSkipReason } from "../gill/types";
 import { InternalUrlRouter } from "../internal-urls";
 import { normalizeInternalUrlInput, parseInternalUrl } from "../internal-urls/parse";
 import type { InternalUrl } from "../internal-urls/types";
@@ -42,16 +52,6 @@ import {
 	truncateTailBytes,
 	truncateTextWithSecretAwareness,
 } from "../session/streaming-output";
-import { resolveSpotlightConfig, resolveSpotlightDecisionConfig, spotlightConfigProof } from "../spotlight/config";
-import { buildSpotlightCallContext } from "../spotlight/context";
-import { isEnumerativeRequest } from "../spotlight/intent";
-import {
-	buildExactLogPreview,
-	buildLossyLogPreview,
-	SPOTLIGHT_LOG_PREVIEW_MAX_BYTES,
-	SPOTLIGHT_LOG_PREVIEW_MAX_LINES,
-} from "../spotlight/log-preview";
-import type { SpotlightCallContext, SpotlightDecisionMeta, SpotlightSkipReason } from "../spotlight/types";
 import { TranscriptionError, transcribe } from "../stt/transcriber";
 import { fileHyperlink, renderCodeCell, renderMarkdownCell, renderStatusLine, tryResolveInternalUrlSync } from "../tui";
 import { CachedOutputBlock } from "../tui/output-block";
@@ -498,7 +498,7 @@ function formatSummaryCapFooter(
 }
 interface LogPreviewReadApplication {
 	readonly text: string;
-	readonly decision: SpotlightDecisionMeta;
+	readonly decision: GillDecisionMeta;
 }
 
 function countLogNewlines(text: string): number {
@@ -514,23 +514,22 @@ export async function tryLogReadPreview(args: {
 	readonly rawCapture: RawByteCapture | undefined;
 	readonly baselineOutputText: string;
 	readonly lineNumbers: boolean;
-	readonly config: ReturnType<typeof resolveSpotlightConfig>;
+	readonly config: ReturnType<typeof resolveGillConfig>;
 	readonly settings: Settings;
-	readonly callContext: SpotlightCallContext;
+	readonly callContext: GillCallContext;
 	readonly columnTruncated: number;
 }): Promise<LogPreviewReadApplication | null> {
 	const { config } = args;
 	if (!config) return null;
 	const sourceBytes = args.fileSize;
 	const tokensBefore = estimateTextTokensHeuristic(args.baselineOutputText);
-	const decisionFallbackEnabled =
-		config.url === undefined && resolveSpotlightDecisionConfig(args.settings) !== undefined;
-	const stamp = (decision: SpotlightDecisionMeta): SpotlightDecisionMeta => ({
+	const decisionFallbackEnabled = config.url === undefined && resolveGillDecisionConfig(args.settings) !== undefined;
+	const stamp = (decision: GillDecisionMeta): GillDecisionMeta => ({
 		...decision,
-		...spotlightConfigProof(config),
+		...gillConfigProof(config),
 		decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
 	});
-	const skip = (reason: SpotlightSkipReason): LogPreviewReadApplication => ({
+	const skip = (reason: GillSkipReason): LogPreviewReadApplication => ({
 		text: args.baselineOutputText,
 		decision: stamp({
 			version: 1,
@@ -550,7 +549,7 @@ export async function tryLogReadPreview(args: {
 	if (args.rawCapture.changed === true || args.rawCapture.totalBytes !== args.fileSize) {
 		return skip("file-changed-during-read");
 	}
-	if (sourceBytes > SPOTLIGHT_LOG_PREVIEW_MAX_BYTES) return skip("bytes-limit");
+	if (sourceBytes > GILL_LOG_PREVIEW_MAX_BYTES) return skip("bytes-limit");
 	const raw = Buffer.concat(args.rawCapture.chunks, args.rawCapture.totalBytes);
 	let source = raw;
 	let decoded: string;
@@ -560,7 +559,7 @@ export async function tryLogReadPreview(args: {
 		return skip("invalid-utf8");
 	}
 	const logicalLines = decoded.length === 0 ? 0 : countLogNewlines(decoded) + (decoded.endsWith("\n") ? 0 : 1);
-	if (logicalLines > SPOTLIGHT_LOG_PREVIEW_MAX_LINES) return skip("lines-limit");
+	if (logicalLines > GILL_LOG_PREVIEW_MAX_LINES) return skip("lines-limit");
 	if (decoded.includes("\n<<<<<<< ") || decoded.startsWith("<<<<<<< ")) return skip("conflict-markers");
 	if (activeOutputRedactionFailed()) return skip("redaction-failed");
 	const redactor = activeOutputRedactor();
@@ -570,14 +569,14 @@ export async function tryLogReadPreview(args: {
 		if (countLogNewlines(masked) !== countLogNewlines(decoded)) return skip("redaction-layout-change");
 		source = Buffer.from(masked, "utf-8");
 		maskedText = masked;
-		if (source.byteLength > SPOTLIGHT_LOG_PREVIEW_MAX_BYTES) return skip("bytes-limit");
+		if (source.byteLength > GILL_LOG_PREVIEW_MAX_BYTES) return skip("bytes-limit");
 	}
 	if (outputMaxColumns > 0 && maskedText.split("\n").some(line => line.length > outputMaxColumns)) {
 		return skip("column-truncated");
 	}
 
 	const baselineBytes = Buffer.byteLength(args.baselineOutputText, "utf-8");
-	let exactReason: SpotlightSkipReason = "preview-disabled";
+	let exactReason: GillSkipReason = "preview-disabled";
 	if (config.previewEnabled) {
 		const exact = buildExactLogPreview(source, {
 			numbered: args.lineNumbers,
@@ -3419,7 +3418,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		let content: Array<TextContent | ImageContent> | undefined;
 		let details: ReadToolDetails = {};
 		let sourcePath: string | undefined;
-		let logPreviewDecision: SpotlightDecisionMeta | undefined;
+		let logPreviewDecision: GillDecisionMeta | undefined;
 		let columnTruncated = 0;
 		let truncationInfo:
 			| {
@@ -3659,7 +3658,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					const collectMode = localDirection === "head" ? "head" : localDirection === "last" ? "tail" : "both";
 					const collectEndExclusive =
 						rawSelector || isBareReceipt ? null : startLine + effectiveLimit + leadingContext + trailingContext;
-					const previewConfig = resolveSpotlightConfig(this.session.settings);
+					const previewConfig = resolveGillConfig(this.session.settings);
 					const logPreviewCandidate =
 						isBareReceipt &&
 						parsed.kind === "none" &&
@@ -3671,13 +3670,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						(previewConfig.previewEnabled || previewConfig.lossyPreviewEnabled);
 					const rawCapture: RawByteCapture | undefined = logPreviewCandidate
 						? {
-								maxBytes: SPOTLIGHT_LOG_PREVIEW_MAX_BYTES,
+								maxBytes: GILL_LOG_PREVIEW_MAX_BYTES,
 								chunks: [],
 								totalBytes: 0,
 								overflow: false,
 							}
 						: undefined;
-					let logPreviewCallContext: SpotlightCallContext | undefined;
+					let logPreviewCallContext: GillCallContext | undefined;
 					if (logPreviewCandidate) {
 						let branch: SessionEntry[] = [];
 						try {
@@ -3685,7 +3684,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						} catch {
 							branch = [];
 						}
-						logPreviewCallContext = buildSpotlightCallContext({
+						logPreviewCallContext = buildGillCallContext({
 							branch,
 							toolName: "read",
 							toolCallId: _toolCallId,
@@ -4009,7 +4008,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			resultBuilder.sourcePath(sourcePath);
 		}
 		if (logPreviewDecision) {
-			resultBuilder.spotlightDecision(logPreviewDecision);
+			resultBuilder.gillDecision(logPreviewDecision);
 		}
 		if (truncationInfo) {
 			resultBuilder.truncation(truncationInfo.result, truncationInfo.options);

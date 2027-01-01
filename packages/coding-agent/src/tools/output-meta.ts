@@ -15,6 +15,25 @@ import { estimateTextTokensHeuristic } from "@gajae-code/agent-core/compaction";
 import type { ImageContent, TextContent } from "@gajae-code/ai/core";
 import { sanitizeText } from "@gajae-code/utils";
 import { getDefault, type Settings } from "../config/settings";
+import {
+	createGillScorerDetailed,
+	createOutboundRedactionPlan,
+	createOutboundRedactor,
+	GILL_SEARCH_TOOLS,
+	GILL_SEARCH_TRIGGER_BYTES,
+	gillConfigProof,
+	gillTriggerBytes,
+	isJsonProtocolText,
+	mergeOutboundSecretSnapshots,
+	type OutboundSecretSnapshot,
+	resolveGillConfig,
+	resolveGillDecisionConfig,
+} from "../gill/config";
+import { buildGillCallContext } from "../gill/context";
+import { buildExhaustiveProjection, GILL_EXHAUSTIVE_MAX_INLINE_BYTES } from "../gill/exhaustive";
+import { isExhaustiveRequest } from "../gill/intent";
+import { shapeGillResultDetailed } from "../gill/shape";
+import type { GillDecisionMeta, GillShapingMeta, GillSkipReason } from "../gill/types";
 import { formatGroupedDiagnosticMessages } from "../lsp/utils";
 import type { Theme } from "../modes/theme/theme";
 import { takeDiscoveryDeliveryCheck } from "../session/internal/artifact-discovery-grants";
@@ -36,25 +55,6 @@ import {
 	truncateMiddle,
 	truncateTail,
 } from "../session/streaming-output";
-import {
-	createOutboundRedactionPlan,
-	createOutboundRedactor,
-	createSpotlightScorerDetailed,
-	isJsonProtocolText,
-	mergeOutboundSecretSnapshots,
-	type OutboundSecretSnapshot,
-	resolveSpotlightConfig,
-	resolveSpotlightDecisionConfig,
-	SPOTLIGHT_SEARCH_TOOLS,
-	SPOTLIGHT_SEARCH_TRIGGER_BYTES,
-	spotlightConfigProof,
-	spotlightTriggerBytes,
-} from "../spotlight/config";
-import { buildSpotlightCallContext } from "../spotlight/context";
-import { buildExhaustiveProjection, SPOTLIGHT_EXHAUSTIVE_MAX_INLINE_BYTES } from "../spotlight/exhaustive";
-import { isExhaustiveRequest } from "../spotlight/intent";
-import { shapeSpotlightResultDetailed } from "../spotlight/shape";
-import type { SpotlightDecisionMeta, SpotlightShapingMeta, SpotlightSkipReason } from "../spotlight/types";
 
 import { formatBytes, wrapBrackets } from "./render-utils";
 import { renderError, ToolAbortError, ToolError, throwIfAborted } from "./tool-errors";
@@ -144,10 +144,10 @@ export interface EvictedToolOutputHandle {
 
 export interface OutputMeta {
 	truncation?: TruncationMeta;
-	/** Present when Spotlight rank-based shaping produced this result. */
-	shaping?: SpotlightShapingMeta;
-	/** Local-only Spotlight shaped/skipped decision metadata (never model-visible). */
-	spotlight?: SpotlightDecisionMeta;
+	/** Present when Gill rank-based shaping produced this result. */
+	shaping?: GillShapingMeta;
+	/** Local-only Gill shaped/skipped decision metadata (never model-visible). */
+	gill?: GillDecisionMeta;
 	source?: SourceMeta;
 	diagnostics?: DiagnosticMeta;
 	limits?: LimitsMeta;
@@ -200,12 +200,12 @@ export interface ExhaustivePageableTruncationOptions {
 }
 
 export function exhaustivePageableTruncationOptions(
-	spotlight: SpotlightDecisionMeta | undefined,
+	gill: GillDecisionMeta | undefined,
 	totalLines: number,
 ): ExhaustivePageableTruncationOptions | undefined {
-	if (spotlight?.stage !== "exhaustive" || spotlight.exhaustive?.pageable !== true) return undefined;
-	const start = spotlight.exhaustive.shownStartLine;
-	const end = spotlight.exhaustive.shownEndLine;
+	if (gill?.stage !== "exhaustive" || gill.exhaustive?.pageable !== true) return undefined;
+	const start = gill.exhaustive.shownStartLine;
+	const end = gill.exhaustive.shownEndLine;
 	const shownRange = start === undefined || end === undefined ? null : { start, end };
 	return {
 		direction: "head",
@@ -240,19 +240,19 @@ export interface TruncationTextOptions {
 export class OutputMetaBuilder {
 	#meta: OutputMeta = {};
 
-	/** Record Spotlight shaping metadata and per-result token savings. */
-	shaping(meta: SpotlightShapingMeta): this {
+	/** Record Gill shaping metadata and per-result token savings. */
+	shaping(meta: GillShapingMeta): this {
 		this.#meta.shaping = meta;
 		return this;
 	}
 
-	/** Record local-only Spotlight shaped/skipped decision metadata. */
-	spotlightDecision(meta: SpotlightDecisionMeta): this {
-		this.#meta.spotlight = meta;
+	/** Record local-only Gill shaped/skipped decision metadata. */
+	gillDecision(meta: GillDecisionMeta): this {
+		this.#meta.gill = meta;
 		return this;
 	}
 
-	/** Record prebuilt truncation metadata (for example, derived from Spotlight shaping). */
+	/** Record prebuilt truncation metadata (for example, derived from Gill shaping). */
 	truncationMeta(meta: TruncationMeta): this {
 		this.#meta.truncation = meta;
 		return this;
@@ -1139,11 +1139,9 @@ export function resolveOutputMaxColumns(s: Settings | undefined): number {
 }
 
 /** Effective inline cap for exhaustive projection: the 10 KiB default, tightened by `tools.maxInlineResultBytes` when set. */
-export function resolveSpotlightExhaustiveMaxInlineBytes(s: Settings | undefined): number {
+export function resolveGillExhaustiveMaxInlineBytes(s: Settings | undefined): number {
 	const configured = getSpillConfig(s).maxInlineBytes;
-	return configured > 0
-		? Math.min(SPOTLIGHT_EXHAUSTIVE_MAX_INLINE_BYTES, configured)
-		: SPOTLIGHT_EXHAUSTIVE_MAX_INLINE_BYTES;
+	return configured > 0 ? Math.min(GILL_EXHAUSTIVE_MAX_INLINE_BYTES, configured) : GILL_EXHAUSTIVE_MAX_INLINE_BYTES;
 }
 
 /**
@@ -1157,9 +1155,9 @@ function artifactCapabilityForContext(context: AgentToolContext | undefined) {
 	return sessionArtifactCapability(context?.sessionManager);
 }
 
-function hasSpotlightExhaustiveProjection(details: unknown): boolean {
+function hasGillExhaustiveProjection(details: unknown): boolean {
 	const meta = (details as { meta?: OutputMeta } | undefined)?.meta;
-	return meta?.spotlight?.stage === "exhaustive" && meta.spotlight.outcome === "projected";
+	return meta?.gill?.stage === "exhaustive" && meta.gill.outcome === "projected";
 }
 
 function countTextLines(text: string): number {
@@ -1373,7 +1371,7 @@ async function spillLargeResultToArtifact(
 		return result;
 	}
 	if ((result.details as { meta?: OutputMeta } | undefined)?.meta?.shaping) return result;
-	if (hasSpotlightExhaustiveProjection(result.details)) return result;
+	if (hasGillExhaustiveProjection(result.details)) return result;
 
 	const artifactCapability = artifactCapabilityForContext(context);
 	if (!artifactCapability) return result;
@@ -1548,7 +1546,7 @@ async function enforceInlineResultBackstop(
 	const { maxInlineBytes } = getSpillConfig(context?.settings);
 	if (maxInlineBytes <= 0) return result;
 	if ((result.details as { meta?: OutputMeta } | undefined)?.meta?.shaping) return result;
-	if (hasSpotlightExhaustiveProjection(result.details)) return result;
+	if (hasGillExhaustiveProjection(result.details)) return result;
 
 	const textParts: string[] = [];
 	for (const block of result.content) {
@@ -1829,9 +1827,9 @@ export interface OutputRedaction {
 	hasRegex: boolean;
 	/** True when secret loading failed or produced entries without a full-source masker. */
 	redactionIncomplete: boolean;
-	/** Stable tool-start secrets for the Spotlight scorer and call context. */
-	spotlightSecretSnapshot: OutboundSecretSnapshot | undefined;
-	/** True when secrets are enabled and loading/parsing failed; Spotlight must fail closed. */
+	/** Stable tool-start secrets for the Gill scorer and call context. */
+	gillSecretSnapshot: OutboundSecretSnapshot | undefined;
+	/** True when secrets are enabled and loading/parsing failed; Gill must fail closed. */
 	secretsLoadFailed: boolean;
 }
 
@@ -1870,7 +1868,7 @@ export async function outputRedactionFor(settings: Settings): Promise<OutputReda
 		artifactMasker,
 		hasRegex,
 		redactionIncomplete: secretsLoadFailed || (entries.length > 0 && artifactMasker === undefined),
-		spotlightSecretSnapshot: secretsLoadFailed ? undefined : { entries: [...entries] },
+		gillSecretSnapshot: secretsLoadFailed ? undefined : { entries: [...entries] },
 		secretsLoadFailed,
 	};
 }
@@ -1891,10 +1889,10 @@ function singleShapeableText(content: readonly (TextContent | ImageContent)[]): 
 	return text && text.length > 0 ? text : undefined;
 }
 
-/** Build truthful truncation metadata for an artifact-complete Spotlight-shaped result. */
-export function spotlightShapedTruncationMeta(input: {
+/** Build truthful truncation metadata for an artifact-complete Gill-shaped result. */
+export function gillShapedTruncationMeta(input: {
 	artifactId: string;
-	shape: SpotlightShapingMeta;
+	shape: GillShapingMeta;
 	totalBytes: number;
 	outputBytes: number;
 }): TruncationMeta {
@@ -1912,7 +1910,7 @@ export function spotlightShapedTruncationMeta(input: {
 	};
 }
 
-export async function saveMaskedSpotlightArtifact(
+export async function saveMaskedGillArtifact(
 	capability: Pick<SessionArtifactCapability, "saveArtifact">,
 	original: string,
 	artifactMasker: ((text: string) => string) | undefined,
@@ -1932,18 +1930,18 @@ export async function saveMaskedSpotlightArtifact(
 	}
 }
 
-function attachSpotlightDecision(result: AgentToolResult, decision: SpotlightDecisionMeta): AgentToolResult {
+function attachGillDecision(result: AgentToolResult, decision: GillDecisionMeta): AgentToolResult {
 	const existingDetails = result.details as { meta?: OutputMeta } | undefined;
 	return {
 		...result,
 		details: {
 			...(result.details ?? {}),
-			meta: { ...(existingDetails?.meta ?? {}), spotlight: decision },
+			meta: { ...(existingDetails?.meta ?? {}), gill: decision },
 		},
 	};
 }
 
-async function shapeSearchResultWithSpotlight(args: {
+async function shapeSearchResultWithGill(args: {
 	result: AgentToolResult;
 	sourceText: string;
 	toolName: string;
@@ -1957,7 +1955,7 @@ async function shapeSearchResultWithSpotlight(args: {
 	columnTruncated?: boolean;
 	secretsActive?: boolean;
 	secretSnapshot?: OutboundSecretSnapshot;
-}): Promise<{ result: AgentToolResult; decision: SpotlightDecisionMeta }> {
+}): Promise<{ result: AgentToolResult; decision: GillDecisionMeta }> {
 	const {
 		result,
 		sourceText,
@@ -1970,17 +1968,17 @@ async function shapeSearchResultWithSpotlight(args: {
 		secretsActive,
 	} = args;
 	const sourceBytes = Buffer.byteLength(sourceText, "utf-8");
-	const config = resolveSpotlightConfig(settings);
-	const triggerBytes = config ? spotlightTriggerBytes(config, "search") : SPOTLIGHT_SEARCH_TRIGGER_BYTES;
+	const config = resolveGillConfig(settings);
+	const triggerBytes = config ? gillTriggerBytes(config, "search") : GILL_SEARCH_TRIGGER_BYTES;
 	const decisionFallbackEnabled =
-		config !== undefined && config.url === undefined && resolveSpotlightDecisionConfig(settings) !== undefined;
-	const stamp = (decision: SpotlightDecisionMeta): SpotlightDecisionMeta =>
-		config ? { ...decision, ...spotlightConfigProof(config) } : decision;
+		config !== undefined && config.url === undefined && resolveGillDecisionConfig(settings) !== undefined;
+	const stamp = (decision: GillDecisionMeta): GillDecisionMeta =>
+		config ? { ...decision, ...gillConfigProof(config) } : decision;
 	const existingMeta: OutputMeta | undefined = result.details?.meta;
 	const baselineBodyText = singleShapeableText(result.content);
 	const baselineVisibleText = baselineBodyText ? baselineBodyText + formatOutputNotice(existingMeta) : sourceText;
 	const baselineTokens = estimateTextTokensHeuristic(baselineVisibleText);
-	const skip = (reason: SpotlightSkipReason): { result: AgentToolResult; decision: SpotlightDecisionMeta } => ({
+	const skip = (reason: GillSkipReason): { result: AgentToolResult; decision: GillDecisionMeta } => ({
 		result,
 		decision: stamp({
 			version: 1,
@@ -2012,7 +2010,7 @@ async function shapeSearchResultWithSpotlight(args: {
 	const { truncation: _baselineTruncation, ...restMeta } = existingMeta ?? {};
 	const postShapeNotice = formatOutputNotice(restMeta);
 	const postShapeNoticeBytes = Buffer.byteLength(postShapeNotice, "utf-8");
-	const exhaustiveBudget = resolveSpotlightExhaustiveMaxInlineBytes(settings) - postShapeNoticeBytes;
+	const exhaustiveBudget = resolveGillExhaustiveMaxInlineBytes(settings) - postShapeNoticeBytes;
 
 	let branch: SessionEntry[] = [];
 	try {
@@ -2020,7 +2018,7 @@ async function shapeSearchResultWithSpotlight(args: {
 	} catch {
 		branch = [];
 	}
-	const callContext = buildSpotlightCallContext({
+	const callContext = buildGillCallContext({
 		branch,
 		toolName,
 		toolCallId: args.toolCallId,
@@ -2081,13 +2079,13 @@ async function shapeSearchResultWithSpotlight(args: {
 			...(capability
 				? {
 						saveArtifact: (original: string): Promise<string | undefined> =>
-							saveMaskedSpotlightArtifact(capability, original, projectionMasker, toolName),
+							saveMaskedGillArtifact(capability, original, projectionMasker, toolName),
 					}
 				: {}),
 		});
 		if (projectionResult.ok) {
 			const projection = projectionResult.projection;
-			const decision: SpotlightDecisionMeta = stamp({
+			const decision: GillDecisionMeta = stamp({
 				version: 1,
 				enabled: true,
 				stage: "exhaustive",
@@ -2130,7 +2128,7 @@ async function shapeSearchResultWithSpotlight(args: {
 			const newMeta: OutputMeta = {
 				...restMeta,
 				...(pageableTruncation === undefined ? {} : { truncation: pageableTruncation }),
-				spotlight: decision,
+				gill: decision,
 			};
 			const newContent = result.content.map(block =>
 				block.type === "text" ? { ...block, text: projection.text } : block,
@@ -2150,7 +2148,7 @@ async function shapeSearchResultWithSpotlight(args: {
 		}
 	}
 
-	const scorerSetup = await createSpotlightScorerDetailed(settings, config, args.secretSnapshot, {
+	const scorerSetup = await createGillScorerDetailed(settings, config, args.secretSnapshot, {
 		...(context?.modelRegistry?.authStorage === undefined ? {} : { authStorage: context.modelRegistry.authStorage }),
 		...(context?.credentialSessionId === undefined ? {} : { credentialSessionId: context.credentialSessionId }),
 	});
@@ -2160,7 +2158,7 @@ async function shapeSearchResultWithSpotlight(args: {
 	const secretsEnabled = settings.get("secrets.enabled") === true;
 
 	const existingArtifactId = existingMeta?.truncation?.artifactId;
-	const outcome = await shapeSpotlightResultDetailed({
+	const outcome = await shapeGillResultDetailed({
 		text: sourceText,
 		baselineText: baselineVisibleText,
 		baselineTruncated: existingMeta?.truncation !== undefined,
@@ -2177,20 +2175,20 @@ async function shapeSearchResultWithSpotlight(args: {
 			// publish a fresh masked copy with the completion-time redactor.
 			existingId: secretsEnabled || completionArtifactMasker ? undefined : existingArtifactId,
 			save: capability
-				? original => saveMaskedSpotlightArtifact(capability, original, completionArtifactMasker, toolName)
+				? original => saveMaskedGillArtifact(capability, original, completionArtifactMasker, toolName)
 				: undefined,
 		},
 	});
 	const shaped = outcome.shaped;
 	if (!shaped) return { result, decision: stamp(outcome.decision) };
 
-	const truncation = spotlightShapedTruncationMeta({
+	const truncation = gillShapedTruncationMeta({
 		artifactId: shaped.meta.artifactId,
 		shape: shaped.meta,
 		totalBytes: sourceBytes,
 		outputBytes: Buffer.byteLength(shaped.text, "utf-8"),
 	});
-	const newMeta: OutputMeta = { ...restMeta, shaping: shaped.meta, truncation, spotlight: outcome.decision };
+	const newMeta: OutputMeta = { ...restMeta, shaping: shaped.meta, truncation, gill: outcome.decision };
 	const newContent = result.content.map(block => (block.type === "text" ? { ...block, text: shaped.text } : block));
 	return {
 		result: {
@@ -2219,7 +2217,7 @@ async function wrappedExecute(
 	let artifactMasker: ((text: string) => string) | undefined;
 	let hasRegex = false;
 	let redactionIncomplete = false;
-	let spotlightSecretSnapshot: OutboundSecretSnapshot | undefined;
+	let gillSecretSnapshot: OutboundSecretSnapshot | undefined;
 	let secretsLoadFailed = false;
 
 	try {
@@ -2229,7 +2227,7 @@ async function wrappedExecute(
 			artifactMasker = outputRedaction.artifactMasker;
 			hasRegex = outputRedaction.hasRegex;
 			redactionIncomplete = outputRedaction.redactionIncomplete;
-			spotlightSecretSnapshot = outputRedaction.spotlightSecretSnapshot;
+			gillSecretSnapshot = outputRedaction.gillSecretSnapshot;
 			secretsLoadFailed = outputRedaction.secretsLoadFailed;
 			throwIfAborted(signal);
 		}
@@ -2243,26 +2241,26 @@ async function wrappedExecute(
 						hasRegex,
 						redactionIncomplete,
 						secretsLoadFailed,
-						spotlightSecretSnapshot,
+						gillSecretSnapshot,
 					)
 				: await run();
 		const checkDiscovery = this.name === "search" ? takeDiscoveryDeliveryCheck(result) : undefined;
 
-		const spotlightConfig = settings ? resolveSpotlightConfig(settings) : undefined;
-		let spotlightSource: string | undefined;
-		let spotlightDecision: SpotlightDecisionMeta | undefined;
+		const gillConfig = settings ? resolveGillConfig(settings) : undefined;
+		let gillSource: string | undefined;
+		let gillDecision: GillDecisionMeta | undefined;
 		let searchSourceAlreadyTruncated = false;
 		let searchColumnTruncated = false;
-		if (settings && SPOTLIGHT_SEARCH_TOOLS.has(this.name)) {
+		if (settings && GILL_SEARCH_TOOLS.has(this.name)) {
 			const single = singleShapeableText(result.content);
 			const sourceBytes = single ? Buffer.byteLength(single, "utf-8") : 0;
 			const decisionFallbackEnabled =
-				spotlightConfig !== undefined &&
-				spotlightConfig.url === undefined &&
-				resolveSpotlightDecisionConfig(settings) !== undefined;
+				gillConfig !== undefined &&
+				gillConfig.url === undefined &&
+				resolveGillDecisionConfig(settings) !== undefined;
 			const approxTokens = single ? estimateTextTokensHeuristic(single) : 0;
-			if (!spotlightConfig) {
-				spotlightDecision = {
+			if (!gillConfig) {
+				gillDecision = {
 					version: 1,
 					enabled: false,
 					stage: "disabled",
@@ -2275,25 +2273,25 @@ async function wrappedExecute(
 					decisionFallback: { enabled: false, attempted: false },
 				};
 			} else if (secretsLoadFailed) {
-				spotlightDecision = {
+				gillDecision = {
 					version: 1,
 					enabled: true,
 					stage: "shaping",
 					outcome: "skipped",
 					reason: "redaction-failed",
 					sourceBytes,
-					triggerBytes: spotlightTriggerBytes(spotlightConfig, "search"),
+					triggerBytes: gillTriggerBytes(gillConfig, "search"),
 					tokensBefore: approxTokens,
 					tokensAfter: approxTokens,
-					...spotlightConfigProof(spotlightConfig),
+					...gillConfigProof(gillConfig),
 					decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
 				};
 			} else if (
 				single &&
-				Buffer.byteLength(single, "utf-8") >= spotlightTriggerBytes(spotlightConfig, "search") &&
+				Buffer.byteLength(single, "utf-8") >= gillTriggerBytes(gillConfig, "search") &&
 				!isJsonProtocolText(single)
 			) {
-				spotlightSource = single;
+				gillSource = single;
 				const preSpillDetails = result.details as
 					| {
 							meta?: OutputMeta;
@@ -2321,17 +2319,17 @@ async function wrappedExecute(
 				searchColumnTruncated =
 					preSpillDetails?.linesTruncated === true || preSpillMeta?.limits?.columnTruncated !== undefined;
 			} else {
-				spotlightDecision = {
+				gillDecision = {
 					version: 1,
 					enabled: true,
 					stage: "shaping",
 					outcome: "skipped",
 					reason: !single || isJsonProtocolText(single) ? "not-eligible" : "too-small",
 					sourceBytes,
-					triggerBytes: spotlightTriggerBytes(spotlightConfig, "search"),
+					triggerBytes: gillTriggerBytes(gillConfig, "search"),
 					tokensBefore: approxTokens,
 					tokensAfter: approxTokens,
-					...spotlightConfigProof(spotlightConfig),
+					...gillConfigProof(gillConfig),
 					decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
 				};
 			}
@@ -2340,12 +2338,12 @@ async function wrappedExecute(
 		const secretsActiveForCall =
 			secretsLoadFailed ||
 			settings?.get("secrets.enabled") === true ||
-			(spotlightSecretSnapshot?.entries.length ?? 0) > 0;
+			(gillSecretSnapshot?.entries.length ?? 0) > 0;
 		let spillMasker = artifactMasker;
 		let spillSecretsFailed = secretsLoadFailed;
 		if (settings && secretsActiveForCall && !secretsLoadFailed) {
 			try {
-				spillMasker = (await createOutboundRedactor(settings, spotlightSecretSnapshot))?.redact;
+				spillMasker = (await createOutboundRedactor(settings, gillSecretSnapshot))?.redact;
 				spillSecretsFailed = false;
 			} catch {
 				spillMasker = undefined;
@@ -2374,10 +2372,10 @@ async function wrappedExecute(
 			spillSecretsFailed,
 		);
 
-		if (spotlightConfig && spotlightSource && settings && !secretsLoadFailed) {
-			const shaped = await shapeSearchResultWithSpotlight({
+		if (gillConfig && gillSource && settings && !secretsLoadFailed) {
+			const shaped = await shapeSearchResultWithGill({
 				result,
-				sourceText: spotlightSource,
+				sourceText: gillSource,
 				toolName: this.name,
 				toolCallId,
 				params,
@@ -2389,30 +2387,30 @@ async function wrappedExecute(
 				columnTruncated: searchColumnTruncated,
 				secretsActive:
 					settings.get("secrets.enabled") === true ||
-					(spotlightSecretSnapshot?.entries.length ?? 0) > 0 ||
+					(gillSecretSnapshot?.entries.length ?? 0) > 0 ||
 					plainSecrets !== undefined ||
 					artifactMasker !== undefined,
-				secretSnapshot: spotlightSecretSnapshot,
+				secretSnapshot: gillSecretSnapshot,
 			});
 			result = shaped.result;
-			spotlightDecision = shaped.decision;
+			gillDecision = shaped.decision;
 		}
 		if (settings && secretsActiveForCall) {
 			result = maskResultForSecrets(result, spillMasker, spillSecretsFailed);
 		}
-		if (spotlightDecision?.outcome === "skipped") {
+		if (gillDecision?.outcome === "skipped") {
 			const finalMeta: OutputMeta | undefined = result.details?.meta;
 			const finalBody = singleShapeableText(result.content);
 			if (finalBody) {
 				const baselineTokens = estimateTextTokensHeuristic(finalBody + formatOutputNotice(finalMeta));
-				spotlightDecision = {
-					...spotlightDecision,
+				gillDecision = {
+					...gillDecision,
 					tokensBefore: baselineTokens,
 					tokensAfter: baselineTokens,
 				};
 			}
 		}
-		if (spotlightDecision) result = attachSpotlightDecision(result, spotlightDecision);
+		if (gillDecision) result = attachGillDecision(result, gillDecision);
 
 		if (checkDiscovery) {
 			if (!checkDiscovery()) throw new ToolError("Approved artifact discovery is no longer available");
@@ -2435,7 +2433,7 @@ async function wrappedExecute(
 		// Error envelope for the agent loop.
 		const redactErrorText = async (text: string): Promise<string> => {
 			const redacted = await redactCompletionText(settings, text, {
-				snapshot: spotlightSecretSnapshot,
+				snapshot: gillSecretSnapshot,
 				admissionFailed: secretsLoadFailed,
 			});
 			return redacted.ok ? redacted.text : redacted.message;

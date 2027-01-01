@@ -39,11 +39,7 @@ import { ContextClearDeliveryError } from "../../session/context-clear";
 import { operatorErrorMessage } from "../../session/operator-error-message";
 import type { NewSessionOptions } from "../../session/session-manager";
 import type { UsageDeniedAccount } from "../../slash-commands/helpers/usage-report";
-import {
-	exhaustivePageableTruncationOptions,
-	outputMeta,
-	spotlightShapedTruncationMeta,
-} from "../../tools/output-meta";
+import { exhaustivePageableTruncationOptions, gillShapedTruncationMeta, outputMeta } from "../../tools/output-meta";
 import { resolveToCwd, stripOuterDoubleQuotes } from "../../tools/path-utils";
 import { replaceTabs } from "../../tools/render-utils";
 import { WorkspaceConfinement } from "../../tools/workspace-confine";
@@ -1485,12 +1481,12 @@ export class CommandController {
 
 			if (this.ctx.bashComponent) {
 				const shaping = result.shaping;
-				const exhaustiveTruncation = exhaustivePageableTruncationOptions(result.spotlight, result.totalLines);
+				const exhaustiveTruncation = exhaustivePageableTruncationOptions(result.gill, result.totalLines);
 				const meta = shaping
 					? outputMeta()
 							.shaping(shaping)
 							.truncationMeta(
-								spotlightShapedTruncationMeta({
+								gillShapedTruncationMeta({
 									artifactId: result.artifactId ?? shaping.artifactId,
 									shape: shaping,
 									totalBytes: result.totalBytes,

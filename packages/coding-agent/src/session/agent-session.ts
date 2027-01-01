@@ -532,6 +532,14 @@ import {
 	matchesFreshAuditTransitionIdentity,
 	quarantineFreshAuditAdmission,
 } from "../fresh-audit/seed-transition";
+import {
+	createOutboundRedactor,
+	createOutboundRedactorFromSnapshot,
+	type OutboundSecretSnapshot,
+	resolveGillConfig,
+} from "../gill/config";
+import { buildGillCallContext } from "../gill/context";
+import type { GillCallContext } from "../gill/types";
 import { assertDeepInterviewIntentManifest, matchesDeepInterviewIdentity } from "../gjc-runtime/deep-interview-state";
 import {
 	buildGjcRuntimeSessionEnv,
@@ -681,14 +689,6 @@ import {
 	isWorkflowMutationTool,
 	resolveCurrentWorkflowEntry,
 } from "../skill-state/workflow-mutation-guard";
-import {
-	createOutboundRedactor,
-	createOutboundRedactorFromSnapshot,
-	type OutboundSecretSnapshot,
-	resolveSpotlightConfig,
-} from "../spotlight/config";
-import { buildSpotlightCallContext } from "../spotlight/context";
-import type { SpotlightCallContext } from "../spotlight/types";
 import { invalidateHostMetadata } from "../ssh/connection-manager";
 import { buildVolatileProjectContext } from "../system-prompt";
 import { DelegationHintController } from "../task/delegation-hint";
@@ -728,10 +728,10 @@ import { type CredentialBoundary, createHostedChildCredentialBoundary } from "..
 import { githubPermissionIntent } from "../tools/github-side-effect";
 import {
 	exhaustivePageableTruncationOptions,
+	gillShapedTruncationMeta,
 	outputMeta,
 	outputRedactionFor,
 	redactCompletionText,
-	spotlightShapedTruncationMeta,
 	wrapToolWithMetaNotice,
 } from "../tools/output-meta";
 import {
@@ -43807,8 +43807,7 @@ export class AgentSession {
 				let masker: ((text: string) => string) | undefined;
 				if (secretsEnabled) {
 					try {
-						masker = (await createOutboundRedactor(this.settings, outputRedaction?.spotlightSecretSnapshot))
-							?.redact;
+						masker = (await createOutboundRedactor(this.settings, outputRedaction?.gillSecretSnapshot))?.redact;
 					} catch {
 						throw new Error("secret redaction failed");
 					}
@@ -43827,7 +43826,7 @@ export class AgentSession {
 				return { artifactId, omittedBytes: maskedBytes - retainedBytes };
 			};
 			const admissionRedaction = {
-				snapshot: outputRedaction?.spotlightSecretSnapshot,
+				snapshot: outputRedaction?.gillSecretSnapshot,
 				admissionFailed: secretsLoadFailed,
 			};
 			let result: BashResult | undefined;
@@ -43868,22 +43867,22 @@ export class AgentSession {
 			}
 
 			if (result === undefined) {
-				const spotlightConfig = resolveSpotlightConfig(this.settings);
-				let spotlightContext: SpotlightCallContext | undefined;
-				let spotlightSecretSnapshot: OutboundSecretSnapshot | undefined;
-				let spotlightContextFailure = false;
-				if (spotlightConfig) {
+				const gillConfig = resolveGillConfig(this.settings);
+				let gillContext: GillCallContext | undefined;
+				let gillSecretSnapshot: OutboundSecretSnapshot | undefined;
+				let gillContextFailure = false;
+				if (gillConfig) {
 					try {
 						if (secretsEnabled) {
-							if (secretsLoadFailed || outputRedaction?.spotlightSecretSnapshot === undefined) {
-								spotlightContextFailure = true;
+							if (secretsLoadFailed || outputRedaction?.gillSecretSnapshot === undefined) {
+								gillContextFailure = true;
 							} else {
-								spotlightSecretSnapshot = outputRedaction.spotlightSecretSnapshot;
+								gillSecretSnapshot = outputRedaction.gillSecretSnapshot;
 							}
 						}
-						if (!spotlightContextFailure) {
-							const redactor = createOutboundRedactorFromSnapshot(spotlightSecretSnapshot);
-							spotlightContext = buildSpotlightCallContext({
+						if (!gillContextFailure) {
+							const redactor = createOutboundRedactorFromSnapshot(gillSecretSnapshot);
+							gillContext = buildGillCallContext({
 								branch: [...manager.getBranch()],
 								toolName: "bash",
 								params: { command },
@@ -43892,11 +43891,11 @@ export class AgentSession {
 							});
 						}
 					} catch {
-						spotlightContext = undefined;
-						spotlightContextFailure = true;
+						gillContext = undefined;
+						gillContextFailure = true;
 					}
 				}
-				const artifactPublisher: TerminalArtifactPublisher | undefined = spotlightContext
+				const artifactPublisher: TerminalArtifactPublisher | undefined = gillContext
 					? async content => {
 							try {
 								const published = await publishMaskedArtifact(content, "bash");
@@ -43947,18 +43946,18 @@ export class AgentSession {
 							}
 						},
 						...(artifactPublisher ? { artifactPublisher } : {}),
-						...(spotlightContext
+						...(gillContext
 							? {
-									spotlightContext,
+									gillContext,
 									baselineIncludesTruncationNotice: true,
-									spotlightSecretSnapshot,
-									spotlightAuthStorage: this.#modelRegistry.authStorage,
+									gillSecretSnapshot,
+									gillAuthStorage: this.#modelRegistry.authStorage,
 									...(this.credentialSessionId === undefined
 										? {}
-										: { spotlightCredentialSessionId: this.credentialSessionId }),
+										: { gillCredentialSessionId: this.credentialSessionId }),
 								}
-							: spotlightContextFailure
-								? { spotlightContextFailureReason: "redaction-failed" as const }
+							: gillContextFailure
+								? { gillContextFailureReason: "redaction-failed" as const }
 								: {}),
 					});
 				result = outputRedaction
@@ -43969,7 +43968,7 @@ export class AgentSession {
 							outputRedaction.hasRegex,
 							outputRedaction.redactionIncomplete,
 							secretsLoadFailed,
-							outputRedaction.spotlightSecretSnapshot,
+							outputRedaction.gillSecretSnapshot,
 						)
 					: await runExecute();
 			}
@@ -44000,12 +43999,12 @@ export class AgentSession {
 		options?: { excludeFromContext?: boolean; onPersisted?: () => void },
 	): void {
 		this.#assertRestartAllowsPublication();
-		const exhaustiveTruncation = exhaustivePageableTruncationOptions(result.spotlight, result.totalLines);
+		const exhaustiveTruncation = exhaustivePageableTruncationOptions(result.gill, result.totalLines);
 		const rawMeta = result.shaping
 			? outputMeta()
 					.shaping(result.shaping)
 					.truncationMeta(
-						spotlightShapedTruncationMeta({
+						gillShapedTruncationMeta({
 							artifactId: result.artifactId ?? result.shaping.artifactId,
 							shape: result.shaping,
 							totalBytes: result.totalBytes,
@@ -44019,7 +44018,7 @@ export class AgentSession {
 						...(exhaustiveTruncation ?? {}),
 					})
 					.get();
-		const meta = result.spotlight ? { ...(rawMeta ?? {}), spotlight: result.spotlight } : rawMeta;
+		const meta = result.gill ? { ...(rawMeta ?? {}), gill: result.gill } : rawMeta;
 		const bashMessage: BashExecutionMessage = {
 			role: "bashExecution",
 			command,
@@ -44163,7 +44162,7 @@ export class AgentSession {
 			const outputRedaction = secretsEnabled ? await outputRedactionFor(settings) : undefined;
 			const secretsLoadFailed = outputRedaction?.secretsLoadFailed === true;
 			const admissionRedaction = {
-				snapshot: outputRedaction?.spotlightSecretSnapshot,
+				snapshot: outputRedaction?.gillSecretSnapshot,
 				admissionFailed: secretsLoadFailed,
 			};
 			const streamBatcher = onChunk

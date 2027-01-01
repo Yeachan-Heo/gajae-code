@@ -469,7 +469,7 @@ describe("retry.fallbackChains migration", () => {
 
 	test("does not rewrite a config from a newer schema version", async () => {
 		const futureConfig = {
-			configSchemaVersion: 3,
+			configSchemaVersion: 4,
 			modelRoles: { default: "future/head" },
 			retry: { fallbackChains: { default: ["future/tail"] } },
 		};

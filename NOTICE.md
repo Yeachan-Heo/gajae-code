@@ -25,7 +25,7 @@ Gajae-Code builds on lessons from a small family of agent harnesses and keeps at
 
 ## Adapted from oh-my-pi @ 0e29f2ba75
 
-`packages/coding-agent/src/spotlight/{types,client}.ts`, `shape.ts`, `context.ts`, `config.ts`, and the probe prompt are adapted from the Spotlight experiment in `can1357/oh-my-pi` at commit `0e29f2ba75` (MIT), limited to the omp client wire format, `Scorer` interface, gap-marker attribution, and line-selection shape hook. GJC adds its own settings, artifact integration, session context builder, output budget comparison, and token-savings fallback rather than porting omp's full shaping/session journal pipeline.
+`packages/coding-agent/src/gill/{types,client}.ts`, `shape.ts`, `context.ts`, `config.ts`, and the probe prompt are adapted from the Spotlight experiment in `can1357/oh-my-pi` at commit `0e29f2ba75` (MIT), limited to the omp client wire format, `Scorer` interface, gap-marker attribution, and line-selection shape hook. GJC adds its own settings, artifact integration, session context builder, output budget comparison, and token-savings fallback rather than porting omp's full shaping/session journal pipeline.
 
 Copyright (c) 2025 Mario Zechner, 2025–2026 Can Bölük, and 2026 Stencil Labs, Inc. Per-file headers record the upstream path and local modifications.
 

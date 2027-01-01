@@ -30,6 +30,7 @@ import {
 import { isKnownSinkPeerClosedError, logger, sanitizeDisplayLine, sanitizeText } from "@gajae-code/utils";
 import { projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { loadSlashCommands } from "../extensibility/slash-commands";
+import { resolveGillConfig, resolveGillDecisionConfig } from "../gill/config";
 import type { AgentSession } from "../session/agent-session";
 import { isSessionDisposalIncompleteError } from "../session/agent-session";
 import { ManagedAppendIdentityMismatchError } from "../session/internal/managed-session-storage";
@@ -53,7 +54,6 @@ import {
 } from "../session/recoverable-patch";
 import { getSessionMessageEntryId } from "../session/session-manager";
 import { executeLocalHeadlessBuiltinSlashCommand } from "../slash-commands/builtin-registry";
-import { resolveSpotlightConfig, resolveSpotlightDecisionConfig } from "../spotlight/config";
 import { extractLeadingCdCwd } from "../tools/bash";
 import type { AudioFileReference } from "../utils/audio";
 import { initializeExtensions } from "./runtime-init";
@@ -1050,23 +1050,23 @@ function isFilesystemToolTarget(value: string): boolean {
  */
 export async function runPrintMode(session: AgentSession, options: PrintModeOptions): Promise<void> {
 	const { mode, messages = [], initialMessage, initialImages, initialVideos, initialAudios } = options;
-	// Record the effective Spotlight configuration in the session log before any tool runs.
+	// Record the effective Gill configuration in the session log before any tool runs.
 	if (session.settings && typeof session.sessionManager.appendCustomEntry === "function") {
-		const spotlightConfig = resolveSpotlightConfig(session.settings);
-		session.sessionManager.appendCustomEntry("spotlight-state", {
+		const gillConfig = resolveGillConfig(session.settings);
+		session.sessionManager.appendCustomEntry("gill-state", {
 			version: 1,
-			enabled: spotlightConfig !== undefined,
-			...(spotlightConfig
+			enabled: gillConfig !== undefined,
+			...(gillConfig
 				? {
-						scorer: spotlightConfig.url === undefined ? "bm25" : "http",
-						urlConfigured: spotlightConfig.url !== undefined,
-						previewEnabled: spotlightConfig.previewEnabled,
-						lossyPreviewEnabled: spotlightConfig.lossyPreviewEnabled,
-						guardsEnabled: spotlightConfig.guardsEnabled,
-						exhaustiveEnabled: spotlightConfig.exhaustiveEnabled,
+						scorer: gillConfig.url === undefined ? "bm25" : "http",
+						urlConfigured: gillConfig.url !== undefined,
+						previewEnabled: gillConfig.previewEnabled,
+						lossyPreviewEnabled: gillConfig.lossyPreviewEnabled,
+						guardsEnabled: gillConfig.guardsEnabled,
+						exhaustiveEnabled: gillConfig.exhaustiveEnabled,
 					}
 				: { urlConfigured: false }),
-			decisionFallbackEnabled: resolveSpotlightDecisionConfig(session.settings) !== undefined,
+			decisionFallbackEnabled: resolveGillDecisionConfig(session.settings) !== undefined,
 		});
 	}
 	// Capture the operator's destination provenance before any workspace activity.

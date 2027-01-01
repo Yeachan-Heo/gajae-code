@@ -561,7 +561,7 @@ describe("deferred shell persistence rebuild race", () => {
 	});
 });
 
-describe("live bash Spotlight metadata", () => {
+describe("live bash Gill metadata", () => {
 	it("uses shaping truncation metadata for shaped results", async () => {
 		const harness = createHarness({ isStreaming: false });
 		harness.ctx.session.executeBash = async () =>
@@ -576,7 +576,7 @@ describe("live bash Spotlight metadata", () => {
 				outputBytes: 100,
 				artifactId: "shaped-artifact",
 				shaping: {
-					kind: "spotlight",
+					kind: "gill",
 					artifactId: "shaped-artifact",
 					tokensBefore: 1000,
 					tokensAfter: 50,

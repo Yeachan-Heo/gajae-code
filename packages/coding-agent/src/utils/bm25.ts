@@ -2,7 +2,7 @@
  * Shared Unicode-aware tokenization and BM25 helpers for local text search.
  *
  * Tokenization is used by tool discovery (`search_tool_bm25`) and by the
- * built-in Spotlight line scorer. It splits paths and identifiers into word
+ * built-in Gill line scorer. It splits paths and identifiers into word
  * parts, keeps numbers and error-code components searchable, and segments
  * CJK runs into unigrams/bigrams so text without spaces still matches.
  */

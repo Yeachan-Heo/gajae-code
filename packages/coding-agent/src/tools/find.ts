@@ -21,6 +21,7 @@ import { type TruncationResult, truncateHead } from "../session/streaming-output
 import { Ellipsis, fileHyperlink, renderFileList, renderStatusLine, renderTreeList, truncateToWidth } from "../tui";
 import type { ToolSession } from ".";
 import { confinedGlob } from "./confine-walk";
+import { type FindToolSchema, type findSchemaWithGill, findToolSchemaForSession } from "./gill-tool-schemas";
 import { applyListLimit } from "./list-limit";
 import { formatFullOutputReference, type OutputMeta } from "./output-meta";
 import {
@@ -46,11 +47,10 @@ import {
 	formatErrorMessage,
 	PREVIEW_LIMITS,
 } from "./render-utils";
-import { type FindToolSchema, type findSchemaWithSpotlight, findToolSchemaForSession } from "./spotlight-tool-schemas";
 import { ToolAbortError, ToolError, throwIfAborted } from "./tool-errors";
 import { toolResult } from "./tool-result";
 
-export type FindToolInput = z.infer<typeof findSchemaWithSpotlight>;
+export type FindToolInput = z.infer<typeof findSchemaWithGill>;
 
 const DEFAULT_LIMIT = 1000;
 const DEFAULT_GLOB_TIMEOUT_MS = 5000;
@@ -162,7 +162,7 @@ export class FindTool implements AgentTool<FindToolSchema, FindToolDetails> {
 
 	async execute(
 		_toolCallId: string,
-		params: z.infer<typeof findSchemaWithSpotlight>,
+		params: z.infer<typeof findSchemaWithGill>,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<FindToolDetails>,
 		_context?: AgentToolContext,
@@ -176,7 +176,7 @@ export class FindTool implements AgentTool<FindToolSchema, FindToolDetails> {
 
 	async #execute(
 		_toolCallId: string,
-		params: z.infer<typeof findSchemaWithSpotlight>,
+		params: z.infer<typeof findSchemaWithGill>,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<FindToolDetails>,
 		_context?: AgentToolContext,

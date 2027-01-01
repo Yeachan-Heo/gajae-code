@@ -303,7 +303,7 @@ describe("gjc skills discover paging", () => {
 		await fs.writeFile(
 			path.join(agentDir, "config.yml"),
 			[
-				"configSchemaVersion: 2",
+				"configSchemaVersion: 3",
 				"skills:",
 				"  enabled: true",
 				"  trustProjectSkills: false",

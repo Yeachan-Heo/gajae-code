@@ -18,6 +18,24 @@ import { projectDeclaredSpawnHookNames, stripProjectSpawnHooks } from "@gajae-co
 import { Settings, type ShellMinimizerSettings } from "../config/settings";
 import { formatCrashDiagnosticNotice, writeCrashReport } from "../debug/crash-diagnostics";
 import {
+	createGillScorerDetailed,
+	createOutboundRedactor,
+	type GillConfig,
+	type GillDecisionAuthContext,
+	gillConfigProof,
+	gillTriggerBytes,
+	isJsonProtocolText,
+	loadOutboundSecretSnapshot,
+	mergeOutboundSecretSnapshots,
+	type OutboundSecretSnapshot,
+	resolveGillConfig,
+	resolveGillDecisionConfig,
+} from "../gill/config";
+import { buildExhaustiveProjection } from "../gill/exhaustive";
+import { isExhaustiveRequest } from "../gill/intent";
+import { countGillSourceNewlines, shapeGillResultDetailed } from "../gill/shape";
+import type { GillCallContext, GillDecisionMeta, GillShapingMeta, GillSkipReason } from "../gill/types";
+import {
 	activeOutputRedactionFailed,
 	activeOutputSecretSnapshot,
 	awaitBoundedArtifactOperation,
@@ -32,29 +50,6 @@ import {
 	type TerminalArtifactPublisher,
 	truncateHeadBytes,
 } from "../session/streaming-output";
-import {
-	createOutboundRedactor,
-	createSpotlightScorerDetailed,
-	isJsonProtocolText,
-	loadOutboundSecretSnapshot,
-	mergeOutboundSecretSnapshots,
-	type OutboundSecretSnapshot,
-	resolveSpotlightConfig,
-	resolveSpotlightDecisionConfig,
-	type SpotlightConfig,
-	type SpotlightDecisionAuthContext,
-	spotlightConfigProof,
-	spotlightTriggerBytes,
-} from "../spotlight/config";
-import { buildExhaustiveProjection } from "../spotlight/exhaustive";
-import { isExhaustiveRequest } from "../spotlight/intent";
-import { countSpotlightSourceNewlines, shapeSpotlightResultDetailed } from "../spotlight/shape";
-import type {
-	SpotlightCallContext,
-	SpotlightDecisionMeta,
-	SpotlightShapingMeta,
-	SpotlightSkipReason,
-} from "../spotlight/types";
 import { type ConfineNetworkMode, sandboxedShellCommand } from "../tools/confine-sandbox";
 import { confineSourceWorkerRefusal } from "../tools/confine-source-worker";
 import {
@@ -63,9 +58,9 @@ import {
 	formatOutputNotice,
 	OutputMetaBuilder,
 	redactCompletionText,
+	resolveGillExhaustiveMaxInlineBytes,
 	resolveOutputMaxColumns,
 	resolveOutputSinkHeadBytes,
-	resolveSpotlightExhaustiveMaxInlineBytes,
 } from "../tools/output-meta";
 import { getOrCreateSnapshot } from "../utils/shell-snapshot";
 import { IsolatedShell } from "./isolated-shell";
@@ -432,7 +427,7 @@ export interface BashExecutorOptions {
 	spillThreshold?: number;
 	/** Optional Bash-specific retained head budget in bytes. */
 	headBytes?: number;
-	/** Caller-selected output view. Applies to the real output, so minimizing and Spotlight are skipped. */
+	/** Caller-selected output view. Applies to the real output, so minimizing and Gill are skipped. */
 	outputView?: OutputView;
 	/** Shared aggregate budget for active match-source windows in one session. */
 	matchSourceBudget?: MatchSourceBudget;
@@ -452,22 +447,20 @@ export interface BashExecutorOptions {
 	 * Ignored without `sandboxRoot`.
 	 */
 	confineNetworkMode?: ConfineNetworkMode;
-	/** Builds the per-call context for optional Spotlight shaping when the feature is enabled. */
-	spotlightContext?:
-		| SpotlightCallContext
-		| (() => SpotlightCallContext | undefined | Promise<SpotlightCallContext | undefined>);
-	/** Fail-closed eligibility failure recorded when the caller could not build a safe Spotlight context. */
-	spotlightContextFailureReason?: SpotlightSkipReason;
+	/** Builds the per-call context for optional Gill shaping when the feature is enabled. */
+	gillContext?: GillCallContext | (() => GillCallContext | undefined | Promise<GillCallContext | undefined>);
+	/** Fail-closed eligibility failure recorded when the caller could not build a safe Gill context. */
+	gillContextFailureReason?: GillSkipReason;
 	/** Post-shape notices the caller will append; reserved from exhaustive inline budgets. */
-	spotlightNoticeText?: string;
-	/** Stable secrets captured at tool admission for the Spotlight scorer and call context. */
-	spotlightSecretSnapshot?: OutboundSecretSnapshot;
+	gillNoticeText?: string;
+	/** Stable secrets captured at tool admission for the Gill scorer and call context. */
+	gillSecretSnapshot?: OutboundSecretSnapshot;
 	/** Existing provider credential access for the opt-in decision fallback. */
-	spotlightAuthStorage?: DecisionCredentialStore;
-	spotlightCredentialSessionId?: string;
+	gillAuthStorage?: DecisionCredentialStore;
+	gillCredentialSessionId?: string;
 	/**
 	 * True when the caller (for example BashTool) appends the standard truncation
-	 * notice before showing a result to the model. Used so Spotlight measures and
+	 * notice before showing a result to the model. Used so Gill measures and
 	 * budgets against today's model-visible text, including that notice.
 	 */
 	baselineIncludesTruncationNotice?: boolean;
@@ -487,10 +480,10 @@ export interface BashResult {
 	artifactId?: string;
 	artifactTruncatedBytes?: number;
 	artifactFailureDiagnostic?: string;
-	/** Present when Spotlight rank-based shaping produced this output. */
-	shaping?: SpotlightShapingMeta;
-	/** Local-only Spotlight shaped/skipped decision metadata. */
-	spotlight?: SpotlightDecisionMeta;
+	/** Present when Gill rank-based shaping produced this output. */
+	shaping?: GillShapingMeta;
+	/** Local-only Gill shaped/skipped decision metadata. */
+	gill?: GillDecisionMeta;
 	/** Inline byte budget requested by the caller's output view. */
 	viewBytes?: number;
 	/** True when the caller's output view filtered lines. */
@@ -631,23 +624,23 @@ function outputLineCount(text: string): number {
 	return newlines + (text.endsWith("\n") ? 0 : 1);
 }
 
-export interface BashSpotlightShapeResult {
+export interface BashGillShapeResult {
 	text: string;
-	meta: SpotlightShapingMeta;
+	meta: GillShapingMeta;
 	artifactId: string;
 	outputLines: number;
 	outputBytes: number;
 }
 
-export interface BashSpotlightOutcome {
-	readonly shaped?: BashSpotlightShapeResult;
-	readonly decision: SpotlightDecisionMeta;
+export interface BashGillOutcome {
+	readonly shaped?: BashGillShapeResult;
+	readonly decision: GillDecisionMeta;
 }
 
-export async function shapeBashWithSpotlight(input: {
+export async function shapeBashWithGill(input: {
 	settings: Settings;
-	config: SpotlightConfig;
-	context: SpotlightCallContext;
+	config: GillConfig;
+	context: GillCallContext;
 	sourceText: string;
 	baselineText: string;
 	visibleSuffix?: string;
@@ -657,18 +650,17 @@ export async function shapeBashWithSpotlight(input: {
 	};
 	artifactPublisher: TerminalArtifactPublisher | undefined;
 	secretSnapshot?: OutboundSecretSnapshot;
-	decisionAuth?: SpotlightDecisionAuthContext;
+	decisionAuth?: GillDecisionAuthContext;
 	signal: AbortSignal | undefined;
-}): Promise<BashSpotlightOutcome> {
+}): Promise<BashGillOutcome> {
 	const sourceBytes = Buffer.byteLength(input.sourceText, "utf-8");
-	const triggerBytes = spotlightTriggerBytes(input.config, "bash");
-	const fallbackEnabled =
-		input.config.url === undefined && resolveSpotlightDecisionConfig(input.settings) !== undefined;
-	const stamp = (decision: SpotlightDecisionMeta): SpotlightDecisionMeta => ({
+	const triggerBytes = gillTriggerBytes(input.config, "bash");
+	const fallbackEnabled = input.config.url === undefined && resolveGillDecisionConfig(input.settings) !== undefined;
+	const stamp = (decision: GillDecisionMeta): GillDecisionMeta => ({
 		...decision,
-		...spotlightConfigProof(input.config),
+		...gillConfigProof(input.config),
 	});
-	const skip = (reason: SpotlightSkipReason): BashSpotlightOutcome => ({
+	const skip = (reason: GillSkipReason): BashGillOutcome => ({
 		decision: stamp({
 			version: 1,
 			enabled: true,
@@ -695,10 +687,10 @@ export async function shapeBashWithSpotlight(input: {
 			// The baseline artifact is the raw stream while shaping lines come from the
 			// processed stream. Only claim artifact line numbers when both line structures match.
 			const rawNewlines = Math.max(0, input.baseline.totalLines - 1);
-			if (countSpotlightSourceNewlines(input.sourceText) !== rawNewlines) return skip("not-eligible");
+			if (countGillSourceNewlines(input.sourceText) !== rawNewlines) return skip("not-eligible");
 		}
 
-		const setup = await createSpotlightScorerDetailed(
+		const setup = await createGillScorerDetailed(
 			input.settings,
 			input.config,
 			input.secretSnapshot,
@@ -713,7 +705,7 @@ export async function shapeBashWithSpotlight(input: {
 		}
 		const mask = scorer.redactSource?.bind(scorer);
 		const maskedSourceText = mask ? mask(input.sourceText) : input.sourceText;
-		if (mask && countSpotlightSourceNewlines(maskedSourceText) !== countSpotlightSourceNewlines(input.sourceText)) {
+		if (mask && countGillSourceNewlines(maskedSourceText) !== countGillSourceNewlines(input.sourceText)) {
 			return skip("redaction-layout-change");
 		}
 		const maskingActive = maskedSourceText !== input.sourceText;
@@ -734,7 +726,7 @@ export async function shapeBashWithSpotlight(input: {
 		}
 		const artifactPublisher = input.artifactPublisher;
 
-		const outcome = await shapeSpotlightResultDetailed({
+		const outcome = await shapeGillResultDetailed({
 			text: input.sourceText,
 			baselineText: input.baselineText,
 			...(input.visibleSuffix === undefined ? {} : { visibleSuffix: input.visibleSuffix }),
@@ -757,8 +749,7 @@ export async function shapeBashWithSpotlight(input: {
 							const maskedOriginal = mask ? mask(input.sourceText) : input.sourceText;
 							if (
 								mask &&
-								(countSpotlightSourceNewlines(maskedOriginal) !==
-									countSpotlightSourceNewlines(input.sourceText) ||
+								(countGillSourceNewlines(maskedOriginal) !== countGillSourceNewlines(input.sourceText) ||
 									Buffer.byteLength(maskedOriginal, "utf-8") > DEFAULT_ARTIFACT_MAX_BYTES)
 							) {
 								return undefined;
@@ -832,33 +823,26 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			: null;
 
 	const minimizer = buildMinimizerOptions(resolveTrustedShellMinimizer(settings));
-	const spotlightConfig = resolveSpotlightConfig(settings);
-	const spotlightContextOption = options?.spotlightContext;
-	const spotlightRequested =
-		spotlightConfig !== undefined &&
-		(spotlightContextOption !== undefined || options?.spotlightContextFailureReason !== undefined) &&
+	const gillConfig = resolveGillConfig(settings);
+	const gillContextOption = options?.gillContext;
+	const gillRequested =
+		gillConfig !== undefined &&
+		(gillContextOption !== undefined || options?.gillContextFailureReason !== undefined) &&
 		options?.outputView === undefined;
-	let spotlightSecretSnapshot = mergeOutboundSecretSnapshots(
-		options?.spotlightSecretSnapshot,
-		activeOutputSecretSnapshot(),
-	);
-	let spotlightSecretSnapshotFailed =
-		options?.spotlightContextFailureReason === "redaction-failed" || activeOutputRedactionFailed();
-	if (
-		settings.get("secrets.enabled") === true &&
-		!spotlightSecretSnapshotFailed &&
-		spotlightSecretSnapshot === undefined
-	) {
+	let gillSecretSnapshot = mergeOutboundSecretSnapshots(options?.gillSecretSnapshot, activeOutputSecretSnapshot());
+	let gillSecretSnapshotFailed =
+		options?.gillContextFailureReason === "redaction-failed" || activeOutputRedactionFailed();
+	if (settings.get("secrets.enabled") === true && !gillSecretSnapshotFailed && gillSecretSnapshot === undefined) {
 		try {
-			spotlightSecretSnapshot = await loadOutboundSecretSnapshot(settings);
+			gillSecretSnapshot = await loadOutboundSecretSnapshot(settings);
 		} catch {
-			spotlightSecretSnapshotFailed = true;
+			gillSecretSnapshotFailed = true;
 		}
 	}
 
 	const streamRedaction = {
-		snapshot: spotlightSecretSnapshot,
-		admissionFailed: spotlightSecretSnapshotFailed,
+		snapshot: gillSecretSnapshot,
+		admissionFailed: gillSecretSnapshotFailed,
 	};
 	const streamChunkBatcher = options?.onChunk
 		? createMaskedStreamBatcher({ settings, redaction: streamRedaction, emit: options.onChunk })
@@ -875,8 +859,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	const maskExitResult = async (result: BashResult): Promise<BashResult> => {
 		await flushStreamingCallbacks();
 		const redacted = await redactCompletionText(settings, result.output, {
-			snapshot: spotlightSecretSnapshot,
-			admissionFailed: spotlightSecretSnapshotFailed,
+			snapshot: gillSecretSnapshot,
+			admissionFailed: gillSecretSnapshotFailed,
 		});
 		if (redacted.ok) {
 			if (redacted.text === result.output) return result;
@@ -917,7 +901,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		// Throttle the streaming preview callback to avoid saturating the
 		// event loop when commands produce massive output (e.g. seq 1 50M).
 		chunkThrottleMs: options?.onChunk ? 50 : 0,
-		captureProcessedOutput: spotlightRequested,
+		captureProcessedOutput: gillRequested,
 		view: options?.outputView,
 		matchSourceBudget: options?.matchSourceBudget,
 	});
@@ -1279,11 +1263,11 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		}
 
 		// Normal completion
-		const spotlightSource = spotlightRequested && !minimized ? sink.peekProcessedOutput() : undefined;
+		const gillSource = gillRequested && !minimized ? sink.peekProcessedOutput() : undefined;
 		const summary = await sink.dump();
-		let spotlightShape: BashSpotlightShapeResult | undefined;
-		let spotlightDecision: SpotlightDecisionMeta | undefined;
-		let spotlightProjection:
+		let gillShape: BashGillShapeResult | undefined;
+		let gillDecision: GillDecisionMeta | undefined;
+		let gillProjection:
 			| {
 					text: string;
 					outputLines: number;
@@ -1294,76 +1278,73 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 					shownEndLine?: number;
 			  }
 			| undefined;
-		let spotlightContextValue: SpotlightCallContext | undefined;
-		let spotlightContextLoaded = false;
-		const loadSpotlightContext = async (): Promise<SpotlightCallContext | undefined> => {
-			if (spotlightContextLoaded) return spotlightContextValue;
-			spotlightContextLoaded = true;
-			spotlightContextValue =
-				typeof spotlightContextOption === "function" ? await spotlightContextOption() : spotlightContextOption;
-			return spotlightContextValue;
+		let gillContextValue: GillCallContext | undefined;
+		let gillContextLoaded = false;
+		const loadGillContext = async (): Promise<GillCallContext | undefined> => {
+			if (gillContextLoaded) return gillContextValue;
+			gillContextLoaded = true;
+			gillContextValue = typeof gillContextOption === "function" ? await gillContextOption() : gillContextOption;
+			return gillContextValue;
 		};
 		const decisionFallbackEnabled =
-			spotlightConfig !== undefined &&
-			spotlightConfig.url === undefined &&
-			resolveSpotlightDecisionConfig(settings) !== undefined;
-		let spotlightContextLoadFailed = false;
-		if (spotlightConfig && spotlightSource?.complete && spotlightSource.text.length > 0 && !minimized) {
-			const context = await loadSpotlightContext();
+			gillConfig !== undefined && gillConfig.url === undefined && resolveGillDecisionConfig(settings) !== undefined;
+		let gillContextLoadFailed = false;
+		if (gillConfig && gillSource?.complete && gillSource.text.length > 0 && !minimized) {
+			const context = await loadGillContext();
 			if (
 				context === undefined &&
-				(settings.get("secrets.enabled") === true || (spotlightSecretSnapshot?.entries.length ?? 0) > 0)
+				(settings.get("secrets.enabled") === true || (gillSecretSnapshot?.entries.length ?? 0) > 0)
 			) {
-				spotlightContextLoadFailed = true;
+				gillContextLoadFailed = true;
 			}
-			const exhaustiveSourceBytes = Buffer.byteLength(spotlightSource.text, "utf-8");
+			const exhaustiveSourceBytes = Buffer.byteLength(gillSource.text, "utf-8");
 			let exhaustiveRedactionFailed = false;
 			let exhaustiveMask: ((text: string) => string) | undefined;
 			if (
 				context &&
-				spotlightConfig.exhaustiveEnabled &&
+				gillConfig.exhaustiveEnabled &&
 				isExhaustiveRequest(context) &&
-				!spotlightSecretSnapshotFailed &&
-				(settings.get("secrets.enabled") === true || (spotlightSecretSnapshot?.entries.length ?? 0) > 0)
+				!gillSecretSnapshotFailed &&
+				(settings.get("secrets.enabled") === true || (gillSecretSnapshot?.entries.length ?? 0) > 0)
 			) {
 				try {
-					exhaustiveMask = (await createOutboundRedactor(settings, spotlightSecretSnapshot))?.redact;
+					exhaustiveMask = (await createOutboundRedactor(settings, gillSecretSnapshot))?.redact;
 				} catch {
 					exhaustiveRedactionFailed = true;
 				}
 			}
-			let exhaustiveSourceText = spotlightSource.text;
+			let exhaustiveSourceText = gillSource.text;
 			if (exhaustiveMask) {
-				const maskedSource = exhaustiveMask(spotlightSource.text);
-				if (countSpotlightSourceNewlines(maskedSource) !== countSpotlightSourceNewlines(spotlightSource.text)) {
+				const maskedSource = exhaustiveMask(gillSource.text);
+				if (countGillSourceNewlines(maskedSource) !== countGillSourceNewlines(gillSource.text)) {
 					exhaustiveRedactionFailed = true;
 				} else {
 					exhaustiveSourceText = maskedSource;
 				}
 			}
 			const exhaustiveRawNewlines = Math.max(0, (summary.totalLines ?? 0) - 1);
-			const exhaustiveSourceNewlines = countSpotlightSourceNewlines(spotlightSource.text);
+			const exhaustiveSourceNewlines = countGillSourceNewlines(gillSource.text);
 			if (
 				context &&
-				spotlightConfig.exhaustiveEnabled &&
+				gillConfig.exhaustiveEnabled &&
 				isExhaustiveRequest(context) &&
-				exhaustiveSourceBytes >= spotlightTriggerBytes(spotlightConfig, "bash") &&
+				exhaustiveSourceBytes >= gillTriggerBytes(gillConfig, "bash") &&
 				exhaustiveSourceBytes === summary.totalBytes &&
 				(summary.columnTruncatedLines ?? 0) === 0 &&
 				(summary.artifactTruncatedBytes ?? 0) === 0 &&
 				exhaustiveSourceNewlines === exhaustiveRawNewlines &&
-				!spotlightSecretSnapshotFailed &&
+				!gillSecretSnapshotFailed &&
 				!exhaustiveRedactionFailed &&
-				!isJsonProtocolText(spotlightSource.text)
+				!isJsonProtocolText(gillSource.text)
 			) {
 				const baselineMeta = new OutputMetaBuilder();
 				baselineMeta.truncationFromSummary(summary, { direction: "tail" });
 				const baselineText = options?.baselineIncludesTruncationNotice
 					? `${summary.output}${formatOutputNotice(baselineMeta.get())}`
 					: summary.output;
-				const noticeText = options?.spotlightNoticeText ?? "";
+				const noticeText = options?.gillNoticeText ?? "";
 				const exhaustiveBudget =
-					resolveSpotlightExhaustiveMaxInlineBytes(settings) - Buffer.byteLength(noticeText, "utf-8");
+					resolveGillExhaustiveMaxInlineBytes(settings) - Buffer.byteLength(noticeText, "utf-8");
 				const projectionResult = await buildExhaustiveProjection({
 					sourceText: exhaustiveSourceText,
 					matchMode: "all-lines",
@@ -1376,8 +1357,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 									const maskedOriginal = exhaustiveMask ? exhaustiveMask(original) : original;
 									if (
 										exhaustiveMask &&
-										(countSpotlightSourceNewlines(maskedOriginal) !==
-											countSpotlightSourceNewlines(original) ||
+										(countGillSourceNewlines(maskedOriginal) !== countGillSourceNewlines(original) ||
 											Buffer.byteLength(maskedOriginal, "utf-8") > DEFAULT_ARTIFACT_MAX_BYTES)
 									) {
 										return undefined;
@@ -1401,7 +1381,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 					const projection = projectionResult.projection;
 					const projectionBytes = Buffer.byteLength(projection.text, "utf-8");
 					const projectionLines = outputLineCount(projection.text);
-					spotlightProjection = {
+					gillProjection = {
 						text: projection.text,
 						outputLines: projectionLines,
 						outputBytes: projectionBytes,
@@ -1410,17 +1390,17 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 						...(projection.shownStartLine === undefined ? {} : { shownStartLine: projection.shownStartLine }),
 						...(projection.shownEndLine === undefined ? {} : { shownEndLine: projection.shownEndLine }),
 					};
-					spotlightDecision = {
+					gillDecision = {
 						version: 1,
 						enabled: true,
 						stage: "exhaustive",
 						outcome: "projected",
 						reason: projection.completeInOutput ? "complete-list" : "pageable-original",
-						sourceBytes: Buffer.byteLength(spotlightSource.text, "utf-8"),
-						triggerBytes: spotlightTriggerBytes(spotlightConfig, "bash"),
+						sourceBytes: Buffer.byteLength(gillSource.text, "utf-8"),
+						triggerBytes: gillTriggerBytes(gillConfig, "bash"),
 						tokensBefore: estimateTextTokensHeuristic(baselineText + noticeText),
 						tokensAfter: estimateTextTokensHeuristic(projection.text + noticeText),
-						...spotlightConfigProof(spotlightConfig),
+						...gillConfigProof(gillConfig),
 						decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
 						exhaustive: {
 							matchedLines: projection.matchedLines,
@@ -1435,63 +1415,63 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 						...(projection.artifactId === undefined ? {} : { artifactId: projection.artifactId }),
 					};
 				} else if (projectionResult.reason === "aborted") {
-					spotlightDecision = {
+					gillDecision = {
 						version: 1,
 						enabled: true,
 						stage: "shaping",
 						outcome: "skipped",
 						reason: "aborted",
-						sourceBytes: Buffer.byteLength(spotlightSource.text, "utf-8"),
-						triggerBytes: spotlightTriggerBytes(spotlightConfig, "bash"),
-						...spotlightConfigProof(spotlightConfig),
+						sourceBytes: Buffer.byteLength(gillSource.text, "utf-8"),
+						triggerBytes: gillTriggerBytes(gillConfig, "bash"),
+						...gillConfigProof(gillConfig),
 						decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
 					};
 				}
 			}
-			if (!spotlightDecision && context && !spotlightSecretSnapshotFailed) {
+			if (!gillDecision && context && !gillSecretSnapshotFailed) {
 				const baselineMeta = new OutputMetaBuilder();
 				baselineMeta.truncationFromSummary(summary, { direction: "tail" });
 				const baselineText = options?.baselineIncludesTruncationNotice
 					? `${summary.output}${formatOutputNotice(baselineMeta.get())}`
 					: summary.output;
-				const noticeText = options?.spotlightNoticeText ?? "";
-				const outcome = await shapeBashWithSpotlight({
+				const noticeText = options?.gillNoticeText ?? "";
+				const outcome = await shapeBashWithGill({
 					settings,
-					config: spotlightConfig,
+					config: gillConfig,
 					context,
-					sourceText: spotlightSource.text,
+					sourceText: gillSource.text,
 					baselineText: baselineText + noticeText,
 					...(noticeText.length === 0 ? {} : { visibleSuffix: noticeText }),
 					baselineTruncated: summary.truncated,
 					baseline: summary,
 					artifactPublisher: options?.artifactPublisher,
-					secretSnapshot: spotlightSecretSnapshot,
+					secretSnapshot: gillSecretSnapshot,
 					decisionAuth: {
-						...(options?.spotlightAuthStorage === undefined ? {} : { authStorage: options.spotlightAuthStorage }),
-						...(options?.spotlightCredentialSessionId === undefined
+						...(options?.gillAuthStorage === undefined ? {} : { authStorage: options.gillAuthStorage }),
+						...(options?.gillCredentialSessionId === undefined
 							? {}
-							: { credentialSessionId: options.spotlightCredentialSessionId }),
+							: { credentialSessionId: options.gillCredentialSessionId }),
 					},
 					signal: options?.signal,
 				});
-				spotlightShape = outcome.shaped;
-				spotlightDecision = outcome.decision;
-			} else if (!spotlightDecision) {
-				spotlightDecision = {
+				gillShape = outcome.shaped;
+				gillDecision = outcome.decision;
+			} else if (!gillDecision) {
+				gillDecision = {
 					version: 1,
 					enabled: true,
 					outcome: "skipped",
 					reason:
-						options?.spotlightContextFailureReason ??
-						(spotlightSecretSnapshotFailed || spotlightContextLoadFailed ? "redaction-failed" : "not-eligible"),
-					sourceBytes: Buffer.byteLength(spotlightSource.text, "utf-8"),
-					triggerBytes: spotlightTriggerBytes(spotlightConfig, "bash"),
-					...spotlightConfigProof(spotlightConfig),
+						options?.gillContextFailureReason ??
+						(gillSecretSnapshotFailed || gillContextLoadFailed ? "redaction-failed" : "not-eligible"),
+					sourceBytes: Buffer.byteLength(gillSource.text, "utf-8"),
+					triggerBytes: gillTriggerBytes(gillConfig, "bash"),
+					...gillConfigProof(gillConfig),
 					decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
 				};
 			}
-		} else if (!spotlightConfig) {
-			spotlightDecision = {
+		} else if (!gillConfig) {
+			gillDecision = {
 				version: 1,
 				enabled: false,
 				outcome: "skipped",
@@ -1501,24 +1481,24 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				decisionFallback: { enabled: false, attempted: false },
 			};
 		} else {
-			const sourceText = spotlightSource?.text ?? "";
+			const sourceText = gillSource?.text ?? "";
 			const reason =
-				options?.spotlightContextFailureReason ??
+				options?.gillContextFailureReason ??
 				(minimized
 					? "not-eligible"
 					: sourceText.length === 0
 						? "too-small"
-						: Buffer.byteLength(sourceText, "utf-8") < spotlightTriggerBytes(spotlightConfig, "bash")
+						: Buffer.byteLength(sourceText, "utf-8") < gillTriggerBytes(gillConfig, "bash")
 							? "too-small"
 							: "not-eligible");
-			spotlightDecision = {
+			gillDecision = {
 				version: 1,
 				enabled: true,
 				outcome: "skipped",
 				reason,
 				sourceBytes: Buffer.byteLength(sourceText, "utf-8"),
-				triggerBytes: spotlightTriggerBytes(spotlightConfig, "bash"),
-				...spotlightConfigProof(spotlightConfig),
+				triggerBytes: gillTriggerBytes(gillConfig, "bash"),
+				...gillConfigProof(gillConfig),
 				decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
 			};
 		}
@@ -1527,30 +1507,30 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		const fallbackBaselineText = options?.baselineIncludesTruncationNotice
 			? `${summary.output}${formatOutputNotice(fallbackBaselineMeta.get())}`
 			: summary.output;
-		const fallbackTokens = estimateTextTokensHeuristic(fallbackBaselineText + (options?.spotlightNoticeText ?? ""));
-		const rawFinalSpotlightDecision: SpotlightDecisionMeta = spotlightDecision ?? {
+		const fallbackTokens = estimateTextTokensHeuristic(fallbackBaselineText + (options?.gillNoticeText ?? ""));
+		const rawFinalGillDecision: GillDecisionMeta = gillDecision ?? {
 			version: 1,
-			enabled: spotlightConfig !== undefined,
+			enabled: gillConfig !== undefined,
 			outcome: "skipped",
-			reason: spotlightConfig === undefined ? "disabled" : "not-eligible",
-			sourceBytes: Buffer.byteLength(spotlightSource?.text ?? "", "utf-8"),
-			...(spotlightConfig === undefined ? { urlConfigured: false } : spotlightConfigProof(spotlightConfig)),
+			reason: gillConfig === undefined ? "disabled" : "not-eligible",
+			sourceBytes: Buffer.byteLength(gillSource?.text ?? "", "utf-8"),
+			...(gillConfig === undefined ? { urlConfigured: false } : gillConfigProof(gillConfig)),
 			decisionFallback: { enabled: false, attempted: false },
 		};
-		const finalSpotlightDecision: SpotlightDecisionMeta = {
-			...rawFinalSpotlightDecision,
-			stage: rawFinalSpotlightDecision.stage ?? (spotlightConfig === undefined ? "disabled" : "shaping"),
-			tokensBefore: rawFinalSpotlightDecision.tokensBefore ?? fallbackTokens,
-			tokensAfter: rawFinalSpotlightDecision.tokensAfter ?? fallbackTokens,
+		const finalGillDecision: GillDecisionMeta = {
+			...rawFinalGillDecision,
+			stage: rawFinalGillDecision.stage ?? (gillConfig === undefined ? "disabled" : "shaping"),
+			tokensBefore: rawFinalGillDecision.tokensBefore ?? fallbackTokens,
+			tokensAfter: rawFinalGillDecision.tokensAfter ?? fallbackTokens,
 		};
 		const saveNotice =
-			!spotlightProjection && minimizedSaveResult ? minimizedSaveNotice(minimizedSaveResult, summary) : undefined;
-		const artifactFailureDiagnostic = spotlightProjection
+			!gillProjection && minimizedSaveResult ? minimizedSaveNotice(minimizedSaveResult, summary) : undefined;
+		const artifactFailureDiagnostic = gillProjection
 			? undefined
 			: minimizedSaveResult?.status === "failed"
 				? (summary.artifactFailureDiagnostic ?? failedArtifactSaveDiagnostic(minimizedSaveResult.diagnostic))
 				: summary.artifactFailureDiagnostic;
-		const cleanProjectionSummary = spotlightProjection
+		const cleanProjectionSummary = gillProjection
 			? (() => {
 					const {
 						artifactId: _ignoredArtifactId,
@@ -1568,30 +1548,28 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			...(winner.result.signal ? { signal: winner.result.signal } : {}),
 			cancelled: false,
 			...cleanProjectionSummary,
-			...(spotlightProjection
+			...(gillProjection
 				? {
-						output: spotlightProjection.text,
-						outputLines: spotlightProjection.outputLines,
-						outputBytes: spotlightProjection.outputBytes,
-						...(spotlightProjection.artifactId === undefined
-							? {}
-							: { artifactId: spotlightProjection.artifactId }),
-						truncated: spotlightProjection.pageable,
+						output: gillProjection.text,
+						outputLines: gillProjection.outputLines,
+						outputBytes: gillProjection.outputBytes,
+						...(gillProjection.artifactId === undefined ? {} : { artifactId: gillProjection.artifactId }),
+						truncated: gillProjection.pageable,
 					}
 				: {}),
-			...(spotlightShape
+			...(gillShape
 				? {
-						output: spotlightShape.text,
-						outputLines: spotlightShape.outputLines,
-						outputBytes: spotlightShape.outputBytes,
-						artifactId: spotlightShape.artifactId,
+						output: gillShape.text,
+						outputLines: gillShape.outputLines,
+						outputBytes: gillShape.outputBytes,
+						artifactId: gillShape.artifactId,
 						truncated: true,
-						shaping: spotlightShape.meta,
+						shaping: gillShape.meta,
 					}
 				: {}),
 			...(artifactFailureDiagnostic !== undefined ? { artifactFailureDiagnostic } : {}),
 			...(saveNotice ? { output: appendModelNotice(summary.output, saveNotice) } : {}),
-			spotlight: finalSpotlightDecision,
+			gill: finalGillDecision,
 		};
 		return maskExitResult(finalResult);
 	} catch (err) {

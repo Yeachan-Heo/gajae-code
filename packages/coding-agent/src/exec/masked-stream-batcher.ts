@@ -1,6 +1,6 @@
 import { logger } from "@gajae-code/utils";
 import type { Settings } from "../config/settings";
-import type { OutboundSecretSnapshot } from "../spotlight/config";
+import type { OutboundSecretSnapshot } from "../gill/config";
 import { type CompletionTextRedaction, resolveCompletionRedaction } from "../tools/output-meta";
 
 export const MASKED_STREAM_MAX_PENDING_CHARS = 64 * 1024;

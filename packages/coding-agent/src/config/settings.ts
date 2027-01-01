@@ -597,21 +597,21 @@ const GLOBAL_ONLY_SETTINGS = new Set<SettingPath>([
 	"plan.enabled",
 	// Operator consent for copying parent conversation into an explicitly requested subagent fork.
 	"task.forkContext.enabled",
-	// Operator consent and destination for outbound Spotlight tool-output scoring. A project file
+	// Operator consent and destination for outbound Gill tool-output scoring. A project file
 	// must not enable or redirect scorer egress.
-	"spotlight.enabled",
-	"spotlight.url",
-	"spotlight.timeoutMs",
-	"spotlight.minBytes",
-	"spotlight.preview.enabled",
-	"spotlight.preview.lossy",
-	"spotlight.guards.enabled",
-	"spotlight.exhaustive.enabled",
-	"spotlight.decision.enabled",
-	"spotlight.decision.backend",
-	"spotlight.decision.model",
-	"spotlight.decision.baseUrl",
-	"spotlight.decision.timeoutMs",
+	"gill.enabled",
+	"gill.url",
+	"gill.timeoutMs",
+	"gill.minBytes",
+	"gill.preview.enabled",
+	"gill.preview.lossy",
+	"gill.guards.enabled",
+	"gill.exhaustive.enabled",
+	"gill.decision.enabled",
+	"gill.decision.backend",
+	"gill.decision.model",
+	"gill.decision.baseUrl",
+	"gill.decision.timeoutMs",
 ]);
 
 /**
@@ -7400,6 +7400,8 @@ export class Settings implements NotificationSettingsReader {
 			}
 			delete raw.interruptMode;
 		}
+		// v2 -> v3: spotlight.* settings renamed to gill.*.
+		if (fromVersion < 3) this.#migrateRawSettingsV2ToV3(raw);
 
 		raw.configSchemaVersion = CONFIG_SCHEMA_VERSION;
 
@@ -7587,6 +7589,32 @@ export class Settings implements NotificationSettingsReader {
 				delete providersObj.imageCustomKey;
 				delete providersObj.imageCustomKeyEnv;
 			}
+		}
+	}
+
+	/** v2 -> v3: carry saved spotlight.* values over to gill.*; explicit gill values win. */
+	#migrateRawSettingsV2ToV3(raw: RawSettings): void {
+		const copyLegacy = (value: unknown, segments: string[]): void => {
+			if (value && typeof value === "object" && !Array.isArray(value)) {
+				for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+					copyLegacy(child, [...segments, key]);
+				}
+				return;
+			}
+			if (segments.length === 0) return;
+			const flatGillKey = `gill.${segments.join(".")}`;
+			if (getByPath(raw, ["gill", ...segments]) !== undefined || Object.hasOwn(raw, flatGillKey)) return;
+			setByPath(raw, ["gill", ...segments], value);
+		};
+		const legacy = rawSettingsRecord(raw.spotlight);
+		if (legacy) {
+			copyLegacy(legacy, []);
+			delete raw.spotlight;
+		}
+		for (const key of Object.keys(raw)) {
+			if (!key.startsWith("spotlight.")) continue;
+			copyLegacy(raw[key], key.split(".").slice(1));
+			delete raw[key];
 		}
 	}
 

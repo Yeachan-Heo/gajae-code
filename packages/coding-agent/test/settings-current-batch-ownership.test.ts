@@ -225,7 +225,7 @@ describe("current-value atomic batch local ownership", () => {
 		const realTarget = path.join(temp.path(), "real-config.yml");
 		const extraLink = path.join(temp.path(), "alias-config.yml");
 		const linkPath = path.join(agentDir, "config.yml");
-		fsSync.writeFileSync(realTarget, "configSchemaVersion: 2\ntemperature: 0.2\n");
+		fsSync.writeFileSync(realTarget, "configSchemaVersion: 3\ntemperature: 0.2\n");
 		fsSync.linkSync(realTarget, extraLink);
 		fsSync.symlinkSync(path.relative(agentDir, realTarget), linkPath);
 		const settings = await Settings.loadForScope({ cwd: temp.path(), agentDir });

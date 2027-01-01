@@ -309,7 +309,7 @@ describe("config CLI schema coverage", () => {
 	it("reports invalid settings through config doctor JSON", async () => {
 		await Bun.write(
 			path.join(testAgentDir, "config.yml"),
-			"configSchemaVersion: 2\nnotifications:\n  enabled: invalid\n",
+			"configSchemaVersion: 3\nnotifications:\n  enabled: invalid\n",
 		);
 		resetSettingsForTest();
 		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
@@ -528,7 +528,7 @@ describe("config CLI schema coverage", () => {
 
 describe("config doctor vendor-separated delegation advisory", () => {
 	const vendorSeparatedRoles = [
-		"configSchemaVersion: 2",
+		"configSchemaVersion: 3",
 		"modelRoles:",
 		"  default: anthropic/claude-opus-5:medium",
 		"task:",
@@ -558,7 +558,7 @@ describe("config doctor vendor-separated delegation advisory", () => {
 	it("stays silent for a single-vendor layout with task.eager false", async () => {
 		expect(
 			await doctorAdvisories([
-				"configSchemaVersion: 2",
+				"configSchemaVersion: 3",
 				"modelRoles:",
 				"  default: openai-codex/gpt-6.2-sol:low",
 				"task:",
@@ -681,7 +681,7 @@ describe("config CLI durable persistence", () => {
 		const realTarget = path.join(testAgentDir, "real-config.yml");
 		const otherTarget = path.join(testAgentDir, "other-config.yml");
 		const configPath = path.join(testAgentDir, "config.yml");
-		const initialConfig = "configSchemaVersion: 2\ncolorBlindMode: false\n";
+		const initialConfig = "configSchemaVersion: 3\ncolorBlindMode: false\n";
 		await fs.writeFile(realTarget, initialConfig, "utf8");
 		await fs.writeFile(otherTarget, initialConfig, "utf8");
 		await fs.symlink(realTarget, configPath);

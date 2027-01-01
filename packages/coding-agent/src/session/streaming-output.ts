@@ -6,7 +6,7 @@ import type { AgentToolUpdateCallback } from "@gajae-code/agent-core";
 import { search } from "@gajae-code/natives";
 
 import { formatBytes, sanitizeText } from "@gajae-code/utils";
-import type { OutboundSecretSnapshot } from "../spotlight/config";
+import type { OutboundSecretSnapshot } from "../gill/config";
 import { sanitizeWithOptionalSixelPassthrough } from "../utils/sixel";
 
 function sanitizeOutputChunk(rawChunk: string): string {
@@ -437,7 +437,7 @@ export interface OutputSinkOptions {
 	 * (default OFF — the per-chunk path is byte-identical to historical behavior).
 	 */
 	coalesceSanitize?: boolean;
-	/** Retain the processed (sanitized, column-capped) stream for Spotlight shaping. Off by default. */
+	/** Retain the processed (sanitized, column-capped) stream for Gill shaping. Off by default. */
 	captureProcessedOutput?: boolean;
 	/** Overrides `spillThreshold` and `headBytes` and selects the lines `dump()` returns. */
 	view?: OutputView;
