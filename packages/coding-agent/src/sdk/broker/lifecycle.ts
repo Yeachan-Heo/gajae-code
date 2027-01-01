@@ -6431,10 +6431,18 @@ async function signalVerifiedSession(
 			if (reference.signalRoot(signalNumber)) return true;
 			return observeProcessIncarnation(record.pid).status === "absent";
 		}
-		// Platforms without an identity-bound signal primitive (Darwin) cannot pin
-		// delivery to the verified incarnation: a raw process.kill after the
-		// incarnation check leaves a pid-reuse window that can signal a successor.
-		// Fail closed; close callers record terminal uncertainty after the bounded wait.
+		if (hostPlatform === "darwin") {
+			// Darwin has no pidfd or owned process handle, so delivery is a numeric
+			// kill(2). Recheck the incarnation immediately before the kill and send
+			// nothing unless it still matches the durable proof. The recheck and kill
+			// are not atomic: a PID that exits and is reused between them can still be
+			// signalled. That residual check-to-kill window remains open.
+			if (processIncarnationForBroker(broker, record.pid) !== proof.incarnation) return false;
+			process.kill(record.pid, signal);
+			return true;
+		}
+		// Other platforms without an identity-bound signal primitive fail closed;
+		// close callers record terminal uncertainty after the bounded wait.
 		return false;
 	} catch {
 		return observeProcessIncarnation(record.pid).status === "absent";

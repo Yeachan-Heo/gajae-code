@@ -485,9 +485,8 @@ test("an authority-targeted close completes when a graceful host retires behind 
 	}
 }, 20_000);
 
-test("a graceful retired-target close on Darwin fails closed without raw process signalling", async () => {
+test("a graceful retired-target close on Darwin escalates through a rechecked raw signal", async () => {
 	const host = await fixture();
-	const realKill = process.kill;
 	const kill = spyOn(process, "kill");
 	const signalRoot = spyOn(native.Process.prototype, "signalRoot");
 	const fenceIncarnation = processIncarnation(process.pid);
@@ -519,17 +518,12 @@ test("a graceful retired-target close on Darwin fails closed without raw process
 			},
 			"slow-exit-darwin",
 		);
-		expect(closed).toMatchObject({ ok: false, error: { code: "terminal_uncertain" } });
-		expect(terminatingSignals(kill)).toEqual([]);
+		expect(closed).toMatchObject({
+			ok: true,
+			result: { sessionId: host.sessionId, note: expect.stringContaining("sent SIGTERM") },
+		});
+		expect(terminatingSignals(kill)).toEqual([[hostPid, "SIGTERM"]]);
 		expect(signalRoot).not.toHaveBeenCalled();
-		await waitFor(async () => {
-			try {
-				realKill(hostPid, 0);
-				return undefined;
-			} catch (error) {
-				return (error as NodeJS.ErrnoException).code === "ESRCH" ? true : undefined;
-			}
-		}, "graceful host exit");
 	} finally {
 		setLifecycleHostPlatformForTest(undefined);
 		kill.mockRestore();
@@ -538,6 +532,73 @@ test("a graceful retired-target close on Darwin fails closed without raw process
 		await host.cleanup();
 	}
 }, 20_000);
+
+for (const badIncarnation of ["changed", "unreadable"] as const) {
+	test(`a Darwin close sends no terminating signal when the final recheck finds the incarnation ${badIncarnation}`, async () => {
+		const host = await fixture();
+		const realKill = process.kill;
+		const kill = spyOn(process, "kill").mockImplementation((candidate, signal) => {
+			if (signal === "SIGTERM" || signal === "SIGKILL") return true;
+			return realKill(candidate, signal);
+		});
+		const signalRoot = spyOn(native.Process.prototype, "signalRoot");
+		const fenceIncarnation = processIncarnation(process.pid);
+		const fence = {
+			sessionId: host.sessionId,
+			locator: { cwd: host.root, worktreeRoot: null, stateRoot: host.agentDir },
+			endpointGeneration: 0,
+			pid: process.pid,
+			...(fenceIncarnation === undefined ? {} : { processIncarnation: fenceIncarnation }),
+		};
+		try {
+			await host.idle();
+			await host.state("slow-close");
+			await host.broker.index.refresh();
+			const row = host.broker.index.listSessions().sessions.find(session => session.sessionId === host.sessionId);
+			if (!row) throw new Error("Missing indexed row");
+			const hostPid = row.pid;
+			const incarnation = endpointIncarnation(row, host.sessionId);
+			if (!incarnation) throw new Error("Missing endpoint incarnation");
+			await host.broker.index.append({ type: "host_registered", ...fence });
+			setLifecycleHostPlatformForTest("darwin");
+			setProcessIncarnationForTest(host.broker, candidate =>
+				candidate === hostPid
+					? badIncarnation === "unreadable"
+						? undefined
+						: "linux:replacement-incarnation"
+					: processIncarnation(candidate),
+			);
+			const closed = await host.broker.handleRequest(
+				"session.close",
+				{
+					sessionId: host.sessionId,
+					ifIdle: true,
+					endpointGeneration: row.endpointGeneration,
+					endpointIncarnation: incarnation,
+				},
+				`slow-exit-darwin-${badIncarnation}`,
+			);
+			expect(terminatingSignals(kill)).toEqual([]);
+			expect(signalRoot).not.toHaveBeenCalled();
+			expect(closed).toMatchObject({ ok: false, error: { code: "terminal_uncertain" } });
+			await waitFor(async () => {
+				try {
+					realKill(hostPid, 0);
+					return undefined;
+				} catch (error) {
+					return (error as NodeJS.ErrnoException).code === "ESRCH" ? true : undefined;
+				}
+			}, "graceful host exit " + badIncarnation);
+		} finally {
+			setProcessIncarnationForTest(host.broker, undefined);
+			setLifecycleHostPlatformForTest(undefined);
+			kill.mockRestore();
+			signalRoot.mockRestore();
+			await host.broker.index.append({ type: "host_unregistered", ...fence }).catch(() => undefined);
+			await host.cleanup();
+		}
+	}, 25_000);
+}
 
 test("a retired target with a reused pid never signals an unregistered successor marker", async () => {
 	const root = await fs.mkdtemp(path.join(import.meta.dirname, ".tmp-retired-pid-"));
@@ -666,13 +727,23 @@ test("a row without a lifecycle request id signals when its pinned incarnation a
 				? { ok: false, error: { code: "resource_gone", message: "session endpoint is gone" } }
 				: await handleRequest(operation, ...rest),
 		);
+		const realKill = process.kill;
+		const kill = spyOn(process, "kill").mockImplementation((candidate, signal) => {
+			if (process.platform !== "darwin" && (signal === "SIGTERM" || signal === "SIGKILL"))
+				throw new Error("Test requires identity-bound signal delivery");
+			return realKill(candidate, signal);
+		});
+		const signalRoot = spyOn(native.Process.prototype, "signalRoot");
 		try {
 			const response = await broker.handleRequest("session.close", { sessionId }, "legacy-marker-signal");
 			expect(response).toMatchObject({
 				ok: true,
 				result: { sessionId, note: expect.stringContaining("sent SIGTERM") },
 			});
+			if (process.platform !== "darwin") expect(signalRoot).toHaveBeenCalled();
 		} finally {
+			signalRoot.mockRestore();
+			kill.mockRestore();
 			requestSpy.mockRestore();
 		}
 	} finally {
@@ -874,12 +945,15 @@ async function runIncarnationChangeDuringMarkerRead(signal: "SIGTERM" | "SIGKILL
 		);
 		const kill = spyOn(process, "kill").mockImplementation((candidate, delivered) => {
 			if (candidate === pid && (delivered === "SIGTERM" || delivered === "SIGKILL")) {
+				if (process.platform !== "darwin") throw new Error("Test requires identity-bound signal delivery");
 				signals.push(delivered);
 				return true;
 			}
 			return realProcessKill(candidate, delivered);
 		});
+		let signalRootCalls = 0;
 		const signalRootSpy = spyOn(native.Process.prototype, "signalRoot").mockImplementation((delivered: number) => {
+			signalRootCalls += 1;
 			if (delivered === os.constants.signals.SIGTERM) signals.push("SIGTERM");
 			else if (delivered === os.constants.signals.SIGKILL) signals.push("SIGKILL");
 			return true;
@@ -893,6 +967,7 @@ async function runIncarnationChangeDuringMarkerRead(signal: "SIGTERM" | "SIGKILL
 				expect(signals).toEqual(["SIGTERM"]);
 				expect(response).toMatchObject({ ok: false, error: { code: "terminal_uncertain" } });
 			}
+			if (process.platform !== "darwin") expect(signalRootCalls).toBe(signal === "SIGTERM" ? 0 : 1);
 		} finally {
 			signalRootSpy.mockRestore();
 			kill.mockRestore();
