@@ -422,6 +422,52 @@ describe("named-claim artifact lookup", () => {
 		await expect(new ArtifactManager(dir).readRange("0")).rejects.toThrow("ambiguous id");
 	});
 
+	it("reserves an unclaimed legacy payload ID before an own save", async () => {
+		const { store } = await openRoot(4);
+		const manager = new ArtifactManager(store);
+		expect(await manager.save("zero", "read")).toBe("0");
+		await store.publishNoReplace("1.old.log", Buffer.from("old"));
+		const past = new Date(Date.now() - 1000);
+		fsSync.utimesSync(manager.dir, past, past);
+		expect(await manager.save("next", "read")).toBe("2");
+		expect(await manager.readRange("2")).toBe("next");
+	});
+
+	it("resolves an own numeric named write after an empty cold map", async () => {
+		const { store } = await openRoot(4);
+		const manager = new ArtifactManager(store);
+		expect(await manager.exists("999999")).toBe(false);
+		await manager.publishNamedNoReplace("5.read.log", Buffer.from("own"));
+		expect(await manager.readRange("5")).toBe("own");
+	});
+
+	it("refreshes before an own commit when beforePublish adds an external payload", async () => {
+		const { store } = await openRoot(4);
+		const manager = new ArtifactManager(store);
+		expect(await manager.exists("999999")).toBe(false);
+		const staged = await manager.createAttemptStaging("candidate");
+		const stagedStore = staged.getManagedStore();
+		if (stagedStore) stores.push(stagedStore);
+		await staged.save("candidate", "bash");
+		await manager.commitAttemptStaging(staged, "candidate", {
+			beforePublish: async () => {
+				await store.publishNoReplace("7.read.log", Buffer.from("external"));
+			},
+		});
+		expect(await manager.readRange("7")).toBe("external");
+	});
+
+	it("does not list after managed output generation cleanup", async () => {
+		const { store, dir } = await openRoot(8);
+		const manager = new ArtifactManager(store);
+		expect(await manager.exists("999999")).toBe(false);
+		await manager.publishManagedOutputGeneration("selector.txt", "out", Buffer.from("one"), Buffer.from("meta-one"));
+		await manager.publishManagedOutputGeneration("selector.txt", "out", Buffer.from("two"), Buffer.from("meta-two"));
+		const counter = installRootCounter(dir);
+		expect(await manager.exists("999999")).toBe(false);
+		expect(counter.visits).toBe(0);
+	});
+
 	it("does not reuse an absent-claim miss after the root changes", async () => {
 		const { store, dir } = await openRoot(4);
 		const manager = new ArtifactManager(store);

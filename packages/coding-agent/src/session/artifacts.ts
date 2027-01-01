@@ -26,6 +26,7 @@ import {
 	type ArtifactLookupAccess,
 	captureLookupRootStamp,
 	type LegacyArtifactBuildEntry,
+	type LegacyArtifactEntry,
 	LegacyArtifactMap,
 	type LookupClaimRead,
 	type LookupRootStamp,
@@ -250,7 +251,9 @@ export class ArtifactManager {
 	#dirCreated = false;
 	#scan: Promise<void> | undefined;
 	#legacyArtifacts: LegacyArtifactMap | undefined;
+	readonly #lookupOverrides = new Map<string, LegacyArtifactEntry | null>();
 	#lookupRootStamp: LookupRootStamp | undefined;
+	#lookupPayloadMaxId = -1;
 	#ownRootStamp: LookupRootStamp | undefined;
 	#lookupRootStampTrusted = false;
 	#initializedComplete = false;
@@ -497,6 +500,7 @@ export class ArtifactManager {
 					);
 					assertOwner?.();
 					this.#assertNamespace();
+					this.#recordOwnLookupClaim(String(candidateId));
 				}
 				return start;
 			} catch (error) {
@@ -516,6 +520,7 @@ export class ArtifactManager {
 			try {
 				const filename = this.#claimFilename(id);
 				this.#publishBytesSync(new Uint8Array(), filename);
+				this.#recordOwnLookupClaim(String(id));
 				return id;
 			} catch (error) {
 				if (!(error instanceof Error) || error.message !== "destination_conflict") throw error;
@@ -601,6 +606,7 @@ export class ArtifactManager {
 			if (process.platform === "linux") await checkExplicitReplacement(destination);
 			writeExplicitOwnerOnlyTextSync(destination, content);
 		}
+		this.#recordOwnLookupFile(filename);
 		this.#noteOwnMutation();
 	}
 
@@ -622,6 +628,7 @@ export class ArtifactManager {
 			const destination = path.join(this.#dir, filename);
 			if (process.platform !== "linux") {
 				await Bun.write(destination, bytes);
+				this.#recordOwnLookupFile(filename);
 				this.#noteOwnMutation();
 				return;
 			}
@@ -639,6 +646,7 @@ export class ArtifactManager {
 				await file.close();
 			}
 		}
+		this.#recordOwnLookupFile(filename);
 		this.#noteOwnMutation();
 	}
 
@@ -733,7 +741,9 @@ export class ArtifactManager {
 		if (!publishedGeneration || !sameGeneration(publishedGeneration, generation)) {
 			throw new Error("managed_output_selector_verification_failed");
 		}
-		this.#noteOwnMutation();
+		this.#recordOwnLookupFile(selectorFilename);
+		this.#recordOwnLookupFile(outputFilename);
+		this.#recordOwnLookupFile(metadataFilename);
 
 		// Cleanup cannot affect the selected generation or publication outcome.
 		if (priorGeneration && !sameGeneration(priorGeneration, generation)) {
@@ -744,12 +754,14 @@ export class ArtifactManager {
 					if (previous) {
 						this.#assertNamespace();
 						this.#store.removeExpected(filename, previous);
+						this.#recordOwnLookupRemoval(filename);
 					}
 				} catch {
 					// Retain unreachable generations for a later safe cleanup.
 				}
 			}
 		}
+		this.#noteOwnMutation();
 	}
 	async publishNamedNoReplace(filename: string, input: Uint8Array): Promise<void> {
 		const bytes = this.#publicationBytes(input);
@@ -774,6 +786,7 @@ export class ArtifactManager {
 		this.#assertNamespace();
 		await this.#publishBytes(bytes, filename);
 		this.#assertNamespace();
+		this.#recordOwnLookupFile(filename);
 		this.#noteOwnMutation();
 		// A late unlink of the prior generation must not retire this publication.
 		if (proof) this.#savedFiles.set(filename, proof);
@@ -822,6 +835,7 @@ export class ArtifactManager {
 			}
 			// Only a confirmed explicit rollback retires the body proof. Keep the ID reserved.
 			if (proof && this.#savedFiles.get(filename) === proof) this.#savedFiles.delete(filename);
+			this.#recordOwnLookupRemoval(filename);
 			this.#noteOwnMutation();
 			return true;
 		} catch {
@@ -829,14 +843,17 @@ export class ArtifactManager {
 		}
 	}
 
-	#buildLegacyLookupState(names: readonly string[]): { maxId: number; map: LegacyArtifactMap } {
+	#buildLegacyLookupState(names: readonly string[]): { maxId: number; maxPayloadId: number; map: LegacyArtifactMap } {
 		let maxId = -1;
+		let maxPayloadId = -1;
 		const payloads = new Map<string, string[]>();
 		const claims = new Set<string>();
 		for (const name of names) {
 			maxId = Math.max(maxId, observedArtifactId(name));
 			const payloadId = artifactFileId(name);
 			if (payloadId !== undefined) {
+				const numericId = Number(payloadId);
+				if (Number.isSafeInteger(numericId)) maxPayloadId = Math.max(maxPayloadId, numericId);
 				let files = payloads.get(payloadId);
 				if (!files) {
 					files = [];
@@ -875,7 +892,69 @@ export class ArtifactManager {
 			}
 		}
 		for (const id of claims) if (!payloads.has(id)) entries.push({ kind: "claimOnly", id });
-		return { maxId, map: LegacyArtifactMap.build(entries) };
+		return { maxId, maxPayloadId, map: LegacyArtifactMap.build(entries) };
+	}
+
+	#lookupEntry(id: string): LegacyArtifactEntry | undefined {
+		if (this.#lookupOverrides.has(id)) {
+			const override = this.#lookupOverrides.get(id);
+			return override === null ? undefined : override;
+		}
+		return this.#legacyArtifacts?.get(id);
+	}
+
+	#claimIdentity(id: string): { ino: bigint; ctimeNs: bigint } | undefined {
+		const stat = fsSync.lstatSync(path.join(this.#dir, `.artifact-id-${id}`), {
+			bigint: true,
+			throwIfNoEntry: false,
+		});
+		if (!stat?.isFile() || stat.isSymbolicLink()) return undefined;
+		return { ino: stat.ino, ctimeNs: stat.ctimeNs };
+	}
+
+	#recordOwnLookupClaim(id: string): void {
+		if (!this.#legacyArtifacts || !this.#lookupRootStamp) return;
+		const existing = this.#lookupEntry(id);
+		if (existing?.kind === "ambiguous") return;
+		if (existing?.kind === "file") {
+			const claim = this.#claimIdentity(id);
+			this.#lookupOverrides.set(id, {
+				kind: "file",
+				filename: existing.filename,
+				claimed: claim !== undefined,
+				...(claim ? { claim } : {}),
+			});
+			return;
+		}
+		this.#lookupOverrides.set(id, { kind: "claimOnly" });
+	}
+
+	#recordOwnLookupFile(filename: string): void {
+		if (!this.#legacyArtifacts || !this.#lookupRootStamp) return;
+		const id = artifactFileId(filename);
+		if (id === undefined) return;
+		const existing = this.#lookupEntry(id);
+		if (existing?.kind === "ambiguous" || (existing?.kind === "file" && existing.filename !== filename)) {
+			this.#lookupOverrides.set(id, { kind: "ambiguous" });
+			return;
+		}
+		const claim = this.#claimIdentity(id);
+		this.#lookupOverrides.set(id, {
+			kind: "file",
+			filename,
+			claimed: claim !== undefined,
+			...(claim ? { claim } : {}),
+		});
+	}
+
+	#recordOwnLookupRemoval(filename: string): void {
+		if (!this.#legacyArtifacts || !this.#lookupRootStamp) return;
+		const id = artifactFileId(filename);
+		if (id === undefined) return;
+		const existing = this.#lookupEntry(id);
+		if (existing?.kind !== "file" || existing.filename !== filename) return;
+		if (this.#claimIdentity(id)) this.#lookupOverrides.set(id, { kind: "claimOnly" });
+		else this.#lookupOverrides.set(id, null);
 	}
 
 	async #ensureLegacyLookupState(refresh: boolean): Promise<boolean> {
@@ -906,9 +985,9 @@ export class ArtifactManager {
 		if (this.#ownRootStamp && sameLookupRootStamp(current, this.#ownRootStamp)) return;
 		const nextId = this.#nextId;
 		await this.#refreshExistingIds();
-		// Preserve the allocator's pending conflict/retry state; this refresh only
-		// refreshes lookup evidence before the mutation.
-		this.#nextId = nextId;
+		// Preserve pending claim-conflict retries while still reserving unclaimed
+		// legacy payload IDs discovered by the refresh.
+		this.#nextId = Math.max(nextId, this.#lookupPayloadMaxId + 1);
 		this.#ownRootStamp = undefined;
 	}
 
@@ -920,7 +999,7 @@ export class ArtifactManager {
 		if (this.#ownRootStamp && sameLookupRootStamp(current, this.#ownRootStamp)) return;
 		const nextId = this.#nextId;
 		this.#refreshExistingIdsSync();
-		this.#nextId = nextId;
+		this.#nextId = Math.max(nextId, this.#lookupPayloadMaxId + 1);
 		this.#ownRootStamp = undefined;
 	}
 
@@ -949,6 +1028,8 @@ export class ArtifactManager {
 		const rootAfter = captureLookupRootStamp(this.#dir);
 		const stable = rootBefore !== null && rootAfter !== null && sameLookupRootStamp(rootBefore, rootAfter);
 		this.#nextId = Math.max(this.#nextId, built.maxId + 1);
+		this.#lookupPayloadMaxId = built.maxPayloadId;
+		this.#lookupOverrides.clear();
 		this.#legacyArtifacts = stable ? built.map : undefined;
 		this.#lookupRootStamp = stable ? rootAfter : undefined;
 		this.#ownRootStamp = undefined;
@@ -973,6 +1054,8 @@ export class ArtifactManager {
 		const rootAfter = captureLookupRootStamp(this.#dir);
 		const stable = rootBefore !== null && rootAfter !== null && sameLookupRootStamp(rootBefore, rootAfter);
 		this.#nextId = Math.max(this.#nextId, built.maxId + 1);
+		this.#lookupPayloadMaxId = built.maxPayloadId;
+		this.#lookupOverrides.clear();
 		this.#legacyArtifacts = stable ? built.map : undefined;
 		this.#lookupRootStamp = stable ? rootAfter : undefined;
 		this.#ownRootStamp = undefined;
@@ -1030,6 +1113,7 @@ export class ArtifactManager {
 		this.#trackNamespaceToolType(id, toolType, true);
 		this.#prepareOwnMutationSync();
 		this.#publishBytesSync(bytes, filename);
+		this.#recordOwnLookupFile(filename);
 		this.#noteOwnMutation();
 		if (this.#stagingParent) this.#savedFiles.set(filename, { size: bytes.byteLength, digest: sha256(bytes) });
 	}
@@ -1052,6 +1136,7 @@ export class ArtifactManager {
 		);
 		assertOwner?.();
 		this.#assertNamespace();
+		this.#noteOwnMutation();
 		this.#allocatedIds.add(id);
 		const maxBytes = Math.max(0, options.maxBytes ?? DEFAULT_ARTIFACT_MAX_BYTES);
 		const contentBytes = Buffer.byteLength(content, "utf-8");
@@ -1070,6 +1155,7 @@ export class ArtifactManager {
 		await this.#publishBytes(bytes, filename, undefined, assertOwner);
 		assertOwner?.();
 		this.#assertNamespace();
+		this.#recordOwnLookupFile(filename);
 		this.#noteOwnMutation();
 		if (this.#stagingParent) this.#savedFiles.set(filename, { size: bytes.byteLength, digest: sha256(bytes) });
 		return id;
@@ -1414,6 +1500,7 @@ export class ArtifactManager {
 					})
 				: 0;
 		this.#assertNamespace();
+		if (hasArtifacts) this.#noteOwnMutation();
 		const mapping = new Map<string, string>();
 		for (let index = 0; index < ids.length; index++) mapping.set(ids[index]!, String(start + index));
 		// Only metadata survives publication. Reopening a name at rollback would
@@ -1436,6 +1523,7 @@ export class ArtifactManager {
 				await checkLegacyArtifactWriter(staging.#dir, !!staging.#store);
 			}
 			this.#assertNamespace();
+			if (hasArtifacts && beforePublish) await this.#ensureLegacyLookupState(true);
 			for (const { source, name } of manifest) {
 				this.#assertNamespace();
 				const bytes = await staging.#readAttemptFile(source);
@@ -1444,6 +1532,7 @@ export class ArtifactManager {
 				await this.#publishBytes(bytes, name, identity => {
 					published.push({ filename: name, identity });
 				});
+				this.#recordOwnLookupFile(name);
 				if (published.length === count)
 					throw new UnreceiptedPublicationError(
 						name,
@@ -1755,6 +1844,7 @@ export class ArtifactManager {
 				published = { filename, identity };
 			});
 			this.#assertNamespace();
+			this.#recordOwnLookupFile(filename);
 			this.#noteOwnMutation();
 			if (!published) throw new Error("managed_publish_identity_unavailable");
 			const written = this.#store
@@ -1890,7 +1980,7 @@ export class ArtifactManager {
 				return filename ? verifyLeaf(filename) : null;
 			},
 			ensureLegacyState: refresh => this.#ensureLegacyLookupState(refresh),
-			legacyEntry: id => this.#legacyArtifacts?.get(id),
+			legacyEntry: id => this.#lookupEntry(id),
 			hasLegacyState: () => this.#legacyArtifacts !== undefined && this.#lookupRootStamp !== undefined,
 			rootStampChanged: () => this.#lookupRootStampChanged(),
 			orphanStampChanged: () => this.#lookupOrphanStampChanged(),
@@ -1937,7 +2027,7 @@ export class ArtifactManager {
 				assertManagedDirectoryRoot(root);
 				return ready;
 			},
-			legacyEntry: id => this.#legacyArtifacts?.get(id),
+			legacyEntry: id => this.#lookupEntry(id),
 			hasLegacyState: () => this.#legacyArtifacts !== undefined && this.#lookupRootStamp !== undefined,
 			rootStampChanged: () => this.#lookupRootStampChanged(),
 			orphanStampChanged: () => this.#lookupOrphanStampChanged(),
