@@ -1763,8 +1763,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			requestedStart,
 			requestedEnd,
 			allLines.length,
-			offset !== undefined && offset > 1,
-			limit !== undefined,
+			!options.raw && offset !== undefined && offset > 1,
+			!options.raw && limit !== undefined,
 		);
 		const startLine = expanded.startLine;
 		const endLine = expanded.endLine;
@@ -1800,9 +1800,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		const rangeText = rangeLines.join("\n");
 		const budgetLines = receipt
 			? this.#receiptLines()
-			: options.resultByteCeiling === undefined
-				? DEFAULT_MAX_LINES
-				: Number.MAX_SAFE_INTEGER;
+			: options.raw || options.resultByteCeiling !== undefined
+				? Number.MAX_SAFE_INTEGER
+				: DEFAULT_MAX_LINES;
 		const budgetBytes = receipt ? this.#receiptKib() * 1024 : (options.resultByteCeiling ?? DEFAULT_MAX_BYTES);
 		const relativeWindow = ignoreResultLimits
 			? fullReadWindow(rangeText, rangeLines.length, Buffer.byteLength(rangeText, "utf-8"))
@@ -1917,6 +1917,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			}
 		} else if (
 			!receipt &&
+			!options.raw &&
 			window.kind === "full" &&
 			userLimitedLines !== undefined &&
 			startLine + userLimitedLines < allLines.length
@@ -2523,11 +2524,16 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				});
 			}
 			const { offset, limit } = selToOffsetLimit(parsed);
+			const rawSelector = isRawSelector(parsed);
 			return this.#buildInMemoryTextResult(bridgeText, offset, limit, {
 				details: { resolvedPath: absolutePath },
 				sourcePath: absolutePath,
 				entityLabel: "file",
-				raw: isRawSelector(parsed),
+				raw: rawSelector,
+				spillEligible: rawSelector ? true : undefined,
+				resultByteCeiling: rawSelector
+					? Math.max(RAW_COLLECTOR_MAX_BYTES, this.session.settings.get("tools.readArtifactSpillThreshold") * 1024)
+					: undefined,
 				truncationDirection: direction,
 			});
 		} catch (error) {
@@ -2998,6 +3004,39 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			if (!this.session.settings.get("fetch.enabled")) {
 				throw new ToolError("URL reads are disabled by settings.");
 			}
+			if (parsedUrlTarget.ranges !== undefined && parsedUrlTarget.ranges.length > 1) {
+				const cached = await loadReadUrlCacheEntry(
+					this.session,
+					{ path: parsedUrlTarget.path, raw: parsedUrlTarget.raw },
+					signal,
+					{
+						ensureArtifact: true,
+						preferCached: true,
+					},
+				);
+				const requestedDirection = resolveEffectiveDirection(
+					params.truncation,
+					"url-cache-page",
+					this.session.settings,
+				);
+				const direction =
+					requestedDirection !== "head" && cached.wrappedPreambleChars === undefined ? "head" : requestedDirection;
+				const selectorInput = prepareReadUrlSelectorInput(
+					cached.output,
+					cached.preambleChars,
+					cached.wrappedPreambleChars,
+				);
+
+				return this.#buildInMemoryMultiRangeResult(selectorInput.text, parsedUrlTarget.ranges, {
+					details: { ...cached.details },
+					sourceUrl: cached.details.finalUrl,
+					entityLabel: "URL output",
+					raw: parsedUrlTarget.raw,
+					immutable: true,
+					wrapUntrusted: true,
+					truncationDirection: direction,
+				});
+			}
 			if (parsedUrlTarget.offset !== undefined || parsedUrlTarget.limit !== undefined) {
 				const cached = await loadReadUrlCacheEntry(
 					this.session,
@@ -3025,6 +3064,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					details: { ...cached.details },
 					sourceUrl: cached.details.finalUrl,
 					entityLabel: "URL output",
+					raw: parsedUrlTarget.raw,
 					immutable: true,
 					wrapUntrusted: true,
 					truncationDirection: direction,
@@ -3314,6 +3354,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				: await convertFileWithMarkit(absolutePath, signal);
 			if (result.ok) {
 				const direction = resolveEffectiveDirection(params.truncation, "converted", this.session.settings);
+				if (isMultiRange(parsed) && parsed.kind === "lines") {
+					return this.#buildInMemoryMultiRangeResult(result.content, parsed.ranges, {
+						details: { resolvedPath: absolutePath },
+						sourcePath: absolutePath,
+						entityLabel: "converted document",
+						raw: isRawSelector(parsed),
+						truncationDirection: direction,
+					});
+				}
 				const { offset, limit } = selToOffsetLimit(parsed);
 				return this.#buildInMemoryTextResult(result.content, offset, limit, {
 					details: { resolvedPath: absolutePath },
@@ -3412,6 +3461,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						bareEligible ? "local-bare-stream" : isRawSelector(parsed) ? "local-raw" : "local-range",
 						this.session.settings,
 					);
+					const rawSelector = isRawSelector(parsed);
 					// Try ACP bridge first — editor's in-memory buffer is source of truth.
 					// Request full text so local range rendering keeps normal context and line numbers.
 					const bridgePromise = this.#routeReadThroughBridge(absolutePath);
@@ -3422,7 +3472,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 								details: { resolvedPath: absolutePath, suffixResolution },
 								sourcePath: absolutePath,
 								entityLabel: "file",
-								raw: isRawSelector(parsed),
+								raw: rawSelector,
+								spillEligible: rawSelector ? true : undefined,
+								resultByteCeiling: rawSelector
+									? Math.max(
+											RAW_COLLECTOR_MAX_BYTES,
+											this.session.settings.get("tools.readArtifactSpillThreshold") * 1024,
+										)
+									: undefined,
 								truncationDirection: localDirection,
 							});
 							if (suffixResolution) {
@@ -3438,26 +3495,28 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					}
 
 					// User-requested 0-indexed range start. Lines BEFORE this become
-					// leading context (added below if offset is explicit).
+					// leading context (added below if offset is explicit). Raw mode is
+					// verbatim and never widens the requested bounds with context lines.
 					const requestedStart = offset ? Math.max(0, offset - 1) : 0;
-					const expandStart = offset !== undefined && offset > 1;
-					const expandEnd = limit !== undefined;
+					const expandStart = !rawSelector && offset !== undefined && offset > 1;
+					const expandEnd = !rawSelector && limit !== undefined;
 					const leadingContext = expandStart ? Math.min(requestedStart, RANGE_LEADING_CONTEXT_LINES) : 0;
 					const trailingContext = expandEnd ? RANGE_TRAILING_CONTEXT_LINES : 0;
 					const startLine = requestedStart - leadingContext;
 					const startLineDisplay = startLine + 1;
 
 					const isBareReceipt = parsed.kind === "none" && !content;
-					const rawSelector = isRawSelector(parsed);
 					const DEFAULT_LIMIT = this.#defaultLimit;
-					const effectiveLimit = rawSelector ? Number.MAX_SAFE_INTEGER : (limit ?? DEFAULT_LIMIT);
+					const effectiveLimit = rawSelector ? (limit ?? Number.MAX_SAFE_INTEGER) : (limit ?? DEFAULT_LIMIT);
 					const receiptBudgetBytes = this.#receiptKib() * 1024;
 					const maxLinesToCollect = rawSelector
-						? Number.MAX_SAFE_INTEGER
+						? effectiveLimit
 						: isBareReceipt
 							? this.#receiptLines()
 							: Math.min(effectiveLimit + leadingContext + trailingContext, DEFAULT_MAX_LINES);
-					const selectedLineLimit = rawSelector ? null : effectiveLimit + leadingContext + trailingContext;
+					const selectedLineLimit = rawSelector
+						? (limit ?? null)
+						: effectiveLimit + leadingContext + trailingContext;
 					const maxBytesForRead = rawSelector
 						? Math.max(
 								RAW_COLLECTOR_MAX_BYTES,
@@ -3467,8 +3526,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 							? receiptBudgetBytes
 							: Math.max(DEFAULT_MAX_BYTES, maxLinesToCollect * 512);
 					const collectMode = localDirection === "head" ? "head" : localDirection === "last" ? "tail" : "both";
-					const collectEndExclusive =
-						rawSelector || isBareReceipt ? null : startLine + effectiveLimit + leadingContext + trailingContext;
+					const collectEndExclusive = isBareReceipt
+						? null
+						: rawSelector
+							? limit !== undefined
+								? startLine + limit
+								: null
+							: startLine + effectiveLimit + leadingContext + trailingContext;
 
 					const streamResult = await streamLinesFromFile(
 						absolutePath,
@@ -3541,6 +3605,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						}
 						if (
 							!isBareReceipt &&
+							!rawSelector &&
 							window.kind === "full" &&
 							limit !== undefined &&
 							startLine < windowEnd &&
@@ -3616,7 +3681,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 						const totalSelectedLines = totalFileLines - startLine;
 						const totalSelectedBytes = collectedBytes;
-						const wasTruncated = collectedLines.length < totalSelectedLines || stoppedByByteLimit;
+						const wasTruncated = rawSelector
+							? stoppedByByteLimit
+							: collectedLines.length < totalSelectedLines || stoppedByByteLimit;
 						const firstLineExceedsLimit =
 							firstLineByteLength !== undefined && firstLineByteLength > maxBytesForRead;
 
@@ -3670,7 +3737,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 								result: truncation,
 								options: { direction: "head", startLine: startLineDisplay, totalFileLines },
 							};
-						} else if (startLine + userLimitedLines < totalFileLines) {
+						} else if (!rawSelector && startLine + userLimitedLines < totalFileLines) {
 							const remaining = totalFileLines - (startLine + userLimitedLines);
 							const nextOffset = startLine + userLimitedLines + 1;
 
