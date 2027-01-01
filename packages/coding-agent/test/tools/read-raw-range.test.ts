@@ -460,6 +460,39 @@ describe("read raw line ranges", () => {
 		}
 	});
 
+	it("keeps internal URL multi-range continuation selectors before query and fragment", async () => {
+		const lineSource = numbered(3004).join("\n");
+		const router = InternalUrlRouter.instance();
+		const previousSkillHandler = router.getHandler("skill");
+		router.register({
+			scheme: "skill",
+			immutable: true,
+			resolve: async url => ({ url: url.href, content: lineSource, contentType: "text/plain" }),
+		});
+		try {
+			const tool = new ReadTool(createSession(tmpDir));
+			for (const suffix of ["?view=full", "#section"]) {
+				for (const raw of [false, true]) {
+					const rawSuffix = raw ? ":raw" : "";
+					const result = await tool.execute(`internal-query-${raw}`, {
+						path: `skill://cap-query:1-3001,3003-3004${rawSuffix}${suffix}`,
+						truncation: "head",
+					});
+					const text = textOf(result);
+					expect(text).toContain(`skill://cap-query:3001-3001${rawSuffix}${suffix} to continue`);
+					const follow = await tool.execute(`internal-query-follow-${raw}`, {
+						path: `skill://cap-query:3001-3001${rawSuffix}${suffix}`,
+						truncation: "head",
+					});
+					expect(textOf(follow)).toContain("line 3001");
+				}
+			}
+		} finally {
+			if (previousSkillHandler) router.register(previousSkillHandler);
+			else router.unregister("skill");
+		}
+	});
+
 	it("keeps URL multi-range continuation selectors replayable when the final URL has a query", async () => {
 		const baseUrl = "https://8.8.8.8/read-raw-range-redirect-cap";
 		const finalUrl = `${baseUrl}?page=2`;

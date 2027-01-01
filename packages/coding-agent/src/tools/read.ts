@@ -474,26 +474,50 @@ interface MultiRangeCapRecord {
 	partialLine?: { line: number; bytes: number; sourceBytes: number };
 }
 
-function formatMultiRangeSelector(readPath: string, start: number, end: number, raw: boolean): string {
-	return `${readPath}:${start}-${end}${raw ? ":raw" : ""}`;
+function formatMultiRangeSelector(
+	readPath: string,
+	start: number,
+	end: number,
+	raw: boolean,
+	selectorBeforeQueryFragment: boolean,
+): string {
+	const selector = `:${start}-${end}${raw ? ":raw" : ""}`;
+	if (selectorBeforeQueryFragment) {
+		const queryIndex = readPath.indexOf("?");
+		const fragmentIndex = readPath.indexOf("#");
+		const cut = Math.min(
+			queryIndex >= 0 ? queryIndex : Number.POSITIVE_INFINITY,
+			fragmentIndex >= 0 ? fragmentIndex : Number.POSITIVE_INFINITY,
+		);
+		if (Number.isFinite(cut)) return `${readPath.slice(0, cut)}${selector}${readPath.slice(cut)}`;
+	}
+	return `${readPath}${selector}`;
 }
 
-function formatMultiRangeCapNotice(readPath: string, record: MultiRangeCapRecord, raw: boolean): string {
-	const omitted =
-		record.omittedStart !== undefined && record.omittedEnd !== undefined && record.omittedEnd >= record.omittedStart;
+function formatMultiRangeCapNotice(
+	readPath: string,
+	record: MultiRangeCapRecord,
+	raw: boolean,
+	selectorBeforeQueryFragment: boolean,
+): string {
+	const omittedStart = record.omittedStart;
+	const omittedEnd = record.omittedEnd;
+	const omitted = omittedStart !== undefined && omittedEnd !== undefined && omittedEnd >= omittedStart;
 	const partial = record.partialLine;
+	const selector = (start: number, end: number): string =>
+		formatMultiRangeSelector(readPath, start, end, raw, selectorBeforeQueryFragment);
 	if (omitted && partial) {
 		const line = partial.line;
-		return `[Range ${record.rangeStart}-${record.rangeEnd} capped: omitted source lines ${record.omittedStart}-${record.omittedEnd} and trailing bytes of line ${line}; line ${line} shows ${formatBytes(partial.bytes)} of ${formatBytes(partial.sourceBytes)}; read ${formatMultiRangeSelector(readPath, record.omittedStart!, record.omittedEnd!, raw)} to continue; re-read ${formatMultiRangeSelector(readPath, line, line, true)} for line ${line}]`;
+		return `[Range ${record.rangeStart}-${record.rangeEnd} capped: omitted source lines ${omittedStart}-${omittedEnd} and trailing bytes of line ${line}; line ${line} shows ${formatBytes(partial.bytes)} of ${formatBytes(partial.sourceBytes)}; read ${selector(omittedStart, omittedEnd)} to continue; re-read ${selector(line, line)} for line ${line}]`;
 	}
 	if (omitted) {
-		return `[Range ${record.rangeStart}-${record.rangeEnd} capped: omitted source lines ${record.omittedStart}-${record.omittedEnd}; read ${formatMultiRangeSelector(readPath, record.omittedStart!, record.omittedEnd!, raw)} to continue]`;
+		return `[Range ${record.rangeStart}-${record.rangeEnd} capped: omitted source lines ${omittedStart}-${omittedEnd}; read ${selector(omittedStart, omittedEnd)} to continue]`;
 	}
 	if (partial) {
 		const line = partial.line;
-		return `[Range ${record.rangeStart}-${record.rangeEnd} capped: omitted trailing bytes of source line ${line}; line ${line} shows ${formatBytes(partial.bytes)} of ${formatBytes(partial.sourceBytes)}; re-read ${formatMultiRangeSelector(readPath, line, line, true)} to continue]`;
+		return `[Range ${record.rangeStart}-${record.rangeEnd} capped: omitted trailing bytes of source line ${line}; line ${line} shows ${formatBytes(partial.bytes)} of ${formatBytes(partial.sourceBytes)}; re-read ${selector(line, line)} to continue]`;
 	}
-	return `[Range ${record.rangeStart}-${record.rangeEnd} capped; read ${formatMultiRangeSelector(readPath, record.rangeStart, record.rangeEnd, raw)} to continue]`;
+	return `[Range ${record.rangeStart}-${record.rangeEnd} capped; read ${selector(record.rangeStart, record.rangeEnd)} to continue]`;
 }
 
 function appendMultiRangeCapNotice(text: string, notice: string | undefined): string {
@@ -505,6 +529,7 @@ class MultiRangeCapTracker {
 	#direction: TruncationDirection;
 	#readPath: string;
 	#raw: boolean;
+	#selectorBeforeQueryFragment: boolean;
 	#capped = false;
 	#anyBytes = false;
 	#maxBytes: number | undefined;
@@ -516,10 +541,11 @@ class MultiRangeCapTracker {
 	#elidedBytes = 0;
 	#partialLine: { line: number; bytes: number; sourceBytes: number } | undefined;
 
-	constructor(direction: TruncationDirection, readPath: string, raw = false) {
+	constructor(direction: TruncationDirection, readPath: string, raw = false, selectorBeforeQueryFragment = false) {
 		this.#direction = direction;
 		this.#readPath = readPath;
 		this.#raw = raw;
+		this.#selectorBeforeQueryFragment = selectorBeforeQueryFragment;
 	}
 
 	record(record: MultiRangeCapRecord): string | undefined {
@@ -538,7 +564,7 @@ class MultiRangeCapTracker {
 				this.#maxBytes = Math.max(this.#maxBytes ?? 0, record.maxBytes);
 			}
 		}
-		return formatMultiRangeCapNotice(this.#readPath, record, this.#raw);
+		return formatMultiRangeCapNotice(this.#readPath, record, this.#raw, this.#selectorBeforeQueryFragment);
 	}
 
 	get meta(): TruncationMeta | undefined {
@@ -2105,6 +2131,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			sourceUrl?: string;
 			sourceInternal?: string;
 			selectorPath?: string;
+			selectorBeforeQueryFragment?: boolean;
 			entityLabel: string;
 			raw?: boolean;
 			immutable?: boolean;
@@ -2125,7 +2152,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			options.sourceUrl ??
 			options.sourcePath ??
 			options.entityLabel;
-		const capTracker = new MultiRangeCapTracker(direction, disclosurePath, options.raw === true);
+		const capTracker = new MultiRangeCapTracker(
+			direction,
+			disclosurePath,
+			options.raw === true,
+			options.selectorBeforeQueryFragment === true,
+		);
 		let columnTruncated = 0;
 
 		const resultBuilder = toolResult(details);
@@ -4192,6 +4224,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				raw,
 				wrapUntrusted,
 				truncationDirection: direction,
+				selectorBeforeQueryFragment: true,
 			});
 		}
 

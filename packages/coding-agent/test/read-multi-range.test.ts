@@ -252,7 +252,8 @@ describe("read tool multi-range selector", () => {
 			expect(text).not.toMatch(/^\d+[a-z]{2}\|Z/m);
 			expect(result.details?.meta?.limits?.columnTruncated?.maxColumn).toBe(768);
 			expect(result.details?.spillEligible).toBe(false);
-			expect(text).toContain(":2-2:raw to continue");
+			expect(text).toContain(":2-2 to continue");
+			expect(text).not.toContain(":2-2:raw to continue");
 			const partialMeta = result.details?.meta?.truncation;
 			expect(partialMeta?.partialLine).toEqual({
 				line: 2,
@@ -283,7 +284,7 @@ describe("read tool multi-range selector", () => {
 		expect(Number(omitted![1])).toBeLessThanOrEqual(Number(omitted![2]));
 		expect(text).toContain(`omitted source lines ${omitted![1]}-${omitted![2]} and trailing bytes of line 10`);
 		expect(text).toContain(`${filePath}:${omitted![1]}-${omitted![2]} to continue`);
-		expect(text).toContain(`re-read ${filePath}:10-10:raw for line 10`);
+		expect(text).toContain(`re-read ${filePath}:10-10 for line 10`);
 		const meta = result.details?.meta?.truncation;
 		expect(meta?.partialLine).toEqual({
 			line: 10,
