@@ -377,7 +377,7 @@ export class ExtensionRunner {
 		this.#uiContext = noOpUIContext;
 		this.#getSessionManager = typeof sessionManager === "function" ? sessionManager : () => sessionManager;
 		this.#getCredentialSessionId = credentialSessionIdGetter ?? (() => "");
-		this.#getCanonicalSessionId = canonicalSessionIdGetter ?? (() => this.sessionManager.getSessionId());
+		this.#getCanonicalSessionId = canonicalSessionIdGetter ?? (() => this.#getSessionManager().getSessionId());
 		this.#handlersByEvent = ExtensionRunner.#indexHandlers(extensions);
 	}
 
