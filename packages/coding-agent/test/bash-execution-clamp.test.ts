@@ -45,7 +45,11 @@ describe("BashExecutionComponent #clampDisplayLine", () => {
 						outputLines: 1,
 						artifactFailureDiagnostic: "failed: disk full",
 					},
-					{ direction: "tail" },
+					{
+						direction: "tail",
+						artifactFailureNoticeOwner: "body",
+						artifactFailureNoticeText: "Bash output artifact save failed: disk full",
+					},
 				)
 				.get();
 			component.setComplete(7, false, { output, truncation: meta?.truncation });

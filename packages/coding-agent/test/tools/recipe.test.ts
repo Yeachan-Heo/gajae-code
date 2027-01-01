@@ -190,7 +190,8 @@ describe("recipe", () => {
 		const tool = await RecipeTool.createIf(createTestSession(dir, settings));
 		expect(tool).not.toBeNull();
 		const manager = SessionManager.inMemory();
-		const save = vi.spyOn(manager, "saveArtifact").mockImplementation(async () => "art-recipe");
+		const publish = vi.fn(async () => "art-recipe");
+		const save = vi.spyOn(manager, "captureArtifactPublication").mockImplementation(() => publish);
 		try {
 			const context = { settings, sessionManager: createReadonlySessionManager(manager) } as AgentToolContext;
 			const result = await wrapToolWithMetaNotice(tool!).execute(
@@ -200,7 +201,7 @@ describe("recipe", () => {
 				undefined,
 				context,
 			);
-			expect(save).toHaveBeenCalledTimes(1);
+			expect(publish).toHaveBeenCalledTimes(1);
 			const text = result.content.find(block => block.type === "text")?.text ?? "";
 			expect(text).toContain("TAILMARK");
 			expect(text).not.toContain("HEADMARK");

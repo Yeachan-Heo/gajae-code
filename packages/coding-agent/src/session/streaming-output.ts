@@ -39,8 +39,10 @@ type StartedArtifactOperation<T> =
 
 type BoundedArtifactOperation<T> = StartedArtifactOperation<T> | { status: "busy" };
 
-// Optional context compression must not exhaust the budget for original output.
-// These two slots count against the existing total, not in addition to it.
+type ArtifactOperationPurpose = "publication" | "tool-result" | "pre-admission";
+
+// Only original-output publishers may take either of the last two slots.
+const TERMINAL_ARTIFACT_RESERVE = 2;
 const MAX_PENDING_PRE_ADMISSION_SPILLS = 2;
 let pendingArtifactOperations = 0;
 let pendingPreAdmissionSpills = 0;
@@ -54,7 +56,7 @@ let pendingPreAdmissionSpills = 0;
  */
 export function awaitBoundedArtifactOperation<T>(
 	factory: () => Promise<T>,
-	purpose: "publication" | "pre-admission" = "publication",
+	purpose: ArtifactOperationPurpose = "publication",
 ): Promise<BoundedArtifactOperation<T>> {
 	return tryStartArtifactOperation(factory, purpose) ?? Promise.resolve({ status: "busy" });
 }
@@ -62,9 +64,10 @@ export function awaitBoundedArtifactOperation<T>(
 // Admission is synchronous. A refused caller still owns its unconsumed input.
 function tryStartArtifactOperation<T>(
 	factory: () => Promise<T>,
-	purpose: "publication" | "pre-admission",
+	purpose: ArtifactOperationPurpose,
 ): Promise<StartedArtifactOperation<T>> | undefined {
-	if (pendingArtifactOperations >= MAX_PENDING_ARTIFACT_OPERATIONS) return;
+	const reserve = purpose === "publication" ? 0 : TERMINAL_ARTIFACT_RESERVE;
+	if (pendingArtifactOperations >= MAX_PENDING_ARTIFACT_OPERATIONS - reserve) return;
 	if (purpose === "pre-admission") {
 		if (pendingPreAdmissionSpills >= MAX_PENDING_PRE_ADMISSION_SPILLS) return;
 		pendingPreAdmissionSpills++;
@@ -75,7 +78,7 @@ function tryStartArtifactOperation<T>(
 
 async function runArtifactOperation<T>(
 	factory: () => Promise<T>,
-	purpose: "publication" | "pre-admission",
+	purpose: ArtifactOperationPurpose,
 ): Promise<StartedArtifactOperation<T>> {
 	const deadline = performance.now() + DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS;
 	const settled: Promise<StartedArtifactOperation<T>> = Promise.resolve()

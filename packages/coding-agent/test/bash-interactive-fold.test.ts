@@ -3,7 +3,7 @@
  * an observer view. Folding or dismissing that view must never kill, abort, or
  * re-execute the process, and output must stay continuous across the fold.
  */
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -15,6 +15,8 @@ import {
 	runInteractiveBashPty,
 } from "@gajae-code/coding-agent/tools/bash-interactive";
 import { getKeybindings, setKeybindings } from "@gajae-code/tui";
+import { withTimeout } from "@gajae-code/utils";
+import xterm from "@xterm/headless";
 import { waitForCondition } from "../../utils/test/helpers/wait-for";
 import { KeybindingsManager } from "../src/config/keybindings";
 
@@ -23,18 +25,29 @@ interface CapturedComponent {
 	handleInput?: (data: string) => void;
 }
 
+interface CapturedHost {
+	component?: CapturedComponent;
+	doneResults?: unknown[];
+}
+
+type TestUiOptions = {
+	deferDispose?: boolean;
+	/** Leave the host custom() promise pending even after `done` is called. */
+	pendingCustom?: boolean;
+	/** Resolve the host custom() promise immediately with this value instead of waiting for `done`. */
+	resolveCustomWith?: unknown;
+};
+
 /** Fake overlay host that exposes the component and the `done` callback. */
-function createTestUi(
-	captured?: { component?: CapturedComponent },
-	options: { deferDispose?: boolean } = {},
-): NonNullable<AgentToolContext["ui"]> {
+function createTestUi(captured?: CapturedHost, options: TestUiOptions = {}): NonNullable<AgentToolContext["ui"]> {
 	return {
 		custom<T>(factory: unknown): Promise<T> {
 			const result = Promise.withResolvers<T>();
 			let component: CapturedComponent | undefined;
 			const done = (value: T) => {
 				if (!options.deferDispose) component?.dispose?.();
-				result.resolve(value);
+				captured?.doneResults?.push(value);
+				if (!options.pendingCustom) result.resolve(value);
 			};
 			try {
 				component = (
@@ -46,6 +59,9 @@ function createTestUi(
 					) => CapturedComponent
 				)({ terminal: { rows: 40, columns: 120 }, requestRender: () => {} }, {}, {}, done);
 				if (captured) captured.component = component;
+				if (options.resolveCustomWith !== undefined) {
+					result.resolve(options.resolveCustomWith as T);
+				}
 			} catch (error) {
 				result.reject(error);
 			}
@@ -73,6 +89,14 @@ const FOLD_RESULT: BashInteractiveResult = {
 	totalBytes: 0,
 	totalLines: 0,
 	truncated: false,
+};
+
+const PREMATURE_OVERLAY_RESULT: BashInteractiveResult = {
+	...FOLD_RESULT,
+	exitCode: 99,
+	cancelled: true,
+	timedOut: true,
+	output: "premature overlay result",
 };
 
 async function tempDir(): Promise<string> {
@@ -382,4 +406,134 @@ describe("interactive PTY fold ownership", () => {
 			await fs.rm(dir, { recursive: true, force: true });
 		}
 	});
+
+	it("keeps Escape available after an xterm write throws while the command awaits input", async () => {
+		const dir = await tempDir();
+		const captured: CapturedHost = { doneResults: [] };
+		let controls: InteractivePtyControls | undefined;
+		const write = vi.spyOn(xterm.Terminal.prototype, "write").mockImplementation(() => {
+			throw new Error("display failed");
+		});
+		try {
+			await Settings.init({ inMemory: true, cwd: dir });
+			const foreground = runInteractiveBashPty(createTestUi(captured), {
+				command: "printf 'WAITING\\n'; read -r line",
+				cwd: dir,
+				timeoutMs: 15_000,
+				onControls: next => {
+					controls = next;
+				},
+			});
+			await waitFor(() => write.mock.calls.length > 0);
+			if (!controls || !captured.component?.handleInput) throw new Error("Expected a focused PTY");
+			captured.component.handleInput("\x1b");
+			const result = await withTimeout(foreground, 3_000, "Escape did not cancel the PTY");
+			expect(result.cancelled).toBe(true);
+			expect(result.timedOut).toBe(false);
+			expect(result.output).toContain("WAITING");
+			expect(await controls.terminalCompletion).toEqual(result);
+		} finally {
+			write.mockRestore();
+			if (controls) {
+				if (!captured.doneResults?.length) controls.kill();
+				await controls.terminalCompletion;
+			}
+			resetSettingsForTest();
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	}, 20_000);
+
+	const livenessModes: Array<{
+		id: string;
+		name: string;
+		options: TestUiOptions;
+		pendingFlush?: boolean;
+	}> = [
+		{ id: "flush", name: "a stalled xterm write callback", options: {}, pendingFlush: true },
+		{ id: "done", name: "a pending custom promise after done", options: { pendingCustom: true } },
+		{ id: "early", name: "an early custom result", options: { resolveCustomWith: PREMATURE_OVERLAY_RESULT } },
+	];
+
+	for (const mode of livenessModes) {
+		it(`returns the real exit outcome with ${mode.name}`, async () => {
+			const dir = await tempDir();
+			const gate = path.join(dir, `release-${mode.id}`);
+			const captured: CapturedHost = { doneResults: [] };
+			// Accept writes but never invoke a parser completion callback.
+			const write = mode.pendingFlush
+				? vi.spyOn(xterm.Terminal.prototype, "write").mockImplementation(() => {})
+				: undefined;
+			let controls: InteractivePtyControls | undefined;
+			let foregroundSettled = false;
+			let terminalSettled = false;
+			let output = "";
+			try {
+				await Settings.init({ inMemory: true, cwd: dir });
+				const runPromise = runInteractiveBashPty(createTestUi(captured, { deferDispose: true, ...mode.options }), {
+					command:
+						"printf 'PTY-BEFORE\\n'; while [ ! -f \"$PTY_EXIT_GATE\" ]; do sleep 0.01; done; printf 'PTY-AFTER\\n'; exit 7",
+					cwd: dir,
+					env: { PTY_EXIT_GATE: gate },
+					timeoutMs: 20_000,
+					onOutput: chunk => {
+						output += chunk;
+					},
+					onControls: next => {
+						controls = next;
+						void next.terminalCompletion
+							.finally(() => {
+								terminalSettled = true;
+							})
+							.catch(() => undefined);
+					},
+				});
+				void runPromise
+					.finally(() => {
+						foregroundSettled = true;
+					})
+					.catch(() => undefined);
+
+				await waitFor(
+					() => output.includes("PTY-BEFORE") && captured.component !== undefined && controls !== undefined,
+				);
+				if (!controls) throw new Error("Expected live PTY controls");
+				if (write) expect(write).toHaveBeenCalled();
+
+				// Lifecycle stays pinned to the real PTY: no overlay signal may settle it
+				// while the command is still gated.
+				expect(foregroundSettled).toBe(false);
+				expect(terminalSettled).toBe(false);
+
+				await Bun.write(gate, "release");
+
+				const outcomes = await withTimeout(
+					Promise.all([runPromise, controls.terminalCompletion]),
+					10_000,
+					`PTY did not settle with ${mode.name}`,
+				);
+				for (const outcome of outcomes) {
+					expect(outcome.exitCode).toBe(7);
+					expect(outcome.cancelled).toBe(false);
+					expect(outcome.timedOut).toBe(false);
+					expect(outcome.output).toContain("PTY-BEFORE");
+					expect(outcome.output).toContain("PTY-AFTER");
+					expect(outcome.output).not.toContain("premature overlay result");
+				}
+				expect(captured.doneResults).toEqual([outcomes[0]]);
+				expect(captured.doneResults?.[0]).not.toBe(outcomes[0]);
+			} finally {
+				write?.mockRestore();
+				try {
+					if (controls && !terminalSettled) {
+						controls.kill();
+						await withTimeout(controls.terminalCompletion, 5_000, "PTY cleanup did not settle");
+					}
+				} finally {
+					captured.component?.dispose?.();
+					resetSettingsForTest();
+					await fs.rm(dir, { recursive: true, force: true });
+				}
+			}
+		}, 30_000);
+	}
 });
