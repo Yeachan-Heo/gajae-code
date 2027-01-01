@@ -33565,10 +33565,16 @@ export class AgentSession {
 		profileName: string | undefined,
 		definitions: ReadonlyMap<string, unknown>,
 		preserveLive?: boolean,
+		preserveSavedDefaultChain = false,
 	): Promise<{ profileName: string; entries: readonly string[] } | undefined> {
 		if (!profileName || !definitions.has(profileName)) return undefined;
 		if (preserveLive && this.getActivatedModelProfile() === profileName)
-			return { profileName, entries: normalizeModelSelectorValue(this.#effectiveModelRoleValue("default")) };
+			return {
+				profileName,
+				entries: preserveSavedDefaultChain
+					? []
+					: normalizeModelSelectorValue(this.#effectiveModelRoleValue("default")),
+			};
 		const outcome = await this.#applyRestoredProfileRuntimeBindings(profileName, () => true).catch(() => undefined);
 		if (outcome?.status !== "applied") return undefined;
 		const entries = outcome.prepared.defaultChain;
@@ -33577,9 +33583,9 @@ export class AgentSession {
 			chain?.origin === "profile-activation" &&
 			chain.identity !== undefined &&
 			this.#modelProfileNamesMatch(chain.identity, profileName);
-		if (entries.length > 0 && !keepSavedChain)
+		if (entries.length > 0 && !keepSavedChain && !preserveSavedDefaultChain)
 			this.setConfiguredModelChain("default", entries, "profile-activation", profileName, true);
-		return { profileName, entries: keepSavedChain ? [] : entries };
+		return { profileName, entries: keepSavedChain || preserveSavedDefaultChain ? [] : entries };
 	}
 	clearSessionOnlyModelProfileState(): void {
 		const sessionOwned = this.#sessionScopedProfileName() !== undefined;
@@ -34281,7 +34287,11 @@ export class AgentSession {
 					if (clearsProfile) this.#publishConcreteDefaultProfileState(materialized);
 					else {
 						const sessionOwned = this.#sessionScopedProfileName() !== undefined;
-						if (options.cause === "startup-override") this.#recordProfileCleared();
+						const hasSessionOwnedPreset =
+							sessionOwned ||
+							getSessionContextForInternalRead(this.sessionManager).sessionModelProfileState?.sessionScoped ===
+								true;
+						if (options.cause === "startup-override" && hasSessionOwnedPreset) this.#recordProfileCleared();
 						this.#resetSessionScopedModelProfileState({
 							preserveDefaultConfiguredChain: true,
 							sessionOwned,
@@ -45894,6 +45904,14 @@ export class AgentSession {
 						(configuredDefaultChain.identity !== undefined &&
 							!this.#modelProfileNamesMatch(configuredDefaultChain.identity, configuredProfileIdentity) &&
 							!(persistedProfileIdentity && profileDefinitions.has(persistedProfileIdentity))));
+				const targetProfileExplicitlyCleared =
+					configuredDefaultChain?.origin === "model_selection" &&
+					sessionContext.sessionModelProfileState?.preset === null;
+				const targetModelChoiceKeepsProfile =
+					targetModelChoice &&
+					configuredDefaultChain !== undefined &&
+					["startup-override", "model_selection"].includes(configuredDefaultChain.origin) &&
+					!targetProfileExplicitlyCleared;
 				let targetActiveModelProfile =
 					resumeModelBehavior === "useCurrentDefault"
 						? switchingToDifferentSession
@@ -45908,7 +45926,7 @@ export class AgentSession {
 						: switchingToDifferentSession && !sessionOwnsProfile
 							? configuredProfileIdentity &&
 								profileDefinitions.has(configuredProfileIdentity) &&
-								(!targetModelChoice || liveRoleOnlyProfile)
+								(!targetModelChoice || targetModelChoiceKeepsProfile || liveRoleOnlyProfile)
 								? configuredProfileIdentity
 								: undefined
 							: configuredDefaultChain?.origin === "profile-activation" &&
@@ -45998,11 +46016,16 @@ export class AgentSession {
 					if (restoredSessionProfile.restored) {
 						targetActiveModelProfile = restoredSessionProfile.profileName;
 						targetProfileRuntimeInstalled = true;
-					} else if (!targetModelChoice || resumeModelBehavior === "useCurrentDefault") {
+					} else if (
+						!targetModelChoice ||
+						resumeModelBehavior === "useCurrentDefault" ||
+						targetModelChoiceKeepsProfile
+					) {
 						const switched = await this.#applySwitchedGlobalProfile(
 							configuredProfileIdentity,
 							profileDefinitions,
 							retainsDurableProfileLayer,
+							targetModelChoiceKeepsProfile && resumeModelBehavior !== "useCurrentDefault",
 						);
 						if (switched) {
 							targetActiveModelProfile = switched.profileName;

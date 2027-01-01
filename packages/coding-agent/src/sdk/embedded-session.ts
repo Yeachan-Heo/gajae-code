@@ -465,14 +465,19 @@ export async function createEmbeddedAgentSession(
 		const restoredSessionProfile = created.session.wasSessionProfileRestored?.() === true;
 		// A global-owned saved default chain keeps the saved default model, but its stale
 		// profile snapshot must not suppress resolving the current global profile's roles.
-		const retainedGlobalOwnedSavedDefault =
-			!staleProfileActivationRetired && savedChainGlobalOwnedProfile && restoresSavedDefault;
+		const savedProfileExplicitlyCleared =
+			savedDefaultChain?.origin === "model_selection" && savedProfileState?.preset === null;
+		const savedDefaultAppliesGlobalRoleLayer =
+			restoresSavedDefault &&
+			!savedProfileExplicitlyCleared &&
+			savedProfileState?.sessionScoped !== true &&
+			(savedChainGlobalOwnedProfile || savedDefaultChain?.origin !== "profile-activation");
 		let pendingProfile =
 			!controlOnly && !!defaultProfile && !restoresSavedDefault && !startupOwnsModel && !restoredSessionProfile;
 		let pendingGlobalRuntimeBindings =
 			!controlOnly &&
 			!!defaultProfile &&
-			retainedGlobalOwnedSavedDefault &&
+			savedDefaultAppliesGlobalRoleLayer &&
 			!startupOwnsModel &&
 			!restoredSessionProfile;
 		const applyDefaultProfile = async (): Promise<string | undefined> => {

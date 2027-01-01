@@ -274,6 +274,30 @@ describe("session-owned model profile state", () => {
 		return file;
 	}
 
+	async function embeddedResume(file: string, profileDefault?: string) {
+		await Bun.write(
+			path.join(tempDir.path(), "config.yml"),
+			YAML.stringify({
+				...(profileDefault ? { modelProfile: { default: profileDefault } } : {}),
+				compaction: { enabled: false },
+			}),
+		);
+		return await createEmbeddedAgentSession({
+			cwd: tempDir.path(),
+			agentDir: tempDir.path(),
+			authStorage,
+			storage: { directory: path.dirname(file), file },
+			systemPrompt: ["Test"],
+			trustedPromptOnly: true,
+			disableExtensionDiscovery: true,
+			enableMCP: false,
+			enableLsp: false,
+			slashCommands: [],
+			toolNames: [],
+			skipPythonPreflight: true,
+		});
+	}
+
 	function initialState(profile?: string) {
 		const settings = isolatedSettings();
 		if (profile) settings.set("modelProfile.default", profile);
@@ -2065,7 +2089,7 @@ describe("session-owned model profile state", () => {
 		}
 	});
 
-	it("keeps session-only model choices when startup sees a global default preset", async () => {
+	it("composes session-only model choices with a global default preset on startup", async () => {
 		const sonnet = resolveModel("claude-sonnet-4-5");
 		const plain = resolveModel("claude-sonnet-4-6");
 		const sessionSettings = isolatedSettings();
@@ -2122,9 +2146,13 @@ describe("session-owned model profile state", () => {
 				initialMessages: [],
 				resumeAction: undefined,
 			});
-			expect(reopened.getActiveModelProfile()).toBeUndefined();
+			expect(reopened.getActiveModelProfile()).toBe("session-a");
 			expect(reopened.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-6" });
-			expect(settings.get("task.agentModelOverrides")).not.toHaveProperty("executor");
+			expect(settings.get("task.agentModelOverrides")).toMatchObject({
+				executor: "anthropic/claude-opus-5-6",
+				planner: "anthropic/claude-sonnet-4-6",
+				critic: "anthropic/claude-sonnet-4-5",
+			});
 		} finally {
 			await reopened?.dispose();
 			await session.dispose();
@@ -3960,6 +3988,438 @@ describe("session-owned model profile state", () => {
 			await resumed?.dispose();
 			setThemeInstance(previousTheme);
 			await settings.close();
+		}
+	});
+
+	it("keeps a startup --model choice and installs the global preset roles on cold resume", async () => {
+		const m = resolveModel("claude-sonnet-4-6");
+		const s1 = initialState("session-a");
+		let first: AgentSession | undefined;
+		let second: AgentSession | undefined;
+		const s2 = initialState("session-a");
+		try {
+			first = await cold(s1, undefined, undefined, m);
+			expect(first.getActiveModelProfile()).toBe("session-a");
+			expect(first.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-6" });
+			expect(first.getConfiguredModelChainState("default")?.origin).toBe("startup-override");
+			const file = await saveFile(first);
+			await first.dispose();
+			first = undefined;
+			second = await cold(s2, file);
+			expect(second.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-6" });
+			expect(second.getActiveModelProfile()).toBe("session-a");
+			expect(second.getConfiguredModelChainState("default")?.origin).toBe("startup-override");
+			expect(second.getConfiguredModelChain("default")?.[0]).toStartWith("anthropic/claude-sonnet-4-6");
+			expect(s2.get("task.agentModelOverrides")).toMatchObject({
+				executor: "anthropic/claude-opus-5-6",
+				architect: "anthropic/claude-opus-5-6",
+				planner: "anthropic/claude-sonnet-4-6",
+				critic: "anthropic/claude-sonnet-4-5",
+			});
+			const previousTheme = theme;
+			let selector: ModelSelectorComponent | undefined;
+			try {
+				setThemeInstance(await loadTestTheme());
+				selector = new ModelSelectorComponent(
+					{ requestRender() {}, requestLayoutRender() {} } as unknown as TUI,
+					second.model,
+					s2,
+					modelRegistry,
+					modelRegistry.getAvailable(second.credentialSessionId).map(model => ({ model })),
+					() => {},
+					() => {},
+					{
+						rolesFirst: true,
+						activeModelProfile: second.getActiveModelProfile(),
+						configuredDefaultChain: second.getConfiguredModelChain("default"),
+						currentThinkingLevel: second.thinkingLevel,
+						getAgentModelOverrides: () => second!.getAgentModelOverrides(),
+						getModelRole: role => second!.getEffectiveModelRole(role),
+					},
+				);
+				for (let i = 0; i < 8; i++) await Bun.sleep(0);
+				const rendered = Bun.stripANSI(selector.render(160).join("\n"));
+				const defaultRow = rendered.split("\n").find(line => line.includes("DEFAULT"));
+				expect(defaultRow).toContain("anthropic/claude-sonnet-4-6");
+				expect(defaultRow).not.toContain("anthropic/claude-sonnet-4-5");
+				expect(rendered).toContain("session-a");
+			} finally {
+				selector?.dispose?.();
+				setThemeInstance(previousTheme);
+			}
+		} finally {
+			await first?.dispose();
+			await second?.dispose();
+			await s1.close();
+			await s2.close();
+		}
+	});
+
+	it("keeps a startup --model choice and installs the global preset roles on /resume", async () => {
+		const m = resolveModel("claude-sonnet-4-6");
+		const s1 = initialState("session-a");
+		const s2 = initialState("session-a");
+		let first: AgentSession | undefined;
+		let source: AgentSession | undefined;
+		try {
+			first = await cold(s1, undefined, undefined, m);
+			const file = await saveFile(first);
+			await first.dispose();
+			first = undefined;
+			source = makeSession(resolveModel("claude-sonnet-4-5"), s2);
+			expect(await source.switchSession(file)).toBe(true);
+			expect(source.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-6" });
+			expect(source.getActiveModelProfile()).toBe("session-a");
+			expect(source.getConfiguredModelChainState("default")?.origin).toBe("startup-override");
+			expect(source.getAgentModelOverrides()).toMatchObject({
+				executor: "anthropic/claude-opus-5-6",
+				planner: "anthropic/claude-sonnet-4-6",
+				critic: "anthropic/claude-sonnet-4-5",
+			});
+		} finally {
+			await first?.dispose();
+			await source?.dispose();
+			await s1.close();
+			await s2.close();
+		}
+	});
+
+	it("keeps a startup --model choice and installs the global preset roles in embedded resume", async () => {
+		const m = resolveModel("claude-sonnet-4-6");
+		const s1 = initialState("session-a");
+		let first: AgentSession | undefined;
+		let embedded: Awaited<ReturnType<typeof embeddedResume>> | undefined;
+		try {
+			first = await cold(s1, undefined, undefined, m);
+			const file = await saveFile(first);
+			await first.dispose();
+			first = undefined;
+			embedded = await embeddedResume(file, "session-a");
+			expect(embedded.session.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-6" });
+			expect(embedded.session.getActiveModelProfile()).toBe("session-a");
+			expect(embedded.session.getAgentModelOverrides()).toMatchObject({
+				executor: "anthropic/claude-opus-5-6",
+				planner: "anthropic/claude-sonnet-4-6",
+				critic: "anthropic/claude-sonnet-4-5",
+			});
+		} finally {
+			await first?.dispose();
+			await embedded?.session.dispose();
+			await embedded?.releaseResources();
+			await s1.close();
+		}
+	});
+
+	it("matches live state when a concrete pick turns the global preset off (pin)", async () => {
+		const m = resolveModel("claude-sonnet-4-6");
+		const s1 = initialState("session-a");
+		let live: AgentSession | undefined;
+		let resumed: AgentSession | undefined;
+		try {
+			live = await cold(s1);
+			expect(live.getActiveModelProfile()).toBe("session-a");
+			await live.setModel(m, "default", {
+				cause: "user-selection",
+				selector: "anthropic/claude-sonnet-4-6",
+				thinkingLevel: ThinkingLevel.Off,
+			});
+			expect(live.getActiveModelProfile()).toBeUndefined();
+			expect(live.getSessionModelProfileState()?.preset).toBeNull();
+			expect(s1.getGlobal("modelProfile.default")).toBeUndefined();
+			const materializedRoles = s1.getGlobal("modelRoles");
+			const materializedOverrides = s1.getGlobal("task.agentModelOverrides");
+			expect(materializedOverrides).toMatchObject({
+				executor: "anthropic/claude-opus-5-6",
+				planner: "anthropic/claude-sonnet-4-6",
+				critic: "anthropic/claude-sonnet-4-5",
+			});
+			const file = await saveFile(live);
+			await live.dispose();
+			live = undefined;
+			const s2 = isolatedSettings();
+			if (materializedRoles) s2.set("modelRoles", materializedRoles);
+			if (materializedOverrides) s2.set("task.agentModelOverrides", materializedOverrides);
+			try {
+				resumed = await cold(s2, file);
+				expect(resumed.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-6" });
+				expect(resumed.getActiveModelProfile()).toBeUndefined();
+				expect(resumed.getConfiguredModelChainState("default")?.origin).toBe("model_selection");
+				expect(resumed.getSessionModelProfileState()?.preset).toBeNull();
+				expect(resumed.getAgentModelOverrides()).toMatchObject({
+					executor: "anthropic/claude-opus-5-6",
+					planner: "anthropic/claude-sonnet-4-6",
+					critic: "anthropic/claude-sonnet-4-5",
+				});
+			} finally {
+				await s2.close();
+			}
+		} finally {
+			await live?.dispose();
+			await resumed?.dispose();
+			await s1.close();
+		}
+	});
+
+	it("applies the global preset roles to a session-only model pick on /resume and embedded resume", async () => {
+		const m = resolveModel("claude-sonnet-4-6");
+		const pickSettings = isolatedSettings();
+		const picker = makeSession(resolveModel("claude-sonnet-4-5"), pickSettings);
+		let source: AgentSession | undefined;
+		let embedded: Awaited<ReturnType<typeof embeddedResume>> | undefined;
+		const switchSettings = initialState("session-a");
+		try {
+			picker.sessionManager.appendModelChange("anthropic/claude-sonnet-4-5", "default");
+			await picker.setModel(m, "default", {
+				cause: "user-selection",
+				selector: "anthropic/claude-sonnet-4-6",
+				thinkingLevel: ThinkingLevel.Off,
+			});
+			const file = await saveFile(picker);
+			source = makeSession(resolveModel("claude-sonnet-4-5"), switchSettings);
+			expect(await source.switchSession(file)).toBe(true);
+			expect(source.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-6" });
+			expect(source.getActiveModelProfile()).toBe("session-a");
+			expect(source.getAgentModelOverrides()).toMatchObject({
+				executor: "anthropic/claude-opus-5-6",
+				planner: "anthropic/claude-sonnet-4-6",
+				critic: "anthropic/claude-sonnet-4-5",
+			});
+			await source.dispose();
+			source = undefined;
+			await picker.dispose();
+			embedded = await embeddedResume(file, "session-a");
+			expect(embedded.session.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-6" });
+			expect(embedded.session.getActiveModelProfile()).toBe("session-a");
+			expect(embedded.session.getAgentModelOverrides()).toMatchObject({
+				executor: "anthropic/claude-opus-5-6",
+				planner: "anthropic/claude-sonnet-4-6",
+				critic: "anthropic/claude-sonnet-4-5",
+			});
+		} finally {
+			await source?.dispose();
+			await embedded?.session.dispose();
+			await embedded?.releaseResources();
+			await picker.dispose();
+			await pickSettings.close();
+			await switchSettings.close();
+		}
+	});
+
+	it("keeps a session preset over the global default on cold resume, /resume, and embedded resume (pin)", async () => {
+		const saved = await createSavedSession("session-a");
+		let resumed: AgentSession | undefined;
+		let source: AgentSession | undefined;
+		let embedded: Awaited<ReturnType<typeof embeddedResume>> | undefined;
+		const settings = initialState("session-b");
+		try {
+			resumed = await cold(settings, saved.file);
+			expect(resumed.getActiveModelProfile()).toBe("session-a");
+			expect(resumed.model).toMatchObject({ provider: "anthropic", id: "claude-opus-5-6" });
+			expect(resumed.getAgentModelOverrides()).toMatchObject({
+				executor: "anthropic/claude-opus-5-6",
+				critic: "anthropic/claude-sonnet-4-5:high",
+			});
+			expect(settings.getGlobal("modelProfile.default")).toBe("session-b");
+			await resumed.dispose();
+			resumed = undefined;
+			source = makeSession(resolveModel("claude-sonnet-4-6"), initialState("session-b"));
+			expect(await source.switchSession(saved.file)).toBe(true);
+			expect(source.getActiveModelProfile()).toBe("session-a");
+			expect(source.model).toMatchObject({ provider: "anthropic", id: "claude-opus-5-6" });
+			expect(source.getAgentModelOverrides()).toMatchObject({
+				executor: "anthropic/claude-opus-5-6",
+				critic: "anthropic/claude-sonnet-4-5:high",
+			});
+			await source.dispose();
+			source = undefined;
+			embedded = await embeddedResume(saved.file, "session-b");
+			expect(embedded.session.getActiveModelProfile()).toBe("session-a");
+			expect(embedded.session.model).toMatchObject({ provider: "anthropic", id: "claude-opus-5-6" });
+			expect(embedded.session.getAgentModelOverrides()).toMatchObject({
+				executor: "anthropic/claude-opus-5-6",
+				critic: "anthropic/claude-sonnet-4-5:high",
+			});
+		} finally {
+			await resumed?.dispose();
+			await source?.dispose();
+			await embedded?.session.dispose();
+			await embedded?.releaseResources();
+			await saved.session.dispose();
+			await saved.settings.close();
+			await settings.close();
+		}
+	});
+
+	it("keeps the clear record when --model replaces a session preset and applies global preset roles", async () => {
+		const saved = await createSavedSession("session-a");
+		const m = resolveModel("claude-sonnet-4-5");
+		const s1 = initialState("session-b");
+		let overridden: AgentSession | undefined;
+		let later: AgentSession | undefined;
+		const s2 = initialState("session-b");
+		try {
+			overridden = await cold(s1, saved.file, undefined, m);
+			expect(overridden.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-5" });
+			expect(overridden.getActiveModelProfile()).toBe("session-b");
+			expect(overridden.getConfiguredModelChainState("default")?.origin).toBe("startup-override");
+			expect(overridden.getSessionModelProfileState()?.preset).toBeNull();
+			expect(overridden.getAgentModelOverrides()).toMatchObject({
+				executor: "anthropic/claude-sonnet-4-5",
+				planner: "anthropic/claude-opus-5-6",
+				critic: "anthropic/claude-opus-5-6",
+			});
+			expect(s1.get("task.agentModelOverrides")).not.toHaveProperty("critic", "anthropic/claude-sonnet-4-5:high");
+			const file = await saveFile(overridden);
+			await overridden.dispose();
+			overridden = undefined;
+			later = await cold(s2, file);
+			expect(later.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-5" });
+			expect(later.getActiveModelProfile()).toBe("session-b");
+			expect(later.getSessionModelProfileState()?.preset).toBeNull();
+			expect(later.getAgentModelOverrides()).toMatchObject({
+				executor: "anthropic/claude-sonnet-4-5",
+				planner: "anthropic/claude-opus-5-6",
+				critic: "anthropic/claude-opus-5-6",
+			});
+			expect(later.getAgentModelOverrides()).not.toMatchObject({
+				executor: "anthropic/claude-opus-5-6",
+				critic: "anthropic/claude-sonnet-4-5:high",
+			});
+		} finally {
+			await overridden?.dispose();
+			await later?.dispose();
+			await saved.session.dispose();
+			await saved.settings.close();
+			await s1.close();
+			await s2.close();
+		}
+	});
+
+	it("follows a changed global preset for a startup --model session on cold, /resume, and embedded resume", async () => {
+		const m = resolveModel("claude-sonnet-4-6");
+		const s1 = initialState("session-a");
+		let first: AgentSession | undefined;
+		let coldResume: AgentSession | undefined;
+		let source: AgentSession | undefined;
+		let embedded: Awaited<ReturnType<typeof embeddedResume>> | undefined;
+		const s2 = initialState("session-b");
+		const switchSettings = initialState("session-b");
+		try {
+			first = await cold(s1, undefined, undefined, m);
+			const file = await saveFile(first);
+			await first.dispose();
+			first = undefined;
+			coldResume = await cold(s2, file);
+			expect(coldResume.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-6" });
+			expect(coldResume.getActiveModelProfile()).toBe("session-b");
+			expect(coldResume.getAgentModelOverrides()).toMatchObject({
+				executor: "anthropic/claude-sonnet-4-5",
+				planner: "anthropic/claude-opus-5-6",
+				critic: "anthropic/claude-opus-5-6",
+			});
+			await coldResume.dispose();
+			coldResume = undefined;
+			source = makeSession(resolveModel("claude-sonnet-4-5"), switchSettings);
+			expect(await source.switchSession(file)).toBe(true);
+			expect(source.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-6" });
+			expect(source.getActiveModelProfile()).toBe("session-b");
+			expect(source.getAgentModelOverrides()).toMatchObject({
+				executor: "anthropic/claude-sonnet-4-5",
+				planner: "anthropic/claude-opus-5-6",
+				critic: "anthropic/claude-opus-5-6",
+			});
+			await source.dispose();
+			source = undefined;
+			embedded = await embeddedResume(file, "session-b");
+			expect(embedded.session.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-6" });
+			expect(embedded.session.getActiveModelProfile()).toBe("session-b");
+			expect(embedded.session.getAgentModelOverrides()).toMatchObject({
+				executor: "anthropic/claude-sonnet-4-5",
+				planner: "anthropic/claude-opus-5-6",
+				critic: "anthropic/claude-opus-5-6",
+			});
+		} finally {
+			await first?.dispose();
+			await coldResume?.dispose();
+			await source?.dispose();
+			await embedded?.session.dispose();
+			await embedded?.releaseResources();
+			await s1.close();
+			await s2.close();
+			await switchSettings.close();
+		}
+	});
+
+	it("keeps --model only with no global preset on cold resume, /resume, and embedded resume (pin)", async () => {
+		const m = resolveModel("claude-sonnet-4-6");
+		const s1 = isolatedSettings();
+		let first: AgentSession | undefined;
+		let coldResume: AgentSession | undefined;
+		let source: AgentSession | undefined;
+		let embedded: Awaited<ReturnType<typeof embeddedResume>> | undefined;
+		const s2 = isolatedSettings();
+		const switchSettings = isolatedSettings();
+		try {
+			first = await cold(s1, undefined, undefined, m);
+			const file = await saveFile(first);
+			await first.dispose();
+			first = undefined;
+			coldResume = await cold(s2, file);
+			expect(coldResume.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-6" });
+			expect(coldResume.getActiveModelProfile()).toBeUndefined();
+			expect(coldResume.getConfiguredModelChainState("default")?.origin).toBe("startup-override");
+			expect(s2.get("task.agentModelOverrides")).not.toHaveProperty("executor");
+			await coldResume.dispose();
+			coldResume = undefined;
+			source = makeSession(resolveModel("claude-sonnet-4-5"), switchSettings);
+			expect(await source.switchSession(file)).toBe(true);
+			expect(source.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-6" });
+			expect(source.getActiveModelProfile()).toBeUndefined();
+			expect(switchSettings.get("task.agentModelOverrides")).not.toHaveProperty("executor");
+			await source.dispose();
+			source = undefined;
+			embedded = await embeddedResume(file);
+			expect(embedded.session.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-6" });
+			expect(embedded.session.getActiveModelProfile()).toBeUndefined();
+			expect(embedded.session.getAgentModelOverrides()).not.toHaveProperty("executor");
+		} finally {
+			await first?.dispose();
+			await coldResume?.dispose();
+			await source?.dispose();
+			await embedded?.session.dispose();
+			await embedded?.releaseResources();
+			await s1.close();
+			await s2.close();
+			await switchSettings.close();
+		}
+	});
+
+	it("uses the current global preset under useCurrentDefault with a startup --model session (pin)", async () => {
+		const m = resolveModel("claude-opus-5-6");
+		const s1 = initialState("session-a");
+		let first: AgentSession | undefined;
+		let resumed: AgentSession | undefined;
+		const s2 = initialState("session-b");
+		s2.set("session.resumeModelBehavior", "useCurrentDefault");
+		try {
+			first = await cold(s1, undefined, undefined, m);
+			expect(first.model).toMatchObject({ provider: "anthropic", id: "claude-opus-5-6" });
+			const file = await saveFile(first);
+			await first.dispose();
+			first = undefined;
+			resumed = await cold(s2, file);
+			expect(resumed.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-6" });
+			expect(resumed.getActiveModelProfile()).toBe("session-b");
+			expect(s2.get("task.agentModelOverrides")).toMatchObject({
+				executor: "anthropic/claude-sonnet-4-5",
+				planner: "anthropic/claude-opus-5-6",
+				critic: "anthropic/claude-opus-5-6",
+			});
+		} finally {
+			await first?.dispose();
+			await resumed?.dispose();
+			await s1.close();
+			await s2.close();
 		}
 	});
 });
