@@ -1275,7 +1275,14 @@ export interface ModelChangeEntry extends SessionEntryBase {
 }
 
 /** Persisted configured fallback chain for one model role. */
-export type ConfiguredModelChainEntry = SharedConfiguredModelChainEntry;
+export type ConfiguredModelChainEntry = SharedConfiguredModelChainEntry & {
+	/**
+	 * Marker-only field on bounded provider-state clones: marks a predecessor configured chain
+	 * retained so bounded replay preserves the profile state immediately preceding the latest
+	 * chain for its provider-state key. Never written to the session transcript.
+	 */
+	providerStateLegacyPreviousChain?: true;
+};
 
 export type ConfiguredModelChain = Pick<
 	ConfiguredModelChainEntry,
@@ -1690,7 +1697,7 @@ function countParentBucketRecords(bytes: Uint8Array, parentId: string): number {
 }
 
 /** Incremented whenever `providerStateEntryKey` changes which entries provider state retains. */
-const SESSION_MEMORY_PROVIDER_STATE_KEY_VERSION = 3;
+const SESSION_MEMORY_PROVIDER_STATE_KEY_VERSION = 4;
 
 interface SessionMemoryCommitContents extends CommitMarkerContents {
 	retirementFirstKeptEntryId?: string;
@@ -1772,11 +1779,25 @@ function providerStateEntryKey(entry: SessionEntry): string | undefined {
 		// A staged selection can carry its thinking change on the chain record. Keep
 		// that effort record under its own key so a later chain replacement without
 		// a thinking change cannot evict the latest effort from provider state.
-		return configuredModelChainSelectionThinkingLevel(entry) !== undefined
-			? `${entry.type}_thinking:${entry.role}`
-			: `${entry.type}:${entry.role}`;
+		// A retained predecessor chain uses its own key so bounded replay still sees
+		// the profile state immediately preceding the latest chain.
+		const prefix =
+			configuredModelChainSelectionThinkingLevel(entry) !== undefined ? `${entry.type}_thinking` : entry.type;
+		return entry.providerStateLegacyPreviousChain === true
+			? `${prefix}_previous:${entry.role}`
+			: `${prefix}:${entry.role}`;
 	}
 	return entry.type;
+}
+
+/** Clone a configured chain as the bounded provider-state predecessor marker. */
+function providerStatePreviousChainClone(entry: SessionEntry): ConfiguredModelChainEntry | undefined {
+	if (entry.type !== "configured_model_chain") return undefined;
+	if (entry.providerStateLegacyPreviousChain === true) return undefined;
+	const clone = cloneSessionEntry(entry);
+	if (clone.type !== "configured_model_chain") return undefined;
+	clone.providerStateLegacyPreviousChain = true;
+	return clone;
 }
 
 /**
@@ -4319,6 +4340,7 @@ function projectSessionContext(
 				);
 			}
 		} else if (entry.type === "configured_model_chain") {
+			const previousChainMarker = entry.providerStateLegacyPreviousChain === true;
 			const selectionThinkingLevel = configuredModelChainSelectionThinkingLevel(entry);
 			if (selectionThinkingLevel !== undefined) thinkingLevel = selectionThinkingLevel ?? "off";
 			const configuredChain = normalizeConfiguredModelChainEntry(entry);
@@ -4334,7 +4356,13 @@ function projectSessionContext(
 					const validated = ps.validateSessionModelProfileState(configuredChain.sessionModelProfileState);
 					if (validated) {
 						sessionModelProfileState = validated;
-						if (configuredChain.role === "default" && configuredChain.origin === "profile-activation") {
+						// A retained predecessor chain's own paired role write was reduced away;
+						// it supplies only the profile state that preceded the latest chain.
+						if (
+							!previousChainMarker &&
+							configuredChain.role === "default" &&
+							configuredChain.origin === "profile-activation"
+						) {
 							if (configuredChain.roleSelectionCorrelationId !== undefined)
 								stagedRoleSelection = {
 									sawDefaultModelChange: false,
@@ -12800,12 +12828,34 @@ export class SessionManager {
 					}
 					const providerKey = providerStateEntryKey(providerEntry);
 					if (providerKey) {
-						const bytes = lineBytes.byteLength + 64;
 						const previous = providerState.get(providerKey);
-						const nextBytes = providerStateBytes - (previous?.bytes ?? 0) + bytes;
-						if (providerState.size >= 256 && !previous) return fail("bounded_scan_budget");
+						let priorEntry: ConfiguredModelChainEntry | undefined;
+						let priorKey: string | undefined;
+						let replacedPrior: { ordinal: number; entry: SessionEntry; bytes: number } | undefined;
+						if (previous && providerEntry.type === "configured_model_chain") {
+							const candidate = providerStatePreviousChainClone(previous.entry);
+							const candidateKey = candidate ? providerStateEntryKey(candidate) : undefined;
+							if (candidate && candidateKey) {
+								priorEntry = candidate;
+								priorKey = candidateKey;
+								replacedPrior = providerState.get(candidateKey);
+							}
+						}
+						const bytes = lineBytes.byteLength + 64;
+						const priorBytes = priorEntry ? Buffer.byteLength(JSON.stringify(priorEntry), "utf8") + 64 : 0;
+						const nextSize = providerState.size + (previous ? 0 : 1) + (priorEntry && !replacedPrior ? 1 : 0);
+						if (nextSize > 256) return fail("bounded_scan_budget");
+						const nextBytes =
+							providerStateBytes - (previous?.bytes ?? 0) - (replacedPrior?.bytes ?? 0) + bytes + priorBytes;
 						if (nextBytes > REDUCER_BUDGET_BYTES) return fail("bounded_scan_budget");
 						providerStateBytes = nextBytes;
+						if (priorEntry && priorKey) {
+							providerState.set(priorKey, {
+								ordinal: previous!.ordinal,
+								entry: priorEntry,
+								bytes: priorBytes,
+							});
+						}
 						providerState.set(providerKey, { ordinal, entry: providerEntry, bytes });
 					}
 					if ((ordinal & 1023) === 0) recordFirstOpenGcRequest(telemetry, true);
@@ -18476,6 +18526,26 @@ export class SessionManager {
 				}
 				providerStateBytes += bytes;
 				providerState.set(providerKey, { order: activeSteps, ordinal, entry: cloneSessionEntry(providerEntry) });
+			} else if (providerKey && providerEntry.type === "configured_model_chain") {
+				const priorEntry = providerStatePreviousChainClone(providerEntry);
+				const priorKey = priorEntry ? providerStateEntryKey(priorEntry) : undefined;
+				if (priorEntry && priorKey && !providerState.has(priorKey)) {
+					if (providerState.size >= 256) {
+						runtime.sidecarIneligible = true;
+						return;
+					}
+					const bytes = Buffer.byteLength(JSON.stringify(priorEntry), "utf8") + 64;
+					if (providerStateBytes + bytes > REDUCER_BUDGET_BYTES) {
+						runtime.sidecarIneligible = true;
+						return;
+					}
+					providerStateBytes += bytes;
+					providerState.set(priorKey, {
+						order: activeSteps,
+						ordinal,
+						entry: cloneSessionEntry(priorEntry),
+					});
+				}
 			}
 			pendingLegacyStaging = legacyStagedDefaultPendingParent(active);
 			if (active.type === "model_change" && runtime.reducer.modelChange.latest === undefined) {
@@ -20572,6 +20642,16 @@ export class SessionManager {
 				if (providerStateBytes + entryBytes > REDUCER_BUDGET_BYTES) return false;
 				providerStateBytes += entryBytes;
 				providerState.set(providerKey, { order: index.ordinal, entry: cloneSessionEntry(providerEntry) });
+			} else if (providerKey && providerEntry.type === "configured_model_chain") {
+				const priorEntry = providerStatePreviousChainClone(providerEntry);
+				const priorKey = priorEntry ? providerStateEntryKey(priorEntry) : undefined;
+				if (priorEntry && priorKey && !providerState.has(priorKey)) {
+					if (providerState.size >= 256) return false;
+					const entryBytes = Buffer.byteLength(JSON.stringify(priorEntry), "utf8") + 64;
+					if (providerStateBytes + entryBytes > REDUCER_BUDGET_BYTES) return false;
+					providerStateBytes += entryBytes;
+					providerState.set(priorKey, { order: index.ordinal, entry: cloneSessionEntry(priorEntry) });
+				}
 			}
 			pendingLegacyStaging = legacyStagedDefaultPendingParent(entry);
 			if (!boundaryReached) {
@@ -20967,6 +21047,31 @@ export class SessionManager {
 			}
 		}
 		const providerKey = providerStateEntryKey(entry);
+		let rekeyedPriorKey: string | undefined;
+		if (providerKey && entry.type === "configured_model_chain") {
+			const existing = baseProviderEntries.find(candidate => providerStateEntryKey(candidate) === providerKey);
+			if (existing) {
+				const priorEntry = providerStatePreviousChainClone(existing);
+				const priorKey = priorEntry ? providerStateEntryKey(priorEntry) : undefined;
+				if (!priorEntry || !priorKey || !baseProviderOrder.includes(providerKey)) return false;
+				const entriesByKey = new Map<string, SessionEntry>();
+				for (const candidate of baseProviderEntries) {
+					const key = providerStateEntryKey(candidate);
+					if (key && key !== providerKey && key !== priorKey) entriesByKey.set(key, candidate);
+				}
+				entriesByKey.set(priorKey, priorEntry);
+				baseProviderOrder = baseProviderOrder
+					.filter(key => key !== priorKey)
+					.map(key => (key === providerKey ? priorKey : key));
+				baseProviderEntries = baseProviderOrder
+					.map(key => entriesByKey.get(key))
+					.filter((candidate): candidate is SessionEntry => candidate !== undefined);
+				rekeyedPriorKey = priorKey;
+			} else if (baseProviderOrder.includes(providerKey)) {
+				// The prior chain is demoted outside the resident list; fall back rather than re-key it.
+				return false;
+			}
+		}
 		if (providerKey) {
 			const existed = baseProviderOrder.includes(providerKey);
 			if (!existed && baseProviderOrder.length >= 256) return false;
@@ -20980,6 +21085,10 @@ export class SessionManager {
 			if (providerBytes > REDUCER_BUDGET_BYTES) return false;
 			runtime.providerStateOrder = [...baseProviderOrder.filter(key => key !== providerKey), providerKey];
 			runtime.providerStateEntries = nextProviderEntries;
+			if (rekeyedPriorKey) {
+				runtime.metadataDelta?.byKey.delete(rekeyedPriorKey);
+				this.#syncMetadataDeltaDescriptorBytes();
+			}
 		}
 		if (entry.type === "model_change") {
 			runtime.reducer = applyReducerDelta(runtime.reducer, {

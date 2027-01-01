@@ -809,7 +809,7 @@ describe("SessionManager configured model chain persistence", () => {
 			const markerPath = await findSidecarCommit(root);
 			if (!markerPath) throw new Error("Expected a sidecar commit marker");
 			const marker = JSON.parse(await Bun.file(markerPath).text());
-			expect(marker.providerStateKeyVersion).toBe(3);
+			expect(marker.providerStateKeyVersion).toBe(4);
 			delete marker.providerStateKeyVersion;
 			const lastModelChange = [...marker.providerStateEntries]
 				.reverse()
@@ -841,7 +841,7 @@ describe("SessionManager configured model chain persistence", () => {
 			}
 
 			const rebuilt = JSON.parse(await Bun.file(markerPath).text());
-			expect(rebuilt.providerStateKeyVersion).toBe(3);
+			expect(rebuilt.providerStateKeyVersion).toBe(4);
 			expect(
 				rebuilt.providerStateEntries.filter((entry: { type?: string }) => entry.type === "model_change"),
 			).toHaveLength(2);
@@ -926,6 +926,97 @@ describe("SessionManager configured model chain persistence", () => {
 			try {
 				expect(eager.buildSessionContext().sessionModelProfileState?.roleOverrides.modelRoles.image).toBe(
 					imageSelector,
+				);
+				expect(eager.buildSessionContext()).toEqual(coldContext);
+			} finally {
+				await eager.close();
+			}
+		},
+		60_000,
+	);
+
+	itPosix(
+		"preserves the prior staged profile state across bounded reduction of repeated legacy role cycles",
+		async () => {
+			const root = makeTempDir();
+			const cwd = path.join(root, "project");
+			const agentDir = path.join(root, "agent");
+			await fsPromises.mkdir(cwd, { recursive: true });
+			const storage = new FileSessionStorage();
+			const destination = SessionManager.managedDestination(cwd, agentDir, storage);
+			const imageSelectorA = "anthropic/claude-opus-5-6";
+			const imageSelectorB = "openai/gpt-4o";
+			const baseState = {
+				version: 1 as const,
+				preset: "session-a",
+				sessionScoped: true,
+				presetRoles: { defaultSelector: "anthropic/claude-sonnet-4-5", modelRoles: {}, agentModelOverrides: {} },
+				roleOverrides: { modelRoles: {}, agentModelOverrides: {} },
+			};
+			const stateA = {
+				...baseState,
+				roleOverrides: { modelRoles: { image: imageSelectorA }, agentModelOverrides: {} },
+			};
+			const stateB = {
+				...baseState,
+				roleOverrides: { modelRoles: { image: imageSelectorB }, agentModelOverrides: {} },
+			};
+
+			const initial = SessionManager.create(cwd, destination, storage);
+			let sessionFile = "";
+			try {
+				initial.appendMessage({ role: "user", content: "before role cycles", timestamp: Date.now() });
+				initial.appendSessionModelProfileState(stateA);
+				await initial.ensureOnDisk();
+				await initial.flush();
+				const appendLegacyCycle = (selector: string, state: typeof stateA): void => {
+					initial.appendConfiguredModelChain({
+						role: "default",
+						entries: [selector],
+						origin: "profile-activation",
+						identity: "session-a",
+						explicitHead: true,
+						cleared: false,
+						sessionModelProfileState: state,
+					});
+					initial.appendThinkingLevelChange("off");
+					initial.appendModelChange(selector, "default");
+					initial.appendModelChange(selector, "image");
+				};
+				// Persisted custom state A, followed by completed predecessor-format cycles
+				// A -> B -> A. Bounded reduction keeps only the final chain unless the
+				// predecessor profile state is preserved, so the final A would otherwise
+				// be compared with the stale original A and retired as unchanged.
+				appendLegacyCycle(imageSelectorB, stateB);
+				appendLegacyCycle(imageSelectorA, stateA);
+				const keptId = initial.appendMessage({
+					role: "user",
+					content: "kept after role cycles",
+					timestamp: Date.now(),
+				});
+				initial.appendMessage({ role: "user", content: "kept tail", timestamp: Date.now() });
+				initial.appendCompaction("summary", undefined, keptId, 10_000);
+				initial.setSessionMemoryMode("enabled");
+				sessionFile = initial.getSessionFile() ?? "";
+				expect(sessionFile).not.toBe("");
+			} finally {
+				await initial.close();
+			}
+
+			const cold = await SessionManager.open(sessionFile, destination, storage, "copy-retain", "enabled");
+			let coldContext: SessionContext;
+			try {
+				expect(cold.getSessionMemoryStats().coldRetirementActive).toBe(true);
+				coldContext = cold.buildSessionContext();
+				expect(coldContext.sessionModelProfileState?.roleOverrides.modelRoles.image).toBe(imageSelectorA);
+			} finally {
+				await cold.close();
+			}
+
+			const eager = await SessionManager.open(sessionFile, destination, storage, "copy-retain", "off");
+			try {
+				expect(eager.buildSessionContext().sessionModelProfileState?.roleOverrides.modelRoles.image).toBe(
+					imageSelectorA,
 				);
 				expect(eager.buildSessionContext()).toEqual(coldContext);
 			} finally {
