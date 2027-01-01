@@ -295,10 +295,17 @@ describe("AgentSession canonical completion", () => {
 		const { agent, manager, session } = await setup({ spill: true, onAuthRemoval: () => removed.push("removed") });
 		const spillGate = Promise.withResolvers<void>();
 		const spillEntered = Promise.withResolvers<void>();
-		vi.spyOn(manager, "captureArtifactPublication").mockImplementation(() => async () => {
-			spillEntered.resolve();
-			await spillGate.promise;
-			return "artifact-1";
+		const capturePublication = manager.captureArtifactPublication.bind(manager);
+		vi.spyOn(manager, "captureArtifactPublication").mockImplementation(() => {
+			const publish = capturePublication();
+			const gated = (async (content, toolType) => {
+				spillEntered.resolve();
+				await spillGate.promise;
+				return publish(content, toolType);
+			}) as typeof publish;
+			gated.awaitMoveSettlement = publish.awaitMoveSettlement;
+			gated.withPublication = publish.withPublication;
+			return gated;
 		});
 		const toolResult: ToolResultMessage = {
 			role: "toolResult",
@@ -475,10 +482,17 @@ describe("AgentSession canonical completion", () => {
 		const { agent, manager, session } = await setup({ spill: true, streamFn: mock.stream, tools: [tool] });
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		vi.spyOn(manager, "captureArtifactPublication").mockImplementation(() => async () => {
-			entered.resolve();
-			await release.promise;
-			return "artifact-1";
+		const capturePublication = manager.captureArtifactPublication.bind(manager);
+		vi.spyOn(manager, "captureArtifactPublication").mockImplementation(() => {
+			const publish = capturePublication();
+			const gated = (async (content, toolType) => {
+				entered.resolve();
+				await release.promise;
+				return publish(content, toolType);
+			}) as typeof publish;
+			gated.awaitMoveSettlement = publish.awaitMoveSettlement;
+			gated.withPublication = publish.withPublication;
+			return gated;
 		});
 		let injected = false;
 		agent.subscribe(event => {

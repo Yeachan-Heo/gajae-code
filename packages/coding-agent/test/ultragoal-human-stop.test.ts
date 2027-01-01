@@ -2433,14 +2433,17 @@ describe("human-authoritative Ultragoal stop", () => {
 		const sessionId = h.manager.getSessionId();
 		const spillEntered = Promise.withResolvers<void>();
 		const spillGate = Promise.withResolvers<void>();
-		const captureArtifactPublication = h.manager.captureArtifactPublication.bind(h.manager);
+		const capturePublication = h.manager.captureArtifactPublication.bind(h.manager);
 		vi.spyOn(h.manager, "captureArtifactPublication").mockImplementation(() => {
-			const publication = captureArtifactPublication();
-			return async (content: string, toolType: string) => {
+			const publish = capturePublication();
+			const gated = (async (content, toolType) => {
 				spillEntered.resolve();
 				await spillGate.promise;
-				return publication(content, toolType);
-			};
+				return publish(content, toolType);
+			}) as typeof publish;
+			gated.awaitMoveSettlement = publish.awaitMoveSettlement;
+			gated.withPublication = publish.withPublication;
+			return gated;
 		});
 		const toolResult: ToolResultMessage = {
 			role: "toolResult",
@@ -2460,6 +2463,14 @@ describe("human-authoritative Ultragoal stop", () => {
 			await h.stop();
 			expect(h.errors).toEqual([]);
 			expect(await stoppedHistoryFenceExists(cwd, sessionId)).toBe(true);
+			// The spill gate outlived the stop, so the waiting user message must still
+			// be pending admission rather than have slipped through a bounded timeout.
+			expect(
+				h.manager
+					.getBranch()
+					.filter(entry => entry.type === "message")
+					.map(entry => entry.message.role),
+			).not.toContain("user");
 		} finally {
 			spillGate.resolve();
 		}

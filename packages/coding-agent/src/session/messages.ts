@@ -560,14 +560,16 @@ function frameStoredLocalExecution(text: string): string {
 	return wrapUntrustedContent(text);
 }
 
+const MODEL_BOUNDARY_FRAMED_TOOLS = new Set(["debug", "bisect", "job", "task"]);
+
 /**
- * Frame debug and bisect tool text at the model boundary. Output capture, the
- * bisect receipt, and pre-admission spill already cut the excerpt; do not slice
- * this string again.
+ * Frame debug, bisect, job, and task tool text at the model boundary. Output
+ * capture, tool receipts, persisted pre-upgrade task/job summaries, and
+ * pre-admission spill already cut the excerpt; do not slice this string again.
  */
-function frameDebugToolResult(message: ToolResultMessage): (TextContent | ImageContent)[] {
+function frameModelBoundaryToolResult(message: ToolResultMessage): (TextContent | ImageContent)[] {
 	const content = getPrunedToolResultContent(message);
-	if (message.toolName !== "debug" && message.toolName !== "bisect") return content;
+	if (!MODEL_BOUNDARY_FRAMED_TOOLS.has(message.toolName)) return content;
 	return content.map(block => (block.type === "text" ? { ...block, text: wrapUntrustedContent(block.text) } : block));
 }
 
@@ -687,7 +689,7 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 						role: "toolResult",
 						toolCallId: toolResult.toolCallId,
 						toolName: toolResult.toolName,
-						content: frameDebugToolResult(toolResult),
+						content: frameModelBoundaryToolResult(toolResult),
 						isError: toolResult.isError,
 						attribution: toolResult.attribution ?? "agent",
 						timestamp: toolResult.timestamp,
