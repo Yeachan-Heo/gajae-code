@@ -7,6 +7,7 @@ import type { NativeExactUnlinkResult } from "@gajae-code/natives";
 import * as native from "@gajae-code/natives";
 import { captureManagedFileNoFollow } from "../../src/sdk/session-readonly/inspection";
 import { ManagedSessionScopeTestHooks } from "../../src/sdk/session-readonly/scope";
+import { ArtifactManager } from "../../src/session/artifacts";
 import {
 	ManagedSessionDescendantStore,
 	ManagedSessionStorageTestHooks,
@@ -2410,4 +2411,44 @@ describe("marker representation bounds", () => {
 			ManagedSessionScopeTestHooks.platform = previousPlatform;
 		}
 	});
+});
+
+describe("artifact save and lookup together", () => {
+	for (const siblingCount of [8, 50_001]) {
+		it(`warm save and ID reads from two managers visit zero artifact-root entries with ${siblingCount} siblings`, async () => {
+			const scope = createScope(root);
+			for (let index = 0; index < siblingCount; index++) {
+				fs.closeSync(
+					fs.openSync(
+						path.join(scope, `inert-${index.toString().padStart(6, "0")}`),
+						fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY,
+						0o600,
+					),
+				);
+			}
+			const store = openStore(root, scope);
+			try {
+				const first = new ArtifactManager(store);
+				const second = new ArtifactManager(store);
+				await first.save("warm seed", "task");
+				await second.save("warm second seed", "task");
+				await yieldRealIo(50);
+				const counter = installRootEntryCounter(scope);
+				try {
+					counter.reset();
+					const savedId = await first.save("saved body", "task");
+					expect(counter.entries).toBe(0);
+					expect(await first.readRange(savedId)).toBe("saved body");
+					expect(counter.entries).toBe(0);
+					expect(await second.readRange(savedId)).toBe("saved body");
+					expect(counter.entries).toBe(0);
+				} finally {
+					counter.restore();
+				}
+			} finally {
+				store.close();
+				fs.rmSync(scope, { recursive: true, force: true });
+			}
+		}, 120_000);
+	}
 });
