@@ -630,6 +630,66 @@ export async function recordUltragoalNudgeIfBudgetRemaining(input: {
 export const HUMAN_BLOCKED_ASK_RESERVED_EVENT = "human_blocked_ask_reserved";
 export const HUMAN_BLOCKED_ASK_RELEASED_EVENT = "human_blocked_ask_released";
 export const HUMAN_BLOCKED_ASK_ANSWERED_EVENT = "human_blocked_ask_answered";
+export const ULTRAGOAL_GUARD_REFUSAL_EVENT = "guard_refusal";
+
+const GUARD_REFUSAL_TRANSPARENT_EVENTS = new Set([
+	"nudge",
+	"blocker_classified",
+	"steering_rejected",
+	"reconcile_failed",
+	CRITIC_VERDICT_EVENT,
+	CRITIC_GATE_HARD_STOP_EVENT,
+	CRITIC_GATE_OVERRIDE_EVENT,
+	HUMAN_BLOCKED_ASK_RESERVED_EVENT,
+	HUMAN_BLOCKED_ASK_RELEASED_EVENT,
+	HUMAN_BLOCKED_ASK_ANSWERED_EVENT,
+]);
+
+/**
+ * A guard refusal is runtime-owned evidence that a command has a workable
+ * alternative and is resolvable. It remains unresolved until a later durable
+ * progress event (checkpoint, steering, review-blocker record) exists.
+ */
+export function unresolvedUltragoalGuardRefusal(
+	ledger: readonly UltragoalLedgerEvent[],
+): UltragoalLedgerEvent | undefined {
+	for (let index = ledger.length - 1; index >= 0; index--) {
+		const event = ledger[index];
+		if (!event?.event || GUARD_REFUSAL_TRANSPARENT_EVENTS.has(event.event)) continue;
+		return event.event === ULTRAGOAL_GUARD_REFUSAL_EVENT ? event : undefined;
+	}
+	return undefined;
+}
+
+export async function recordUltragoalGuardRefusal(input: {
+	cwd: string;
+	sessionId?: string | null;
+	tool: string;
+	reason?: string;
+}): Promise<void> {
+	const sessionId = input.sessionId?.trim() || process.env.GJC_SESSION_ID?.trim();
+	if (!sessionId) return;
+	const plan = await readUltragoalPlan(input.cwd, sessionId);
+	if (!plan) return;
+	if (getUltragoalRunCompletionState(plan).incompleteGoals.length === 0) return;
+	const paths = getUltragoalPaths(input.cwd, sessionId);
+	await withWorkflowStateLock(
+		paths.ledgerPath,
+		async () => {
+			await appendLedger(
+				input.cwd,
+				{
+					event: ULTRAGOAL_GUARD_REFUSAL_EVENT,
+					tool: input.tool,
+					...(input.reason ? { reason: input.reason } : {}),
+					workableAlternative: true,
+				},
+				sessionId,
+			);
+		},
+		{ cwd: input.cwd },
+	);
+}
 
 interface HumanBlockedAskReceipt {
 	cwd: string;
@@ -5005,8 +5065,17 @@ export async function recordUltragoalBlockerClassification(input: {
 	// latest classification under this lock.
 	return withWorkflowStateLock(
 		getUltragoalPaths(input.cwd, resolvedSessionId).ledgerPath,
-		() =>
-			appendLedger(
+		async () => {
+			if (input.classification === "human_blocked") {
+				const ledger = await readUltragoalLedger(input.cwd, resolvedSessionId);
+				const refusal = unresolvedUltragoalGuardRefusal(ledger);
+				if (refusal) {
+					throw new Error(
+						`Guard refusal (${String(refusal.reason ?? "guarded mutation")}) has a workable alternative and is resolvable; it does not justify human_blocked. Resolve it with the alternative named in the refusal before classifying any blocker.`,
+					);
+				}
+			}
+			return await appendLedger(
 				input.cwd,
 				{
 					event: "blocker_classified",
@@ -5015,7 +5084,8 @@ export async function recordUltragoalBlockerClassification(input: {
 					evidence,
 				},
 				resolvedSessionId,
-			),
+			);
+		},
 		{ cwd: input.cwd },
 	);
 }
@@ -5643,7 +5713,7 @@ function renderUltragoalHelp(args: readonly string[]): string | null {
 			"  $ gjc ultragoal classify-blocker --classification <human_blocked|resolvable> --evidence <text> [FLAGS]",
 			"",
 			"FLAGS",
-			"      --classification=<value>     Required. human_blocked must be the latest blocker_classified event; pause also requires a later bound clean pause terminal critic OKAY verdict; resolvable never authorizes pause",
+			"      --classification=<value>     Required. human_blocked must be the latest blocker_classified event; pause also requires a later bound clean pause terminal critic OKAY verdict; resolvable never authorizes pause. A GJC guard refusal with a workable alternative is resolvable, not human_blocked",
 			"      --evidence=<value>           Required. Specific blocker evidence; must name the human-only dependency for human_blocked",
 			"      --goal-id=<value>            Optional durable .gjc/ultragoal goal id, e.g. G001",
 			"      --json                       Output a machine-readable receipt",

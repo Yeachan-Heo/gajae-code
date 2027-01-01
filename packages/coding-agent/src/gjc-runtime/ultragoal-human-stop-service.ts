@@ -12,6 +12,8 @@ import {
 	inlineGoalCancellationPath,
 	isUltragoalRunHeld,
 	listPendingInlineGoalCancellations,
+	markHumanCancellationMarkerPublished,
+	markStoppedHistoryMarkerPublished,
 	publicationGenerationPath,
 	readAuthenticatedStopGenerations,
 	readHumanCancellationGoalId,
@@ -78,11 +80,15 @@ async function writeStoppedHistoryFence(cwd: string, sessionId: string, stopGene
 		async () => {
 			const current = await readAuthenticatedStopGenerations(cwd, sessionId);
 			const stopGenerations = [...current.generations, stopGeneration].sort();
-			await writeJsonAtomic(path, await createStoppedHistoryMarker(cwd, sessionId, "stopped", stopGenerations), {
+			const marker = await createStoppedHistoryMarker(cwd, sessionId, "stopped", stopGenerations);
+			await writeJsonAtomic(path, marker, {
 				cwd,
 				durable: true,
 				lockHeld: true,
 			});
+			if (!(await markStoppedHistoryMarkerPublished(cwd, sessionId, marker))) {
+				logger.warn("Failed to mark stopped-history recovery receipt published", { path });
+			}
 		},
 		{ cwd },
 	);
@@ -105,11 +111,11 @@ export async function clearStoppedHistoryFence(cwd: string, sessionId: string): 
 			// Supersede only the stop generations recorded by the stopped marker
 			// being cleared. A newer stop that committed before rewriting its
 			// stopped marker keeps its own generation outside this list.
-			await writeJsonAtomic(
-				path,
-				await createStoppedHistoryMarker(cwd, sessionId, "resumed", stopped.stopGenerations ?? []),
-				{ cwd, durable: true, lockHeld: true },
-			);
+			const marker = await createStoppedHistoryMarker(cwd, sessionId, "resumed", stopped.stopGenerations ?? []);
+			await writeJsonAtomic(path, marker, { cwd, durable: true, lockHeld: true });
+			if (!(await markStoppedHistoryMarkerPublished(cwd, sessionId, marker))) {
+				logger.warn("Failed to mark stopped-history recovery receipt published", { path });
+			}
 		},
 		{ cwd },
 	);
@@ -305,10 +311,14 @@ export async function cancelUltragoalRun(
 			await withWorkflowStateLock(
 				fenceLockPath,
 				async () => {
-					await writeJsonAtomic(holdPath, await createHumanCancellationMarker(cwd, sessionId, goalId, eventId), {
+					const marker = await createHumanCancellationMarker(cwd, sessionId, goalId, eventId);
+					await writeJsonAtomic(holdPath, marker, {
 						cwd,
 						durable: true,
 					});
+					if (!(await markHumanCancellationMarkerPublished(cwd, sessionId, marker))) {
+						logger.warn("Failed to mark host stop recovery receipt published", { path: holdPath });
+					}
 				},
 				{ cwd },
 			);

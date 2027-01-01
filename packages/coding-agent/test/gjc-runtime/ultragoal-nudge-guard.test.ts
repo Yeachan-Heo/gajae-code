@@ -23,6 +23,7 @@ import {
 	recordUltragoalCriticVerdict,
 	recordUltragoalNudgeIfBudgetRemaining,
 	resolveUltragoalNudgeBudget,
+	runNativeUltragoalCommand,
 	selectUltragoalNudgeTarget,
 	type UltragoalNudgeSurface,
 	type UltragoalNudgeTarget,
@@ -33,6 +34,7 @@ import {
 	ultragoalSuccessionFencePath,
 } from "@gajae-code/coding-agent/gjc-runtime/ultragoal-succession";
 import { GoalTool } from "@gajae-code/coding-agent/goals/tools/goal-tool";
+import { assertWorkflowMutationAllowed } from "@gajae-code/coding-agent/skill-state/workflow-mutation-guard";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
 import { assertUltragoalAskAllowed } from "@gajae-code/coding-agent/tools/ultragoal-ask-guard";
 import { YAML } from "bun";
@@ -338,6 +340,76 @@ describe("ultragoal nudge guard", () => {
 			classificationEventId: classification.eventId,
 		});
 		// The exhausted budget now falls back to the bound clean human-blocked allowance.
+		await expect(assertUltragoalPauseAllowed(cwd)).resolves.toBeUndefined();
+	});
+
+	// ADDED 08:15Z chain: guard refusal -> nudge budget -> human_blocked classification -> critic verdict.
+	it("a guard refusal with a workable alternative does not justify human_blocked, a pause, or a critic OKAY", async () => {
+		const cwd = await tempDir();
+		process.env.GJC_SESSION_ID = TEST_SESSION_ID;
+		await setProjectBudget(cwd, 2);
+		await createUltragoalPlan({ cwd, brief: SINGLE_BRIEF });
+
+		// A normal test run is allowed in the first place.
+		await expect(
+			assertWorkflowMutationAllowed({
+				cwd,
+				sessionId: TEST_SESSION_ID,
+				tool: { name: "bash" } as never,
+				args: { command: "bun test packages/coding-agent/test/example.test.ts" },
+			}),
+		).resolves.toBeUndefined();
+
+		// A direct runtime-state write is refused with a resolvable reason and recorded structurally.
+		await expect(
+			assertWorkflowMutationAllowed({
+				cwd,
+				sessionId: TEST_SESSION_ID,
+				tool: { name: "bash" } as never,
+				args: { command: "printf x > .gjc/state/test.json" },
+			}),
+		).rejects.toThrow(/workable alternative is resolvable/);
+
+		// Pause attempts spend the full nudge budget and then remain blocked by the guard refusal.
+		await expect(assertUltragoalPauseAllowed(cwd)).rejects.toThrow(/try-harder nudge \(1\/2\)/);
+		await expect(assertUltragoalPauseAllowed(cwd)).rejects.toThrow(/try-harder nudge \(2\/2\)/);
+		await expect(assertUltragoalPauseAllowed(cwd)).rejects.toThrow(/guard refusal.*workable alternative/i);
+
+		// The guard refusal cannot be classified as human_blocked or bound into a pause critic verdict.
+		await expect(
+			recordUltragoalBlockerClassification({
+				cwd,
+				classification: "human_blocked",
+				evidence: "The guard refused the test run",
+			}),
+		).rejects.toThrow(/does not justify human_blocked/);
+
+		// Durable progress clears the guard refusal; a genuine human-only blocker keeps the audited exit.
+		const steered = await runNativeUltragoalCommand(
+			[
+				"steer",
+				"--kind",
+				"annotate_ledger",
+				"--evidence",
+				"worked around the refusal",
+				"--rationale",
+				"record progress",
+			],
+			cwd,
+		);
+		expect(steered.status).toBe(0);
+		const classification = await recordUltragoalBlockerClassification({
+			cwd,
+			classification: "human_blocked",
+			evidence: "User must supply production credentials",
+		});
+		await recordUltragoalCriticVerdict({
+			cwd,
+			terminus: "pause",
+			verdict: "OKAY",
+			evidence: "critic confirms the remaining blocker requires human action",
+			classificationEventId: classification.eventId,
+		});
 		await expect(assertUltragoalPauseAllowed(cwd)).resolves.toBeUndefined();
 	});
 

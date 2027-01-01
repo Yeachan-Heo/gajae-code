@@ -1,3 +1,4 @@
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -14,6 +15,7 @@ import {
 import { resolveGjcSessionForRead } from "../gjc-runtime/session-resolution";
 import { ModeStateSchema } from "../gjc-runtime/state-schema";
 import { workflowEnvelopeChecksumStatus } from "../gjc-runtime/state-writer";
+import { recordUltragoalGuardRefusal } from "../gjc-runtime/ultragoal-runtime";
 import { getSkillManifest } from "../gjc-runtime/workflow-manifest";
 import { LocalProtocolHandler, resolveLocalUrlToPath } from "../internal-urls/local-protocol";
 import { isGithubReadOnlyArgs } from "../tools/github-side-effect";
@@ -37,6 +39,8 @@ export const ULTRAGOAL_GOAL_PLANNING_MUTATION_BLOCK_MESSAGE =
 	"Ultragoal goal-planning phase boundary: finish goal planning and record goals through `gjc ultragoal` before editing code. Product-code mutation tools and patch execution are blocked until goal planning completes and execution begins.";
 export const AUTORESEARCH_MUTATION_BLOCK_MESSAGE =
 	"Autoresearch research-only boundary: this workflow produces findings, evidence, and a verdict — never product code. Product-code mutation tools and patch execution are blocked everywhere, on every branch. Write the root `autoresearch.sh` only with direct file tools; mission state stays writable through the sanctioned `gjc autoresearch` CLI. Run experiments through the `python` tool, or finish the mission and hand off to an approved implementation workflow.";
+export const GUARD_REFUSAL_RESOLVABLE_NOTE =
+	"A guard refusal with a workable alternative is resolvable, not a human-only blocker: it does not justify `human_blocked`, a pause, an `ask`, or completing without verification. Use the named workable alternative instead.";
 
 /** Resolve the phase-boundary block message for the active planning skill. */
 function planningPhaseBlockMessage(skill: CanonicalGjcWorkflowSkill): string {
@@ -373,7 +377,9 @@ interface ExtractedTargets {
 	 */
 	nestedCommands?: string[];
 	/** File-backed interpreter script operands; resolved asynchronously by the guard. */
-	fileBackedInterpreters?: string[];
+	fileBackedInterpreters?: FileBackedInterpreterFact[];
+	/** Path-like source references to `.gjc` (including dynamic assignments) for undetermined mutations. */
+	pathReferences?: string[];
 }
 
 export interface WorkflowMutationDecision {
@@ -388,6 +394,13 @@ export interface WorkflowGuardContext {
 	sessionId: string | null;
 	activeState: Awaited<ReturnType<typeof readVisibleSkillActiveState>>;
 	modeStates: ReadonlyMap<string, ModeState | null>;
+}
+
+type FileBackedInterpreterLanguage = "py" | "js" | "shell" | "unknown";
+
+interface FileBackedInterpreterFact {
+	operand: string;
+	language: FileBackedInterpreterLanguage;
 }
 
 interface ModeState {
@@ -792,9 +805,41 @@ function addNestedCommand(targets: ExtractedTargets, command: string): void {
 	if (!targets.nestedCommands.includes(command)) targets.nestedCommands.push(command);
 }
 
-function addFileBackedInterpreter(targets: ExtractedTargets, operand: string): void {
+function addFileBackedInterpreter(
+	targets: ExtractedTargets,
+	operand: string,
+	language: FileBackedInterpreterLanguage,
+): void {
 	if (!targets.fileBackedInterpreters) targets.fileBackedInterpreters = [];
-	if (!targets.fileBackedInterpreters.includes(operand)) targets.fileBackedInterpreters.push(operand);
+	if (!targets.fileBackedInterpreters.some(entry => entry.operand === operand && entry.language === language)) {
+		targets.fileBackedInterpreters.push({ operand, language });
+	}
+}
+
+function addPathReference(targets: ExtractedTargets, reference: string): void {
+	if (!targets.pathReferences) targets.pathReferences = [];
+	if (!targets.pathReferences.includes(reference)) targets.pathReferences.push(reference);
+}
+
+/**
+ * Collect path-like references to a `.gjc` component from source text. The
+ * source may be a shell command or inline interpreter code; this is a fact for
+ * the policy, which resolves each reference against the working directory.
+ */
+function collectGjcPathReferences(source: string, targets: ExtractedTargets): void {
+	if (!source.includes(".gjc")) return;
+	const referencePattern = /(?:^|[^A-Za-z0-9_.-])\.gjc(?=$|[^A-Za-z0-9_.-])/g;
+	const isReferenceChar = (value: string | undefined): boolean =>
+		value !== undefined && /[A-Za-z0-9_.\-/$~{}]/.test(value);
+	for (const match of source.matchAll(referencePattern)) {
+		const at = (match.index ?? 0) + match[0].lastIndexOf(".gjc");
+		let start = at;
+		while (start > 0 && isReferenceChar(source[start - 1])) start -= 1;
+		let end = at + ".gjc".length;
+		while (end < source.length && isReferenceChar(source[end])) end += 1;
+		const reference = source.slice(start, end).trim();
+		if (reference) addPathReference(targets, reference);
+	}
 }
 
 function mergeExtractedTargets(targets: ExtractedTargets, nested: ExtractedTargets): void {
@@ -805,7 +850,10 @@ function mergeExtractedTargets(targets: ExtractedTargets, nested: ExtractedTarge
 	for (const recursivePath of nested.recursivePaths ?? []) addRecursivePath(targets, recursivePath);
 	for (const aliasSource of nested.aliasSources ?? []) addAliasSource(targets, aliasSource);
 	for (const nestedCommand of nested.nestedCommands ?? []) addNestedCommand(targets, nestedCommand);
-	for (const operand of nested.fileBackedInterpreters ?? []) addFileBackedInterpreter(targets, operand);
+	for (const operand of nested.fileBackedInterpreters ?? []) {
+		addFileBackedInterpreter(targets, operand.operand, operand.language);
+	}
+	for (const reference of nested.pathReferences ?? []) addPathReference(targets, reference);
 }
 
 function extractFindMutationTargets(
@@ -3186,16 +3234,24 @@ function collectInterpreterOneLinerWrites(
 		if (binary === "bun") {
 			if (BUN_NON_SCRIPT_SUBCOMMANDS.has(first)) continue;
 			const operand = first === "run" || first === "exec" ? positionals[1] : positionals[0];
-			if (operand) addFileBackedInterpreter(targets, operand);
+			if (operand) addFileBackedInterpreter(targets, operand, "js");
 			continue;
 		}
 		if (binary === "deno") {
 			if (DENO_NON_SCRIPT_SUBCOMMANDS.has(first)) continue;
 			const operand = first === "run" ? positionals[1] : positionals[0];
-			if (operand) addFileBackedInterpreter(targets, operand);
+			if (operand) addFileBackedInterpreter(targets, operand, "js");
 			continue;
 		}
-		for (const operand of positionals) addFileBackedInterpreter(targets, operand);
+		const language: FileBackedInterpreterLanguage = /^(?:python|pypy)/.test(binary)
+			? "py"
+			: /^(?:node|nodejs)$/.test(binary)
+				? "js"
+				: /^(?:bash|ash|sh|zsh|dash|ksh|fish)$/.test(binary)
+					? "shell"
+					: "unknown";
+		const scriptOperand = positionals[0];
+		if (scriptOperand) addFileBackedInterpreter(targets, scriptOperand, language);
 	}
 }
 
@@ -4664,7 +4720,6 @@ async function collectPatchApplicationWrites(
 			.filter(Boolean);
 		let index = 0;
 		let subcommand: string | undefined;
-		let worktreeOverride = false;
 		let worktreeOverrideUnknown = false;
 		let effectiveCwd = cwd;
 		while (index < words.length) {
@@ -4674,7 +4729,6 @@ async function collectPatchApplicationWrites(
 				continue;
 			}
 			if (word === "-C" || (word.startsWith("-C") && word.length > 2)) {
-				worktreeOverride = true;
 				const target = word === "-C" ? words[index + 1] : word.slice(2);
 				if (!target || hasUnresolvedShellExpansion(target)) {
 					worktreeOverrideUnknown = true;
@@ -4694,7 +4748,6 @@ async function collectPatchApplicationWrites(
 				word === "--config-env"
 			) {
 				if (GIT_WORKTREE_OVERRIDE_OPTIONS.has(word)) {
-					worktreeOverride = true;
 					worktreeOverrideUnknown = true;
 				}
 				index += 2;
@@ -4895,9 +4948,9 @@ async function collectPatchApplicationWrites(
 		}
 		if (subcommand === "clean" && dryRun) continue;
 		targets.explicitMutation = true;
-		// A worktree override or a subcommand whose pathspecs we cannot model
-		// fails closed: the real target can no longer be established.
-		if (worktreeOverride || subcommand !== "clean") {
+		// A worktree override we cannot resolve or a subcommand whose pathspecs we
+		// cannot model fails closed: the real target can no longer be established.
+		if (worktreeOverrideUnknown || subcommand !== "clean") {
 			targets.unknown = true;
 			continue;
 		}
@@ -4920,9 +4973,11 @@ async function collectPatchApplicationWrites(
 				targets.unknown = true;
 				continue;
 			}
-			addPath(targets, rawPath);
+			const resolvedPath =
+				effectiveCwd === cwd ? rawPath : path.relative(cwd, path.resolve(effectiveCwd, rawPath)) || ".";
+			addPath(targets, resolvedPath);
 			// `git clean` removes entries recursively beneath each pathspec.
-			addRecursivePath(targets, rawPath);
+			addRecursivePath(targets, resolvedPath);
 		}
 	}
 }
@@ -5016,6 +5071,7 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 		targets.unknown = true;
 		return targets;
 	}
+	collectGjcPathReferences(command, targets);
 	if (depth > 0) addNestedCommand(targets, command);
 	const heredoc = maskHeredocBodies(command);
 	const scanned = maskQuotedSpans(heredoc.masked);
@@ -5731,6 +5787,7 @@ function extractCodeToolTargets(toolName: string, args: unknown): ExtractedTarge
 	if (toolName === "python") {
 		if ((safeString(record.action) || "execute") === "clear") return targets;
 		if (typeof record.code !== "string" || record.code.trim() === "") return targets;
+		collectGjcPathReferences(record.code, targets);
 		scanInterpreterWrites(record.code, "py", targets);
 		collectPythonSystemWrites(record.code, targets, 0, false);
 		return targets;
@@ -5748,9 +5805,11 @@ function extractCodeToolTargets(toolName: string, args: unknown): ExtractedTarge
 			continue;
 		}
 		if (cellRecord.language === "py") {
+			collectGjcPathReferences(cellRecord.code, targets);
 			scanInterpreterWrites(cellRecord.code, "py", targets);
 			collectPythonSystemWrites(cellRecord.code, targets, 0, false);
 		} else if (cellRecord.language === "js") {
+			collectGjcPathReferences(cellRecord.code, targets);
 			scanInterpreterWrites(cellRecord.code, "js", targets);
 			if (interpreterCodeContainsWriteApi(cellRecord.code, "js")) {
 				targets.unknown = true;
@@ -5924,21 +5983,53 @@ async function recursivePathCanReachBlockedGjc(cwd: string, rawPath: string): Pr
 	return isPathWithin(realRoot, realGjcRoot);
 }
 
-async function hasBlockedGjcAliasSource(cwd: string, targets: ExtractedTargets): Promise<boolean> {
-	for (const rawPath of targets.aliasSources ?? []) {
-		if (await isBlockedGjcPath(cwd, rawPath)) return true;
+async function blockedGjcTargetPaths(
+	cwd: string,
+	targets: ExtractedTargets,
+	options: { skipPlanningAllowlist?: boolean; sessionId?: string | null } = {},
+): Promise<string[]> {
+	const blocked: string[] = [];
+	for (const rawPath of targets.paths) {
+		if (options.skipPlanningAllowlist && isAllowlistedPath(cwd, rawPath, options.sessionId)) continue;
+		if (await isBlockedGjcPath(cwd, rawPath)) blocked.push(rawPath);
 	}
-	return false;
+	for (const rawPath of targets.recursivePaths ?? []) {
+		if (options.skipPlanningAllowlist && isAllowlistedPath(cwd, rawPath, options.sessionId)) continue;
+		if (await recursivePathCanReachBlockedGjc(cwd, rawPath)) blocked.push(rawPath);
+	}
+	for (const rawPath of targets.aliasSources ?? []) {
+		if (await isBlockedGjcPath(cwd, rawPath)) blocked.push(rawPath);
+	}
+	return blocked;
 }
 
 async function hasBlockedGjcTarget(cwd: string, targets: ExtractedTargets): Promise<boolean> {
-	for (const rawPath of targets.paths) {
-		if (await isBlockedGjcPath(cwd, rawPath)) return true;
+	return (await blockedGjcTargetPaths(cwd, targets)).length > 0;
+}
+
+/** Strip a known/unknown shell variable prefix so a `.gjc` reference can be resolved. */
+function normalizeGjcReferencePath(reference: string): string | undefined {
+	let value = reference.trim().replace(/\\/g, "/");
+	if (!value) return undefined;
+	if (value.startsWith("./")) value = value.slice(2);
+	if (value.startsWith("$PWD/")) value = value.slice(5);
+	else if (/^\$\{PWD\}\//.test(value)) value = value.replace(/^\$\{PWD\}\//, "");
+	else if (/^\$\{?[A-Za-z_]\w*\}?\//.test(value)) {
+		value = value.slice(value.indexOf("/") + 1);
+		if (!value) return undefined;
 	}
-	for (const rawPath of targets.recursivePaths ?? []) {
-		if (await recursivePathCanReachBlockedGjc(cwd, rawPath)) return true;
+	if (value.startsWith("~")) return undefined;
+	return value;
+}
+
+async function blockedGjcReferences(cwd: string, references: readonly string[]): Promise<string[]> {
+	const blocked: string[] = [];
+	for (const reference of references) {
+		const normalized = normalizeGjcReferencePath(reference);
+		if (!normalized) continue;
+		if (await isBlockedGjcPath(cwd, normalized)) blocked.push(normalized);
 	}
-	return hasBlockedGjcAliasSource(cwd, targets);
+	return blocked;
 }
 
 function allTargetsAllowlisted(cwd: string, targets: ExtractedTargets, sessionId?: string | null): boolean {
@@ -5949,27 +6040,89 @@ function allTargetsAllowlisted(cwd: string, targets: ExtractedTargets, sessionId
 	);
 }
 
-function hasActiveWorkflowMode(context: WorkflowGuardContext): boolean {
-	if (listActiveSkills(context.activeState).length > 0) return true;
-	for (const state of context.modeStates.values()) {
-		if (state?.active === true) return true;
+const MAX_FILE_BACKED_INTERPRETER_SCRIPT_BYTES = 64 * 1024;
+
+/** Read a regular script file without executing it; any unreadable/too-large/odd file is inert. */
+async function readFileBackedScript(cwd: string, operand: string): Promise<string | undefined> {
+	if (shellWordHasExpansion(operand) || hasUnquotedGlobCharacters(operand)) return undefined;
+	const cleaned = cleanShellWord(operand);
+	if (!cleaned || cleaned === "-") return undefined;
+	const { absolutePath, unknown } = resolveRawPath(cwd, cleaned);
+	if (unknown || !absolutePath) return undefined;
+	let before: fsSync.Stats;
+	try {
+		before = await fs.lstat(absolutePath);
+	} catch {
+		return undefined;
 	}
-	return false;
+	if (!before.isFile() || before.size > MAX_FILE_BACKED_INTERPRETER_SCRIPT_BYTES) return undefined;
+	let handle: fs.FileHandle | undefined;
+	try {
+		handle = await fs.open(absolutePath, fsSync.constants.O_RDONLY | (fsSync.constants.O_NOFOLLOW ?? 0));
+		const stat = await handle.stat();
+		if (
+			!stat.isFile() ||
+			stat.size > MAX_FILE_BACKED_INTERPRETER_SCRIPT_BYTES ||
+			stat.dev !== before.dev ||
+			stat.ino !== before.ino
+		) {
+			return undefined;
+		}
+		const buffer = await handle.readFile();
+		if (buffer.byteLength > MAX_FILE_BACKED_INTERPRETER_SCRIPT_BYTES) return undefined;
+		return buffer.toString("utf8");
+	} catch {
+		return undefined;
+	} finally {
+		await handle?.close().catch(() => undefined);
+	}
 }
 
-async function hasOpaqueFileBackedInterpreter(cwd: string, operands: readonly string[]): Promise<boolean> {
-	for (const operand of operands) {
-		if (shellWordHasExpansion(operand) || hasUnquotedGlobCharacters(operand)) return true;
-		const cleaned = cleanShellWord(operand);
-		if (!cleaned || cleaned === "-") return true;
-		try {
-			if ((await fs.stat(path.resolve(cwd, cleaned))).isFile()) return true;
-		} catch (error) {
-			const code = (error as NodeJS.ErrnoException).code;
-			if (code !== "ENOENT" && code !== "ENOTDIR") return true;
+/**
+ * Apply the existing literal-write scanner for one script language. Dynamic
+ * script destinations are deliberately discarded: only literal write targets
+ * enter the outer mutation facts.
+ */
+function scanFileBackedScriptTargets(script: string, language: "py" | "js" | "shell"): ExtractedTargets {
+	const scanned: ExtractedTargets = { paths: [], unknown: false };
+	if (language === "shell") {
+		const nested = extractBashTargets({ command: script });
+		scanned.paths = nested.paths;
+		scanned.recursivePaths = nested.recursivePaths;
+		scanned.aliasSources = nested.aliasSources;
+		return scanned;
+	}
+	scanInterpreterWrites(script, language, scanned);
+	return {
+		paths: scanned.paths,
+		unknown: false,
+		...(scanned.aliasSources ? { aliasSources: scanned.aliasSources } : {}),
+	};
+}
+
+async function collectFileBackedInterpreterScriptTargets(
+	cwd: string,
+	facts: readonly FileBackedInterpreterFact[],
+): Promise<ExtractedTargets> {
+	const merged: ExtractedTargets = { paths: [], unknown: false };
+	for (const fact of facts) {
+		if (fact.language === "unknown") continue;
+		const script = await readFileBackedScript(cwd, fact.operand);
+		if (script === undefined) continue;
+		const scanned = scanFileBackedScriptTargets(script, fact.language);
+		const literalScriptPath = (rawPath: string): boolean =>
+			rawPath.trim().length > 0 && !hasUnresolvedShellExpansion(rawPath) && !hasUnquotedGlobCharacters(rawPath);
+		for (const nestedPath of scanned.paths) {
+			if (literalScriptPath(nestedPath)) addPath(merged, nestedPath);
+		}
+		for (const recursivePath of scanned.recursivePaths ?? []) {
+			if (literalScriptPath(recursivePath)) addRecursivePath(merged, recursivePath);
+		}
+		for (const aliasSource of scanned.aliasSources ?? []) {
+			if (literalScriptPath(aliasSource)) addAliasSource(merged, aliasSource);
 		}
 	}
-	return false;
+	return merged;
 }
 
 /** POSIX directories that are temp roots even when `TMPDIR` is unset or poisoned. */
@@ -6208,8 +6361,17 @@ export async function assertWorkflowMutationRawPathsAllowed(input: {
 	// A deferred ast_edit apply must not reach `.gjc/**` either.
 	if (await hasBlockedGjcTarget(input.cwd, targets)) {
 		const stateSkill = firstBlockedWorkflowStateSkill(input.cwd, targets);
-		const command = stateSkill ? sanctionedWorkflowStateCommand(stateSkill) : "gjc <workflow-command>";
-		throw new ToolError(`${WORKFLOW_STATE_MUTATION_BLOCK_MESSAGE}\nUse: ${command}`);
+		const command = stateSkill ? sanctionedWorkflowStateCommand(stateSkill) : undefined;
+		const nextStep = command
+			? `Use: ${command}`
+			: "Use the sanctioned `gjc` CLI for runtime workflow state, or choose a path outside `.gjc/**`.";
+		await recordBlockedWorkflowMutation({
+			cwd: input.cwd,
+			sessionId: input.sessionId,
+			tool: "workflow-raw-paths",
+			reason: stateSkill ? "workflow-state-target" : "gjc-target",
+		});
+		throw new ToolError(`${WORKFLOW_STATE_MUTATION_BLOCK_MESSAGE}\n${nextStep}\n${GUARD_REFUSAL_RESOLVABLE_NOTE}`);
 	}
 	if (input.forceOverride) return;
 	const guardContext =
@@ -6222,6 +6384,154 @@ export async function assertWorkflowMutationRawPathsAllowed(input: {
 	if (input.rawPaths.length === 0) throw new ToolError(message);
 	const blocked = await planningBlockedTargets(input.cwd, targets, guardContext.sessionId);
 	if (blocked.length > 0) throw new ToolError(message);
+}
+
+function isUndeterminedMutation(toolName: string, targets: ExtractedTargets): boolean {
+	if (targets.explicitMutation) return Boolean(targets.unknown || targets.unresolved);
+	return toolName !== "bash" && targets.unknown === true;
+}
+
+function protectedGjcDecision(input: {
+	cwd: string;
+	targets: ExtractedTargets;
+	blockedPaths: readonly string[];
+	planning: ActivePlanningSkill | null;
+}): WorkflowMutationDecision {
+	const stateSkill = firstBlockedWorkflowStateSkill(input.cwd, {
+		paths: [...input.targets.paths, ...input.blockedPaths],
+		unknown: false,
+	});
+	const command = stateSkill ? sanctionedWorkflowStateCommand(stateSkill) : undefined;
+	const nextStep = command
+		? `Use: ${command}`
+		: "Use the sanctioned `gjc` CLI for runtime workflow state, or choose a path outside `.gjc/**`.";
+	const sections = [WORKFLOW_STATE_MUTATION_BLOCK_MESSAGE, nextStep, GUARD_REFUSAL_RESOLVABLE_NOTE];
+	if (input.planning) sections.push(planningPhaseBlockMessage(input.planning.skill));
+	return {
+		blocked: true,
+		message: sections.join("\n"),
+		targets: input.blockedPaths.length > 0 ? [...input.blockedPaths] : input.targets.paths,
+		reason: stateSkill ? "workflow-state-target" : "gjc-target",
+		...(command ? { command } : {}),
+	};
+}
+
+interface WorkflowMutationPolicyInput {
+	cwd: string;
+	toolName: string;
+	targets: ExtractedTargets;
+	planning: ActivePlanningSkill | null;
+	guardContext: WorkflowGuardContext;
+	forceOverride?: boolean;
+	enforceWorkflowState?: boolean;
+}
+
+/** One policy function decides protected / undetermined / clear for every workflow phase. */
+async function decideWorkflowMutationPolicy(input: WorkflowMutationPolicyInput): Promise<WorkflowMutationDecision> {
+	const { cwd, toolName, targets, planning, guardContext } = input;
+	const enforceWorkflowState = input.enforceWorkflowState !== false;
+	const skipPlanningAllowlist = planning !== null && toolName === "bash";
+	const blockedPaths = enforceWorkflowState
+		? await blockedGjcTargetPaths(cwd, targets, {
+				skipPlanningAllowlist,
+				sessionId: guardContext.sessionId,
+			})
+		: [];
+	const undetermined = isUndeterminedMutation(toolName, targets);
+	const blockedReferences =
+		undetermined && enforceWorkflowState && targets.pathReferences?.length
+			? (await blockedGjcReferences(cwd, targets.pathReferences)).filter(
+					path => !(skipPlanningAllowlist && isAllowlistedPath(cwd, path, guardContext.sessionId)),
+				)
+			: [];
+	if (blockedPaths.length > 0 || blockedReferences.length > 0) {
+		// A `.gjc` reference in dynamic source is a protected-path attempt once the
+		// command itself names it, even when the concrete destination is unresolved.
+		const blocked = [...blockedPaths, ...blockedReferences];
+		return protectedGjcDecision({
+			cwd,
+			targets,
+			blockedPaths: blockedPaths.length > 0 ? blocked : blockedReferences,
+			planning,
+		});
+	}
+
+	if (undetermined) {
+		if (!planning || input.forceOverride) return { blocked: false, targets: targets.paths };
+		return {
+			blocked: true,
+			message: `${planningPhaseBlockMessage(planning.skill)}\nThe mutation destination could not be resolved statically (undetermined target). ${GUARD_REFUSAL_RESOLVABLE_NOTE}`,
+			targets: targets.paths,
+			reason: "unknown-target",
+		};
+	}
+
+	if (!planning) return { blocked: false, targets: targets.paths };
+	if (input.forceOverride) return { blocked: false, targets: targets.paths };
+
+	// Autoresearch is research-only: it never edits product code, on any branch.
+	// The only agent-writable surface is the mission's own research artifact —
+	// the `autoresearch.sh` harness at the workdir root (mission state under
+	// `.gjc/**` is runtime-owned and only the sanctioned CLI writes it). A branch
+	// name is not authorization: an `autoresearch/*` branch isolates keep/discard
+	// bookkeeping, it does not turn product edits into research.
+	//
+	// Shell and code-execution tools can run multiple operations before writing,
+	// so checking the harness once cannot protect the later write destination.
+	// Only direct file-mutation tools may use the harness exception.
+	// The allowance requires at least one named target: `every` is vacuously true
+	// for an empty list, so an opaque mutation that resolves to NO target (e.g.
+	// `python3 -c "open('src/product.ts','w').write('x')"`) would otherwise skip
+	// the fail-closed check below and be waved through on a research mission.
+	// Bash is a compound command list, not a write boundary: an earlier `ln` or
+	// `mv` can retarget the harness before a later redirection. Harness changes
+	// must use a single-target file tool so the final path is checked for symlinks
+	// immediately before that write operation.
+	if (
+		planning.skill === "autoresearch" &&
+		AUTORESEARCH_HARNESS_FILE_TOOL_NAMES.has(toolName) &&
+		targets.paths.length > 0 &&
+		!targets.unknown &&
+		targets.paths.every(p => isAutoresearchAuthorizedResearchPath(cwd, p)) &&
+		(await Promise.all(targets.paths.map(p => hasUnsharedFileTarget(cwd, p)))).every(Boolean)
+	) {
+		return { blocked: false, targets: targets.paths };
+	}
+
+	const message = planningPhaseBlockMessage(planning.skill);
+	// Neutral temp scratch (outside the project tree) stays writable so agents can
+	// stage artifacts and feed their path to the sanctioned `gjc ... --write` CLIs.
+	// Read-only / `gjc` bash extract no targets and fall through to allowed here.
+	const blockedTargets = await planningBlockedTargets(cwd, targets, guardContext.sessionId);
+	if (blockedTargets.length === 0) {
+		return { blocked: false, targets: targets.paths };
+	}
+	return {
+		blocked: true,
+		message,
+		targets: targets.paths,
+		reason: allTargetsAllowlisted(cwd, targets, guardContext.sessionId)
+			? "handoff-artifact-tool-target"
+			: "phase-boundary",
+	};
+}
+
+async function recordBlockedWorkflowMutation(input: {
+	cwd: string;
+	sessionId?: string | null;
+	tool: string;
+	reason?: string;
+}): Promise<void> {
+	try {
+		await recordUltragoalGuardRefusal({
+			cwd: input.cwd,
+			sessionId: input.sessionId,
+			tool: input.tool,
+			reason: input.reason,
+		});
+	} catch {
+		// Recording structured refusal evidence is best effort and must not replace the ToolError.
+	}
 }
 
 export async function getWorkflowMutationDecision(
@@ -6250,141 +6560,40 @@ export async function getWorkflowMutationDecision(
 				);
 			}
 		}
-	}
-	if (
-		input.tool.name !== "bash" &&
-		input.enforceWorkflowState !== false &&
-		(await hasBlockedGjcTarget(input.cwd, targets))
-	) {
-		const stateSkill = firstBlockedWorkflowStateSkill(input.cwd, targets);
-		const command = stateSkill ? sanctionedWorkflowStateCommand(stateSkill) : "gjc <workflow-command>";
-		return {
-			blocked: true,
-			message: `${WORKFLOW_STATE_MUTATION_BLOCK_MESSAGE}\nUse: ${command}`,
-			targets: targets.paths,
-			reason: stateSkill ? "workflow-state-target" : "gjc-target",
-			command,
-		};
+		if (targets.fileBackedInterpreters?.length) {
+			const scriptTargets = await collectFileBackedInterpreterScriptTargets(
+				input.cwd,
+				targets.fileBackedInterpreters,
+			);
+			for (const nestedPath of scriptTargets.paths) addPath(targets, nestedPath);
+			for (const recursivePath of scriptTargets.recursivePaths ?? []) addRecursivePath(targets, recursivePath);
+			for (const aliasSource of scriptTargets.aliasSources ?? []) addAliasSource(targets, aliasSource);
+		}
 	}
 	const guardContext =
 		input.guardContext ??
 		(await readWorkflowGuardContext(input.cwd, { sessionId: input.sessionId, threadId: input.threadId }));
 	const planning = await getActivePlanningSkill(input.cwd, input.sessionId, input.threadId, guardContext);
-	if (
-		input.tool.name === "bash" &&
-		targets.fileBackedInterpreters?.length &&
-		(planning !== null || hasActiveWorkflowMode(guardContext)) &&
-		(await hasOpaqueFileBackedInterpreter(input.cwd, targets.fileBackedInterpreters))
-	) {
-		targets.explicitMutation = true;
-		targets.unknown = true;
-	}
-	if (!planning) {
-		// Bash is a compound command list and python/eval run arbitrary code, but their
-		// recognized writes to runtime-owned `.gjc/**` paths still bypass the planning
-		// phase guard outside a planning posture (notably during Ultragoal execution),
-		// where they could forge state such as the persistent Ultragoal cancellation
-		// marker. Unresolved, variable-expanded, or dynamically computed destinations
-		// fail closed because their runtime path cannot be verified outside runtime-owned
-		// state. `github` is not a filesystem path mutation, so its non-path
-		// `explicitMutation` marker is excluded.
-		if (input.tool.name !== "github" && input.enforceWorkflowState !== false) {
-			const blockedGjcTarget = input.tool.name === "bash" ? await hasBlockedGjcTarget(input.cwd, targets) : false;
-			const unresolvedMutation = targets.explicitMutation && (targets.unresolved || targets.unknown);
-			if (blockedGjcTarget || unresolvedMutation) {
-				const stateSkill = firstBlockedWorkflowStateSkill(input.cwd, targets);
-				const command = stateSkill ? sanctionedWorkflowStateCommand(stateSkill) : "gjc <workflow-command>";
-				const message =
-					unresolvedMutation && !blockedGjcTarget
-						? `${WORKFLOW_STATE_MUTATION_BLOCK_MESSAGE}\nMutation destinations with unresolved, variable-expanded, or dynamically computed paths are blocked because they cannot be verified outside runtime-owned \`.gjc/**\` state. Use a literal path or the sanctioned \`gjc\` CLI.`
-						: `${WORKFLOW_STATE_MUTATION_BLOCK_MESSAGE}\nUse: ${command}`;
-				return {
-					blocked: true,
-					message,
-					targets: targets.paths,
-					reason: stateSkill
-						? "workflow-state-target"
-						: targets.unresolved && !blockedGjcTarget
-							? "unresolved-target"
-							: unresolvedMutation && !blockedGjcTarget
-								? "unknown-target"
-								: "gjc-target",
-					command,
-				};
-			}
-		}
-		return { blocked: false, targets: [] };
-	}
-	if (input.forceOverride) return { blocked: false, targets: [] };
-	// Autoresearch is research-only: it never edits product code, on any branch.
-	// The only agent-writable surface is the mission's own research artifact —
-	// the `autoresearch.sh` harness at the workdir root (mission state under
-	// `.gjc/**` is runtime-owned and only the sanctioned CLI writes it). A branch
-	// name is not authorization: an `autoresearch/*` branch isolates keep/discard
-	// bookkeeping, it does not turn product edits into research.
-	//
-	// Shell and code-execution tools can run multiple operations before writing,
-	// so checking the harness once cannot protect the later write destination.
-	// Only direct file-mutation tools may use the harness exception.
-	// The allowance requires at least one named target: `every` is vacuously true
-	// for an empty list, so an opaque mutation that resolves to NO target (e.g.
-	// `python3 -c "open('src/product.ts','w').write('x')"`) would otherwise skip
-	// the fail-closed check below and be waved through on a research mission.
-	// Bash is a compound command list, not a write boundary: an earlier `ln` or
-	// `mv` can retarget the harness before a later redirection. Harness changes
-	// must use a single-target file tool so the final path is checked for symlinks
-	// immediately before that write operation.
-	if (
-		planning.skill === "autoresearch" &&
-		AUTORESEARCH_HARNESS_FILE_TOOL_NAMES.has(input.tool.name) &&
-		targets.paths.length > 0 &&
-		!targets.unknown &&
-		targets.paths.every(p => isAutoresearchAuthorizedResearchPath(input.cwd, p)) &&
-		(await Promise.all(targets.paths.map(p => hasUnsharedFileTarget(input.cwd, p)))).every(Boolean)
-	) {
-		return { blocked: false, targets: targets.paths };
-	}
-	if (input.tool.name === "bash" && (await hasBlockedGjcAliasSource(input.cwd, targets))) {
-		const stateSkill = firstBlockedWorkflowStateSkill(input.cwd, targets);
-		const command = stateSkill ? sanctionedWorkflowStateCommand(stateSkill) : "gjc <workflow-command>";
-		return {
-			blocked: true,
-			message: `${WORKFLOW_STATE_MUTATION_BLOCK_MESSAGE}\nUse: ${command}`,
-			targets: targets.aliasSources ?? targets.paths,
-			reason: stateSkill ? "workflow-state-target" : "gjc-target",
-			command,
-		};
-	}
-	const message = planningPhaseBlockMessage(planning.skill);
-	// Bash during a planning phase blocks only when a filesystem mutation was
-	// actually recognized. Inspection, reads, and CLI invocations the scanner does
-	// not model stay usable; other tools keep failing closed on unknown targets.
-	if (targets.unknown && (input.tool.name !== "bash" || targets.explicitMutation)) {
-		return {
-			blocked: true,
-			message,
-			targets: targets.paths,
-			reason: "unknown-target",
-		};
-	}
-	// Neutral temp scratch (outside the project tree) stays writable so agents can
-	// stage artifacts and feed their path to the sanctioned `gjc ... --write` CLIs.
-	// Read-only / `gjc` bash extract no targets and fall through to allowed here.
-	const blockedTargets = await planningBlockedTargets(input.cwd, targets, guardContext.sessionId);
-	if (blockedTargets.length === 0) {
-		return { blocked: false, targets: targets.paths };
-	}
-	return {
-		blocked: true,
-		message,
-		targets: targets.paths,
-		reason: allTargetsAllowlisted(input.cwd, targets, guardContext.sessionId)
-			? "handoff-artifact-tool-target"
-			: "phase-boundary",
-	};
+	return await decideWorkflowMutationPolicy({
+		cwd: input.cwd,
+		toolName: input.tool.name,
+		targets,
+		planning,
+		guardContext,
+		forceOverride: input.forceOverride,
+		enforceWorkflowState: input.enforceWorkflowState,
+	});
 }
 
 export async function assertWorkflowMutationAllowed(input: WorkflowMutationGuardInput): Promise<void> {
 	const decision = await getWorkflowMutationDecision(input);
-	if (decision.blocked) throw new ToolError(decision.message ?? DEEP_INTERVIEW_MUTATION_BLOCK_MESSAGE);
+	if (decision.blocked) {
+		await recordBlockedWorkflowMutation({
+			cwd: input.cwd,
+			sessionId: input.sessionId,
+			tool: input.tool.name,
+			reason: decision.reason,
+		});
+		throw new ToolError(decision.message ?? DEEP_INTERVIEW_MUTATION_BLOCK_MESSAGE);
+	}
 }

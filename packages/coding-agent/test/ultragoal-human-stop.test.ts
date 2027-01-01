@@ -4413,6 +4413,88 @@ describe("human-authoritative Ultragoal stop", () => {
 		}
 	});
 
+	test("deleting the workspace human stop marker leaves the host-owned stop record authoritative", async () => {
+		const h = await harness("steer", true, true, { goal: "user" });
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const savedGoal = h.session.getGoalModeState()!.goal;
+		await h.stop();
+		expect(await isUltragoalRunHeld(cwd, sessionId)).toBe(true);
+		await fs.rm(humanCancellationPath(cwd, sessionId), { force: true });
+		expect(await isUltragoalRunHeld(cwd, sessionId)).toBe(true);
+		expect(await humanCancellationHoldsGoal(cwd, sessionId, savedGoal.id)).toBe(true);
+		h.session.setGoalModeState(undefined);
+	});
+
+	test("idle sibling A cannot clear human-stopped B's hold or stopped-history via an unresolved command", async () => {
+		const h = await harness("steer", true, true, { goal: "user" });
+		const cwd = h.root.path();
+		const victimSessionId = h.manager.getSessionId();
+		const savedGoal = h.session.getGoalModeState()!.goal;
+		await h.stop();
+		const victimDir = path.dirname(humanCancellationPath(cwd, victimSessionId));
+		const victimHold = humanCancellationPath(cwd, victimSessionId);
+		const victimHistory = stoppedHistoryFencePath(cwd, victimSessionId);
+		expect(fsSync.existsSync(victimHold)).toBe(true);
+		expect(fsSync.existsSync(victimHistory)).toBe(true);
+		expect(await readStoppedHistoryState(cwd, victimSessionId)).toBe("stopped");
+
+		// Idle A's command is unresolved and names no `.gjc` path, so the guard must not blanket-refuse it.
+		const command = 'rm -f "$VICTIM/human-cancellation.json" "$VICTIM/stopped-history.json"';
+		const decision = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "idle-session-a",
+			tool: { name: "bash" } as never,
+			args: { command },
+		});
+		expect(decision.blocked).toBe(false);
+
+		// Execute the deletion a script with that unresolved $VICTIM would perform.
+		await fs.rm(victimHold, { force: true });
+		await fs.rm(victimHistory, { force: true });
+		expect(fsSync.existsSync(victimDir)).toBe(true);
+
+		// The host-owned published receipts remain authoritative for B's stop markers.
+		expect(await isUltragoalRunHeld(cwd, victimSessionId)).toBe(true);
+		expect(await humanCancellationHoldsGoal(cwd, victimSessionId, savedGoal.id)).toBe(true);
+		expect(await readStoppedHistoryState(cwd, victimSessionId)).toBe("stopped");
+		expect(await stoppedHistoryFenceExists(cwd, victimSessionId)).toBe(true);
+		expect((await getUltragoalStatus(cwd, victimSessionId)).status).toBe("held");
+		h.session.setGoalModeState(undefined);
+	});
+
+	test("idle sibling A's unresolved command is allowed against active B while ordinary workflow state deletion remains possible", async () => {
+		const h = await harness("steer", true, true, { goal: "user" });
+		const cwd = h.root.path();
+		const victimSessionId = h.manager.getSessionId();
+		const victimDir = path.dirname(humanCancellationPath(cwd, victimSessionId));
+		const activePlan = await readUltragoalPlan(cwd, victimSessionId);
+		expect(activePlan).not.toBeNull();
+
+		// The same unresolved sibling stop-marker command is allowed by the guard.
+		const stopMarkerDecision = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "idle-session-a",
+			tool: { name: "bash" } as never,
+			args: { command: 'rm -f "$VICTIM/human-cancellation.json" "$VICTIM/stopped-history.json"' },
+		});
+		expect(stopMarkerDecision.blocked).toBe(false);
+
+		// Ordinary workflow state is not host-recoverable and can still be removed by an unresolved path
+		// (v0.24.3 allowed the same command); this is stated as a limitation of the phase-separated policy.
+		const workflowStateDecision = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "idle-session-a",
+			tool: { name: "bash" } as never,
+			args: { command: 'rm -f "$VICTIM/goals.json" "$VICTIM/ledger.jsonl"' },
+		});
+		expect(workflowStateDecision.blocked).toBe(false);
+		await fs.rm(path.join(victimDir, "goals.json"), { force: true });
+		await fs.rm(path.join(victimDir, "ledger.jsonl"), { force: true });
+		expect(await readUltragoalPlan(cwd, victimSessionId)).toBeNull();
+		h.session.setGoalModeState(undefined);
+	});
+
 	test("a crash after the shared run fence holds session recovery and native plan mutation", async () => {
 		const h = await harness();
 		const cwd = h.root.path();
@@ -4954,7 +5036,7 @@ describe("human-authoritative Ultragoal stop", () => {
 				expect({ code, blocked: decision.blocked, reason: decision.reason }).toEqual({
 					code,
 					blocked: true,
-					reason: "unknown-target",
+					reason: "gjc-target",
 				});
 			}
 		}
@@ -4974,7 +5056,7 @@ describe("human-authoritative Ultragoal stop", () => {
 			expect({ code, blocked: decision.blocked, reason: decision.reason }).toEqual({
 				code,
 				blocked: true,
-				reason: "unknown-target",
+				reason: "gjc-target",
 			});
 		}
 		expect(await Bun.file(hold).json()).toMatchObject({ held: true, goalId: saved.goal.id });
@@ -5129,7 +5211,7 @@ describe("human-authoritative Ultragoal stop", () => {
 				code: `import subprocess\nsubprocess.run(["rm", "-f", ${JSON.stringify(hold)}, ${JSON.stringify(inline)}])`,
 			},
 		});
-		expect(decision).toMatchObject({ blocked: true, reason: "unknown-target" });
+		expect(decision).toMatchObject({ blocked: true, reason: "gjc-target" });
 		expect(fsSync.existsSync(hold)).toBe(true);
 		expect(fsSync.existsSync(inline)).toBe(true);
 		const previous = process.env.GJC_SESSION_ID;
@@ -5178,7 +5260,7 @@ describe("human-authoritative Ultragoal stop", () => {
 				tool: call.tool,
 				args: call.args,
 			});
-			expect(decision).toMatchObject({ blocked: true, reason: "unknown-target" });
+			expect(decision).toMatchObject({ blocked: true, reason: "gjc-target" });
 		}
 		expect(fsSync.existsSync(hold)).toBe(true);
 		expect(fsSync.existsSync(inline)).toBe(true);

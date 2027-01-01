@@ -26,6 +26,7 @@ import {
 	type UltragoalPaths,
 	type UltragoalPlan,
 	type UltragoalReceiptKind,
+	unresolvedUltragoalGuardRefusal,
 } from "./ultragoal-runtime";
 import { readUltragoalSuccessionFence } from "./ultragoal-succession";
 
@@ -597,6 +598,15 @@ export async function verifyUltragoalDurableCompletionState(input: {
 			message: "Ultragoal is on hold; completion is not verified.",
 		};
 
+	const guardRefusal = unresolvedUltragoalGuardRefusal(ledger);
+	if (guardRefusal) {
+		return {
+			state: "active_missing_receipt",
+			message:
+				"A GJC guard refusal has a workable alternative and is resolvable; it does not justify completion without verification. Resolve it with the alternative named in the refusal first.",
+		};
+	}
+
 	if (plan.goals.some(goal => goal.status === "review_blocked")) {
 		return {
 			state: "active_review_blocked_recorded",
@@ -890,7 +900,7 @@ export function formatUltragoalNudgeMessage(input: {
 	const reason = NUDGE_SURFACE_REASON[input.surface];
 	return [
 		`Ultragoal try-harder nudge (${input.attempt}/${input.budget}) for ${input.goalId}: ${label} was refused before the normal gate.`,
-		`Resolving this is part of the goal, not a reason to stop. Try a different approach first: inspect the failure, run a focused test or replay, find local credentials/config if access is the blocker, split the obstacle with \`gjc ultragoal steer --kind add_subgoal\`, delegate an executor, or record concrete review blockers.`,
+		`Resolving this is part of the goal, not a reason to stop. Try a different approach first: if a GJC guard refused a command, use the workable alternative named in that refusal instead of repeating the refused command; inspect the failure, find local credentials/config if access is the blocker, split the obstacle with \`gjc ultragoal steer --kind add_subgoal\`, delegate an executor, or record concrete review blockers.`,
 		`Reason: ${reason}.`,
 		ULTRAGOAL_HUMAN_STOP_GUIDANCE,
 	].join("\n");
@@ -1051,6 +1061,15 @@ export async function isUltragoalPauseBlocked(
 		};
 	}
 
+	const guardRefusal = unresolvedUltragoalGuardRefusal(ledger);
+	if (guardRefusal) {
+		return {
+			blocked: true,
+			reason:
+				"A GJC guard refusal has a workable alternative and is resolvable; it does not justify a pause or ask. Resolve it with the alternative named in the refusal before classifying any blocker.",
+		};
+	}
+
 	const classification = [...ledger].reverse().find(event => event.event === "blocker_classified");
 	if (classification?.classification !== "human_blocked") {
 		return {
@@ -1111,6 +1130,7 @@ export async function assertUltragoalPauseAllowed(
 			diagnostic.reason,
 			ULTRAGOAL_HUMAN_STOP_GUIDANCE,
 			"Resolvable blockers must be worked, not paused: investigate, `gjc ultragoal steer --kind add_subgoal`, delegate an executor, or `gjc ultragoal record-review-blockers`.",
+			"A GJC guard refusal with a workable alternative is resolvable and does not justify human_blocked, a pause, an ask, or completion without verification.",
 			'If the blocker is genuinely human-only, record `gjc ultragoal classify-blocker --classification human_blocked --evidence "<human-only dependency>"`, then record a clean bound `gjc ultragoal record-critic-verdict --terminus pause --classification-event-id <eventId> --verdict OKAY --evidence "<critic evidence>"` before pausing.',
 		].join("\n"),
 	);
