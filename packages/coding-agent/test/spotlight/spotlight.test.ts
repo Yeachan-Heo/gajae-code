@@ -1107,6 +1107,50 @@ describe("Spotlight tool-result integration", () => {
 		}
 	}, 10_000);
 
+	test("Spotlight save-failure notice stays within cap with oversized existing metadata notices", async () => {
+		const server = scoringServer();
+		const capKb = 8;
+		const cap = capKb * 1024;
+		const input = spotlightExactPayload(cap);
+		const manager = SessionManager.inMemory();
+		const publishArtifact = vi.fn(async () => {
+			throw new Error("/private/session artifact://bogus");
+		});
+		const capture = vi
+			.spyOn(manager, "captureArtifactPublication")
+			.mockImplementation(() => publishArtifact as unknown as SessionArtifactPublication);
+		const save = vi.spyOn(manager, "saveArtifact");
+		const diagnostics = Array.from({ length: 2 }, (_, i) => `diag${i} ${"d".repeat(300)}`);
+		try {
+			const context = {
+				settings: Settings.isolated({
+					"spotlight.enabled": true,
+					"spotlight.url": server.url,
+					"spotlight.minBytes": 100,
+					"tools.artifactSpillThreshold": 100_000,
+					"tools.maxInlineResultBytes": capKb,
+				}),
+				sessionManager: createReadonlySessionManager(manager),
+			} as unknown as AgentToolContext;
+			const result = await wrapToolWithMetaNotice(
+				makeSearchTool("search", [{ type: "text", text: input }], {
+					meta: { diagnostics: { summary: "2 diagnostics", messages: diagnostics } },
+				}),
+			).execute("capped-spotlight-oversized-meta", {}, undefined, undefined, context);
+			const text = textOf(result);
+			expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(cap);
+			expect(text).toContain("Artifact storage failed: no artifact reference is available");
+			expect(text).not.toContain("/private/session");
+			expect(publishArtifact).toHaveBeenCalledTimes(1);
+			expect(save).not.toHaveBeenCalled();
+			expect(result.details?.meta?.truncation?.outputBytes).toBeLessThanOrEqual(cap);
+		} finally {
+			save.mockRestore();
+			capture.mockRestore();
+			await manager.close();
+		}
+	});
+
 	test("does not cut when the artifact cannot be saved", async () => {
 		const server = scoringServer();
 		const input = Array.from({ length: 200 }, (_, i) => `needle row ${i} padding padding padding`).join("\n");

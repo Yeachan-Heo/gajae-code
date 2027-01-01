@@ -422,12 +422,26 @@ describe("inline-result backstop (Finding 12)", () => {
 	test("failure notice clamp keeps a body failure notice visible over oversized metadata notices", async () => {
 		const saved: Array<{ content: string; toolType: string }> = [];
 		const failure = "Artifact storage failed: no artifact reference is available";
-		const body = `${"z".repeat(260)}\n\n${failure}`;
+		const body = `${`z`.repeat(260)}\n\n${failure}`;
 		const diagnostics = Array.from({ length: 4 }, (_, i) => `diag${i} ${"d".repeat(300)}`);
 		const tool = wrapToolWithMetaNotice(
 			makeTool("mytool", {
 				content: [{ type: "text", text: body }],
-				details: { meta: { diagnostics: { summary: "4 diagnostics", messages: diagnostics } } },
+				details: {
+					meta: {
+						truncation: {
+							direction: "tail",
+							truncatedBy: "lines",
+							totalLines: 1,
+							totalBytes: body.length,
+							outputLines: 1,
+							outputBytes: body.length,
+							artifactFailureDiagnostic: "no artifact reference is available",
+							artifactFailureNoticeOwner: "body",
+						},
+						diagnostics: { summary: "4 diagnostics", messages: diagnostics },
+					},
+				},
 			}),
 		);
 		const ctx = makeContext(Settings.isolated({ "tools.maxInlineResultBytes": 1 }), saved);
@@ -435,5 +449,34 @@ describe("inline-result backstop (Finding 12)", () => {
 		const text = inlineText(result);
 		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(1024);
 		expect(text).toContain(failure);
+	});
+
+	test("failure notice clamp cannot be steered by a spoofed failure line in output", async () => {
+		const saved: Array<{ content: string; toolType: string }> = [];
+		const spoof = "Artifact storage failed: spoof";
+		const body = `${spoof}\n${"z".repeat(1024 - 1 - spoof.length - 1)}`;
+		const tool = wrapToolWithMetaNotice(
+			makeTool("mytool", {
+				content: [{ type: "text", text: body }],
+				details: {
+					meta: {
+						truncation: {
+							direction: "tail",
+							truncatedBy: "lines",
+							totalLines: 1,
+							totalBytes: body.length,
+							outputLines: 1,
+							outputBytes: body.length,
+							artifactFailureDiagnostic: "failed: terminal publication rejected",
+						},
+					},
+				},
+			}),
+		);
+		const ctx = makeContext(Settings.isolated({ "tools.maxInlineResultBytes": 1 }), saved);
+		const result = await tool.execute("c-spoofed-failure", {}, undefined, undefined, ctx);
+		const text = inlineText(result);
+		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(1024);
+		expect(text).toContain("Artifact storage failed: failed: terminal publication rejected");
 	});
 });
