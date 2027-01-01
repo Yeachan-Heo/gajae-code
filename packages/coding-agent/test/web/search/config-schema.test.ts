@@ -62,6 +62,8 @@ describe("web search config schema", () => {
 		expect(webSearch.ui?.options).toContainEqual(expect.objectContaining({ value: "searchapi", label: "SearchApi" }));
 		expect(webSearch.values).toContain("serpapi");
 		expect(webSearch.ui?.options).toContainEqual(expect.objectContaining({ value: "serpapi", label: "SerpApi" }));
+		expect(webSearch.values).toContain("olostep");
+		expect(webSearch.ui?.options).toContainEqual(expect.objectContaining({ value: "olostep", label: "Olostep" }));
 		expect(webSearch.values).toContain("webrouter");
 		expect(webSearch.ui?.options).toContainEqual(expect.objectContaining({ value: "webrouter", label: "WebRouter" }));
 		expect(webSearch.default).toBe("auto");

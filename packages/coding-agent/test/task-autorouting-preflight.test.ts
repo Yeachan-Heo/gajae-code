@@ -1274,7 +1274,12 @@ describe("autorouting preflight contract", () => {
 			expect(file).toMatchObject({ dev: retired!.dev, ino: retired!.ino, size: 0n, nlink: 1n });
 			entries.push(`${name}\0`);
 		}
-		expect(after).toEqual({ ...prior, artifactTree: JSON.stringify([...entries, ".artifact-id-1\0"].sort()) });
+		expect(after).toEqual({
+			...prior,
+			artifactTree: JSON.stringify(
+				[...entries, `.artifact-id-1\0${Buffer.from("1.tool.log").toString("base64")}`].sort(),
+			),
+		});
 		const root = await trackedTemp.mkdtemp(path.join(tmpdir(), "gjc-reservation-failure-"));
 		const parent = new ArtifactManager(path.join(root, "parent"));
 		await parent.save("sibling", "tool");
