@@ -302,10 +302,15 @@ function isReadableUrl(value: string): boolean {
 	}
 }
 
+const URL_SCHEME_PREFIX_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
+
+function urlAuthorityStart(readPath: string): number {
+	return URL_SCHEME_PREFIX_RE.exec(readPath)?.[0].length ?? 0;
+}
+
 /** True when a numeric range suffix lies after the URL query or fragment boundary. */
 function isAfterUrlQueryOrFragment(readPath: string, colonIndex: number): boolean {
-	const schemeEnd = readPath.indexOf("://");
-	const authorityStart = schemeEnd >= 0 ? schemeEnd + 3 : 0;
+	const authorityStart = urlAuthorityStart(readPath);
 	const queryIndex = readPath.indexOf("?", authorityStart);
 	const fragmentIndex = readPath.indexOf("#", authorityStart);
 	const boundary =
@@ -315,9 +320,9 @@ function isAfterUrlQueryOrFragment(readPath: string, colonIndex: number): boolea
 
 /** True when a numeric range suffix lies inside an explicit scheme's host:port authority. */
 function isInUrlAuthorityWithScheme(readPath: string, colonIndex: number): boolean {
-	const schemeEnd = readPath.indexOf("://");
-	if (schemeEnd < 0) return false;
-	const authorityStart = schemeEnd + 3;
+	const schemeMatch = URL_SCHEME_PREFIX_RE.exec(readPath);
+	if (!schemeMatch) return false;
+	const authorityStart = schemeMatch[0].length;
 	const terminator = readPath.slice(authorityStart).search(/[/?#]/);
 	const authorityEnd = terminator === -1 ? readPath.length : authorityStart + terminator;
 	return colonIndex > authorityStart && colonIndex < authorityEnd;
@@ -325,8 +330,7 @@ function isInUrlAuthorityWithScheme(readPath: string, colonIndex: number): boole
 
 /** Only colons inside the URL pathname are eligible for inner compound-selector peeling. */
 function isInUrlPathname(readPath: string, colonIndex: number): boolean {
-	const schemeEnd = readPath.indexOf("://");
-	const authorityStart = schemeEnd >= 0 ? schemeEnd + 3 : 0;
+	const authorityStart = urlAuthorityStart(readPath);
 	const pathStart = readPath.slice(authorityStart).search(/[/?#]/);
 	if (pathStart === -1) return false;
 	const authorityEnd = authorityStart + pathStart;
@@ -353,7 +357,7 @@ function tryExtractEmbeddedUrlSelector(readPath: string): { path: string; sel?: 
 	if (
 		candidateKind === "range" &&
 		(isAfterUrlQueryOrFragment(readPath, lastColonIndex) ||
-			(baseValid && /^\d+$/.test(candidateSelector) && isInUrlAuthorityWithScheme(readPath, lastColonIndex)))
+			(baseValid && isInUrlAuthorityWithScheme(readPath, lastColonIndex)))
 	) {
 		return null;
 	}

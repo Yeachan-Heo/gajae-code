@@ -1383,7 +1383,9 @@ function inlineExcerpt(
 	const isToolOwnedWindow = priorTruncation?.nextOffset !== undefined;
 	const rangeBaseProp = priorTruncation?.rangeBase ? { rangeBase: priorTruncation.rangeBase } : {};
 	const preservedShownRange =
-		isToolOwnedWindow && priorTruncation?.shownRange !== undefined ? priorTruncation.shownRange : undefined;
+		(isToolOwnedWindow || priorTruncation?.rangeBase === "window") && priorTruncation?.shownRange !== undefined
+			? priorTruncation.shownRange
+			: undefined;
 	// Preserve prior totals when they exist (either from spill or tool-owned window).
 	// The backstop's truncated view has reduced totalLines/totalBytes that don't reflect
 	// the original full output or window.

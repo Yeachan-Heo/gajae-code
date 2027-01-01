@@ -335,6 +335,71 @@ describe("read raw line ranges", () => {
 		expect(result.details?.truncation?.lastLinePartial).toBe(true);
 	});
 
+	it("keeps bounded raw directional metadata in source coordinates across disk and ACP", async () => {
+		const file = path.join(tmpDir, "directional-coords.txt");
+		const lines = Array.from(
+			{ length: 220 },
+			(_, index) => `coord-${String(index + 1).padStart(3, "0")} ${"w".repeat(25_000)}`,
+		);
+		const source = lines.join("\n");
+		await fsp.writeFile(file, source);
+		for (const truncation of ["last", "both"] as const) {
+			const bridgeSession = createSession(tmpDir);
+			bridgeSession.getClientBridge = () => ({
+				capabilities: { readTextFile: true },
+				readTextFile: async () => source,
+			});
+			const disk = await new ReadTool(createSession(tmpDir)).execute("coords-disk", {
+				path: `${file}:100-200:raw`,
+				truncation,
+			});
+			const bridge = await new ReadTool(bridgeSession).execute("coords-bridge", {
+				path: `${file}:100-200:raw`,
+				truncation,
+			});
+			const diskMeta = disk.details?.meta?.truncation;
+			const bridgeMeta = bridge.details?.meta?.truncation;
+			expect(diskMeta).toEqual(bridgeMeta);
+			const coords = [
+				diskMeta?.shownRange?.start,
+				diskMeta?.headRange?.start,
+				diskMeta?.headRange?.end,
+				diskMeta?.tailRange?.start,
+				diskMeta?.tailRange?.end,
+				diskMeta?.partialLine?.line,
+			].filter((value): value is number => value !== undefined);
+			expect(coords.length).toBeGreaterThan(0);
+			expect(coords.every(value => value >= 100 && value <= 200)).toBe(true);
+		}
+	});
+
+	it("matches disk and ACP line splits for filled bounded raw windows", async () => {
+		const file = path.join(tmpDir, "uneven-bridge.txt");
+		const lines = Array.from({ length: 101 }, (_, index) =>
+			index < 51
+				? `head-${String(index + 1).padStart(3, "0")} ${"a".repeat(20_000)}`
+				: `tail-${String(index + 1).padStart(3, "0")} ${"b".repeat(22_000)}`,
+		);
+		const source = lines.join("\n");
+		await fsp.writeFile(file, source);
+		const bridgeSession = createSession(tmpDir);
+		bridgeSession.getClientBridge = () => ({
+			capabilities: { readTextFile: true },
+			readTextFile: async () => source,
+		});
+		const disk = await new ReadTool(createSession(tmpDir)).execute("uneven-disk", {
+			path: `${file}:1-101:raw`,
+			truncation: "both",
+		});
+		const bridge = await new ReadTool(bridgeSession).execute("uneven-bridge", {
+			path: `${file}:1-101:raw`,
+			truncation: "both",
+		});
+		const diskBody = textOf(disk).replace(/\n\n\[Raw read capped at [^\]]+\]$/, "");
+		expect(textOf(bridge)).toBe(diskBody);
+		expect(bridge.details?.meta?.truncation).toEqual(disk.details?.meta?.truncation);
+	});
+
 	it("reports full-file partial disclosure for non-raw multi ranges", async () => {
 		const file = path.join(tmpDir, "partial-nonraw.txt");
 		await fsp.writeFile(file, ["alpha", "Z".repeat(60_000), "gamma", "delta"].join("\n"));
@@ -483,6 +548,29 @@ describe("read raw line ranges", () => {
 				path: "skill://raw-range:2-4,10-12:raw",
 			});
 			expect(textOf(multi)).toBe("line 2\nline 3\nline 4\n\n…\n\nline 10\nline 11\nline 12");
+			const wideSkillLines = Array.from(
+				{ length: 100 },
+				(_, index) => `skill-${String(index + 1).padStart(3, "0")} ${"s".repeat(700)}`,
+			);
+			router.register({
+				scheme: "skill",
+				immutable: true,
+				resolve: async () => ({
+					url: "skill://wide-range",
+					content: wideSkillLines.join("\n"),
+					contentType: "text/plain",
+				}),
+			});
+			const wideSkill = await tool.execute("internal-wide-raw", { path: "skill://wide-range:1-100:raw" });
+			expect(textOf(wideSkill)).toBe(wideSkillLines.join("\n"));
+			expect(wideSkill.details?.truncation).toBeUndefined();
+			const wideSkillMulti = await tool.execute("internal-wide-multi-raw", {
+				path: "skill://wide-range:1-90,95-100:raw",
+			});
+			expect(textOf(wideSkillMulti)).toBe(
+				`${wideSkillLines.slice(0, 90).join("\n")}\n\n…\n\n${wideSkillLines.slice(94).join("\n")}`,
+			);
+			expect(wideSkillMulti.details?.truncation).toBeUndefined();
 		} finally {
 			if (previousSkillHandler) router.register(previousSkillHandler);
 			else router.unregister("skill");
@@ -673,6 +761,30 @@ describe("read raw line ranges", () => {
 			expect(inlineText).toContain("of the selected 100-line range");
 			expect(inlineText).toContain(`. Use :${truncMeta?.nextOffset} to continue`);
 
+			const originalTail = await new ReadTool(createSession(tmpDir)).execute("url-range-raw-tail-original", {
+				path: `${wideUrl}:7-106:raw`,
+				truncation: "last",
+			});
+			const originalTailMeta = originalTail.details?.meta?.truncation;
+			expect(originalTailMeta?.rangeBase).toBe("window");
+			const tailSettings = Settings.isolated({
+				"read.summarize.enabled": false,
+				"tools.maxInlineResultBytes": 16,
+				"tools.artifactHeadBytes": 0,
+			});
+			const tailWrapped = wrapToolWithMetaNotice(new ReadTool(createSession(tmpDir, tailSettings)));
+			const tailCapped = await tailWrapped.execute(
+				"url-range-raw-inline-tail-cap",
+				{ path: `${wideUrl}:7-106:raw`, truncation: "last" },
+				undefined,
+				undefined,
+				createContext(tailSettings, tmpDir),
+			);
+			const tailMeta = tailCapped.details?.meta?.truncation;
+			expect(tailMeta?.rangeBase).toBe("window");
+			expect(tailMeta?.shownRange).toEqual(originalTailMeta?.shownRange);
+			expect(textOf(tailCapped)).toContain("of the selected 100-line range");
+
 			for (const [pathValue, expectedBody] of [
 				["https://8.8.8.8:7-8:raw", "root line 1\nroot line 2"],
 				["https://8.8.8.8:raw:7-8", "root line 1\nroot line 2"],
@@ -709,11 +821,28 @@ describe("read raw line ranges", () => {
 			]) {
 				expect(parseReadUrlTarget(pathValue)).toEqual({ path: pathValue, raw: false });
 			}
-			expect(parseReadUrlTarget("HTTPS://example.com:8443:7-8:raw")).toEqual({
+				expect(parseReadUrlTarget("HTTPS://example.com:8443:7-8:raw")).toEqual({
 				path: "HTTPS://example.com:8443",
 				raw: true,
 				offset: 7,
 				limit: 2,
+			});
+			for (const pathValue of [
+				"https://example.com:8443:7-8",
+				"https://example.com:7-8",
+				"www.example.com/watch?to=http://foo:7-8",
+			]) {
+				expect(parseReadUrlTarget(pathValue)).toEqual({ path: pathValue, raw: false });
+			}
+			expect(parseReadUrlTarget("www.example.com/path/http://foo:raw:7-8")).toEqual({
+				path: "www.example.com/path/http://foo",
+				raw: true,
+				offset: 7,
+				limit: 2,
+			});
+			expect(parseReadUrlTarget("www.example.com/watch?to=http://foo:raw")).toEqual({
+				path: "www.example.com/watch?to=http://foo",
+				raw: true,
 			});
 		} finally {
 			pageSpy.mockRestore();

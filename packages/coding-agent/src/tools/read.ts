@@ -1866,7 +1866,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			? this.#receiptLines()
 			: options.resultByteCeiling === undefined
 				? DEFAULT_MAX_LINES
-				: Number.MAX_SAFE_INTEGER;
+				: boundedRaw
+					? limit!
+					: Number.MAX_SAFE_INTEGER;
 		const budgetBytes = receipt ? this.#receiptKib() * 1024 : (options.resultByteCeiling ?? DEFAULT_MAX_BYTES);
 		const relativeWindow = ignoreResultLimits
 			? fullReadWindow(rangeText, rangeLines.length, Buffer.byteLength(rangeText, "utf-8"))
@@ -2052,6 +2054,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			immutable?: boolean;
 			wrapUntrusted?: boolean;
 			truncationDirection?: TruncationDirection;
+			ignoreResultLimits?: boolean;
 		},
 	): AgentToolResult<ReadToolDetails> {
 		const displayMode = resolveFileDisplayMode(this.session, { raw: options.raw, immutable: options.immutable });
@@ -2114,7 +2117,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			const requestedLength = range.endLine !== undefined ? range.endLine - range.startLine + 1 : this.#defaultLimit;
 			const blockMaxLines = Math.min(requestedLength, DEFAULT_MAX_LINES);
 			const blockMaxBytes = Math.max(DEFAULT_MAX_BYTES, blockMaxLines * 512);
-			const relative = selectReadWindow(blockText, blockLines, direction, blockMaxLines, blockMaxBytes);
+			const relative = options.ignoreResultLimits
+				? fullReadWindow(blockText, blockLines.length, Buffer.byteLength(blockText, "utf-8"))
+				: selectReadWindow(blockText, blockLines, direction, blockMaxLines, blockMaxBytes);
 			const window = rebaseWindow(relative, range.startLine - 1);
 			hasPartialSegment ||= windowHasPartialSegment(window);
 			const rendered = renderBlockWindow(window);
@@ -3760,7 +3765,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 					if (collectMode !== "head") {
 						const window = streamResultWindow(streamResult, collectMode, startLine, collectEndExclusive);
-						const metadataWindow = rebaseWindow(window, -startLine);
+						const metadataWindow = boundedRawRange ? window : rebaseWindow(window, -startLine);
 						directionalWindow = metadataWindow;
 						directionalNoticeOwner = isBareReceipt ? "body" : undefined;
 						directionalRangeBase = offset !== undefined && localDirection !== "head" ? "window" : undefined;
@@ -4196,6 +4201,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				raw,
 				wrapUntrusted,
 				truncationDirection: direction,
+				ignoreResultLimits: scheme === "skill" || scheme === "embedded",
 			});
 		}
 
