@@ -10,6 +10,7 @@ import {
 	expandPlainSecretVariants,
 	MAX_PARTIAL_PREVIEW_SECRET_CONTEXT_BYTES,
 	maskMultilineSecretFragments,
+	multilineSecretFragments,
 } from "../secrets/plain-secrets";
 import { sanitizeWithOptionalSixelPassthrough } from "../utils/sixel";
 
@@ -295,6 +296,28 @@ export function partialPreviewMustBeSuppressed(): boolean {
 		activeOutputRedactionIncomplete() ||
 		activePlainSecretContextBytesUncapped() > MAX_PARTIAL_PREVIEW_SECRET_CONTEXT_BYTES
 	);
+}
+
+/**
+ * Match targets for column clipping: configured plain-secret variants plus
+ * individual line fragments of multiline secrets. A clipped line can retain a
+ * prefix or suffix of a fragment after the other lines were cut away.
+ */
+function columnSecretTargets(secrets: readonly string[] | undefined): string[] {
+	if (!secrets || secrets.length === 0) return [];
+	const result: string[] = [];
+	const seen = new Set<string>();
+	for (const secret of secrets) {
+		if (secret.length === 0 || seen.has(secret)) continue;
+		seen.add(secret);
+		result.push(secret);
+	}
+	for (const fragment of multilineSecretFragments(secrets)) {
+		if (seen.has(fragment)) continue;
+		seen.add(fragment);
+		result.push(fragment);
+	}
+	return result;
 }
 
 /**
@@ -722,8 +745,9 @@ export function truncateTailBytesWithSecretAwareness(
 	if (partialPreviewMustBeSuppressed()) return { text: "", bytes: 0 };
 	const tail = truncateTailBytes(data, maxBytes);
 	const activeSecrets = secrets ?? activePlainSecrets();
-	if (tail.bytes === 0 || !activeSecrets?.some(secret => secret.length > 0)) return tail;
-	if (plainSecretsExceedContextCap(activeSecrets)) return { text: "", bytes: 0 };
+	const targets = columnSecretTargets(activeSecrets);
+	if (tail.bytes === 0 || targets.length === 0) return tail;
+	if (!activeSecrets || plainSecretsExceedContextCap(activeSecrets)) return { text: "", bytes: 0 };
 	const sourceBytes = typeof data === "string" ? Buffer.byteLength(data, "utf-8") : asBuffer(data).length;
 	if (sourceBytes <= maxBytes) return tail;
 	const source = typeof data === "string" ? data : asBuffer(data).toString("utf-8");
@@ -738,7 +762,7 @@ export function truncateTailBytesWithSecretAwareness(
 	} else {
 		start = source.length - tail.text.length;
 	}
-	const adjusted = columnTailStartOutsideSecrets(source, start, activeSecrets);
+	const adjusted = columnTailStartOutsideSecrets(source, start, targets);
 	if (adjusted <= start) return tail;
 	const text = source.slice(adjusted);
 	return { text, bytes: Buffer.byteLength(text, "utf-8") };
@@ -766,14 +790,15 @@ export function truncateHeadBytesWithSecretAwareness(
 	if (partialPreviewMustBeSuppressed()) return { text: "", bytes: 0 };
 	const head = truncateHeadBytes(data, maxBytes);
 	const activeSecrets = secrets ?? activePlainSecrets();
-	if (head.bytes === 0 || !activeSecrets?.some(secret => secret.length > 0)) return head;
-	if (plainSecretsExceedContextCap(activeSecrets)) return { text: "", bytes: 0 };
+	const targets = columnSecretTargets(activeSecrets);
+	if (head.bytes === 0 || targets.length === 0) return head;
+	if (!activeSecrets || plainSecretsExceedContextCap(activeSecrets)) return { text: "", bytes: 0 };
 	const source = typeof data === "string" ? data : asBuffer(data).toString("utf-8");
 	let cut = head.text.length;
 	while (cut > 0) {
 		const next = Math.min(
-			columnHeadEndOutsideSecrets(source, cut, activeSecrets),
-			columnHeadEndBeforeOpenPrefix(source, cut, activeSecrets),
+			columnHeadEndOutsideSecrets(source, cut, targets),
+			columnHeadEndBeforeOpenPrefix(source, cut, targets),
 		);
 		if (next >= cut) break;
 		cut = next;
@@ -856,7 +881,7 @@ function truncateSingleLineTailWithSecretContext(
 	let start = line.length > maxChars ? line.length - maxChars : 0;
 	const columnTruncated = start > 0;
 	if (start > 0) start = alignTailStartToUnicodeBoundary(line, start);
-	const usableSecrets = activeSecrets?.filter(secret => secret.length > 0) ?? [];
+	const usableSecrets = columnSecretTargets(activeSecrets);
 	let secretTrimmed = false;
 	if (usableSecrets.length > 0 && start < line.length) {
 		const maxSecretChars = usableSecrets.reduce((max, secret) => Math.max(max, secret.length), 0);
@@ -922,16 +947,17 @@ export function truncateTextTailWithSecretAwareness(
 	}
 	const lines = text.split(NL);
 	let wasTruncated = false;
+	const targets = columnSecretTargets(activeSecrets);
 	const truncated = lines.map(line => {
 		if (line.length <= maxChars) return line;
 		wasTruncated = true;
 		let start = line.length - maxChars;
 		start = alignTailStartToUnicodeBoundary(line, start);
-		if (activeSecrets?.some(secret => secret.length > 0)) {
+		if (targets.length > 0) {
 			let moved = true;
 			while (moved && start < line.length) {
 				moved = false;
-				for (const secret of activeSecrets) {
+				for (const secret of targets) {
 					if (secret.length === 0) continue;
 					const from = Math.max(0, start - secret.length + 1);
 					let found = line.indexOf(secret, from);
@@ -966,7 +992,7 @@ function truncateSingleLineHeadWithSecretContext(
 ): { text: string; wasTruncated: boolean } {
 	let end = alignHeadEndToUnicodeBoundary(line, Math.min(line.length, maxChars));
 	const columnTruncated = line.length > maxChars;
-	const usableSecrets = activeSecrets?.filter(secret => secret.length > 0) ?? [];
+	const usableSecrets = columnSecretTargets(activeSecrets);
 	let secretTrimmed = false;
 	if (usableSecrets.length > 0 && end > 0) {
 		const maxSecretChars = usableSecrets.reduce((max, secret) => Math.max(max, secret.length), 0);
@@ -1024,7 +1050,8 @@ export function truncateTextWithSecretAwareness(
 		return { ...result, text: maskSecretsForText(result.text, activeSecrets) };
 	}
 	const lines = text.split(NL);
-	if (!activeSecrets?.some(secret => secret.length > 0)) {
+	const targets = columnSecretTargets(activeSecrets);
+	if (targets.length === 0) {
 		let wasTruncated = false;
 		const truncated = lines.map(line => {
 			const result = truncateLine(line, maxChars);
@@ -1034,7 +1061,7 @@ export function truncateTextWithSecretAwareness(
 		return { text: maskSecretsForText(truncated.join(NL), activeSecrets), wasTruncated };
 	}
 
-	const contextChars = activeSecrets.reduce((max, secret) => Math.max(max, secret.length), 0);
+	const contextChars = targets.reduce((max, secret) => Math.max(max, secret.length), 0);
 	let context = "";
 	const outputParts: string[] = [];
 	let wasTruncated = false;
@@ -1052,8 +1079,8 @@ export function truncateTextWithSecretAwareness(
 		let end = alignHeadEndToUnicodeBoundary(combined, context.length + maxChars);
 		while (end > 0) {
 			const next = Math.min(
-				columnHeadEndOutsideSecrets(combined, end, activeSecrets),
-				columnHeadEndBeforeOpenPrefix(combined, end, activeSecrets),
+				columnHeadEndOutsideSecrets(combined, end, targets),
+				columnHeadEndBeforeOpenPrefix(combined, end, targets),
 			);
 			if (next >= end) break;
 			end = alignHeadEndToUnicodeBoundary(combined, next);
@@ -1628,22 +1655,42 @@ export function truncateMiddle(content: string, options: TruncationOptions = {})
 /**
  * Dispatch truncation using the caller-facing direction vocabulary.
  */
+function truncateByDirection(content: string, options: TruncationOptions): TruncationResult {
+	return options.direction === "last"
+		? truncateTail(content, options)
+		: options.direction === "both"
+			? truncateMiddle(content, options)
+			: truncateHead(content, options);
+}
+
+/**
+ * Dispatch truncation using the caller-facing direction vocabulary.
+ *
+ * Fragment masking runs after the selected truncator so fragments cut from a
+ * multiline secret are masked. Masking can expand the retained text (for
+ * example one single-character fragment replaced many times), so the masked
+ * result is re-bounded against the same byte cap and the final truncation
+ * metadata is derived from that bounded output while source totals stay intact.
+ */
 export function truncateContent(content: string, options: TruncationOptions = {}): TruncationResult {
-	const result =
-		options.direction === "last"
-			? truncateTail(content, options)
-			: options.direction === "both"
-				? truncateMiddle(content, options)
-				: truncateHead(content, options);
-	const masked =
-		options.maskMultilineSecretFragments === false
-			? result.content
-			: maskSecretsForText(result.content, activePlainSecrets());
+	const result = truncateByDirection(content, options);
+	if (options.maskMultilineSecretFragments === false) return result;
+	const masked = maskSecretsForText(result.content, activePlainSecrets());
 	if (masked === result.content) return result;
+	const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
+	const maskedBytes = Buffer.byteLength(masked, "utf-8");
+	if (maskedBytes <= maxBytes) {
+		return {
+			...result,
+			content: masked,
+			...(result.outputBytes !== undefined ? { outputBytes: maskedBytes } : {}),
+		};
+	}
+	const finalResult = truncateByDirection(masked, options);
 	return {
-		...result,
-		content: masked,
-		...(result.outputBytes !== undefined ? { outputBytes: Buffer.byteLength(masked, "utf-8") } : {}),
+		...finalResult,
+		totalLines: result.totalLines,
+		totalBytes: result.totalBytes,
 	};
 }
 

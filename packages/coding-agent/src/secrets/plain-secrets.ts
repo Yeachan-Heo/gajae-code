@@ -79,14 +79,42 @@ export function multilineSecretFragments(contents: readonly string[]): string[] 
 	return result;
 }
 
-function escapeRegExp(value: string): string {
-	return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+const REDACTED_MARKER = "[REDACTED]";
+
+interface TextRange {
+	start: number;
+	end: number;
+}
+
+function findRedactedMarkerRanges(text: string): TextRange[] {
+	const ranges: TextRange[] = [];
+	let index = text.indexOf(REDACTED_MARKER);
+	while (index !== -1) {
+		ranges.push({ start: index, end: index + REDACTED_MARKER.length });
+		index = text.indexOf(REDACTED_MARKER, index + REDACTED_MARKER.length);
+	}
+	return ranges;
+}
+
+function overlapsProtectedRange(start: number, end: number, ranges: readonly TextRange[]): boolean {
+	let low = 0;
+	let high = ranges.length;
+	while (low < high) {
+		const mid = (low + high) >>> 1;
+		if (ranges[mid]!.end <= start) low = mid + 1;
+		else high = mid;
+	}
+	return low < ranges.length && ranges[low]!.start < end;
 }
 
 /**
  * Mask line fragments of configured multi-line plain secrets that remain in
  * truncated output. Whole-value redaction cannot match a fragment whose other
- * lines were cut away, so mask those fragments fail-closed.
+ * lines were cut away, so mask those fragments fail-closed. Every occurrence
+ * is located in the original text and overlapping ranges are merged so a
+ * later-starting fragment cannot survive because an earlier match consumed
+ * its start. Existing replacement markers are left intact so repeated masking
+ * passes stay idempotent and cannot expand output again.
  */
 export function maskMultilineSecretFragments(text: string, contents: readonly string[]): string {
 	if (text.length === 0 || !contents.some(content => MULTILINE_BREAK_RE.test(content))) return text;
@@ -94,6 +122,35 @@ export function maskMultilineSecretFragments(text: string, contents: readonly st
 	if (fragments.length === 0) return text;
 	const present = fragments.filter(fragment => text.includes(fragment));
 	if (present.length === 0) return text;
-	const pattern = present.map(escapeRegExp).join("|");
-	return text.replace(new RegExp(pattern, "gu"), "[REDACTED]");
+	const protectedRanges = text.includes(REDACTED_MARKER) ? findRedactedMarkerRanges(text) : [];
+	const matches: TextRange[] = [];
+	for (const fragment of present) {
+		let index = text.indexOf(fragment);
+		while (index !== -1) {
+			const end = index + fragment.length;
+			if (protectedRanges.length === 0 || !overlapsProtectedRange(index, end, protectedRanges)) {
+				matches.push({ start: index, end });
+			}
+			index = text.indexOf(fragment, index + 1);
+		}
+	}
+	if (matches.length === 0) return text;
+	matches.sort((a, b) => a.start - b.start || a.end - b.end);
+	const merged: TextRange[] = [];
+	for (const range of matches) {
+		const last = merged[merged.length - 1];
+		if (last && range.start < last.end) {
+			if (range.end > last.end) last.end = range.end;
+			continue;
+		}
+		merged.push({ ...range });
+	}
+	let output = "";
+	let cursor = 0;
+	for (const range of merged) {
+		output += text.slice(cursor, range.start) + REDACTED_MARKER;
+		cursor = range.end;
+	}
+	output += text.slice(cursor);
+	return output;
 }

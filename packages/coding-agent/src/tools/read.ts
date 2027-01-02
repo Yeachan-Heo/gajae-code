@@ -1904,33 +1904,6 @@ function isVideoTranscriptSelector(selector: string | undefined): boolean {
 	return selector === "transcript" || selector?.endsWith(":transcript") === true;
 }
 
-/** Whether the request explicitly asks for raw/verbatim output. */
-function isRawReadRequest(rawPath: string): boolean {
-	const conflictUri = parseConflictUri(rawPath);
-	if (conflictUri) return false;
-	const urlTarget = parseReadUrlTarget(rawPath);
-	if (urlTarget) return urlTarget.raw === true;
-	const internalTarget = splitInternalUrlSel(normalizeInternalUrlInput(rawPath), {
-		activeSkillNames: getActiveSkills().map(skill => skill.name),
-	});
-	if (InternalUrlRouter.instance().canHandle(internalTarget.path)) {
-		if (internalTarget.sel === undefined) return false;
-		try {
-			return isRawSelector(parseSel(internalTarget.sel));
-		} catch {
-			return false;
-		}
-	}
-	if (splitMediaReadTarget(rawPath)) return false;
-	const { sel } = splitPathAndSel(rawPath);
-	if (sel === undefined) return false;
-	try {
-		return isRawSelector(parseSel(sel));
-	} catch {
-		return false;
-	}
-}
-
 /**
  * Mask line fragments of configured multi-line plain secrets that survive a
  * line/column cut. Whole-value masking cannot recognize a fragment whose
@@ -1938,9 +1911,9 @@ function isRawReadRequest(rawPath: string): boolean {
  */
 function maskReadResultSecretFragments(
 	result: AgentToolResult<ReadToolDetails>,
-	rawPath: string,
+	rawRequested: boolean,
 ): AgentToolResult<ReadToolDetails> {
-	if (!hasActivePlainSecrets() || isRawReadRequest(rawPath)) return result;
+	if (!hasActivePlainSecrets() || rawRequested) return result;
 	let changed = false;
 	const mask = (text: string): string => {
 		const masked = maskActiveMultilineSecretFragments(text);
@@ -3814,13 +3787,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		_toolContext?: AgentToolContext,
 	): Promise<AgentToolResult<ReadToolDetails>> {
 		const boundary = this.session.credentialBoundary;
+		const routeState = { raw: false };
 		const result =
 			!boundary || getActiveCredentialBoundary()
-				? await this.#execute(_toolCallId, params, signal, _onUpdate, _toolContext)
+				? await this.#execute(_toolCallId, params, signal, _onUpdate, _toolContext, routeState)
 				: await runWithCredentialBoundary(boundary, () =>
-						this.#execute(_toolCallId, params, signal, _onUpdate, _toolContext),
+						this.#execute(_toolCallId, params, signal, _onUpdate, _toolContext, routeState),
 					);
-		return maskReadResultSecretFragments(result, params.path);
+		return maskReadResultSecretFragments(result, routeState.raw);
 	}
 
 	async #execute(
@@ -3829,6 +3803,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<ReadToolDetails>,
 		_toolContext?: AgentToolContext,
+		routeState: { raw: boolean } = { raw: false },
 	): Promise<AgentToolResult<ReadToolDetails>> {
 		let { path: readPath } = params;
 		const urlReadsDisabled = !this.session.settings.get("fetch.enabled");
@@ -3867,6 +3842,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 		const parsedUrlTarget = parseReadUrlTarget(readPath);
 		if (parsedUrlTarget) {
+			routeState.raw = parsedUrlTarget.raw === true;
 			if (params.transcriptLanguage != null) throw new ToolError(languageError);
 			if (!this.session.settings.get("fetch.enabled")) {
 				throw new ToolError("URL reads are disabled by settings.");
@@ -3969,6 +3945,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				activeSkillNames: getActiveSkills().map(skill => skill.name),
 			});
 			const parsed = parseSel(internalTarget.sel);
+			routeState.raw = isRawSelector(parsed);
 			if (internalTarget.sel !== undefined && parsed.kind === "none") {
 				throw new ToolError(`Invalid internal URL selector "${internalTarget.sel}".`);
 			}
@@ -3986,6 +3963,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			}
 			const archiveSubPath = splitPathAndSel(archivePath.archiveSubPath);
 			const archiveParsed = parseSel(archiveSubPath.sel);
+			routeState.raw = isRawSelector(archiveParsed);
 			return this.#readArchive(
 				readPath,
 				archiveParsed,
@@ -4005,6 +3983,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		const localTarget = mediaTarget ?? splitPathAndSel(readPath);
 		const localReadPath = localTarget.path;
 		const parsed = parseSel(mediaTarget ? undefined : localTarget.sel);
+		routeState.raw = !mediaTarget && isRawSelector(parsed);
 
 		await assertLocalOnlyReadPathsResolved([localReadPath], this.session.cwd, !urlReadsDisabled);
 		let absolutePath = resolveReadPath(localReadPath, this.session.cwd);

@@ -1932,12 +1932,11 @@ export async function executeReadUrl(
 		assertOwner();
 		cacheReadUrlEntry(session, params.path, params.raw ?? false, cacheEntry);
 	}
+	const prefix = cacheEntry.output.slice(0, preambleChars);
+	const maskedPrefix =
+		effectiveDirection !== "head" && !params.raw ? maskActiveMultilineSecretFragments(prefix) : prefix;
 	const output =
-		effectiveDirection !== "head"
-			? needsArtifact
-				? `${cacheEntry.output.slice(0, preambleChars)}${truncation.content}${wrappedSuffix}`
-				: cacheEntry.output
-			: truncation.content;
+		effectiveDirection !== "head" ? `${maskedPrefix}${truncation.content}${wrappedSuffix}` : truncation.content;
 	const details: ReadUrlToolDetails = {
 		...cacheEntry.details,
 		truncated: Boolean(cacheEntry.details.truncated || needsArtifact),
@@ -1975,16 +1974,7 @@ export async function executeReadUrl(
 		});
 	}
 
-	const result = resultBuilder.done();
-	if (params.raw) return result;
-	const maskedContent = result.content.map(block => {
-		if (block.type !== "text") return block;
-		const masked = maskActiveMultilineSecretFragments(block.text);
-		return masked === block.text ? block : { ...block, text: masked };
-	});
-	return maskedContent.some((block, index) => block !== result.content[index])
-		? { ...result, content: maskedContent }
-		: result;
+	return resultBuilder.done();
 }
 
 // =============================================================================

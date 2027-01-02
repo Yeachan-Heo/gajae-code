@@ -19,6 +19,7 @@ import { ReadTool } from "@gajae-code/coding-agent/tools/read";
 import { WriteTool } from "@gajae-code/coding-agent/tools/write";
 import { specialHandlers } from "@gajae-code/coding-agent/web/scrapers";
 import * as scrapers from "@gajae-code/coding-agent/web/scrapers/types";
+import { maskMultilineSecretFragments } from "../../src/secrets/plain-secrets";
 import * as urlGuard from "../../src/web/insane/url-guard";
 
 const FIRST_PART = "MLFIRSTPART-4444";
@@ -362,5 +363,136 @@ describe("read multiline secret cut fragments", () => {
 			context,
 		);
 		expect(await fsp.readFile(file, "utf-8")).toBe(`line 1\n${longOurs}\nline N\n`);
+	});
+
+	it("masks a clipped context line and a later fragment longer than the column cap", async () => {
+		const contextSecret = "MLCONTEXTFIRST";
+		const longSecret = "Z".repeat(300);
+		const { cwd, settings } = await secretSettings(root, { secret: `${contextSecret}\n${longSecret}` });
+		trackSettings(settings);
+		settings.override("tools.outputMaxColumns", 64);
+		const file = path.join(cwd, "clipped-fragments.txt");
+		await fsp.writeFile(file, `${"a".repeat(200)}${contextSecret}\n${longSecret}\n`);
+		const tool = wrapToolWithMetaNotice(new ReadTool(createSession(cwd, settings)));
+		const context = createContext(settings, cwd);
+
+		const cases: Array<{ name: string; truncation?: "head" | "last" | "both" }> = [
+			{ name: "default" },
+			{ name: "last", truncation: "last" },
+			{ name: "both", truncation: "both" },
+		];
+		for (const testCase of cases) {
+			const result = await tool.execute(
+				`clipped-${testCase.name}`,
+				{ path: `${file}:2-2`, ...(testCase.truncation ? { truncation: testCase.truncation } : {}) },
+				undefined,
+				undefined,
+				context,
+			);
+			const text = textOf(result);
+			expect(text).not.toContain(contextSecret);
+			expect(text).not.toContain(contextSecret.slice(4));
+			expect(text).not.toContain("Z".repeat(16));
+		}
+	});
+
+	it("masks overlapping multiline secret fragments without leaving a later suffix visible", async () => {
+		const firstPrefix = "A".repeat(80);
+		const shared = "B".repeat(20);
+		const tail = "C".repeat(150);
+		const secret = `${firstPrefix}${shared}\n${shared}${tail}`;
+		const { cwd, settings } = await secretSettings(root, { secret });
+		trackSettings(settings);
+		const file = path.join(cwd, "overlapping-fragments.txt");
+		await fsp.writeFile(file, `${firstPrefix}${shared}${tail}`);
+		const tool = wrapToolWithMetaNotice(new ReadTool(createSession(cwd, settings)));
+		const result = await tool.execute("overlap", { path: file }, undefined, undefined, createContext(settings, cwd));
+		const text = textOf(result);
+		expect(text).not.toContain("C".repeat(24));
+		expect(text).not.toContain("A".repeat(24));
+		expect(text).toContain("[REDACTED]");
+	});
+
+	it("masks fragments for SQLite tables and archive members named raw while preserving selector raw", async () => {
+		const { cwd, settings } = await secretSettings(root);
+		trackSettings(settings);
+		const tool = wrapToolWithMetaNotice(new ReadTool(createSession(cwd, settings)));
+		const context = createContext(settings, cwd);
+
+		const dbPath = path.join(cwd, "raw-table.sqlite");
+		const db = new Database(dbPath, { create: true, strict: true });
+		try {
+			db.run("CREATE TABLE raw (id INTEGER PRIMARY KEY, value TEXT)");
+			db.prepare("INSERT INTO raw (id, value) VALUES (?, ?)").run(1, MULTILINE_SECRET);
+		} finally {
+			db.close();
+		}
+		const sqliteResult = await tool.execute(
+			"sqlite-raw-table",
+			{ path: `${dbPath}:raw` },
+			undefined,
+			undefined,
+			context,
+		);
+		const sqliteText = textOf(sqliteResult);
+		expect(sqliteText).not.toContain(FIRST_PART);
+		expect(sqliteText).not.toContain(SECOND_PART);
+		expect(sqliteText).toContain("[REDACTED]");
+
+		const archivePath = path.join(cwd, "raw-member.tar.gz");
+		await fsp.writeFile(archivePath, await new Bun.Archive({ raw: MULTILINE_SECRET }, { compress: "gzip" }).bytes());
+		const archiveResult = await tool.execute(
+			"archive-raw-member",
+			{ path: `${archivePath}:raw` },
+			undefined,
+			undefined,
+			context,
+		);
+		const archiveText = textOf(archiveResult);
+		expect(archiveText).not.toContain(FIRST_PART);
+		expect(archiveText).not.toContain(SECOND_PART);
+		expect(archiveText).toContain("[REDACTED]");
+
+		const archiveRawResult = await tool.execute(
+			"archive-raw-member-selector",
+			{ path: `${archivePath}:raw:raw` },
+			undefined,
+			undefined,
+			context,
+		);
+		expect(textOf(archiveRawResult)).toContain(MULTILINE_SECRET);
+	});
+
+	it("keeps URL output byte-bounded after fragment masking and stays idempotent on markers", async () => {
+		const { cwd, settings } = await secretSettings(root, { secret: "x\ny" });
+		trackSettings(settings);
+		settings.override("fetch.enabled", true);
+		const session = createSession(cwd, settings);
+		const url = "https://example.com/budget-secret";
+		vi.spyOn(scrapers, "loadPage").mockImplementation(async requestedUrl => ({
+			ok: true,
+			status: 200,
+			contentType: "text/plain",
+			finalUrl: requestedUrl,
+			content: "x".repeat(49_000),
+		}));
+		const tool = wrapToolWithMetaNotice(new ReadTool(session));
+		const result = await tool.execute(
+			"url-budget",
+			{ path: url },
+			undefined,
+			undefined,
+			createContext(settings, cwd),
+		);
+		const text = textOf(result);
+		expect(Buffer.byteLength(text, "utf-8")).toBeLessThan(60 * 1024);
+		expect(text).not.toContain("x".repeat(64));
+		expect(result.details?.meta?.truncation).toBeDefined();
+		expect(result.details?.meta?.truncation?.truncatedBy).toBe("bytes");
+		expect(result.details?.meta?.truncation?.artifactId).toBeDefined();
+
+		const once = maskMultilineSecretFragments("R".repeat(3), ["R\nbullet"]);
+		expect(once).toBe("[REDACTED][REDACTED][REDACTED]");
+		expect(maskMultilineSecretFragments(once, ["R\nbullet"])).toBe(once);
 	});
 });
