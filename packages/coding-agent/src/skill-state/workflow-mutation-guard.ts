@@ -8281,9 +8281,12 @@ function allTargetsAllowlisted(cwd: string, targets: ExtractedTargets, sessionId
 
 const MAX_FILE_BACKED_INTERPRETER_SCRIPT_BYTES = 64 * 1024;
 
-type FileBackedScriptRead = { ok: true; text: string } | { ok: false; reason: string };
+type FileBackedScriptRead = { ok: true; text: string; resolvedPath: string } | { ok: false; reason: string };
 
-/** Read a regular script file without executing it; report why an incomplete scan could not read it. */
+/**
+ * Resolve a runtime-followed script operand to its regular file target. A loop,
+ * dangling link, or non-regular target stays uninspectable rather than clear.
+ */
 async function readFileBackedScript(cwd: string, operand: string): Promise<FileBackedScriptRead> {
 	if (shellWordHasExpansion(operand) || hasUnquotedGlobCharacters(operand)) {
 		return { ok: false, reason: "operand could not be resolved" };
@@ -8292,9 +8295,15 @@ async function readFileBackedScript(cwd: string, operand: string): Promise<FileB
 	if (!cleaned || cleaned === "-") return { ok: false, reason: "operand does not name a script file" };
 	const { absolutePath, unknown } = resolveRawPath(cwd, cleaned);
 	if (unknown || !absolutePath) return { ok: false, reason: "path could not be resolved" };
+	let resolvedPath: string;
+	try {
+		resolvedPath = await fs.realpath(absolutePath);
+	} catch {
+		return { ok: false, reason: "unreadable" };
+	}
 	let before: fsSync.Stats;
 	try {
-		before = await fs.lstat(absolutePath);
+		before = await fs.lstat(resolvedPath);
 	} catch {
 		return { ok: false, reason: "unreadable" };
 	}
@@ -8302,7 +8311,7 @@ async function readFileBackedScript(cwd: string, operand: string): Promise<FileB
 	if (before.size > MAX_FILE_BACKED_INTERPRETER_SCRIPT_BYTES) return { ok: false, reason: "oversized" };
 	let handle: fs.FileHandle | undefined;
 	try {
-		handle = await fs.open(absolutePath, fsSync.constants.O_RDONLY | (fsSync.constants.O_NOFOLLOW ?? 0));
+		handle = await fs.open(resolvedPath, fsSync.constants.O_RDONLY | (fsSync.constants.O_NOFOLLOW ?? 0));
 		const stat = await handle.stat();
 		if (
 			!stat.isFile() ||
@@ -8317,11 +8326,63 @@ async function readFileBackedScript(cwd: string, operand: string): Promise<FileB
 		}
 		const buffer = await Bun.file(handle.fd).bytes();
 		if (buffer.byteLength > MAX_FILE_BACKED_INTERPRETER_SCRIPT_BYTES) return { ok: false, reason: "oversized" };
-		return { ok: true, text: Buffer.from(buffer).toString("utf8") };
+		const afterHandle = await handle.stat();
+		if (
+			!afterHandle.isFile() ||
+			afterHandle.dev !== before.dev ||
+			afterHandle.ino !== before.ino ||
+			afterHandle.size !== before.size
+		) {
+			return { ok: false, reason: "changed while reading" };
+		}
+		const after = await fs.lstat(resolvedPath).catch(() => undefined);
+		if (!after?.isFile() || after.dev !== before.dev || after.ino !== before.ino || after.size !== before.size) {
+			return { ok: false, reason: "changed while reading" };
+		}
+		let stillResolved: string;
+		try {
+			stillResolved = await fs.realpath(absolutePath);
+		} catch {
+			return { ok: false, reason: "changed while reading" };
+		}
+		if (stillResolved !== resolvedPath) return { ok: false, reason: "changed while reading" };
+		return { ok: true, text: Buffer.from(buffer).toString("utf8"), resolvedPath };
 	} catch {
 		return { ok: false, reason: "unreadable" };
 	} finally {
 		await handle?.close().catch(() => undefined);
+	}
+}
+
+type ScriptCandidateInspection =
+	| { kind: "file"; path: string }
+	| { kind: "directory" }
+	| { kind: "missing" }
+	| { kind: "unreadable" };
+
+/**
+ * Inspect a script import/module candidate the way the runtime resolves it,
+ * following symlinks while keeping dangling links, loops, and non-regular
+ * targets visibly uninspectable.
+ */
+async function inspectScriptCandidate(candidate: string): Promise<ScriptCandidateInspection> {
+	try {
+		const real = await fs.realpath(candidate);
+		const stat = await fs.lstat(real).catch(() => undefined);
+		if (!stat) return { kind: "unreadable" };
+		if (stat.isFile()) return { kind: "file", path: real };
+		if (stat.isDirectory()) return { kind: "directory" };
+		return { kind: "unreadable" };
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		const existing = await fs.lstat(candidate).catch(() => undefined);
+		if (existing) {
+			if (existing.isDirectory()) return { kind: "directory" };
+			// An existing entry whose realpath failed is a dangling link, loop, or
+			// unreadable target; it is not a missing candidate.
+			return { kind: "unreadable" };
+		}
+		return code === "ENOENT" ? { kind: "missing" } : { kind: "unreadable" };
 	}
 }
 
@@ -8440,16 +8501,24 @@ function fileBackedJavaScriptIsOpaque(script: string): boolean {
 	return interpreterCodeContainsWriteApi(script, "js", undefined, { allowLiteralFilesystemModules: true });
 }
 
-function collectJavaScriptRelativeImportSpecifiers(script: string): string[] {
-	const specs = new Set<string>();
-	const addSource = (source: string | undefined): void => {
+interface JavaScriptImportSpecifier {
+	specifier: string;
+	staticImport: boolean;
+}
+
+function collectJavaScriptRelativeImportSpecifiers(script: string): JavaScriptImportSpecifier[] {
+	const specs = new Map<string, boolean>();
+	const addSource = (source: string | undefined, staticImport: boolean): void => {
 		if (!source) return;
-		if (source.startsWith("./") || source.startsWith("../") || source.startsWith("/")) specs.add(source);
+		if (!(source.startsWith("./") || source.startsWith("../") || source.startsWith("/"))) return;
+		const previous = specs.get(source);
+		if (previous === undefined) specs.set(source, staticImport);
+		else if (!staticImport) specs.set(source, false);
 	};
-	const addRaw = (raw: string | undefined): void => {
+	const addRaw = (raw: string | undefined, staticImport: boolean): void => {
 		if (!raw) return;
 		const literal = simpleLiteral(raw.trim());
-		if (literal !== null) addSource(literal);
+		if (literal !== null) addSource(literal, staticImport);
 	};
 	let index = 0;
 	while (index < script.length) {
@@ -8489,13 +8558,13 @@ function collectJavaScriptRelativeImportSpecifiers(script: string): string[] {
 			}
 			if (script[cursor] === "*" || script[cursor] === "{") {
 				const clause = readJavaScriptImportClause(script, cursor);
-				if (clause) addSource(clause.source);
+				if (clause) addSource(clause.source, true);
 			}
 			index += loader[1].length;
 			continue;
 		}
 		if (loader[1] === "require") {
-			if (script[cursor] === "(") addRaw(readArg(script, cursor + 1)?.raw);
+			if (script[cursor] === "(") addRaw(readArg(script, cursor + 1)?.raw, false);
 			index += loader[1].length;
 			continue;
 		}
@@ -8504,7 +8573,7 @@ function collectJavaScriptRelativeImportSpecifiers(script: string): string[] {
 			continue;
 		}
 		if (script[cursor] === "(") {
-			addRaw(readArg(script, cursor + 1)?.raw);
+			addRaw(readArg(script, cursor + 1)?.raw, false);
 			index += loader[1].length;
 			continue;
 		}
@@ -8514,14 +8583,14 @@ function collectJavaScriptRelativeImportSpecifiers(script: string): string[] {
 		}
 		const direct = readJavaScriptStringLiteralToken(script, cursor);
 		if (direct) {
-			addSource(direct.value);
+			addSource(direct.value, true);
 		} else {
 			const clause = readJavaScriptImportClause(script, cursor);
-			if (clause) addSource(clause.source);
+			if (clause) addSource(clause.source, true);
 		}
 		index += loader[1].length;
 	}
-	return [...specs];
+	return [...specs.entries()].map(([specifier, staticImport]) => ({ specifier, staticImport }));
 }
 
 function collectJavaScriptModuleBindings(
@@ -10730,8 +10799,6 @@ async function collectFileBackedInterpreterScriptTargets(
 			return;
 		}
 		const scriptDir = resolved.absolutePath ? path.dirname(resolved.absolutePath) : effectiveCwd;
-		const scriptBaseDir = resolved.absolutePath ? path.dirname(resolved.absolutePath) : undefined;
-		const pythonSearchRoot = pythonRootHint ?? scriptDir;
 		const operandMatchesPath = (rawPath: string): boolean => {
 			const target = resolveRawPath(effectiveCwd, rawPath);
 			if (target.unknown || !target.absolutePath || !resolved.absolutePath) return false;
@@ -10752,6 +10819,7 @@ async function collectFileBackedInterpreterScriptTargets(
 			if (!earlierHeredoc) return;
 		}
 		let sourceText: string;
+		let scriptRealDir = scriptDir;
 		if (earlierHeredoc) {
 			sourceText = earlierHeredoc.body;
 		} else {
@@ -10763,7 +10831,13 @@ async function collectFileBackedInterpreterScriptTargets(
 				return;
 			}
 			sourceText = read.text;
+			scriptRealDir = path.dirname(read.resolvedPath);
 		}
+		const pythonSearchRoot = pythonRootHint ?? scriptRealDir;
+		// Bun/Node resolve relative imports and expose __dirname/import.meta.dir from
+		// the resolved real directory; Python __file__ and bash BASH_SOURCE/$0 keep
+		// the path spelling given on the command line.
+		const interpreterScriptDir = fact.language === "js" ? scriptRealDir : scriptDir;
 		let scanSource = sourceText;
 		let scanLanguage = fact.language;
 		if (fact.xargsCommand) {
@@ -10785,7 +10859,13 @@ async function collectFileBackedInterpreterScriptTargets(
 				`The file-backed script \`${fact.operand}\` uses opaque JavaScript execution (eval, Function, dynamic require/import, or reflective module loading); its writes could not be verified statically.`,
 			);
 		}
-		const scanned = scanFileBackedScriptTargets(scanSource, scanLanguage, effectiveCwd, initialEnv, scriptBaseDir);
+		const scanned = scanFileBackedScriptTargets(
+			scanSource,
+			scanLanguage,
+			effectiveCwd,
+			initialEnv,
+			interpreterScriptDir,
+		);
 		for (const detail of scanned.undeterminedDetails ?? []) addUndeterminedDetail(merged, detail);
 		if (scanned.unknown || scanned.unresolved) {
 			markUndetermined(
@@ -10844,8 +10924,8 @@ async function collectFileBackedInterpreterScriptTargets(
 				`The file-backed script \`${fact.operand}\` path could not be resolved statically; its relative imports were not inspected.`,
 			);
 		} else if (fact.language === "js") {
-			for (const specifier of collectJavaScriptRelativeImportSpecifiers(sourceText)) {
-				const base = path.resolve(scriptDir, specifier);
+			for (const { specifier, staticImport } of collectJavaScriptRelativeImportSpecifiers(sourceText)) {
+				const base = path.resolve(scriptRealDir, specifier);
 				const candidates = [
 					base,
 					...FILE_BACKED_JS_IMPORT_EXTENSIONS.map(extension => `${base}${extension}`),
@@ -10854,20 +10934,22 @@ async function collectFileBackedInterpreterScriptTargets(
 				let imported: string | undefined;
 				let unreadable = false;
 				for (const candidate of candidates) {
-					try {
-						const stat = await fs.lstat(candidate);
-						if (stat.isFile()) {
-							imported = candidate;
-							break;
-						}
-					} catch (error) {
-						if ((error as NodeJS.ErrnoException).code !== "ENOENT") unreadable = true;
+					const inspection = await inspectScriptCandidate(candidate);
+					if (inspection.kind === "file") {
+						imported = candidate;
+						break;
 					}
+					if (inspection.kind === "unreadable") unreadable = true;
 				}
 				if (!imported) {
-					markUndetermined(
-						`The file-backed script \`${fact.operand}\` imports \`${specifier}\`, which could not be read (${unreadable ? "unreadable" : "not found"}); its writes could not be verified statically.`,
-					);
+					// A missing static ESM import fails module linking before evaluation, so
+					// it cannot execute the importing module; a missing require/import() can be
+					// caught at runtime, and a broken link target stays uninspectable.
+					if (unreadable || !staticImport) {
+						markUndetermined(
+							`The file-backed script \`${fact.operand}\` imports \`${specifier}\`, which could not be read (${unreadable ? "unreadable" : "not found"}); its writes could not be verified statically.`,
+						);
+					}
 					continue;
 				}
 				await visit({ operand: imported, language: "js", cwd: effectiveCwd, ...earlierContext });
@@ -10881,10 +10963,10 @@ async function collectFileBackedInterpreterScriptTargets(
 			for (const load of workerAnalysis.loads) {
 				const bases =
 					load.resolution === "module"
-						? [scriptDir]
+						? [scriptRealDir]
 						: path.isAbsolute(load.specifier)
 							? [""]
-							: [...new Set([effectiveCwd, scriptDir])];
+							: [...new Set([effectiveCwd, scriptRealDir])];
 				let found = false;
 				let unreadable = false;
 				const resolvedLoads = new Set<string>();
@@ -10896,16 +10978,13 @@ async function collectFileBackedInterpreterScriptTargets(
 						...FILE_BACKED_JS_IMPORT_EXTENSIONS.map(extension => path.join(basePath, `index${extension}`)),
 					];
 					for (const candidate of candidates) {
-						try {
-							const stat = await fs.lstat(candidate);
-							if (stat.isFile()) {
-								found = true;
-								resolvedLoads.add(candidate);
-								break;
-							}
-						} catch (error) {
-							if ((error as NodeJS.ErrnoException).code !== "ENOENT") unreadable = true;
+						const inspection = await inspectScriptCandidate(candidate);
+						if (inspection.kind === "file") {
+							found = true;
+							resolvedLoads.add(candidate);
+							break;
 						}
+						if (inspection.kind === "unreadable") unreadable = true;
 					}
 				}
 				if (!found) {
@@ -10923,10 +11002,9 @@ async function collectFileBackedInterpreterScriptTargets(
 				candidatePath: string,
 				moduleLabel: string,
 			): Promise<"found" | "missing" | "unreadable"> => {
-				try {
-					await fs.lstat(candidatePath);
-				} catch (error) {
-					if ((error as NodeJS.ErrnoException).code === "ENOENT") return "missing";
+				const inspection = await inspectScriptCandidate(candidatePath);
+				if (inspection.kind === "missing") return "missing";
+				if (inspection.kind !== "file") {
 					markUndetermined(
 						`The file-backed script \`${fact.operand}\` imports \`${moduleLabel}\`, which exists but could not be read; its writes could not be verified statically.`,
 					);
@@ -10948,17 +11026,14 @@ async function collectFileBackedInterpreterScriptTargets(
 					if (initStatus === "unreadable") return;
 					if (index < parts.length) {
 						if (initStatus === "found") continue;
-						try {
-							const directory = await fs.lstat(packageDir);
-							if (!directory.isDirectory()) return;
-						} catch (error) {
-							if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-								markUndetermined(
-									`The file-backed script \`${fact.operand}\` imports \`${prefix.join(".")}\`, which exists but could not be read; its writes could not be verified statically.`,
-								);
-							}
+						const directory = await inspectScriptCandidate(packageDir);
+						if (directory.kind === "unreadable") {
+							markUndetermined(
+								`The file-backed script \`${fact.operand}\` imports \`${prefix.join(".")}\`, which exists but could not be read; its writes could not be verified statically.`,
+							);
 							return;
 						}
+						if (directory.kind !== "directory") return;
 						continue;
 					}
 					if (initStatus === "found") return;
@@ -10968,7 +11043,7 @@ async function collectFileBackedInterpreterScriptTargets(
 			};
 			for (const directive of collectPythonImportDirectives(sourceText)) {
 				if (directive.level === 0 && PYTHON_BUILTIN_MODULES.has(directive.moduleParts[0] ?? "")) continue;
-				let anchor = scriptDir;
+				let anchor = scriptRealDir;
 				for (let up = 1; up < directive.level; up++) {
 					const parent = path.dirname(anchor);
 					if (parent === anchor) break;

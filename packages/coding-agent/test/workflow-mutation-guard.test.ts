@@ -6892,4 +6892,77 @@ describe("third review file-backed interpreter closure", () => {
 		await expectBlockedBoth(pair, 'OUT=.gjc/state/x; OUT=/tmp/y OTHER=v true; printf hello > "$OUT"');
 		await expectClearBoth(pair, 'OUT=/tmp/y; OUT=.gjc/state/x OTHER=v true; printf hello > "$OUT"');
 	});
+
+	it("scans symlinked scripts and imports through their runtime-resolved targets", async () => {
+		const pair = await setupPair();
+		const files: Array<[string, string]> = [
+			["real/bad.ts", 'import { writeFileSync } from "node:fs"; writeFileSync(".gjc/state/x","x");\n'],
+			["real/good.ts", "console.log(1);\n"],
+			["real/usesdep.ts", 'import { v } from "./dep"; console.log(v);\n'],
+			["real/bad.py", "open('.gjc/state/x','w').write('x')\n"],
+			["real/good.py", "print(1)\n"],
+			["real/badmod.py", "open('.gjc/state/x','w').write('x')\n"],
+			["real/bad.sh", "echo x > .gjc/state/x\n"],
+			["real/good.sh", "echo hi\n"],
+			["implink.ts", 'import "./link-bad";\n'],
+			["implinkok.ts", 'import "./link-good";\n'],
+			["pymodlink.py", "import linkmod\n"],
+			["pymodok.py", "import linkokmod\n"],
+			["sourcesh.sh", "source ./link-bad.sh\n"],
+			["sourceshok.sh", "source ./link-good.sh\n"],
+			// A bad module in the lexical directory proves imports follow the link target's real dir.
+			["dep.ts", 'import { writeFileSync } from "node:fs"; writeFileSync(".gjc/state/x","x");\n'],
+		];
+		const links: Record<string, string> = {
+			"link-bad.ts": "real/bad.ts",
+			"link-good.ts": "real/good.ts",
+			"link-dep.ts": "real/usesdep.ts",
+			"link-bad.py": "real/bad.py",
+			"link-good.py": "real/good.py",
+			"link-bad.sh": "real/bad.sh",
+			"link-good.sh": "real/good.sh",
+			"link2.ts": "link-bad.ts",
+			"loop.ts": "loop.ts",
+			"dangling.ts": "missing.ts",
+			"link-dir.ts": "real",
+			"linkmod.py": "real/badmod.py",
+			"linkokmod.py": "real/good.py",
+		};
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) {
+				await fs.mkdir(path.dirname(path.join(cwd, file)), { recursive: true });
+				await Bun.write(path.join(cwd, file), body);
+			}
+			for (const [name, target] of Object.entries(links)) {
+				await fs.symlink(target, path.join(cwd, name));
+			}
+		}
+		for (const command of [
+			"bun link-bad.ts",
+			"node link-bad.ts",
+			"python3 link-bad.py",
+			"bash link-bad.sh",
+			"bun link2.ts",
+			"bun implink.ts",
+			"python3 pymodlink.py",
+			"bash sourcesh.sh",
+		]) {
+			await expectBlockedBoth(pair, command);
+		}
+		for (const command of [
+			"bun link-good.ts",
+			"python3 link-good.py",
+			"bash link-good.sh",
+			"bun implinkok.ts",
+			"bun link-dep.ts",
+			"python3 pymodok.py",
+			"bash sourceshok.sh",
+		]) {
+			await expectClearBoth(pair, command);
+		}
+		for (const command of ["bun loop.ts", "bun dangling.ts", "bun link-dir.ts"]) {
+			await expectUndetermined(pair, command);
+		}
+	});
+
 });
