@@ -6428,6 +6428,80 @@ describe("third review file-backed interpreter closure", () => {
 		await expectClearBoth(pair, "node reok.mjs");
 	});
 
+	it("resolves runtime JS/TS module forms and marks unresolved imports undetermined", async () => {
+		const pair = await setupPair();
+		const badBody =
+			'import { writeFileSync } from "node:fs"; writeFileSync(".gjc/state/x", "x"); export const v = 1;\n';
+		const files: Array<[string, string]> = [
+			["fx.ts", badBody],
+			["fm.mts", badBody],
+			["fc.cts", badBody],
+			["ft.tsx", badBody],
+			["pk/package.json", '{"main":"lib/go.ts"}\n'],
+			["pk/lib/go.ts", badBody],
+			["pm/package.json", '{"module":"m.js"}\n'],
+			["pm/m.js", badBody],
+			["ix/index.mts", badBody],
+			["safe.ts", "export const v = 1;\n"],
+			["okix/index.ts", "export const v = 1;\n"],
+			["i_js2ts.ts", 'import "./fx.js";\nconsole.log(1);\n'],
+			["i_mjs2mts.ts", 'import "./fm.mjs";\nconsole.log(1);\n'],
+			["i_cjs2cts.ts", 'import "./fc.cjs";\nconsole.log(1);\n'],
+			["i_mts.ts", 'import "./fm";\nconsole.log(1);\n'],
+			["i_cts.ts", 'import "./fc";\nconsole.log(1);\n'],
+			["i_jsx2tsx.ts", 'import "./ft.jsx";\nconsole.log(1);\n'],
+			["i_js2tsx.ts", 'import "./ft.js";\nconsole.log(1);\n'],
+			["i_pkgmain.ts", 'import "./pk";\nconsole.log(1);\n'],
+			["i_pkgmod.ts", 'import "./pm";\nconsole.log(1);\n'],
+			["i_indexmts.ts", 'import "./ix";\nconsole.log(1);\n'],
+			["i_query.ts", 'import "./fx.ts?x=1";\nconsole.log(1);\n'],
+			["i_slash.ts", 'import "./pk/";\nconsole.log(1);\n'],
+			["i_enc.ts", 'import "./f%78.ts";\nconsole.log(1);\n'],
+			["i_req.ts", 'require("./fx.js");\n'],
+			["i_dyn.ts", 'import("./fm.mjs");\n'],
+			["i_ok.ts", 'import { v } from "./safe.js"; console.log(v);\n'],
+			["i_ok_index.ts", 'import "./okix";\nconsole.log(1);\n'],
+			["i_gone.ts", 'import "./gone";\nconsole.log(1);\n'],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) {
+				await fs.mkdir(path.dirname(path.join(cwd, file)), { recursive: true });
+				await Bun.write(path.join(cwd, file), body);
+			}
+			await Bun.write(path.join(cwd, "i_fileurl.ts"), `import "file://${cwd}/fx.ts";\nconsole.log(1);\n`);
+			await Bun.write(path.join(cwd, "i_abs.ts"), `import "${cwd}/fx.ts";\nconsole.log(1);\n`);
+		}
+		for (const command of [
+			"bun i_js2ts.ts",
+			"bun i_mjs2mts.ts",
+			"bun i_cjs2cts.ts",
+			"bun i_mts.ts",
+			"bun i_cts.ts",
+			"bun i_jsx2tsx.ts",
+			"bun i_js2tsx.ts",
+			"bun i_indexmts.ts",
+			"bun i_query.ts",
+			"bun i_req.ts",
+			"bun i_dyn.ts",
+			"bun i_fileurl.ts",
+			"bun i_abs.ts",
+		]) {
+			await expectBlockedBoth(pair, command);
+		}
+		for (const command of [
+			"bun i_pkgmain.ts",
+			"bun i_pkgmod.ts",
+			"bun i_slash.ts",
+			"bun i_enc.ts",
+			"bun i_gone.ts",
+		]) {
+			await expectUndetermined(pair, command);
+		}
+		for (const command of ["bun i_ok.ts", "bun i_ok_index.ts"]) {
+			await expectClearBoth(pair, command);
+		}
+	});
+
 	it("follows literal file-backed shell source and eval and marks dynamic forms undetermined", async () => {
 		const pair = await setupPair();
 		const files: Array<[string, string]> = [
@@ -6899,6 +6973,7 @@ describe("third review file-backed interpreter closure", () => {
 			["real/bad.ts", 'import { writeFileSync } from "node:fs"; writeFileSync(".gjc/state/x","x");\n'],
 			["real/good.ts", "console.log(1);\n"],
 			["real/usesdep.ts", 'import { v } from "./dep"; console.log(v);\n'],
+			["real/dep.ts", "export const v = 1;\n"],
 			["real/bad.py", "open('.gjc/state/x','w').write('x')\n"],
 			["real/good.py", "print(1)\n"],
 			["real/badmod.py", "open('.gjc/state/x','w').write('x')\n"],
