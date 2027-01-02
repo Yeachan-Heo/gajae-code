@@ -618,8 +618,8 @@ export interface CredentialDispatchTicket {
 export interface BindUnboundCredentialsToOriginOptions {
 	/** Skip rows the auth broker must never export (loopback or unbound local-inference keys). */
 	excludeBrokerRestrictedLocalInference?: boolean;
-	/** Leave OAuth sign-ins unbound. */
-	apiKeysOnly?: boolean;
+	/** Bind only API keys with one of these stored values; other keys and OAuth sign-ins stay unbound. */
+	apiKeys?: ReadonlySet<string>;
 }
 
 /** Handed to a caller that is committing a provider endpoint origin change. */
@@ -1269,21 +1269,26 @@ const USAGE_CACHE_PREFIX = "usage_cache:";
 export const ORIGIN_QUARANTINE_CACHE_PREFIX = "credential-origin-quarantine:";
 const ORIGIN_QUARANTINE_TTL_SECONDS = 315_360_000;
 /**
- * Set once stored keys from versions without endpoint origins have been handled. New databases are
- * created with it, so only an upgraded database is ever migrated, and only on its first load.
+ * Discovery evidence for a request sent with the literal stored API key `key`. Saved model catalogs
+ * hash it into their provenance, so changing this format hides which key fetched an existing catalog.
  */
-export const LEGACY_ORIGIN_MIGRATION_CACHE_KEY = "credential-origin-migration:v1";
-
-/** A provider whose stored keys are declared to belong to its configured endpoint. */
-export interface LegacyCredentialOriginTarget {
-	provider: string;
-	/** Endpoint configured now. */
-	baseUrl: string;
-	/** Endpoints that served the provider's last saved model catalog; empty when unknown. */
-	catalogBaseUrls: readonly string[];
-	/** The catalog was saved by a version without the quarantine, so by one that sent the stored key. */
-	catalogPredatesQuarantine: boolean;
+function storedLiteralEvidence(
+	generation: number,
+	storageProvider: string,
+	key: string,
+	forkGenerationFingerprint = "",
+): string {
+	return crypto
+		.createHash("sha256")
+		.update(`${generation}\u0000stored-literal\u0000${storageProvider}\u0000${key}${forkGenerationFingerprint}`)
+		.digest("hex");
 }
+
+/**
+ * Generations tried when looking for the key that fetched a saved catalog. The counter restarts with
+ * each process and grows when credentials change; a launch that only reads the stored key uses 2.
+ */
+const MAX_RECORDED_EVIDENCE_GENERATION = 64;
 
 /**
  * Report-shape version per provider. Bump when a provider's limits change
@@ -2333,12 +2338,7 @@ export class AuthStorage {
 							process.env[credential.key] === undefined,
 					);
 		if (storedLiteral) {
-			return crypto
-				.createHash("sha256")
-				.update(
-					`${generation}\u0000stored-literal\u0000${storageProvider}\u0000${storedLiteral.key}${forkGenerationFingerprint}`,
-				)
-				.digest("hex");
+			return storedLiteralEvidence(generation, storageProvider, storedLiteral.key, forkGenerationFingerprint);
 		}
 		let selectedCredential: ({ index: number } & StoredCredential) | undefined;
 		try {
@@ -5113,65 +5113,40 @@ export class AuthStorage {
 		}
 	}
 
-	/** Whether this local database still holds keys from before the one-time origin migration. */
-	isLegacyOriginMigrationPending(): boolean {
-		// Broker rows belong to the broker host, which binds them itself.
-		if (!this.#store.bindUnboundCredentialsToOrigin || this.#store.bindUnboundCredentialsToOriginRemote) return false;
-		return this.#store.getCache(LEGACY_ORIGIN_MIGRATION_CACHE_KEY) !== "1";
-	}
-
 	/**
-	 * Bind keys saved before origins were recorded to the endpoint their provider already uses (#9174).
-	 * Runs once per upgraded database: the previous version sent these keys to the same configured
-	 * `baseUrl`, so this exposes them to no new endpoint. Later originless rows stay quarantined.
+	 * Bind API keys saved before origins were recorded to `baseUrl`, but only keys that were already
+	 * used there (#9174). Every other originless credential stays quarantined.
 	 *
-	 * A saved catalog from another endpoint means the provider moved, so its keys are not bound. An
-	 * existing quarantine marker does not record why it was written, so clearing one requires proof
-	 * that the key was used there: a catalog from the configured endpoint that predates the quarantine.
-	 *
-	 * @returns the providers whose keys were bound.
-	 * @throws when the store rejects a bind; the migration then stays pending.
+	 * @param isRecordedEvidence whether a discovery evidence value is the one saved with a catalog that
+	 * was fetched from `baseUrl`.
+	 * @returns whether a key was bound.
 	 */
-	migrateLegacyCredentialOrigins(targets: Iterable<LegacyCredentialOriginTarget>): string[] {
-		if (!this.isLegacyOriginMigrationPending()) return [];
-		// Cache reads and writes swallow SQLite errors. Record completion first and read it back, so a
-		// store that cannot remember the migration, or hides a quarantine marker, never binds a key.
-		this.#setLegacyOriginMigrationDone(true);
-		if (this.isLegacyOriginMigrationPending()) return [];
-		try {
-			return this.#bindLegacyKeys(targets);
-		} catch (error) {
-			this.#setLegacyOriginMigrationDone(false);
-			throw error;
-		}
-	}
-
-	#setLegacyOriginMigrationDone(done: boolean): void {
-		const expiresAtSec = done ? Math.floor(Date.now() / 1000) + ORIGIN_QUARANTINE_TTL_SECONDS : 0;
-		this.#store.setCache(LEGACY_ORIGIN_MIGRATION_CACHE_KEY, done ? "1" : "", expiresAtSec);
-	}
-
-	#bindLegacyKeys(targets: Iterable<LegacyCredentialOriginTarget>): string[] {
-		const migrated: string[] = [];
-		for (const { provider, baseUrl, catalogBaseUrls, catalogPredatesQuarantine } of targets) {
-			const storageProvider = resolveOAuthStorageProvider(provider);
-			const origin = resolveCanonicalHttpUrl(baseUrl)?.origin;
-			if (origin === undefined || !this.hasUnboundCredentials(storageProvider)) continue;
-			if (catalogBaseUrls.some(url => resolveCanonicalHttpUrl(url)?.origin !== origin)) continue;
-			const provenUse = catalogBaseUrls.length > 0 && catalogPredatesQuarantine;
-			if (!provenUse && this.#hasOriginQuarantineMarker(storageProvider)) continue;
-			if (this.#store.bindUnboundCredentialsToOrigin!(storageProvider, baseUrl, { apiKeysOnly: true }) === 0) {
-				continue;
+	bindProvenLegacyApiKeys(
+		provider: string,
+		baseUrl: string,
+		isRecordedEvidence: (evidence: string) => boolean,
+	): boolean {
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		const apiKeys = new Set<string>();
+		for (const { credential } of this.#store.listAuthCredentials(storageProvider)) {
+			if (credential.type !== "api_key" || credential.origin !== undefined) continue;
+			for (let generation = 1; generation <= MAX_RECORDED_EVIDENCE_GENERATION; generation++) {
+				if (!isRecordedEvidence(storedLiteralEvidence(generation, storageProvider, credential.key))) continue;
+				apiKeys.add(credential.key);
+				break;
 			}
-			const rows = this.#store.listAuthCredentials(storageProvider);
-			this.#setStoredCredentials(
-				storageProvider,
-				rows.map(row => ({ id: row.id, credential: row.credential, revision: row.revision })),
-			);
-			this.#resetProviderAssignments(storageProvider);
-			migrated.push(provider);
 		}
-		return migrated;
+		// A hybrid store binds only its local fallback rows here; the broker host binds its own.
+		if (!apiKeys.size || !this.#store.bindUnboundCredentialsToOrigin?.(storageProvider, baseUrl, { apiKeys })) {
+			return false;
+		}
+		const rows = this.#store.listAuthCredentials(storageProvider);
+		this.#setStoredCredentials(
+			storageProvider,
+			rows.map(row => ({ id: row.id, credential: row.credential, revision: row.revision })),
+		);
+		this.#resetProviderAssignments(storageProvider);
+		return true;
 	}
 
 	/** Snapshot the provider-aware quarantine set so staged reloads can roll it back. */
@@ -11247,11 +11222,6 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				this.#createAuthCredentialsTable();
 				this.#createOAuthRefreshCompletionTrigger();
 				this.#writeAuthSchemaVersion(AUTH_SCHEMA_VERSION);
-				// No key here can predate origins, so an originless one is never a legacy row.
-				this.#db.run("INSERT OR REPLACE INTO cache(key, value, expires_at) VALUES (?, '1', ?)", [
-					LEGACY_ORIGIN_MIGRATION_CACHE_KEY,
-					Math.floor(Date.now() / 1000) + ORIGIN_QUARANTINE_TTL_SECONDS,
-				]);
 				return;
 			}
 
@@ -12113,7 +12083,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			for (const row of rows) {
 				const credential = deserializeCredential(row);
 				if (!credential || credential.origin !== undefined) continue;
-				if (options?.apiKeysOnly && credential.type !== "api_key") continue;
+				if (options?.apiKeys && !(credential.type === "api_key" && options.apiKeys.has(credential.key))) continue;
 				if (excludeBrokerRestricted && isBrokerRestrictedLocalInferenceCredential(providerName, credential))
 					continue;
 				const serialized = serializeCredential(providerName, { ...credential, origin: canonicalOrigin });

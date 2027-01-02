@@ -130,6 +130,13 @@ export function createRowScopedAuthCredentialStore(
 			return rejectProvider("replace provider credentials");
 		};
 	}
+	const bindUnbound = store.bindUnboundCredentialsToOrigin;
+	if (bindUnbound) {
+		methods.bindUnboundCredentialsToOrigin = providerName => {
+			assertProvider(providerName, "bind");
+			return rejectProvider("bind all provider credentials");
+		};
+	}
 	const refreshOAuth = store.refreshOAuthCredential;
 	if (refreshOAuth) {
 		methods.refreshOAuthCredential = (
