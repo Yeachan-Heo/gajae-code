@@ -34,7 +34,7 @@ For normal file-like reads, `splitPathAndSel()` in `packages/coding-agent/src/to
 | `:N` / `:LN` | Start at 1-indexed line `N`, open-ended. |
 | `:A-B` / `:LA-LB` | Inclusive 1-indexed line range. |
 | `:A+C` / `:LA+LC` | `C` lines starting at `A`; tool converts this to end line `A + C - 1`. |
-| `:range:raw` or `:raw:range` | Same line selection, but raw output. |
+| `:range:raw` or `:raw:range` | Same line selection, but raw output. Bounded ranges apply the explicit end exactly with no leading/trailing context; open-ended ranges keep existing behavior. |
 
 Validation in `parseLineRangeChunk()`:
 - line numbers are 1-indexed; `:0` throws.
@@ -43,7 +43,7 @@ Validation in `parseLineRangeChunk()`:
 
 Selector parsing intentionally falls through for unrecognized trailing `:...`; archive and SQLite paths consume their own colon syntax.
 
-URL selectors are parsed separately in `packages/coding-agent/src/tools/fetch.ts` and support only `:raw`, `:N`, `:A-B`, and `:A+C` — no optional `L` prefix there.
+URL selectors are parsed separately in `packages/coding-agent/src/tools/fetch.ts` and support `:raw`, `:N`, `:A-B`, `:A+C`, comma-separated multi-range selectors, and compound `:range:raw` / `:raw:range` — no optional `L` prefix there. Trailing selector components win over literal colons in the URL path, query, or fragment; percent-encode a literal colon tail (for example `%3A1`) when it would otherwise parse as a selector. A trailing `:raw` may be peeled after a query or fragment, and range-shaped or compound selectors are peeled after query/fragment trailing components too. A path ending in `:<digits>` followed by `:raw` keeps the literal path colon; use `:raw:<digits>` for a raw numeric line selector in that case. Per #9161, a colon inside the URL authority is always a port or userinfo separator, never a line selector: `https://example.com:8080`, `https://[::1]:8080`, `https://user:pass@example.com:80`, and `www.example.com:8080` keep their authority with no line offset. Add a trailing slash before a selector on a bare host URL (`https://example.com/:80`); range-shaped and compound selectors work after paths, host:port authorities, queries, and fragments.
 
 ## Outputs
 - Single-shot `AgentToolResult` built through `toolResult()` in `packages/coding-agent/src/tools/tool-result.ts`.
@@ -67,7 +67,7 @@ URL selectors are parsed separately in `packages/coding-agent/src/tools/fetch.ts
    - `gjc read <path> --truncation head|last|both` passes the explicit direction through to the same tool payload.
 2. It tries URL handling first via `parseReadUrlTarget()` from `packages/coding-agent/src/tools/fetch.ts`.
    - Plain URL reads call `executeReadUrl()`.
-   - URL reads with line selectors load or refresh the URL cache with `loadReadUrlCacheEntry()` and paginate the cached text locally with `#buildInMemoryTextResult()`.
+   - URL reads with line selectors load or refresh the URL cache with `loadReadUrlCacheEntry()` and paginate the cached text locally with `#buildInMemoryTextResult()` for a single range or `#buildInMemoryMultiRangeResult()` for multi-range selectors.
 3. If not a web URL, it checks `session.internalRouter.canHandle(...)`.
    - Internal URLs are resolved with `internalRouter.resolve()`.
    - `agent://` query extraction (`/path` or `?q=`) bypasses pagination and returns the extracted content directly.
@@ -90,7 +90,7 @@ URL selectors are parsed separately in `packages/coding-agent/src/tools/fetch.ts
    - markit-converted document
    - structural summary for parseable code/prose
    - streamed text/line-range read
-9. Local text reads are streamed by `streamLinesFromFile()` rather than loading the whole file. The tool adds up to 3 lines of context before/after explicit bounded ranges.
+9. Local text reads are streamed by `streamLinesFromFile()` rather than loading the whole file. Non-raw explicit ranges add 1 leading and 3 trailing context lines; bounded raw ranges add no context.
 10. Non-empty contiguous local reads are recorded in the file-read cache for edit recovery.
 11. If suffix resolution happened, the first text block is prefixed with `[Path '...' not found; resolved to '...' via suffix match]`.
 
@@ -121,7 +121,7 @@ For supported [Astra audio inputs](../models.md#local-audio-with-gpt-63-astra), 
   - Bare local text uses the receipt budgets (`read.receiptBudgetLines` / `read.receiptBudgetBytes`), whose factory defaults are 50 lines and 10 KiB, and keeps the tail by default (`read.truncation` controls the configured direction). `read.defaultLimit` defaults to 300, but it is a collection/selection limit, not the bare receipt window.
   - Bare archive members use the shared 3000-line / 50 KiB cap and keep the tail by default.
   - Converted documents, notebooks, URLs, and directory listings default to head; explicit `truncation` selects another end when that route supports it.
-  - Explicit ranges expand by `RANGE_LEADING_CONTEXT_LINES = 1` / `RANGE_TRAILING_CONTEXT_LINES = 3` on the constrained sides only.
+  - Explicit non-raw ranges expand by `RANGE_LEADING_CONTEXT_LINES = 1` / `RANGE_TRAILING_CONTEXT_LINES = 3` on the constrained sides only.
   - Non-raw output uses `resolveFileDisplayMode()`:
     - optional line numbers when `readLineNumbers === true`
     - raw mode suppresses both
@@ -247,8 +247,8 @@ Notes: ...
 
 ---
 ```
-- URL truncation keeps the `URL:`/`Content-Type:`/`Method:` (and `Notes:`) preamble intact. `head` retains the historical whole-output byte accounting; explicit `last`/`both` apply the 300-line / 50 KiB cap to the body only and then reattach the preamble.
-- URL truncation metadata (`totalLines` / `totalBytes` and shown counts) describes the body window, not the preamble. The preamble offset is recorded when the output is built; artifact rehydration stores a separate wrapped-coordinate offset so delimiter text is never rediscovered from content.
+- URL truncation keeps the `URL:`/`Content-Type:`/`Method:` (and `Notes:`) preamble intact for plain URL reads and non-bounded single-range reads. `head` retains the historical whole-output byte accounting; explicit `last`/`both` apply the 300-line / 50 KiB cap to the body only and then reattach the preamble. Bounded raw single-range selectors return only their selected lines. URL multi-range selectors select line coordinates against the cached URL output (including its header preamble when present) and return only their selected blocks without automatically reattaching the preamble.
+- For plain and non-raw single-range URL reads, URL truncation metadata (`totalLines` / `totalBytes` and shown counts) describes the body window, not the preamble. For URL multi-range reads, and for bounded raw single-range `head` caps, metadata describes cached-output line coordinates including the preamble so absolute shown ranges and continuation offsets remain consistent with URL selectors. The preamble offset is recorded when the output is built; artifact rehydration stores a separate wrapped-coordinate offset so delimiter text is never rediscovered from content.
 
 - `method` records the winning path (`json`, `feed`, `text`, `alternate-markdown`, `md-suffix`, `content-negotiation`, `image`, `markit`, `llms.txt`, `raw`, `raw-html`, etc.).
 - URL reads may return an inline image block when the fetched resource is a supported image and survives resizing.
@@ -284,9 +284,9 @@ Notes: ...
   - `DEFAULT_MAX_BYTES = 50 * 1024`
 - Local bare text uses `read.receiptBudgetLines` / `read.receiptBudgetBytes` (factory defaults: 50 lines / 10 KiB); `read.defaultLimit` defaults to 300 but is not the receipt window size.
 - Bare archive members use `DEFAULT_MAX_LINES = 3000` and `DEFAULT_MAX_BYTES = 50 KiB`; converted documents, notebooks, URLs, and directories default to head.
-- Explicit line ranges add `1` leading and `3` trailing context lines on the constrained sides (`RANGE_LEADING_CONTEXT_LINES` / `RANGE_TRAILING_CONTEXT_LINES`).
+- Non-raw explicit line ranges add `1` leading and `3` trailing context lines on the constrained sides (`RANGE_LEADING_CONTEXT_LINES` / `RANGE_TRAILING_CONTEXT_LINES`). Bounded raw ranges (`:A-B:raw`, `:raw:A-B`, `:A+C:raw`) add no context and honor the explicit end exactly; plain `:raw` and open-ended `:A-:raw` keep their existing behavior.
 - File streaming chunk size: `8 * 1024` bytes (`READ_CHUNK_SIZE`).
-- Local streamed byte budget for line reads: `max(DEFAULT_MAX_BYTES, maxLinesToCollect * 512)`.
+- Local streamed byte budget for non-raw line reads: `max(DEFAULT_MAX_BYTES, maxLinesToCollect * 512)`. Local single-range raw reads (bounded, plain, or open-ended) use `max(2 MiB, tools.readArtifactSpillThreshold * 1024)` instead; local multi-range raw blocks use the per-block cap described under Notes (see Limits multi-range caps).
 - Structural summaries only run when file size `<= 2 MiB` and line count `<= 20_000`.
 - Image input max: `20 MiB`.
 - Directory tree caps for local directories: depth `2`, per-directory children `12`.
@@ -299,7 +299,7 @@ Notes: ...
   - render width `120`, column width `40`
   - single-row record payload `50 KiB` (the truncation notice is appended after it)
   - busy timeout `3000` ms
-- URL output caps are 300 lines / 50 KiB. For URL `last` / `both`, those caps describe body bytes/lines only; the preamble is always reattached. URL `head` keeps the historical whole-output accounting for byte-identical compatibility. SQLite row/schema/query/raw reads ignore `truncation` and use their own query/sample limits.
+- URL plain output caps are 300 lines / 50 KiB. URL single-range selector output (including bounded raw) uses the default in-memory 3000-line / 50 KiB limit; URL multi-range selectors use per-block caps matching line-range multi reads: `max(50 KiB, min(requested lines, 3000) * 512)` bytes. For URL `last` / `both`, single-range caps describe body bytes/lines only; the preamble is reattached for non-bounded reads, while bounded raw ranges return only the selected lines. URL `head` keeps the historical whole-output accounting for byte-identical compatibility. SQLite row/schema/query/raw reads ignore `truncation` and use their own query/sample limits.
 - Inline fetched URL images:
   - source bytes cap `20 MiB`
   - post-resize inline output cap `300 KiB`
@@ -322,7 +322,13 @@ Notes: ...
 
 ## Notes
 - `readSchema` examples include `https://example.com:L1-L40`, but URL selector parsing in `packages/coding-agent/src/tools/fetch.ts` does not accept `L` prefixes.
-- Raw reads omit line anchors to preserve verbatim content.
+- Raw reads omit line anchors to preserve verbatim content. Single-range bounded raw reads (`:A-B:raw`, `:raw:A-B`, `:A+C:raw`) use the explicit end exactly and add no leading/trailing context or continuation footer (genuine byte/line caps still produce truncation metadata and the output-meta cap notice when wrapped); this applies across local files, ACP buffers, archives, converted documents, notebooks, internal URLs, and web URLs. Multi-range raw selectors are exact on routes with multi-range selection (local files, ACP buffers, archives, converted documents, notebooks, internal URLs, and web URLs). Plain `:raw` and open-ended file-like/internal `:A-:raw` keep existing behavior; web URL selectors use `:raw`, `:raw:<digits>`, or bounded `:A-B:raw` / `:raw:A-B` selectors (a literal `:<digits>` path tail before `:raw` is preserved) and do not accept open-ended `A-` ranges.
+- Lines are LF-delimited and preserve CR bytes verbatim from CRLF input; bounded raw ranges follow the same line splitting as other reads.
+- Bounded raw single-range caps depend on the read route: local files and converted-document/notebook explicit selector reads use `max(2 MiB, tools.readArtifactSpillThreshold * 1024)`; ACP buffers, archive members, internal URLs (except `skill://` and `embedded://` reads, which intentionally bypass result limits), and URL selector reads use the default in-memory 3000-line / 50 KiB budget. Multi-range blocks use the per-block caps described under Limits.
+- Multi-range block caps and disclosure notices are provided by the shared renderer introduced in #9157; this change routes converted-document and web-URL multi-range selectors (raw and non-raw) through that renderer so capped blocks receive the same disclosure and aggregate truncation metadata.
+- When an oversized line cannot fit a byte budget, window selection keeps a UTF-8-safe partial line rather than returning an empty window: `last` keeps the byte-capped suffix, `head` keeps the byte-capped prefix, and `both` keeps the same half-budget tail preview as single-range `both`. This applies to shared in-memory selection (ACP, archives, converted documents, notebooks, internal and web URLs), local streaming multi-range head previews, and multi-range oversized single-line blocks in every direction. Truncation metadata carries `partialLine` with the retained byte count and source-line size, the body disclosure or wrapper notice names the retained side, and retained preview bytes never split a multibyte UTF-8 character.
+- When `tools.outputMaxColumns` clips a non-raw multi-range partial-line preview, the column cap keeps the retained side: head partials keep the prefix and tail partials keep the suffix so the end of the line remains visible. `partialLine.bytes`, output byte metadata, and the block disclosure then report the actually displayed byte amount and side; a head preview's display ellipsis is not counted as selected content bytes. Single-range column-clipped partial previews retain merged-dev behavior pinned by `read-goldens` (`changed/giant-last-partial.json`).
+- Multi-range block disclosures reuse #9157's `disclosurePath` form. Web URL raw multi-range disclosures include the `:raw` selector needed to replay the cached raw URL render; non-URL routes keep the displayed path plus numeric range suffix used by #9157's disclosure renderer, so following those notices performs a normal range read.
 - `splitPathAndSel()` intentionally treats unknown trailing `:...` as part of the path so `archive.zip:inner/file` and `db.sqlite:table:key` still work.
 - `resolveReadPath()` contains macOS-specific filename fallbacks for screenshot timestamps, NFD Unicode normalization, and curly apostrophes.
 - A bare `/` resolves to the session cwd, not the filesystem root.
