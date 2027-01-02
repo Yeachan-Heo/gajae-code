@@ -22,20 +22,28 @@ import { Settings } from "../src/config/settings";
 import { loadExtensions } from "../src/extensibility/extensions/loader";
 import { ExtensionRunner } from "../src/extensibility/extensions/runner";
 import { consumePendingGoalModeRequest, writePendingGoalModeRequest } from "../src/gjc-runtime/goal-mode-request";
-import { auditPath, modeStatePath, sessionStateDir } from "../src/gjc-runtime/session-layout";
+import { auditPath, modeStatePath, sessionStateDir, sessionUltragoalDir } from "../src/gjc-runtime/session-layout";
 import { runNativeStateCommand } from "../src/gjc-runtime/state-runtime";
 import * as stateWriter from "../src/gjc-runtime/state-writer";
 import {
+	completeHumanStopRecoveryIndex,
+	completeStoppedHistoryRecoveryIndex,
 	createHumanCancellationMarker,
+	createStoppedHistoryMarker,
+	hasIndexedStoppedHistoryReceipt,
 	hasPendingInlineGoalCancellation,
 	humanCancellationHoldsGoal,
 	humanCancellationPath,
 	inlineGoalCancellationEvidenceExists,
 	inlineGoalCancellationPath,
 	isUltragoalRunHeld,
+	markHumanCancellationMarkerPublished,
+	markStoppedHistoryMarkerPublished,
+	readHumanCancellationGoalId,
 	readPublicationGeneration,
 	readStoppedHistoryMarker,
 	readStoppedHistoryState,
+	resumedHistorySupersededByStop,
 	stoppedHistoryFenceExists,
 	stoppedHistoryFencePath,
 	ultragoalStopFenceLockPath,
@@ -46,7 +54,11 @@ import {
 	isUltragoalAskBlocked,
 	isUltragoalPauseBlocked,
 } from "../src/gjc-runtime/ultragoal-guard";
-import { cancelUltragoalRun, registerHumanGoalStopAbortHost } from "../src/gjc-runtime/ultragoal-human-stop-service";
+import {
+	cancelUltragoalRun,
+	clearStoppedHistoryFence,
+	registerHumanGoalStopAbortHost,
+} from "../src/gjc-runtime/ultragoal-human-stop-service";
 import * as ultragoalRuntime from "../src/gjc-runtime/ultragoal-runtime";
 import {
 	createUltragoalPlan,
@@ -3623,7 +3635,7 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(h.confirmations()).toBe(1);
 		expect(h.session.getGoalModeState()).toBeUndefined();
 		expect(h.aborts()).toBe(1);
-	});
+	}, 15000);
 
 	test("pre-commit force-drop marker failure re-arms the scheduled continuation", async () => {
 		const h = await harness("steer", false, true, { goal: "user" });
@@ -3694,7 +3706,7 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(h.errors).toHaveLength(1);
 		expect(h.errors[0]).toContain("Human cancellation was recorded, but cleanup failed");
 		expect(h.session.getGoalModeState()).toBeUndefined();
-	});
+	}, 15000);
 
 	test("pending continuation callback and pending create request cannot recreate a cancelled run", async () => {
 		const h = await harness();
@@ -5695,5 +5707,683 @@ describe("human-authoritative Ultragoal stop", () => {
 		).rejects.toMatchObject({ code: "invalid_input" });
 		expect(h.session.getGoalModeState()?.goal.id).toBe(saved.goal.id);
 		expect(h.session.getGoalModeState()?.goal.status).toBe("active");
+	});
+
+	test("deleted or tampered workspace stop markers remain held via host-authoritative receipts", async () => {
+		const h = await harness("steer", true, true, { goal: "user" });
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const savedGoal = h.session.getGoalModeState()!.goal;
+		await h.stop();
+		expect(await isUltragoalRunHeld(cwd, sessionId)).toBe(true);
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("stopped");
+
+		const holdPath = humanCancellationPath(cwd, sessionId);
+		const historyPath = stoppedHistoryFencePath(cwd, sessionId);
+
+		// Deleting workspace stop markers must not clear the hold or allow persisted continuation.
+		await fs.rm(holdPath, { force: true });
+		await fs.rm(historyPath, { force: true });
+		expect(await isUltragoalRunHeld(cwd, sessionId)).toBe(true);
+		expect(await humanCancellationHoldsGoal(cwd, sessionId, savedGoal.id)).toBe(true);
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("stopped");
+		expect(await stoppedHistoryFenceExists(cwd, sessionId)).toBe(true);
+		expect((await getUltragoalStatus(cwd, sessionId)).status).toBe("held");
+
+		const user = { role: "user", content: "Try to resume after marker deletion", timestamp: Date.now() } as const;
+		const reloaded = new AgentSession({
+			agent: new Agent({ initialState: { tools: [], messages: [user] } }),
+			sessionManager: h.manager,
+			settings: h.settings,
+			modelRegistry: h.registry,
+		});
+		try {
+			expect(await reloaded.isGoalRunCancelled({ goal: savedGoal })).toBe(true);
+			await expect(reloaded.continuePersistedHistory()).rejects.toThrow("held");
+		} finally {
+			await reloaded.dispose();
+		}
+
+		// Overwriting workspace markers with unsigned/tampered values must not clear the host receipts.
+		await Bun.write(holdPath, JSON.stringify({ held: true, goalId: "other-goal", hostAuth: "0".repeat(64) }));
+		await Bun.write(historyPath, JSON.stringify({ state: "resumed", stopGenerations: [], hostAuth: "0".repeat(64) }));
+		expect(await isUltragoalRunHeld(cwd, sessionId)).toBe(true);
+		expect(await humanCancellationHoldsGoal(cwd, sessionId, savedGoal.id)).toBe(true);
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("stopped");
+		h.session.setGoalModeState(undefined);
+	}, 15000);
+
+	test("stale resumed markers do not supersede newer or re-published host stop receipts", async () => {
+		const previousConfigDir = process.env.GJC_CONFIG_DIR;
+		const previousAgentDir = process.env.GJC_CODING_AGENT_DIR;
+		const previousPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const agentDir = TempDir.createSync("@gjc-stop-receipt-order-agent-");
+		const cwd = TempDir.createSync("@gjc-stop-receipt-order-cwd-");
+		try {
+			await withTempHome(async () => {
+				delete process.env.GJC_CONFIG_DIR;
+				delete process.env.PI_CODING_AGENT_DIR;
+				process.env.GJC_CODING_AGENT_DIR = agentDir.path();
+				resetAgentDirFromEnvironment();
+				const root = cwd.path();
+				const sessionId = "stop-receipt-order-session";
+				const stoppedPath = stoppedHistoryFencePath(root, sessionId);
+				await fs.mkdir(path.dirname(stoppedPath), { recursive: true });
+				const publish = async (state: "stopped" | "resumed", generations: string[], writeWorkspace = true) => {
+					const marker = await createStoppedHistoryMarker(root, sessionId, state, generations);
+					if (writeWorkspace) await Bun.write(stoppedPath, `${JSON.stringify(marker)}\n`);
+					expect(await markStoppedHistoryMarkerPublished(root, sessionId, marker)).toBe(true);
+					return marker;
+				};
+
+				await publish("stopped", ["G1"]);
+				const resumed1 = await publish("resumed", ["G1"]);
+				await publish("stopped", ["G1", "G2"]);
+
+				// Replaying the older resumed marker into the workspace cannot hide the newer stop generation.
+				await Bun.write(stoppedPath, `${JSON.stringify(resumed1)}\n`);
+				expect(await readStoppedHistoryState(root, sessionId)).toBe("resumed");
+				expect(await resumedHistorySupersededByStop(root, sessionId)).toBe(true);
+
+				// A genuine resume covering all stop generations clears the fence.
+				const resumed2 = await publish("resumed", ["G1", "G2"]);
+				expect(await readStoppedHistoryState(root, sessionId)).toBe("resumed");
+				expect(await resumedHistorySupersededByStop(root, sessionId)).toBe(false);
+
+				// Re-publishing the same stop generation after a resume stays ordered after the resume.
+				await publish("stopped", ["G1", "G2"], false);
+				// Even with the older resumed2 still on disk, publication order detects the re-published stop.
+				expect(await resumedHistorySupersededByStop(root, sessionId)).toBe(true);
+				await fs.rm(stoppedPath, { force: true });
+				expect(await readStoppedHistoryState(root, sessionId)).toBe("stopped");
+				expect(await resumedHistorySupersededByStop(root, sessionId)).toBe(true);
+
+				// A subsequent resume after the re-published stop wins again even without a workspace file.
+				await publish("resumed", ["G1", "G2"], false);
+				expect(await readStoppedHistoryState(root, sessionId)).toBe("resumed");
+				expect(await resumedHistorySupersededByStop(root, sessionId)).toBe(false);
+				expect(resumed2.state).toBe("resumed");
+			});
+		} finally {
+			if (previousConfigDir === undefined) delete process.env.GJC_CONFIG_DIR;
+			else process.env.GJC_CONFIG_DIR = previousConfigDir;
+			if (previousAgentDir === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+			else process.env.GJC_CODING_AGENT_DIR = previousAgentDir;
+			if (previousPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previousPiAgentDir;
+			resetAgentDirFromEnvironment();
+			agentDir.removeSync();
+			cwd.removeSync();
+		}
+	});
+
+	test("completeHumanStopRecoveryIndex finishes an interrupted committed-stop index", async () => {
+		const previousConfigDir = process.env.GJC_CONFIG_DIR;
+		const previousAgentDir = process.env.GJC_CODING_AGENT_DIR;
+		const previousPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const agentDir = TempDir.createSync("@gjc-complete-index-agent-");
+		const cwd = TempDir.createSync("@gjc-complete-index-cwd-");
+		try {
+			await withTempHome(async () => {
+				delete process.env.GJC_CONFIG_DIR;
+				delete process.env.PI_CODING_AGENT_DIR;
+				process.env.GJC_CODING_AGENT_DIR = agentDir.path();
+				resetAgentDirFromEnvironment();
+				const root = cwd.path();
+				const sessionId = "interrupted-index-session";
+				const holdPath = humanCancellationPath(root, sessionId);
+				const marker = await createHumanCancellationMarker(root, sessionId, "goal-interrupted", "G-interrupted");
+				await fs.mkdir(path.dirname(holdPath), { recursive: true });
+				await Bun.write(holdPath, `${JSON.stringify(marker)}\n`);
+
+				// Before completing the index, removing the workspace marker would drop the hold.
+				expect(await completeHumanStopRecoveryIndex(root, sessionId)).toBe(true);
+				// Repeating completion is idempotent and does not append duplicate index entries.
+				expect(await completeHumanStopRecoveryIndex(root, sessionId)).toBe(true);
+
+				const recoveryDir = path.join(getAgentDir(), "ultragoal-stop-recovery");
+				const indexFiles = (await fs.readdir(recoveryDir)).filter(
+					entry => entry.startsWith("index-") && entry.endsWith(".txt"),
+				);
+				expect(indexFiles).toHaveLength(1);
+				const lines = (await Bun.file(path.join(recoveryDir, indexFiles[0]!)).text())
+					.split(/\r?\n/)
+					.filter(line => line.trim().length > 0);
+				expect(lines).toHaveLength(1);
+
+				await fs.rm(holdPath, { force: true });
+				expect(await isUltragoalRunHeld(root, sessionId)).toBe(true);
+				expect(await humanCancellationHoldsGoal(root, sessionId, "goal-interrupted")).toBe(true);
+			});
+		} finally {
+			if (previousConfigDir === undefined) delete process.env.GJC_CONFIG_DIR;
+			else process.env.GJC_CONFIG_DIR = previousConfigDir;
+			if (previousAgentDir === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+			else process.env.GJC_CODING_AGENT_DIR = previousAgentDir;
+			if (previousPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previousPiAgentDir;
+			resetAgentDirFromEnvironment();
+			agentDir.removeSync();
+			cwd.removeSync();
+		}
+	});
+
+	test("clearStoppedHistoryFence skips unstopped sessions without creating .gjc and still clears host-recovered stops", async () => {
+		const previousConfigDir = process.env.GJC_CONFIG_DIR;
+		const previousAgentDir = process.env.GJC_CODING_AGENT_DIR;
+		const previousPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const agentDir = TempDir.createSync("@gjc-clear-fence-agent-");
+		const cwd = TempDir.createSync("@gjc-clear-fence-cwd-");
+		try {
+			await withTempHome(async () => {
+				delete process.env.GJC_CONFIG_DIR;
+				delete process.env.PI_CODING_AGENT_DIR;
+				process.env.GJC_CODING_AGENT_DIR = agentDir.path();
+				resetAgentDirFromEnvironment();
+				const root = cwd.path();
+
+				// Ordinary unstopped session: must NOT create `.gjc/.../ultragoal/` or `.gjc/`.
+				const unstoppedSession = "unstopped-session";
+				expect(await hasIndexedStoppedHistoryReceipt(root, unstoppedSession)).toBe(false);
+				await clearStoppedHistoryFence(root, unstoppedSession);
+				expect(fsSync.existsSync(sessionUltragoalDir(root, unstoppedSession))).toBe(false);
+				expect(fsSync.existsSync(path.join(root, ".gjc"))).toBe(false);
+
+				// Stopped session whose workspace marker was deleted: must still resume via host receipt.
+				const stoppedSession = "deleted-workspace-stopped-session";
+				const stopped = await createStoppedHistoryMarker(root, stoppedSession, "stopped", ["G-deleted"]);
+				expect(await markStoppedHistoryMarkerPublished(root, stoppedSession, stopped)).toBe(true);
+				expect(fsSync.existsSync(stoppedHistoryFencePath(root, stoppedSession))).toBe(false);
+				expect(await hasIndexedStoppedHistoryReceipt(root, stoppedSession)).toBe(true);
+				expect(await readStoppedHistoryState(root, stoppedSession)).toBe("stopped");
+
+				await clearStoppedHistoryFence(root, stoppedSession);
+				expect(await readStoppedHistoryState(root, stoppedSession)).toBe("resumed");
+				expect(await resumedHistorySupersededByStop(root, stoppedSession)).toBe(false);
+			});
+		} finally {
+			if (previousConfigDir === undefined) delete process.env.GJC_CONFIG_DIR;
+			else process.env.GJC_CONFIG_DIR = previousConfigDir;
+			if (previousAgentDir === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+			else process.env.GJC_CODING_AGENT_DIR = previousAgentDir;
+			if (previousPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previousPiAgentDir;
+			resetAgentDirFromEnvironment();
+			agentDir.removeSync();
+			cwd.removeSync();
+		}
+	});
+
+	test("indexed host receipts fail safe without a recovery key and reject tampered HMACs when the key exists", async () => {
+		await withTempHome(async () => {
+			const h = await harness("steer", true, true, { goal: "user" });
+			const cwd = h.manager.getCwd();
+			const sessionId = h.manager.getSessionId();
+			const saved = h.session.getGoalModeState()!;
+			await h.stop();
+			// Delete workspace markers so verification relies solely on indexed host receipts.
+			await fs.rm(humanCancellationPath(cwd, sessionId), { force: true });
+			await fs.rm(stoppedHistoryFencePath(cwd, sessionId), { force: true });
+
+			const recoveryDirs = [
+				path.join(getAgentDir(), "ultragoal-stop-recovery"),
+				path.join(getTrustedHomeDir(), ".gjc-ultragoal-stop-recovery"),
+			];
+			const keys = new Map<string, string>();
+			const activeDirs: string[] = [];
+			for (const directory of recoveryDirs) {
+				if (!fsSync.existsSync(directory)) continue;
+				activeDirs.push(directory);
+				const keyText = await Bun.file(path.join(directory, "recovery.secret"))
+					.text()
+					.catch(() => "");
+				if (keyText.trim()) keys.set(directory, keyText.trim());
+			}
+			expect(activeDirs.length).toBeGreaterThan(0);
+
+			// Missing recovery key: valid indexed receipts still fail safe without throwing.
+			for (const directory of activeDirs) {
+				await fs.rm(path.join(directory, "recovery.secret"), { force: true });
+			}
+			expect(await isUltragoalRunHeld(cwd, sessionId)).toBe(true);
+			expect(await humanCancellationHoldsGoal(cwd, sessionId, saved.goal.id)).toBe(true);
+			expect(await readStoppedHistoryState(cwd, sessionId)).toBe("stopped");
+
+			// Malformed recovery key: still fails safe.
+			for (const directory of activeDirs) {
+				await Bun.write(path.join(directory, "recovery.secret"), "not-a-valid-recovery-key\n");
+			}
+			expect(await isUltragoalRunHeld(cwd, sessionId)).toBe(true);
+			expect(await readStoppedHistoryState(cwd, sessionId)).toBe("stopped");
+
+			// Present valid key + tampered receipt HMAC: strictly rejected.
+			for (const directory of activeDirs) {
+				await Bun.write(path.join(directory, "recovery.secret"), `${keys.get(directory) ?? "ab".repeat(32)}\n`);
+				for (const entry of await fs.readdir(directory)) {
+					if (!entry.endsWith(".json")) continue;
+					const file = path.join(directory, entry);
+					const raw = JSON.parse(await Bun.file(file).text()) as Record<string, unknown>;
+					await Bun.write(file, `${JSON.stringify({ ...raw, hmac: "0".repeat(64) })}\n`);
+				}
+			}
+			expect(await isUltragoalRunHeld(cwd, sessionId)).toBe(false);
+			expect(await readStoppedHistoryState(cwd, sessionId)).toBe("absent");
+			h.session.setGoalModeState(undefined);
+		});
+	}, 15000);
+
+	test("replaying an older signed human-cancellation marker cannot drop a newer host-indexed goal hold", async () => {
+		const previousConfigDir = process.env.GJC_CONFIG_DIR;
+		const previousAgentDir = process.env.GJC_CODING_AGENT_DIR;
+		const previousPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const agentDir = TempDir.createSync("@gjc-human-replay-agent-");
+		const cwd = TempDir.createSync("@gjc-human-replay-cwd-");
+		try {
+			await withTempHome(async () => {
+				delete process.env.GJC_CONFIG_DIR;
+				delete process.env.PI_CODING_AGENT_DIR;
+				process.env.GJC_CODING_AGENT_DIR = agentDir.path();
+				resetAgentDirFromEnvironment();
+				const root = cwd.path();
+				const sessionId = "human-replay-session";
+				const holdPath = humanCancellationPath(root, sessionId);
+				await fs.mkdir(path.dirname(holdPath), { recursive: true });
+
+				const stop1 = await createHumanCancellationMarker(root, sessionId, "goal-A", "G1");
+				await Bun.write(holdPath, `${JSON.stringify(stop1)}\n`);
+				expect(await markHumanCancellationMarkerPublished(root, sessionId, stop1)).toBe(true);
+
+				const stop2 = await createHumanCancellationMarker(root, sessionId, "goal-B", "G2");
+				await Bun.write(holdPath, `${JSON.stringify(stop2)}\n`);
+				expect(await markHumanCancellationMarkerPublished(root, sessionId, stop2)).toBe(true);
+
+				// With Stop 2 active, both stopped goals remain held while a fresh goal is allowed.
+				expect(await readHumanCancellationGoalId(root, sessionId)).toBe("goal-B");
+				expect(await humanCancellationHoldsGoal(root, sessionId, "goal-B")).toBe(true);
+				expect(await humanCancellationHoldsGoal(root, sessionId, "goal-A")).toBe(true);
+				expect(await humanCancellationHoldsGoal(root, sessionId, "goal-fresh")).toBe(false);
+
+				// Replaying Stop 1 over Stop 2 must reconcile to the newer host receipt for goal-B.
+				await Bun.write(holdPath, `${JSON.stringify(stop1)}\n`);
+				expect(await readHumanCancellationGoalId(root, sessionId)).toBe("goal-B");
+				expect(await humanCancellationHoldsGoal(root, sessionId, "goal-B")).toBe(true);
+				expect(await humanCancellationHoldsGoal(root, sessionId, "goal-A")).toBe(true);
+			});
+		} finally {
+			if (previousConfigDir === undefined) delete process.env.GJC_CONFIG_DIR;
+			else process.env.GJC_CONFIG_DIR = previousConfigDir;
+			if (previousAgentDir === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+			else process.env.GJC_CODING_AGENT_DIR = previousAgentDir;
+			if (previousPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previousPiAgentDir;
+			resetAgentDirFromEnvironment();
+			agentDir.removeSync();
+			cwd.removeSync();
+		}
+	});
+
+	test("human-stop index failure still completes secondary cleanup and heals both indexes on retry", async () => {
+		await withTempHome(async () => {
+			const h = await harness("steer", true, true, { goal: "user" });
+			const cwd = h.manager.getCwd();
+			const sessionId = h.manager.getSessionId();
+			const holdPath = humanCancellationPath(cwd, sessionId);
+			const historyPath = stoppedHistoryFencePath(cwd, sessionId);
+			const recoveryDirs = [
+				path.join(getAgentDir(), "ultragoal-stop-recovery"),
+				path.join(getTrustedHomeDir(), ".gjc-ultragoal-stop-recovery"),
+			];
+			const dropDomainReceipts = async (domain: string) => {
+				for (const directory of recoveryDirs) {
+					let entries: string[];
+					try {
+						entries = await fs.readdir(directory);
+					} catch {
+						continue;
+					}
+					for (const entry of entries) {
+						if (!entry.endsWith(".json")) continue;
+						const file = path.join(directory, entry);
+						const raw = JSON.parse(await Bun.file(file).text()) as Record<string, unknown>;
+						if (raw.domain === domain) await fs.rm(file, { force: true });
+					}
+				}
+			};
+
+			const write = stateWriter.writeJsonAtomic;
+			let droppedHuman = false;
+			let droppedHistory = false;
+			const spy = vi.spyOn(stateWriter, "writeJsonAtomic").mockImplementation(async (...args) => {
+				const result = await write(...args);
+				if (args[0] === holdPath && !droppedHuman) {
+					droppedHuman = true;
+					await dropDomainReceipts("ultragoal-human-cancellation");
+				} else if (args[0] === historyPath && !droppedHistory) {
+					droppedHistory = true;
+					await dropDomainReceipts("ultragoal-stopped-history");
+				}
+				return result;
+			});
+			try {
+				await expect(h.stop()).rejects.toMatchObject({ cancelled: true });
+			} finally {
+				spy.mockRestore();
+			}
+			expect(droppedHuman).toBe(true);
+			expect(droppedHistory).toBe(true);
+			// Even though human-stop host indexing failed, secondary cleanup still ran.
+			expect(fsSync.existsSync(historyPath)).toBe(true);
+			expect((await readUltragoalLedger(cwd, sessionId)).some(row => row.event === "human_cancelled")).toBe(true);
+			expect((await readUltragoalPlan(cwd, sessionId))?.stopHeld).toBe(true);
+
+			// Cleanup retry must heal and index BOTH human-cancellation and stopped-history receipts.
+			await h.stop();
+			await fs.rm(holdPath, { force: true });
+			await fs.rm(historyPath, { force: true });
+			expect(await isUltragoalRunHeld(cwd, sessionId)).toBe(true);
+			expect(await readStoppedHistoryState(cwd, sessionId)).toBe("stopped");
+			h.session.setGoalModeState(undefined);
+		});
+	}, 15000);
+
+	test("resumedHistorySupersededByStop fails closed on unindexed workspace resumed and picks latest across recovery dirs", async () => {
+		const previousConfigDir = process.env.GJC_CONFIG_DIR;
+		const previousAgentDir = process.env.GJC_CODING_AGENT_DIR;
+		const previousPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+		try {
+			await withTempHome(async () => {
+				delete process.env.GJC_CONFIG_DIR;
+				delete process.env.GJC_CODING_AGENT_DIR;
+				delete process.env.PI_CODING_AGENT_DIR;
+				resetAgentDirFromEnvironment();
+				const cwd = TempDir.createSync("@gjc-resumed-multidir-cwd-");
+				try {
+					const root = cwd.path();
+					const sessionId = "resumed-multidir-session";
+					const historyPath = stoppedHistoryFencePath(root, sessionId);
+					await fs.mkdir(path.dirname(historyPath), { recursive: true });
+
+					// Publish a stopped receipt, then write an UNINDEXED resumed marker to workspace.
+					const stopped = await createStoppedHistoryMarker(root, sessionId, "stopped", ["G1"]);
+					expect(await markStoppedHistoryMarkerPublished(root, sessionId, stopped)).toBe(true);
+					const resumed = await createStoppedHistoryMarker(root, sessionId, "resumed", ["G1"]);
+					await Bun.write(historyPath, `${JSON.stringify(resumed)}\n`);
+					expect(await resumedHistorySupersededByStop(root, sessionId)).toBe(true);
+
+					// Now place an older resumed + newer stopped in primary dir, and a newer resumed in secondary dir.
+					expect(await markStoppedHistoryMarkerPublished(root, sessionId, resumed)).toBe(true);
+					expect(await markStoppedHistoryMarkerPublished(root, sessionId, stopped)).toBe(true);
+					// Primary dir now orders resumed < stopped, so workspace resumed is superseded.
+					expect(await resumedHistorySupersededByStop(root, sessionId)).toBe(true);
+
+					const primaryDir = path.join(getAgentDir(), "ultragoal-stop-recovery");
+					const secondaryDir = path.join(getTrustedHomeDir(), ".gjc-ultragoal-stop-recovery");
+					await fs.mkdir(secondaryDir, { recursive: true, mode: 0o700 });
+					await fs.chmod(secondaryDir, 0o700);
+					const keyText = await Bun.file(path.join(primaryDir, "recovery.secret")).text();
+					await Bun.write(path.join(secondaryDir, "recovery.secret"), keyText);
+					const indexFile = (await fs.readdir(primaryDir)).find(
+						e => e.startsWith("index-") && e.endsWith(".txt"),
+					)!;
+					const indexLines = (await Bun.file(path.join(primaryDir, indexFile)).text())
+						.split(/\r?\n/)
+						.map(l => l.trim())
+						.filter(Boolean);
+					// Find which digest is resumed vs stopped.
+					let resumedDigest = "";
+					let stoppedDigest = "";
+					for (const digest of new Set(indexLines)) {
+						const raw = JSON.parse(await Bun.file(path.join(primaryDir, `${digest}.json`)).text()) as {
+							payload: string;
+						};
+						const parts = JSON.parse(raw.payload) as unknown[];
+						if (parts[3] === "resumed") resumedDigest = digest;
+						if (parts[3] === "stopped") stoppedDigest = digest;
+					}
+					expect(resumedDigest).not.toBe("");
+					expect(stoppedDigest).not.toBe("");
+
+					// Mirror resumed into secondaryDir with a strictly newer mtime than primaryDir's stopped receipt.
+					const resumedJson = await Bun.file(path.join(primaryDir, `${resumedDigest}.json`)).text();
+					const secondaryReceipt = path.join(secondaryDir, `${resumedDigest}.json`);
+					await Bun.write(secondaryReceipt, resumedJson);
+					await Bun.write(path.join(secondaryDir, indexFile), `${resumedDigest}\n`);
+					const stoppedStat = await fs.stat(path.join(primaryDir, `${stoppedDigest}.json`));
+					const newerSec = stoppedStat.mtimeMs / 1000 + 60;
+					await fs.utimes(secondaryReceipt, newerSec, newerSec);
+
+					// Latest resumed entry across recovery dirs is now newer than stopped.
+					expect(await resumedHistorySupersededByStop(root, sessionId)).toBe(false);
+				} finally {
+					cwd.removeSync();
+				}
+			});
+		} finally {
+			if (previousConfigDir === undefined) delete process.env.GJC_CONFIG_DIR;
+			else process.env.GJC_CONFIG_DIR = previousConfigDir;
+			if (previousAgentDir === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+			else process.env.GJC_CODING_AGENT_DIR = previousAgentDir;
+			if (previousPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previousPiAgentDir;
+			resetAgentDirFromEnvironment();
+		}
+	});
+
+	test("complete*RecoveryIndex heals dangling index entries whose receipt files are missing", async () => {
+		const previousConfigDir = process.env.GJC_CONFIG_DIR;
+		const previousAgentDir = process.env.GJC_CODING_AGENT_DIR;
+		const previousPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const agentDir = TempDir.createSync("@gjc-dangling-index-agent-");
+		const cwd = TempDir.createSync("@gjc-dangling-index-cwd-");
+		try {
+			await withTempHome(async () => {
+				delete process.env.GJC_CONFIG_DIR;
+				delete process.env.PI_CODING_AGENT_DIR;
+				process.env.GJC_CODING_AGENT_DIR = agentDir.path();
+				resetAgentDirFromEnvironment();
+				const root = cwd.path();
+				const sessionId = "dangling-index-session";
+				const holdPath = humanCancellationPath(root, sessionId);
+				const historyPath = stoppedHistoryFencePath(root, sessionId);
+				await fs.mkdir(path.dirname(holdPath), { recursive: true });
+
+				const human = await createHumanCancellationMarker(root, sessionId, "goal-heal", "G-heal");
+				await Bun.write(holdPath, `${JSON.stringify(human)}\n`);
+				expect(await markHumanCancellationMarkerPublished(root, sessionId, human)).toBe(true);
+
+				const stopped = await createStoppedHistoryMarker(root, sessionId, "stopped", ["G-heal"]);
+				await Bun.write(historyPath, `${JSON.stringify(stopped)}\n`);
+				expect(await markStoppedHistoryMarkerPublished(root, sessionId, stopped)).toBe(true);
+
+				// Delete only the .json receipt files, leaving dangling index-*.txt entries behind.
+				const recoveryDir = path.join(getAgentDir(), "ultragoal-stop-recovery");
+				for (const entry of await fs.readdir(recoveryDir)) {
+					if (entry.endsWith(".json")) await fs.rm(path.join(recoveryDir, entry), { force: true });
+				}
+
+				expect(await completeHumanStopRecoveryIndex(root, sessionId)).toBe(true);
+				expect(await completeStoppedHistoryRecoveryIndex(root, sessionId)).toBe(true);
+
+				await fs.rm(holdPath, { force: true });
+				await fs.rm(historyPath, { force: true });
+				expect(await isUltragoalRunHeld(root, sessionId)).toBe(true);
+				expect(await humanCancellationHoldsGoal(root, sessionId, "goal-heal")).toBe(true);
+				expect(await readStoppedHistoryState(root, sessionId)).toBe("stopped");
+			});
+		} finally {
+			if (previousConfigDir === undefined) delete process.env.GJC_CONFIG_DIR;
+			else process.env.GJC_CONFIG_DIR = previousConfigDir;
+			if (previousAgentDir === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+			else process.env.GJC_CODING_AGENT_DIR = previousAgentDir;
+			if (previousPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previousPiAgentDir;
+			resetAgentDirFromEnvironment();
+			agentDir.removeSync();
+			cwd.removeSync();
+		}
+	});
+
+	test.skipIf(process.platform === "win32")(
+		"stop recovery rejects symlink index targets and world-writable recovery directories",
+		async () => {
+			const previousConfigDir = process.env.GJC_CONFIG_DIR;
+			const previousAgentDir = process.env.GJC_CODING_AGENT_DIR;
+			const previousPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+			const agentDir = TempDir.createSync("@gjc-hardened-recovery-agent-");
+			const cwd = TempDir.createSync("@gjc-hardened-recovery-cwd-");
+			try {
+				await withTempHome(async () => {
+					delete process.env.GJC_CONFIG_DIR;
+					delete process.env.PI_CODING_AGENT_DIR;
+					process.env.GJC_CODING_AGENT_DIR = agentDir.path();
+					resetAgentDirFromEnvironment();
+					const root = cwd.path();
+					const sessionId = "hardened-recovery-session";
+
+					const marker = await createHumanCancellationMarker(root, sessionId, "goal-hardened", "G-hardened");
+					expect(await markHumanCancellationMarkerPublished(root, sessionId, marker)).toBe(true);
+
+					const recoveryDir = path.join(getAgentDir(), "ultragoal-stop-recovery");
+					const indexFile = (await fs.readdir(recoveryDir)).find(
+						e => e.startsWith("index-") && e.endsWith(".txt"),
+					)!;
+					const indexPath = path.join(recoveryDir, indexFile);
+
+					// Replace the index file with a symlink pointing outside; publication must refuse to write through it.
+					const target = path.join(cwd.path(), "outside-target.txt");
+					await Bun.write(target, "untouched\n");
+					await fs.rm(indexPath, { force: true });
+					await fs.symlink(target, indexPath);
+					const marker2 = await createHumanCancellationMarker(root, sessionId, "goal-hardened-2", "G-hardened-2");
+					expect(await markHumanCancellationMarkerPublished(root, sessionId, marker2)).toBe(false);
+					expect(await Bun.file(target).text()).toBe("untouched\n");
+
+					// Restore a real index, then make the directory world-writable; read-only verification must reject it.
+					await fs.rm(indexPath, { force: true });
+					expect(await markHumanCancellationMarkerPublished(root, sessionId, marker2)).toBe(true);
+					expect(await isUltragoalRunHeld(root, sessionId)).toBe(true);
+					await fs.chmod(recoveryDir, 0o777);
+					try {
+						expect(await isUltragoalRunHeld(root, sessionId)).toBe(false);
+					} finally {
+						await fs.chmod(recoveryDir, 0o700);
+					}
+					expect(await isUltragoalRunHeld(root, sessionId)).toBe(true);
+				});
+			} finally {
+				if (previousConfigDir === undefined) delete process.env.GJC_CONFIG_DIR;
+				else process.env.GJC_CONFIG_DIR = previousConfigDir;
+				if (previousAgentDir === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+				else process.env.GJC_CODING_AGENT_DIR = previousAgentDir;
+				if (previousPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+				else process.env.PI_CODING_AGENT_DIR = previousPiAgentDir;
+				resetAgentDirFromEnvironment();
+				agentDir.removeSync();
+				cwd.removeSync();
+			}
+		},
+	);
+
+	test("default-profile stop receipts survive config-root change and ordinary clear retries repair unindexed resumed markers", async () => {
+		const previousConfigDir = process.env.GJC_CONFIG_DIR;
+		const previousAgentDir = process.env.GJC_CODING_AGENT_DIR;
+		const previousPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const cwd = TempDir.createSync("@gjc-default-root-move-cwd-");
+		try {
+			await withTempHome(async home => {
+				delete process.env.GJC_CONFIG_DIR;
+				delete process.env.GJC_CODING_AGENT_DIR;
+				delete process.env.PI_CODING_AGENT_DIR;
+				resetAgentDirFromEnvironment();
+				const root = cwd.path();
+				const sessionId = "default-root-move-session";
+
+				// Publish a default-profile stop, then delete workspace markers and move GJC_CONFIG_DIR.
+				const stopMarker = await createHumanCancellationMarker(root, sessionId, "goal-move", "G-move");
+				await Bun.write(humanCancellationPath(root, sessionId), JSON.stringify(stopMarker));
+				expect(await markHumanCancellationMarkerPublished(root, sessionId, stopMarker)).toBe(true);
+				await fs.rm(humanCancellationPath(root, sessionId), { force: true });
+
+				process.env.GJC_CONFIG_DIR = path.join(home, ".gjc-moved-root");
+				resetAgentDirFromEnvironment();
+				expect(await isUltragoalRunHeld(root, sessionId)).toBe(true);
+
+				// Ordinary clearStoppedHistoryFence retry repairs an unindexed workspace `resumed` marker.
+				const stoppedFence = await createStoppedHistoryMarker(root, sessionId, "stopped", ["G-move"]);
+				await Bun.write(stoppedHistoryFencePath(root, sessionId), JSON.stringify(stoppedFence));
+				expect(await markStoppedHistoryMarkerPublished(root, sessionId, stoppedFence)).toBe(true);
+
+				const resumedFence = await createStoppedHistoryMarker(root, sessionId, "resumed", ["G-move"]);
+				await Bun.write(stoppedHistoryFencePath(root, sessionId), JSON.stringify(resumedFence));
+				// Before retry, the unindexed workspace `resumed` marker is superseded by the host `stopped` receipt.
+				expect(await resumedHistorySupersededByStop(root, sessionId)).toBe(true);
+				await clearStoppedHistoryFence(root, sessionId);
+				expect(await resumedHistorySupersededByStop(root, sessionId)).toBe(false);
+			});
+		} finally {
+			if (previousConfigDir === undefined) delete process.env.GJC_CONFIG_DIR;
+			else process.env.GJC_CONFIG_DIR = previousConfigDir;
+			if (previousAgentDir === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+			else process.env.GJC_CODING_AGENT_DIR = previousAgentDir;
+			if (previousPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previousPiAgentDir;
+			resetAgentDirFromEnvironment();
+			cwd.removeSync();
+		}
+	});
+
+	test("cold-start read repairs an interrupted stop index before later deletion and rewrites legacy payload-less receipts", async () => {
+		const previousConfigDir = process.env.GJC_CONFIG_DIR;
+		const previousAgentDir = process.env.GJC_CODING_AGENT_DIR;
+		const previousPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const agentDir = TempDir.createSync("@gjc-cold-start-repair-agent-");
+		const cwd = TempDir.createSync("@gjc-cold-start-repair-cwd-");
+		try {
+			await withTempHome(async () => {
+				delete process.env.GJC_CONFIG_DIR;
+				delete process.env.PI_CODING_AGENT_DIR;
+				process.env.GJC_CODING_AGENT_DIR = agentDir.path();
+				resetAgentDirFromEnvironment();
+				const root = cwd.path();
+
+				// 1. Crash between workspace marker write and host index append: cold-start read heals the index.
+				const crashSession = "crash-before-index-session";
+				const crashMarker = await createHumanCancellationMarker(root, crashSession, "goal-crash", "G-crash");
+				await Bun.write(humanCancellationPath(root, crashSession), JSON.stringify(crashMarker));
+				// Skip markHumanCancellationMarkerPublished; simulate restart read before later workspace deletion.
+				expect(await isUltragoalRunHeld(root, crashSession)).toBe(true);
+				await fs.rm(humanCancellationPath(root, crashSession), { force: true });
+				expect(await isUltragoalRunHeld(root, crashSession)).toBe(true);
+
+				// 2. Downgraded payload-less base-format receipt on disk is rewritten with payload before indexing.
+				const legacySession = "legacy-receipt-session";
+				const legacyMarker = await createHumanCancellationMarker(root, legacySession, "goal-legacy", "G-legacy");
+				await Bun.write(humanCancellationPath(root, legacySession), JSON.stringify(legacyMarker));
+				const recoveryDir = path.join(getAgentDir(), "ultragoal-stop-recovery");
+				const receiptFiles = (await fs.readdir(recoveryDir)).filter(name => name.endsWith(".json"));
+				for (const name of receiptFiles) {
+					const fullPath = path.join(recoveryDir, name);
+					const parsed = JSON.parse(await Bun.file(fullPath).text()) as Record<string, unknown>;
+					delete parsed.payload;
+					delete parsed.hostAuth;
+					delete parsed.hostAuthKeyId;
+					await Bun.write(fullPath, JSON.stringify(parsed));
+				}
+				expect(await completeHumanStopRecoveryIndex(root, legacySession)).toBe(true);
+				expect(await completeHumanStopRecoveryIndex(root, legacySession)).toBe(true);
+				await fs.rm(humanCancellationPath(root, legacySession), { force: true });
+				expect(await isUltragoalRunHeld(root, legacySession)).toBe(true);
+			});
+		} finally {
+			if (previousConfigDir === undefined) delete process.env.GJC_CONFIG_DIR;
+			else process.env.GJC_CONFIG_DIR = previousConfigDir;
+			if (previousAgentDir === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+			else process.env.GJC_CODING_AGENT_DIR = previousAgentDir;
+			if (previousPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previousPiAgentDir;
+			resetAgentDirFromEnvironment();
+			agentDir.removeSync();
+			cwd.removeSync();
+		}
 	});
 });

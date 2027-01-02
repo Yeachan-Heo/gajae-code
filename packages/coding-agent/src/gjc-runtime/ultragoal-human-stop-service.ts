@@ -3,19 +3,25 @@ import { logger } from "@gajae-code/utils";
 import type { AgentSession } from "../session/agent-session";
 import { appendAuditEntry, withWorkflowStateLock, writeJsonAtomic } from "./state-writer";
 import {
+	completeHumanStopRecoveryIndex,
+	completeStoppedHistoryRecoveryIndex,
 	createHumanCancellationMarker,
 	createInlineGoalCancellationMarker,
 	createInlineGoalCancellationMarkerAtFile,
 	createPublicationGenerationMarker,
 	createStoppedHistoryMarker,
+	hasIndexedStoppedHistoryReceipt,
 	humanCancellationPath,
 	inlineGoalCancellationPath,
 	isUltragoalRunHeld,
 	listPendingInlineGoalCancellations,
+	markHumanCancellationMarkerPublished,
+	markStoppedHistoryMarkerPublished,
 	publicationGenerationPath,
 	readAuthenticatedStopGenerations,
 	readHumanCancellationGoalId,
 	readStoppedHistoryMarker,
+	type SignedStoppedHistoryMarker,
 	stoppedHistoryFencePath,
 	ultragoalStopFenceLockPath,
 } from "./ultragoal-cancellation";
@@ -71,6 +77,18 @@ async function stoppedHistoryFenceCoversStop(cwd: string, sessionId: string, sto
 	return marker?.state === "stopped" && (marker.stopGenerations?.includes(stopGeneration) ?? false);
 }
 
+async function publishStoppedHistoryMarker(
+	cwd: string,
+	sessionId: string,
+	path: string,
+	marker: SignedStoppedHistoryMarker,
+): Promise<void> {
+	await writeJsonAtomic(path, marker, { cwd, durable: true, lockHeld: true });
+	if (!(await markStoppedHistoryMarkerPublished(cwd, sessionId, marker))) {
+		throw new Error("Unable to mark host stopped-history stop recovery receipt published");
+	}
+}
+
 async function writeStoppedHistoryFence(cwd: string, sessionId: string, stopGeneration: string): Promise<void> {
 	const path = stoppedHistoryFencePath(cwd, sessionId);
 	await withWorkflowStateLock(
@@ -78,11 +96,8 @@ async function writeStoppedHistoryFence(cwd: string, sessionId: string, stopGene
 		async () => {
 			const current = await readAuthenticatedStopGenerations(cwd, sessionId);
 			const stopGenerations = [...current.generations, stopGeneration].sort();
-			await writeJsonAtomic(path, await createStoppedHistoryMarker(cwd, sessionId, "stopped", stopGenerations), {
-				cwd,
-				durable: true,
-				lockHeld: true,
-			});
+			const marker = await createStoppedHistoryMarker(cwd, sessionId, "stopped", stopGenerations);
+			await publishStoppedHistoryMarker(cwd, sessionId, path, marker);
 		},
 		{ cwd },
 	);
@@ -95,21 +110,37 @@ export async function clearStoppedHistoryFence(cwd: string, sessionId: string): 
 	// message reached the fence. A stop committed while marker signing or file
 	// publication awaits must leave its newer stopped marker authoritative.
 	const observed = stoppedHistoryFenceIdentity(path);
-	if (observed === undefined) return;
+	if (observed === undefined && !(await hasIndexedStoppedHistoryReceipt(cwd, sessionId))) {
+		return;
+	}
 	await withWorkflowStateLock(
 		path,
 		async () => {
-			if (stoppedHistoryFenceIdentity(path) !== observed) return;
+			if (observed === undefined) {
+				// A host-recovered stop marker remains resumable after the workspace file was deleted.
+				if (stoppedHistoryFenceIdentity(path) !== undefined) return;
+			} else if (stoppedHistoryFenceIdentity(path) !== observed) {
+				return;
+			}
 			const stopped = await readStoppedHistoryMarker(cwd, sessionId);
+			if (stopped?.state === "resumed") {
+				const current = await readAuthenticatedStopGenerations(cwd, sessionId);
+				const recorded = new Set(stopped.stopGenerations ?? []);
+				const coversAll =
+					!current.unreadable &&
+					!current.ungenerated &&
+					current.generations.every(generation => recorded.has(generation));
+				if (coversAll && !(await completeStoppedHistoryRecoveryIndex(cwd, sessionId))) {
+					throw new Error("Unable to mark host stopped-history stop recovery receipt published");
+				}
+				return;
+			}
 			if (stopped?.state !== "stopped") return;
 			// Supersede only the stop generations recorded by the stopped marker
 			// being cleared. A newer stop that committed before rewriting its
 			// stopped marker keeps its own generation outside this list.
-			await writeJsonAtomic(
-				path,
-				await createStoppedHistoryMarker(cwd, sessionId, "resumed", stopped.stopGenerations ?? []),
-				{ cwd, durable: true, lockHeld: true },
-			);
+			const marker = await createStoppedHistoryMarker(cwd, sessionId, "resumed", stopped.stopGenerations ?? []);
+			await publishStoppedHistoryMarker(cwd, sessionId, path, marker);
 		},
 		{ cwd },
 	);
@@ -187,6 +218,8 @@ export async function cancelUltragoalRun(
 					// stopped-history fence on cleanup retry.
 					if (!(await stoppedHistoryFenceCoversStop(cwd, sessionId, confirmation.eventId))) {
 						await writeStoppedHistoryFence(cwd, sessionId, confirmation.eventId);
+					} else if (!(await completeStoppedHistoryRecoveryIndex(cwd, sessionId))) {
+						throw new Error("Unable to mark host stopped-history stop recovery receipt published");
 					}
 				} catch (error) {
 					logger.warn("Failed to persist stopped-history fence", { error: String(error) });
@@ -299,16 +332,21 @@ export async function cancelUltragoalRun(
 		// Session recovery and native plan admission/mutation both consume it, so a
 		// crash after this write cannot leave a stopped run restorable or runnable.
 		if (onCommit) {
+			let recoveryPublishFailed = false;
 			// Serialize the final stop-fence publication with hold-aware state writes:
 			// a writer that already passed its hold check must either commit before this
 			// fence is visible or recheck and refuse after the shared lock is released.
 			await withWorkflowStateLock(
 				fenceLockPath,
 				async () => {
-					await writeJsonAtomic(holdPath, await createHumanCancellationMarker(cwd, sessionId, goalId, eventId), {
+					const marker = await createHumanCancellationMarker(cwd, sessionId, goalId, eventId);
+					await writeJsonAtomic(holdPath, marker, {
 						cwd,
 						durable: true,
 					});
+					if (!(await markHumanCancellationMarkerPublished(cwd, sessionId, marker))) {
+						recoveryPublishFailed = true;
+					}
 				},
 				{ cwd },
 			);
@@ -317,11 +355,17 @@ export async function cancelUltragoalRun(
 			// settlement; it must not wait for it under this lock.
 			binding?.onScope?.("durable");
 			onCommit();
+			if (recoveryPublishFailed) {
+				cleanupFailures.push(new Error("Unable to mark host stop recovery receipt published"));
+			}
 		} else {
 			// A cleanup retry re-enters after the canonical fence is already durable.
 			// Let the owning session still attempt local terminal abort if its live
 			// turn survived the earlier attempt.
 			binding?.onExistingCommit?.();
+			if (!(await completeHumanStopRecoveryIndex(cwd, sessionId))) {
+				cleanupFailures.push(new Error("Unable to mark host stop recovery receipt published"));
+			}
 		}
 		try {
 			// The fence may already be durable from an earlier stop whose history was
@@ -329,6 +373,8 @@ export async function cancelUltragoalRun(
 			// stop must reassert `stopped`, not skip because the old marker remains.
 			if (onCommit || !(await stoppedHistoryFenceCoversStop(cwd, sessionId, confirmation.eventId))) {
 				await writeStoppedHistoryFence(cwd, sessionId, confirmation.eventId);
+			} else if (!(await completeStoppedHistoryRecoveryIndex(cwd, sessionId))) {
+				throw new Error("Unable to mark host stopped-history stop recovery receipt published");
 			}
 		} catch (error) {
 			logger.warn("Failed to persist stopped-history fence", { error: String(error) });
