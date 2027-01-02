@@ -629,7 +629,8 @@ export function truncateLine(
 	maxChars: number = DEFAULT_MAX_COLUMN,
 ): { text: string; wasTruncated: boolean } {
 	if (line.length <= maxChars) return { text: line, wasTruncated: false };
-	return { text: `${line.slice(0, maxChars)}…`, wasTruncated: true };
+	const end = alignHeadEndToUnicodeBoundary(line, maxChars);
+	return { text: `${line.slice(0, end)}…`, wasTruncated: true };
 }
 
 /** Surrounding source coordinates for a single-line preview. */
@@ -659,6 +660,19 @@ function alignTailStartToUnicodeBoundary(line: string, start: number): number {
 		return start + 1;
 	}
 	return start;
+}
+
+/** Move a prefix end backward off the high half of a split surrogate pair. */
+function alignHeadEndToUnicodeBoundary(line: string, end: number): number {
+	if (
+		end > 0 &&
+		end < line.length &&
+		isHighSurrogateCode(line.charCodeAt(end - 1)) &&
+		isLowSurrogateCode(line.charCodeAt(end))
+	) {
+		return end - 1;
+	}
+	return end;
 }
 
 function truncateSingleLineTailWithSecretContext(
@@ -772,7 +786,7 @@ function truncateSingleLineHeadWithSecretContext(
 	activeSecrets: readonly string[] | undefined,
 	sourceContext: SecretSourceContext,
 ): { text: string; wasTruncated: boolean } {
-	let end = Math.min(line.length, maxChars);
+	let end = alignHeadEndToUnicodeBoundary(line, Math.min(line.length, maxChars));
 	const columnTruncated = line.length > maxChars;
 	const usableSecrets = activeSecrets?.filter(secret => secret.length > 0) ?? [];
 	let secretTrimmed = false;
@@ -794,7 +808,10 @@ function truncateSingleLineHeadWithSecretContext(
 					if (occurrenceEnd > absStart && occurrenceStart < absEnd) {
 						const completeInPreview = occurrenceStart >= absStart && occurrenceEnd <= absEnd;
 						if (!completeInPreview) {
-							const nextEnd = Math.min(end, Math.max(0, occurrenceStart - absStart));
+							const nextEnd = alignHeadEndToUnicodeBoundary(
+								line,
+								Math.min(end, Math.max(0, occurrenceStart - absStart)),
+							);
 							if (nextEnd < end) {
 								end = nextEnd;
 								secretTrimmed = true;
@@ -813,6 +830,7 @@ function truncateSingleLineHeadWithSecretContext(
 		return { text: "", wasTruncated: columnTruncated || secretTrimmed };
 	}
 	if (!columnTruncated && !secretTrimmed) return { text: line, wasTruncated: false };
+	end = alignHeadEndToUnicodeBoundary(line, end);
 	return { text: `${line.slice(0, end)}${ELLIPSIS}`, wasTruncated: true };
 }
 
@@ -852,15 +870,16 @@ export function truncateTextWithSecretAwareness(
 
 		wasTruncated = true;
 		const combined = context + line;
-		let end = context.length + maxChars;
+		let end = alignHeadEndToUnicodeBoundary(combined, context.length + maxChars);
 		while (end > 0) {
 			const next = Math.min(
 				columnHeadEndOutsideSecrets(combined, end, activeSecrets),
 				columnHeadEndBeforeOpenPrefix(combined, end, activeSecrets),
 			);
 			if (next >= end) break;
-			end = next;
+			end = alignHeadEndToUnicodeBoundary(combined, next);
 		}
+		end = alignHeadEndToUnicodeBoundary(combined, end);
 
 		if (end < context.length) {
 			const retract = context.slice(end);

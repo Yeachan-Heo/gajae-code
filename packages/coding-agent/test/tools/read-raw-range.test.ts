@@ -1481,6 +1481,22 @@ describe("read raw line ranges", () => {
 		}
 	});
 
+	it("keeps column-clipped multi-range head previews on Unicode code-point boundaries", async () => {
+		const file = path.join(tmpDir, "unicode-column-multi-head.txt");
+		await fsp.writeFile(file, ["header", `X${"😀".repeat(20_000)}`, "y", "z"].join("\n"));
+		const tool = new ReadTool(createSession(tmpDir));
+		const expected = `X${"😀".repeat(383)}…`;
+		const result = await tool.execute("unicode-column-multi-head", {
+			path: `${file}:2-2,4-4`,
+			truncation: "head",
+		});
+		const text = textOf(result);
+		assertValidUtf8(text);
+		expect(text.split("\n")[0]).toBe(expected);
+		expect(text).not.toContain("\uFFFD");
+		expect(text).toContain("z");
+	});
+
 	it("keeps column-clipped multi-range tail previews on Unicode code-point boundaries", async () => {
 		const file = path.join(tmpDir, "unicode-column-multi.txt");
 		await fsp.writeFile(file, ["header", `${"😀".repeat(20_000)}X`, "y", "z"].join("\n"));
