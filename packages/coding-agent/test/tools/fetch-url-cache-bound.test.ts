@@ -381,6 +381,27 @@ describe("read-URL cache bound", () => {
 		expect(content.length).toBeGreaterThan(12 * 1024);
 	});
 
+	it("does not remember a failed read-URL artifact save and retries on the next call", async () => {
+		const session = createSession({ id: "retry-url" });
+		const artifactPath = path.join(testDir, "retry-page.read.log");
+		const allocateOutputArtifact = vi.fn(async () => ({ id: "retry-id", path: artifactPath }));
+		allocateOutputArtifact.mockRejectedValueOnce(new Error("first save failed"));
+		session.allocateOutputArtifact = allocateOutputArtifact;
+		const url = "https://example.com/retry-page";
+		stubLongPage(url);
+
+		const first = await executeReadUrl(session, { path: url });
+		expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+		expect(first.details?.meta?.truncation?.artifactId).toBeUndefined();
+		expect(first.details?.meta?.truncation?.artifactFailureDiagnostic).toBe("no artifact reference is available");
+
+		const second = await executeReadUrl(session, { path: url });
+		expect(allocateOutputArtifact).toHaveBeenCalledTimes(2);
+		expect(second.details?.meta?.truncation?.artifactId).toBe("retry-id");
+		expect(second.details?.meta?.truncation?.artifactFailureDiagnostic).toBeUndefined();
+		expect(await Bun.file(artifactPath).text()).toContain("line-0");
+	});
+
 	it("does not link a read-URL save that finishes late after the session was switched", async () => {
 		const session = createSession({ id: "late-url" });
 		let sessionFile = path.join(testDir, "late-owner.jsonl");
