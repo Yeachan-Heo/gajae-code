@@ -4379,6 +4379,34 @@ describe("bash scanner quoting model", () => {
 		expect((await decideBash(cwd, 'echo "x \\" > src/product.ts"')).blocked).toBe(false);
 	});
 
+	it("keeps shell variable expansion values as data instead of re-parsing their metacharacters", async () => {
+		const cwd = await makeTempRoot();
+		await writeActiveSkill(cwd, "ultragoal", "executing");
+		for (const command of [
+			"TEXT='hello; touch .gjc/example'; printf '%s\\n' $TEXT",
+			"TEXT='a > .gjc/example'; echo $TEXT",
+			"TEXT='touch .gjc/example'; echo \"$TEXT\"",
+			"TEXT='$(touch .gjc/example)'; echo \"$TEXT\"",
+			"TEXT='a \" b'; echo $TEXT",
+			"TEXT='touch .gjc/example | cat'; echo $TEXT",
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+		for (const command of [
+			"F='a .gjc/example'; touch $F",
+			"C='touch .gjc/example'; $C",
+			"C='touch .gjc/example'; bash -c \"$C\"",
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
+				command,
+				blocked: true,
+				reason: "gjc-target",
+			});
+		}
+	});
+
 	it("covers eval and python on the same mutation-tool gate as edit and bash", () => {
 		expect(isWorkflowMutationTool("eval")).toBe(true);
 		expect(isWorkflowMutationTool("python")).toBe(true);

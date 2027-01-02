@@ -11,6 +11,7 @@
 - Python import resolution now follows the real search order and stops at the first regular module or regular package: literal `sys.path.insert(0, ...)`, script directory (the command cwd for `-m`), effective `PYTHONPATH`, stdlib, then literal `append`/`extend` entries. Namespace packages without `__init__.py` continue across roots; a non-shadowing module earlier in the order skips later candidates; only always startup-loaded modules (`sys`, `builtins`, `os`, `io`, `abc`, `codecs`, `site`, `stat`, `time`, and similar) are skipped before local lookup; an unresolved entry before the place a module was found makes the import undetermined, and a non-zero literal insert position scans every candidate.
 - Empty `PYTHONPATH` components (`:`, `lib:`, `a::b`) resolve to the command cwd in both shell words and raw environment values, while a completely empty `PYTHONPATH` is treated as unset.
 - `sitecustomize` and `usercustomize` found in `PYTHONPATH` roots are scanned for file-backed and `python -m` runs; they are not inspected under `-S`, `-I`, or `-E`, and a script-directory `sitecustomize` is not inspected.
+- Shell variable values are inserted into command text as data, not shell syntax: unquoted expansion splits only on whitespace and `;`, `|`, `&`, `<`, `>`, parentheses, quotes, `$`, backticks, `#`, and newlines from the value never become operators or syntax; `C='touch .gjc/example'; $C` and `bash -c "$C"` remain inspected and protected.
 
 ### Changed
 

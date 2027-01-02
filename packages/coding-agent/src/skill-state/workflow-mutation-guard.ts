@@ -304,7 +304,7 @@ const BASH_DD_OUTPUT_RE = new RegExp(
 );
 /** Literal `sh|bash|zsh -c '<script>'` payloads whose nested script must also be scanned. */
 const BASH_NESTED_SHELL_RE =
-	/(?:^|[;&|\n])\s*(?:\w+=[^\s]+\s+)*(?:sudo\s+)?(?:[^\s;&|]*\/)?(?:ba|z|da)?sh\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*c\s+(?:(')([^']*)'|(")([^"]*)")/g;
+	/(?:^|[;&|\n])\s*(?:\w+=[^\s]+\s+)*(?:sudo\s+)?(?:[^\s;&|]*\/)?(?:ba|z|da)?sh\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*c\s+(?:(')([^']*)'|(")((?:\\[\s\S]|[^"])*)")/g;
 /** Heredoc opener (`<<`/`<<-` plus an optionally quoted delimiter); `<<<` here-strings excluded. */
 const BASH_HEREDOC_OPEN_RE = /(?<!<)<<(?!<)(-?)\s*(?:'([^'\s]+)'|"([^"\s]+)"|(\\)?([A-Za-z_][\w.-]*))/g;
 /** Consumers whose stdin is inert data: their heredoc bodies are safe to mask. Anything else stays live. */
@@ -5964,11 +5964,20 @@ function extractBashTargets(
 	const envLiterals = { ...(inheritedEnv ?? {}), ...shellEnvLiterals(env) };
 	const rawEnv = shellRawEnvValues(env, inheritedEnv);
 	const rawCwdResolver = shellCwdResolver(rawCommand, cwd);
-	const command = resolveSimpleShellVariables(rawCommand, envLiterals, {
+	const resolvedShellVariables = resolveSimpleShellVariables(rawCommand, envLiterals, {
 		cwdAt: rawCwdResolver,
 		changedAt: rawCwdResolver.changedAt,
 		initialPwdKnown: followShellLoads,
 	});
+	const command = resolvedShellVariables.command;
+	if (resolvedShellVariables.uncertain) {
+		targets.explicitMutation = true;
+		targets.unresolved = true;
+		addUndeterminedDetail(
+			targets,
+			"A shell variable expansion could not be preserved as data in an embedded word; its command text could not be verified statically.",
+		);
+	}
 	if (depth > 0) addNestedCommand(targets, command);
 	const heredoc = maskHeredocBodies(command);
 	const cwdForCommand = shellCwdResolver(command, cwd);
@@ -6022,7 +6031,8 @@ function extractBashTargets(
 			targets.unknown = true;
 			break;
 		}
-		const payload = match[2] ?? match[4] ?? "";
+		const rawPayload = match[2] ?? match[4] ?? "";
+		const payload = match[4] !== undefined ? decodeDoubleQuotedNestedShellPayload(rawPayload) : rawPayload;
 		const nestedEnv = shellExportedValuesAt(command, match.index ?? 0, envLiterals);
 		nestedShellEnvs.set(payload, nestedEnv);
 		const nested = extractBashTargets(
@@ -10511,7 +10521,7 @@ function scanShellSyntax(script: string): ShellSyntaxScan {
 					column += 1;
 					continue;
 				}
-				lineExpandable[column] = "1";
+				lineExpandable[column] = "2";
 				column += 1;
 				continue;
 			}
@@ -11055,14 +11065,48 @@ function expandShellPwdInWord(raw: string, position: number, state: ShellPwdReso
 	return output;
 }
 
+function encodeDoubleQuotedShellExpansionValue(value: string): string {
+	let output = "";
+	for (const character of value) {
+		if (character === "\\" || character === '"' || character === "$" || character === "`") {
+			output += `\\${character}`;
+		} else output += character;
+	}
+	return output;
+}
+
+function shellExpansionWord(word: string): string {
+	if (/^[A-Za-z0-9_@%+=:,./*?[\]-]+$/.test(word)) return word;
+	return `'${word.replace(/'/g, "'\\''")}'`;
+}
+
+function encodeShellExpansionValue(
+	value: string,
+	mode: string,
+	standalone: boolean,
+): { text: string; uncertain: boolean } {
+	if (mode === "2") return { text: encodeDoubleQuotedShellExpansionValue(value), uncertain: false };
+	if (standalone) {
+		const words = value.split(/[ \t\r\n]+/).filter(word => word.length > 0);
+		return { text: words.map(shellExpansionWord).join(" "), uncertain: false };
+	}
+	if (/^[A-Za-z0-9_@%+=:,./*?[\]-]+$/.test(value)) return { text: value, uncertain: false };
+	const escaped = value.replace(/[\r\n]/g, " ").replace(/([\\;|&<>()'"$`#])/g, "\\$1");
+	return { text: escaped, uncertain: true };
+}
+
+function decodeDoubleQuotedNestedShellPayload(value: string): string {
+	return value.replace(/\\(["$`\\])/g, "$1");
+}
+
 function resolveSimpleShellVariables(
 	script: string,
 	initialValues?: Readonly<Record<string, string>>,
 	shellState?: ShellPwdResolution,
-): string {
+): { command: string; uncertain: boolean } {
 	const matches = shellSimpleVariableAssignmentMatches(script);
 	const initial = initialValues ?? {};
-	if (matches.length === 0 && Object.keys(initial).length === 0) return script;
+	if (matches.length === 0 && Object.keys(initial).length === 0) return { command: script, uncertain: false };
 	interface ShellVariableAssignment {
 		name: string;
 		position: number;
@@ -11098,8 +11142,19 @@ function resolveSimpleShellVariables(
 	};
 	const { expandable } = scanShellSyntax(script);
 	let output = "";
+	let uncertain = false;
 	let literalEnd = -1;
 	let index = 0;
+	const expansionIsStandalone = (start: number, end: number): boolean => {
+		const previous = start > 0 ? (script[start - 1] ?? "") : "";
+		const next = end < script.length ? (script[end] ?? "") : "";
+		return (previous === "" || /[\s;|&()<>]/.test(previous)) && (next === "" || /[\s;|&()<>]/.test(next));
+	};
+	const emitExpansion = (value: string, mode: string, start: number, end: number): void => {
+		const encoded = encodeShellExpansionValue(value, mode, expansionIsStandalone(start, end));
+		output += encoded.text;
+		if (encoded.uncertain) uncertain = true;
+	};
 	while (index < script.length) {
 		if (index >= literalEnd) {
 			const assignmentEnd = literalEnds.get(index);
@@ -11107,12 +11162,13 @@ function resolveSimpleShellVariables(
 		}
 		const literal = index < literalEnd;
 		const character = script[index]!;
-		if (!literal && character === "$" && expandable[index] === "1") {
+		const expansionMode = expandable[index]!;
+		if (!literal && character === "$" && expansionMode !== "0") {
 			const commandPwd = /^\$\(\s*pwd\s*\)/.exec(script.slice(index));
 			if (commandPwd) {
 				const cwd = shellState?.cwdAt(index);
 				if (cwd !== null && cwd !== undefined) {
-					output += cwd;
+					emitExpansion(cwd, expansionMode, index, index + commandPwd[0].length);
 					index += commandPwd[0].length;
 					continue;
 				}
@@ -11120,17 +11176,19 @@ function resolveSimpleShellVariables(
 			const variable = /^\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/.exec(script.slice(index));
 			if (variable) {
 				const name = variable[1] ?? variable[2] ?? "";
-				output += resolve(name, index) ?? variable[0];
+				const value = resolve(name, index);
+				if (value !== undefined) emitExpansion(value, expansionMode, index, index + variable[0].length);
+				else output += variable[0];
 				index += variable[0].length;
 				continue;
 			}
 		}
-		if (!literal && character === "`" && expandable[index] === "1") {
+		if (!literal && character === "`" && expansionMode !== "0") {
 			const commandPwd = /^`\s*pwd\s*`/.exec(script.slice(index));
 			if (commandPwd) {
 				const cwd = shellState?.cwdAt(index);
 				if (cwd !== null && cwd !== undefined) {
-					output += cwd;
+					emitExpansion(cwd, expansionMode, index, index + commandPwd[0].length);
 					index += commandPwd[0].length;
 					continue;
 				}
@@ -11139,7 +11197,7 @@ function resolveSimpleShellVariables(
 		output += character;
 		index += 1;
 	}
-	return output;
+	return { command: output, uncertain };
 }
 
 /** Literal exported variables visible to a child shell invoked at `position`. */
