@@ -505,9 +505,11 @@ export class HandoffJournal {
 			const created = await fs.mkdir(this.#directory, { recursive: true, mode: 0o700 });
 			if (!(await fs.lstat(this.#directory)).isDirectory()) throw new HandoffJournalError("io_failed");
 			if (created) {
+				// Bun on Windows returns a namespaced path even for a normal drive path.
+				const firstCreated = path.toNamespacedPath(path.resolve(created));
 				for (let dir = path.resolve(this.#directory); ; dir = path.dirname(dir)) {
 					await syncDirectory(path.dirname(dir));
-					if (dir === path.resolve(created) || path.dirname(dir) === dir) break;
+					if (path.toNamespacedPath(dir) === firstCreated || path.dirname(dir) === dir) break;
 				}
 			}
 		} catch (error) {
