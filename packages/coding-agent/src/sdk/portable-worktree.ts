@@ -2972,15 +2972,45 @@ async function verifyRestoredWorktree(
 	}
 }
 
-async function rollbackCreatedWorktree(worktreePath: string): Promise<"absent" | "failed"> {
+async function rollbackCreatedWorktree(
+	worktreePath: string,
+	target: GitTarget,
+	commonDir: string,
+): Promise<"absent" | "failed"> {
 	// A path alone cannot authorize deletion, even after successful registration.
 	// A partial checkout may already contain unrelated changes. Keep it for reconciliation.
+	// Report "absent" only when the path and all Git worktree admin references are proven gone.
 	try {
 		await fs.lstat(worktreePath);
 		return "failed";
 	} catch (error) {
+		if (!isMissingError(error)) return "failed";
+	}
+	try {
+		for (const existing of await listWorktreePaths(target)) {
+			if (existing === worktreePath) return "failed";
+		}
+	} catch {
+		return "failed";
+	}
+	const adminRoot = path.join(commonDir, "worktrees");
+	let entries: string[];
+	try {
+		entries = await fs.readdir(adminRoot);
+	} catch (error) {
 		return isMissingError(error) ? "absent" : "failed";
 	}
+	const expectedGitDir = path.resolve(worktreePath, ".git");
+	for (const entry of entries) {
+		let linkedGitDir: string;
+		try {
+			linkedGitDir = (await fs.readFile(path.join(adminRoot, entry, "gitdir"), "utf8")).trim();
+		} catch {
+			return "failed";
+		}
+		if (!path.isAbsolute(linkedGitDir) || path.resolve(linkedGitDir) === expectedGitDir) return "failed";
+	}
+	return "absent";
 }
 
 export async function restorePortableWorktree(
@@ -3038,7 +3068,7 @@ export async function restorePortableWorktree(
 
 	const temp = await TempDir.create("@gjc-portable-worktree-restore-");
 
-	let createdWorktreePath: string | null = null;
+	let attemptedWorktreePath: string | null = null;
 	let rollbackStatus: PortableWorktreeErrorDetails["rollback"] = "not_needed";
 	try {
 		const qgitDir = path.join(temp.path(), "quarantine.git");
@@ -3095,22 +3125,13 @@ export async function restorePortableWorktree(
 			);
 		}
 
-		createdWorktreePath = targetPath;
+		attemptedWorktreePath = targetPath;
 		const addResult = await runGit(
 			destinationTarget,
 			["worktree", "add", "--detach", "--no-checkout", "--", targetPath, manifest.headCommit],
 			{ signal: options.signal, maxStdoutBytes: 1024 * 1024 },
 		);
 		if (addResult.exitCode !== 0) {
-			const rolled = await rollbackCreatedWorktree(targetPath);
-			rollbackStatus = rolled;
-			if (rolled === "failed") {
-				throw new PortableWorktreeError(
-					"rollback_failed",
-					`Worktree creation failed and rollback could not remove ${targetPath}.`,
-					{ path: targetPath, rollback: rolled },
-				);
-			}
 			throw gitFailure("worktree_create_failed", "git worktree add", addResult);
 		}
 
@@ -3168,8 +3189,8 @@ export async function restorePortableWorktree(
 		};
 	} catch (error) {
 		let rollbackFailed = false;
-		if (createdWorktreePath) {
-			const rolled = await rollbackCreatedWorktree(createdWorktreePath);
+		if (attemptedWorktreePath) {
+			const rolled = await rollbackCreatedWorktree(attemptedWorktreePath, destinationTarget, commonDir);
 			rollbackStatus = rolled;
 			if (rolled === "failed") rollbackFailed = true;
 		}
@@ -3177,7 +3198,7 @@ export async function restorePortableWorktree(
 		if (rollbackFailed) {
 			const message = error instanceof Error ? error.message : String(error);
 			throw new PortableWorktreeError("rollback_failed", `Restore failed and rollback was incomplete: ${message}`, {
-				path: createdWorktreePath ?? undefined,
+				path: attemptedWorktreePath ?? undefined,
 				rollback: "failed",
 			});
 		}

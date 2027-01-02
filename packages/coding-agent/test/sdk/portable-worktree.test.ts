@@ -625,4 +625,58 @@ describe("portable worktree SDK handoff", () => {
 		expect(git(unrelated, ["rev-parse", "HEAD"]).trim()).toBe(unrelatedHead);
 		expect(git(unrelated, ["status", "--porcelain=v1", "-uall"]).trim()).toBe("");
 	});
+
+	it("reports rollback_failed when the path is gone but Git worktree registration remains", async () => {
+		const fixture = await createFixture();
+		const { source, dest, baseCommit, root } = fixture;
+		const captured = await capturePortableWorktree({ cwd: source, base: baseCommit });
+		const target = path.join(root, "rollback-uncertain");
+		const realGit = Bun.which("git");
+		if (!realGit) throw new Error("git is not on PATH");
+		const shimDir = path.join(root, "git-shim");
+		await writeFile(
+			path.join(shimDir, "git"),
+			`#!/bin/sh
+target=
+for arg in "$@"; do
+  case "$arg" in
+    */rollback-uncertain) target="$arg" ;;
+  esac
+done
+"${realGit}" "$@"
+status=$?
+if [ -n "$target" ] && [ -d "$target" ]; then
+  mv "$target" "$target.displaced" || exit 2
+  echo "simulated partial worktree add failure" >&2
+  exit 1
+fi
+exit $status
+`,
+			0o755,
+		);
+		const savedPath = process.env.PATH;
+		process.env.PATH = `${shimDir}${path.delimiter}${savedPath ?? ""}`;
+		let failure: PortableWorktreeError;
+		try {
+			failure = await expectPortableError(
+				() =>
+					restorePortableWorktree({
+						cwd: dest,
+						worktreePath: target,
+						bytes: captured.bytes,
+						expectedDigest: captured.digest,
+					}),
+				"rollback_failed",
+			);
+		} finally {
+			if (savedPath === undefined) delete process.env.PATH;
+			else process.env.PATH = savedPath;
+		}
+		expect(failure.details.rollback).toBe("failed");
+		expect(failure.details.path).toBe(target);
+		expect(await pathExists(path.join(`${target}.displaced`, ".git"))).toBe(true);
+		expect(await pathExists(target)).toBe(false);
+		expect(git(dest, ["worktree", "list", "--porcelain"])).toContain(`worktree ${target}`);
+		expect((await fs.readdir(path.join(dest, ".git", "worktrees"))).length).toBeGreaterThan(0);
+	});
 });
