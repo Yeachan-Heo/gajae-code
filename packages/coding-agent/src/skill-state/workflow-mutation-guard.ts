@@ -14,6 +14,12 @@ import {
 import { resolveGjcSessionForRead } from "../gjc-runtime/session-resolution";
 import { ModeStateSchema } from "../gjc-runtime/state-schema";
 import { workflowEnvelopeChecksumStatus } from "../gjc-runtime/state-writer";
+import {
+	cancellationEvidenceExists,
+	committedInlineGoalCancellationExists,
+	hasPendingInlineGoalCancellation,
+	humanCancellationPath,
+} from "../gjc-runtime/ultragoal-cancellation";
 import { getSkillManifest } from "../gjc-runtime/workflow-manifest";
 import { LocalProtocolHandler, resolveLocalUrlToPath } from "../internal-urls/local-protocol";
 import { isGithubReadOnlyArgs } from "../tools/github-side-effect";
@@ -5957,6 +5963,16 @@ function hasActiveWorkflowMode(context: WorkflowGuardContext): boolean {
 	return false;
 }
 
+/** A human stop outlives its run, so its markers stay protected after the workflow goes inactive. */
+async function hasHumanStopEvidence(cwd: string, sessionId: string | null | undefined): Promise<boolean> {
+	if (!sessionId) return false;
+	return (
+		(await cancellationEvidenceExists(humanCancellationPath(cwd, sessionId))) ||
+		(await committedInlineGoalCancellationExists(cwd, sessionId)) ||
+		(await hasPendingInlineGoalCancellation(cwd, sessionId))
+	);
+}
+
 async function hasOpaqueFileBackedInterpreter(cwd: string, operands: readonly string[]): Promise<boolean> {
 	for (const operand of operands) {
 		if (shellWordHasExpansion(operand) || hasUnquotedGlobCharacters(operand)) return true;
@@ -6290,7 +6306,13 @@ export async function getWorkflowMutationDecision(
 		// `explicitMutation` marker is excluded.
 		if (input.tool.name !== "github" && input.enforceWorkflowState !== false) {
 			const blockedGjcTarget = input.tool.name === "bash" ? await hasBlockedGjcTarget(input.cwd, targets) : false;
-			const unresolvedMutation = targets.explicitMutation && (targets.unresolved || targets.unknown);
+			// Fail closed only while this session has run state to protect. Otherwise
+			// ordinary commands such as `git merge` or `python3 -c` would be refused.
+			const unresolvedMutation =
+				targets.explicitMutation === true &&
+				(targets.unresolved || targets.unknown) &&
+				(hasActiveWorkflowMode(guardContext) ||
+					(await hasHumanStopEvidence(input.cwd, guardContext.sessionId ?? input.sessionId)));
 			if (blockedGjcTarget || unresolvedMutation) {
 				const stateSkill = firstBlockedWorkflowStateSkill(input.cwd, targets);
 				const command = stateSkill ? sanctionedWorkflowStateCommand(stateSkill) : "gjc <workflow-command>";
