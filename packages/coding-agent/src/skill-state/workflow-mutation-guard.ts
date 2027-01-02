@@ -387,6 +387,8 @@ interface ExtractedTargets {
 	fileBackedInterpreters?: FileBackedInterpreterFact[];
 	/** Path-like source references to `.gjc` (including dynamic assignments) for undetermined mutations. */
 	pathReferences?: string[];
+	/** Absolute mutation paths resolved against each shell command's effective cwd that may hit `.gjc` through a first-segment glob. */
+	globPathCandidates?: string[];
 	/** Set when a file-backed script could not be inspected or contained an unresolved write. */
 	scriptUndetermined?: boolean;
 	/** Human-readable details for undetermined mutation evidence, kept visible even when allowed. */
@@ -878,6 +880,11 @@ function addPathReference(targets: ExtractedTargets, reference: string): void {
 	if (!targets.pathReferences.includes(reference)) targets.pathReferences.push(reference);
 }
 
+function addGlobPathCandidate(targets: ExtractedTargets, absolutePath: string): void {
+	if (!targets.globPathCandidates) targets.globPathCandidates = [];
+	if (!targets.globPathCandidates.includes(absolutePath)) targets.globPathCandidates.push(absolutePath);
+}
+
 /** Remove shell comment text while preserving quoted literals that may name `.gjc`. */
 function stripShellCommentNoise(source: string): string {
 	let result = "";
@@ -1043,6 +1050,7 @@ function mergeExtractedTargets(targets: ExtractedTargets, nested: ExtractedTarge
 		addFileBackedInterpreter(targets, operand.operand, operand.language, operand.cwd, operand);
 	}
 	for (const reference of nested.pathReferences ?? []) addPathReference(targets, reference);
+	for (const candidate of nested.globPathCandidates ?? []) addGlobPathCandidate(targets, candidate);
 	if (nested.scriptUndetermined) targets.scriptUndetermined = true;
 	for (const detail of nested.undeterminedDetails ?? []) addUndeterminedDetail(targets, detail);
 }
@@ -1503,11 +1511,17 @@ function extractArchiveExtractionTargets(executable: string, argsText: string, t
 	}
 }
 
-function collectArchiveExtractionWrites(command: string, targets: ExtractedTargets): void {
+function collectArchiveExtractionWrites(
+	command: string,
+	targets: ExtractedTargets,
+	onTargetPath?: (rawPath: string, position: number) => void,
+): void {
 	for (const match of command.matchAll(BASH_ARCHIVE_COMMAND_RE)) {
 		const matchIndex = match.index ?? 0;
 		if (!shellSyntaxPosition(command, matchIndex)) continue;
+		const before = snapshotTargetPathCounts(targets);
 		extractArchiveExtractionTargets((match[1] ?? "").toLowerCase(), match[2] ?? "", targets);
+		recordAddedTargetGlobPaths(targets, before, matchIndex, onTargetPath);
 	}
 }
 
@@ -1584,11 +1598,17 @@ function extractDownloaderTargets(executable: string, argsText: string, targets:
 	}
 }
 
-function collectDownloaderWrites(command: string, targets: ExtractedTargets): void {
+function collectDownloaderWrites(
+	command: string,
+	targets: ExtractedTargets,
+	onTargetPath?: (rawPath: string, position: number) => void,
+): void {
 	for (const match of command.matchAll(BASH_DOWNLOADER_COMMAND_RE)) {
 		const matchIndex = match.index ?? 0;
 		if (!shellSyntaxPosition(command, matchIndex)) continue;
+		const before = snapshotTargetPathCounts(targets);
 		extractDownloaderTargets((match[1] ?? "").toLowerCase(), match[2] ?? "", targets);
+		recordAddedTargetGlobPaths(targets, before, matchIndex, onTargetPath);
 	}
 }
 
@@ -3285,11 +3305,14 @@ function collectFindMutationWrites(
 	targets: ExtractedTargets,
 	depth: number,
 	perlStartupConfigured: boolean,
+	onTargetPath?: (rawPath: string, position: number) => void,
 ): void {
 	for (const match of command.matchAll(BASH_FIND_COMMAND_RE)) {
 		const matchIndex = match.index ?? 0;
 		if (!shellSyntaxPosition(command, matchIndex)) continue;
+		const before = snapshotTargetPathCounts(targets);
 		extractFindMutationTargets(match[1] ?? "", targets, depth, perlStartupConfigured);
+		recordAddedTargetGlobPaths(targets, before, matchIndex, onTargetPath);
 	}
 }
 
@@ -4380,10 +4403,15 @@ function skipOtherInterpreterNoise(script: string, index: number): number {
 	return script.length;
 }
 
-function collectSedScriptWrites(command: string, targets: ExtractedTargets): void {
+function collectSedScriptWrites(
+	command: string,
+	targets: ExtractedTargets,
+	onTargetPath?: (rawPath: string, position: number) => void,
+): void {
 	for (const match of command.matchAll(BASH_SED_COMMAND_RE)) {
 		const matchIndex = match.index ?? 0;
 		if (!shellSyntaxPosition(command, matchIndex)) continue;
+		const before = snapshotTargetPathCounts(targets);
 		const words = shellWords(match[1] ?? "").map(cleanShellWord);
 		const parsed = sedScriptOperands(words);
 		if (parsed.unknown) {
@@ -4397,6 +4425,7 @@ function collectSedScriptWrites(command: string, targets: ExtractedTargets): voi
 			if (writePath && !isDeviceSinkPath(writePath)) addPath(targets, writePath);
 			else if (!writePath) targets.unknown = true;
 		}
+		recordAddedTargetGlobPaths(targets, before, matchIndex, onTargetPath);
 	}
 }
 
@@ -4975,10 +5004,15 @@ function analyzeAwkProgram(program: string): { paths: string[]; unknown: boolean
 	return { paths, unknown };
 }
 
-function collectAwkProgramWrites(command: string, targets: ExtractedTargets): void {
+function collectAwkProgramWrites(
+	command: string,
+	targets: ExtractedTargets,
+	onTargetPath?: (rawPath: string, position: number) => void,
+): void {
 	for (const match of command.matchAll(BASH_AWK_COMMAND_RE)) {
 		const matchIndex = match.index ?? 0;
 		if (!shellSyntaxPosition(command, matchIndex)) continue;
+		const before = snapshotTargetPathCounts(targets);
 		const matchEnd = matchIndex + match[0].length;
 		const { programs, unknown } = awkPrograms(shellWords(match[1] ?? ""));
 		if (!shellSyntaxPosition(command, matchEnd, true) || unknown) {
@@ -5000,6 +5034,7 @@ function collectAwkProgramWrites(command: string, targets: ExtractedTargets): vo
 				if (!isDeviceSinkPath(destination)) addPath(targets, destination);
 			}
 		}
+		recordAddedTargetGlobPaths(targets, before, matchIndex, onTargetPath);
 	}
 }
 
@@ -5878,6 +5913,14 @@ function extractBashTargets(
 	const heredoc = maskHeredocBodies(command);
 	const cwdForCommand = shellCwdResolver(command, cwd);
 	const cwdForMasked = heredoc.masked === command ? cwdForCommand : shellCwdResolver(heredoc.masked, cwd);
+	const shellPwdState: ShellPwdResolution = {
+		cwdAt: cwdForMasked,
+		changedAt: cwdForMasked.changedAt,
+		initialPwdKnown: true,
+	};
+	const shellGlobContext: ShellGlobPathContext = { cwdAt: cwdForMasked, pwdState: shellPwdState };
+	const recordGlobPathAt = (rawPath: string, position: number): void =>
+		recordShellGlobPath(targets, rawPath, position, shellGlobContext);
 	if (followShellLoads) collectFileBackedShellPathReferences(heredoc.masked, targets);
 	else collectGjcPathReferences(stripShellCommentNoise(heredoc.masked), targets);
 	const scanned = maskQuotedSpans(heredoc.masked);
@@ -5974,6 +6017,7 @@ function extractBashTargets(
 		} else if (!isDeviceSinkPath(cleaned)) {
 			targets.explicitMutation = true;
 			addPath(targets, cleaned);
+			recordGlobPathAt(cleaned, match.index ?? 0);
 		}
 	}
 	for (const match of scanned.masked.matchAll(BASH_DD_OUTPUT_RE)) {
@@ -5997,6 +6041,7 @@ function extractBashTargets(
 			} else if (!isDeviceSinkPath(outputPath)) {
 				targets.explicitMutation = true;
 				addPath(targets, outputPath);
+				recordGlobPathAt(outputPath, match.index ?? 0);
 			}
 		}
 	}
@@ -6009,6 +6054,7 @@ function extractBashTargets(
 		if (target) {
 			if (hasUnresolvedShellExpansion(target)) targets.unresolved = true;
 			addPath(targets, target);
+			recordGlobPathAt(target, match.index ?? 0);
 		} else targets.unknown = true;
 	}
 	for (const match of scanned.masked.matchAll(BASH_MUTATION_COMMAND_RE)) {
@@ -6026,6 +6072,7 @@ function extractBashTargets(
 		} else if (!isDeviceSinkPath(cleaned)) {
 			targets.explicitMutation = true;
 			addPath(targets, cleaned);
+			recordGlobPathAt(cleaned, match.index ?? 0);
 		}
 	}
 	for (const match of scanned.dequoted.matchAll(BASH_MUTATION_COMMAND_RE)) {
@@ -6048,6 +6095,7 @@ function extractBashTargets(
 				else {
 					addPath(targets, cleaned);
 					addRecursivePath(targets, cleaned);
+					recordGlobPathAt(cleaned, match.index ?? 0);
 				}
 			}
 			if (!plan.dryRun && plan.operands.length >= 2) {
@@ -6058,6 +6106,7 @@ function extractBashTargets(
 				else {
 					addPath(targets, cleanedDestination);
 					addRecursivePath(targets, cleanedDestination);
+					recordGlobPathAt(cleanedDestination, match.index ?? 0);
 				}
 				if (plan.removeSourceFiles) {
 					for (const source of plan.operands.slice(0, -1)) {
@@ -6067,6 +6116,7 @@ function extractBashTargets(
 						else {
 							addPath(targets, cleanedSource);
 							addRecursivePath(targets, cleanedSource);
+							recordGlobPathAt(cleanedSource, match.index ?? 0);
 						}
 					}
 				}
@@ -6099,6 +6149,7 @@ function extractBashTargets(
 			if (!cleaned || cleaned.startsWith("-") || /^\d*[<>]/.test(cleaned)) continue;
 			if (hasUnresolvedShellExpansion(part)) targets.unresolved = true;
 			addAliasSource(targets, cleaned);
+			recordGlobPathAt(cleaned, match.index ?? 0);
 		}
 		const recursiveRemoval =
 			commandName === "rm" &&
@@ -6116,6 +6167,7 @@ function extractBashTargets(
 			if (hasUnresolvedShellExpansion(part)) targets.unresolved = true;
 			addPath(targets, cleaned);
 			if (recursiveRemoval) addRecursivePath(targets, cleaned);
+			recordGlobPathAt(cleaned, match.index ?? 0);
 			extractedTarget = true;
 		}
 		// A recognized mutator with no attributable operand is not a safe no-op:
@@ -6123,14 +6175,9 @@ function extractBashTargets(
 		// fail closed rather than allowing a targetless mutation through planning.
 		if (!extractedTarget) targets.unknown = true;
 	}
-	collectFindMutationWrites(heredoc.masked, targets, depth, perlStartupConfigured);
-	collectArchiveExtractionWrites(heredoc.masked, targets);
-	collectDownloaderWrites(heredoc.masked, targets);
-	for (const shellPath of [...targets.paths, ...(targets.recursivePaths ?? []), ...(targets.aliasSources ?? [])]) {
-		if (!pathHasGjcMatchingGlobSegment(shellPath)) continue;
-		addPathReference(targets, shellPath);
-		targets.unresolved = true;
-	}
+	collectFindMutationWrites(heredoc.masked, targets, depth, perlStartupConfigured, recordGlobPathAt);
+	collectArchiveExtractionWrites(heredoc.masked, targets, recordGlobPathAt);
+	collectDownloaderWrites(heredoc.masked, targets, recordGlobPathAt);
 	if (followShellLoads) {
 		collectFileBackedShellLoads(command, targets, depth, perlStartupConfigured, cwdForCommand, envLiterals);
 		collectFileBackedShellPrograms(heredoc.masked, targets, depth, perlStartupConfigured, cwdForMasked, envLiterals);
@@ -6148,8 +6195,8 @@ function extractBashTargets(
 		followShellLoads,
 		rawEnv,
 	);
-	collectSedScriptWrites(heredoc.masked, targets);
-	collectAwkProgramWrites(heredoc.masked, targets);
+	collectSedScriptWrites(heredoc.masked, targets, recordGlobPathAt);
+	collectAwkProgramWrites(heredoc.masked, targets, recordGlobPathAt);
 	if (typeof cwd === "string") extractGitNonApplyMutationTargets(scanned.dequoted, cwd, targets);
 	return targets;
 }
@@ -7557,8 +7604,10 @@ function literalWrite(
 	assignments: SimpleInterpreterAssignmentResolver,
 	position: number,
 	scriptDir?: string,
+	onWrite?: (raw: string | undefined, position: number) => void,
 ): void {
 	if (write === false) return;
+	if (onWrite) onWrite(raw, position);
 	targets.explicitMutation = true;
 	const context = destinationEvaluationContext(assignments, position, scriptDir);
 	addDestinationGjcReferences(raw, targets, context);
@@ -7981,16 +8030,242 @@ function analyzePythonSysPath(code: string, scriptDir?: string): PythonSysPathAn
 	return { dirs: [...new Set(dirs)], unresolved };
 }
 
-function collectPythonGlobGjcReferences(code: string, targets: ExtractedTargets): void {
-	const masked = maskInterpreterExecutableCode(code, "py");
+interface PythonGlobCallFact {
+	start: number;
+	end: number;
+	reference: string;
+}
+
+interface PythonGlobBinding {
+	name: string;
+	start: number;
+	end: number;
+	position: number;
+	refs: string[];
+}
+
+interface PythonGlobWriteTaint {
+	refsForDestination: (raw: string | undefined, position: number) => string[];
+}
+
+function pythonGlobModuleAliases(code: string): Set<string> {
+	const aliases = new Set<string>(["glob"]);
+	for (const statement of maskedInterpreterCode(code).matchAll(/\bimport\s+([^\n;]+)/g)) {
+		for (const rawItem of (statement[1] ?? "").split(",")) {
+			const item = rawItem.trim();
+			const match = /^glob(?:\s+as\s+([A-Za-z_]\w*))?$/.exec(item);
+			if (match?.[1]) aliases.add(match[1]);
+		}
+	}
+	return aliases;
+}
+
+function pythonEnclosingBracketRange(masked: string, position: number): { open: number; close: number } | null {
+	const stack: number[] = [];
+	for (let index = 0; index < position; index++) {
+		const character = masked[index] ?? "";
+		if (character === "(" || character === "[" || character === "{") stack.push(index);
+		else if (character === ")" || character === "]" || character === "}") stack.pop();
+	}
+	const open = stack[stack.length - 1];
+	if (open === undefined) return null;
+	let depth = 0;
+	for (let index = open; index < masked.length; index++) {
+		const character = masked[index] ?? "";
+		if (character === "(" || character === "[" || character === "{") depth++;
+		else if (character === ")" || character === "]" || character === "}") {
+			depth--;
+			if (depth === 0) return { open, close: index };
+		}
+	}
+	return null;
+}
+
+function maskedInterpreterCode(code: string): string {
+	return maskInterpreterExecutableCode(code, "py");
+}
+
+function analyzePythonGlobWriteTaint(
+	code: string,
+	masked: string,
+	assignments: SimpleInterpreterAssignmentResolver,
+	scriptDir?: string,
+): PythonGlobWriteTaint {
+	if (!/\b(?:rglob|glob|iglob)\s*\(/.test(masked)) {
+		return { refsForDestination: () => [] };
+	}
+	const dummyTargets: ExtractedTargets = { paths: [], unknown: false };
+	const globModuleAliases = pythonGlobModuleAliases(code);
+	const globCalls: PythonGlobCallFact[] = [];
 	for (const match of masked.matchAll(/\b(?:rglob|glob|iglob)\s*\(/g)) {
-		const openParen = (match.index ?? 0) + match[0].lastIndexOf("(");
+		const nameStart = match.index ?? 0;
+		const openParen = nameStart + match[0].lastIndexOf("(");
 		const argument = readArg(code, openParen + 1);
 		if (!argument) continue;
-		const literal = simpleLiteral(argument.raw);
-		if (literal === null) continue;
-		if (pathHasGjcMatchingGlobSegment(literal)) addPathReference(targets, literal);
+		const pattern = simpleLiteral(argument.raw);
+		if (pattern === null) continue;
+		let receiverBase: string | null = "";
+		let dotCursor = nameStart - 1;
+		while (dotCursor >= 0 && /\s/.test(code[dotCursor] ?? "")) dotCursor -= 1;
+		let sawReceiver = false;
+		if (code[dotCursor] === ".") {
+			sawReceiver = true;
+			const receiverRaw = interpreterReceiverExpression(code, masked, dotCursor);
+			if (!receiverRaw) continue;
+			const compactReceiver = receiverRaw.trim();
+			if (/^[A-Za-z_$][\w$]*$/.test(compactReceiver) && globModuleAliases.has(compactReceiver)) {
+				receiverBase = "";
+			} else {
+				const evaluated = evaluateDestinationExpression(
+					receiverRaw,
+					knownDestinationPathBase(""),
+					dummyTargets,
+					"",
+					destinationEvaluationContext(assignments, nameStart, scriptDir),
+				);
+				receiverBase = evaluated.unknown ? null : evaluated.value;
+			}
+		}
+		if (sawReceiver && receiverBase === null) continue;
+		let combined = pattern;
+		if (receiverBase && receiverBase !== ".") {
+			const trimmedBase = receiverBase.replace(/\/+$/, "");
+			combined = pattern.startsWith("/") ? pattern : `${trimmedBase}/${pattern}`;
+		} else if (receiverBase === ".") {
+			combined = pattern.startsWith("/") ? pattern : `./${pattern}`;
+		}
+		if (!pathHasGjcMatchingGlobSegment(combined)) continue;
+		globCalls.push({ start: nameStart, end: argument.end, reference: combined });
 	}
+	if (globCalls.length === 0) return { refsForDestination: () => [] };
+	const lines = pythonCodeLines(code);
+	interface TaintEvent {
+		kind: "assign" | "loop";
+		position: number;
+		name: string;
+		start: number;
+		end: number;
+		rangeStart: number;
+		rangeEnd: number;
+	}
+	const events: TaintEvent[] = [];
+	for (const match of masked.matchAll(/(?:^|[;\n])[ \t]*([A-Za-z_]\w*)[ \t]*=(?!=)/g)) {
+		const name = match[1];
+		if (!name) continue;
+		const namePosition = (match.index ?? 0) + match[0].lastIndexOf(name);
+		const rhsStart = (match.index ?? 0) + match[0].length;
+		let rhsEnd = rhsStart;
+		while (rhsEnd < masked.length && masked[rhsEnd] !== "\n" && masked[rhsEnd] !== ";") rhsEnd++;
+		const lineIndex = pythonCodeLineIndex(lines.lines, namePosition);
+		const indent = lines.lines[lineIndex]?.indent;
+		if (indent === null || indent === undefined) continue;
+		events.push({
+			kind: "assign",
+			position: namePosition,
+			name,
+			start: namePosition,
+			end: lines.blockEnds[lineIndex] ?? code.length,
+			rangeStart: rhsStart,
+			rangeEnd: rhsEnd,
+		});
+	}
+	for (const match of masked.matchAll(/\bfor\s+([A-Za-z_]\w*)\s+in\b/g)) {
+		const name = match[1];
+		if (!name) continue;
+		const forPosition = match.index ?? 0;
+		const afterIn = forPosition + match[0].length;
+		const enclosing = pythonEnclosingBracketRange(masked, forPosition);
+		const comprehension = enclosing !== null;
+		let iterEnd = afterIn;
+		let depth = 0;
+		while (iterEnd < masked.length) {
+			const character = masked[iterEnd] ?? "";
+			if (character === "(" || character === "[" || character === "{") depth++;
+			else if (character === ")" || character === "]" || character === "}") {
+				if (depth === 0) break;
+				depth--;
+			} else if (depth === 0) {
+				if (!comprehension && (character === ":" || character === "\n" || character === ";")) break;
+				if (
+					comprehension &&
+					character === "i" &&
+					/^if\b/.test(masked.slice(iterEnd)) &&
+					/\s/.test(masked[iterEnd - 1] ?? "")
+				) {
+					break;
+				}
+			}
+			iterEnd++;
+		}
+		let scopeStart = forPosition;
+		let scopeEnd = code.length;
+		if (comprehension) {
+			scopeStart = enclosing.open;
+			scopeEnd = enclosing.close + 1;
+		} else {
+			let lineEnd = forPosition;
+			while (lineEnd < code.length && code[lineEnd] !== "\n") lineEnd++;
+			const lineIndex = pythonCodeLineIndex(lines.lines, forPosition);
+			const colonAt = masked[iterEnd] === ":" ? iterEnd : -1;
+			const inlineBody = colonAt >= 0 && masked.slice(colonAt + 1, lineEnd).trim().length > 0;
+			scopeEnd = inlineBody ? lineEnd : (lines.blockEnds[lineIndex] ?? code.length);
+		}
+		events.push({
+			kind: "loop",
+			position: forPosition,
+			name,
+			start: scopeStart,
+			end: scopeEnd,
+			rangeStart: afterIn,
+			rangeEnd: iterEnd,
+		});
+	}
+	events.sort((left, right) => left.position - right.position);
+	const bindings: PythonGlobBinding[] = [];
+	const taintAt = (name: string, position: number): string[] => {
+		let chosen: PythonGlobBinding | undefined;
+		for (const binding of bindings) {
+			if (binding.name !== name) continue;
+			if (position < binding.start || position >= binding.end) continue;
+			if (!chosen || binding.position > chosen.position) chosen = binding;
+		}
+		return chosen?.refs ?? [];
+	};
+	const refsInRange = (start: number, end: number): string[] => {
+		const refs: string[] = [];
+		for (const call of globCalls) {
+			if (call.start < start || call.start >= end) continue;
+			if (!refs.includes(call.reference)) refs.push(call.reference);
+		}
+		return refs;
+	};
+	const refsForVariable = (rawText: string, position: number): string[] => {
+		const text = stripDestinationOuterParens(rawText.trim());
+		if (!/^[A-Za-z_]\w*$/.test(text)) return [];
+		return taintAt(text, position);
+	};
+	for (const event of events) {
+		let refs = refsInRange(event.rangeStart, event.rangeEnd);
+		if (refs.length === 0) {
+			refs = refsForVariable(code.slice(event.rangeStart, event.rangeEnd), event.position);
+		}
+		bindings.push({
+			name: event.name,
+			start: event.start,
+			end: event.end,
+			position: event.position,
+			refs,
+		});
+	}
+	return {
+		refsForDestination: (raw: string | undefined, position: number): string[] => {
+			if (!raw) return [];
+			const text = stripDestinationOuterParens(raw.trim());
+			const match = /^([A-Za-z_]\w*)(?:\s*\[[\s\S]*\])?$/.exec(text);
+			if (!match?.[1]) return [];
+			return taintAt(match[1], position);
+		},
+	};
 }
 
 /** Calls inside strings or comments are skipped. A non-literal write path fails closed. */
@@ -8003,11 +8278,19 @@ function scanInterpreterWrites(
 ): void {
 	let index = 0;
 	const recognizedPathMethodIndexes = new Set<number>();
-	if (language === "py") collectPythonGlobGjcReferences(code, targets);
 	const pythonAliases = language === "py" ? collectPythonFileImportAliases(code) : undefined;
 	const bunShellBindings = language === "js" ? collectJavaScriptShellTemplateBindings(code) : new Set<string>();
 	const assignments = collectSimpleInterpreterAssignments(code, language);
 	const maskedCode = maskInterpreterExecutableCode(code, language);
+	const pythonGlobTaint =
+		language === "py" ? analyzePythonGlobWriteTaint(code, maskedCode, assignments, scriptDir) : undefined;
+	const onPythonWrite = pythonGlobTaint
+		? (raw: string | undefined, position: number): void => {
+				for (const reference of pythonGlobTaint.refsForDestination(raw, position)) {
+					addPathReference(targets, reference);
+				}
+			}
+		: undefined;
 	while (index < code.length) {
 		if (language === "js") {
 			const bunTemplateAt = bunShellTemplateStart(code, index, bunShellBindings);
@@ -8115,14 +8398,16 @@ function scanInterpreterWrites(
 						: undefined;
 					if (receiverModule === "io" || receiverModule === "codecs") {
 						const details = pythonOpenDetails(code, callAt + 1);
-						if (details) literalWrite(targets, details.file, details.writes, assignments, index, scriptDir);
+						if (details)
+							literalWrite(targets, details.file, details.writes, assignments, index, scriptDir, onPythonWrite);
 						else {
 							targets.explicitMutation = true;
 							targets.unknown = true;
 						}
 					} else if (receiverModule === "os") {
 						const details = pythonOsOpenDetails(code, callAt + 1);
-						if (details) literalWrite(targets, details.path, details.writes, assignments, index, scriptDir);
+						if (details)
+							literalWrite(targets, details.path, details.writes, assignments, index, scriptDir, onPythonWrite);
 						else {
 							targets.explicitMutation = true;
 							targets.unknown = true;
@@ -8132,8 +8417,11 @@ function scanInterpreterWrites(
 						if (writes !== false) {
 							targets.explicitMutation = true;
 							targets.unknown = true;
+							const receiverRaw = interpreterReceiverExpression(code, maskedCode, receiverDot);
+							if (receiverRaw) onPythonWrite?.(receiverRaw, index);
 							const first = readArg(code, callAt + 1);
 							if (first) {
+								onPythonWrite?.(first.raw, index);
 								addDestinationGjcReferences(
 									first.raw,
 									targets,
@@ -8145,6 +8433,7 @@ function scanInterpreterWrites(
 				} else {
 					targets.explicitMutation = true;
 					const receiverRaw = interpreterReceiverExpression(code, maskedCode, receiverDot);
+					if (receiverRaw) onPythonWrite?.(receiverRaw, index);
 					const receiver = receiverRaw
 						? evaluateDestinationExpression(
 								receiverRaw,
@@ -8258,7 +8547,7 @@ function scanInterpreterWrites(
 						const callAt = ctor.after + method[0].indexOf("(");
 						const destination = readArg(code, callAt + 1);
 						if (!destination) targets.unknown = true;
-						else literalWrite(targets, destination.raw, true, assignments, index, scriptDir);
+						else literalWrite(targets, destination.raw, true, assignments, index, scriptDir, onPythonWrite);
 					} else if (method[1] === "symlink_to" || method[1] === "hardlink_to") {
 						// The link receiver aliases its target operand; a later write through
 						// the fresh link reaches runtime-owned `.gjc/**` when the target does.
@@ -8280,7 +8569,7 @@ function scanInterpreterWrites(
 				index = Math.max(argAt, index + name.length);
 				continue;
 			}
-			literalWrite(targets, undefined, null, assignments, index, scriptDir);
+			literalWrite(targets, undefined, null, assignments, index, scriptDir, onPythonWrite);
 			index = Math.max(argAt, index + 1);
 			continue;
 		}
@@ -8349,7 +8638,7 @@ function scanInterpreterWrites(
 		}
 		if (pythonOsOpen) {
 			const details = pythonOsOpenDetails(code, argAt);
-			if (details) literalWrite(targets, details.path, details.writes, assignments, index, scriptDir);
+			if (details) literalWrite(targets, details.path, details.writes, assignments, index, scriptDir, onPythonWrite);
 			else {
 				targets.explicitMutation = true;
 				targets.unknown = true;
@@ -8360,13 +8649,22 @@ function scanInterpreterWrites(
 		if ((open && dotted === "") || jsOpenCall) {
 			if (language === "py" && open && dotted === "") {
 				const details = pythonOpenDetails(code, argAt);
-				if (details) literalWrite(targets, details.file, details.writes, assignments, index, scriptDir);
+				if (details)
+					literalWrite(targets, details.file, details.writes, assignments, index, scriptDir, onPythonWrite);
 				else {
 					targets.explicitMutation = true;
 					targets.unknown = true;
 				}
 			} else {
-				literalWrite(targets, first.raw, jsOpenModeWrites(code, first), assignments, index, scriptDir);
+				literalWrite(
+					targets,
+					first.raw,
+					jsOpenModeWrites(code, first),
+					assignments,
+					index,
+					scriptDir,
+					onPythonWrite,
+				);
 			}
 			index = Math.max(first.end, index + 1);
 			continue;
@@ -8383,8 +8681,9 @@ function scanInterpreterWrites(
 				if (secondArg.name === null || PYTHON_DESTINATION_KEYWORDS.has(secondArg.name))
 					destination = secondArg.value;
 			}
-			if (destination !== undefined) literalWrite(targets, destination, true, assignments, index, scriptDir);
-			else literalWrite(targets, undefined, null, assignments, index, scriptDir);
+			if (destination !== undefined)
+				literalWrite(targets, destination, true, assignments, index, scriptDir, onPythonWrite);
+			else literalWrite(targets, undefined, null, assignments, index, scriptDir, onPythonWrite);
 			index = Math.max(second?.end ?? first.end, index + 1);
 			continue;
 		}
@@ -8396,7 +8695,7 @@ function scanInterpreterWrites(
 					(dotted === "" && (effectiveName === "rmSync" || effectiveName === "rm"))) &&
 				hasRecursiveOptionAfter(code, first.end));
 		if (!COPY_SOURCE_MUTATORS.has(mutatorName))
-			literalWrite(targets, firstValue, true, assignments, index, scriptDir);
+			literalWrite(targets, firstValue, true, assignments, index, scriptDir, onPythonWrite);
 		if (recursiveDelete) {
 			let literal = simpleLiteral(firstValue);
 			if (literal === null) {
@@ -8408,10 +8707,10 @@ function scanInterpreterWrites(
 		let end = first.end;
 		if (TWO_ARG_MUTATORS.has(mutatorName)) {
 			const second = nextCallArg(code, first.end);
-			if (!second) literalWrite(targets, undefined, null, assignments, index, scriptDir);
+			if (!second) literalWrite(targets, undefined, null, assignments, index, scriptDir, onPythonWrite);
 			else {
 				const secondValue = language === "py" ? pythonArgument(second.raw).value : second.raw;
-				literalWrite(targets, secondValue, true, assignments, index, scriptDir);
+				literalWrite(targets, secondValue, true, assignments, index, scriptDir, onPythonWrite);
 				end = second.end;
 			}
 		}
@@ -8706,9 +9005,72 @@ function pathHasGjcMatchingGlobSegment(rawPath: string): boolean {
 		.some(segment => globSegmentMatchesGjc(segment));
 }
 
+/** True only when the path's first segment under the project root is a glob that can expand to `.gjc`. */
+function pathFirstSegmentMatchesGjcGlob(cwd: string, rawPath: string): boolean {
+	const segments = relativeGjcSegments(cwd, rawPath);
+	return segments?.[0] !== undefined && globSegmentMatchesGjc(segments[0]);
+}
+
+interface ShellGlobPathContext {
+	cwdAt: (position: number) => string | null | undefined;
+	pwdState: ShellPwdResolution;
+}
+
+function recordShellGlobPath(
+	targets: ExtractedTargets,
+	rawPath: string,
+	position: number,
+	context: ShellGlobPathContext,
+): void {
+	if (!pathHasGjcMatchingGlobSegment(rawPath)) return;
+	const expanded = expandShellPwdInWord(rawPath, position, context.pwdState);
+	if (hasUnresolvedShellExpansion(expanded)) return;
+	const effectiveCwd = context.cwdAt(position);
+	if (effectiveCwd === null || effectiveCwd === undefined) return;
+	const resolved = resolveRawPath(effectiveCwd, expanded);
+	if (resolved.unknown || !resolved.absolutePath) return;
+	addGlobPathCandidate(targets, resolved.absolutePath);
+}
+
+interface TargetPathSnapshot {
+	paths: number;
+	recursivePaths: number;
+	aliasSources: number;
+}
+
+function snapshotTargetPathCounts(targets: ExtractedTargets): TargetPathSnapshot {
+	return {
+		paths: targets.paths.length,
+		recursivePaths: targets.recursivePaths?.length ?? 0,
+		aliasSources: targets.aliasSources?.length ?? 0,
+	};
+}
+
+function recordAddedTargetGlobPaths(
+	targets: ExtractedTargets,
+	before: TargetPathSnapshot,
+	position: number,
+	onTargetPath?: (rawPath: string, position: number) => void,
+): void {
+	if (!onTargetPath) return;
+	for (let index = before.paths; index < targets.paths.length; index++) {
+		const rawPath = targets.paths[index];
+		if (rawPath !== undefined) onTargetPath(rawPath, position);
+	}
+	const recursivePaths = targets.recursivePaths ?? [];
+	for (let index = before.recursivePaths; index < recursivePaths.length; index++) {
+		const rawPath = recursivePaths[index];
+		if (rawPath !== undefined) onTargetPath(rawPath, position);
+	}
+	const aliasSources = targets.aliasSources ?? [];
+	for (let index = before.aliasSources; index < aliasSources.length; index++) {
+		const rawPath = aliasSources[index];
+		if (rawPath !== undefined) onTargetPath(rawPath, position);
+	}
+}
+
 async function isBlockedGjcPath(cwd: string, rawPath: string): Promise<boolean> {
 	let segments = relativeGjcSegments(cwd, rawPath);
-	if (segments?.some(segment => globSegmentMatchesGjc(segment))) return true;
 	if (segments?.[0] !== ".gjc") segments = await canonicalGjcSegments(cwd, rawPath);
 	if (segments?.[0] !== ".gjc") return false;
 	return !(await isAgentWritableGjcSkillPath(cwd, rawPath, segments));
@@ -8766,7 +9128,9 @@ async function blockedGjcReferences(cwd: string, references: readonly string[]):
 	for (const reference of references) {
 		const normalized = normalizeGjcReferencePath(reference);
 		if (!normalized) continue;
-		if (await isBlockedGjcPath(cwd, normalized)) blocked.push(normalized);
+		if ((await isBlockedGjcPath(cwd, normalized)) || pathFirstSegmentMatchesGjcGlob(cwd, normalized)) {
+			blocked.push(normalized);
+		}
 	}
 	return blocked;
 }
@@ -12029,6 +12393,7 @@ function scanFileBackedScriptTargets(
 			...(nested.recursivePaths ? { recursivePaths: nested.recursivePaths } : {}),
 			...(nested.aliasSources ? { aliasSources: nested.aliasSources } : {}),
 			...(nested.pathReferences ? { pathReferences: nested.pathReferences } : {}),
+			...(nested.globPathCandidates ? { globPathCandidates: nested.globPathCandidates } : {}),
 			...(nested.fileBackedInterpreters ? { fileBackedInterpreters: nested.fileBackedInterpreters } : {}),
 			...(nested.undeterminedDetails ? { undeterminedDetails: nested.undeterminedDetails } : {}),
 		};
@@ -12230,6 +12595,7 @@ async function collectFileBackedInterpreterScriptTargets(
 			const mapped = mapScriptReference(reference);
 			if (mapped) addPathReference(merged, mapped);
 		}
+		for (const candidate of scanned.globPathCandidates ?? []) addGlobPathCandidate(merged, candidate);
 		for (const recursivePath of scanned.recursivePaths ?? []) {
 			const mapped = mapScriptPath(recursivePath);
 			if (mapped) addRecursivePath(merged, mapped);
@@ -12749,14 +13115,21 @@ async function decideWorkflowMutationPolicy(input: WorkflowMutationPolicyInput):
 					path => !(skipPlanningAllowlist && isAllowlistedPath(cwd, path, guardContext.sessionId)),
 				)
 			: [];
-	if (blockedPaths.length > 0 || blockedReferences.length > 0) {
+	const blockedGlobCandidates = enforceWorkflowState
+		? (targets.globPathCandidates ?? []).filter(
+				candidate =>
+					pathFirstSegmentMatchesGjcGlob(cwd, candidate) &&
+					!(skipPlanningAllowlist && isAllowlistedPath(cwd, candidate, guardContext.sessionId)),
+			)
+		: [];
+	if (blockedPaths.length > 0 || blockedReferences.length > 0 || blockedGlobCandidates.length > 0) {
 		// A `.gjc` reference in dynamic source is a protected-path attempt once the
 		// command itself names it, even when the concrete destination is unresolved.
-		const blocked = [...blockedPaths, ...blockedReferences];
+		const blocked = [...blockedPaths, ...blockedReferences, ...blockedGlobCandidates];
 		const protectedDecision = protectedGjcDecision({
 			cwd,
 			targets,
-			blockedPaths: blockedPaths.length > 0 ? blocked : blockedReferences,
+			blockedPaths: blockedPaths.length > 0 ? blocked : [...blockedReferences, ...blockedGlobCandidates],
 			planning,
 		});
 		return undetermined ? { ...protectedDecision, ...undeterminedFields } : protectedDecision;

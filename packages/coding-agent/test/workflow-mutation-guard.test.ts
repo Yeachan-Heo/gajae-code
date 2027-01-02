@@ -6741,6 +6741,23 @@ describe("third review file-backed interpreter closure", () => {
 			["glob-module.py", "import glob, os\nfor p in glob.glob('.g*c/*/state/*.json'):\n    os.remove(p)\n"],
 			["rglob-safe.py", "from pathlib import Path\nfor p in Path('.').rglob('*.pyc'):\n    p.unlink()\n"],
 			["glob-ok.py", "import glob\nprint(glob.glob('*.py'))\n"],
+			[
+				"glob-dot-report.py",
+				"from pathlib import Path\nimport sys\nfor p in Path('.').glob('.*'):\n    print(p)\nopen(sys.argv[1], 'w').write('x')\n",
+			],
+			[
+				"glob-simple-report.py",
+				"import glob, sys\nnames = glob.glob('.*')\nprint(names)\nwith open(sys.argv[1], 'w') as out:\n    out.write(str(names))\n",
+			],
+			["glob-dist-base.py", "from pathlib import Path\nfor p in Path('dist').glob('.*'):\n    p.unlink()\n"],
+			[
+				"glob-alias.py",
+				"import glob, os\nfiles = glob.glob('.g*c/*/state/*.json')\nfor f in files:\n    os.remove(f)\n",
+			],
+			[
+				"glob-comprehension.py",
+				"from pathlib import Path\nroot = Path.cwd()\n[p.unlink() for p in root.glob('.g*c/state/*')]\n",
+			],
 			["glob-shell.sh", "rm -f .g*c/_session-*/state/x\n"],
 			["glob-safe.sh", "rm -f build/*.o\n"],
 		];
@@ -6750,13 +6767,51 @@ describe("third review file-backed interpreter closure", () => {
 		for (const command of [
 			"python3 glob-path.py",
 			"python3 glob-module.py",
+			"python3 glob-alias.py",
+			"python3 glob-comprehension.py",
 			"bash glob-shell.sh",
 			"rm -f .g*c/_session-*/state/x",
+			"rm -rf .*",
+			"rm -rf $PWD/.g*c/x",
+			"cd dist && rm -rf ../.g*c/x",
 		]) {
 			await expectBlockedBoth(pair, command, "gjc-target");
 		}
 		await expectClearBoth(pair, "python3 glob-ok.py");
 		await expectUndetermined(pair, "python3 rglob-safe.py");
+		for (const command of [
+			"python3 glob-dot-report.py out",
+			"python3 glob-simple-report.py out",
+			"python3 glob-dist-base.py",
+		]) {
+			await expectUndetermined(pair, command);
+		}
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			await fs.mkdir(path.join(cwd, "dist"), { recursive: true });
+			await fs.mkdir(path.join(cwd, "packages/a"), { recursive: true });
+		}
+		for (const command of ["rm -rf dist/.*", "rm -f packages/a/.*/x"]) {
+			const execDecision = await decide(pair.execCwd, command);
+			expect({ command, blocked: execDecision.blocked, undetermined: execDecision.undetermined ?? false }).toEqual({
+				command,
+				blocked: false,
+				undetermined: false,
+			});
+			const planDecision = await decide(pair.planCwd, command);
+			expect({ command, blocked: planDecision.blocked, reason: planDecision.reason }).toEqual({
+				command,
+				blocked: true,
+				reason: "phase-boundary",
+			});
+		}
+		// A known `cd` retargets the glob to `dist/.*`; it is an ordinary unresolved write, never `.gjc`.
+		const cdExec = await decide(pair.execCwd, "cd dist && rm -rf .*");
+		expect({ blocked: cdExec.blocked }).toEqual({ blocked: false });
+		const cdPlan = await decide(pair.planCwd, "cd dist && rm -rf .*");
+		expect({ blocked: cdPlan.blocked, reason: cdPlan.reason }).toEqual({
+			blocked: true,
+			reason: "unknown-target",
+		});
 		const safeExec = await decide(pair.execCwd, "bash glob-safe.sh");
 		expect({ blocked: safeExec.blocked, undetermined: safeExec.undetermined ?? false }).toEqual({
 			blocked: false,
