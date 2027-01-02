@@ -1034,12 +1034,19 @@ function formatSafeRegistryLocation(base: string, segments: readonly (string | n
 	return out;
 }
 
-function assertSafeRegistryDocumentWalk(value: unknown, base: string, segments: (string | number)[]): void {
+function assertSafeRegistryDocumentWalk(
+	value: unknown,
+	base: string,
+	segments: (string | number)[],
+	allowManifestSignatureValue: boolean,
+): void {
 	if (typeof value === "string") {
 		if (value.includes("://") && SAFE_REGISTRY_URL_RE.test(value) && value !== SOURCE_REPOSITORY) {
 			throw new Error(`Registry document contains an unsafe URL at ${formatSafeRegistryLocation(base, segments)}.`);
 		}
-		if (value.length >= 8 && SAFE_REGISTRY_SECRET_RE.test(value)) {
+		const isManifestSignatureValue =
+			allowManifestSignatureValue && segments.length === 2 && segments[0] === "signature" && segments[1] === "value";
+		if (!isManifestSignatureValue && value.length >= 8 && SAFE_REGISTRY_SECRET_RE.test(value)) {
 			throw new Error(
 				`Registry document contains possible secret material at ${formatSafeRegistryLocation(base, segments)}.`,
 			);
@@ -1050,7 +1057,7 @@ function assertSafeRegistryDocumentWalk(value: unknown, base: string, segments: 
 	if (Array.isArray(value)) {
 		for (let index = 0; index < value.length; index++) {
 			segments.push(index);
-			assertSafeRegistryDocumentWalk(value[index], base, segments);
+			assertSafeRegistryDocumentWalk(value[index], base, segments, allowManifestSignatureValue);
 			segments.pop();
 		}
 		return;
@@ -1063,13 +1070,21 @@ function assertSafeRegistryDocumentWalk(value: unknown, base: string, segments: 
 			throw new Error(`Registry document contains unsafe field ${formatSafeRegistryLocation(base, segments)}.`);
 		}
 		segments.push(key);
-		assertSafeRegistryDocumentWalk(record[key], base, segments);
+		assertSafeRegistryDocumentWalk(record[key], base, segments, allowManifestSignatureValue);
 		segments.pop();
 	}
 }
 
 function assertSafeRegistryDocument(value: unknown, location = "$"): void {
-	assertSafeRegistryDocumentWalk(value, location, []);
+	assertSafeRegistryDocumentWalk(value, location, [], false);
+}
+
+/**
+ * A manifest's own Ed25519 signature is random base64 that can resemble a secret
+ * by chance; it is validated as canonical 64-byte base64 and verified separately.
+ */
+function assertSafeRegistryManifest(manifest: unknown, location = "$"): void {
+	assertSafeRegistryDocumentWalk(manifest, location, [], true);
 }
 
 /**
@@ -1509,7 +1524,12 @@ function serializedJsonByteLength(value: unknown): number {
 	return Buffer.byteLength(`${JSON.stringify(value)}\n`, "utf8");
 }
 
-function parseCanonicalDocument<T>(bytes: Uint8Array, description: string, schema: z.ZodType<T>): T {
+function parseCanonicalDocument<T>(
+	bytes: Uint8Array,
+	description: string,
+	schema: z.ZodType<T>,
+	options: { allowManifestSignatureValue?: boolean } = {},
+): T {
 	let text: string;
 	let value: unknown;
 	try {
@@ -1533,7 +1553,8 @@ function parseCanonicalDocument<T>(bytes: Uint8Array, description: string, schem
 			throw new Error(`${description} schema rejected: ${checked.error.issues[0]?.message ?? "invalid"}.`);
 		data = checked.data;
 	}
-	assertSafeRegistryDocument(data);
+	if (options.allowManifestSignatureValue === true) assertSafeRegistryManifest(data);
+	else assertSafeRegistryDocument(data);
 	assertRegistryIdentityPolicy(data);
 	if (text !== canonicalModelPresetRegistryJson(data)) throw new Error(`${description} is not canonical JSON.`);
 	return data;
@@ -1717,7 +1738,7 @@ function validateGenerationUncached(
 		}
 	}
 	const { manifest, snapshot, profiles, presets } = generation;
-	assertSafeRegistryDocument(manifest);
+	assertSafeRegistryManifest(manifest);
 	verifyManifest(manifest, trustedKeys, allowRevoked);
 	assertManifestBindings(manifest);
 	assertCanonicalJsonDescriptor(
@@ -2241,7 +2262,7 @@ function verifyManifestCheckpointForRecovery(
 ): boolean {
 	try {
 		const manifest = ModelPresetRegistryManifestSchema.parse(generation.manifest);
-		assertSafeRegistryDocument(manifest);
+		assertSafeRegistryManifest(manifest);
 		verifyManifest(manifest, trustedKeys, true);
 		assertManifestBindings(manifest);
 		return sha256(canonicalModelPresetRegistryJson(manifest)) === generation.manifestSha256;
@@ -4071,6 +4092,7 @@ async function refreshModelPresetRegistryInner(
 					manifestBytes,
 					"Registry manifest",
 					ModelPresetRegistryManifestSchema,
+					{ allowManifestSignatureValue: true },
 				);
 				verifyManifest(manifest, effectiveTrustedKeys(dependencies));
 				assertManifestBindings(manifest);
