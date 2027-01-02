@@ -9822,17 +9822,69 @@ function shellAssignmentPrefixHasExecutable(script: string, start: number): bool
 	return false;
 }
 
-function shellSimpleVariableAssignmentMatches(script: string): RegExpMatchArray[] {
+interface ShellSimpleVariableAssignment {
+	name: string;
+	value: string;
+	exportedByKeyword: boolean;
+	commandScoped: boolean;
+	position: number;
+	end: number;
+	blockEnd: number;
+	text: string;
+}
+
+/**
+ * Every assignment word in the assignment prefix of a simple command, not only
+ * the first one after a separator: `OTHER=value OUT=/tmp/x; ...` records both
+ * bindings with their own positions, so the latest binding wins and both stay
+ * command-scoped when an executable follows.
+ */
+function shellSimpleVariableAssignmentMatches(script: string): ShellSimpleVariableAssignment[] {
 	const masked = shellSyntaxMask(script);
-	return [
-		...script.matchAll(
-			/(?:^|[;&\n]\s*)(export\s+)?([A-Za-z_]\w*)=((?:"[^"\n]*"|'[^'\n]*'|[^\s;&|]*))(?=$|\s|[;&\n])/g,
-		),
-	].filter(match => {
-		const start = match.index ?? 0;
-		const equalsOffset = match[0].indexOf("=");
-		return equalsOffset >= 0 && masked[start + equalsOffset] === "=";
-	});
+	const assignmentPattern = /^([A-Za-z_]\w*)=((?:"[^"\n]*"|'[^'\n]*'|[^\s;&|]*))(?=$|\s|[;&\n])/;
+	const exportPattern = /^export[ \t]+/;
+	const matches: ShellSimpleVariableAssignment[] = [];
+	const boundaries = new Set<number>([0]);
+	for (let index = 0; index < masked.length; index++) {
+		const character = masked[index] ?? "";
+		if (character === ";" || character === "&" || character === "\n") boundaries.add(index + 1);
+	}
+	for (const boundary of [...boundaries].sort((left, right) => left - right)) {
+		let cursor = boundary;
+		while (cursor < script.length && /[ \t\r\n]/.test(script[cursor] ?? "")) cursor++;
+		let exportedByKeyword = false;
+		const exportMatch = exportPattern.exec(script.slice(cursor));
+		if (exportMatch && masked.slice(cursor, cursor + exportMatch[0].length).startsWith("export")) {
+			exportedByKeyword = true;
+			cursor += exportMatch[0].length;
+		}
+		while (cursor < script.length) {
+			const match = assignmentPattern.exec(script.slice(cursor));
+			if (!match) break;
+			const name = match[1] ?? "";
+			const value = match[2] ?? "";
+			const full = match[0];
+			const equalsPosition = cursor + name.length;
+			if (masked.slice(cursor, equalsPosition) !== name || masked[equalsPosition] !== "=") break;
+			const end = cursor + full.length;
+			matches.push({
+				name,
+				value,
+				exportedByKeyword,
+				commandScoped: !exportedByKeyword && shellAssignmentPrefixHasExecutable(script, end),
+				position: cursor,
+				end,
+				blockEnd: script.length,
+				text: full,
+			});
+			cursor = end;
+			while (cursor < script.length && (script[cursor] === " " || script[cursor] === "\t")) cursor++;
+		}
+	}
+	if (matches.length === 0) return matches;
+	const frames = shellVariableBlockFrames(script);
+	for (const match of matches) match.blockEnd = shellBlockEndAt(frames, match.position);
+	return matches;
 }
 
 interface ShellPwdResolution {
@@ -9914,7 +9966,6 @@ function resolveSimpleShellVariables(
 	const matches = shellSimpleVariableAssignmentMatches(script);
 	const initial = initialValues ?? {};
 	if (matches.length === 0 && Object.keys(initial).length === 0) return script;
-	const frames = matches.length > 0 ? shellVariableBlockFrames(script) : [];
 	interface ShellVariableAssignment {
 		name: string;
 		position: number;
@@ -9925,21 +9976,14 @@ function resolveSimpleShellVariables(
 	const events: ShellVariableAssignment[] = [];
 	const literalEnds = new Map<number, number>();
 	for (const match of matches) {
-		const name = match[2];
-		if (!name) continue;
-		const start = match.index ?? 0;
-		literalEnds.set(start, start + match[0].length);
-		const namePosition = start + Math.max(0, match[0].lastIndexOf(name, match[0].indexOf("=")));
-		const raw = match[3] ?? "";
-		const end = start + match[0].length;
-		const commandScoped = match[1] === undefined && shellAssignmentPrefixHasExecutable(script, end);
-		const literal = shellVariableLiteral(expandShellPwdInWord(raw, namePosition, shellState));
+		literalEnds.set(match.position, match.end);
+		const literal = shellVariableLiteral(expandShellPwdInWord(match.value, match.position, shellState));
 		events.push({
-			name,
-			position: namePosition,
+			name: match.name,
+			position: match.position,
 			literal,
-			blockEnd: shellBlockEndAt(frames, namePosition),
-			commandScoped,
+			blockEnd: match.blockEnd,
+			commandScoped: match.commandScoped,
 		});
 	}
 	const resolve = (name: string, position: number): string | undefined => {
@@ -10010,7 +10054,6 @@ function shellExportedValuesAt(
 	const initial = initialValues ?? {};
 	const matches = shellSimpleVariableAssignmentMatches(script);
 	if (matches.length === 0) return { ...initial };
-	const frames = shellVariableBlockFrames(script);
 	const commandStart =
 		Math.max(
 			script.lastIndexOf(";", position),
@@ -10028,19 +10071,14 @@ function shellExportedValuesAt(
 	}
 	const events: ShellAssignmentEvent[] = [];
 	for (const match of matches) {
-		const name = match[2];
-		if (!name || isShellManagedVariable(name)) continue;
-		const start = match.index ?? 0;
-		const namePosition = start + Math.max(0, match[0].lastIndexOf(name, match[0].indexOf("=")));
-		const end = start + match[0].length;
-		const commandScoped = shellAssignmentPrefixHasExecutable(script, end);
+		if (isShellManagedVariable(match.name)) continue;
 		events.push({
-			name,
-			position: namePosition,
-			literal: shellVariableLiteral(match[3] ?? ""),
-			blockEnd: shellBlockEndAt(frames, namePosition),
-			exported: match[1] !== undefined || commandScoped,
-			commandScoped,
+			name: match.name,
+			position: match.position,
+			literal: shellVariableLiteral(match.value),
+			blockEnd: match.blockEnd,
+			exported: match.exportedByKeyword || match.commandScoped,
+			commandScoped: match.commandScoped,
 		});
 	}
 	const exportedNames = new Set<string>(Object.keys(initial));
@@ -10370,7 +10408,6 @@ function shellSegmentWriteReferenceTokens(stripped: string): string[] {
 function collectFileBackedShellPathReferences(command: string, targets: ExtractedTargets): void {
 	if (!command.includes(".gjc")) return;
 	const matches = shellSimpleVariableAssignmentMatches(command);
-	const frames = matches.length > 0 ? shellVariableBlockFrames(command) : [];
 	interface ShellReferenceBinding {
 		name: string;
 		position: number;
@@ -10378,20 +10415,13 @@ function collectFileBackedShellPathReferences(command: string, targets: Extracte
 		matchText: string;
 		rhs: string;
 	}
-	const bindings: ShellReferenceBinding[] = [];
-	for (const match of matches) {
-		const name = match[2];
-		if (!name) continue;
-		const start = match.index ?? 0;
-		const position = start + Math.max(0, match[0].lastIndexOf(name, match[0].indexOf("=")));
-		bindings.push({
-			name,
-			position,
-			blockEnd: shellBlockEndAt(frames, position),
-			matchText: match[0],
-			rhs: match[3] ?? "",
-		});
-	}
+	const bindings: ShellReferenceBinding[] = matches.map(match => ({
+		name: match.name,
+		position: match.position,
+		blockEnd: match.blockEnd,
+		matchText: match.text,
+		rhs: match.value,
+	}));
 	const findBinding = (name: string, position: number): ShellReferenceBinding | undefined => {
 		for (let index = bindings.length - 1; index >= 0; index--) {
 			const binding = bindings[index]!;

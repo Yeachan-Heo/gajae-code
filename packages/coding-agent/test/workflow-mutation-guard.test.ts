@@ -7007,6 +7007,11 @@ describe("third review file-backed interpreter closure", () => {
 		await expectBlockedBoth(pair, 'OUT=/tmp/y; OUT=.gjc/state/x OTHER=v\nprintf hello > "$OUT"');
 		await expectBlockedBoth(pair, 'OUT=.gjc/state/x; OUT=/tmp/y OTHER=v true; printf hello > "$OUT"');
 		await expectClearBoth(pair, 'OUT=/tmp/y; OUT=.gjc/state/x OTHER=v true; printf hello > "$OUT"');
+		await expectClearBoth(pair, 'OUT=.gjc/example; OTHER=value OUT=/tmp/example; printf hello > "$OUT"');
+		await expectBlockedBoth(pair, 'OUT=/tmp/example; OTHER=value OUT=.gjc/example; printf hello > "$OUT"');
+		await expectBlockedBoth(pair, 'A=1 B=2 OUT=.gjc/example; printf hello > "$OUT"');
+		await expectClearBoth(pair, 'OUT=/tmp/example; OTHER=value OUT=.gjc/example true; printf hello > "$OUT"');
+		await expectClearBoth(pair, 'OUT=/tmp/example OTHER=.gjc/y; printf hello > "$OUT"');
 	});
 
 	it("scans symlinked scripts and imports through their runtime-resolved targets", async () => {
