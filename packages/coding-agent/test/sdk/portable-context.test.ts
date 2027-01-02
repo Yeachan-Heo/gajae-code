@@ -8,6 +8,25 @@ import { SessionManager } from "../../src/session/session-manager";
 
 const redact = (text: string) => text.replaceAll("secret-fixture", "[masked]");
 
+test("active root summary survives without traversing sibling messages or parsing unrelated extension data", async () => {
+	const source = SessionManager.inMemory();
+	try {
+		source.appendMessage({ role: "user", content: "abandoned sibling", timestamp: 1 });
+		source.branchWithSummary(null, "checkpoint secret-fixture");
+		const { json } = capturePortableContext(source, { redact });
+		expect(JSON.parse(json).items).toEqual([{ kind: "summary", text: "checkpoint [masked]" }]);
+		source.appendCustomMessageEntry("session-handoff", "unrelated extension prose", true);
+		source.appendCustomMessageEntry(
+			"session-handoff",
+			JSON.stringify({ historicalConversation: [{ kind: "user", text: "unrelated" }] }),
+			true,
+		);
+		expect(JSON.parse(capturePortableContext(source, { redact }).json).items).toEqual(JSON.parse(json).items);
+	} finally {
+		await source.close();
+	}
+});
+
 test("only current branch history travels; import cannot dispatch tools or restore permissions", async () => {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-portable-"));
 	const source = SessionManager.inMemory(root);

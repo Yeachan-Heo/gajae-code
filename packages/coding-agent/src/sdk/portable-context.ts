@@ -64,11 +64,19 @@ export function capturePortableContext(
 	for (const entry of branch) {
 		if (entry.parentId !== parent) throw new Error("Incomplete handoff branch");
 		parent = entry.id;
-		if (entry.type === "compaction") add("summary", entry.summary);
+		// An active summary is part of the reviewed continuation, even at the root.
+		// Never follow fromId into the abandoned branch.
+		if (entry.type === "compaction" || entry.type === "branch_summary") add("summary", entry.summary);
 		else if (
 			entry.type === "custom_message" &&
 			entry.customType === "session-handoff" &&
-			typeof entry.content === "string"
+			typeof entry.content === "string" &&
+			entry.details !== null &&
+			typeof entry.details === "object" &&
+			"format" in entry.details &&
+			entry.details.format === "gjc.portable-context.v1" &&
+			"contentDigest" in entry.details &&
+			entry.details.contentDigest === digest(entry.content)
 		) {
 			// Flatten an earlier handoff. Reapply this destination's redaction and tool policy.
 			bounded(entry.content);
@@ -190,7 +198,13 @@ export async function importPortableContext(
 			"session-handoff",
 			content,
 			true,
-			{ sourceId, leaf, digest: options.reviewedDigest },
+			{
+				format: "gjc.portable-context.v1",
+				contentDigest: digest(content),
+				sourceId,
+				leaf,
+				digest: options.reviewedDigest,
+			},
 			"agent",
 		);
 		await manager.ensureOnDisk();
