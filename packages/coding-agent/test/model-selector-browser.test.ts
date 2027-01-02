@@ -734,6 +734,33 @@ test("navigation hints follow focus and the assignment menu owns the cursor", as
 	expect(b.selections).toEqual([]);
 });
 
+test("printable input on the focused Browse rail starts global search across all models", async () => {
+	const roles = await browser(false);
+	roles.press(KEY.left);
+	expect(railCursorLabels(roles.raw())).toEqual(["Roles"]);
+	roles.press("x");
+	const rolesRender = roles.render(110);
+	expect(rolesRender).toContain("Models · All models");
+	expect(rolesRender).toContain("> x");
+	expect(railCursorLabels(roles.raw())).toEqual([]);
+	expect(roles.settings.getModelRole("default")).toBe("alpha/shared");
+	expect(roles.selections).toEqual([]);
+
+	const space = await browser(false);
+	space.press(KEY.left, KEY.space);
+	expect(railCursorLabels(space.raw())).toEqual(["Roles"]);
+	expect(space.render(110)).toContain("Models · Roles");
+
+	const presets = await browser(false);
+	presets.press(KEY.left, KEY.down);
+	expect(railCursorLabels(presets.raw())).toEqual(["Presets"]);
+	presets.press("o");
+	const presetsRender = presets.render(110);
+	expect(presetsRender).toContain("Models · All models");
+	expect(presetsRender).toContain("Orchid");
+	expect(railCursorLabels(presets.raw())).toEqual([]);
+});
+
 test("Tab and Shift+Tab follow visible Browse order, including presets and providers", async () => {
 	const b = await browser(false);
 	b.press(KEY.left);

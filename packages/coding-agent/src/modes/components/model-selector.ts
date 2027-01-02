@@ -2104,14 +2104,13 @@ export class ModelSelectorComponent extends Container {
 			(selectedRow?.kind === "model" || selectedRow?.kind === "addRetry") && selectedRow.role.name === "image";
 		const cycle = [...(this.#settings.getGlobal("cycleOrder") ?? ["default"])];
 		const limit = this.#settings.getGlobal("compaction.thresholdTokens") ?? -1;
-		const tail: string[] = [
-			theme.fg("dim", truncateToWidth(`Cycle: ${cleanRoleText(cycle.join(" > ")) || "none"}`, width)),
-			this.#renderCompactionRow(
-				`Compaction: ${limit < 0 ? "default" : `${limit} tokens`}`,
-				selectedRow?.kind === "compaction" && !this.#browseFocused,
-				width,
-			),
-		];
+		const cycleLine = theme.fg("dim", truncateToWidth(`Cycle: ${cleanRoleText(cycle.join(" > ")) || "none"}`, width));
+		const compactionLine = this.#renderCompactionRow(
+			`Compaction: ${limit < 0 ? "default" : `${limit} tokens`}`,
+			selectedRow?.kind === "compaction" && !this.#browseFocused,
+			width,
+		);
+		const tail: string[] = [cycleLine, compactionLine];
 		if (this.#newRoleName !== undefined) {
 			return this.#padPaneLines(
 				[
@@ -2151,14 +2150,37 @@ export class ModelSelectorComponent extends Container {
 			: Math.max(0, Math.min(selectedIndex - Math.floor(visibleRows / 2), listEntries.length - visibleRows));
 		const end = Math.min(listEntries.length, start + visibleRows);
 		const lines: string[] = [theme.fg("muted", truncateToWidth("   Role       Model / thinking", width))];
+		let selectedLineIndex = -1;
 		for (let i = start; i < end; i++) {
 			const row = listEntries[i];
 			if (!row) continue;
 			const selected = i === selectedIndex && !this.#browseFocused;
+			if (i === selectedIndex) selectedLineIndex = lines.length;
 			lines.push(this.#renderRoleBrowserRow(row, selected, width));
 		}
 		if (indicator) lines.push(indicator);
+		const tailStartIndex = lines.length;
 		lines.push(...tail);
+		if (compactionSelected) selectedLineIndex = tailStartIndex + 1;
+		// When the pane cannot hold the header, the list row and the whole tail,
+		// drop lower-priority lines instead of clipping the selected row away.
+		if (selectedLineIndex >= paneHeight) {
+			const priority = (index: number): number => {
+				if (index === selectedLineIndex) return 0;
+				if (index === tailStartIndex + 1) return 1;
+				if (index === 0) return 2;
+				if (index === tailStartIndex) return 3;
+				if (index < tailStartIndex) return 4;
+				return 5;
+			};
+			const kept = lines
+				.map((line, index) => ({ line, index, rank: priority(index) }))
+				.sort((a, b) => a.rank - b.rank || a.index - b.index)
+				.slice(0, paneHeight)
+				.sort((a, b) => a.index - b.index)
+				.map(entry => entry.line);
+			return this.#padPaneLines(kept, paneHeight, width);
+		}
 		// Keep the entire primary keymap visible before any advanced hints; only
 		// clip it when the pane cannot even hold the primary keymap with one row.
 		const availableHintLines = Math.max(0, paneHeight - lines.length);
@@ -4904,6 +4926,13 @@ export class ModelSelectorComponent extends Container {
 			);
 			if (next !== current) this.#previewBrowseItem(next);
 			return true;
+		}
+		const printableText = extractPrintableText(keyData);
+		const isSpace = matchesKey(keyData, "space") || printableText === " ";
+		if (printableText !== undefined && !isSpace) {
+			// Typing always searches all models, even while the wide Browse rail has focus.
+			this.#browseFocused = false;
+			return false;
 		}
 		return true;
 	}
