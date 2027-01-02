@@ -67,6 +67,7 @@ export {
 	terminalCriticGateOverridden,
 } from "./ultragoal-receipt-freshness";
 
+import { FileLockAcquireError } from "../config/file-lock";
 import { isSettingsInitialized, Settings } from "../config/settings";
 import { activeSnapshotPath, gjcRoot, modeStatePath, sessionUltragoalDir } from "./session-layout";
 import {
@@ -87,6 +88,7 @@ import { RequiredOnWriteEnvelopeSchema } from "./state-schema";
 import {
 	appendJsonl,
 	isSamePathIdentity,
+	isWorkflowStateLockHeld,
 	persistedStateRevision,
 	readExistingStateForMutation,
 	withWorkflowStateLock,
@@ -453,11 +455,20 @@ export function isEnoent(error: unknown): boolean {
 async function readRawUltragoalLedgerFile(ledgerPath: string): Promise<UltragoalLedgerEvent[]> {
 	try {
 		const raw = await Bun.file(ledgerPath).text();
-		return raw
+		const parsed = raw
 			.split(/\r?\n/)
 			.map(line => line.trim())
 			.filter(line => line.length > 0)
 			.map(line => JSON.parse(line) as UltragoalLedgerEvent);
+		const seenGuardRefusalIds = new Set<string>();
+		return parsed.filter(event => {
+			if (event?.event !== ULTRAGOAL_GUARD_REFUSAL_EVENT) return true;
+			const eventId = typeof event.eventId === "string" ? event.eventId : undefined;
+			if (!eventId) return true;
+			if (seenGuardRefusalIds.has(eventId)) return false;
+			seenGuardRefusalIds.add(eventId);
+			return true;
+		});
 	} catch (error) {
 		if (isEnoent(error)) return [];
 		throw error;
@@ -554,33 +565,45 @@ async function writePendingGuardRefusalFile(
 }
 
 async function importPendingGuardRefusals(cwd: string, sessionId: string, paths: UltragoalPaths): Promise<void> {
-	const pending = await readPendingGuardRefusalFiles(paths.dir);
-	if (pending.length === 0) return;
-	const ledger = await readRawUltragoalLedgerFile(paths.ledgerPath);
-	const existingIds = new Set(
-		ledger.map(event => (typeof event.eventId === "string" ? event.eventId : undefined)).filter(Boolean),
-	);
-	for (const { filePath, event } of pending) {
-		const eventId = event.eventId;
-		if (typeof eventId !== "string" || eventId.length === 0) continue;
-		if (!existingIds.has(eventId)) {
-			const entry: UltragoalLedgerEvent = {
-				...event,
-				eventId,
-				timestamp:
-					typeof event.timestamp === "string" && event.timestamp ? event.timestamp : new Date().toISOString(),
-			};
-			await appendJsonl(paths.ledgerPath, entry, {
-				cwd,
-				audit: { category: "ledger", verb: "append", owner: "gjc-runtime", sessionId },
-			});
-			existingIds.add(eventId);
+	const importPending = async (): Promise<void> => {
+		const pending = await readPendingGuardRefusalFiles(paths.dir);
+		if (pending.length === 0) return;
+		const ledger = await readRawUltragoalLedgerFile(paths.ledgerPath);
+		const existingIds = new Set(
+			ledger.map(event => (typeof event.eventId === "string" ? event.eventId : undefined)).filter(Boolean),
+		);
+		for (const { filePath, event } of pending) {
+			const eventId = event.eventId;
+			if (typeof eventId !== "string" || eventId.length === 0) continue;
+			if (!existingIds.has(eventId)) {
+				const entry: UltragoalLedgerEvent = {
+					...event,
+					eventId,
+					timestamp:
+						typeof event.timestamp === "string" && event.timestamp ? event.timestamp : new Date().toISOString(),
+				};
+				await appendJsonl(paths.ledgerPath, entry, {
+					cwd,
+					audit: { category: "ledger", verb: "append", owner: "gjc-runtime", sessionId },
+				});
+				existingIds.add(eventId);
+			}
+			try {
+				await fs.unlink(filePath);
+			} catch (error) {
+				if (!isEnoent(error)) throw error;
+			}
 		}
-		try {
-			await fs.unlink(filePath);
-		} catch (error) {
-			if (!isEnoent(error)) throw error;
-		}
+	};
+	if (isWorkflowStateLockHeld(paths.ledgerPath, { cwd })) {
+		await importPending();
+		return;
+	}
+	try {
+		await withWorkflowStateLock(paths.ledgerPath, importPending, { cwd });
+	} catch (error) {
+		if (error instanceof FileLockAcquireError) return;
+		throw error;
 	}
 }
 

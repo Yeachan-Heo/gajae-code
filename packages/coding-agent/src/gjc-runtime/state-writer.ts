@@ -1,3 +1,4 @@
+import * as asyncHooks from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import type * as nodeFs from "node:fs";
 import { constants as fsConstants, type Stats } from "node:fs";
@@ -1533,6 +1534,14 @@ export async function writeTextAtomic(targetPath: string, text: string, options?
 	return filePath;
 }
 
+const heldWorkflowStateLocks = new asyncHooks.AsyncLocalStorage<readonly string[]>();
+
+/** Whether the caller already holds the workflow-state lock for this resolved target. */
+export function isWorkflowStateLockHeld(targetPath: string, options?: StateWriterOptions): boolean {
+	const filePath = resolveGjcTarget(targetPath, cwdForOptions(options));
+	return heldWorkflowStateLocks.getStore()?.includes(path.resolve(filePath)) ?? false;
+}
+
 /**
  * Serialize a read-modify-write (or any multi-step mutation) against concurrent
  * writers of the same `.gjc/**` target. Uses the cross-process directory lock
@@ -1552,8 +1561,10 @@ export async function withWorkflowStateLock<T>(
 ): Promise<T> {
 	const filePath = resolveGjcTarget(targetPath, cwdForOptions(options));
 	const privateContext = options?.privateDurable ? await preparePrivateDirectory(filePath, options) : undefined;
+	const held = heldWorkflowStateLocks.getStore();
+	const nextHeld = held?.includes(path.resolve(filePath)) ? held : [...(held ?? []), path.resolve(filePath)];
 	try {
-		return await lockResolvedWorkflowTarget(filePath, fn, options?.lock);
+		return await heldWorkflowStateLocks.run(nextHeld, () => lockResolvedWorkflowTarget(filePath, fn, options?.lock));
 	} finally {
 		if (privateContext) await closePrivatePublicationContext(privateContext);
 	}

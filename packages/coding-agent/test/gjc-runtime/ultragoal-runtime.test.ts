@@ -4572,6 +4572,79 @@ describe("native GJC ultragoal runtime", () => {
 		expect(ledger.filter(event => event.event === "guard_refusal")).toHaveLength(1);
 	});
 
+	it("serializes concurrent pending guard-refusal imports without duplicate event ids", async () => {
+		const root = await tempDir();
+		await createUltragoalPlan({ cwd: root, brief: "Ship the fix" });
+		await startNextUltragoalGoal({ cwd: root });
+		const dir = sessionUltragoalDir(root, TEST_SESSION_ID);
+		const ledgerPath = getUltragoalPaths(root, TEST_SESSION_ID).ledgerPath;
+		await fs.mkdir(dir, { recursive: true });
+		const pendingCount = 160;
+		for (let index = 0; index < pendingCount; index++) {
+			const eventId = `pending-${index}`;
+			await Bun.write(
+				path.join(dir, `guard-refusal-pending-${eventId}.json`),
+				`${JSON.stringify({
+					eventId,
+					event: "guard_refusal",
+					tool: "bash",
+					goalId: "G001",
+					goalStatus: "active",
+					reason: "gjc-target",
+					workableAlternative: true,
+					timestamp: `2026-01-01T00:00:${String(index % 60).padStart(2, "0")}Z`,
+				})}\n`,
+			);
+		}
+		const goPath = path.join(root, "import-go");
+		const packageRoot = path.resolve(import.meta.dir, "../..");
+		const childScript = [
+			`import { appendLedger } from "./src/gjc-runtime/ultragoal-runtime.ts";`,
+			`while (!(await Bun.file(${JSON.stringify(goPath)}).exists())) await Bun.sleep(1);`,
+			`await appendLedger(${JSON.stringify(root)}, { event: "test_marker" }, ${JSON.stringify(TEST_SESSION_ID)});`,
+		].join("\n");
+		const spawnImporter = () =>
+			Bun.spawn([process.execPath, "-e", childScript], {
+				cwd: packageRoot,
+				env: { ...process.env, GJC_SESSION_ID: TEST_SESSION_ID },
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+		const children = [spawnImporter(), spawnImporter()];
+		await Bun.sleep(100);
+		await Bun.write(goPath, "go");
+		const outputs = await Promise.all(
+			children.map(async child => {
+				const [stdout, stderr, exitCode] = await Promise.all([
+					new Response(child.stdout).text(),
+					new Response(child.stderr).text(),
+					child.exited,
+				]);
+				return { stdout, stderr, exitCode };
+			}),
+		);
+		for (const output of outputs) {
+			expect(output.exitCode).toBe(0);
+			expect(output.stderr).toBe("");
+		}
+		const rawRows = (await Bun.file(ledgerPath).text())
+			.split(/\r?\n/)
+			.filter(line => line.trim().length > 0)
+			.map(line => JSON.parse(line) as UltragoalLedgerEvent);
+		const refusalIds = rawRows.filter(row => row.event === "guard_refusal").map(row => row.eventId);
+		expect(refusalIds).toHaveLength(pendingCount);
+		expect(new Set(refusalIds).size).toBe(pendingCount);
+		expect((await fs.readdir(dir)).filter(name => name.startsWith("guard-refusal-pending-"))).toEqual([]);
+		const firstRefusal = rawRows.find(row => row.event === "guard_refusal");
+		expect(firstRefusal?.eventId).toBeTruthy();
+		await fs.appendFile(ledgerPath, `${JSON.stringify(firstRefusal)}\n`);
+		const readerRefusalIds = (await readUltragoalLedger(root, TEST_SESSION_ID))
+			.filter(row => row.event === "guard_refusal")
+			.map(row => row.eventId);
+		expect(readerRefusalIds).toHaveLength(pendingCount);
+		expect(readerRefusalIds[0]).toBe(firstRefusal?.eventId);
+	});
+
 	it("reports an unrecorded guard refusal in the ToolError when pending evidence cannot be written", async () => {
 		const root = await tempDir();
 		await createUltragoalPlan({ cwd: root, brief: "Ship the fix" });
