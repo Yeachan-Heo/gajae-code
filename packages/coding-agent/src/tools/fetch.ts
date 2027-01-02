@@ -378,11 +378,10 @@ function tryExtractEmbeddedUrlSelector(readPath: string): { path: string; sel?: 
 	const baseValid = isReadableUrl(basePath);
 	if (
 		candidateKind === "range" &&
-		(isAfterUrlQueryOrFragment(readPath, lastColonIndex) ||
-			(baseValid &&
-				isBareNumericLineSelector(candidateSelector) &&
-				isInUrlAuthorityWithScheme(readPath, lastColonIndex) &&
-				!hasAuthorityPort(basePath)))
+		baseValid &&
+		isBareNumericLineSelector(candidateSelector) &&
+		isInUrlAuthorityWithScheme(readPath, lastColonIndex) &&
+		!hasAuthorityPort(basePath)
 	) {
 		return null;
 	}
@@ -390,9 +389,14 @@ function tryExtractEmbeddedUrlSelector(readPath: string): { path: string; sel?: 
 	if (innerColonIndex > 0) {
 		const innerSelector = basePath.slice(innerColonIndex + 1);
 		const innerKind = urlSelectorChunkKind(innerSelector);
-		if (innerKind !== null && innerKind !== candidateKind) {
+		const preserveRawPathColon = candidateKind === "raw" && isBareNumericLineSelector(innerSelector);
+		if (innerKind !== null && innerKind !== candidateKind && !preserveRawPathColon) {
 			const peeledBase = basePath.slice(0, innerColonIndex);
-			if ((!baseValid || isInUrlPathname(readPath, innerColonIndex)) && isReadableUrl(peeledBase)) {
+			const inQueryOrFragment = isAfterUrlQueryOrFragment(readPath, innerColonIndex);
+			if (
+				(!baseValid || isInUrlPathname(readPath, innerColonIndex) || inQueryOrFragment) &&
+				isReadableUrl(peeledBase)
+			) {
 				basePath = peeledBase;
 				selector = `${innerSelector}:${candidateSelector}`;
 			}

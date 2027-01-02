@@ -3993,6 +3993,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						const wasTruncated = collectedLines.length < totalSelectedLines || stoppedByByteLimit;
 						const firstLineExceedsLimit =
 							firstLineByteLength !== undefined && firstLineByteLength > maxBytesForRead;
+						const boundedFirstLinePreview =
+							boundedRawRange && firstLineExceedsLimit && (firstLinePreview?.text ?? "").length > 0;
 
 						const truncation: TruncationResult = {
 							content: selectedContent,
@@ -4000,8 +4002,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 							truncatedBy: stoppedByByteLimit ? "bytes" : wasTruncated ? "lines" : undefined,
 							totalLines: totalSelectedLines,
 							totalBytes: totalSelectedBytes,
-							outputLines: collectedLines.length,
-							outputBytes: collectedBytes,
+							outputLines: boundedFirstLinePreview ? 1 : collectedLines.length,
+							outputBytes: boundedFirstLinePreview ? (firstLinePreview?.bytes ?? 0) : collectedBytes,
 							lastLinePartial: false,
 							firstLineExceedsLimit,
 						};
@@ -4033,7 +4035,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 								// Head receipts keep the wrapper notice: it carries the `:N to
 								// continue` hint, which the body footer does not duplicate.
 								// Only directional windows transfer notice ownership to the body.
-								options: { direction: "head", startLine: startLineDisplay, totalFileLines },
+								options: {
+									direction: "head",
+									startLine: startLineDisplay,
+									totalFileLines: boundedRawRange ? totalSelectedLines : totalFileLines,
+									...(boundedRawRange ? { maxBytes: maxBytesForRead } : {}),
+								},
 							};
 						} else if (truncation.truncated) {
 							outputText = formatText(truncation.content, startLineDisplay);
@@ -4042,7 +4049,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 							sourcePath = absolutePath;
 							truncationInfo = {
 								result: truncation,
-								options: { direction: "head", startLine: startLineDisplay, totalFileLines },
+								options: {
+									direction: "head",
+									startLine: startLineDisplay,
+									totalFileLines: boundedRawRange ? totalSelectedLines : totalFileLines,
+									...(boundedRawRange ? { maxBytes: maxBytesForRead } : {}),
+								},
 							};
 						} else if (!boundedRawRange && startLine + userLimitedLines < totalFileLines) {
 							const remaining = totalFileLines - (startLine + userLimitedLines);

@@ -389,6 +389,50 @@ describe("read raw line ranges", () => {
 			path: "https://user:pass@localhost:3000",
 			raw: false,
 		});
+		expect(parseReadUrlTarget("https://example.com/page?x=1:5-8")).toEqual({
+			path: "https://example.com/page?x=1",
+			raw: false,
+			offset: 5,
+			limit: 4,
+		});
+		expect(parseReadUrlTarget("https://example.com/page?x=1:raw:5-8")).toEqual({
+			path: "https://example.com/page?x=1",
+			raw: true,
+			offset: 5,
+			limit: 4,
+		});
+		expect(parseReadUrlTarget("https://example.com/page?x=1:5-8:raw")).toEqual({
+			path: "https://example.com/page?x=1",
+			raw: true,
+			offset: 5,
+			limit: 4,
+		});
+		expect(parseReadUrlTarget("https://example.com/page?x=1:raw")).toEqual({
+			path: "https://example.com/page?x=1",
+			raw: true,
+		});
+		expect(parseReadUrlTarget("https://example.com/page#f:7-8")).toEqual({
+			path: "https://example.com/page#f",
+			raw: false,
+			offset: 7,
+			limit: 2,
+		});
+		expect(parseReadUrlTarget("https://example.com/wiki/File:123:raw")).toEqual({
+			path: "https://example.com/wiki/File:123",
+			raw: true,
+		});
+		expect(parseReadUrlTarget("https://example.com/wiki/File:123:raw:5-8")).toEqual({
+			path: "https://example.com/wiki/File:123",
+			raw: true,
+			offset: 5,
+			limit: 4,
+		});
+		expect(parseReadUrlTarget("https://example.com/wiki/File:123:5-8:raw")).toEqual({
+			path: "https://example.com/wiki/File:123",
+			raw: true,
+			offset: 5,
+			limit: 4,
+		});
 	});
 
 	it("discloses line and byte caps on internal URL multi-range reads across raw and non-raw modes", async () => {
@@ -575,6 +619,50 @@ describe("read raw line ranges", () => {
 		} finally {
 			pageSpy.mockRestore();
 		}
+	});
+
+	it("keeps bounded raw head cap metadata on the selected range", async () => {
+		const file = path.join(tmpDir, "bounded-cap-meta.txt");
+		const lines = [
+			"line 1",
+			"line 2",
+			"A".repeat(3 * 1024 * 1024),
+			"line 4",
+			"line 5",
+			"line 6",
+			"line 7",
+			"line 8",
+			"line 9",
+			"line 10",
+		];
+		await fsp.writeFile(file, lines.join("\n"));
+		const tool = new ReadTool(createSession(tmpDir));
+
+		const beforeOversized = await tool.execute("bounded-cap-before", { path: `${file}:1-5:raw` });
+		const beforeMeta = beforeOversized.details?.meta?.truncation;
+		expect(beforeMeta).toMatchObject({
+			direction: "head",
+			truncatedBy: "bytes",
+			totalLines: 5,
+			outputLines: 2,
+			shownRange: { start: 1, end: 2 },
+			nextOffset: 3,
+			maxBytes: 2 * 1024 * 1024,
+		});
+
+		const onOversized = await tool.execute("bounded-cap-oversized", { path: `${file}:3-5:raw` });
+		const text = textOf(onOversized);
+		expect(text).toContain("Raw read capped at 2.0MB");
+		const oversizedMeta = onOversized.details?.meta?.truncation;
+		expect(oversizedMeta).toMatchObject({
+			direction: "head",
+			truncatedBy: "bytes",
+			totalLines: 3,
+			outputLines: 1,
+			outputBytes: 2 * 1024 * 1024,
+			shownRange: { start: 3, end: 3 },
+			maxBytes: 2 * 1024 * 1024,
+		});
 	});
 
 	it("keeps a partial preview for a one-line bounded raw read with truncation both", async () => {
