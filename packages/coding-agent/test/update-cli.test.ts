@@ -2863,6 +2863,7 @@ describe("update-cli managed notification recovery", () => {
 				action: "stop",
 				ok: true,
 				message: `no running ${kind} daemon`,
+				stoppedOwner: false,
 				before: status,
 				after: status,
 				warnings: [],
@@ -2876,6 +2877,7 @@ describe("update-cli managed notification recovery", () => {
 			action: "stop",
 			ok: true,
 			message: stopped ? `stopped ${kind} daemon` : `no running ${kind} daemon`,
+			stoppedOwner: stopped,
 			before: daemonStatus(kind, stopped ? "running" : "stopped", stopped ? 111 : undefined),
 			after: daemonStatus(kind, "stopped"),
 			warnings: [],
@@ -2963,6 +2965,7 @@ describe("update-cli managed notification recovery", () => {
 			name: "stopped running daemon",
 			kind: "telegram" as const,
 			message: "stopped telegram daemon",
+			stoppedOwner: true,
 			before: daemonStatus("telegram", "running", 111),
 			after: daemonStatus("telegram", "stopped"),
 			expected: "Stopped telegram daemon.\n",
@@ -2971,6 +2974,7 @@ describe("update-cli managed notification recovery", () => {
 			name: "stale live stop",
 			kind: "telegram" as const,
 			message: "stopped telegram daemon",
+			stoppedOwner: true,
 			before: daemonStatus("telegram", "stale", 111),
 			after: daemonStatus("telegram", "stopped"),
 			expected: "Stopped telegram daemon.\n",
@@ -2979,11 +2983,39 @@ describe("update-cli managed notification recovery", () => {
 			name: "no-op stop",
 			kind: "telegram" as const,
 			message: "no running telegram daemon",
+			stoppedOwner: false,
 			before: daemonStatus("telegram", "stopped"),
 			after: daemonStatus("telegram", "stopped"),
 			expected: "",
 		},
-	])("summarizes a $name from structured stop status", async ({ kind, message, before, after, expected }) => {
+		...(["telegram", "discord", "slack"] as const).flatMap(kind => [
+			{
+				name: `${kind} config-removed live stop`,
+				kind,
+				message: `stopped ${kind} daemon`,
+				stoppedOwner: true,
+				before: daemonStatus(kind, "not_configured"),
+				after: daemonStatus(kind, "not_configured"),
+				expected: `Stopped ${kind} daemon.\n`,
+			},
+			{
+				name: `${kind} config-removed no-op stop`,
+				kind,
+				message: `no running ${kind} daemon`,
+				stoppedOwner: false,
+				before: daemonStatus(kind, "not_configured"),
+				after: daemonStatus(kind, "not_configured"),
+				expected: "",
+			},
+		]),
+	])("summarizes a $name from structured stop status", async ({
+		kind,
+		message,
+		stoppedOwner,
+		before,
+		after,
+		expected,
+	}) => {
 		const stdout: string[] = [];
 		const writeSpy = vi.spyOn(process.stdout, "write").mockImplementation((chunk: string | Uint8Array) => {
 			stdout.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString());
@@ -2991,7 +3023,7 @@ describe("update-cli managed notification recovery", () => {
 		});
 		const stopSpy = vi.spyOn(daemonCli, "runDaemonCommand").mockImplementation(async (_cmd, deps) => {
 			const results: DaemonOperationResult[] = [
-				{ kind, action: "stop", ok: true, message, before, after, warnings: [] },
+				{ kind, action: "stop", ok: true, message, stoppedOwner, before, after, warnings: [] },
 			];
 			deps?.onResults?.(results);
 			deps?.writeStdout?.("captured stop output\n");
@@ -3463,6 +3495,7 @@ describe("update-cli managed notification recovery", () => {
 				action: "stop",
 				ok: true,
 				message: "stopped telegram daemon",
+				stoppedOwner: true,
 				before: daemonStatus("telegram", "running", 111),
 				after: daemonStatus("telegram", "stopped"),
 			},
@@ -3475,8 +3508,22 @@ describe("update-cli managed notification recovery", () => {
 				action: "stop",
 				ok: true,
 				message: "stopped telegram daemon",
+				stoppedOwner: true,
 				before: daemonStatus("telegram", "stale", 111),
 				after: daemonStatus("telegram", "stopped"),
+			},
+			expected: "stopped",
+		},
+		{
+			name: "config-removed live stop",
+			result: {
+				kind: "telegram",
+				action: "stop",
+				ok: true,
+				message: "stopped telegram daemon",
+				stoppedOwner: true,
+				before: daemonStatus("telegram", "not_configured"),
+				after: daemonStatus("telegram", "not_configured"),
 			},
 			expected: "stopped",
 		},
@@ -3487,6 +3534,7 @@ describe("update-cli managed notification recovery", () => {
 				action: "stop",
 				ok: true,
 				message: "no running telegram daemon",
+				stoppedOwner: false,
 				before: daemonStatus("telegram", "stopped"),
 				after: daemonStatus("telegram", "stopped"),
 			},
@@ -3499,6 +3547,7 @@ describe("update-cli managed notification recovery", () => {
 				action: "stop",
 				ok: true,
 				message: "no running telegram daemon",
+				stoppedOwner: false,
 				before: daemonStatus("telegram", "not_configured"),
 				after: daemonStatus("telegram", "not_configured"),
 			},
@@ -3510,12 +3559,25 @@ describe("update-cli managed notification recovery", () => {
 			expected: "unclassified",
 		},
 		{
+			name: "stop missing retired-owner provenance",
+			result: {
+				kind: "telegram",
+				action: "stop",
+				ok: true,
+				message: "stopped telegram daemon",
+				before: daemonStatus("telegram", "running", 111),
+				after: daemonStatus("telegram", "stopped"),
+			},
+			expected: "unclassified",
+		},
+		{
 			name: "stop unexpected transition",
 			result: {
 				kind: "telegram",
 				action: "stop",
 				ok: true,
 				message: "stopped telegram daemon",
+				stoppedOwner: false,
 				before: daemonStatus("telegram", "running", 111),
 				after: daemonStatus("telegram", "not_configured"),
 			},

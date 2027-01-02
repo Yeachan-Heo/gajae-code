@@ -369,7 +369,7 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 265 re-fences stage 9 native retained path and pinned-lock authority
  * changes over the merged dev generation 264.
  */
-export const DAEMON_GENERATION = 265;
+export const DAEMON_GENERATION = 266;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7

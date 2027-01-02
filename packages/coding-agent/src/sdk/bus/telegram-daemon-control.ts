@@ -493,7 +493,17 @@ export class TelegramDaemonController implements BuiltInDaemonController {
 		warnings: string[],
 		recovery?: DaemonRecovery,
 	): DaemonOperationResult {
-		return { kind: this.kind, action, ok, before, after, message, warnings, recovery };
+		return {
+			kind: this.kind,
+			action,
+			ok,
+			before,
+			after,
+			message,
+			warnings,
+			recovery,
+			...(action === "stop" ? { stoppedOwner: false } : {}),
+		};
 	}
 
 	async reload(opts: DaemonOperationOptions = {}): Promise<DaemonOperationResult> {
@@ -801,7 +811,10 @@ export class TelegramDaemonController implements BuiltInDaemonController {
 
 		if (action === "stop") {
 			const after = await this.status();
-			return this.result(action, true, "stopped telegram daemon", before, after, warnings);
+			return {
+				...this.result(action, true, "stopped telegram daemon", before, after, warnings),
+				stoppedOwner: true,
+			};
 		}
 
 		if (!this.#currentConfigurationMatches(fp, chatId)) {

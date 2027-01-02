@@ -1551,8 +1551,20 @@ describe("TelegramDaemonController.stop", () => {
 			},
 		}).stop();
 		expect(result.ok).toBe(true);
+		expect(result.stoppedOwner).toBe(true);
 		expect(signals).toEqual(["SIGTERM"]);
 		expect((await new TelegramDaemonController(s).status()).configured).toBe(false);
+	});
+
+	test("reports no retired owner when configuration is removed and no owner persists", async () => {
+		const agentDir = tempAgentDir(trackedTemp);
+		const s = setPrivateAgentDir(Settings.isolated() as Settings, agentDir);
+		const result = await new TelegramDaemonController(s, {
+			pidAlive: () => false,
+			pidIncarnation: () => undefined,
+		}).stop();
+		expect(result.ok).toBe(true);
+		expect(result.stoppedOwner).toBe(false);
 	});
 
 	test("stops a running owner without spawning a replacement", async () => {
@@ -1682,12 +1694,23 @@ describe("runDaemonCommand", () => {
 			createBuiltInDaemonControllers(s, { telegram: deps, discord: deps, slack: deps }),
 		);
 		let exitCode = 0;
+		const results: DaemonOperationResult[] = [];
 		await runDaemonCommand(
 			{ action: "stop", kinds: [], all: true, json: false, force: true },
-			{ settings: s, controllers, setExitCode: code => (exitCode = code) },
+			{
+				settings: s,
+				controllers,
+				setExitCode: code => (exitCode = code),
+				onResults: value => results.push(...value),
+			},
 		);
 		expect(exitCode).toBe(0);
 		expect(signals.sort()).toEqual([901, 902, 903]);
+		expect(results.map(result => [result.kind, result.stoppedOwner])).toEqual([
+			["telegram", true],
+			["discord", true],
+			["slack", true],
+		]);
 	});
 
 	function fakeController(status: DaemonStatus, result: DaemonOperationResult): BuiltInDaemonController {
