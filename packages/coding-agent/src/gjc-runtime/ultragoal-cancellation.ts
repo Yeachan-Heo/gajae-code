@@ -280,6 +280,7 @@ async function recordStopRecoveryReceipt(
 	keyId: unknown,
 ): Promise<boolean> {
 	const digest = stopRecoveryDigest(domain, payload, hostAuth, keyId);
+	let recorded = false;
 	for (const directory of stopRecoveryDirectories()) {
 		try {
 			if (!(await ensureStopRecoveryDirectory(directory))) continue;
@@ -295,13 +296,14 @@ async function recordStopRecoveryReceipt(
 					hostAuth,
 					keyId,
 				)
-			)
-				return true;
+			) {
+				recorded = true;
+			}
 		} catch {
 			// Try the remaining host recovery locations.
 		}
 	}
-	return false;
+	return recorded;
 }
 
 function parseJsonSafe(raw: string): unknown {

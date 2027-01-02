@@ -123,6 +123,18 @@ export async function clearStoppedHistoryFence(cwd: string, sessionId: string): 
 				return;
 			}
 			const stopped = await readStoppedHistoryMarker(cwd, sessionId);
+			if (stopped?.state === "resumed") {
+				const current = await readAuthenticatedStopGenerations(cwd, sessionId);
+				const recorded = new Set(stopped.stopGenerations ?? []);
+				const coversAll =
+					!current.unreadable &&
+					!current.ungenerated &&
+					current.generations.every(generation => recorded.has(generation));
+				if (coversAll && !(await completeStoppedHistoryRecoveryIndex(cwd, sessionId))) {
+					throw new Error("Unable to mark host stopped-history stop recovery receipt published");
+				}
+				return;
+			}
 			if (stopped?.state !== "stopped") return;
 			// Supersede only the stop generations recorded by the stopped marker
 			// being cleared. A newer stop that committed before rewriting its

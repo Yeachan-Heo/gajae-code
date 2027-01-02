@@ -6283,4 +6283,52 @@ describe("human-authoritative Ultragoal stop", () => {
 			}
 		},
 	);
+
+	test("default-profile stop receipts survive config-root change and ordinary clear retries repair unindexed resumed markers", async () => {
+		const previousConfigDir = process.env.GJC_CONFIG_DIR;
+		const previousAgentDir = process.env.GJC_CODING_AGENT_DIR;
+		const previousPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const cwd = TempDir.createSync("@gjc-default-root-move-cwd-");
+		try {
+			await withTempHome(async home => {
+				delete process.env.GJC_CONFIG_DIR;
+				delete process.env.GJC_CODING_AGENT_DIR;
+				delete process.env.PI_CODING_AGENT_DIR;
+				resetAgentDirFromEnvironment();
+				const root = cwd.path();
+				const sessionId = "default-root-move-session";
+
+				// Publish a default-profile stop, then delete workspace markers and move GJC_CONFIG_DIR.
+				const stopMarker = await createHumanCancellationMarker(root, sessionId, "goal-move", "G-move");
+				await Bun.write(humanCancellationPath(root, sessionId), JSON.stringify(stopMarker));
+				expect(await markHumanCancellationMarkerPublished(root, sessionId, stopMarker)).toBe(true);
+				await fs.rm(humanCancellationPath(root, sessionId), { force: true });
+
+				process.env.GJC_CONFIG_DIR = path.join(home, ".gjc-moved-root");
+				resetAgentDirFromEnvironment();
+				expect(await isUltragoalRunHeld(root, sessionId)).toBe(true);
+
+				// Ordinary clearStoppedHistoryFence retry repairs an unindexed workspace `resumed` marker.
+				const stoppedFence = await createStoppedHistoryMarker(root, sessionId, "stopped", ["G-move"]);
+				await Bun.write(stoppedHistoryFencePath(root, sessionId), JSON.stringify(stoppedFence));
+				expect(await markStoppedHistoryMarkerPublished(root, sessionId, stoppedFence)).toBe(true);
+
+				const resumedFence = await createStoppedHistoryMarker(root, sessionId, "resumed", ["G-move"]);
+				await Bun.write(stoppedHistoryFencePath(root, sessionId), JSON.stringify(resumedFence));
+				// Before retry, the unindexed workspace `resumed` marker is superseded by the host `stopped` receipt.
+				expect(await resumedHistorySupersededByStop(root, sessionId)).toBe(true);
+				await clearStoppedHistoryFence(root, sessionId);
+				expect(await resumedHistorySupersededByStop(root, sessionId)).toBe(false);
+			});
+		} finally {
+			if (previousConfigDir === undefined) delete process.env.GJC_CONFIG_DIR;
+			else process.env.GJC_CONFIG_DIR = previousConfigDir;
+			if (previousAgentDir === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+			else process.env.GJC_CODING_AGENT_DIR = previousAgentDir;
+			if (previousPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previousPiAgentDir;
+			resetAgentDirFromEnvironment();
+			cwd.removeSync();
+		}
+	});
 });
