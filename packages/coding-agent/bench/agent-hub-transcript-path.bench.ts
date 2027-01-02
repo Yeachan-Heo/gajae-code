@@ -285,14 +285,20 @@ async function lastEntryId(filePath: string, fallback: string): Promise<string> 
 	const text = await Bun.file(filePath)
 		.slice(size - length, size)
 		.text();
-	const lines = text.trimEnd().split("\n");
-	for (let index = lines.length - 1; index >= 0; index--) {
-		try {
-			const parsed = JSON.parse(lines[index]!) as { id?: unknown };
-			if (typeof parsed.id === "string") return parsed.id;
-		} catch {
-			// The tail slice can start mid-line; keep scanning backwards.
+	let complete = text;
+	if (size > length) {
+		const firstNewline = text.indexOf("\n");
+		if (firstNewline < 0) return fallback;
+		complete = text.slice(firstNewline + 1);
+	}
+	try {
+		const records = Bun.JSONL.parse(complete) as Array<{ id?: unknown }>;
+		for (let index = records.length - 1; index >= 0; index--) {
+			const id = records[index]?.id;
+			if (typeof id === "string") return id;
 		}
+	} catch {
+		return fallback;
 	}
 	return fallback;
 }
