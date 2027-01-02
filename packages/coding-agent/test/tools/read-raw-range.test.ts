@@ -522,6 +522,45 @@ describe("read raw line ranges", () => {
 		}
 	});
 
+	it("uses cached-output coordinates for bounded raw URL head caps", async () => {
+		const url = "https://8.8.8.8/read-raw-range-url-cap";
+		const lines = Array.from({ length: 20 }, (_, index) =>
+			index === 2 ? "A".repeat(100_000) : `url line ${index + 1}`,
+		);
+		const body = lines.join("\n");
+		const pageSpy = vi.spyOn(scrapers, "loadPage").mockImplementation(async requestedUrl => ({
+			ok: true,
+			status: 200,
+			contentType: "text/plain",
+			finalUrl: requestedUrl,
+			content: requestedUrl.startsWith(url) ? body : "",
+		}));
+		try {
+			const tool = new ReadTool(createSession(tmpDir));
+			const result = await tool.execute("url-bounded-head-cap", {
+				path: `${url}:9-11:raw`,
+				truncation: "head",
+			});
+			const expectedText = `URL: ${url}\nContent-Type: text/plain\nMethod: text\n\n---\n\n${body}`;
+			const meta = result.details?.meta?.truncation;
+			expect(meta).toMatchObject({
+				direction: "head",
+				truncatedBy: "bytes",
+				totalLines: 26,
+				totalBytes: Buffer.byteLength(expectedText),
+				outputLines: 1,
+				outputBytes: 51_200,
+				maxBytes: 51_200,
+				shownRange: { start: 9, end: 9 },
+				nextOffset: 10,
+			});
+			expect(formatTruncationMetaNotice(meta!)).toBe("Showing lines 9-9 of 26 (50.0KB limit). Use :10 to continue");
+			expect(textOf(result)).toBe(`<untrusted-content>\n${"A".repeat(51_200)}\n</untrusted-content>`);
+		} finally {
+			pageSpy.mockRestore();
+		}
+	});
+
 	it("parses URL compound and multi-range raw selectors", () => {
 		expect(parseReadUrlTarget("https://example.com/page:7-8:raw")).toEqual({
 			path: "https://example.com/page",
@@ -627,6 +666,20 @@ describe("read raw line ranges", () => {
 		});
 		expect(parseReadUrlTarget("https://example.com/page?x=1:raw")).toEqual({
 			path: "https://example.com/page?x=1",
+			raw: true,
+		});
+		expect(parseReadUrlTarget("https://example.com/page?x=1:5:raw")).toEqual({
+			path: "https://example.com/page?x=1",
+			raw: true,
+			offset: 5,
+		});
+		expect(parseReadUrlTarget("https://example.com/page#f:5:raw")).toEqual({
+			path: "https://example.com/page#f",
+			raw: true,
+			offset: 5,
+		});
+		expect(parseReadUrlTarget("https://example.com/page:5:raw")).toEqual({
+			path: "https://example.com/page:5",
 			raw: true,
 		});
 		expect(parseReadUrlTarget("https://example.com/page#f:7-8")).toEqual({

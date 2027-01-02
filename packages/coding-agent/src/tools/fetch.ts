@@ -355,7 +355,11 @@ function tryExtractEmbeddedUrlSelector(readPath: string): { path: string; sel?: 
 	if (innerColonIndex > 0) {
 		const innerSelector = basePath.slice(innerColonIndex + 1);
 		const innerKind = urlSelectorChunkKind(innerSelector);
-		const preserveRawPathColon = baseValid && candidateKind === "raw" && isBareNumericLineSelector(innerSelector);
+		const preserveRawPathColon =
+			baseValid &&
+			candidateKind === "raw" &&
+			isBareNumericLineSelector(innerSelector) &&
+			isInUrlPathname(readPath, innerColonIndex);
 		if (innerKind !== null && innerKind !== candidateKind && !preserveRawPathColon) {
 			const peeledBase = basePath.slice(0, innerColonIndex);
 			const inQueryOrFragment = isAfterUrlQueryOrFragment(readPath, innerColonIndex);
