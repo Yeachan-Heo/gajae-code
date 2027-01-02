@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { BRACKETED_PASTE_FRAME_TIMEOUT_MS, BracketedPasteHandler } from "../src/bracketed-paste";
+import { BRACKETED_PASTE_FRAME_TIMEOUT_MS, BracketedPasteHandler, isBracketedPasteStart } from "../src/bracketed-paste";
 
 describe("BracketedPasteHandler", () => {
 	it("leaves ordinary input unhandled", () => {
@@ -69,5 +69,15 @@ describe("BracketedPasteHandler", () => {
 			pasteContent: "one",
 			remaining: "\x1b[200~two\x1b[201~",
 		});
+	});
+});
+
+describe("isBracketedPasteStart", () => {
+	it("recognises complete and split start markers but not a lone Escape key", () => {
+		expect(isBracketedPasteStart("\x1b[200~shared\x1b[201~")).toBe(true);
+		expect(isBracketedPasteStart("\x1b[20")).toBe(true);
+		expect(isBracketedPasteStart("\x1b[200~")).toBe(true);
+		expect(isBracketedPasteStart("\x1b")).toBe(false);
+		expect(isBracketedPasteStart("shared")).toBe(false);
 	});
 });

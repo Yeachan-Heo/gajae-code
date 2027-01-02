@@ -15,6 +15,7 @@ import {
 	fuzzyMatch,
 	getKeybindings,
 	Input,
+	isBracketedPasteStart,
 	matchesKey,
 	Spacer,
 	type Tab,
@@ -4884,6 +4885,10 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	#handleBrowseRailInput(keyData: string): boolean {
+		if (this.#isSearchPasteInput(keyData)) {
+			this.#startSearchFromBrowseRail(keyData);
+			return true;
+		}
 		const bindings = getKeybindings();
 		if (matchesKey(keyData, "escape")) {
 			this.#focusBrowseContent("back");
@@ -4933,20 +4938,28 @@ export class ModelSelectorComponent extends Container {
 		const isSpace = matchesKey(keyData, "space") || printableText === " ";
 		if (printableText !== undefined && !isSpace) {
 			// Typing always searches all models, even while the wide Browse rail has focus.
-			this.#browseFocused = false;
-			if (this.#viewMode === "presets") {
-				// Presets preview from the rail preserves the role edit target; carry it into search.
-				this.#switchToModelMode(undefined, { preserveRoleEdit: true });
-			} else if (this.#viewMode !== "models") {
-				return true;
-			} else if (!this.#isScopedGlobalSearchTab() && this.#getActiveTabId() !== ALL_TAB) {
-				const allIndex = this.#providers.findIndex(tab => tab.id === ALL_TAB);
-				if (allIndex >= 0) this.#activateTabIndex(allIndex);
-			}
-			this.#handleSearchInput(keyData);
+			this.#startSearchFromBrowseRail(keyData);
 			return true;
 		}
 		return true;
+	}
+
+	#startSearchFromBrowseRail(keyData: string): void {
+		this.#browseFocused = false;
+		if (this.#viewMode === "presets") {
+			// Presets preview from the rail preserves the role edit target; carry it into search.
+			this.#switchToModelMode(undefined, { preserveRoleEdit: true });
+		} else if (this.#viewMode !== "models") {
+			return;
+		} else if (!this.#isScopedGlobalSearchTab() && this.#getActiveTabId() !== ALL_TAB) {
+			const allIndex = this.#providers.findIndex(tab => tab.id === ALL_TAB);
+			if (allIndex >= 0) this.#activateTabIndex(allIndex);
+		}
+		this.#handleSearchInput(keyData);
+	}
+
+	#isSearchPasteInput(keyData: string): boolean {
+		return this.#searchInput.hasPendingPasteFrame() || isBracketedPasteStart(keyData);
 	}
 
 	#handleSearchInput(keyData: string): void {
@@ -4972,6 +4985,10 @@ export class ModelSelectorComponent extends Container {
 
 	handleInput(keyData: string): void {
 		if (this.#roleSaving) return;
+		if (this.#searchInput.hasPendingPasteFrame()) {
+			this.#handleSearchInput(keyData);
+			return;
+		}
 		if (this.#pendingRoleClear && !matchesKey(keyData, "backspace")) {
 			this.#cancelPendingRoleClear();
 			this.#requestRender();
@@ -5141,6 +5158,11 @@ export class ModelSelectorComponent extends Container {
 					this.#newRoleName += printableText;
 					this.#requestRender();
 				}
+				return;
+			}
+			if (this.#isSearchPasteInput(keyData)) {
+				this.#openAllModels();
+				this.#handleSearchInput(keyData);
 				return;
 			}
 			const entries = this.#roleBrowserRows();
@@ -5339,6 +5361,11 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	#handlePresetLandingInput(keyData: string): void {
+		if (this.#isSearchPasteInput(keyData)) {
+			this.#switchToModelMode(undefined, { preserveRoleEdit: true });
+			this.#handleSearchInput(keyData);
+			return;
+		}
 		const printableText = extractPrintableText(keyData);
 		if (matchesKey(keyData, "tab") && !this.#presetScopeMenuOpen) {
 			this.#switchToModelMode();
