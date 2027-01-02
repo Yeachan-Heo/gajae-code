@@ -285,7 +285,7 @@ describe("streaming ReadWindow parity with truncateMiddleWindows and directional
 	test("keeps a zero total line budget empty while one-line budgets keep a partial tail", async () => {
 		const content = "x".repeat(200);
 		const filePath = path.join(tempDir, "zero-line-budget.txt");
-		await fs.writeFile(filePath, content);
+		await Bun.write(filePath, content);
 
 		const zero = await collectWindow(filePath, "both", {
 			name: "zero-line-budget",

@@ -108,7 +108,7 @@ describe("read oversized line handling (#9159)", () => {
 
 	test("local single oversized line with truncation both and one line receipt budget keeps a partial line suffix", async () => {
 		const file = path.join(tempDir, "one-line.txt");
-		await fs.writeFile(file, OVERSIZED);
+		await Bun.write(file, OVERSIZED);
 		const settings = baseSettings({ "read.receiptBudgetLines": 1 });
 		const tool = wrapToolWithMetaNotice(new ReadTool(createSession(tempDir, settings)));
 
@@ -144,7 +144,7 @@ describe("read oversized line handling (#9159)", () => {
 
 	test("local single oversized line with truncation both and a zero-line receipt budget keeps an empty body", async () => {
 		const file = path.join(tempDir, "one-line-zero-budget.txt");
-		await fs.writeFile(file, OVERSIZED);
+		await Bun.write(file, OVERSIZED);
 		const settings = baseSettings({ "read.receiptBudgetLines": 0 });
 		const tool = wrapToolWithMetaNotice(new ReadTool(createSession(tempDir, settings)));
 
@@ -164,7 +164,7 @@ describe("read oversized line handling (#9159)", () => {
 
 	test("ACP bridge reads keep oversized-line previews and metadata for head, last, and both", async () => {
 		const file = path.join(tempDir, "acp.txt");
-		await fs.writeFile(file, "disk");
+		await Bun.write(file, "disk");
 		const settings = baseSettings();
 		const tool = wrapToolWithMetaNotice(
 			new ReadTool(createSession(tempDir, settings, { readTextFile: async () => OVERSIZED })),
@@ -304,7 +304,7 @@ describe("read oversized line handling (#9159)", () => {
 
 	test("LF-terminated oversized line keeps partial previews for last and one-line-budget both", async () => {
 		const file = path.join(tempDir, "lf-terminated.txt");
-		await fs.writeFile(file, `${OVERSIZED}\n`);
+		await Bun.write(file, `${OVERSIZED}\n`);
 		const settings = baseSettings({ "read.receiptBudgetLines": 1 });
 		const tool = wrapToolWithMetaNotice(new ReadTool(createSession(tempDir, settings)));
 
@@ -346,7 +346,7 @@ describe("read oversized line handling (#9159)", () => {
 		const settings = baseSettings();
 		const archiveTool = wrapToolWithMetaNotice(new ReadTool(createSession(tempDir, settings)));
 		const acpFile = path.join(tempDir, "lf-acp.txt");
-		await fs.writeFile(acpFile, "disk");
+		await Bun.write(acpFile, "disk");
 		const acpTool = wrapToolWithMetaNotice(
 			new ReadTool(createSession(tempDir, settings, { readTextFile: async () => `${OVERSIZED}\n` })),
 		);
@@ -383,7 +383,7 @@ describe("read oversized line handling (#9159)", () => {
 
 	test("local receipt reads keep oversized-line previews and metadata for head, last, and both", async () => {
 		const file = path.join(tempDir, "local.txt");
-		await fs.writeFile(file, OVERSIZED);
+		await Bun.write(file, OVERSIZED);
 		const settings = baseSettings({ "read.receiptBudgetLines": 1 });
 		const tool = wrapToolWithMetaNotice(new ReadTool(createSession(tempDir, settings)));
 
