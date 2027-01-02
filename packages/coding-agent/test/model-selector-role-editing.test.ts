@@ -41,10 +41,7 @@ function invertedBadge(label: string, color: Parameters<typeof theme.getFgAnsi>[
 	return `${bgAnsi}\x1b[30m ${label} \x1b[39m\x1b[49m`;
 }
 
-function selectedRoleLine(
-	selector: Pick<ModelSelectorComponent, "render">,
-	width = 140,
-): string {
+function selectedRoleLine(selector: Pick<ModelSelectorComponent, "render">, width = 140): string {
 	return (
 		Bun.stripANSI(selector.render(width).join("\n"))
 			.split("\n")
@@ -60,10 +57,7 @@ function selectRole(selector: ModelSelectorComponent, press: (...keys: string[])
 	throw new Error(`role row ${label} not reachable`);
 }
 
-function selectAddRowForSelectedRole(
-	selector: ModelSelectorComponent,
-	press: (...keys: string[]) => void,
-): void {
+function selectAddRowForSelectedRole(selector: ModelSelectorComponent, press: (...keys: string[]) => void): void {
 	for (let i = 0; i < 20; i++) {
 		const line = selectedRoleLine(selector);
 		if (line.includes("+ retry model") || line.includes("+ alternative")) return;
@@ -611,6 +605,16 @@ test("compaction row steps both ways through documented limits and handles non-l
 	s.press(altLeft);
 	await settle();
 	expect(settings.get("compaction.thresholdTokens")).toBe(50000);
+
+	// Zero is outside the list and steps to the nearest limit on either side.
+	settings.set("compaction.thresholdTokens", 0);
+	s.press(altLeft);
+	await settle();
+	expect(settings.get("compaction.thresholdTokens")).toBe(-1);
+	settings.set("compaction.thresholdTokens", 0);
+	s.press(altRight);
+	await settle();
+	expect(settings.get("compaction.thresholdTokens")).toBe(25000);
 });
 
 test("image role rows use alternative labels, image-only picker filtering, and availability-only note", async () => {
@@ -1226,6 +1230,164 @@ test("role picker restores the assigned model after a delayed catalog load", asy
 	s.press(enter);
 	await settle();
 	expect(s.selections.at(-1)).toMatchObject({ kind: "assignment", role: "planner", model: gpt4o });
+});
+
+test("Roles decodes Kitty CSI-u printable text for search", async () => {
+	const settings = Settings.isolated();
+	settings.setGlobalModelRole("default", id(o3));
+	const s = createSelector(settings, DEFAULT_MODELS);
+	await settle();
+	const before = settings.getGlobal("modelRoles");
+	s.press("\x1b[99u", "\x1b[108u", "\x1b[97u", "\x1b[117u", "\x1b[100u", "\x1b[101u");
+	await settle();
+	expect(s.selector.getSearchInput().getValue()).toBe("claude");
+	expect(s.view(140)).toContain("Models · All models");
+	expect(settings.getGlobal("modelRoles")).toEqual(before);
+});
+
+test("new role name entry accepts Kitty CSI-u printable text", async () => {
+	const settings = Settings.isolated();
+	settings.setGlobalModelRole("default", id(o3));
+	const s = createSelector(settings, DEFAULT_MODELS);
+	await settle();
+	selectRoleAction(s.selector, s.press, "+ new role");
+	s.press(enter);
+	s.press("\x1b[100u", "\x1b[101u", "\x1b[101u", "\x1b[112u");
+	expect(s.view(140)).toContain("New role: deep");
+});
+
+test("pending role clear is cancelled by an external refresh", async () => {
+	const settings = Settings.isolated();
+	settings.setGlobalModelRole("default", [id(o3), id(gpt4o)]);
+	const s = createSelector(settings, DEFAULT_MODELS);
+	await settle();
+	s.press(backspace);
+	await settle();
+	expect(s.view()).toContain("Press Backspace again to clear role");
+	s.selector.refreshRoleAssignments({});
+	await settle();
+	expect(s.view()).not.toContain("Press Backspace again to clear role");
+	s.press(backspace);
+	await settle();
+	expect(settings.getModelRole("default")).toEqual([id(o3), id(gpt4o)]);
+	expect(s.view()).toContain("Press Backspace again to clear role");
+});
+
+test("Roles handles Kitty CSI-u encodings for remapped keys", async () => {
+	const settings = Settings.isolated();
+	settings.setGlobalModelRole("default", id(o3));
+	const s = createSelector(settings, DEFAULT_MODELS);
+	await settle();
+	s.press("\x1b[32u");
+	await settle();
+	expect(settings.get("cycleOrder")).toEqual([]);
+	s.press("\x1b[32u");
+	await settle();
+	expect(settings.get("cycleOrder")).toEqual(["default"]);
+	s.press("\x1b[1;3:1C");
+	await settle();
+	expect(settings.getModelRole("default")).toBe(`${id(o3)}:off`);
+	s.press("\x1b[1;3:1D");
+	await settle();
+	expect(settings.getModelRole("default")).toBe(id(o3));
+	s.press("\x1b[127u");
+	await settle();
+	expect(s.view()).toContain("Press Backspace again to clear role");
+	s.press("\x1b[127u");
+	await settle();
+	expect(settings.getModelRole("default")).toBeUndefined();
+});
+
+test("failed retry clear keeps the selected retry row", async () => {
+	const settings = Settings.isolated();
+	settings.setGlobalModelRole("default", [id(o3), id(gpt4o), id(claude)]);
+	const s = createSelector(settings, DEFAULT_MODELS);
+	await settle();
+	s.press(down, down);
+	expect(selectedRoleLine(s.selector)).toContain("retry 2");
+	const commit = spyOn(settings, "commitAtomicBatchWithCurrent").mockRejectedValueOnce(new Error("conflict"));
+	s.press(backspace);
+	await settle();
+	commit.mockRestore();
+	expect(s.view()).toContain("Save failed; check config or reopen");
+	expect(selectedRoleLine(s.selector)).toContain("retry 2");
+});
+
+test("failed retry add keeps the selected add row", async () => {
+	const settings = Settings.isolated();
+	settings.setGlobalModelRole("default", id(o3));
+	const s = createSelector(settings, DEFAULT_MODELS);
+	await settle();
+	selectAddRowForSelectedRole(s.selector, s.press);
+	const commit = spyOn(settings, "commitAtomicBatchWithCurrent").mockRejectedValueOnce(new Error("conflict"));
+	s.press(enter, ...enterText("mini"), enter);
+	await settle();
+	commit.mockRestore();
+	expect(s.view()).toContain("Save failed; check config or reopen");
+	expect(selectedRoleLine(s.selector)).toContain("+ retry model");
+});
+
+test("role selection keeps colon-containing role names distinct from prefix roles", async () => {
+	const settings = Settings.isolated();
+	settings.setGlobalModelRole("foo", [id(o3), id(gpt4o)]);
+	settings.setGlobalModelRole("foo:bar", id(claude));
+	const s = createSelector(settings, DEFAULT_MODELS);
+	await settle();
+	for (let i = 0; i < 20; i++) {
+		if (selectedRoleLine(s.selector).includes("foo:bar")) break;
+		s.press(down);
+	}
+	expect(selectedRoleLine(s.selector)).toContain("foo:bar");
+	const plain = s.selector.render(140).map(line => Bun.stripANSI(line));
+	const barIndex = plain.findIndex(line => line.includes("foo:bar"));
+	expect(plain[barIndex + 1]).toContain("+ retry model");
+});
+
+test("provider id RECENT stays distinct from the static Recent tab", async () => {
+	const providerModels: Model[] = [
+		{ ...o3, provider: "RECENT", id: "shared", name: "Zeta Recent" },
+		{ ...gpt4o, provider: "alpha", id: "shared", name: "Alpha Shared" },
+	];
+	const settings = Settings.isolated({
+		modelRoles: { default: "RECENT/shared" },
+		"task.agentModelOverrides": { executor: "alpha/shared" },
+	});
+	const s = createSelector(settings, providerModels);
+	await settle();
+	s.selector.render(140);
+	s.press("\x1b[D");
+	for (let i = 0; i < 20; i++) {
+		if (s.view(140).includes("Models · RECENT")) break;
+		s.press(down);
+	}
+	expect(s.view(140)).toContain("Models · RECENT");
+	s.press(enter);
+	expect(s.view(140)).toContain("Zeta Recent");
+	s.press(...enterText("shared"));
+	await settle();
+	expect(s.view(140)).toContain("Models · All models");
+	const selected =
+		s
+			.view(140)
+			.split("\n")
+			.find(line => line.includes("›")) ?? "";
+	expect(selected).toContain("RECENT/shared");
+	for (let i = 0; i < "shared".length; i++) s.press(backspace);
+	await settle();
+	expect(s.view(140)).toContain("Models · RECENT");
+	expect(s.view(140)).not.toContain("Models · Recent");
+	expect(s.view(140)).toContain("Zeta Recent");
+});
+
+test("Roles seeds supplementary-plane printable text into search", async () => {
+	const settings = Settings.isolated();
+	settings.setGlobalModelRole("default", id(o3));
+	const s = createSelector(settings, DEFAULT_MODELS);
+	await settle();
+	s.press("\u{20000}");
+	await settle();
+	expect(s.selector.getSearchInput().getValue()).toBe("\u{20000}");
+	expect(s.view(140)).toContain("Models · All models");
 });
 
 test("sanitizes an unknown active preset label before rendering it in the header", async () => {

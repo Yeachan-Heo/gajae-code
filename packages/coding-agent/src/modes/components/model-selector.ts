@@ -10,6 +10,7 @@ import {
 import {
 	Container,
 	Ellipsis,
+	extractPrintableText,
 	fuzzyFilter,
 	fuzzyMatch,
 	getKeybindings,
@@ -382,6 +383,7 @@ const ALL_TAB = "ALL";
 const CANONICAL_TAB = "CANONICAL";
 const RECENT_TAB = "RECENT";
 const ROLES_TAB = "ROLES";
+const PROVIDER_TAB_PREFIX = "provider:";
 const MODEL_PAGE_SIZE = 10;
 
 const STATIC_PROVIDER_TABS: ProviderTabState[] = [
@@ -394,7 +396,7 @@ function formatProviderTabLabel(providerId: string): string {
 }
 
 function createProviderTab(providerId: string, label = formatProviderTabLabel(providerId)): ProviderTabState {
-	return { id: providerId, label: sanitizeDisplayLine(label), providerId };
+	return { id: `${PROVIDER_TAB_PREFIX}${providerId}`, label: sanitizeDisplayLine(label), providerId };
 }
 
 type ModelSelectorViewMode = "presets" | "models" | "smart-routing";
@@ -481,10 +483,6 @@ const PROFILE_ROLE_PREVIEW_ORDER: GjcModelAssignmentTargetId[] = [
 const PRESET_SCOPE_LABELS = ["Apply for this session", "Set as default"];
 const CUSTOM_PRESET_SCOPE_LABELS = ["Apply for this session", "Set as default", "Rename", "Delete"];
 
-function isPrintableCharacter(keyData: string): boolean {
-	return keyData.length === 1 && keyData >= " " && keyData !== "\x7f";
-}
-
 function profileRequiredProviders(profile: ModelProfileDefinition): string[] {
 	return [...new Set(profile.requiredProviders)].sort((a, b) => a.localeCompare(b));
 }
@@ -530,12 +528,25 @@ const MODEL_ROLE_NEW_KEY = "newRole";
 const MODEL_ROLE_COMPACTION_KEY = "compaction";
 const MODEL_ROLE_CLEAR_CONFIRM_NOTICE = "Press Backspace again to clear role";
 
+function roleSelectionIdentity(role: ModelRoleTarget): string {
+	return JSON.stringify([role.path, role.name]);
+}
+
 function modelRoleSelectionKey(role: ModelRoleTarget, index: number): string {
-	return `model:${role.path}:${role.name}:${index}`;
+	return `model:${roleSelectionIdentity(role)}:${index}`;
 }
 
 function addRetrySelectionKey(role: ModelRoleTarget): string {
-	return `addRetry:${role.path}:${role.name}`;
+	return `addRetry:${roleSelectionIdentity(role)}`;
+}
+
+function modelRoleSelectionIdentity(key: string): string | undefined {
+	if (!key.startsWith("model:")) return undefined;
+	const body = key.slice("model:".length);
+	const separator = body.lastIndexOf(":");
+	if (separator <= 0) return undefined;
+	if (!/^(0|[1-9]\d*)$/.test(body.slice(separator + 1))) return undefined;
+	return body.slice(0, separator);
 }
 
 function roleBrowserRowKey(row: ModelRoleBrowserRow): string {
@@ -551,13 +562,7 @@ function roleBrowserRowKey(row: ModelRoleBrowserRow): string {
 	}
 }
 
-type ModelRoleRowAction =
-	| "clear"
-	| "cycle"
-	| "reorder-up"
-	| "reorder-down"
-	| "thinking-prev"
-	| "thinking-next";
+type ModelRoleRowAction = "clear" | "cycle" | "reorder-up" | "reorder-down" | "thinking-prev" | "thinking-next";
 
 interface ModelRoleEditRequest {
 	role: ModelRoleTarget;
@@ -1195,8 +1200,9 @@ export class ModelSelectorComponent extends Container {
 
 	#selectedRoleTarget(): ModelRoleTarget | undefined {
 		const key = this.#roleSelectionKey;
+		const modelIdentity = modelRoleSelectionIdentity(key);
 		for (const role of this.#roleDescriptors()) {
-			if (key.startsWith(`model:${role.path}:${role.name}:`) || key === addRetrySelectionKey(role)) return role;
+			if (modelIdentity === roleSelectionIdentity(role) || key === addRetrySelectionKey(role)) return role;
 		}
 		return undefined;
 	}
@@ -1249,6 +1255,13 @@ export class ModelSelectorComponent extends Container {
 	#focusRoleSelection(key: string): void {
 		this.#roleSelectionKey = key;
 		this.#pendingRoleClear = undefined;
+	}
+
+	#cancelPendingRoleClear(): void {
+		const pending = this.#pendingRoleClear;
+		if (!pending) return;
+		this.#pendingRoleClear = undefined;
+		if (this.#roleNotice === pending.notice) this.#roleNotice = "";
 	}
 
 	#loadRoleModels(): RoleAssignments {
@@ -1527,6 +1540,7 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	#replaceCatalog(catalog: MaterializedCatalog): void {
+		this.#cancelPendingRoleClear();
 		const selected = this.#getSelectedItem();
 		this.#buildProviderTabs(catalog.models);
 		this.#commitMaterializedCatalog(catalog);
@@ -1543,6 +1557,7 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	#refreshCatalogView(): boolean {
+		this.#cancelPendingRoleClear();
 		const previousView = this.#captureViewSnapshot();
 		try {
 			const models =
@@ -1696,7 +1711,7 @@ export class ModelSelectorComponent extends Container {
 		const nextIndex = Math.max(0, Math.min(index, this.#providers.length - 1));
 		if (!options.preserveSearchOrigin) {
 			this.#searchScopeOriginTabId = undefined;
-			this.#pendingRoleClear = undefined;
+			this.#cancelPendingRoleClear();
 		}
 		this.#rememberModelSelection();
 		this.#pickerEffort = undefined;
@@ -2114,9 +2129,7 @@ export class ModelSelectorComponent extends Container {
 				theme.fg("dim", truncateToWidth("Image: skip unavailable models only; no retry on request failure", width)),
 			);
 		}
-		const hintSections = this.#browseFocused
-			? { advanced: [], primary: [] }
-			: this.#renderRoleHintLines(width);
+		const hintSections = this.#browseFocused ? { advanced: [], primary: [] } : this.#renderRoleHintLines(width);
 		const hintCount = hintSections.advanced.length + hintSections.primary.length;
 		const maxHintLines = Math.max(0, paneHeight - 1 - tail.length - 1);
 		const preferredHintReserve = Math.min(hintCount, Math.max(0, paneHeight - 1 - tail.length - 3));
@@ -2135,10 +2148,7 @@ export class ModelSelectorComponent extends Container {
 		this.#browserPageSize = Math.max(1, visibleRows);
 		const start = compactionSelected
 			? Math.max(0, listEntries.length - visibleRows)
-			: Math.max(
-					0,
-					Math.min(selectedIndex - Math.floor(visibleRows / 2), listEntries.length - visibleRows),
-				);
+			: Math.max(0, Math.min(selectedIndex - Math.floor(visibleRows / 2), listEntries.length - visibleRows));
 		const end = Math.min(listEntries.length, start + visibleRows);
 		const lines: string[] = [theme.fg("muted", truncateToWidth("   Role       Model / thinking", width))];
 		for (let i = start; i < end; i++) {
@@ -2165,7 +2175,11 @@ export class ModelSelectorComponent extends Container {
 		return this.#padPaneLines(lines, paneHeight, width, visibleHintLines);
 	}
 
-	#renderRoleBrowserRow(row: ModelRoleRow | ModelRoleAddRetryRow | ModelRoleNewRow, selected: boolean, width: number): string {
+	#renderRoleBrowserRow(
+		row: ModelRoleRow | ModelRoleAddRetryRow | ModelRoleNewRow,
+		selected: boolean,
+		width: number,
+	): string {
 		if (row.kind === "model") return this.#renderRoleRow(row, selected, width);
 		const gutter = selected ? theme.fg("accent", truncateToWidth(modelCursor(), 2, Ellipsis.Omit, true)) : "  ";
 		if (row.kind === "addRetry") {
@@ -2177,7 +2191,8 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	#renderCompactionRow(label: string, selected: boolean, width: number): string {
-		if (selected) return truncateToWidth(`${theme.fg("accent", `${modelCursor()} `)}${theme.fg("accent", label)}`, width);
+		if (selected)
+			return truncateToWidth(`${theme.fg("accent", `${modelCursor()} `)}${theme.fg("accent", label)}`, width);
 		return theme.fg("dim", truncateToWidth(label, width));
 	}
 
@@ -2251,10 +2266,7 @@ export class ModelSelectorComponent extends Container {
 		const maxVisible = 12;
 		const start = compactionSelected
 			? Math.max(0, listEntries.length - maxVisible)
-			: Math.max(
-					0,
-					Math.min(selectedIndex - Math.floor(maxVisible / 2), listEntries.length - maxVisible),
-				);
+			: Math.max(0, Math.min(selectedIndex - Math.floor(maxVisible / 2), listEntries.length - maxVisible));
 		const end = Math.min(listEntries.length, start + maxVisible);
 		const lines: string[] = [theme.fg("muted", truncateToWidth("   Role       Model / thinking", width))];
 		for (let i = start; i < end; i++) {
@@ -2436,7 +2448,7 @@ export class ModelSelectorComponent extends Container {
 		} catch {
 			this.#roleSaving = false;
 			this.#roleNotice = "Save failed; check config or reopen";
-			if (focusKey) this.#focusRoleSelection(focusKey);
+			// Keep the pre-save selection: a failed save leaves the row layout unchanged.
 			this.#requestRender();
 			return;
 		}
@@ -2522,11 +2534,7 @@ export class ModelSelectorComponent extends Container {
 		);
 	}
 
-	#commitCycleOrder(
-		cycleOrder: string[],
-		expectedCycleOrder: readonly string[] | undefined,
-		focusKey: string,
-	): void {
+	#commitCycleOrder(cycleOrder: string[], expectedCycleOrder: readonly string[] | undefined, focusKey: string): void {
 		const expected = expectedCycleOrder === undefined ? undefined : [...expectedCycleOrder];
 		void this.#commitRoleDefaults(
 			current => {
@@ -2538,11 +2546,7 @@ export class ModelSelectorComponent extends Container {
 		);
 	}
 
-	#commitThreshold(
-		thresholdTokens: number,
-		expectedThresholdTokens: number | undefined,
-		focusKey: string,
-	): void {
+	#commitThreshold(thresholdTokens: number, expectedThresholdTokens: number | undefined, focusKey: string): void {
 		void this.#commitRoleDefaults(
 			current => {
 				const currentThreshold = (current.compaction as Record<string, unknown> | undefined)?.thresholdTokens;
@@ -2912,8 +2916,7 @@ export class ModelSelectorComponent extends Container {
 				const outside = this.#filteredModels.filter(item => !mruIndex.has(item.selector));
 				this.#filteredModels = [...inScope, ...outside];
 			} else {
-				const originProviderId =
-					this.#providers.find(tab => tab.id === originTabId)?.providerId ?? originTabId;
+				const originProviderId = this.#providers.find(tab => tab.id === originTabId)?.providerId ?? originTabId;
 				const inScope = this.#filteredModels.filter(item => item.provider === originProviderId);
 				const outside = this.#filteredModels.filter(item => item.provider !== originProviderId);
 				this.#filteredModels = [...inScope, ...outside];
@@ -3608,6 +3611,7 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	#presentCatalogView(): void {
+		this.#cancelPendingRoleClear();
 		this.#buildProviderTabs();
 		this.#updateTabBar();
 		// Apply the latest query: input remains responsive while the catalog loads.
@@ -4801,7 +4805,7 @@ export class ModelSelectorComponent extends Container {
 		const target = items[((index % items.length) + items.length) % items.length];
 		if (!target) return;
 		this.#searchScopeOriginTabId = undefined;
-		this.#pendingRoleClear = undefined;
+		this.#cancelPendingRoleClear();
 		if (target.tab === "presets") {
 			if (this.#viewMode !== "presets") this.#openPresetsFromBrowser(false, true);
 			else this.#requestRender();
@@ -4907,9 +4911,7 @@ export class ModelSelectorComponent extends Container {
 	handleInput(keyData: string): void {
 		if (this.#roleSaving) return;
 		if (this.#pendingRoleClear && !matchesKey(keyData, "backspace")) {
-			const notice = this.#pendingRoleClear.notice;
-			this.#pendingRoleClear = undefined;
-			if (this.#roleNotice === notice) this.#roleNotice = "";
+			this.#cancelPendingRoleClear();
 			this.#requestRender();
 		}
 		if (
@@ -5041,7 +5043,8 @@ export class ModelSelectorComponent extends Container {
 			const isConfirm = bindings.matches(keyData, "tui.select.confirm") || keyData === "\n" || keyData === "\r";
 			const isCancel = bindings.matches(keyData, "tui.select.cancel") || matchesKey(keyData, "escape");
 			const isBackspace = matchesKey(keyData, "backspace");
-			const isSpace = matchesKey(keyData, "space");
+			const printableText = extractPrintableText(keyData);
+			const isSpace = matchesKey(keyData, "space") || printableText === " ";
 			const isShiftUp = matchesKey(keyData, "shift+up");
 			const isShiftDown = matchesKey(keyData, "shift+down");
 			const isAltLeft = matchesKey(keyData, "alt+left");
@@ -5068,8 +5071,12 @@ export class ModelSelectorComponent extends Container {
 					this.#newRoleName = undefined;
 					this.#roleNotice = "";
 					this.#openRoleChainPicker({ name, path: "modelRoles" }, 0, false);
-				} else if (/^[a-z0-9_-]$/.test(keyData) && this.#newRoleName.length < 32) {
-					this.#newRoleName += keyData;
+				} else if (
+					printableText !== undefined &&
+					/^[a-z0-9_-]$/.test(printableText) &&
+					this.#newRoleName.length < 32
+				) {
+					this.#newRoleName += printableText;
 					this.#requestRender();
 				}
 				return;
@@ -5085,13 +5092,11 @@ export class ModelSelectorComponent extends Container {
 						? selectedRow
 						: undefined;
 				if (isBackspace && selectedModelRow) {
-					this.#pendingRoleClear = undefined;
-					if (this.#roleNotice === pendingClear.notice) this.#roleNotice = "";
+					this.#cancelPendingRoleClear();
 					this.#handleRoleRowAction("clear", selectedModelRow, true);
 					return;
 				}
-				this.#pendingRoleClear = undefined;
-				if (this.#roleNotice === pendingClear.notice) this.#roleNotice = "";
+				this.#cancelPendingRoleClear();
 				this.#requestRender();
 			}
 			if (this.#tabBar?.handleInput(keyData)) {
@@ -5168,11 +5173,7 @@ export class ModelSelectorComponent extends Container {
 					return;
 				}
 				if (selectedRow.kind === "addRetry") {
-					this.#openRoleChainPicker(
-						selectedRow.role,
-						this.#effectiveRoleChain(selectedRow.role).length,
-						true,
-					);
+					this.#openRoleChainPicker(selectedRow.role, this.#effectiveRoleChain(selectedRow.role).length, true);
 					return;
 				}
 				if (selectedRow.kind === "compaction") return;
@@ -5190,7 +5191,7 @@ export class ModelSelectorComponent extends Container {
 				this.#openAllModels(selectedRow.role.name as GjcModelAssignmentTargetId);
 				return;
 			}
-			if (isPrintableCharacter(keyData)) {
+			if (printableText !== undefined) {
 				this.#openAllModels();
 				this.#searchInput.handleInput(keyData);
 				this.#filterModels(this.#searchInput.getValue());
@@ -5293,11 +5294,12 @@ export class ModelSelectorComponent extends Container {
 	}
 
 	#handlePresetLandingInput(keyData: string): void {
+		const printableText = extractPrintableText(keyData);
 		if (matchesKey(keyData, "tab") && !this.#presetScopeMenuOpen) {
 			this.#switchToModelMode();
 			return;
 		}
-		if (keyData === "d" || keyData === "D") {
+		if (printableText === "d" || printableText === "D") {
 			if (this.#previewProfileName) {
 				this.#presetScopeMenuOpen = true;
 				this.#presetScopeIndex = 1;
@@ -5305,8 +5307,8 @@ export class ModelSelectorComponent extends Container {
 				return;
 			}
 		}
-		if (isPrintableCharacter(keyData)) {
-			this.#switchToModelMode(keyData);
+		if (printableText !== undefined) {
+			this.#switchToModelMode(printableText);
 			return;
 		}
 		if (matchesKey(keyData, "up")) {

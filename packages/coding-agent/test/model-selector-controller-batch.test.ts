@@ -1423,7 +1423,7 @@ describe("SelectorController model batch assignments", () => {
 			});
 			const selector = await openReadySelector(ctx);
 			selector.handleInput(UI_KEY.backspace);
-		selector.handleInput(UI_KEY.backspace);
+			selector.handleInput(UI_KEY.backspace);
 			await Bun.sleep(50);
 			expect(session.recordResumeDefaultModel).not.toHaveBeenCalled();
 			expect(session.setConfiguredModelChain).not.toHaveBeenCalled();

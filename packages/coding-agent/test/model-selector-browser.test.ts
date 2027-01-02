@@ -684,7 +684,7 @@ test("compact tabs accept Right before the first render", async () => {
 	expect(b.render(80)).toContain("Models · Presets");
 });
 
-	test("PageDown before the first render uses the visible role count on a short terminal", async () => {
+test("PageDown before the first render uses the visible role count on a short terminal", async () => {
 	const b = await browser(false, false, 0, 10);
 	b.press("\x1b[6~");
 	expect(selectedContentLine(b)).toContain("+ retry model");

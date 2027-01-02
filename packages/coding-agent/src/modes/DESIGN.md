@@ -23,7 +23,8 @@ role opens its picker, `+ new role` names a new role, `Alt+←/→` cycles the
 selected model row's thinking effort, `Shift+↑/↓` reorders retries or cycle
 membership, `Space` toggles text-role cycle membership, and `Backspace` removes
 a selected retry immediately or clears a selected role after a second
-confirmation press. Any other key or selection change cancels a pending clear.
+confirmation press. Any other key, selection change, tab change, or external refresh
+cancels a pending clear.
 The selectable `Compaction:` row steps through the documented limits with
 `Alt+←/→`. The footer displays `Cycle:` and `Compaction:`; image rows explain
 availability-only alternatives. Each edit commits atomically (with a `Saving…`
