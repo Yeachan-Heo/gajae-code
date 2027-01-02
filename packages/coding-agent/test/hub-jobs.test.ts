@@ -11,7 +11,9 @@ beforeAll(() => initTheme());
 
 function createHub(snapshot: JobsSnapshot = EMPTY_JOBS_SNAPSHOT) {
 	let closes = 0;
-	const sessions = new SessionObserverOverlayComponent(new SessionObserverRegistry(), () => {}, [], {
+	const registry = new SessionObserverRegistry();
+	registry.setMainSession();
+	const sessions = new SessionObserverOverlayComponent(registry, () => {}, [], {
 		startOnRoster: true,
 	});
 	const hub = new SessionHub(
@@ -41,12 +43,14 @@ describe("Hub Jobs", () => {
 		expect(KeybindingsManager.inMemory().getKeys("app.tasks.toggle")).toEqual(["alt+t"]);
 	});
 
-	test("renders an empty Jobs tab and returns to the composer on Escape", () => {
+	test("renders an empty Jobs tab and returns to Main on Escape without closing", () => {
 		const fixture = createHub();
 		try {
 			expect(fixture.hub.render(100).join("\n")).toContain("[Jobs 0]");
 			fixture.hub.handleInput("\x1b");
-			expect(fixture.closes()).toBe(1);
+			expect(fixture.hub.focus).toBe("main");
+			expect(fixture.closes()).toBe(0);
+			expect(fixture.hub.render(100).join("\n")).toContain("Live Main pane");
 		} finally {
 			fixture.sessions.dispose();
 		}
@@ -67,7 +71,8 @@ describe("Hub Jobs", () => {
 			expect(fixture.closes()).toBe(0);
 			expect(fixture.hub.render(100).join("\n")).toContain("tail logs");
 			fixture.hub.handleInput("\x1b");
-			expect(fixture.closes()).toBe(1);
+			expect(fixture.hub.focus).toBe("main");
+			expect(fixture.closes()).toBe(0);
 		} finally {
 			fixture.sessions.dispose();
 		}

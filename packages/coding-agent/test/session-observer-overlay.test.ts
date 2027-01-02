@@ -842,6 +842,64 @@ describe("SessionObserverOverlayComponent incremental projection", () => {
 		}
 	});
 
+	test("global tool expansion key updates the Hub transcript like normal chat", async () => {
+		const dir = await fsAsync.mkdtemp(path.join(os.tmpdir(), "observer-tool-expand-"));
+		try {
+			const file = path.join(dir, "session.jsonl");
+			const lines = Array.from({ length: 40 }, (_, index) => `TOOL-LINE-${String(index).padStart(3, "0")}`).join(
+				"\n",
+			);
+			await Bun.write(
+				file,
+				source(
+					"observed",
+					`${assistantRecord("assistant-tool", [{ type: "toolCall", id: "tool-1", name: "bash", arguments: { command: "print.lines" } }])}\n` +
+						`${toolResultRecord("result-tool", "tool-1", lines)}\n`,
+				),
+			);
+			let expanded = false;
+			let toggles = 0;
+			const overlay = new SessionObserverOverlayComponent(
+				registry({
+					id: "observed",
+					kind: "subagent",
+					label: "Observed",
+					status: "active",
+					sessionFile: file,
+					order: 1,
+					lastUpdate: 1,
+				}),
+				() => {},
+				["ctrl+s"],
+				{
+					toolExpandKeys: ["ctrl+o"],
+					onToggleToolExpand: () => {
+						expanded = !expanded;
+						toggles++;
+					},
+					render: { cwd: "/repo", toolOutputExpanded: () => expanded },
+				},
+			);
+			overlay.focusSession("observed");
+			try {
+				const collapsed = Bun.stripANSI(overlay.renderEmbedded(100, 2_000).lines.join("\n"));
+				expect(collapsed).not.toContain("TOOL-LINE-020");
+				overlay.handleInput("\x0f");
+				expect(toggles).toBe(1);
+				const expandedView = Bun.stripANSI(overlay.renderEmbedded(100, 2_000).lines.join("\n"));
+				expect(expandedView).toContain("TOOL-LINE-020");
+				overlay.handleInput("\x0f");
+				expect(toggles).toBe(2);
+				const collapsedAgain = Bun.stripANSI(overlay.renderEmbedded(100, 2_000).lines.join("\n"));
+				expect(collapsedAgain).not.toContain("TOOL-LINE-020");
+			} finally {
+				overlay.dispose();
+			}
+		} finally {
+			await fsAsync.rm(dir, { recursive: true, force: true });
+		}
+	});
+
 	test("renders pending read calls before their results arrive", async () => {
 		const dir = await fsAsync.mkdtemp(path.join(os.tmpdir(), "observer-pending-read-"));
 		try {
@@ -1791,6 +1849,52 @@ describe("SessionObserverOverlayComponent hosted close settlement", () => {
 			}
 		});
 	}
+
+	test("renders a loading placeholder instead of a blank transcript while a hosted focus loads", async () => {
+		const registry = new SessionObserverRegistry();
+		registry.setMainSession();
+		const turn = { clientRef: "loading-turn", commandId: "command", turnId: "loading-turn" };
+		const service = {
+			assertFocus() {},
+			subscribeFocus() {
+				return () => {};
+			},
+			read() {
+				return new Promise(() => {});
+			},
+			async result() {
+				return { status: "terminal_ok" as const };
+			},
+			async steer() {
+				return "queued";
+			},
+			async prompt() {
+				return turn;
+			},
+		};
+		const overlay = new SessionObserverOverlayComponent(registry, () => {}, [], {
+			hosted: () => [
+				{
+					sessionId: "loading-child",
+					label: "Loading child",
+					cwd: "/repo",
+					hostState: "open",
+					handle: "loading-handle",
+					turn,
+				},
+			],
+			service: service as never,
+			requestRender: () => {},
+		});
+		try {
+			expect(overlay.focusChild("loading-handle")).toBe(true);
+			for (let i = 0; i < 3; i++) await Bun.sleep(0);
+			const view = Bun.stripANSI(overlay.render(100).join("\n"));
+			expect(view).toContain("Loading transcript…");
+		} finally {
+			overlay.dispose();
+		}
+	});
 });
 
 test("hosted attach copy refuses non-canonical child session ids", () => {

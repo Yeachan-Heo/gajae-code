@@ -1919,6 +1919,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	stop(): void {
 		const wasInitialized = this.isInitialized;
+		this.#selectorController.closeActiveSessionShell({ sync: true });
 		this.#stopped = true;
 		this.#configHotReload?.dispose();
 		this.#configHotReload = undefined;
@@ -2027,6 +2028,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 
 		// Emit shutdown event to hooks
+		this.#selectorController.closeActiveSessionShell({ sync: true });
 		this.session.setSdkPlanModeHandler(null);
 		let disposalWarning: string | undefined;
 		try {

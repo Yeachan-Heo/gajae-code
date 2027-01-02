@@ -65,12 +65,12 @@ export interface ObserverRenderOptions {
 	cwd?: string | (() => string);
 	getToolByName?: (name: string) => AgentTool | undefined;
 	getMessageRenderer?: (customType: string) => MessageRenderer | undefined;
-	hideThinkingBlock?: boolean;
-	toolOutputExpanded?: boolean;
-	showImages?: boolean;
-	readToolResultPreview?: boolean;
-	editFuzzyThreshold?: number;
-	editAllowFuzzy?: boolean;
+	hideThinkingBlock?: boolean | (() => boolean);
+	toolOutputExpanded?: boolean | (() => boolean);
+	showImages?: boolean | (() => boolean);
+	readToolResultPreview?: boolean | (() => boolean);
+	editFuzzyThreshold?: number | (() => number);
+	editAllowFuzzy?: boolean | (() => boolean);
 	observerShortcut?: string;
 	parentAgentId?: string;
 	getLeafId?: () => string | null;
@@ -98,6 +98,11 @@ function optionalSetting<T>(read: () => T, fallback: T): T {
 	} catch {
 		return fallback;
 	}
+}
+
+function resolvedOption<T>(value: T | (() => T) | undefined, fallback: T): T {
+	if (value === undefined) return fallback;
+	return typeof value === "function" ? (value as () => T)() : value;
 }
 const FATAL_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
 
@@ -394,6 +399,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#previewLoading = false;
 	#previewError?: string;
 	readonly #startOnRoster: boolean;
+	#keepOpenOnMain = false;
+	#onMainSelected?: () => void;
 
 	get composing(): boolean {
 		return this.#composing;
@@ -525,6 +532,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#intervene?: (id: string, text: string) => Promise<void>;
 	#requestRender: () => void;
 	#controlGate?: () => { allowed: boolean; reason?: string };
+	#toolExpandKeys: readonly KeyId[] = [];
+	#onToggleToolExpand?: () => void;
 	#attachHintEnabled = true;
 	#attachAgentDir = getAgentDir();
 	#copyToClipboard?: (text: string) => unknown;
@@ -543,11 +552,16 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			service?: FocusService;
 			intervene?: (id: string, text: string) => Promise<void>;
 			requestRender?: () => void;
+			/** Keep the shell open when Main is selected and route focus to the live main pane. */
+			keepOpenOnMain?: boolean;
+			onMainSelected?: () => void;
 			/** Render Hub chrome immediately and fill transcript sources asynchronously. */
 			deferTranscriptLoad?: boolean;
 			/** Roster-level retained-child loader state. */
 			hostedStatus?: () => { loading?: boolean; error?: string };
 			controlGate?: () => { allowed: boolean; reason?: string };
+			toolExpandKeys?: readonly KeyId[];
+			onToggleToolExpand?: () => void;
 			backLabel?: string;
 			attachHint?: boolean;
 			attachAgentDir?: string;
@@ -596,6 +610,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.#intervene = options.intervene;
 		this.#requestRender = options.requestRender ?? (() => {});
 		this.#controlGate = options.controlGate;
+		this.#toolExpandKeys = options.toolExpandKeys ?? [];
+		this.#onToggleToolExpand = options.onToggleToolExpand;
 		this.#attachHintEnabled = options.attachHint !== false;
 		this.#attachAgentDir = options.attachAgentDir ?? getAgentDir();
 		this.#copyToClipboard = options.copyToClipboard;
@@ -610,6 +626,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			void this.#send(text);
 		};
 		this.#startOnRoster = options.startOnRoster === true;
+		this.#keepOpenOnMain = options.keepOpenOnMain === true;
+		this.#onMainSelected = options.onMainSelected;
 		this.#deferTranscriptLoad = options.deferTranscriptLoad === true;
 		this.#hostedStatus = options.hostedStatus;
 		if (this.#startOnRoster) {
@@ -764,6 +782,25 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			.getSessions()
 			.find(row => row.kind === "subagent" && `Task:${row.id}` === this.#selectedKey);
 	}
+	/** Current non-preview target key (main, Task:*, or GJC:*). */
+	get selectedKey(): string | undefined {
+		return this.#selectedKey;
+	}
+	/** Return roster focus to the selected row without changing the selected target. */
+	showRoster(key?: string): void {
+		this.#rosterKey = key ?? this.#selectedKey ?? this.#rows()[0]?.key ?? "main";
+		this.#requestRender();
+	}
+	/** Adopt the current roster preview as the committed selected target. */
+	focusSelected(): void {
+		const key = this.#selectedKey ?? this.#rosterKey;
+		if (key) this.#focus(key);
+	}
+	/** Let the persistent shell keep Main selectable instead of closing on Main focus. */
+	setKeepOpenOnMain(enabled: boolean, onMainSelected?: () => void): void {
+		this.#keepOpenOnMain = enabled;
+		this.#onMainSelected = onMainSelected;
+	}
 	/** Main remains running underneath this modal; returning never retargets its editor. */
 	focusSession(id: string): void {
 		this.#focus(id === "main" ? "main" : `Task:${id}`);
@@ -784,9 +821,13 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	get onRoster(): boolean {
 		return this.#rosterKey !== undefined;
 	}
-	override scrollByLines(delta: number): void {
-		super.scrollByLines(delta);
+	get startsOnRoster(): boolean {
+		return this.#startOnRoster;
+	}
+	override scrollByLines(delta: number): boolean {
+		const changed = super.scrollByLines(delta);
 		if (delta < 0) this.#maybeLoadOlderHistory();
+		return changed;
 	}
 	#sessionForSource(): ObservableSession | undefined {
 		if (this.#selectedKey === "main") return this.#registry.getSessions().find(session => session.kind === "main");
@@ -810,12 +851,13 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	}
 	#focus(key: string, options: { preview?: boolean } = {}): void {
 		if (this.#composing || !this.#rows().some(row => row.key === key)) return;
-		if (key === "main" && !options.preview) {
+		if (key === "main" && !options.preview && !this.#keepOpenOnMain) {
 			this.#onDone();
 			return;
 		}
 		if (!options.preview) this.#rosterKey = undefined;
 		if (this.#selectedKey === key) {
+			if (key === "main" && !options.preview) this.#onMainSelected?.();
 			if (
 				!options.preview &&
 				(key.startsWith("GJC:") ||
@@ -842,6 +884,11 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.#invalidateDeferredLoad();
 		this.#cache = undefined;
 		this.#clearRichEntries();
+		if (key === "main" && !options.preview) {
+			this.resetSourceState();
+			this.#onMainSelected?.();
+			return;
+		}
 		this.resetSourceState();
 		this.#refreshCurrentSource();
 		const view = this.#views.get(key);
@@ -1315,9 +1362,17 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		const fixedRows = header.length + noticeLines.length + footerLines.length + composerLines.length + 1;
 		const transcriptHeight = Math.max(1, height - fixedRows);
 		const transcript = this.renderEmbedded(width, transcriptHeight, header.length + 1);
+		const hasTranscript = transcript.lines.some(line => line.replace(/\s+/g, "").length > 0);
+		const loadingTranscript =
+			!isMain &&
+			!hasTranscript &&
+			(this.#detail === undefined || this.#detail.status === "Loading transcript…" || !this.#detail.loaded);
+		const transcriptRows = loadingTranscript
+			? [truncateToWidth(theme.fg("dim", "Loading transcript…"), width)]
+			: transcript.lines;
 		const paddedTranscript = [
-			...transcript.lines,
-			...Array(Math.max(0, transcriptHeight - transcript.lines.length)).fill(""),
+			...transcriptRows,
+			...Array(Math.max(0, transcriptHeight - transcriptRows.length)).fill(""),
 		];
 		const rangeLine = transcript.range ? [theme.fg("dim", transcript.range)] : [];
 		const lines = [...header, ...paddedTranscript, ...rangeLine, ...noticeLines, ...footerLines, ...composerLines];
@@ -1561,6 +1616,19 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			this.#onDone();
 			return;
 		}
+		if (
+			this.#onToggleToolExpand &&
+			this.#rosterKey === undefined &&
+			this.#toolExpandKeys.some(key => matchesKey(keyData, key))
+		) {
+			this.#onToggleToolExpand();
+			this.#expandedBlocks.clear();
+			this.#collapsedBlocks.clear();
+			this.#clearRichEntries();
+			this.refresh(undefined, false);
+			this.#requestRender();
+			return;
+		}
 		if (keyData === "]" || matchesKey(keyData, "right") || matchesKey(keyData, "tab")) {
 			this.#cycle(1);
 			return;
@@ -1756,15 +1824,27 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		return {
 			ui: options.ui ?? fallbackUi,
 			cwd,
-			hideThinkingBlock:
-				options.hideThinkingBlock ?? optionalSetting(() => settings.get("hideThinkingBlock"), false),
-			toolOutputExpanded: options.toolOutputExpanded ?? false,
-			showImages: options.showImages ?? optionalSetting(() => settings.get("terminal.showImages"), true),
-			readToolResultPreview:
-				options.readToolResultPreview ?? optionalSetting(() => settings.get("read.toolResultPreview"), false),
-			editFuzzyThreshold:
-				options.editFuzzyThreshold ?? optionalSetting(() => settings.get("edit.fuzzyThreshold"), 0.95),
-			editAllowFuzzy: options.editAllowFuzzy ?? optionalSetting(() => settings.get("edit.fuzzyMatch"), true),
+			hideThinkingBlock: resolvedOption(
+				options.hideThinkingBlock,
+				optionalSetting(() => settings.get("hideThinkingBlock"), false),
+			),
+			toolOutputExpanded: resolvedOption(options.toolOutputExpanded, false),
+			showImages: resolvedOption(
+				options.showImages,
+				optionalSetting(() => settings.get("terminal.showImages"), true),
+			),
+			readToolResultPreview: resolvedOption(
+				options.readToolResultPreview,
+				optionalSetting(() => settings.get("read.toolResultPreview"), false),
+			),
+			editFuzzyThreshold: resolvedOption(
+				options.editFuzzyThreshold,
+				optionalSetting(() => settings.get("edit.fuzzyThreshold"), 0.95),
+			),
+			editAllowFuzzy: resolvedOption(
+				options.editAllowFuzzy,
+				optionalSetting(() => settings.get("edit.fuzzyMatch"), true),
+			),
 			observerShortcut: options.observerShortcut,
 			parentAgentId: options.parentAgentId,
 			terminal,
@@ -1868,9 +1948,11 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		const explicitlyCollapsed = this.#collapsedBlocks.has(baseId);
 		if (explicitlyExpanded) this.#applyBlockExpanded(block, true);
 		else if (explicitlyCollapsed) this.#applyBlockExpanded(block, false);
-		const toolOutputExpanded = this.#renderOptions.toolOutputExpanded ?? false;
-		const hideThinkingBlock =
-			this.#renderOptions.hideThinkingBlock ?? optionalSetting(() => settings.get("hideThinkingBlock"), false);
+		const toolOutputExpanded = resolvedOption(this.#renderOptions.toolOutputExpanded, false);
+		const hideThinkingBlock = resolvedOption(
+			this.#renderOptions.hideThinkingBlock,
+			optionalSetting(() => settings.get("hideThinkingBlock"), false),
+		);
 		let defaultExpanded = block.components.some(component => {
 			if (component instanceof AssistantMessageComponent) return !hideThinkingBlock;
 			return typeof (component as { setExpanded?: unknown }).setExpanded === "function" && toolOutputExpanded;

@@ -372,8 +372,10 @@ function makeControllerHarness(getEntries: () => readonly unknown[]) {
 	const focusLog: unknown[] = [];
 	const sessionListeners = new Set<(event: unknown) => void>();
 	let focused: unknown;
+	let shellActive = false;
 	let leafId: string | null = null;
 	const editor = { handleInput: (_data: string) => {} };
+	focused = editor;
 	const parent = {
 		isDisposed: false,
 		getAgentId: () => "parent",
@@ -388,6 +390,18 @@ function makeControllerHarness(getEntries: () => readonly unknown[]) {
 		},
 	};
 	const ui = {
+		get shellActive() {
+			return shellActive;
+		},
+		enterShell(host: { component: SessionHub }) {
+			shellActive = true;
+			handles.push({ component: host.component, hidden: false });
+		},
+		exitShell() {
+			shellActive = false;
+			const current = [...handles].reverse().find(handle => !handle.hidden);
+			if (current) current.hidden = true;
+		},
 		showOverlay: (component: unknown) => {
 			const handle = { component: component as SessionHub, hidden: false };
 			handles.push(handle);
@@ -481,13 +495,13 @@ describe("Agent Hub immediate open and deferred retained loading", () => {
 			expect(hub.sessions.renderHubRoster(60, 20, { focused: true }).join("\n")).toContain(
 				"Loading retained sessions…",
 			);
-			expect(harness.focused).toBe(hub);
+			expect(harness.focused).toBe(harness.editor);
 
 			await pending;
 			await Bun.sleep(1);
 			expect(listAll).toHaveBeenCalledTimes(1);
 
-			hub.handleInput("\x1b");
+			hub.handleInput("\x13");
 			expect(harness.handles[0]!.hidden).toBe(true);
 			expect(harness.focused).toBe(harness.editor);
 			const focusCountAfterClose = harness.focusLog.length;
@@ -502,6 +516,25 @@ describe("Agent Hub immediate open and deferred retained loading", () => {
 		}
 	});
 
+	test("closing the Hub keeps focus on a transient mounted on Main", async () => {
+		const listAll = spyOn(SessionManager, "listAll").mockResolvedValue([]);
+		const harness = makeControllerHarness(() => []);
+		try {
+			const controller = new SelectorController(harness.ctx);
+			await controller.showSessionObserver(mainRegistry());
+			const hub = harness.handles[0]!.component;
+			const focus = { invalidate() {}, render: () => ["[selector]"] };
+			const component = { invalidate() {}, render: () => ["[selector]"] };
+			controller.showSelector(() => ({ component, focus }));
+			expect(harness.focused).toBe(focus);
+			hub.handleInput("\x13");
+			expect(harness.handles[0]!.hidden).toBe(true);
+			expect(harness.focused).toBe(focus);
+		} finally {
+			listAll.mockRestore();
+		}
+	});
+
 	test("double Ctrl+S while retained loading keeps one Hub and does not steal focus", async () => {
 		const stalled = Promise.withResolvers<SessionInfo[]>();
 		const listAll = spyOn(SessionManager, "listAll").mockImplementation(() => stalled.promise);
@@ -511,9 +544,9 @@ describe("Agent Hub immediate open and deferred retained loading", () => {
 			const first = controller.showSessionObserver(mainRegistry());
 			const second = controller.showSessionObserver(mainRegistry());
 			expect(harness.handles).toHaveLength(1);
-			expect(harness.focusLog).toHaveLength(1);
+			expect(harness.focusLog).toHaveLength(0);
 			await Promise.all([first, second]);
-			harness.handles[0]!.component.handleInput("\x1b");
+			harness.handles[0]!.component.handleInput("\x13");
 			expect(harness.focused).toBe(harness.editor);
 			stalled.resolve([]);
 			await Bun.sleep(2);
@@ -538,7 +571,7 @@ describe("Agent Hub immediate open and deferred retained loading", () => {
 			void controller.showSessionObserver(mainRegistry());
 			await Bun.sleep(1);
 			expect(calls).toBe(1);
-			harness.handles[0]!.component.handleInput("\x1b");
+			harness.handles[0]!.component.handleInput("\x13");
 			expect(harness.handles[0]!.hidden).toBe(true);
 
 			entries = [linkEntry("new-child", "New child")];
@@ -564,7 +597,7 @@ describe("Agent Hub immediate open and deferred retained loading", () => {
 			const finalText = reopened.sessions.renderHubRoster(60, 20, { focused: true }).join("\n");
 			expect(finalText).toContain("New child");
 			expect(finalText).not.toContain("Old child");
-			reopened.handleInput("\x1b");
+			reopened.handleInput("\x13");
 		} finally {
 			listAll.mockRestore();
 		}
@@ -619,7 +652,7 @@ describe("Agent Hub immediate open and deferred retained loading", () => {
 			await waitFor(() => hub.sessions.rosterSelectionKey === "GJC:late-child");
 			expect(hub.render(140).join("\n")).not.toContain("Target unavailable or ambiguous; select a row.");
 			expect(hub.render(140).join("\n")).toContain("Late child");
-			hub.handleInput("\x1b");
+			hub.handleInput("\x13");
 			await Bun.sleep(1);
 		} finally {
 			listAll.mockRestore();
@@ -642,7 +675,7 @@ describe("Agent Hub immediate open and deferred retained loading", () => {
 			stalled.resolve([]);
 			await Bun.sleep(2);
 			expect(hub.sessions.rosterSelectionKey).toBe(selected);
-			hub.handleInput("\x1b");
+			hub.handleInput("\x13");
 		} finally {
 			listAll.mockRestore();
 		}
@@ -2535,7 +2568,7 @@ describe("Agent Hub live transcript refresh", () => {
 				await waitFor(() => preview().includes("MAIN-040"), 1000);
 				expect(sessions.followingTail).toBe(true);
 				expect(markerLines(preview()).at(-1)).toContain("MAIN-040");
-				harness.handles[0]!.component.handleInput("\x1b");
+				harness.handles[0]!.component.handleInput("\x13");
 				expect(harness.sessionListenerCount()).toBe(0);
 			} finally {
 				sessions.dispose();

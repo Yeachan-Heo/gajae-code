@@ -1172,6 +1172,7 @@ async function renderScenario(entry: AgentHubShowcaseEntry): Promise<{
 				{ parentLabel: "0-Main", formatKey: key => (key === "ctrl+s" ? "Ctrl+S" : key) },
 			);
 			hub.handleInput("\x1b");
+			returned = returned || hub.focus === "main";
 			const editor = new Input();
 			editor.setValue("main draft preserved");
 			return {

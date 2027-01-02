@@ -6,7 +6,7 @@ Run `/hotkeys` inside an `gjc` session to see the active chords for your current
 
 `/hub` or `app.session.observe` (default `Ctrl+S`) opens Sessions. Use `/hub sessions <id>` with a Task ID or the owned handle from a GJC receipt. `/hub jobs [id]`, `/jobs`, `/monitors` and `Alt+T` open Jobs. `/hub irc` or `app.hub.irc.open` (default `Alt+I`) opens IRC. The palette also lists the three tabs.
 
-Use `?` for inline navigation help. Escape backs out one level at a time. The child input owns text and Tab while composing; leave it before switching tabs.
+Use `?` for inline navigation help. The shell opens with the Sessions sidebar focused; Esc moves focus back to Main without closing the shell, and the observer binding (`Ctrl+S` by default) toggles Main to the sidebar and the sidebar to closing the shell. Tab/Right and Shift+Tab/Left cycle Sessions, Jobs and IRC without resetting detail or scroll anchors. The child input owns text and Tab while composing; leave it before switching tabs. With mouse capture off (default), keyboard scrolling works in every pane; enabling mouse capture routes the wheel to the pane under the pointer and focused overlays, and replaces native selection with app-local copy.
 
 ## Attached session (`gjc attach <sessionId>`)
 

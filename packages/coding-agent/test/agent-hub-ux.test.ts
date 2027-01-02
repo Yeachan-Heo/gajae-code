@@ -936,8 +936,8 @@ test("roster cursor movement previews immediately without stale fast-move render
 			};
 		}
 		const initial = f.view(120, 36);
-		expect(initial).toContain("Main session is running underneath; Esc restores the editor.");
-		expect(initial).toContain("╭");
+		expect(initial).toContain("Live Main pane · Main session is running underneath; Esc restores the editor.");
+		expect(initial).toContain("│");
 		f.keys("j");
 		await flush();
 		const betaPreview = f.view(120, 36);
@@ -1246,7 +1246,7 @@ test("wheel scrolls the Jobs list and IRC history", async () => {
 	};
 	const jobsFixture = await fixture({ withTasks: false, initial: "Jobs", jobs });
 	try {
-		const before = jobsFixture.view(120, 36).split("\n");
+		const before = mainPaneLines(jobsFixture.view(120, 36));
 		const firstJob = before.find(line => line.includes("Job 00"))!;
 		const marker = firstJob.slice(0, firstJob.indexOf("bash"));
 		expect(marker.trim().length).toBeGreaterThan(0);
@@ -1258,10 +1258,11 @@ test("wheel scrolls the Jobs list and IRC history", async () => {
 			localX: 50,
 			localY: 10,
 		} as MouseEvent);
-		const after = jobsFixture.view(120, 36).split("\n");
+		const after = mainPaneLines(jobsFixture.view(120, 36));
 		const moved = after.find(line => line.includes("Job 03"))!;
 		expect(moved.slice(0, moved.indexOf("bash"))).toBe(marker);
-		expect(after.find(line => line.includes("Job 00"))!.slice(0, firstJob.indexOf("bash"))).not.toBe(marker);
+		const deselected = after.find(line => line.includes("Job 00"))!;
+		expect(deselected.slice(0, deselected.indexOf("bash"))).not.toBe(marker);
 	} finally {
 		await jobsFixture.dispose();
 	}
@@ -1321,9 +1322,16 @@ function wheelEvent(direction: -1 | 1): MouseEvent {
 	return { kind: "wheel", direction, x: 50, y: 10, localX: 50, localY: 10 } as MouseEvent;
 }
 
+/** The part of each row to the right of the persistent sidebar. */
+function mainPaneLines(view: string): string[] {
+	return view.split("\n").map(line => {
+		const separator = line.indexOf("│ ");
+		return separator < 0 ? line : line.slice(separator + 2);
+	});
+}
+
 function selectedRow(view: string, pattern: RegExp): string | undefined {
-	return view
-		.split("\n")
+	return mainPaneLines(view)
 		.find(line => /^\S/.test(line) && pattern.test(line))
 		?.match(pattern)?.[1];
 }

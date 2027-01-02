@@ -52,6 +52,8 @@ export class MainRoot extends Container {
 	#host: MainRootHost;
 	#restoreComposerMount?: () => boolean;
 	#mounted = false;
+	#transientActive = false;
+	#transientListener: ((active: boolean) => void) | undefined;
 
 	constructor(options: MainRootOptions) {
 		super();
@@ -87,6 +89,22 @@ export class MainRoot extends Container {
 		this.#mounted = true;
 	}
 
+	get transientActive(): boolean {
+		return this.#transientActive;
+	}
+
+	/** Observe whether Main currently has a transient prompt mounted in its composer slot. */
+	setTransientListener(listener: ((active: boolean) => void) | undefined): void {
+		this.#transientListener = listener;
+		listener?.(this.#transientActive);
+	}
+
+	#setTransientActive(active: boolean): void {
+		if (this.#transientActive === active) return;
+		this.#transientActive = active;
+		this.#transientListener?.(active);
+	}
+
 	replaceEditor(editor: CustomEditor): void {
 		this.editorContainer.clear();
 		this.#editor = editor;
@@ -100,6 +118,7 @@ export class MainRoot extends Container {
 		this.editorContainer.detachChild(this.#editor);
 		this.editorContainer.clear();
 		this.editorContainer.addChild(component);
+		this.#setTransientActive(true);
 		this.focus(focus);
 		this.requestRender();
 	}
@@ -109,6 +128,7 @@ export class MainRoot extends Container {
 			this.editorContainer.clear();
 			this.editorContainer.addChild(this.#editor);
 		}
+		this.#setTransientActive(false);
 		// Re-mounting after a cancelled action must invalidate the editor so the
 		// inline prompt suggestion is rendered again on the restored composer.
 		this.#editor.invalidate();
@@ -120,6 +140,7 @@ export class MainRoot extends Container {
 	restoreEditorSlot(): void {
 		this.editorContainer.clear();
 		this.editorContainer.addChild(this.#editor);
+		this.#setTransientActive(false);
 		this.focusComposer();
 	}
 

@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Container, Input } from "@gajae-code/tui";
+import { Container, Input, type TuiShellHost } from "@gajae-code/tui";
 import { getAgentDir, getDefaultTabWidth, getLogsDir, setAgentDir, setDefaultTabWidth } from "@gajae-code/utils";
 import { safeRm } from "../../../scripts/safe-cleanup";
 import { defaultEditorTheme } from "../../tui/test/test-themes";
@@ -16,7 +16,7 @@ import { BorderedLoader } from "../src/modes/components/bordered-loader";
 import { CustomEditor } from "../src/modes/components/custom-editor";
 import { PetFramedEditor } from "../src/modes/components/gajae-pet-widget";
 import { MCPAddWizard } from "../src/modes/components/runtime-mcp-add-wizard";
-import { SessionHub } from "../src/modes/components/session-hub";
+import type { SessionHub } from "../src/modes/components/session-hub";
 import { CommandController } from "../src/modes/controllers/command-controller";
 import { MCPCommandController } from "../src/modes/controllers/runtime-mcp-command-controller";
 import { SelectorController } from "../src/modes/controllers/selector-controller";
@@ -71,6 +71,7 @@ function makeComposerHarness() {
 	editorContainer.addChild(editor);
 	const chatContainer = new Container();
 	const overlays: SessionHub[] = [];
+	const shells: TuiShellHost[] = [];
 	const ctx = {
 		editor,
 		editorContainer,
@@ -78,13 +79,22 @@ function makeComposerHarness() {
 		session: { getSessionAgentDir: () => "/tmp" },
 		sessionManager: { getEntries: () => [] },
 		settings: { getAgentDir: () => "/tmp" },
-		keybindings: { getKeys: () => [] },
+		keybindings: { getKeys: () => ["ctrl+s"], formatKeyHint: (key: string) => (key === "ctrl+s" ? "Ctrl+S" : key) },
 		ircLedger: new IrcObservationLedger(),
 		showWarning: () => {},
 		showError: () => {},
 		showStatus: () => {},
 		isStopped: () => false,
 		ui: {
+			get shellActive() {
+				return shells.length > 0;
+			},
+			enterShell: (host: TuiShellHost) => {
+				shells.push(host);
+			},
+			exitShell: () => {
+				shells.pop();
+			},
 			showOverlay: (overlay: SessionHub) => {
 				overlays.push(overlay);
 				return { hide: () => overlays.splice(overlays.indexOf(overlay), 1) };
@@ -101,7 +111,7 @@ function makeComposerHarness() {
 		ui: (ctx as unknown as { ui: { setFocus: (component: unknown) => void; requestRender: () => void } }).ui,
 		getRestoreComposer: () => (ctx as unknown as { restoreComposer?: () => void }).restoreComposer,
 	});
-	return { editor, editorContainer, chatContainer, ctx, overlays };
+	return { editor, editorContainer, chatContainer, ctx, overlays, shells };
 }
 
 /**
@@ -280,12 +290,12 @@ describe("reusable composer lifecycle across remaining overlay open paths (#4657
 			let previous = 0;
 			for (let cycle = 0; cycle < 4; cycle += 1) {
 				await controller.showSessionObserver(new SessionObserverRegistry(), observer, "Jobs");
-				const overlay = harness.overlays[0];
-				expect(overlay).toBeInstanceOf(SessionHub);
-				expect(overlay.render(100).join("\n")).toContain("[Jobs 0]");
-				// Production close: cancel the overlay's focus list.
-				overlay?.handleInput(CANCEL_KEY);
-				expect(harness.overlays).toHaveLength(0);
+				const shell = harness.shells[0];
+				expect(shell).toBeDefined();
+				expect(shell!.view(100, 30).lines.join("\n")).toContain("[Jobs 0]");
+				// Production close: toggle the observe shortcut from the sidebar/content pane.
+				shell!.handleInput("\u0013");
+				expect(harness.shells).toHaveLength(0);
 				expect(harness.editorContainer.children).toEqual([harness.editor]);
 				expect(harness.editor.getText()).toBe("  한글 draft\nsecond line  ");
 				expect(harness.editor.getCursor()).toEqual(cursor);

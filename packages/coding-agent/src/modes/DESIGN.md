@@ -51,25 +51,36 @@ thinking menus in their existing flows; browsing never saves an assignment.
 
 This feature extends the **existing design system**: the Session Observer frame,
 transcript navigation, semantic theme roles, and shared single-line `Input`.
+While Agent Hub is open it runs as an application-owned alternate-screen shell;
+when closed the TUI keeps natural-flow scrollback and editor behavior unchanged.
 Ctrl+S retains its configured global observer binding; no global key is added.
 The Sessions roster counts retained Task and GJC children, excluding Main.
 Selection, viewer position and drafts use source-qualified identities, not row offsets.
 GJC detail pins the owned child handle, displays host state and cwd above the
 shared transcript, and enables steering only for a confirmed in-flight turn.
 Loading, lost authority and delivery uncertainty use explicit status text.
-Escape leaves the hosted composer, then detail, then roster. A missing
+Escape leaves the hosted composer, then detail, then roster, then returns focus to
+Main without closing the shell; the observer binding toggles sidebar/shell. A missing
 target stays unavailable until explicit navigation.
-The hub opens on the roster even without children. Its single tab line uses
-accent and brackets for active focus, plain labels and counts for inactive tabs;
-trim hints before names at narrow widths. Tab/Right and Shift+Tab/Left move
+The hub opens on the roster even without children; the shell renders a top bar,
+left roster, and the live Main TUI (`MainRoot`) in the remaining pane. Its single tab
+line uses accent and brackets for active focus, plain labels and counts for inactive
+tabs; trim hints before names at narrow widths. Tab/Right and Shift+Tab/Left move
 between Sessions, Jobs and IRC without resetting detail or scroll anchors.
 Input and local No-first confirmations take precedence. Escape or the observer
 binding backs out one level at a time. Only entering Jobs acknowledges failures;
 the list keeps delivery errors. IRC scrolls bounded retained observations, marks
 only visible bodies read and distinguishes empty history from omitted content.
-All transitions are immediate within one overlay, without replacing the editor.
+All transitions are immediate within one shell, without replacing the editor.
+Main remains a live, interactive pane: scrolling, typing, slash commands,
+selectors, overlays, approvals, paste, images and copy stay with the original
+MainRoot components. Selecting another agent switches the right pane while the
+Main TUI remains live underneath; Jobs and IRC stay reachable in their tabs.
+If Main asks for approval or input while another agent is shown, the top bar
+shows a Main attention badge only. Focus never moves to the hidden prompt and
+hidden prompts receive no keys; selecting Main exposes the real mounted prompt.
 Agent Hub receipts use the current observer binding and `/hub sessions` in
-the original tool card. Slash and palette entries use the same overlay.
+the original tool card. Slash and palette entries use the same shell.
 `?` toggles inline navigation help; child input and confirmation replace
 navigation hints with local actions. Missing or ambiguous links stay on the
 list with an explicit notice, never selecting another child by label.
@@ -97,12 +108,13 @@ and one tab line (`[Sessions N !A] Jobs N IRC N unread`) where brackets and
 `selectedBg` mark the active tab and `!N` marks attention. The active tab's
 summary spells out counts by state; Sessions distinguishes Running, Waiting,
 Finished, Error, Paused, Closed, Cancelled, and Unavailable without relying on
-color, and an open idle hosted row says `Finished · prompt available`. At wide
-widths (100+ cells) Sessions renders the roster and focused transcript side by
-side; at narrow widths the focused transcript replaces the roster and focused
-Escape returns to the roster with the same selection. A selected roster preview
-in wide mode is not a second focused editor, and the roster window centers the
-selected identity without letting new arrivals steal it. Roster labels use cell
+color, and an open idle hosted row says `Finished · prompt available`. Wide widths (100+ cells) render the roster and live Main or child transcript side
+by side. At narrow widths the roster collapses to a full-width drawer when
+sidebar-focused, and the live Main pane or focused child transcript fills the
+frame otherwise; narrow focused Escape returns to the roster with the same
+selection. A selected roster preview in wide mode is not a second focused editor,
+and the roster window centers the selected identity without letting new arrivals
+steal it. Roster labels use cell
 width truncation before source/status badges so CJK and long labels never hide
 state.
 
@@ -505,6 +517,29 @@ CJK selection clamping remains directional and grapheme/cell aware. Under
 constrained height the notice drops first, then decorative pet and low-priority
 hooks. Focused editor/cursor, status, and normal hooks outrank those rows; zero
 transcript capacity is valid and must not corrupt cursor geometry.
+
+### Alternate-screen Agent Hub shell and scrollback
+
+While Agent Hub is open, the TUI enters the terminal alternate screen and freezes
+natural-flow state. Hub chrome, portraits and pane frames never enter native
+scrollback. On graceful close, signals, and postmortem crash hooks the shell exits
+through the normal screen, reflows pending Main output and commits newly produced
+rows exactly once in order; earlier native scrollback is restored untouched. A
+resize while open (including the Windows clipping reflow mode) is committed from
+the pre-open frame and pending rows without duplicating old width frames. SIGKILL
+gives the process no hook, so the terminal leaves the alternate screen on its own
+with earlier scrollback intact but the shell frame abandoned.
+
+Each pane keeps its own viewport and selection: Main scrolls through the pane-aware
+TUI viewport, child/Jobs/IRC use their existing scroll owners, and identifiers,
+positions, drafts, and viewport state survive pane/tab switches. Cursor placement,
+overlays, mouse hit boxes, image sizes, and Kitty placement offsets are mapped to
+the main pane rectangle. Mouse capture stays off by default, preserving native
+selection and scrollback; keyboard PageUp/PageDown, g/G, arrows and j/k scroll the
+active pane in every region. With mouse capture enabled, wheel events scroll the
+pane under the pointer while focused overlays keep their own wheel routing and
+Main text selection uses the pane-local app selection; native terminal text copy
+is unavailable while capture is on, as elsewhere in the TUI.
 
 At narrow widths use ANSI-aware terminal-cell measurement. ASCII/no-color keeps
 textual state without SGR. Korean, Japanese, Chinese, and mixed CJK/Latin prose

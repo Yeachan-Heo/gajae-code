@@ -1,5 +1,5 @@
 import { beforeAll, expect, test } from "bun:test";
-import { type MouseEvent, type TUI, visibleWidth } from "@gajae-code/tui";
+import { type MouseEvent, type TUI, type TuiShellHost, visibleWidth } from "@gajae-code/tui";
 import { Settings } from "../src/config/settings";
 import { BUILTIN_SLASH_COMMANDS } from "../src/extensibility/slash-commands";
 import { SessionHub } from "../src/modes/components/session-hub";
@@ -94,6 +94,25 @@ test("hub forwards transcript clicks to the session viewer below its header", ()
 	expect(calls).toHaveLength(1);
 	expect(calls[0]?.localY).toBe(1);
 });
+test("main attention badges only while Main is hidden and keys stay with the active pane", () => {
+	const { bus, keys, view, hub } = fixture();
+	bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, { id: "review", agent: "executor", status: "started", index: 0 });
+	keys("j", "\r");
+	expect(hub.focus).toBe("child");
+	hub.setMainAttention(true);
+	expect(view(120)).toContain("! Main needs input");
+	// Hidden Main does not receive keys while the child owns input.
+	expect(hub.handleInput("x")).toBe(true);
+	// Return to the roster, then expose Main: the real prompt owns input and the
+	// live badge clears.
+	keys(esc);
+	expect(hub.focus).toBe("sidebar");
+	keys(esc);
+	expect(hub.focus).toBe("main");
+	expect(hub.mainLive).toBe(true);
+	expect(view(120)).not.toContain("! Main needs input");
+	expect(hub.handleInput("x")).toBe(false);
+});
 test("job links resolve exact details and unavailable targets do not open another row", () => {
 	expect(fixture("Jobs", "watch").view()).toContain("compiling");
 	expect(fixture("Jobs", "lost").view()).toContain("delivery failed");
@@ -179,6 +198,7 @@ test("mounted hub returns input to the same editor after browsing other tabs", a
 		},
 	};
 	let focus = editor;
+	let shellHost: TuiShellHost | undefined;
 	let hidden = 0;
 	const controller = new SelectorController(
 		(() => {
@@ -191,11 +211,16 @@ test("mounted hub returns input to the same editor after browsing other tabs", a
 				settings: { getAgentDir: () => "/tmp" },
 				keybindings: { getKeys: () => ["ctrl+x"] },
 				ui: {
-					showOverlay: () => ({
-						hide() {
-							hidden++;
-						},
-					}),
+					get shellActive() {
+						return shellHost !== undefined;
+					},
+					enterShell(host: TuiShellHost) {
+						shellHost = host;
+					},
+					exitShell() {
+						shellHost = undefined;
+						hidden++;
+					},
 					setFocus(component: typeof editor) {
 						focus = component;
 					},
@@ -220,7 +245,11 @@ test("mounted hub returns input to the same editor after browsing other tabs", a
 	);
 	for (let i = 0; i < 2; i++) {
 		await controller.showSessionObserver(registry);
-		for (const key of ["\t", "\t", "g", back]) focus.handleInput(key);
+		expect(shellHost).toBeDefined();
+		for (const key of ["\t", "\t", "g", back]) {
+			const handled = shellHost!.handleInput(key);
+			if (!handled) focus.handleInput(key);
+		}
 		expect(focus).toBe(editor);
 		focus.handleInput("!");
 	}
@@ -240,7 +269,7 @@ test("roster survives empty startup; tab switches retain target, input owns arro
 	expect(view()).not.toContain("draft");
 	keys(esc, "[", "i");
 	expect(view()).toContain("draft");
-	keys(back, back);
+	keys(esc, esc);
 	expect(view()).toContain("> Subagent #0 [Task] [Running]");
 	expect(actions).toEqual(["ack"]);
 	keys(back);
@@ -263,6 +292,9 @@ test("Jobs retains failure evidence, confirmation is local and cancellation requ
 	keys("j", "\r");
 	expect(view()).toContain("delivery failed");
 	keys(esc, esc);
+	expect(actions).toEqual(["ack", "watch"]);
+	expect(view()).toContain("Live Main pane");
+	keys(back, back);
 	expect(actions.at(-1)).toBe("editor");
 });
 test("IRC counts only unseen retained observations and scrolls back without losing history", () => {
@@ -307,7 +339,7 @@ test("hub hints list every configured observe shortcut with one Esc presentation
 		{ formatKey: key => (key === "ctrl+s" ? "Ctrl+S" : key === "ctrl+o" ? "Ctrl+O" : key) },
 	);
 	const view = Bun.stripANSI(hub.render(120).join("\n"));
-	expect(view).toContain("Esc/Ctrl+S/Ctrl+O:main");
+	expect(view).toContain("Esc:main  Ctrl+S/Ctrl+O:close");
 	hub.dispose();
 	const escapedRegistry = new SessionObserverRegistry();
 	escapedRegistry.setMainSession();
@@ -322,9 +354,62 @@ test("hub hints list every configured observe shortcut with one Esc presentation
 		undefined,
 		{ formatKey: key => (key === "ctrl+s" ? "Ctrl+S" : key) },
 	);
-	expect(Bun.stripANSI(escapedHub.render(120).join("\n"))).toContain("Esc/Ctrl+S:main");
+	expect(Bun.stripANSI(escapedHub.render(120).join("\n"))).toContain("Esc/Ctrl+S:close");
 	escapedHub.dispose();
 });
+test("Sessions footer separates Esc destination from the observe-key close action", () => {
+	const { bus, keys, view, actions } = fixture();
+	bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, { id: "review", agent: "executor", status: "started", index: 0 });
+	const rosterHint = view(120);
+	expect(rosterHint).toContain("Esc:main  ctrl+x:close");
+	expect(rosterHint).not.toContain("Esc/Ctrl+X:main");
+	keys("j", "\r");
+	expect(view(120)).toContain("Esc:roster  ctrl+x:close");
+	expect(view(120)).not.toContain("Esc/Ctrl+X:roster");
+	keys(back);
+	expect(actions).toContain("editor");
+});
+test("short Hub shell keeps transcript space ahead of chrome and never drops the Main pane", () => {
+	const { bus, keys, hub } = fixture();
+	try {
+		bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, { id: "review", agent: "executor", status: "started", index: 0 });
+		keys("j", "\r", esc, esc);
+		expect(hub.focus).toBe("main");
+		const compact = hub.shellView(47, 13);
+		expect(compact.mainPane).toEqual({ x: 0, y: 1, width: 47, height: 11 });
+		expect(Bun.stripANSI(compact.lines[0] ?? "")).toContain("Agent Hub");
+		for (const [width, height] of [
+			[47, 13],
+			[47, 12],
+			[47, 11],
+			[47, 10],
+			[47, 9],
+			[47, 8],
+			[47, 7],
+			[47, 6],
+			[47, 5],
+			[47, 4],
+			[47, 3],
+			[47, 2],
+			[24, 8],
+			[10, 6],
+			[4, 4],
+		] as const) {
+			const view = hub.shellView(width, height);
+			expect(view.lines.length).toBeLessThanOrEqual(height);
+			for (const row of view.lines) expect(visibleWidth(row)).toBeLessThanOrEqual(width);
+			expect(view.mainPane).not.toBeNull();
+			expect(view.mainPane!.height).toBeGreaterThanOrEqual(Math.min(height, 2));
+			if (height <= 10 && height >= 3 && width >= 24) {
+				const header = Bun.stripANSI(view.lines[0] ?? "");
+				expect(header).toContain("ctrl+x:roster/close");
+			}
+		}
+	} finally {
+		hub.dispose();
+	}
+});
+
 test("failed subsession cards show local admission reasons without backend output or a Hub target", async () => {
 	for (const [code, message] of [
 		["capacity", "Subsession capacity has been reached."],

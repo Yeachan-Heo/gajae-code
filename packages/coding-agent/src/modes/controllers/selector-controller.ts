@@ -15,9 +15,9 @@ import {
 import { checkOpenCodexStatus } from "@gajae-code/ai/providers/openai-opencodex-responses";
 import { getOAuthProviders } from "@gajae-code/ai/utils/oauth";
 import type { OAuthProvider } from "@gajae-code/ai/utils/oauth/types";
-import type { Component, OverlayHandle, SlashCommand } from "@gajae-code/tui";
+import type { Component, OverlayHandle, SlashCommand, TuiShellHost } from "@gajae-code/tui";
 import { Input, Loader, resolvePetMode, Spacer, Text } from "@gajae-code/tui";
-import { getAgentDbPath, getProjectDir, logger, resolveEquivalentPath, VERSION } from "@gajae-code/utils";
+import { getAgentDbPath, getProjectDir, logger, postmortem, resolveEquivalentPath, VERSION } from "@gajae-code/utils";
 import type { AutoroutingSetup } from "../../config/autorouting-contract";
 import type { AppKeybinding } from "../../config/keybindings";
 import {
@@ -312,6 +312,10 @@ export class SelectorController {
 	#sessionObserverParent?: InteractiveModeContext["session"];
 	#sessionObserverCleanup?: () => void;
 	#sessionObserverGeneration = 0;
+	#activeHubShell?: {
+		close(options?: { sync?: boolean }): void;
+		open(tab?: HubTab, id?: string): void;
+	};
 
 	#credentialAutoImportStateStore?: CredentialAutoImportStateStore;
 
@@ -3728,6 +3732,13 @@ export class SelectorController {
 		id?: string,
 	): Promise<void> {
 		const parent = this.ctx.session;
+		if (this.#activeHubShell) {
+			if (this.#sessionObserverActive && this.#sessionObserverParent === parent) {
+				this.#activeHubShell.open(initial, id);
+				return;
+			}
+			this.#activeHubShell.close({ sync: true });
+		}
 		if (this.#sessionObserverActive) {
 			if (this.#sessionObserverParent === parent) return;
 			const previousCleanup = this.#sessionObserverCleanup;
@@ -3756,10 +3767,12 @@ export class SelectorController {
 		let offSession: (() => void) | undefined;
 		let selector: SessionObserverOverlayComponent | undefined;
 		let hub: SessionHub | undefined;
-		let overlayHandle: OverlayHandle | undefined;
 		let offTask: (() => void) | undefined;
 		let offHosted: (() => void) | undefined;
+		let postmortemUnsub: (() => void) | undefined;
+		let closed = false;
 		let cleanup = (): void => {};
+		let close!: (options?: { sync?: boolean }) => void;
 
 		const stillCurrent = (): boolean =>
 			!cleaned &&
@@ -3776,6 +3789,10 @@ export class SelectorController {
 
 		cleanup = () => {
 			if (cleaned) return;
+			if (!closed && this.#activeHubShell?.close === close) {
+				close();
+				return;
+			}
 			cleaned = true;
 			if (loadTimer !== undefined) {
 				clearTimeout(loadTimer);
@@ -3788,7 +3805,6 @@ export class SelectorController {
 			offHosted?.();
 			offHosted = undefined;
 			hub?.dispose();
-			overlayHandle?.hide();
 			if (runGeneration === this.#sessionObserverGeneration) {
 				this.#sessionObserverGeneration++;
 				if (this.#sessionObserverParent === parent) {
@@ -3799,11 +3815,27 @@ export class SelectorController {
 			}
 		};
 
-		const done = () => {
-			if (cleaned || runGeneration !== this.#sessionObserverGeneration) return;
-			cleanup();
-			this.ctx.mainRoot.focusComposer();
+		close = (options?: { sync?: boolean }) => {
+			if (closed || cleaned || runGeneration !== this.#sessionObserverGeneration) return;
+			closed = true;
+			if (this.#activeHubShell?.close === close) this.#activeHubShell = undefined;
+			postmortemUnsub?.();
+			postmortemUnsub = undefined;
+			this.ctx.mainRoot.setTransientListener(undefined);
+			try {
+				if (this.ctx.ui.shellActive) this.ctx.ui.exitShell(options);
+			} finally {
+				cleanup();
+			}
+			// A transient mounted on Main (for example /model opened while the Hub
+			// was open) owns input. Do not steal focus to the hidden composer.
+			if (!this.ctx.mainRoot.transientActive) this.ctx.mainRoot.focusComposer();
 			this.ctx.ui.requestRender();
+		};
+
+		const done = () => {
+			if (closed || cleaned || runGeneration !== this.#sessionObserverGeneration) return;
+			close();
 		};
 
 		selector = new SessionObserverOverlayComponent(registry, done, [], {
@@ -3812,6 +3844,8 @@ export class SelectorController {
 			hostedStatus: () => ({ loading: hostedLoading, error: hostedError }),
 			deferTranscriptLoad: true,
 			service,
+			toolExpandKeys: this.ctx.keybindings.getKeys("app.tools.expand"),
+			onToggleToolExpand: () => this.ctx.toggleToolOutputExpansion(),
 			requestRender: () => this.ctx.ui.requestRender(),
 			attachAgentDir: this.ctx.session.getSessionAgentDir(),
 			copyToClipboard: this.clipboard,
@@ -3821,12 +3855,12 @@ export class SelectorController {
 				getLeafId: () => this.ctx.sessionManager.getLeafId(),
 				getToolByName: name => this.ctx.session.getToolByName(name),
 				getMessageRenderer: customType => this.ctx.session.extensionRunner?.getMessageRenderer(customType),
-				hideThinkingBlock: this.ctx.hideThinkingBlock,
-				toolOutputExpanded: this.ctx.toolOutputExpanded,
-				showImages: readSetting(() => settings.get("terminal.showImages"), true),
-				readToolResultPreview: readSetting(() => settings.get("read.toolResultPreview"), false),
-				editFuzzyThreshold: readSetting(() => settings.get("edit.fuzzyThreshold"), 0.95),
-				editAllowFuzzy: readSetting(() => settings.get("edit.fuzzyMatch"), true),
+				hideThinkingBlock: () => this.ctx.hideThinkingBlock,
+				toolOutputExpanded: () => this.ctx.toolOutputExpanded,
+				showImages: () => readSetting(() => settings.get("terminal.showImages"), true),
+				readToolResultPreview: () => readSetting(() => settings.get("read.toolResultPreview"), false),
+				editFuzzyThreshold: () => readSetting(() => settings.get("edit.fuzzyThreshold"), 0.95),
+				editAllowFuzzy: () => readSetting(() => settings.get("edit.fuzzyMatch"), true),
 				observerShortcut: (
 					this.ctx.keybindings as { getDisplayString?: (id: string) => string }
 				).getDisplayString?.("app.session.observe"),
@@ -3869,13 +3903,32 @@ export class SelectorController {
 			},
 		);
 		this.#sessionObserverCleanup = cleanup;
-		overlayHandle = this.ctx.ui.showOverlay(hub, {
-			anchor: "bottom-center",
-			width: "100%",
-			maxHeight: "100%",
-			margin: 0,
+		const activeHub = hub;
+		this.ctx.mainRoot.setTransientListener(active => {
+			activeHub.setMainAttention(active);
 		});
-		this.ctx.mainRoot.focus(hub);
+		const host: TuiShellHost & { component: SessionHub } = {
+			component: activeHub,
+			view: (width, height) => activeHub.shellView(width, height),
+			handleInput: data => activeHub.handleInput(data),
+			handleMouse: (event, hit) => activeHub.handleShellMouse(event, hit),
+			ownsInput: () => activeHub.focus !== "main",
+		};
+		this.#activeHubShell = {
+			close,
+			open: (tab, targetId) => {
+				if (tab) activeHub.open(tab, targetId);
+				else if (targetId) activeHub.open("Sessions", targetId);
+				else if (activeHub.focus === "main") activeHub.enterSidebar();
+			},
+		};
+		postmortemUnsub = postmortem.register("agent-hub-shell", () => close({ sync: true }));
+		try {
+			this.ctx.ui.enterShell(host);
+		} catch (error) {
+			close();
+			throw error;
+		}
 		this.ctx.ui.requestRender();
 
 		const runLoad = async (): Promise<void> => {
@@ -3904,6 +3957,11 @@ export class SelectorController {
 		loadTimer = setTimeout(() => {
 			void runLoad();
 		}, 0);
+	}
+
+	/** Restore the shell, drain pending main rows, and dispose hub state before shutdown. */
+	closeActiveSessionShell(options?: { sync?: boolean }): void {
+		this.#activeHubShell?.close(options);
 	}
 
 	showTranscriptViewer(registry: TranscriptItemRegistry): void {
