@@ -4623,6 +4623,48 @@ describe("unresolved bash mutation guard", () => {
 		expect(redirected.blocked).toBe(true);
 	});
 
+	it("allows read-only Python sys and stdout alias bindings while keeping later rebinding blocked", async () => {
+		const cwd = await makeTempRoot();
+		const readOnlyCommands = [
+			`python3 -c 'import sys; s = sys; print(s.version)'`,
+			`python3 -c 'import sys; out = sys.stdout; print(out.encoding)'`,
+			`python3 -c 'import sys as m; s = m; print(s.version)'`,
+			`python3 -c 'from sys import stdout as out; print(out.encoding)'`,
+			`python3 -c 'import sys; s, x = sys, None; print(s.version)'`,
+			`python3 -c 'import sys; out, x = sys.stdout, None; print(out.encoding)'`,
+			`python3 -c 'import sys; s = (sys); print(s.version)'`,
+			`python3 -c 'import sys; out = (sys.stdout); print(out.encoding)'`,
+		];
+		for (const command of readOnlyCommands) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+		for (const code of [
+			"import sys\ns = sys\nprint(s.version)",
+			"import sys\nout = sys.stdout\nprint(out.encoding)",
+			"import sys\ns, x = sys, None\nprint(s.version)",
+		]) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("python"),
+				args: { code },
+			});
+			expect({ code, blocked: decision.blocked }).toEqual({ code, blocked: false });
+		}
+
+		for (const command of [
+			`python3 -c 'import sys; s = sys; s = object(); print(s)'`,
+			`python3 -c 'import sys; out = sys.stdout; out = None; print(out)'`,
+			`python3 -c 'import sys; s = sys; s.stdout = None; print(s)'`,
+			`python3 -c 'import sys; out = sys.stdout; out.write = None; print(out)'`,
+			`python3 -c 'import sys; s, x = sys, None; s, x = object(), None; print(s)'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+		}
+	});
+
 	it("blocks Python stdout reassignment through an aliased sys module or ZipFile target", async () => {
 		const cwd = await makeTempRoot();
 		const runtimeState = sessionRuntimeStatePath(cwd, "session-b");
@@ -5322,6 +5364,63 @@ print(config)'`,
 		});
 		expect(toolDecision.blocked).toBe(true);
 		expect(await Bun.file(statePath).text()).toBe(persisted);
+	});
+
+	it("classifies Python os.fdopen mode before treating it as a mutation", async () => {
+		const cwd = await makeTempRoot();
+		const readOnlyCommands = [
+			`python3 -c 'import os; f = os.fdopen(0, "r"); print(f.read())'`,
+			`python3 -c 'import os; f = os.fdopen(0); print(f.read())'`,
+			`python3 -c 'import os; f = os.fdopen(0, "rb"); print(f.read())'`,
+			`python3 -c 'import os as o; f = o.fdopen(0, mode="r"); print(f.read())'`,
+			`python3 -c 'from os import fdopen; f = fdopen(0, "r"); print(f.read())'`,
+			`python3 -c 'import os; f = os.fdopen(fd=0, mode="r"); print(f.read())'`,
+			`python3 -c 'import os; f = os.fdopen(mode="r", fd=0); print(f.read())'`,
+			`python3 -c 'import os; f = os.fdopen(0, "r", -1); print(f.read())'`,
+			`python3 -c 'from os import *; f = fdopen(0, "r"); print(f.read())'`,
+		];
+		for (const command of readOnlyCommands) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+		const readOnlyCode = 'import os\nf = os.fdopen(0, "r")\nprint(f.read())\n';
+		const readOnlyTool = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("python"),
+			args: { code: readOnlyCode },
+		});
+		expect({ code: readOnlyCode, blocked: readOnlyTool.blocked }).toEqual({
+			code: readOnlyCode,
+			blocked: false,
+		});
+
+		const writableCommands = [
+			`python3 -c 'import os; f = os.fdopen(1, "w"); print(f)'`,
+			`python3 -c 'import os; f = os.fdopen(1, "a")'`,
+			`python3 -c 'import os; f = os.fdopen(1, "r+")'`,
+			`python3 -c 'import os; mode = "w"; f = os.fdopen(1, mode); print(f)'`,
+			`python3 -c 'import os; f = os.fdopen(1, mode=unknown_mode); print(f)'`,
+			`python3 -c 'import os; opts = {"mode": "w"}; f = os.fdopen(1, **opts); print(f)'`,
+			`python3 -c 'from os import fdopen; f = fdopen(1, "w")'`,
+			`python3 -c 'import os as o; o.fdopen(1, mode="w")'`,
+			`python3 -c 'import os; f = os.fdopen(); print(f)'`,
+		];
+		for (const command of writableCommands) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+		}
+		const writableCode = 'import os\nf = os.fdopen(1, "w")\nprint(f)\n';
+		const writableTool = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("python"),
+			args: { code: writableCode },
+		});
+		expect({ code: writableCode, blocked: writableTool.blocked }).toEqual({
+			code: writableCode,
+			blocked: true,
+		});
 	});
 
 	it("fails closed on tuple-unpacked Python sys and stdout rebinding", async () => {

@@ -3685,6 +3685,19 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 	const sysAliases = new Set<string>(["sys"]);
 	const streamAliases = new Set<string>();
 	const redirectAliases = new Set<string>(["redirect_stdout", "redirect_stderr"]);
+	// Alias-establishing assignments (`s = sys`, `out = sys.stdout`, and their
+	// tuple-unpacked forms) are tracked by `=` position and bound name so the
+	// rebinding scan can distinguish the initial alias binding from a later
+	// assignment that invalidates its provenance.
+	const initialAliasBindingNames = new Map<number, Set<string>>();
+	const recordInitialAliasBinding = (assignmentIndex: number, name: string): void => {
+		let names = initialAliasBindingNames.get(assignmentIndex);
+		if (!names) {
+			names = new Set();
+			initialAliasBindingNames.set(assignmentIndex, names);
+		}
+		names.add(name);
+	};
 	for (const statement of code.matchAll(/(?:^|[;\n:])\s*import\s+([^\n;]+)/g)) {
 		for (const item of (statement[1] ?? "").split(",")) {
 			const match = /^\s*([A-Za-z_]\w*)(?:\s+as\s+([A-Za-z_]\w*))?\s*$/.exec(item);
@@ -3780,10 +3793,14 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 		const rhsStart = (statement.index ?? 0) + statement[0].length;
 		const reference = referenceAt(rhsStart);
 		if (!reference) continue;
-		for (const target of (statement[1] ?? "").matchAll(
-			/([A-Za-z_]\w*)[ \t]*(?::[^=\n;]+?)?[ \t]*(?::=|=(?![=>]))/g,
-		)) {
+		const targetText = statement[1] ?? "";
+		const targetBase = (statement.index ?? 0) + statement[0].length - targetText.length;
+		for (const target of targetText.matchAll(/([A-Za-z_]\w*)[ \t]*(?::[^=\n;]+?)?[ \t]*(?::=|=(?![=>]))/g)) {
 			const name = target[1]!;
+			const operatorAt = target[0].lastIndexOf("=");
+			if (operatorAt >= 0) {
+				recordInitialAliasBinding(targetBase + (target.index ?? 0) + operatorAt, name);
+			}
 			if (reference === "sys") sysAliases.add(name);
 			else streamAliases.add(name);
 		}
@@ -3831,19 +3848,32 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 		if (items.length > 1 && items[items.length - 1] === "") items.pop();
 		return items.every(item => item.length > 0) ? items : undefined;
 	};
-	const tupleAliasSegments = code.split(/[;\n]/);
+	const tupleAliasSegments: Array<{ raw: string; base: number }> = [];
+	for (let start = 0, index = 0; index <= code.length; index++) {
+		if (index === code.length || code[index] === ";" || code[index] === "\n") {
+			tupleAliasSegments.push({ raw: code.slice(start, index), base: start });
+			start = index + 1;
+		}
+	}
 	let tupleAliasChanged = true;
 	for (let pass = 0; pass < 4 && tupleAliasChanged; pass++) {
 		tupleAliasChanged = false;
 		for (const rawSegment of tupleAliasSegments) {
-			let segment = rawSegment.trim();
+			let segment = rawSegment.raw;
+			let segmentBase = rawSegment.base;
+			const leading = segment.length - segment.trimStart().length;
+			segment = segment.trimStart();
+			segmentBase += leading;
 			if (!segment) continue;
 			for (;;) {
 				const colon = segment.indexOf(":");
 				if (colon < 0) break;
 				const prefix = segment.slice(0, colon).trim();
 				if (!/^(?:if|elif|else|for|while|try|except|finally|with|def|class|match|case)\b/.test(prefix)) break;
-				segment = segment.slice(colon + 1).trim();
+				const tail = segment.slice(colon + 1);
+				const tailLeading = tail.length - tail.trimStart().length;
+				segmentBase += colon + 1 + tailLeading;
+				segment = tail.trim();
 			}
 			let depth = 0;
 			let assignmentIndex = -1;
@@ -3890,6 +3920,7 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 						: undefined;
 				if (!reference) continue;
 				const aliases = reference === "sys" ? sysAliases : streamAliases;
+				recordInitialAliasBinding(segmentBase + assignmentIndex, name);
 				if (aliases.has(name)) continue;
 				aliases.add(name);
 				tupleAliasChanged = true;
@@ -4250,6 +4281,12 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 			const lhs = stripCompoundSuitePrefix(code.slice(start + 1, index));
 			if (!lhs) continue;
 			for (const target of deletionTargets(lhs)) {
+				// The assignment that establishes an alias is not a rebinding; a later
+				// assignment to the same alias name (without the matching provenance)
+				// still compromises the stream exemption.
+				if (target.accesses.length === 0 && initialAliasBindingNames.get(index)?.has(target.root)) {
+					continue;
+				}
 				if (targetRebindsStream(target)) return true;
 			}
 		}
@@ -6497,7 +6534,7 @@ const PY_OS_MUTATORS = new Set(
 	),
 );
 /** Descriptor-level mutators whose numeric arguments are never filesystem targets. */
-const PY_OS_UNKNOWN_MUTATORS = new Set("fdopen dup2 dup3".split(" "));
+const PY_OS_UNKNOWN_MUTATORS = new Set("dup2 dup3".split(" "));
 /** Copy and rename write the destination, not only the source. */
 const TWO_ARG_MUTATORS = new Set(
 	"rename replace move copy copy2 copyfile symlink link renameSync copyFileSync".split(" "),
@@ -6547,6 +6584,52 @@ function openModeWrites(code: string, first: { raw: string; end: number }, omitt
 	}
 	if (unknownMode) return null;
 	return mode === undefined ? omittedWrites : modeWrites(mode);
+}
+
+/** `os.fdopen(fd, mode="r", ...)` opens a descriptor; only its mode decides writes. */
+function fdopenModeWrites(code: string, argAt: number): boolean | null {
+	let cursor = argAt;
+	let positionalIndex = 0;
+	let mode: string | undefined;
+	let modeSeen = false;
+	let unknownMode = false;
+	let sawArgument = false;
+	while (cursor < code.length) {
+		while (/\s/.test(code[cursor] ?? "")) cursor += 1;
+		if (code[cursor] === ")") break;
+		const argument = readArg(code, cursor);
+		if (!argument) return null;
+		sawArgument = true;
+		const raw = argument.raw.trim();
+		if (raw.startsWith("*") || raw.startsWith("**")) {
+			unknownMode = true;
+		} else {
+			const keyword = /^([A-Za-z_]\w*)\s*=\s*([\s\S]*)$/.exec(raw);
+			if (keyword?.[1] === "mode") {
+				if (modeSeen) unknownMode = true;
+				else {
+					mode = keyword[2];
+					modeSeen = true;
+				}
+			} else if (!keyword) {
+				if (positionalIndex === 1) {
+					if (modeSeen) unknownMode = true;
+					else {
+						mode = raw;
+						modeSeen = true;
+					}
+				}
+				positionalIndex += 1;
+			}
+		}
+		cursor = argument.end;
+		while (/\s/.test(code[cursor] ?? "")) cursor += 1;
+		if (code[cursor] === ",") cursor += 1;
+		else if (code[cursor] !== ")") return null;
+	}
+	if (!sawArgument) return null;
+	if (unknownMode) return null;
+	return modeWrites(mode);
 }
 
 /** Whitespace or a backslash-newline may sit before an attribute (`shutil .copy`). */
@@ -6968,6 +7051,15 @@ function scanInterpreterWritesInto(inputCode: string, language: "py" | "js", tar
 		const jsCall =
 			language === "js" && ((JS_FS_MUTATORS.has(name) && dotted === "") || (name === "Bun" && dotted === "write"));
 		if (!paren || (!helper && !openCall && !pathCtor && !zipFileCtor && !fileHandlerCtor && !osCall && !jsCall)) {
+			index += name.length;
+			continue;
+		}
+		if (language === "py" && osCall && osMutatorName === "fdopen") {
+			const writes = fdopenModeWrites(code, cursor + paren[0].length);
+			if (writes !== false) {
+				targets.explicitMutation = true;
+				targets.unknown = true;
+			}
 			index += name.length;
 			continue;
 		}
