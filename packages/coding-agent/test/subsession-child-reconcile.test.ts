@@ -165,6 +165,31 @@ test("a retained preflight rejection surfaces definitively and permits a fresh a
 	expect(f.prepares).toBe(2);
 });
 
+test("a proven rejected steer replay surfaces definitively", async () => {
+	const f = fixture(frame => {
+		if (frame.operation === "turn.steer")
+			return {
+				ok: true,
+				result: {
+					accepted: false,
+					status: "rejected",
+					commandId: "command",
+					turnId: "turn",
+					clientRef: "wire-ref",
+					acceptedAt: 1,
+					terminalAt: 2,
+					error: { code: "turn_not_active", message: "The expected run is not active." },
+				},
+			};
+		throw new Error("unexpected request");
+	});
+	const child = await f.authority.spawn({ requestKey: "seed-key", prompt: "seed" });
+	await expect(child.steer("revise", "steer-key", seedTurn)).rejects.toMatchObject({
+		code: "prompt_rejected",
+		message: "The expected run is not active.",
+	});
+});
+
 test("steer preserves an authoritative turn_not_active rejection", async () => {
 	const f = fixture(frame => {
 		if (frame.operation === "turn.steer")

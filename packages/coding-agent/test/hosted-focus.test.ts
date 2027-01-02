@@ -1,7 +1,9 @@
 import { beforeAll, expect, spyOn, test } from "bun:test";
 import type { AgentEvent } from "@gajae-code/agent-core";
 import { Settings } from "../src/config/settings";
+import { SessionHub } from "../src/modes/components/session-hub";
 import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
+import { IrcObservationLedger } from "../src/modes/irc-observation-ledger";
 import { SessionObserverRegistry } from "../src/modes/session-observer-registry";
 import { initTheme } from "../src/modes/theme/theme";
 import { SdkClientError } from "../src/sdk/client/client";
@@ -804,6 +806,67 @@ test("unconfirmed steer on a replaced turn reconciles to a confirmed rejection a
 	expect(refs).toHaveLength(3);
 	expect(refs[2]).not.toBe(refs[0]);
 	expect(turns[2]).toEqual(replacement);
+	expect(f.view()).toContain("Steer queued for alpha");
+	f.overlay.dispose();
+	await f.service.dispose();
+});
+
+test("configured observe bindings do not shadow hosted-steer abandonment", async () => {
+	const { f, refs } = await replacedTurnSteer(async () => "queued");
+	let closed = false;
+	const hub = new SessionHub(f.overlay, new IrcObservationLedger(), undefined, ["x", "ctrl+x"], {
+		close: () => {
+			closed = true;
+		},
+		requestRender() {},
+	});
+	expect(f.view()).toContain("Delivery unconfirmed");
+	hub.handleInput("x");
+	expect(f.view()).toContain("Unconfirmed steer abandoned");
+	expect(f.view()).not.toContain("Delivery unconfirmed");
+	expect(closed).toBe(false);
+	expect(refs).toHaveLength(1);
+	f.overlay.dispose();
+	await f.service.dispose();
+});
+
+test("configured observe bindings do not shadow Ctrl+X abandonment in the composer", async () => {
+	const { f, refs } = await replacedTurnSteer(async () => "queued");
+	const hub = new SessionHub(f.overlay, new IrcObservationLedger(), undefined, ["x", "ctrl+x"], {
+		close() {},
+		requestRender() {},
+	});
+	f.keys("i");
+	expect(f.view()).toContain("retain");
+	hub.handleInput("\x18");
+	expect(f.view()).toContain("Unconfirmed steer abandoned");
+	expect(f.view()).not.toContain("Delivery unconfirmed");
+	expect(refs).toHaveLength(1);
+	f.overlay.dispose();
+	await f.service.dispose();
+});
+
+test("proven rejected steer replay clears the pending request for an edited draft", async () => {
+	const f = await fixture();
+	const child = f.children.get("alpha")!;
+	const refs: string[] = [];
+	child.steer = async (_, ref) => {
+		refs.push(ref);
+		if (refs.length === 1) throw Object.assign(new Error("lost"), { phase: "ambiguous" });
+		if (refs.length === 2) throw new SubsessionError("prompt_rejected", "The expected run is not active.");
+		return "queued";
+	};
+	f.keys("i", "retain", "\r");
+	await flush();
+	expect(f.view()).toContain("Delivery unconfirmed");
+	f.keys("\r");
+	await flush();
+	expect(f.view()).toContain("The expected run is not active.");
+	expect(f.view()).toContain("retain");
+	f.keys("!", "\r");
+	await flush();
+	expect(refs).toHaveLength(3);
+	expect(refs[2]).not.toBe(refs[0]);
 	expect(f.view()).toContain("Steer queued for alpha");
 	f.overlay.dispose();
 	await f.service.dispose();

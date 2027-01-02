@@ -527,6 +527,16 @@ class RouterSubsessionChild implements SubsessionChild {
 			),
 		);
 		if (response.accepted !== true) {
+			if (response.status === "rejected") {
+				const failure =
+					response.error && typeof response.error === "object" && !Array.isArray(response.error)
+						? (response.error as { message?: unknown })
+						: undefined;
+				throw new SubsessionError(
+					"prompt_rejected",
+					typeof failure?.message === "string" && failure.message ? failure.message : "Child steer was rejected.",
+				);
+			}
 			if (response.status === "uncertain" || response.status === "unknown")
 				throw new SubsessionError(
 					"uncertain",

@@ -221,6 +221,7 @@ export class SessionHub extends Container {
 	}
 	handleInput(data: string) {
 		this.#clearPendingTarget();
+		if (this.#tab === "Sessions" && this.sessions.handlePendingSteerAbandon(data)) return;
 		const key = this.observeKeys.some(binding => matchesKey(data, binding)) ? "\x1b" : data;
 		if (this.#tab === "Sessions" && this.sessions.composing) {
 			this.sessions.handleInput(key);

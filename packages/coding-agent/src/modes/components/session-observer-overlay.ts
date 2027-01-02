@@ -1332,6 +1332,16 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		return lines.slice(0, height).map(line => truncateToWidth(line, width));
 	}
 
+	handlePendingSteerAbandon(keyData: string): boolean {
+		if (this.#sending) return false;
+		if (this.#composing) {
+			if (!matchesKey(keyData, "ctrl+x") || !this.#recipient?.pendingSteer()) return false;
+			return this.#abandonPendingSteer(true);
+		}
+		if (!(keyData === "x" || matchesKey(keyData, "ctrl+x"))) return false;
+		if (!this.#selectedKey?.startsWith("GJC:")) return false;
+		return this.#abandonPendingSteer(false);
+	}
 	refreshFromRegistry(): void {
 		if (this.#composing && !this.#sending) {
 			const reason = this.#unavailableReason();
@@ -1485,10 +1495,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	override handleInput(keyData: string): void {
 		if (this.#composing) {
 			if (this.#sending) return;
-			if (matchesKey(keyData, "ctrl+x") && this.#recipient?.pendingSteer()) {
-				this.#abandonPendingSteer(true);
-				return;
-			}
+			if (this.handlePendingSteerAbandon(keyData)) return;
 			this.#composer.handleInput(keyData);
 			return;
 		}
@@ -1551,12 +1558,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			this.#notice = this.#unconfirmedNotice(this.#recipient);
 			return;
 		}
-		if (
-			(keyData === "x" || matchesKey(keyData, "ctrl+x")) &&
-			this.#selectedKey?.startsWith("GJC:") &&
-			this.#abandonPendingSteer(false)
-		)
-			return;
+		if (this.handlePendingSteerAbandon(keyData)) return;
 		if (this.#observeKeys.some(key => matchesKey(keyData, key))) {
 			this.#onDone();
 			return;
