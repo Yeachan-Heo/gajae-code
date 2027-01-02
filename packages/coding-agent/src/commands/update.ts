@@ -17,6 +17,7 @@ export interface UpdateRecoveryCommandOptions {
 	retireOnly?: boolean;
 	persistIntentOnly?: boolean;
 	clearIntentOnly?: boolean;
+	verbose?: boolean;
 }
 
 export async function runUpdateRecoveryCommand(
@@ -26,10 +27,11 @@ export async function runUpdateRecoveryCommand(
 	const retireOnly = options.retireOnly === true;
 	const clearIntentOnly = options.clearIntentOnly === true;
 	const persistIntentOnly = !clearIntentOnly && options.persistIntentOnly === true;
+	const verbose = options.verbose === true;
 	try {
 		await (
 			recover ?? ((recoveryOptions: UpdateRecoveryCommandOptions) => runManagedNotifyRecovery({}, recoveryOptions))
-		)({ retireOnly, persistIntentOnly, clearIntentOnly });
+		)({ retireOnly, persistIntentOnly, clearIntentOnly, verbose });
 	} catch (error) {
 		const reason = error instanceof Error ? error.message : String(error);
 		if (persistIntentOnly || clearIntentOnly) {
@@ -63,6 +65,11 @@ export default class Update extends Command {
 			description: "Internal rollback recovery intent cleanup only (update-recovery)",
 			default: false,
 		}),
+		verbose: Flags.boolean({
+			char: "v",
+			description: "Show full update recovery detail and daemon output",
+			default: false,
+		}),
 		channel: Flags.string({
 			description: `Release channel to update from (${UPDATE_CHANNELS.join(" or ")}); defaults to the startup.updateChannel setting`,
 		}),
@@ -83,6 +90,7 @@ export default class Update extends Command {
 				retireOnly: Boolean(flags["retire-only"]),
 				persistIntentOnly: Boolean(flags["persist-intent-only"]),
 				clearIntentOnly: Boolean(flags["clear-intent-only"]),
+				verbose: Boolean(flags.verbose),
 			});
 			return;
 		}
@@ -104,6 +112,6 @@ export default class Update extends Command {
 			channel = resolveMachineLocalUpdateChannel(settings);
 		}
 		await initTheme();
-		await runUpdateCommand({ force: flags.force, check: flags.check, channel });
+		await runUpdateCommand({ force: flags.force, check: flags.check, channel, verbose: Boolean(flags.verbose) });
 	}
 }

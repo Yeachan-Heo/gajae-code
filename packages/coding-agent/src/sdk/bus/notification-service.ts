@@ -1351,6 +1351,8 @@ export interface NotificationRecoveryReport {
 	endpointsScanned: number;
 	endpointsRemoved: RecoveredEndpoint[];
 	endpointsKept: number;
+	/** Dead endpoints whose removal was attempted but not conclusively completed. */
+	endpointsCleanupFailures: number;
 	endpointsUnreadable: number;
 	endpointsDetached?: string[];
 	/** Successor paths retained after an exact-unlink race, distinct from stale quarantines. */
@@ -1657,7 +1659,8 @@ export async function sweepNotificationDebris(input: {
 	let names: string[] = [];
 	try {
 		names = await fs.readdir(input.dir);
-	} catch {
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return { removed, kept, failures };
 		return { removed, kept, failures, scanFailed: true };
 	}
 	for (const name of names) {
@@ -1864,7 +1867,7 @@ export async function recoverNotifications(opts: RecoveryOptions): Promise<Notif
 	const retainedSuccessors: string[] = [];
 	const retainedPlaceholders: string[] = [];
 	const retainedUnknown: string[] = [];
-	let recoveryFailures = 0;
+	let cleanupFailures = 0;
 	let kept = 0;
 	let unreadable = 0;
 	for (const name of files) {
@@ -1906,14 +1909,7 @@ export async function recoverNotifications(opts: RecoveryOptions): Promise<Notif
 					});
 					continue;
 				}
-				recoveryFailures += 1;
-				if (
-					!result.detachedPath &&
-					!result.retainedSuccessorPath &&
-					!result.retainedPlaceholderPath &&
-					!result.retainedUnknownPath
-				)
-					kept += 1;
+				cleanupFailures += 1;
 				continue;
 			}
 			removed.push({
@@ -1922,7 +1918,7 @@ export async function recoverNotifications(opts: RecoveryOptions): Promise<Notif
 				reason: view.stale ? "stale-flag" : "dead-pid",
 			});
 		} catch {
-			kept += 1;
+			cleanupFailures += 1;
 		}
 	}
 
@@ -2035,9 +2031,10 @@ export async function recoverNotifications(opts: RecoveryOptions): Promise<Notif
 	}
 
 	return {
-		endpointsScanned: removed.length + kept + unreadable + recoveryFailures,
+		endpointsScanned: removed.length + kept + unreadable + cleanupFailures,
 		endpointsRemoved: removed,
 		endpointsKept: kept,
+		endpointsCleanupFailures: cleanupFailures,
 		endpointsUnreadable: unreadable,
 		endpointsDetached: detached,
 		endpointsRetainedSuccessors: retainedSuccessors,
@@ -2055,7 +2052,7 @@ export async function recoverNotifications(opts: RecoveryOptions): Promise<Notif
 export function formatNotificationRecoveryReport(report: NotificationRecoveryReport): string {
 	const lines = ["Notification recovery"];
 	lines.push(
-		`  endpoints: scanned ${report.endpointsScanned}, removed ${report.endpointsRemoved.length}, kept ${report.endpointsKept}, unreadable ${report.endpointsUnreadable}, detached ${report.endpointsDetached?.length ?? 0}, retained successors ${report.endpointsRetainedSuccessors?.length ?? 0}, retained placeholders ${report.endpointsRetainedPlaceholders?.length ?? 0}, retained unknown ${report.endpointsRetainedUnknown?.length ?? 0}`,
+		`  endpoints: scanned ${report.endpointsScanned}, removed ${report.endpointsRemoved.length}, kept ${report.endpointsKept}, cleanup failed ${report.endpointsCleanupFailures}, unreadable ${report.endpointsUnreadable}, detached ${report.endpointsDetached?.length ?? 0}, retained successors ${report.endpointsRetainedSuccessors?.length ?? 0}, retained placeholders ${report.endpointsRetainedPlaceholders?.length ?? 0}, retained unknown ${report.endpointsRetainedUnknown?.length ?? 0}`,
 	);
 	for (const ep of report.endpointsRemoved) {
 		lines.push(`    - removed ${ep.sessionId} (pid ${ep.pid ?? "?"}, ${ep.reason})`);

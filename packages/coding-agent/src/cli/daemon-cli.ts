@@ -17,10 +17,12 @@ import type {
 import {
 	DAEMON_ACTION_TOKENS,
 	daemonOperationOutcome,
+	daemonResultWarnings,
 	formatDaemonResult,
 	formatDaemonStatus,
 	resolveDaemonAction,
 } from "../daemon/operator-contract";
+import { COMPILED_RELOAD_WARNING } from "../daemon/runtime";
 import { runChatDaemonInternal } from "../sdk/bus/chat-daemon-cli";
 import { requireDaemonInternalOwnerId } from "../sdk/bus/daemon-internal-cli-args";
 import { PublicCommandFailure, type PublicDaemonTargetOutcome } from "./public-command-errors";
@@ -65,6 +67,10 @@ export interface DaemonCommandDeps {
 	controllers?: BuiltInDaemonController[];
 	/** Internal update orchestration retains result rendering and failure aggregation. */
 	setExitCode?: (code: number) => void;
+	/** Internal callers may capture human output instead of writing it immediately. */
+	writeStdout?: (text: string) => void;
+	/** Internal callers may inspect structured results before rendering is flushed. */
+	onResults?: (results: readonly DaemonOperationResult[]) => void;
 }
 
 const INTERNAL_ACTIONS: DaemonInternalCliAction[] = ["discord-internal", "slack-internal"];
@@ -164,9 +170,9 @@ export async function runDaemonCommand(cmd: DaemonCommandArgs, deps: DaemonComma
 			});
 		}
 		if (statuses.length > 0) {
-			if (cmd.json) process.stdout.write(`${JSON.stringify(statuses, null, 2)}\n`);
-			else
-				process.stdout.write(`${statuses.map(s => formatDaemonStatus(s, { verbose: cmd.verbose })).join("\n")}\n`);
+			const writeStdout = deps.writeStdout ?? ((text: string) => void process.stdout.write(text));
+			if (cmd.json) writeStdout(`${JSON.stringify(statuses, null, 2)}\n`);
+			else writeStdout(`${statuses.map(s => formatDaemonStatus(s, { verbose: cmd.verbose })).join("\n")}\n`);
 		}
 		return;
 	}
@@ -199,10 +205,26 @@ export async function runDaemonCommand(cmd: DaemonCommandArgs, deps: DaemonComma
 	const failed = results.some(result => !result.ok);
 	if (failed && !deps.setExitCode)
 		throw new PublicCommandFailure({ kind: "daemon_mixed", targets, partialResults: results });
+	deps.onResults?.(results);
+	const writeStdout = deps.writeStdout ?? ((text: string) => void process.stdout.write(text));
 	if (cmd.json) {
-		process.stdout.write(`${JSON.stringify(results, null, 2)}\n`);
+		const presentation = results.map(result => {
+			if (result.action !== "stop") return result;
+			const stripStatus = (status: DaemonStatus | undefined): DaemonStatus | undefined => {
+				if (!status || status.runtime.warning !== COMPILED_RELOAD_WARNING) return status;
+				const { warning: _warning, ...runtime } = status.runtime;
+				return { ...status, runtime };
+			};
+			return {
+				...result,
+				warnings: daemonResultWarnings(result),
+				...(result.before ? { before: stripStatus(result.before) } : {}),
+				...(result.after ? { after: stripStatus(result.after) } : {}),
+			};
+		});
+		writeStdout(`${JSON.stringify(presentation, null, 2)}\n`);
 	} else {
-		process.stdout.write(`${results.map(formatDaemonResult).join("\n")}\n`);
+		writeStdout(`${results.map(formatDaemonResult).join("\n")}\n`);
 	}
 	if (failed) deps.setExitCode?.(1);
 }

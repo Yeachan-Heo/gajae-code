@@ -19,7 +19,7 @@ export interface GjcRuntimeSpawnInfo {
 	warning?: string;
 }
 
-const COMPILED_RELOAD_WARNING =
+export const COMPILED_RELOAD_WARNING =
 	"Compiled binary: reload respawns the same binary. Rebuild the binary first for amended source to take effect.";
 
 /**

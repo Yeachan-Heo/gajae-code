@@ -903,7 +903,9 @@ describe("notification-service recovery", () => {
 		});
 
 		expect(report.endpointsRemoved).toEqual([]);
-		expect(report.endpointsKept).toBe(1);
+		expect(report.endpointsKept).toBe(0);
+		expect(report.endpointsCleanupFailures).toBe(1);
+		expect(report.endpointsScanned).toBe(1);
 		expect(unlinked).toEqual([]);
 		expect(store.get(endpoint)).toBe(liveReplacement);
 	});
@@ -1047,6 +1049,110 @@ describe("notification-service recovery", () => {
 		expect(unlinked).toEqual([]);
 		expect(store.has(detached)).toBe(true);
 	});
+	test("counts a failed exact-unlink cleanup separately from policy-kept endpoints", async () => {
+		const live = path.join(epDir, "live.json");
+		const failed = path.join(epDir, "failed.json");
+		const { fs } = mockFs(
+			{
+				[live]: JSON.stringify({ sessionId: "live", url: "ws://x", token: "t", pid: 111 }),
+				[failed]: JSON.stringify({ sessionId: "failed", url: "ws://x", token: "t", pid: 999 }),
+			},
+			{
+				exactUnlinkResult: file => (file === failed ? { ok: false, code: "io_error" } : undefined),
+			},
+		);
+		const report = await recoverNotifications({
+			settings,
+			stateRoot,
+			deps: { fs, pidAlive: pid => pid === 111 },
+		});
+
+		expect(report.endpointsKept).toBe(1);
+		expect(report.endpointsCleanupFailures).toBe(1);
+		expect(report.endpointsScanned).toBe(2);
+		expect(report.endpointsRemoved).toEqual([]);
+		expect(formatNotificationRecoveryReport(report)).toContain("cleanup failed 1");
+	});
+
+	test("counts a thrown exact-unlink error as an endpoint cleanup failure", async () => {
+		const endpoint = path.join(epDir, "thrown.json");
+		const { fs, store } = mockFs(
+			{
+				[endpoint]: JSON.stringify({ sessionId: "thrown", url: "ws://x", token: "t", pid: 999 }),
+			},
+			{ failUnlink: new Set([endpoint]) },
+		);
+		const report = await recoverNotifications({
+			settings,
+			stateRoot,
+			deps: { fs, pidAlive: () => false },
+		});
+
+		expect(report.endpointsCleanupFailures).toBe(1);
+		expect(report.endpointsKept).toBe(0);
+		expect(report.endpointsScanned).toBe(1);
+		expect(store.has(endpoint)).toBe(true);
+	});
+
+	test("reports failed detached cleanup even when another endpoint was removed", async () => {
+		const removed = path.join(epDir, "removed.json");
+		const failed = path.join(epDir, "failed-detached.json");
+		const detached = path.join(epDir, ".gjc-delete-notification-endpoint-failed.json");
+		const { fs } = mockFs(
+			{
+				[removed]: JSON.stringify({ sessionId: "removed", url: "ws://x", token: "t", pid: 888 }),
+				[failed]: JSON.stringify({ sessionId: "failed-detached", url: "ws://x", token: "t", pid: 999 }),
+				[detached]: JSON.stringify({ retained: true }),
+			},
+			{
+				exactUnlinkResult: file =>
+					file === failed ? { ok: false, code: "io_error", detachedPath: detached } : undefined,
+			},
+		);
+		const report = await recoverNotifications({
+			settings,
+			stateRoot,
+			deps: { fs, pidAlive: () => false },
+		});
+
+		expect(report.endpointsRemoved.map(endpoint => endpoint.sessionId)).toEqual(["removed"]);
+		expect(report.endpointsCleanupFailures).toBe(1);
+		expect(report.endpointsKept).toBe(0);
+		expect(report.endpointsDetached).toEqual([detached]);
+		expect(report.endpointsScanned).toBe(2);
+		const rendered = formatNotificationRecoveryReport(report);
+		expect(rendered).toContain("cleanup failed 1");
+		expect(rendered).toContain(`retained detached endpoint ${detached}`);
+	});
+
+	test("does not count a proven cleanup_pending removal as an endpoint cleanup failure", async () => {
+		const endpoint = path.join(epDir, "cleanup-pending.json");
+		const detached = path.join(epDir, ".gjc-delete-notification-endpoint-cleanup-pending.json");
+		const mock = mockFs(
+			{
+				[endpoint]: JSON.stringify({ sessionId: "cleanup-pending", url: "ws://x", token: "t", pid: 999 }),
+				[detached]: JSON.stringify({ retained: true }),
+			},
+			{
+				exactUnlinkResult: file =>
+					file === endpoint ? { ok: false, code: "cleanup_pending", detachedPath: detached } : undefined,
+				onExactUnlink: (file, store) => {
+					if (file === endpoint) store.delete(file);
+				},
+			},
+		);
+		const report = await recoverNotifications({
+			settings,
+			stateRoot,
+			deps: { fs: mock.fs, pidAlive: () => false },
+		});
+
+		expect(report.endpointsRemoved.map(item => item.sessionId)).toEqual(["cleanup-pending"]);
+		expect(report.endpointsCleanupFailures).toBe(0);
+		expect(report.endpointsKept).toBe(0);
+		expect(report.endpointsDetached).toEqual([detached]);
+	});
+
 	test("reports detached stale endpoints and retained successors as separate recovery paths", async () => {
 		const endpoint = path.join(epDir, "raced.json");
 		const detached = path.join(epDir, ".gjc-delete-notification-endpoint-raced.json");
@@ -1383,10 +1489,26 @@ describe("notification-service stale debris sweep", () => {
 		expect(report.kept).toBe(0);
 	});
 
-	test("a failed directory listing is reported instead of looking like a clean sweep", async () => {
+	test("an absent debris directory is an empty sweep rather than a scan failure", async () => {
 		const { fs } = mockFs({});
 		const report = await sweepNotificationDebris({
 			dir: "/tmp/gjc-debris-missing-dir",
+			deps: { fs, now: () => NOW, pidAlive: () => false },
+		});
+		expect(report).toMatchObject({ removed: [], kept: 0, failures: 0 });
+		expect(report.scanFailed).toBeUndefined();
+	});
+
+	test("a failed directory listing is reported instead of looking like a clean sweep", async () => {
+		const baseFs = mockFs({}).fs;
+		const fs: NotificationServiceFs = {
+			...baseFs,
+			readdir: async () => {
+				throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+			},
+		};
+		const report = await sweepNotificationDebris({
+			dir: "/tmp/gjc-debris-unreadable-dir",
 			deps: { fs, now: () => NOW, pidAlive: () => false },
 		});
 		expect(report).toMatchObject({ removed: [], kept: 0, failures: 0, scanFailed: true });
@@ -1473,6 +1595,7 @@ describe("notification-service stale debris sweep", () => {
 			endpointsScanned: 0,
 			endpointsRemoved: [],
 			endpointsKept: 0,
+			endpointsCleanupFailures: 0,
 			endpointsUnreadable: 0,
 			debrisRemoved: [],
 			debrisKept: 2,

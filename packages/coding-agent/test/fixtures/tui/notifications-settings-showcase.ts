@@ -795,6 +795,7 @@ class DeterministicNotificationsEditorOperations implements NotificationsEditorO
 			endpointsScanned: 3,
 			endpointsRemoved: [],
 			endpointsKept: 3,
+			endpointsCleanupFailures: 0,
 			endpointsUnreadable: 0,
 			daemon: { action: "none", detail: "no dead owner", ownerId: "showcase-daemon", pid: 2_050 },
 		};

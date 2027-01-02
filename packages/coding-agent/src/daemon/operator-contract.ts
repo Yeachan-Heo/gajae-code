@@ -15,6 +15,7 @@
 import { replaceTabs, truncateToWidth } from "@gajae-code/tui";
 import { sanitizeDisplayLine } from "@gajae-code/utils";
 import type { DaemonAction, DaemonOperationResult, DaemonRecovery, DaemonStatus } from "./control-types";
+import { COMPILED_RELOAD_WARNING } from "./runtime";
 
 /** Canonical daemon actions accepted as the leading verb. */
 export const DAEMON_CANONICAL_ACTIONS: readonly DaemonAction[] = ["list", "status", "stop", "restart"];
@@ -119,11 +120,17 @@ export function formatDaemonStatus(status: DaemonStatus, opts: { verbose?: boole
  * Render one operation result. Keeps the stable `<kind> <action>: ok|failed —
  * <message>` head line, then any warnings, then actionable recovery steps.
  */
+export function daemonResultWarnings(result: Pick<DaemonOperationResult, "action" | "warnings">): readonly string[] {
+	return result.action === "stop"
+		? result.warnings.filter(warning => warning !== COMPILED_RELOAD_WARNING)
+		: result.warnings;
+}
+
 export function formatDaemonResult(result: DaemonOperationResult): string {
 	const lines = [
 		`${result.kind} ${result.action}: ${result.ok ? "ok" : "failed"} — ${safeDaemonText(result.message)}`,
 	];
-	for (const warning of result.warnings) lines.push(`  warning: ${safeDaemonText(warning)}`);
+	for (const warning of daemonResultWarnings(result)) lines.push(`  warning: ${safeDaemonText(warning)}`);
 	if (result.recovery) {
 		lines.push(`  ${safeDaemonText(result.recovery.summary)}`);
 		lines.push("  to recover:");
