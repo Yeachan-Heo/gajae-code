@@ -109,8 +109,10 @@ export async function assertUltragoalAskAllowed(
 	// count instead: a single-question ask only, and AskTool records the answer
 	// against the classification, which then stops admitting. A cancelled ask
 	// leaves it unspent; a spent one is refused like any other ask.
+	let guardRefusalReason: string | undefined;
 	if (diagnostic.source !== "durable_state_unreadable") {
 		const pause = await isUltragoalPauseBlocked(cwd, { sessionId });
+		if (pause.guardRefusal) guardRefusalReason = pause.reason;
 		if (!pause.blocked) {
 			if (!pause.classificationEventId) return;
 			if (!pause.askSpent) {
@@ -134,6 +136,7 @@ export async function assertUltragoalAskAllowed(
 	}
 	const nudge = await consumeUltragoalAskNudge(cwd, sessionId, agentDir, context.skipProjectSettings === true);
 	if (nudge.nudged) throw new ToolError(nudge.message);
+	if (guardRefusalReason) throw new ToolError(`Ultragoal ask guard blocked ask: ${guardRefusalReason}`);
 	throw new ToolError(formatUltragoalAskBlockMessage(diagnostic));
 }
 

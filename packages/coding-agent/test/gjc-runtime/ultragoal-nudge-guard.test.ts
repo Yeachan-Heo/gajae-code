@@ -23,16 +23,20 @@ import {
 	recordUltragoalCriticVerdict,
 	recordUltragoalNudgeIfBudgetRemaining,
 	resolveUltragoalNudgeBudget,
+	runNativeUltragoalCommand,
 	selectUltragoalNudgeTarget,
+	startNextUltragoalGoal,
 	type UltragoalNudgeSurface,
 	type UltragoalNudgeTarget,
 	type UltragoalPlan,
+	unresolvedUltragoalGuardRefusal,
 } from "@gajae-code/coding-agent/gjc-runtime/ultragoal-runtime";
 import {
 	ULTRAGOAL_SUCCESSION_FENCE_SCHEMA,
 	ultragoalSuccessionFencePath,
 } from "@gajae-code/coding-agent/gjc-runtime/ultragoal-succession";
 import { GoalTool } from "@gajae-code/coding-agent/goals/tools/goal-tool";
+import { assertWorkflowMutationAllowed } from "@gajae-code/coding-agent/skill-state/workflow-mutation-guard";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
 import { assertUltragoalAskAllowed } from "@gajae-code/coding-agent/tools/ultragoal-ask-guard";
 import { YAML } from "bun";
@@ -789,5 +793,113 @@ describe("ultragoal nudge guard", () => {
 		await getUltragoalStatus(cwd, TEST_SESSION_ID);
 		const ledger = await readUltragoalLedger(cwd, TEST_SESSION_ID);
 		expect(ledger.some(event => event.event === "nudge")).toBe(false);
+	});
+
+	it("records guard refusals, blocks human_blocked/pause/ask/completion until cleared, and updates nudge guidance", async () => {
+		const cwd = await tempDir();
+		process.env.GJC_SESSION_ID = TEST_SESSION_ID;
+		await setProjectBudget(cwd, 2);
+		await createUltragoalPlan({ cwd, brief: SINGLE_BRIEF });
+		await startNextUltragoalGoal({ cwd });
+
+		// A normal test run is allowed without recording a refusal.
+		await expect(
+			assertWorkflowMutationAllowed({
+				cwd,
+				sessionId: TEST_SESSION_ID,
+				tool: { name: "bash" } as never,
+				args: { command: "bun test packages/coding-agent/test/example.test.ts" },
+			}),
+		).resolves.toBeUndefined();
+
+		// A direct runtime-state write is refused with resolvable guidance and recorded in the ledger.
+		await expect(
+			assertWorkflowMutationAllowed({
+				cwd,
+				sessionId: TEST_SESSION_ID,
+				tool: { name: "bash" } as never,
+				args: { command: "printf x > .gjc/state/test.json" },
+			}),
+		).rejects.toThrow(/workable alternative is resolvable[\s\S]*--resolved-guard-refusal-id/);
+
+		const refusal = unresolvedUltragoalGuardRefusal(await readUltragoalLedger(cwd, TEST_SESSION_ID));
+		expect(refusal?.event).toBe("guard_refusal");
+		expect(refusal?.eventId).toBeTruthy();
+
+		// Nudge message stops telling the agent to replay the refused command and prints the clearing checkpoint.
+		await expect(assertUltragoalPauseAllowed(cwd)).rejects.toThrow(
+			new RegExp(
+				`try-harder nudge \\(1/2\\)[\\s\\S]*workable alternative[\\s\\S]*--resolved-guard-refusal-id ${refusal!.eventId}`,
+			),
+		);
+		await expect(assertUltragoalPauseAllowed(cwd)).rejects.toThrow(/try-harder nudge \(2\/2\)/);
+		await expect(assertUltragoalPauseAllowed(cwd)).rejects.toThrow(/guard refusal.*workable alternative/i);
+
+		const pauseDiag = await isUltragoalPauseBlocked(cwd, { sessionId: TEST_SESSION_ID });
+		expect(pauseDiag.blocked).toBe(true);
+		expect(pauseDiag.guardRefusal).toBe(true);
+
+		await expect(assertUltragoalAskAllowed(cwd, { sessionId: TEST_SESSION_ID })).rejects.toThrow(
+			/Ultragoal ask guard blocked ask[\s\S]*workable alternative[\s\S]*checkpoint/i,
+		);
+		await expect(
+			assertCanCompleteCurrentGoal({ cwd, currentGoal: DEFAULT_OBJECTIVE_GOAL, sessionId: TEST_SESSION_ID }),
+		).rejects.toThrow(/does not justify completion without verification/);
+		await expect(
+			recordUltragoalBlockerClassification({
+				cwd,
+				classification: "human_blocked",
+				evidence: "The guard refused the command",
+			}),
+		).rejects.toThrow(/does not justify human_blocked/);
+
+		// Plain annotation does not clear the refusal.
+		const annotated = await runNativeUltragoalCommand(
+			["steer", "--kind", "annotate_ledger", "--evidence", "noted", "--rationale", "note"],
+			cwd,
+		);
+		expect(annotated.status).toBe(0);
+		expect(unresolvedUltragoalGuardRefusal(await readUltragoalLedger(cwd, TEST_SESSION_ID))?.eventId).toBe(
+			refusal!.eventId,
+		);
+
+		// Clearing with an active checkpoint naming the refusal event id and alternative unlocks human_blocked.
+		const cleared = await runNativeUltragoalCommand(
+			[
+				"checkpoint",
+				"--goal-id=G001",
+				"--status=active",
+				"--evidence=continued via sanctioned CLI",
+				`--resolved-guard-refusal-id=${refusal!.eventId}`,
+				"--guard-refusal-alternative=used sanctioned gjc CLI",
+			],
+			cwd,
+		);
+		expect(cleared.status, cleared.stderr).toBe(0);
+		expect(unresolvedUltragoalGuardRefusal(await readUltragoalLedger(cwd, TEST_SESSION_ID))).toBeUndefined();
+
+		const classification = await recordUltragoalBlockerClassification({
+			cwd,
+			classification: "human_blocked",
+			evidence: "External production credentials required from user",
+		});
+		// A later guard refusal still blocks a pause OKAY critic verdict until cleared.
+		await expect(
+			assertWorkflowMutationAllowed({
+				cwd,
+				sessionId: TEST_SESSION_ID,
+				tool: { name: "bash" } as never,
+				args: { command: "touch .gjc/state/second.json" },
+			}),
+		).rejects.toThrow(/workable alternative/);
+		await expect(
+			recordUltragoalCriticVerdict({
+				cwd,
+				terminus: "pause",
+				verdict: "OKAY",
+				evidence: "checked blocker",
+				classificationEventId: classification.eventId,
+			}),
+		).rejects.toThrow(/cannot back an OKAY pause critic verdict/);
 	});
 });
