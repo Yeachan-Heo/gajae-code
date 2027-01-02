@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { getEscapingLegacyAgentDir, logger, VERSION } from "@gajae-code/utils";
 import { withFileLock } from "../config/file-lock";
 import { Settings } from "../config/settings";
-import type { DaemonOperationResult } from "../daemon/control-types";
+import type { DaemonOperationResult, DaemonStatus } from "../daemon/control-types";
 import { SessionIndex } from "../sdk/broker/session-index";
 import { verifyChatDaemonOwnerAbsent } from "../sdk/bus/chat-daemon-control";
 import { getNotificationConfig, type NotificationProvider, resolveNotificationProvider } from "../sdk/bus/config";
@@ -54,47 +54,158 @@ function writeOutput(text: string): void {
 	if (text.length > 0) process.stdout.write(text);
 }
 
-function summarizeStoppedDaemons(results: readonly DaemonOperationResult[]): string[] {
-	return results
-		.filter(
-			result =>
-				result.action === "stop" &&
-				result.ok &&
-				result.before?.health === "running" &&
-				result.after?.health !== "running",
-		)
-		.map(result => result.kind);
-}
+export type NotificationRecoveryOutputClass = "routine" | "verbose-only" | "failure";
+export type DaemonResultOutputClass = "failure" | "unclassified" | "noop" | "stopped" | "restarted";
 
-function reloadStartedDaemon(result: DaemonOperationResult): boolean {
-	if (result.action !== "reload" || !result.ok) return false;
-	const before = result.before;
-	const after = result.after;
-	if (after?.health !== "running") return false;
-	if (before === undefined) return true;
-	if (before.health !== "running") return true;
-	if (before.pid !== undefined && after.pid !== undefined && before.pid !== after.pid) return true;
-	if (before.ownerId !== undefined && after.ownerId !== undefined && before.ownerId !== after.ownerId) return true;
-	return before.startedAt !== undefined && after.startedAt !== undefined && before.startedAt !== after.startedAt;
-}
+const NOTIFICATION_RECOVERY_REPORT_KEYS = new Set([
+	"endpointsScanned",
+	"endpointsRemoved",
+	"endpointsKept",
+	"endpointsCleanupFailures",
+	"endpointsUnreadable",
+	"endpointsDetached",
+	"endpointsRetainedSuccessors",
+	"endpointsRetainedPlaceholders",
+	"endpointsRetainedUnknown",
+	"debrisRemoved",
+	"debrisKept",
+	"debrisFailures",
+	"debrisScanFailed",
+	"daemon",
+]);
+const NOTIFICATION_RECOVERY_DAEMON_KEYS = new Set([
+	"action",
+	"detail",
+	"ownerId",
+	"blockingReason",
+	"markerAgeMs",
+	"forceCommand",
+	"pid",
+]);
 
-function summarizeRestartedDaemons(results: readonly DaemonOperationResult[]): string[] {
-	return results.filter(reloadStartedDaemon).map(result => result.kind);
-}
-
-function notificationRecoveryFailed(report: NotificationRecoveryReport): boolean {
-	return (
-		report.daemon.blockingReason !== undefined ||
-		report.daemon.forceCommand !== undefined ||
-		report.daemon.action === "left-contended" ||
-		report.daemon.action === "orphan-lock-left" ||
+/**
+ * Single classification point for notification-recovery report outcomes. Anything
+ * unknown, malformed, or newly added prints by default instead of being hidden.
+ * Only `unreadable` endpoints remain verbose-only.
+ */
+export function classifyNotificationRecoveryReport(
+	report: NotificationRecoveryReport,
+): NotificationRecoveryOutputClass {
+	if (!report || typeof report !== "object") return "failure";
+	if (Object.keys(report).some(key => !NOTIFICATION_RECOVERY_REPORT_KEYS.has(key))) return "failure";
+	if (!report.daemon || typeof report.daemon !== "object") return "failure";
+	if (Object.keys(report.daemon).some(key => !NOTIFICATION_RECOVERY_DAEMON_KEYS.has(key))) return "failure";
+	const requiredCounts = [
+		report.endpointsScanned,
+		report.endpointsKept,
+		report.endpointsCleanupFailures,
+		report.endpointsUnreadable,
+	];
+	const optionalCounts = [report.debrisKept, report.debrisFailures];
+	if (
+		requiredCounts.some(value => typeof value !== "number" || !Number.isFinite(value) || value < 0) ||
+		optionalCounts.some(
+			value => value !== undefined && (typeof value !== "number" || !Number.isFinite(value) || value < 0),
+		) ||
+		!Array.isArray(report.endpointsRemoved) ||
+		(report.endpointsDetached !== undefined && !Array.isArray(report.endpointsDetached)) ||
+		(report.endpointsRetainedSuccessors !== undefined && !Array.isArray(report.endpointsRetainedSuccessors)) ||
+		(report.endpointsRetainedPlaceholders !== undefined && !Array.isArray(report.endpointsRetainedPlaceholders)) ||
+		(report.endpointsRetainedUnknown !== undefined && !Array.isArray(report.endpointsRetainedUnknown)) ||
+		(report.debrisRemoved !== undefined && !Array.isArray(report.debrisRemoved)) ||
+		(report.debrisScanFailed !== undefined && typeof report.debrisScanFailed !== "boolean")
+	)
+		return "failure";
+	if (
+		report.endpointsCleanupFailures > 0 ||
 		(report.endpointsRetainedSuccessors?.length ?? 0) > 0 ||
 		(report.endpointsRetainedPlaceholders?.length ?? 0) > 0 ||
 		(report.endpointsRetainedUnknown?.length ?? 0) > 0 ||
-		((report.endpointsDetached?.length ?? 0) > 0 && report.endpointsRemoved.length === 0) ||
 		(report.debrisFailures ?? 0) > 0 ||
 		report.debrisScanFailed === true
+	)
+		return "failure";
+	switch (report.daemon.action) {
+		case "none":
+		case "cleared-dead-owner-lock":
+		case "left-active":
+		case "owner-superseded":
+			break;
+		case "left-contended":
+		case "orphan-lock-left":
+			return "failure";
+		default:
+			return "failure";
+	}
+	if (
+		report.daemon.blockingReason !== undefined ||
+		report.daemon.forceCommand !== undefined ||
+		report.daemon.markerAgeMs !== undefined
+	)
+		return "failure";
+	return report.endpointsUnreadable > 0 ? "verbose-only" : "routine";
+}
+
+const KNOWN_DAEMON_HEALTH = new Set(["not_configured", "stopped", "running", "stale", "stopping", "error"]);
+
+function validDaemonStatus(status: DaemonStatus | undefined): status is DaemonStatus {
+	return status !== undefined && KNOWN_DAEMON_HEALTH.has(status.health);
+}
+
+function sameDaemonStatus(before: DaemonStatus, after: DaemonStatus): boolean {
+	return (
+		before.health === after.health &&
+		before.pid === after.pid &&
+		before.ownerId === after.ownerId &&
+		before.startedAt === after.startedAt
 	);
+}
+
+function hasDaemonIdentity(status: DaemonStatus): boolean {
+	return status.pid !== undefined || status.ownerId !== undefined || status.startedAt !== undefined;
+}
+
+/** Single classification point for stop/reload result summaries. */
+export function classifyDaemonOperationResult(result: DaemonOperationResult): DaemonResultOutputClass {
+	if (!result.ok) return "failure";
+	if (result.action === "stop") {
+		if (!validDaemonStatus(result.before) || !validDaemonStatus(result.after)) return "unclassified";
+		if (sameDaemonStatus(result.before, result.after)) return "noop";
+		if (result.after.health !== "stopped") return "unclassified";
+		switch (result.before.health) {
+			case "running":
+			case "stale":
+			case "stopping":
+			case "error":
+			case "not_configured":
+				return "stopped";
+			default:
+				return "unclassified";
+		}
+	}
+	if (result.action === "reload" || result.action === "restart") {
+		const before = result.before;
+		const after = result.after;
+		if (!validDaemonStatus(before) || !validDaemonStatus(after)) return "unclassified";
+		if (after.health === "running") {
+			switch (before.health) {
+				case "stopped":
+				case "not_configured":
+				case "stale":
+				case "stopping":
+					return "restarted";
+				case "running":
+					if (!sameDaemonStatus(before, after)) return "restarted";
+					return hasDaemonIdentity(before) ? "noop" : "unclassified";
+				default:
+					return "unclassified";
+			}
+		}
+		if ((after.health === "stopped" || after.health === "not_configured") && sameDaemonStatus(before, after))
+			return "noop";
+		return "unclassified";
+	}
+	return "unclassified";
 }
 
 async function stopManagedDaemon(settings: Settings, verbose: boolean): Promise<void> {
@@ -127,7 +238,14 @@ async function stopManagedDaemon(settings: Settings, verbose: boolean): Promise<
 		writeOutput(captured);
 		return;
 	}
-	for (const kind of summarizeStoppedDaemons(results)) process.stdout.write(`Stopped ${kind} daemon.\n`);
+	const classes = results.map(classifyDaemonOperationResult);
+	if (classes.some(value => value === "failure" || value === "unclassified")) {
+		writeOutput(captured);
+		return;
+	}
+	for (const [index, value] of classes.entries()) {
+		if (value === "stopped") process.stdout.write(`Stopped ${results[index]!.kind} daemon.\n`);
+	}
 }
 
 async function verifyRetiredDaemonOwners(settings: Settings): Promise<void> {
@@ -168,12 +286,20 @@ async function restartManagedDaemon(settings: Settings, verbose: boolean): Promi
 		writeOutput(captured);
 		return;
 	}
-	for (const kind of summarizeRestartedDaemons(results)) process.stdout.write(`Restarted ${kind} daemon.\n`);
+	const classes = results.map(classifyDaemonOperationResult);
+	if (classes.some(value => value === "failure" || value === "unclassified")) {
+		writeOutput(captured);
+		return;
+	}
+	for (const [index, value] of classes.entries()) {
+		if (value === "restarted") process.stdout.write(`Restarted ${results[index]!.kind} daemon.\n`);
+	}
 }
 
 async function recoverManagedNotifications(settings: Settings, verbose: boolean): Promise<void> {
 	const report = await recoverNotifications({ settings, forceDaemonLock: false });
-	if (verbose || notificationRecoveryFailed(report)) {
+	const classification = classifyNotificationRecoveryReport(report);
+	if (verbose || classification === "failure") {
 		process.stdout.write(`${formatNotificationRecoveryReport(report)}\n`);
 	}
 }

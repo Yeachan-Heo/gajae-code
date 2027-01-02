@@ -162,6 +162,7 @@ class FakeNotificationsOperations implements NotificationsEditorOperations {
 			endpointsScanned: 3,
 			endpointsRemoved: [],
 			endpointsKept: 3,
+			endpointsCleanupFailures: 0,
 			endpointsUnreadable: 0,
 			daemon: { action: "none" as const, detail: "no dead owner", ownerId: "daemon-local", pid: 321 },
 		};

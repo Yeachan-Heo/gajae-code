@@ -107,6 +107,7 @@ function recovery(): NotificationRecoveryReport {
 		endpointsScanned: 0,
 		endpointsRemoved: [],
 		endpointsKept: 0,
+		endpointsCleanupFailures: 0,
 		endpointsUnreadable: 0,
 		daemon: { action: "none", detail: "no daemon", ownerId: undefined, pid: undefined },
 	};

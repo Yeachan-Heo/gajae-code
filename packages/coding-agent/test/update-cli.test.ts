@@ -16,7 +16,7 @@ import {
 	snapshotDirectory,
 	snapshotRegularFile,
 } from "../src/cli/install-activation";
-
+import { classifyDaemonOperationResult, classifyNotificationRecoveryReport } from "../src/cli/managed-notify-recovery";
 import type { BinaryReplacementOptions, BinaryUpdateFlow } from "../src/cli/update-cli";
 import {
 	ActivationRetryCandidateRepointError,
@@ -2835,6 +2835,7 @@ describe("update-cli managed notification recovery", () => {
 			endpointsScanned: 0,
 			endpointsRemoved: [],
 			endpointsKept: 0,
+			endpointsCleanupFailures: 0,
 			endpointsUnreadable: 0,
 			debrisRemoved: [],
 			debrisKept: 0,
@@ -2963,6 +2964,14 @@ describe("update-cli managed notification recovery", () => {
 			kind: "telegram" as const,
 			message: "stopped telegram daemon",
 			before: daemonStatus("telegram", "running", 111),
+			after: daemonStatus("telegram", "stopped"),
+			expected: "Stopped telegram daemon.\n",
+		},
+		{
+			name: "stale live stop",
+			kind: "telegram" as const,
+			message: "stopped telegram daemon",
+			before: daemonStatus("telegram", "stale", 111),
 			after: daemonStatus("telegram", "stopped"),
 			expected: "Stopped telegram daemon.\n",
 		},
@@ -3210,6 +3219,499 @@ describe("update-cli managed notification recovery", () => {
 			reportSpy.mockResolvedValue(recoveryReport({ debrisScanFailed: false }));
 			await runManagedNotifyRecovery({ settings: async () => settings, stopDaemon: async () => {} });
 			expect(stdout.join("")).toBe("");
+
+			stdout.length = 0;
+			reportSpy.mockResolvedValue(
+				recoveryReport({
+					endpointsScanned: 2,
+					endpointsRemoved: [{ sessionId: "ok", pid: 1, reason: "dead-pid" }],
+					endpointsCleanupFailures: 1,
+					endpointsDetached: ["/detached/failed.json"],
+				}),
+			);
+			await runManagedNotifyRecovery({ settings: async () => settings, stopDaemon: async () => {} });
+			expect(stdout.join("")).toContain("cleanup failed 1");
+			expect(stdout.join("")).toContain("retained detached endpoint /detached/failed.json");
+		} finally {
+			writeSpy.mockRestore();
+			stopSpy.mockRestore();
+			reportSpy.mockRestore();
+		}
+	});
+
+	it.each([
+		{ name: "clean recovery", report: recoveryReport(), expected: "routine" },
+		{
+			name: "successful endpoint removal",
+			report: recoveryReport({
+				endpointsScanned: 1,
+				endpointsRemoved: [{ sessionId: "dead", pid: 1, reason: "dead-pid" }],
+			}),
+			expected: "routine",
+		},
+		{
+			name: "policy-kept live and unknown endpoints",
+			report: recoveryReport({ endpointsScanned: 2, endpointsKept: 2 }),
+			expected: "routine",
+		},
+		{
+			name: "unreadable endpoints",
+			report: recoveryReport({ endpointsScanned: 40, endpointsUnreadable: 40 }),
+			expected: "verbose-only",
+		},
+		{
+			name: "successful retained-detached cleanup",
+			report: recoveryReport({
+				endpointsScanned: 1,
+				endpointsRemoved: [{ sessionId: "pending", pid: 1, reason: "stale-flag" }],
+				endpointsDetached: ["/detached/pending.json"],
+			}),
+			expected: "routine",
+		},
+		{
+			name: "debris policy kept and removed",
+			report: recoveryReport({ debrisRemoved: ["/debris/old"], debrisKept: 2 }),
+			expected: "routine",
+		},
+		{
+			name: "endpoint cleanup failure",
+			report: recoveryReport({ endpointsScanned: 1, endpointsCleanupFailures: 1 }),
+			expected: "failure",
+		},
+		{
+			name: "successful removal alongside failed cleanup",
+			report: recoveryReport({
+				endpointsScanned: 2,
+				endpointsRemoved: [{ sessionId: "ok", pid: 1, reason: "dead-pid" }],
+				endpointsCleanupFailures: 1,
+				endpointsDetached: ["/detached/failed.json"],
+			}),
+			expected: "failure",
+		},
+		{
+			name: "retained successor path",
+			report: recoveryReport({ endpointsRetainedSuccessors: ["/successor"] }),
+			expected: "failure",
+		},
+		{
+			name: "retained placeholder path",
+			report: recoveryReport({ endpointsRetainedPlaceholders: ["/placeholder"] }),
+			expected: "failure",
+		},
+		{
+			name: "retained unknown path",
+			report: recoveryReport({ endpointsRetainedUnknown: ["/unknown"] }),
+			expected: "failure",
+		},
+		{
+			name: "debris failure counter",
+			report: recoveryReport({ debrisFailures: 1 }),
+			expected: "failure",
+		},
+		{
+			name: "debris scan failure",
+			report: recoveryReport({ debrisScanFailed: true }),
+			expected: "failure",
+		},
+		{
+			name: "cleared dead-owner lock",
+			report: recoveryReport({
+				daemon: {
+					action: "cleared-dead-owner-lock",
+					detail: "cleared lock of dead owner pid 7",
+					ownerId: "o",
+					pid: 7,
+				},
+			}),
+			expected: "routine",
+		},
+		{
+			name: "live daemon left active",
+			report: recoveryReport({
+				daemon: { action: "left-active", detail: "live daemon left untouched", ownerId: "o", pid: 7 },
+			}),
+			expected: "routine",
+		},
+		{
+			name: "owner superseded during recovery",
+			report: recoveryReport({
+				daemon: { action: "owner-superseded", detail: "new owner took over", ownerId: "o", pid: 7 },
+			}),
+			expected: "routine",
+		},
+		{
+			name: "contended daemon lock",
+			report: recoveryReport({
+				daemon: {
+					action: "left-contended",
+					detail: "recovery blocked",
+					ownerId: "o",
+					pid: 7,
+					blockingReason: "transition-marker-unavailable-or-contended",
+					markerAgeMs: 1000,
+					forceCommand: "gjc notify recovery --force-daemon-lock",
+				},
+			}),
+			expected: "failure",
+		},
+		{
+			name: "orphan daemon lock",
+			report: recoveryReport({
+				daemon: {
+					action: "orphan-lock-left",
+					detail: "daemon lock present without an ownership record",
+					ownerId: undefined,
+					pid: undefined,
+				},
+			}),
+			expected: "failure",
+		},
+		{
+			name: "unlink-failed daemon lock",
+			report: recoveryReport({
+				daemon: {
+					action: "orphan-lock-left",
+					detail: "could not remove lock of dead owner pid 7",
+					ownerId: "o",
+					pid: 7,
+				},
+			}),
+			expected: "failure",
+		},
+		{
+			name: "blocking reason on benign action",
+			report: recoveryReport({
+				daemon: {
+					action: "none",
+					detail: "no daemon",
+					ownerId: undefined,
+					pid: undefined,
+					blockingReason: "unexpected",
+				},
+			}),
+			expected: "failure",
+		},
+		{
+			name: "force command on benign action",
+			report: recoveryReport({
+				daemon: {
+					action: "none",
+					detail: "no daemon",
+					ownerId: undefined,
+					pid: undefined,
+					forceCommand: "gjc notify recovery --force-daemon-lock",
+				},
+			}),
+			expected: "failure",
+		},
+		{
+			name: "marker age on benign action",
+			report: recoveryReport({
+				daemon: { action: "none", detail: "no daemon", ownerId: undefined, pid: undefined, markerAgeMs: 5 },
+			}),
+			expected: "failure",
+		},
+		{
+			name: "unknown daemon action",
+			report: recoveryReport({
+				daemon: { action: "future-action" as never, detail: "unknown", ownerId: undefined, pid: undefined },
+			}),
+			expected: "failure",
+		},
+		{
+			name: "unknown report field",
+			report: { ...recoveryReport(), futureOutcome: true } as NotificationRecoveryReport,
+			expected: "failure",
+		},
+		{
+			name: "unknown daemon field",
+			report: recoveryReport({
+				daemon: {
+					action: "none",
+					detail: "no daemon",
+					ownerId: undefined,
+					pid: undefined,
+					futureOutcome: true,
+				} as never,
+			}),
+			expected: "failure",
+		},
+		{
+			name: "malformed missing cleanup counter",
+			report: { ...recoveryReport(), endpointsCleanupFailures: undefined as never },
+			expected: "failure",
+		},
+		{
+			name: "malformed missing daemon",
+			report: { ...recoveryReport(), daemon: undefined as never },
+			expected: "failure",
+		},
+	])("classifies notification recovery outcome: $name", ({ report, expected }) => {
+		expect(classifyNotificationRecoveryReport(report)).toBe(expected);
+	});
+
+	it.each([
+		{
+			name: "failed stop",
+			result: { kind: "telegram", action: "stop", ok: false, message: "failed" },
+			expected: "failure",
+		},
+		{
+			name: "running stop",
+			result: {
+				kind: "telegram",
+				action: "stop",
+				ok: true,
+				message: "stopped telegram daemon",
+				before: daemonStatus("telegram", "running", 111),
+				after: daemonStatus("telegram", "stopped"),
+			},
+			expected: "stopped",
+		},
+		{
+			name: "stale live stop",
+			result: {
+				kind: "telegram",
+				action: "stop",
+				ok: true,
+				message: "stopped telegram daemon",
+				before: daemonStatus("telegram", "stale", 111),
+				after: daemonStatus("telegram", "stopped"),
+			},
+			expected: "stopped",
+		},
+		{
+			name: "no-op stop",
+			result: {
+				kind: "telegram",
+				action: "stop",
+				ok: true,
+				message: "no running telegram daemon",
+				before: daemonStatus("telegram", "stopped"),
+				after: daemonStatus("telegram", "stopped"),
+			},
+			expected: "noop",
+		},
+		{
+			name: "not-configured stop no-op",
+			result: {
+				kind: "telegram",
+				action: "stop",
+				ok: true,
+				message: "no running telegram daemon",
+				before: daemonStatus("telegram", "not_configured"),
+				after: daemonStatus("telegram", "not_configured"),
+			},
+			expected: "noop",
+		},
+		{
+			name: "stop missing statuses",
+			result: { kind: "telegram", action: "stop", ok: true, message: "stopped telegram daemon" },
+			expected: "unclassified",
+		},
+		{
+			name: "stop unexpected transition",
+			result: {
+				kind: "telegram",
+				action: "stop",
+				ok: true,
+				message: "stopped telegram daemon",
+				before: daemonStatus("telegram", "running", 111),
+				after: daemonStatus("telegram", "not_configured"),
+			},
+			expected: "unclassified",
+		},
+		{
+			name: "failed reload",
+			result: { kind: "telegram", action: "reload", ok: false, message: "failed" },
+			expected: "failure",
+		},
+		{
+			name: "fresh telegram spawn",
+			result: {
+				kind: "telegram",
+				action: "reload",
+				ok: true,
+				message: "spawned fresh telegram daemon (owner_spawned)",
+				before: daemonStatus("telegram", "stopped"),
+				after: daemonStatus("telegram", "running", 222),
+			},
+			expected: "restarted",
+		},
+		{
+			name: "fresh not-configured spawn",
+			result: {
+				kind: "discord",
+				action: "reload",
+				ok: true,
+				message: "spawned fresh discord daemon",
+				before: daemonStatus("discord", "not_configured"),
+				after: daemonStatus("discord", "running", 222),
+			},
+			expected: "restarted",
+		},
+		{
+			name: "running replacement reload",
+			result: {
+				kind: "telegram",
+				action: "reload",
+				ok: true,
+				message: "reloaded telegram daemon (owner_spawned)",
+				before: daemonStatus("telegram", "running", 111),
+				after: daemonStatus("telegram", "running", 222),
+			},
+			expected: "restarted",
+		},
+		{
+			name: "attached replacement reload",
+			result: {
+				kind: "telegram",
+				action: "reload",
+				ok: true,
+				message: "reloaded telegram daemon (attached)",
+				before: daemonStatus("telegram", "running", 111),
+				after: daemonStatus("telegram", "running", 222),
+			},
+			expected: "restarted",
+		},
+		{
+			name: "attached no-op reload",
+			result: {
+				kind: "telegram",
+				action: "reload",
+				ok: true,
+				message: "a compatible telegram daemon already owns this session; attached",
+				before: daemonStatus("telegram", "running", 111),
+				after: daemonStatus("telegram", "running", 111),
+			},
+			expected: "noop",
+		},
+		{
+			name: "unverifiable attached reload",
+			result: {
+				kind: "telegram",
+				action: "reload",
+				ok: true,
+				message: "a compatible telegram daemon already owns this session; attached",
+				before: daemonStatus("telegram", "running"),
+				after: daemonStatus("telegram", "running"),
+			},
+			expected: "unclassified",
+		},
+		{
+			name: "disabled reload no-op",
+			result: {
+				kind: "discord",
+				action: "reload",
+				ok: true,
+				message: "discord notifications are disabled; leaving daemon stopped",
+				before: daemonStatus("discord", "stopped"),
+				after: daemonStatus("discord", "stopped"),
+			},
+			expected: "noop",
+		},
+		{
+			name: "reload stops daemon unexpectedly",
+			result: {
+				kind: "telegram",
+				action: "reload",
+				ok: true,
+				message: "reloaded telegram daemon (attached)",
+				before: daemonStatus("telegram", "running", 111),
+				after: daemonStatus("telegram", "stopped"),
+			},
+			expected: "unclassified",
+		},
+		{
+			name: "reload ends in error",
+			result: {
+				kind: "telegram",
+				action: "reload",
+				ok: true,
+				message: "reloaded telegram daemon (attached)",
+				before: daemonStatus("telegram", "stopped"),
+				after: daemonStatus("telegram", "error"),
+			},
+			expected: "unclassified",
+		},
+		{
+			name: "reload from error state",
+			result: {
+				kind: "telegram",
+				action: "reload",
+				ok: true,
+				message: "reloaded telegram daemon (attached)",
+				before: daemonStatus("telegram", "error"),
+				after: daemonStatus("telegram", "running", 222),
+			},
+			expected: "unclassified",
+		},
+		{
+			name: "reload missing statuses",
+			result: { kind: "telegram", action: "reload", ok: true, message: "reloaded telegram daemon (attached)" },
+			expected: "unclassified",
+		},
+		{
+			name: "unknown action",
+			result: {
+				kind: "telegram",
+				action: "status" as never,
+				ok: true,
+				message: "done",
+				before: daemonStatus("telegram", "stopped"),
+				after: daemonStatus("telegram", "stopped"),
+			},
+			expected: "unclassified",
+		},
+	])("classifies daemon result outcome: $name", ({ result, expected }) => {
+		expect(classifyDaemonOperationResult(result as DaemonOperationResult)).toBe(expected);
+	});
+
+	it.each([
+		"stop",
+		"restart",
+	] as const)("prints captured output instead of silence for an unclassified successful %s", async action => {
+		const stdout: string[] = [];
+		const writeSpy = vi.spyOn(process.stdout, "write").mockImplementation((chunk: string | Uint8Array) => {
+			stdout.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString());
+			return true;
+		});
+		const stopSpy = vi.spyOn(daemonCli, "runDaemonCommand").mockImplementation(async (cmd, deps) => {
+			const results =
+				cmd.action === "restart" && action === "restart"
+					? [
+							{
+								kind: "telegram" as const,
+								action: "reload" as const,
+								ok: true,
+								message: "reloaded telegram daemon (attached)",
+								before: daemonStatus("telegram", "running", 111),
+								after: daemonStatus("telegram", "stopped"),
+								warnings: [],
+							},
+						]
+					: cmd.action === "stop" && action === "stop"
+						? [
+								{
+									kind: "telegram" as const,
+									action: "stop" as const,
+									ok: true,
+									message: "stopped telegram daemon",
+									before: daemonStatus("telegram", "running", 111),
+									after: daemonStatus("telegram", "not_configured"),
+									warnings: [],
+								},
+							]
+						: noRunningStopResults();
+			deps?.onResults?.(results);
+			deps?.writeStdout?.("captured unclassified output\n");
+		});
+		const reportSpy = vi.spyOn(notificationService, "recoverNotifications").mockResolvedValue(recoveryReport());
+		const root = await makeTempDir();
+		const settings = settingsWithAgentDir(root);
+		try {
+			await runManagedNotifyRecovery({ settings: async () => settings });
+			expect(stdout.join("")).toBe("captured unclassified output\n");
 		} finally {
 			writeSpy.mockRestore();
 			stopSpy.mockRestore();
