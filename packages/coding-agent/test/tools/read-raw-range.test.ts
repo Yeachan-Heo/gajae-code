@@ -1352,4 +1352,66 @@ describe("read raw line ranges", () => {
 			await fsp.rm(root, { recursive: true, force: true });
 		}
 	});
+
+	it("suppresses tail partial previews that intersect a configured multiline secret", async () => {
+		const root = await fsp.mkdtemp(path.join(os.tmpdir(), "read-raw-multiline-secret-"));
+		const cwd = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		await fsp.mkdir(path.join(cwd, ".gjc"), { recursive: true });
+		await fsp.mkdir(agentDir, { recursive: true });
+		const firstPart = "MULTILINE_SECRET_FIRST_012345";
+		const secondPart = "MULTILINE_SECRET_SECOND_6789";
+		const multilineSecret = `${firstPart}\n${secondPart}`;
+		await fsp.writeFile(path.join(agentDir, "config.yml"), `secrets:\n  enabled: true\n`);
+		await fsp.writeFile(
+			path.join(cwd, ".gjc", "secrets.yml"),
+			`- type: plain\n  content: ${JSON.stringify(multilineSecret)}\n`,
+		);
+		const settings = await Settings.loadForScope({ cwd, agentDir });
+		settings.override("read.summarize.enabled", false);
+		settings.override("tools.maxInlineResultBytes", 1);
+		try {
+			const file = path.join(cwd, "multiline-secret.txt");
+			const oversizedLine = `${"A".repeat(52_000)}${firstPart}`;
+			await fsp.writeFile(file, ["header", oversizedLine, `${secondPart} trailing`, "z"].join("\n"));
+			const tool = wrapToolWithMetaNotice(new ReadTool(createSession(cwd, settings)));
+			for (const direction of ["last", "both"] as const) {
+				const result = await tool.execute(
+					`multiline-secret-${direction}`,
+					{ path: `${file}:2-2,4-4`, truncation: direction },
+					undefined,
+					undefined,
+					createContext(settings, cwd),
+				);
+				const text = textOf(result);
+				expect(text).not.toContain(firstPart);
+				expect(text).not.toContain(firstPart.slice(4));
+				expect(text).not.toContain(secondPart);
+				expect(text).toContain("[Showing last 0B of line 2");
+				expect(text).toContain("z");
+				expect(result.details?.meta?.truncation?.partialLine).toMatchObject({ line: 2, bytes: 0 });
+			}
+		} finally {
+			await settings.close();
+			await fsp.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps column-clipped multi-range tail previews on Unicode code-point boundaries", async () => {
+		const file = path.join(tmpDir, "unicode-column-multi.txt");
+		await fsp.writeFile(file, ["header", `${"😀".repeat(20_000)}X`, "y", "z"].join("\n"));
+		const tool = new ReadTool(createSession(tmpDir));
+		const expected = `${"😀".repeat(383)}X`;
+		for (const direction of ["last", "both"] as const) {
+			const result = await tool.execute(`unicode-column-multi-${direction}`, {
+				path: `${file}:2-2,4-4`,
+				truncation: direction,
+			});
+			const text = textOf(result);
+			assertValidUtf8(text);
+			expect(text.split("\n")[0]).toBe(expected);
+			expect(text).not.toContain("\uFFFD");
+			expect(text).toContain("z");
+		}
+	});
 });

@@ -26,11 +26,18 @@ import type { InternalUrl } from "../internal-urls/types";
 import { getLanguageFromPath, type Theme } from "../modes/theme/theme";
 import readDescription from "../prompts/tools/read.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
-import type { ReadSegment, ReadWindow, TruncationDirection, TruncationResult } from "../session/streaming-output";
+import type {
+	ReadSegment,
+	ReadWindow,
+	TailSecretSourceContext,
+	TruncationDirection,
+	TruncationResult,
+} from "../session/streaming-output";
 import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
 	formatMiddleElisionMarker,
+	hasActivePlainSecrets,
 	truncateHead,
 	truncateHeadBytes,
 	truncateMiddleWindows,
@@ -272,21 +279,66 @@ function clipPartialLineForColumns(
 	content: string,
 	maxColumns: number,
 	retain: "first" | "last",
-): { text: string; bytes: number; clipped: boolean } {
-	if (maxColumns <= 0 || content.length <= maxColumns) {
-		return { text: content, bytes: Buffer.byteLength(content, "utf-8"), clipped: false };
-	}
+	sourceContext?: TailSecretSourceContext,
+): { text: string; bytes: number; clipped: boolean; columnClipped: boolean } {
 	if (retain === "last") {
-		const truncated = truncateTextTailWithSecretAwareness(content, maxColumns);
+		const columnClipped = maxColumns > 0 && content.length > maxColumns;
+		const truncated = truncateTextTailWithSecretAwareness(
+			content,
+			maxColumns > 0 ? maxColumns : content.length,
+			undefined,
+			sourceContext,
+		);
 		return {
 			text: truncated.text,
 			bytes: Buffer.byteLength(truncated.text, "utf-8"),
-			clipped: truncated.wasTruncated,
+			clipped: truncated.wasTruncated || truncated.text !== content,
+			columnClipped,
 		};
+	}
+	if (maxColumns <= 0 || content.length <= maxColumns) {
+		return { text: content, bytes: Buffer.byteLength(content, "utf-8"), clipped: false, columnClipped: false };
 	}
 	const truncated = truncateTextWithSecretAwareness(content, maxColumns);
 	const shown = truncated.wasTruncated ? truncated.text.slice(0, -1) : truncated.text;
-	return { text: truncated.text, bytes: Buffer.byteLength(shown, "utf-8"), clipped: truncated.wasTruncated };
+	return {
+		text: truncated.text,
+		bytes: Buffer.byteLength(shown, "utf-8"),
+		clipped: truncated.wasTruncated,
+		columnClipped: truncated.wasTruncated,
+	};
+}
+
+function lineStartOffsetAt(lines: readonly string[], lineIndex: number, cache?: { starts?: number[] }): number {
+	if (!cache) {
+		let offset = 0;
+		for (let i = 0; i < lineIndex; i++) offset += (lines[i]?.length ?? 0) + 1;
+		return offset;
+	}
+	if (!cache.starts) {
+		const starts = new Array<number>(lines.length);
+		let offset = 0;
+		for (let i = 0; i < lines.length; i++) {
+			starts[i] = offset;
+			offset += (lines[i]?.length ?? 0) + 1;
+		}
+		cache.starts = starts;
+	}
+	return cache.starts[lineIndex] ?? 0;
+}
+
+function partialTailSourceContext(
+	text: string,
+	allLines: readonly string[],
+	lineIndex: number,
+	content: string,
+	cache?: { starts?: number[] },
+): TailSecretSourceContext | undefined {
+	if (!hasActivePlainSecrets()) return undefined;
+	const sourceLine = allLines[lineIndex];
+	if (sourceLine === undefined || !sourceLine.endsWith(content)) return undefined;
+	const lineStart = lineStartOffsetAt(allLines, lineIndex, cache);
+	return { sourceText: text, contentStart: lineStart + sourceLine.length - content.length };
 }
 
 function renderReadWindow(window: ReadWindow, shouldAddLineNumbers: boolean, maxColumns = 0): string {
@@ -2175,7 +2227,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				? DEFAULT_MAX_LINES
 				: Number.MAX_SAFE_INTEGER;
 		const budgetBytes = receipt ? this.#receiptKib() * 1024 : (options.resultByteCeiling ?? DEFAULT_MAX_BYTES);
-		const relativeWindow = ignoreResultLimits
+		const maxColumns = options.raw ? 0 : resolveOutputMaxColumns(this.session.settings);
+		let relativeWindow = ignoreResultLimits
 			? fullReadWindow(rangeText, rangeLines.length, Buffer.byteLength(rangeText, "utf-8"))
 			: selectReadWindow(
 					receipt ? text : rangeText,
@@ -2184,6 +2237,24 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					budgetLines,
 					budgetBytes,
 				);
+		const receiptTail = relativeWindow.tail;
+		if (receiptTail?.kind === "partial-line") {
+			const sourceContext = partialTailSourceContext(
+				text,
+				allLines,
+				(receipt ? 0 : rangeStart) + receiptTail.origin.startLine - 1,
+				receiptTail.content,
+			);
+			if (sourceContext) {
+				const clipped = clipPartialLineForColumns(receiptTail.content, maxColumns, "last", sourceContext);
+				if (clipped.clipped) {
+					relativeWindow = {
+						...relativeWindow,
+						tail: { ...receiptTail, content: clipped.text, bytes: clipped.bytes },
+					};
+				}
+			}
+		}
 		// A directional head window cannot render anything when its first source line
 		// exceeds the byte budget. Fall back to the historical head truncator so ACP
 		// still emits the same UTF-8 preview and metadata as the pre-direction code.
@@ -2206,7 +2277,6 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				? "window"
 				: undefined;
 		const shouldAddLineNumbers = displayMode.lineNumbers;
-		const maxColumns = options.raw ? 0 : resolveOutputMaxColumns(this.session.settings);
 		const bodyRawWindow = renderReadWindow(window, false, maxColumns);
 		const bodyRenderedWindow = renderReadWindow(window, shouldAddLineNumbers, maxColumns);
 		const rawWindow = preservePrefix ? `${protectedPrefix}${bodyRawWindow}` : bodyRawWindow;
@@ -2447,6 +2517,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		const shouldAddLineNumbers = displayMode.lineNumbers;
 		const maxColumns = resolveOutputMaxColumns(this.session.settings);
 		const direction = options.truncationDirection ?? "head";
+		const sourceText = text;
+		const lineOffsetCache: { starts?: number[] } = {};
 		let columnTruncated = 0;
 
 		const resultBuilder = toolResult(details);
@@ -2463,17 +2535,32 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				// give it line numbers that could make the preview look fully readable.
 				const numbers = shouldAddLineNumbers && segment.kind === "lines";
 				let renderContent = segment.content;
-				if (!options.raw && maxColumns > 0) {
-					if (segment.kind === "partial-line") {
-						const clipped = clipPartialLineForColumns(segment.content, maxColumns, isTail ? "last" : "first");
-						if (clipped.clipped) columnTruncated = maxColumns;
+				if (segment.kind === "partial-line") {
+					const columnLimit = options.raw ? 0 : maxColumns;
+					const sourceContext = isTail
+						? partialTailSourceContext(
+								sourceText,
+								allLines,
+								segment.origin.startLine - 1,
+								segment.content,
+								lineOffsetCache,
+							)
+						: undefined;
+					if (columnLimit > 0 || sourceContext !== undefined) {
+						const clipped = clipPartialLineForColumns(
+							segment.content,
+							columnLimit,
+							isTail ? "last" : "first",
+							sourceContext,
+						);
+						if (clipped.columnClipped) columnTruncated = maxColumns;
 						renderContent = clipped.text;
 						if (isTail || !partialDisplay) partialDisplay = { bytes: clipped.bytes, clipped: clipped.clipped };
-					} else {
-						const result = truncateTextWithSecretAwareness(segment.content, maxColumns);
-						if (result.wasTruncated) columnTruncated = maxColumns;
-						renderContent = result.text;
 					}
+				} else if (!options.raw && maxColumns > 0) {
+					const result = truncateTextWithSecretAwareness(segment.content, maxColumns);
+					if (result.wasTruncated) columnTruncated = maxColumns;
+					renderContent = result.text;
 				}
 				return formatTextWithMode(renderContent, segment.origin.startLine, numbers);
 			};
@@ -2527,6 +2614,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				const shownBytes = rendered.partialDisplay.bytes;
 				if (shownBytes < capped.partialLine.bytes) {
 					outputBytes -= capped.partialLine.bytes - shownBytes;
+					if (shownBytes === 0) outputLines = Math.max(0, outputLines - 1);
 				}
 				capped.partialLine = { ...capped.partialLine, bytes: shownBytes };
 			}

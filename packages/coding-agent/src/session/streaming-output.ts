@@ -178,6 +178,11 @@ function activePlainSecrets(): readonly string[] | undefined {
 	return secrets && secrets.length > 0 ? secrets : undefined;
 }
 
+/** Whether the active output-redaction scope has any configured plain secrets. */
+export function hasActivePlainSecrets(): boolean {
+	return activePlainSecrets()?.some(secret => secret.length > 0) ?? false;
+}
+
 export type MaskedArtifactContent =
 	| { status: "masked"; content: string; secretRedactionActive: boolean }
 	| { status: "failed"; diagnostic: string };
@@ -627,23 +632,114 @@ export function truncateLine(
 	return { text: `${line.slice(0, maxChars)}…`, wasTruncated: true };
 }
 
+/** Surrounding source coordinates for a single-line tail preview. */
+export interface TailSecretSourceContext {
+	/** Full source text containing the preview. */
+	sourceText: string;
+	/** Character offset of the preview's first character within `sourceText`. */
+	contentStart: number;
+}
+
+function isHighSurrogateCode(code: number): boolean {
+	return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogateCode(code: number): boolean {
+	return code >= 0xdc00 && code <= 0xdfff;
+}
+
+/** Advance a suffix start past the low half of a split surrogate pair. */
+function alignTailStartToUnicodeBoundary(line: string, start: number): number {
+	if (
+		start > 0 &&
+		start < line.length &&
+		isLowSurrogateCode(line.charCodeAt(start)) &&
+		isHighSurrogateCode(line.charCodeAt(start - 1))
+	) {
+		return start + 1;
+	}
+	return start;
+}
+
+function truncateSingleLineTailWithSecretContext(
+	line: string,
+	maxChars: number,
+	activeSecrets: readonly string[] | undefined,
+	sourceContext: TailSecretSourceContext,
+): { text: string; wasTruncated: boolean } {
+	let start = line.length > maxChars ? line.length - maxChars : 0;
+	const columnTruncated = start > 0;
+	if (start > 0) start = alignTailStartToUnicodeBoundary(line, start);
+	const usableSecrets = activeSecrets?.filter(secret => secret.length > 0) ?? [];
+	let secretTrimmed = false;
+	if (usableSecrets.length > 0 && start < line.length) {
+		const maxSecretChars = usableSecrets.reduce((max, secret) => Math.max(max, secret.length), 0);
+		const absEnd = sourceContext.contentStart + line.length;
+		let moved = true;
+		while (moved && start < line.length) {
+			moved = false;
+			const absStart = sourceContext.contentStart + start;
+			const windowStart = Math.max(0, absStart - maxSecretChars + 1);
+			const windowEnd = Math.min(sourceContext.sourceText.length, absEnd + maxSecretChars);
+			const region = sourceContext.sourceText.slice(windowStart, windowEnd);
+			for (const secret of usableSecrets) {
+				let found = region.indexOf(secret);
+				while (found !== -1) {
+					const occurrenceStart = windowStart + found;
+					const occurrenceEnd = occurrenceStart + secret.length;
+					if (occurrenceEnd > absStart && occurrenceStart < absEnd) {
+						const completeInPreview = occurrenceStart >= absStart && occurrenceEnd <= absEnd;
+						if (!completeInPreview) {
+							if (occurrenceEnd > absEnd) {
+								// A multiline secret continues past this preview; no suffix of the
+								// line can retain it without exposing a fragment.
+								return { text: "", wasTruncated: true };
+							}
+							const nextStart = alignTailStartToUnicodeBoundary(
+								line,
+								occurrenceEnd - sourceContext.contentStart,
+							);
+							if (nextStart > start) {
+								start = nextStart;
+								secretTrimmed = true;
+								moved = true;
+								break;
+							}
+						}
+					}
+					found = region.indexOf(secret, found + 1);
+				}
+				if (moved) break;
+			}
+		}
+	}
+	return { text: line.slice(start), wasTruncated: columnTruncated || secretTrimmed };
+}
+
 /**
  * Truncate each line to max characters without leaving a configured plain-secret
  * prefix in the retained text. Prior uncapped lines remain in scope because a
- * later line's cut can split a multiline secret.
+ * later line's cut can split a multiline secret. When `sourceContext` is given
+ * for a single-line tail preview, surrounding source text is searched so a
+ * multiline secret is matched before the crop drops its other component.
  */
 export function truncateTextTailWithSecretAwareness(
 	text: string,
 	maxChars: number = DEFAULT_MAX_COLUMN,
 	secrets?: readonly string[],
+	sourceContext?: TailSecretSourceContext,
 ): { text: string; wasTruncated: boolean } {
-	const lines = text.split(NL);
 	const activeSecrets = secrets ?? activePlainSecrets();
+	if (sourceContext && !text.includes(NL)) {
+		return truncateSingleLineTailWithSecretContext(text, maxChars, activeSecrets, sourceContext);
+	}
+	const lines = text.split(NL);
 	let wasTruncated = false;
 	const truncated = lines.map(line => {
 		if (line.length <= maxChars) return line;
 		wasTruncated = true;
 		let start = line.length - maxChars;
+		start = alignTailStartToUnicodeBoundary(line, start);
 		if (activeSecrets?.some(secret => secret.length > 0)) {
 			let moved = true;
 			while (moved && start < line.length) {
@@ -655,7 +751,7 @@ export function truncateTextTailWithSecretAwareness(
 					while (found !== -1 && found < start) {
 						const end = found + secret.length;
 						if (end > start) {
-							start = end;
+							start = alignTailStartToUnicodeBoundary(line, end);
 							moved = true;
 							break;
 						}
