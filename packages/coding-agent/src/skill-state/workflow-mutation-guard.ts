@@ -285,8 +285,8 @@ const PYTHON_NO_ARG_SHORT_FLAGS = "BbdEhiIOqsSuvVxP";
 const PYTHON_CLUSTER_CODE_OPTION_RE = new RegExp(`^(-[${PYTHON_NO_ARG_SHORT_FLAGS}]*c)([\\s\\S]*)$`);
 /** JavaScript evaluation exposes unscanned code. */
 const JAVASCRIPT_DYNAMIC_EXECUTION_IDENTIFIER_RE = /^(?:eval|Function)(?![\w$])/;
-const BASH_HEREDOC_OPAQUE_INTERPRETER_WRITE_RE = new RegExp(
-	`(?:^|[;&|\\n])\\s*(?:\\w+=[^\\s]+\\s+)*(?:sudo\\s+)?(?:python3?|node|ruby|perl)\\b[^;&|\\n]*(?:<<[-]?\\s*['"]?\\w+['"]?)[\\s\\S]*${BASH_INTERPRETER_WRITE_API}`,
+const BASH_HEREDOC_OPAQUE_OTHER_INTERPRETER_WRITE_RE = new RegExp(
+	`(?:^|[;&|\\n])\\s*(?:\\w+=[^\\s]+\\s+)*(?:sudo\\s+)?(?:node|ruby|perl)\\b[^;&|\\n]*(?:<<[-]?\\s*['"]?\\w+['"]?)[\\s\\S]*${BASH_INTERPRETER_WRITE_API}`,
 	"i",
 );
 const BASH_DD_OUTPUT_RE = new RegExp(
@@ -1750,12 +1750,20 @@ function isDeviceSinkPath(value: string): boolean {
 	return DEVICE_SINK_PATHS.has(cleanShellWord(value));
 }
 
+interface HeredocInterpreterBody {
+	segment: string;
+	body: string;
+	unterminated: boolean;
+}
+
 interface HeredocMaskResult {
 	masked: string;
 	/** An unquoted-delimiter heredoc body carried `$(…)`/backtick expansion — live code the scanner cannot model. */
 	opaqueExpansion: boolean;
 	/** The heredoc feeds a stdin applier (patch/ed/ex/sqlite3) whose body mutates files no scan can attribute. */
 	mutatingConsumer: boolean;
+	/** Non-data heredoc bodies with the opener command segment, for interpreter analysis. */
+	interpreterHeredocs: HeredocInterpreterBody[];
 }
 
 /** Quote/substitution state carried ACROSS physical lines so multiline constructs cannot fake heredoc openers. */
@@ -2046,7 +2054,8 @@ function firstCommandWord(segment: string): string {
  * qualifies for body masking; any stdin applier stage fails closed; anything
  * else (interpreters, awk, unknown binaries) keeps the body live.
  */
-function heredocConsumerKind(syntaxLine: string, at: number): "data" | "mutating" | "other" {
+/** Command-list segment start offset for the heredoc at `at` in a syntax line. */
+function heredocCommandStart(syntaxLine: string, at: number): number {
 	let start = 0;
 	for (let index = at - 1; index >= 0; index--) {
 		const character = syntaxLine[index] ?? "";
@@ -2055,6 +2064,19 @@ function heredocConsumerKind(syntaxLine: string, at: number): "data" | "mutating
 			break;
 		}
 	}
+	return start;
+}
+
+/**
+ * Classify the command consuming the heredoc at offset `at` of the comment-cut,
+ * quote-masked opener line — including every DOWNSTREAM pipe stage, because
+ * `cat <<'EOF' | bash` hands the body to the interpreter even though `cat` is
+ * inert. Only a pipeline whose every stage is an explicitly inert data consumer
+ * qualifies for body masking; any stdin applier stage fails closed; anything
+ * else (interpreters, awk, unknown binaries) keeps the body live.
+ */
+function heredocConsumerKind(syntaxLine: string, at: number): "data" | "mutating" | "other" {
+	const start = heredocCommandStart(syntaxLine, at);
 	// The heredoc's own simple command plus every downstream `|` stage until the
 	// command list ends (`;`, `&&`, `||`, `&`, backtick, or subshell close).
 	const segments: string[] = [syntaxLine.slice(start, at)];
@@ -2097,7 +2119,9 @@ function heredocConsumerKind(syntaxLine: string, at: number): "data" | "mutating
  * their bodies live so the scanner stays fail-closed rather than blind.
  */
 function maskHeredocBodies(command: string): HeredocMaskResult {
-	if (!command.includes("<<")) return { masked: command, opaqueExpansion: false, mutatingConsumer: false };
+	if (!command.includes("<<")) {
+		return { masked: command, opaqueExpansion: false, mutatingConsumer: false, interpreterHeredocs: [] };
+	}
 	const first = maskHeredocBodiesPass(command, false);
 	// Fail closed on live-syntax constructs that can install a shadow the syntax
 	// view cannot see: a function/alias definition of an allowlisted consumer
@@ -2124,6 +2148,7 @@ function maskHeredocBodiesPass(
 	let opaqueExpansion = false;
 	let mutatingConsumer = false;
 	let sawAnsiCEscape = false;
+	const interpreterHeredocs: HeredocInterpreterBody[] = [];
 	for (let index = 0; index < lines.length; index++) {
 		const line = lines[index] ?? "";
 		out.push(line);
@@ -2158,7 +2183,8 @@ function maskHeredocBodiesPass(
 			if (syntax.slice(at, at + 2) !== "<<") continue;
 			const delimiter = match[2] ?? match[3] ?? match[5] ?? "";
 			if (!delimiter) continue;
-			let kind = heredocConsumerKind(syntax, at);
+			const originalKind = heredocConsumerKind(syntax, at);
+			let kind = originalKind;
 			// A continued/continuation opener line hides part of the pipeline
 			// (`cat <<'EOF' \` / `| bash`); a shadowed consumer name is untrustworthy.
 			// Both downgrade masking eligibility, never block eligibility.
@@ -2175,11 +2201,25 @@ function maskHeredocBodiesPass(
 				}
 			}
 			if (end === -1) {
+				if (originalKind === "other") {
+					interpreterHeredocs.push({
+						segment: line.slice(heredocCommandStart(syntax, at), at),
+						body: lines.slice(index + 1).join("\n"),
+						unterminated: true,
+					});
+				}
 				return {
-					result: { masked: command, opaqueExpansion, mutatingConsumer },
+					result: { masked: command, opaqueExpansion, mutatingConsumer, interpreterHeredocs },
 					dequotedView: dequotedLines.join("\n"),
 					ansiCEscape: sawAnsiCEscape,
 				};
+			}
+			if (originalKind === "other") {
+				interpreterHeredocs.push({
+					segment: line.slice(heredocCommandStart(syntax, at), at),
+					body: lines.slice(index + 1, end).join("\n"),
+					unterminated: false,
+				});
 			}
 			const maskBody = kind === "data" || kind === "mutating";
 			for (let body = index + 1; body < end; body++) {
@@ -2195,7 +2235,7 @@ function maskHeredocBodiesPass(
 		}
 	}
 	return {
-		result: { masked: out.join("\n"), opaqueExpansion, mutatingConsumer },
+		result: { masked: out.join("\n"), opaqueExpansion, mutatingConsumer, interpreterHeredocs },
 		dequotedView: dequotedLines.join("\n"),
 		ansiCEscape: sawAnsiCEscape,
 	};
@@ -3203,14 +3243,14 @@ function collectInterpreterOneLinerWrites(
 						? "ruby"
 						: "perl";
 			if (/^(?:python|pypy)/.test(binary)) {
-				scanInterpreterWrites(script, "py", targets);
+				const scriptMutation = scanInterpreterWrites(script, "py", targets);
 				const startupSafe = pythonOutputExemptionStartupSafe(pythonStartupRisk, parts, codeOptionIndex);
 				if (
 					interpreterCodeContainsWriteApi(
 						script,
 						"py",
 						new RegExp(BASH_INTERPRETER_WRITE_API_EXCLUDING_OPEN, "i"),
-						startupSafe,
+						startupSafe && !scriptMutation,
 					)
 				) {
 					targets.explicitMutation = true;
@@ -3240,6 +3280,126 @@ function collectInterpreterOneLinerWrites(
 			continue;
 		}
 		for (const operand of positionals) addFileBackedInterpreter(targets, operand);
+	}
+}
+
+function collectPythonInterpreterHeredocs(
+	heredoc: HeredocMaskResult,
+	targets: ExtractedTargets,
+	depth: number,
+	perlStartupConfigured: boolean,
+	pythonStartupRisk: PythonStartupRisk,
+): void {
+	for (const record of heredoc.interpreterHeredocs) {
+		if (record.unterminated) {
+			targets.explicitMutation = true;
+			targets.unknown = true;
+			continue;
+		}
+		const rawWords = shellWords(record.segment);
+		let pythonIndex = -1;
+		let wrapper = false;
+		let skipNext = false;
+		for (let index = 0; index < rawWords.length; index++) {
+			if (skipNext) {
+				skipNext = false;
+				continue;
+			}
+			const cleaned = cleanShellWord(rawWords[index] ?? "");
+			if (/^\d*[<>]/.test(cleaned)) {
+				if (/^\d*[<>]+$/.test(cleaned)) skipNext = true;
+				continue;
+			}
+			if (/^\w+=/.test(cleaned)) continue;
+			const base = (cleaned.split("/").pop() ?? "").toLowerCase();
+			if (SHELL_COMMAND_WRAPPER_WORDS.has(base) || base === "env") {
+				wrapper = true;
+				continue;
+			}
+			if (wrapper && (cleaned === "--" || cleaned.startsWith("-"))) continue;
+			wrapper = false;
+			pythonIndex = index;
+			break;
+		}
+		if (pythonIndex < 0) continue;
+		const binary = (
+			cleanShellWord(rawWords[pythonIndex] ?? "")
+				.split("/")
+				.pop() ?? ""
+		).toLowerCase();
+		if (!/^(?:python|pypy)/.test(binary)) continue;
+		const words = rawWords.slice(pythonIndex + 1);
+		const parts: string[] = [];
+		let skipRedirectionTarget = false;
+		for (const rawWord of words) {
+			if (skipRedirectionTarget) {
+				skipRedirectionTarget = false;
+				continue;
+			}
+			if (/^\d*[<>]/.test(rawWord)) {
+				if (/^\d*[<>]+$/.test(rawWord)) skipRedirectionTarget = true;
+				continue;
+			}
+			parts.push(cleanShellWord(rawWord));
+		}
+		let unparseable = false;
+		let codeOption = false;
+		let endOfOptions = false;
+		const operands: string[] = [];
+		for (let index = 0; index < parts.length; index++) {
+			const part = parts[index] ?? "";
+			const flagWord = part.replace(/['"]/g, "");
+			if (!endOfOptions && flagWord === "--") {
+				endOfOptions = true;
+				continue;
+			}
+			if (endOfOptions || !flagWord.startsWith("-") || flagWord === "-") {
+				if (part === "-") continue;
+				operands.push(part);
+				continue;
+			}
+			if (flagWord.startsWith("--")) {
+				unparseable = true;
+				continue;
+			}
+			const cluster = flagWord.slice(1);
+			for (let offset = 0; offset < cluster.length; offset++) {
+				const character = cluster[offset];
+				if (character === "c" || character === "m") {
+					codeOption = true;
+					break;
+				}
+				if (character === "W" || character === "X") {
+					if (offset === cluster.length - 1) index += 1;
+					break;
+				}
+				if (!PYTHON_NO_ARG_SHORT_FLAGS.includes(character)) {
+					unparseable = true;
+					break;
+				}
+			}
+		}
+		if (unparseable || codeOption || operands.length > 0) {
+			if (new RegExp(BASH_INTERPRETER_WRITE_API, "i").test(record.body)) {
+				targets.explicitMutation = true;
+				targets.unknown = true;
+			}
+			continue;
+		}
+		const scriptMutation = scanInterpreterWrites(record.body, "py", targets);
+		collectPythonSystemWrites(record.body, targets, depth, perlStartupConfigured, pythonStartupRisk);
+		const startupSafe = pythonOutputExemptionStartupSafe(pythonStartupRisk, parts, parts.length - 1);
+		if (
+			interpreterCodeContainsWriteApi(
+				record.body,
+				"py",
+				new RegExp(BASH_INTERPRETER_WRITE_API_EXCLUDING_OPEN, "i"),
+				startupSafe && !scriptMutation,
+			)
+		) {
+			targets.explicitMutation = true;
+			targets.unknown = true;
+		}
 	}
 }
 
@@ -3628,6 +3788,114 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 			else streamAliases.add(name);
 		}
 	}
+	// Tuple-unpacked alias bindings (`s, x = sys, None`, `(out, x) =`
+	// `(sys.stdout, None)`) preserve the same provenance as a direct alias
+	// assignment; otherwise a later `s.stdout = ...` could rebind sys.stdout.
+	const splitTupleItems = (source: string): string[] | undefined => {
+		let value = source.trim();
+		if (!value) return undefined;
+		for (;;) {
+			if (value.length < 2 || (value[0] !== "(" && value[0] !== "[")) break;
+			const opener = value[0];
+			const closer = opener === "(" ? ")" : "]";
+			let depth = 0;
+			let close = -1;
+			for (let index = 0; index < value.length; index++) {
+				const character = value[index];
+				if (character === "(" || character === "[" || character === "{") depth += 1;
+				else if (character === ")" || character === "]" || character === "}") {
+					depth -= 1;
+					if (depth === 0) {
+						close = index;
+						break;
+					}
+					if (depth < 0) return undefined;
+				}
+			}
+			if (close !== value.length - 1 || value[0] !== opener || value[close] !== closer) return undefined;
+			value = value.slice(1, close).trim();
+		}
+		const items: string[] = [];
+		let depth = 0;
+		let start = 0;
+		for (let index = 0; index < value.length; index++) {
+			const character = value[index];
+			if (character === "(" || character === "[" || character === "{") depth += 1;
+			else if (character === ")" || character === "]" || character === "}") depth = Math.max(0, depth - 1);
+			else if (character === "," && depth === 0) {
+				items.push(value.slice(start, index).trim());
+				start = index + 1;
+			}
+		}
+		items.push(value.slice(start).trim());
+		if (items.length > 1 && items[items.length - 1] === "") items.pop();
+		return items.every(item => item.length > 0) ? items : undefined;
+	};
+	const tupleAliasSegments = code.split(/[;\n]/);
+	let tupleAliasChanged = true;
+	for (let pass = 0; pass < 4 && tupleAliasChanged; pass++) {
+		tupleAliasChanged = false;
+		for (const rawSegment of tupleAliasSegments) {
+			let segment = rawSegment.trim();
+			if (!segment) continue;
+			for (;;) {
+				const colon = segment.indexOf(":");
+				if (colon < 0) break;
+				const prefix = segment.slice(0, colon).trim();
+				if (!/^(?:if|elif|else|for|while|try|except|finally|with|def|class|match|case)\b/.test(prefix)) break;
+				segment = segment.slice(colon + 1).trim();
+			}
+			let depth = 0;
+			let assignmentIndex = -1;
+			let assignmentCount = 0;
+			for (let index = 0; index < segment.length; index++) {
+				const character = segment[index];
+				if (character === "(" || character === "[" || character === "{") depth += 1;
+				else if (character === ")" || character === "]" || character === "}") depth = Math.max(0, depth - 1);
+				else if (character === "=" && depth === 0) {
+					const previous = segment[index - 1] ?? "";
+					const next = segment[index + 1] ?? "";
+					if (next === "=" || "=!<>:+-*/%&|^@~".includes(previous)) continue;
+					assignmentIndex = index;
+					assignmentCount += 1;
+				}
+			}
+			if (assignmentIndex < 0 || assignmentCount !== 1) continue;
+			const lhs = segment.slice(0, assignmentIndex).trim();
+			if (
+				!lhs.includes(",") &&
+				!(lhs.startsWith("(") && lhs.endsWith(")")) &&
+				!(lhs.startsWith("[") && lhs.endsWith("]"))
+			)
+				continue;
+			const lhsItems = splitTupleItems(lhs);
+			const rhsItems = splitTupleItems(segment.slice(assignmentIndex + 1));
+			if (!lhsItems || !rhsItems || lhsItems.length !== rhsItems.length) continue;
+			for (let item = 0; item < lhsItems.length; item++) {
+				const target = /^([A-Za-z_]\w*)$/.exec(lhsItems[item] ?? "");
+				if (!target) continue;
+				const source = /^([A-Za-z_]\w*)(?:[ \t]*\.[ \t]*([A-Za-z_]\w*))?$/.exec(rhsItems[item] ?? "");
+				if (!source) continue;
+				const name = target[1]!;
+				const root = source[1]!;
+				const attribute = source[2];
+				const reference = !attribute
+					? sysAliases.has(root)
+						? "sys"
+						: streamAliases.has(root)
+							? "stream"
+							: undefined
+					: sysAliases.has(root) && (attribute === "stdout" || attribute === "stderr")
+						? "stream"
+						: undefined;
+				if (!reference) continue;
+				const aliases = reference === "sys" ? sysAliases : streamAliases;
+				if (aliases.has(name)) continue;
+				aliases.add(name);
+				tupleAliasChanged = true;
+			}
+		}
+	}
 
 	const escapeList = (names: Set<string>): string =>
 		[...names].map(name => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
@@ -3912,10 +4180,86 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 		}
 		return false;
 	};
+	const stripCompoundSuitePrefix = (source: string): string => {
+		let result = source.trim();
+		for (;;) {
+			let depth = 0;
+			let colon = -1;
+			for (let index = 0; index < result.length; index++) {
+				const character = result[index];
+				if (character === "(" || character === "[" || character === "{") depth += 1;
+				else if (character === ")" || character === "]" || character === "}") depth = Math.max(0, depth - 1);
+				else if (character === ":" && depth === 0) {
+					colon = index;
+					break;
+				}
+			}
+			if (colon < 0) return result;
+			const prefix = result.slice(0, colon).trim();
+			if (!/^(?:if|elif|else|for|while|try|except|finally|with|def|class|match|case)\b/.test(prefix)) return result;
+			result = result.slice(colon + 1).trim();
+		}
+	};
+	// Tuple-unpacked targets (`(sys.stdout,) = (...)`, `sys, x = ...`) bind the
+	// same names as a plain assignment. Parse the complete target list rather
+	// than only direct `<stream> =` assignments so the stdout exemption cannot
+	// be reached through a rebound `sys` or stream binding.
+	const targetRebindsStream = (target: { root: string; accesses: DeletedTargetAccess[] }): boolean => {
+		const { root, accesses } = target;
+		if (sysAliases.has(root)) {
+			const first = accesses[0];
+			if (!first) return true;
+			if (first.name === undefined) return true;
+			if (first.name === "stdout" || first.name === "stderr") return true;
+			if (first.kind === "attr" && first.name === "__dict__") {
+				const second = accesses[1];
+				if (!second) return true;
+				return second.name === undefined || second.name === "stdout" || second.name === "stderr";
+			}
+			return false;
+		}
+		return streamAliases.has(root) && accesses.length === 0;
+	};
+	const unpackedAssignmentCompromisesStream = (): boolean => {
+		for (let index = 0; index < code.length; index++) {
+			if (code[index] !== "=" || (delimiterDepthAt[index] ?? 0) !== 0) continue;
+			const previous = code[index - 1] ?? "";
+			const next = code[index + 1] ?? "";
+			if (next === "=" || "=!<>:+-*/%&|^@~".includes(previous)) continue;
+			let start = index - 1;
+			let depth = 0;
+			while (start >= 0) {
+				const character = code[start];
+				if (character === ")" || character === "]" || character === "}") {
+					depth += 1;
+					start -= 1;
+					continue;
+				}
+				if (character === "(" || character === "[" || character === "{") {
+					if (depth === 0) break;
+					depth -= 1;
+					start -= 1;
+					continue;
+				}
+				if (depth === 0) {
+					if (character === ";" || character === "\n") break;
+					if (character === "=" && !"=!<>:+-*/%&|^@~".includes(code[start - 1] ?? "")) break;
+				}
+				start -= 1;
+			}
+			const lhs = stripCompoundSuitePrefix(code.slice(start + 1, index));
+			if (!lhs) continue;
+			for (const target of deletionTargets(lhs)) {
+				if (targetRebindsStream(target)) return true;
+			}
+		}
+		return false;
+	};
 	if (
 		sysStreamMutation.test(code) ||
 		(streamObjectMutation?.test(code) ?? false) ||
 		sysIsRebound() ||
+		unpackedAssignmentCompromisesStream() ||
 		delattrCompromisesStream(script) ||
 		parenthesizedReceiverMutated()
 	) {
@@ -5002,7 +5346,7 @@ function mergePythonStartupRisk(left: PythonStartupRisk, right: PythonStartupRis
 
 function pythonStartupRiskFromEnv(record: Record<string, unknown> | null | undefined): PythonStartupRisk {
 	if (!record) return "none";
-	for (const name of ["PYTHONHOME", "PYTHONSTARTUP", "PYTHONINSPECT"]) {
+	for (const name of ["PYTHONHOME", "PYTHONSTARTUP", "PYTHONINSPECT", "PYTHON_PRESITE"]) {
 		if (record[name] !== undefined) return "env";
 	}
 	for (const name of ["PYTHONPATH", "PYTHONUSERBASE"]) {
@@ -5012,12 +5356,45 @@ function pythonStartupRiskFromEnv(record: Record<string, unknown> | null | undef
 }
 
 function pythonStartupRiskFromAssignment(dequotedView: string): PythonStartupRisk {
-	if (hasStartupAssignment(dequotedView, "PYTHONHOME|PYTHONSTARTUP|PYTHONINSPECT")) return "env";
+	if (hasStartupAssignment(dequotedView, "PYTHONHOME|PYTHONSTARTUP|PYTHONINSPECT|PYTHON_PRESITE")) return "env";
 	if (hasStartupAssignment(dequotedView, "PYTHONPATH|PYTHONUSERBASE")) return "site";
 	return "none";
 }
 
+/** Explicit `-X presite=...` hooks cannot be suppressed by `-S`, `-E`, or `-I`. */
+function pythonExplicitPresiteHook(parts: string[], codeIndex: number): boolean {
+	const limit = Math.min(codeIndex, parts.length - 1);
+	for (let index = 0; index <= limit; index++) {
+		const part = (parts[index] ?? "").replace(/['"]/g, "");
+		if (part === "--") break;
+		if (!part.startsWith("-") || part === "-" || part.startsWith("--")) continue;
+		const cluster = part.slice(1);
+		for (let offset = 0; offset < cluster.length; offset++) {
+			const character = cluster[offset];
+			if (character === "c" || character === "m" || character === "W") break;
+			if (character === "X") {
+				const attached = cluster.slice(offset + 1);
+				const next = (parts[index + 1] ?? "").replace(/['"]/g, "");
+				const value = attached.length > 0 ? attached : next;
+				const normalized = value.toLowerCase();
+				if (
+					normalized === "" ||
+					normalized.startsWith("presite") ||
+					normalized.includes("$") ||
+					normalized.includes("`") ||
+					normalized.includes("\\")
+				)
+					return true;
+				break;
+			}
+			if (!PYTHON_NO_ARG_SHORT_FLAGS.includes(character)) break;
+		}
+	}
+	return false;
+}
+
 function pythonOutputExemptionStartupSafe(risk: PythonStartupRisk, parts: string[], codeIndex: number): boolean {
+	if (pythonExplicitPresiteHook(parts, codeIndex)) return false;
 	if (risk === "none") return true;
 	let noSite = false;
 	let ignoreEnv = false;
@@ -5851,7 +6228,8 @@ function extractBashTargets(
 		targets.explicitMutation = true;
 		targets.unknown = true;
 	}
-	if (BASH_HEREDOC_OPAQUE_INTERPRETER_WRITE_RE.test(heredoc.masked)) {
+	collectPythonInterpreterHeredocs(heredoc, targets, depth, perlStartupConfigured, pythonStartupRisk);
+	if (BASH_HEREDOC_OPAQUE_OTHER_INTERPRETER_WRITE_RE.test(heredoc.masked)) {
 		targets.explicitMutation = true;
 		targets.unknown = true;
 	}
@@ -6114,10 +6492,12 @@ function modeWrites(raw: string | undefined): boolean | null {
 }
 
 const PY_OS_MUTATORS = new Set(
-	"remove unlink rename replace rmtree move copy copy2 copyfile symlink link mkdir makedirs rmdir truncate open".split(
+	"remove unlink rename replace rmtree move copy copy2 copyfile symlink link mkdir makedirs rmdir truncate open fdopen dup2 dup3".split(
 		" ",
 	),
 );
+/** Descriptor-level mutators whose numeric arguments are never filesystem targets. */
+const PY_OS_UNKNOWN_MUTATORS = new Set("fdopen dup2 dup3".split(" "));
 /** Copy and rename write the destination, not only the source. */
 const TWO_ARG_MUTATORS = new Set(
 	"rename replace move copy copy2 copyfile symlink link renameSync copyFileSync".split(" "),
@@ -6279,7 +6659,20 @@ function pathlibOpenModeWrites(code: string, methodAt: number): boolean | null {
 	return unknownMode ? null : modeWrites(mode);
 }
 
-type PythonFileImportModule = "os" | "shutil" | "pathlib" | "zipfile" | "io" | "logging";
+type PythonFileImportModule =
+	| "os"
+	| "shutil"
+	| "pathlib"
+	| "zipfile"
+	| "io"
+	| "logging"
+	| "codecs"
+	| "gzip"
+	| "bz2"
+	| "lzma"
+	| "tarfile";
+
+const PYTHON_FILE_OPEN_MODULES = new Set<PythonFileImportModule>(["io", "codecs", "gzip", "bz2", "lzma", "tarfile"]);
 
 interface PythonFileAliasReference {
 	module: PythonFileImportModule;
@@ -6317,14 +6710,21 @@ function collectPythonFileImportAliases(code: string): PythonFileImportAliases {
 	const modules = new Map<string, PythonFileImportModule>();
 	const star = new Set<PythonFileImportModule>();
 	const known = (value: string): PythonFileImportModule | undefined => {
-		// CPython exposes the POSIX filesystem primitives through both `os` and `posix`.
-		const normalized = value === "posix" ? "os" : value === "logging.handlers" ? "logging" : value;
+		// CPython exposes both io and its C implementation `_io`; POSIX filesystem
+		// primitives likewise live under `posix` as well as `os`.
+		const normalized =
+			value === "posix" ? "os" : value === "_io" ? "io" : value === "logging.handlers" ? "logging" : value;
 		return normalized === "os" ||
 			normalized === "shutil" ||
 			normalized === "pathlib" ||
 			normalized === "zipfile" ||
 			normalized === "io" ||
-			normalized === "logging"
+			normalized === "logging" ||
+			normalized === "codecs" ||
+			normalized === "gzip" ||
+			normalized === "bz2" ||
+			normalized === "lzma" ||
+			normalized === "tarfile"
 			? normalized
 			: undefined;
 	};
@@ -6345,7 +6745,7 @@ function collectPythonFileImportAliases(code: string): PythonFileImportAliases {
 		}
 	}
 	for (const statement of sanitized.matchAll(
-		/(?:^|[;\n:])\s*from\s+(os|posix|shutil|pathlib|zipfile|io|logging(?:\.handlers)?)\s+import\s+(?:\(([^)]*)\)|([^\n;]+))/g,
+		/(?:^|[;\n:])\s*from\s+(os|posix|shutil|pathlib|zipfile|_?io|logging(?:\.handlers)?|codecs|gzip|bz2|lzma|tarfile)\s+import\s+(?:\(([^)]*)\)|([^\n;]+))/g,
 	)) {
 		const module = known(statement[1] ?? "") as PythonFileImportModule;
 		for (const rawItem of (statement[2] ?? statement[3] ?? "").split(",")) {
@@ -6379,9 +6779,22 @@ function collectPythonFileImportAliases(code: string): PythonFileImportAliases {
 					references.push({ module: "zipfile", name: "ZipFile" });
 				} else if (
 					sourceAttr === "open" &&
-					(sourceRoot === "io" || modules.get(sourceRoot) === "io" || star.has("io"))
+					(sourceRoot === "io" ||
+						sourceRoot === "_io" ||
+						modules.get(sourceRoot) === "io" ||
+						(sourceRoot !== "io" &&
+							PYTHON_FILE_OPEN_MODULES.has(modules.get(sourceRoot) ?? (sourceRoot as PythonFileImportModule))) ||
+						star.has("io"))
 				) {
-					references.push({ module: "io", name: "open" });
+					const module =
+						(sourceRoot === "io" || sourceRoot === "_io" ? "io" : modules.get(sourceRoot)) ??
+						(sourceRoot as PythonFileImportModule);
+					references.push({ module, name: "open" });
+				} else if (
+					sourceAttr === "FileIO" &&
+					(sourceRoot === "io" || sourceRoot === "_io" || modules.get(sourceRoot) === "io" || star.has("io"))
+				) {
+					references.push({ module: "io", name: "FileIO" });
 				} else if (
 					PYTHON_FILE_STREAM_HANDLERS.has(sourceAttr) &&
 					(sourceRoot === "logging" || modules.get(sourceRoot) === "logging" || star.has("logging"))
@@ -6390,8 +6803,8 @@ function collectPythonFileImportAliases(code: string): PythonFileImportAliases {
 				}
 			} else if (sourceRoot === "ZipFile") {
 				references.push({ module: "zipfile", name: "ZipFile" });
-			} else if (sourceRoot === "open") {
-				references.push({ module: "io", name: "open" });
+			} else if (sourceRoot === "open" || sourceRoot === "FileIO") {
+				references.push({ module: "io", name: sourceRoot });
 			} else {
 				references.push(...(direct.get(sourceRoot) ?? []));
 			}
@@ -6404,7 +6817,7 @@ function collectPythonFileImportAliases(code: string): PythonFileImportAliases {
 }
 
 /** Calls inside strings or comments are skipped. A non-literal write path fails closed. */
-function scanInterpreterWrites(inputCode: string, language: "py" | "js", targets: ExtractedTargets): void {
+function scanInterpreterWritesInto(inputCode: string, language: "py" | "js", targets: ExtractedTargets): void {
 	const code = language === "py" ? collapsePythonReferenceParens(inputCode) : inputCode;
 	if (language === "py") {
 		const provenance = pythonOutputStreamProvenance(code);
@@ -6496,9 +6909,19 @@ function scanInterpreterWrites(inputCode: string, language: "py" | "js", targets
 		const openCall =
 			language === "py"
 				? (name === "open" && dotted === "") ||
-					directReferences.some(ref => ref.module === "io" && ref.name === "open") ||
-					(dotted === "open" &&
-						(name === "io" || importedModule === "io" || (pythonAliases?.star.has("io") ?? false)))
+					(name === "FileIO" && dotted === "") ||
+					directReferences.some(
+						ref =>
+							(ref.module === "io" && (ref.name === "open" || ref.name === "FileIO")) ||
+							(PYTHON_FILE_OPEN_MODULES.has(ref.module) && ref.name === "open"),
+					) ||
+					((dotted === "open" || dotted === "FileIO") &&
+						(name === "io" ||
+							name === "_io" ||
+							(importedModule !== undefined &&
+								(PYTHON_FILE_OPEN_MODULES.has(importedModule) || importedModule === "io")) ||
+							(dotted === "open" && PYTHON_FILE_OPEN_MODULES.has(name as PythonFileImportModule)) ||
+							[...PYTHON_FILE_OPEN_MODULES].some(module => pythonAliases?.star.has(module))))
 				: name === "openSync";
 		const pathCtor =
 			(dotted === "" &&
@@ -6534,9 +6957,23 @@ function scanInterpreterWrites(inputCode: string, language: "py" | "js", targets
 			) ||
 				(directReferences.length === 0 && moduleName !== undefined && PY_OS_MUTATORS.has(dotted)) ||
 				starMutator);
+		const osMutatorName =
+			language === "py" && osCall
+				? dotted !== ""
+					? dotted
+					: (directReferences.find(
+							ref => (ref.module === "os" || ref.module === "shutil") && PY_OS_MUTATORS.has(ref.name),
+						)?.name ?? (starMutator ? name : undefined))
+				: undefined;
 		const jsCall =
 			language === "js" && ((JS_FS_MUTATORS.has(name) && dotted === "") || (name === "Bun" && dotted === "write"));
 		if (!paren || (!helper && !openCall && !pathCtor && !zipFileCtor && !fileHandlerCtor && !osCall && !jsCall)) {
+			index += name.length;
+			continue;
+		}
+		if (language === "py" && osCall && osMutatorName !== undefined && PY_OS_UNKNOWN_MUTATORS.has(osMutatorName)) {
+			targets.explicitMutation = true;
+			targets.unknown = true;
 			index += name.length;
 			continue;
 		}
@@ -6611,6 +7048,13 @@ function scanInterpreterWrites(inputCode: string, language: "py" | "js", targets
 		}
 		index = Math.max(end, index + 1);
 	}
+}
+
+function scanInterpreterWrites(inputCode: string, language: "py" | "js", targets: ExtractedTargets): boolean {
+	const local: ExtractedTargets = { paths: [], unknown: false };
+	scanInterpreterWritesInto(inputCode, language, local);
+	mergeExtractedTargets(targets, local);
+	return local.explicitMutation === true || local.unknown === true;
 }
 
 function extractCodeToolTargets(toolName: string, args: unknown): ExtractedTargets {

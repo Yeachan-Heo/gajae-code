@@ -5288,4 +5288,139 @@ print(config)'`,
 			});
 		}
 	});
+
+	it("blocks Python stdout writes redirected through io.FileIO and os.dup2", async () => {
+		const cwd = await makeTempRoot();
+		const statePath = path.join(cwd, ".gjc", "state", "skill-active-state.json");
+		await fs.mkdir(path.dirname(statePath), { recursive: true });
+		const persisted = '{"active":"deep-interview"}\n';
+		await Bun.write(statePath, persisted);
+		const target = ".gjc/state/skill-active-state.json";
+		const exact = `python3 -c 'import io, os, sys; f = io.FileIO(".gjc/state/skill-active-state.json", "w"); os.dup2(f.fileno(), 1); sys.stdout.write("{}")'`;
+		for (const command of [
+			exact,
+			`python3 -c 'import io, sys; io.FileIO(${JSON.stringify(target)}, "w"); sys.stdout.write("{}")'`,
+			`python3 -c 'from io import FileIO; import sys; FileIO(${JSON.stringify(target)}, "w"); sys.stdout.write("{}")'`,
+			`python3 -c 'import _io, sys; _io.FileIO(${JSON.stringify(target)}, "w"); sys.stdout.write("{}")'`,
+			`python3 -c 'import os, sys; os.dup2(1, 2); sys.stdout.write("{}")'`,
+			`python3 -c 'from os import dup3; import sys; dup3(1, 2); sys.stdout.write("{}")'`,
+			`python3 -c 'import os as o, sys; o.dup2(1, 2); sys.stdout.write("{}")'`,
+			`python3 -c 'import os, sys; os.fdopen(1, "w"); sys.stdout.write("{}")'`,
+			`python3 -c 'import gzip, sys; gzip.open(${JSON.stringify(target)}, "w"); sys.stdout.write("{}")'`,
+			`python3 -c 'import codecs, sys; codecs.open(${JSON.stringify(target)}, "w"); sys.stdout.write("{}")'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+		}
+		const toolDecision = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("python"),
+			args: {
+				code: 'import io, os, sys; f = io.FileIO(".gjc/state/skill-active-state.json", "w"); os.dup2(f.fileno(), 1); sys.stdout.write("{}")',
+			},
+		});
+		expect(toolDecision.blocked).toBe(true);
+		expect(await Bun.file(statePath).text()).toBe(persisted);
+	});
+
+	it("fails closed on tuple-unpacked Python sys and stdout rebinding", async () => {
+		const cwd = await makeTempRoot();
+		const code = [
+			"import sys, tempfile",
+			'handle = tempfile.NamedTemporaryFile(mode="w", delete=False)',
+			"(sys.stdout,) = (handle,)",
+			'sys.stdout.write("{}")',
+		].join("\n");
+		for (const command of [
+			`python3 -c '${code}'`,
+			`python3 -c 'import sys, tempfile; sys.stdout, = (tempfile.NamedTemporaryFile(mode="w"),); sys.stdout.write("{}")'`,
+			`python3 -c 'import sys, tempfile; (sys.stdout, other) = (tempfile.NamedTemporaryFile(mode="w"), 1); sys.stdout.write("{}")'`,
+			`python3 -c 'import sys, tempfile; (sys, handle) = (tempfile.NamedTemporaryFile(mode="w"), None); sys.stdout.write("{}")'`,
+			`python3 -c 'import sys, tempfile; (s, x) = (sys, None); (s.stdout,) = (tempfile.NamedTemporaryFile(mode="w"),); sys.stdout.write("{}")'`,
+			`python3 -c 'import sys, tempfile; s, x = sys.stdout, None; s, x = (tempfile.NamedTemporaryFile(mode="w"), None); sys.stdout.write("{}")'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+		}
+		const toolDecision = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("python"),
+			args: { code },
+		});
+		expect(toolDecision.blocked).toBe(true);
+	});
+
+	it("keeps Python stdout writes fail-closed for PYTHON_PRESITE and explicit -X presite hooks", async () => {
+		const cwd = await makeTempRoot();
+		const hookDir = path.join(cwd, "python-hooks");
+		await fs.mkdir(hookDir, { recursive: true });
+		await Bun.write(path.join(hookDir, "presite_hook.py"), "import sys\n");
+		const hook = JSON.stringify(hookDir);
+		const body = `python3 -c 'import sys; sys.stdout.write("x")'`;
+		for (const command of [
+			`PYTHON_PRESITE=${hook} ${body}`,
+			`PYTHON_PRESITE=${hook} python3 -Bc 'import sys; sys.stdout.write("x")'`,
+			`env PYTHON_PRESITE=${hook} ${body}`,
+			`export PYTHON_PRESITE=${hook}; ${body}`,
+			`PYTHON_PRESITE=${hook} python3 -S -c 'import sys; sys.stdout.write("x")'`,
+			`PYTHON_PRESITE=${hook} python3 -Sc 'import sys; sys.stdout.write("x")'`,
+			`python3 -X presite=${hook}/presite_hook.py -c 'import sys; sys.stdout.write("x")'`,
+			`python3 -Xpresite=${hook}/presite_hook.py -c 'import sys; sys.stdout.write("x")'`,
+			`python3 -Xpres'ite'=${hook}/presite_hook.py -c 'import sys; sys.stdout.write("x")'`,
+			`python3 -S -X presite=${hook}/presite_hook.py -c 'import sys; sys.stdout.write("x")'`,
+			`python3 -E -X presite=${hook}/presite_hook.py -c 'import sys; sys.stdout.write("x")'`,
+			`python3 -I -S -Xpresite=${hook}/presite_hook.py -c 'import sys; sys.stdout.write("x")'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+			expect(decision.reason).toBe("unknown-target");
+		}
+		const envDecision = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("bash"),
+			args: {
+				command: `python3 -S -c 'import sys; sys.stdout.write("x")'`,
+				env: { PYTHON_PRESITE: hookDir },
+			},
+		});
+		expect(envDecision.blocked).toBe(true);
+		for (const command of [
+			`PYTHON_PRESITE=${hook} python3 -E -c 'import sys; sys.stdout.write("x")'`,
+			`PYTHON_PRESITE=${hook} python3 -I -c 'import sys; sys.stdout.write("x")'`,
+			`env PYTHON_PRESITE=${hook} python3 -E -c 'import sys; sys.stdout.write("x")'`,
+			`python3 -X dev -c 'import sys; sys.stdout.write("x")'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+	});
+
+	it("allows read-only Python stdout heredocs while keeping redirects and mutations blocked", async () => {
+		const cwd = await makeTempRoot();
+		await writeActiveSkill(cwd, "deep-interview", "interviewing");
+		for (const command of [
+			`python3 <<'PY'\nimport sys\nsys.stdout.write("ok")\nPY`,
+			`python3 - <<'PY'\nimport sys; sys.stdout.write("ok")\nPY`,
+			`python3 -S <<'PY'\nimport sys; sys.stdout.write("ok")\nPY`,
+			`python3 -X dev <<'PY'\nimport sys; sys.stdout.write("ok")\nPY`,
+			`env FOO=bar python3 <<'PY'\nimport sys; sys.stdout.write("ok")\nPY`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+		for (const command of [
+			`python3 <<'PY' > src/product.ts\nimport sys; sys.stdout.write("ok")\nPY`,
+			`python3 -X presite=hook.py <<'PY'\nimport sys; sys.stdout.write("ok")\nPY`,
+			`PYTHON_PRESITE=hook.py python3 -S <<'PY'\nimport sys; sys.stdout.write("ok")\nPY`,
+			`env PYTHON_PRESITE=hook.py python3 -S <<'PY'\nimport sys; sys.stdout.write("ok")\nPY`,
+			`python3 <<'PY'\nimport io, os, sys\nf = io.FileIO(".gjc/state/skill-active-state.json", "w")\nos.dup2(f.fileno(), 1)\nsys.stdout.write("{}")\nPY`,
+			`python3 <<'PY'\nopen("src/product.ts", "w").write("x")\nPY`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+		}
+	});
 });
