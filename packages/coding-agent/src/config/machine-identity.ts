@@ -557,12 +557,18 @@ export function hostEvidenceEnvelopeForExistingSecret(
  * payload without minting or persisting key material. Used by recovery to
  * recognize unindexed legacy receipts for one workspace/session identity.
  */
-export async function readExistingHostEvidenceSecret(deps: MachineIdentityDeps = {}): Promise<string | undefined> {
+export async function readExistingHostEvidenceSecrets(deps: MachineIdentityDeps = {}): Promise<string[]> {
+	const secrets = new Set<string>();
 	try {
-		return await readExistingInstallationSecret(deps);
+		const installationSecret = await readExistingInstallationSecret(deps);
+		if (installationSecret !== undefined && /^[0-9a-f]{64}$/.test(installationSecret)) {
+			secrets.add(installationSecret);
+		}
 	} catch {
-		return undefined;
+		// A missing or unreadable current secret leaves only existing continuity secrets.
 	}
+	for (const secret of await readHostEvidenceContinuitySecrets(deps)) secrets.add(secret);
+	return [...secrets];
 }
 
 /**

@@ -6656,4 +6656,107 @@ describe("human-authoritative Ultragoal stop", () => {
 			cwd.removeSync();
 		}
 	});
+
+	test("base-format stop receipts survive a default config-root move without workspace markers", async () => {
+		const previousConfigDir = process.env.GJC_CONFIG_DIR;
+		const previousAgentDir = process.env.GJC_CODING_AGENT_DIR;
+		const previousPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const cwd = TempDir.createSync("@gjc-legacy-moved-cwd-");
+		try {
+			await withTempHome(async () => {
+				delete process.env.GJC_CONFIG_DIR;
+				delete process.env.GJC_CODING_AGENT_DIR;
+				delete process.env.PI_CODING_AGENT_DIR;
+				resetAgentDirFromEnvironment();
+				const root = cwd.path();
+				const sessionId = "legacy-moved-session";
+				const stopGeneration = "legacy-moved-stop";
+				const humanMarker = await createHumanCancellationMarker(root, sessionId, undefined, stopGeneration);
+				await fs.mkdir(path.dirname(humanCancellationPath(root, sessionId)), { recursive: true });
+				await Bun.write(humanCancellationPath(root, sessionId), `${JSON.stringify(humanMarker)}\n`);
+				const stoppedHistory = await createStoppedHistoryMarker(root, sessionId, "stopped", [stopGeneration]);
+				await Bun.write(stoppedHistoryFencePath(root, sessionId), `${JSON.stringify(stoppedHistory)}\n`);
+				await Bun.write(
+					path.join(sessionUltragoalDir(root, sessionId), "ledger.jsonl"),
+					`${JSON.stringify({ event: "human_cancelled", stopGeneration })}\n`,
+				);
+				const oldRecoveryDir = path.join(getAgentDir(), "ultragoal-stop-recovery");
+				for (const entry of await fs.readdir(oldRecoveryDir)) {
+					if (!entry.endsWith(".json")) continue;
+					const file = path.join(oldRecoveryDir, entry);
+					const raw = JSON.parse(await Bun.file(file).text()) as Record<string, unknown>;
+					await Bun.write(
+						file,
+						`${JSON.stringify({ version: 1, digest: raw.digest, domain: raw.domain, hmac: raw.hmac })}\n`,
+					);
+				}
+				process.env.GJC_CONFIG_DIR = ".gjc-other";
+				resetAgentDirFromEnvironment();
+				await signHostEvidence("test-config-root", "probe");
+				await fs.rm(humanCancellationPath(root, sessionId), { force: true });
+				await fs.rm(stoppedHistoryFencePath(root, sessionId), { force: true });
+				expect(await isUltragoalRunHeld(root, sessionId)).toBe(true);
+				expect(await readStoppedHistoryState(root, sessionId)).toBe("stopped");
+			});
+		} finally {
+			if (previousConfigDir === undefined) delete process.env.GJC_CONFIG_DIR;
+			else process.env.GJC_CONFIG_DIR = previousConfigDir;
+			if (previousAgentDir === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+			else process.env.GJC_CODING_AGENT_DIR = previousAgentDir;
+			if (previousPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previousPiAgentDir;
+			resetAgentDirFromEnvironment();
+			cwd.removeSync();
+		}
+	});
+
+	test("a base-format stop receipt with a forged HMAC is rejected after a config-root move", async () => {
+		const previousConfigDir = process.env.GJC_CONFIG_DIR;
+		const previousAgentDir = process.env.GJC_CODING_AGENT_DIR;
+		const previousPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const cwd = TempDir.createSync("@gjc-legacy-forged-cwd-");
+		try {
+			await withTempHome(async () => {
+				delete process.env.GJC_CONFIG_DIR;
+				delete process.env.GJC_CODING_AGENT_DIR;
+				delete process.env.PI_CODING_AGENT_DIR;
+				resetAgentDirFromEnvironment();
+				const root = cwd.path();
+				const sessionId = "legacy-forged-session";
+				const stopGeneration = "legacy-forged-stop";
+				const humanMarker = await createHumanCancellationMarker(root, sessionId, undefined, stopGeneration);
+				await fs.mkdir(path.dirname(humanCancellationPath(root, sessionId)), { recursive: true });
+				await Bun.write(humanCancellationPath(root, sessionId), `${JSON.stringify(humanMarker)}\n`);
+				await Bun.write(
+					path.join(sessionUltragoalDir(root, sessionId), "ledger.jsonl"),
+					`${JSON.stringify({ event: "human_cancelled", stopGeneration })}\n`,
+				);
+				const oldRecoveryDir = path.join(getAgentDir(), "ultragoal-stop-recovery");
+				for (const entry of await fs.readdir(oldRecoveryDir)) {
+					if (!entry.endsWith(".json")) continue;
+					const file = path.join(oldRecoveryDir, entry);
+					const raw = JSON.parse(await Bun.file(file).text()) as Record<string, unknown>;
+					if (raw.domain !== "ultragoal-human-cancellation") continue;
+					await Bun.write(
+						file,
+						`${JSON.stringify({ version: 1, digest: raw.digest, domain: raw.domain, hmac: "f".repeat(64) })}\n`,
+					);
+				}
+				process.env.GJC_CONFIG_DIR = ".gjc-other";
+				resetAgentDirFromEnvironment();
+				await signHostEvidence("test-config-root", "probe");
+				await fs.rm(humanCancellationPath(root, sessionId), { force: true });
+				expect(await isUltragoalRunHeld(root, sessionId)).toBe(false);
+			});
+		} finally {
+			if (previousConfigDir === undefined) delete process.env.GJC_CONFIG_DIR;
+			else process.env.GJC_CONFIG_DIR = previousConfigDir;
+			if (previousAgentDir === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+			else process.env.GJC_CODING_AGENT_DIR = previousAgentDir;
+			if (previousPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previousPiAgentDir;
+			resetAgentDirFromEnvironment();
+			cwd.removeSync();
+		}
+	});
 });

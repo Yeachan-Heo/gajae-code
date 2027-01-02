@@ -2,10 +2,18 @@ import * as crypto from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getAgentDir, getAgentProfileAuthority, getTrustedHomeDir, resolveEquivalentPath } from "@gajae-code/utils";
 import {
+	CONFIG_DIR_NAME,
+	getAgentDir,
+	getAgentProfileAuthority,
+	getEscapingLegacyAgentDir,
+	getTrustedHomeDir,
+	resolveEquivalentPath,
+} from "@gajae-code/utils";
+import {
+	type HostEvidenceEnvelope,
 	hostEvidenceEnvelopeForExistingSecret,
-	readExistingHostEvidenceSecret,
+	readExistingHostEvidenceSecrets,
 	signHostEvidenceEnvelope,
 	verifyHostEvidenceStatus,
 } from "../config/machine-identity";
@@ -82,6 +90,27 @@ function stopRecoveryDirectories(): string[] {
 		} catch {
 			// A missing trustworthy home leaves only the agent-directory recovery location.
 		}
+	}
+	return [...new Set(directories)];
+}
+
+/**
+ * Recovery directories that older config roots wrote to and that remain trusted
+ * after a config-root move: the default agent directory, the escaping legacy
+ * agent directory, and the fixed home-level continuity copy.
+ */
+function legacyStopRecoveryDirectories(): string[] {
+	const directories = stopRecoveryDirectories();
+	try {
+		const home = getTrustedHomeDir();
+		directories.push(path.join(home, STOP_RECOVERY_HOME_DIRECTORY));
+		directories.push(path.join(home, CONFIG_DIR_NAME, "agent", STOP_RECOVERY_DIRECTORY));
+	} catch {
+		// A missing trustworthy home leaves only the active recovery location.
+	}
+	const escapingLegacyAgentDir = getEscapingLegacyAgentDir();
+	if (escapingLegacyAgentDir !== undefined) {
+		directories.push(path.join(escapingLegacyAgentDir, STOP_RECOVERY_DIRECTORY));
 	}
 	return [...new Set(directories)];
 }
@@ -968,13 +997,13 @@ async function readLegacyStopRecoveryReceipt(
 }
 
 interface LegacyStopLookupContext {
-	installationSecret: string;
+	secrets: string[];
 	directories: Array<{ directory: string; usableKey?: string }>;
 }
 
 async function prepareLegacyStopLookupContext(): Promise<LegacyStopLookupContext | undefined> {
 	const existingDirectories: string[] = [];
-	for (const directory of stopRecoveryDirectories()) {
+	for (const directory of legacyStopRecoveryDirectories()) {
 		try {
 			const stat = fsSync.lstatSync(directory);
 			if (!stat.isDirectory() || stat.isSymbolicLink()) continue;
@@ -985,8 +1014,8 @@ async function prepareLegacyStopLookupContext(): Promise<LegacyStopLookupContext
 		} catch {}
 	}
 	if (existingDirectories.length === 0) return undefined;
-	const installationSecret = await readExistingHostEvidenceSecret();
-	if (!installationSecret) return undefined;
+	const secrets = await readExistingHostEvidenceSecrets();
+	if (secrets.length === 0) return undefined;
 	const directories: Array<{ directory: string; usableKey?: string }> = [];
 	for (const directory of existingDirectories) {
 		const keyText = (await readRegularUtf8File(path.join(directory, STOP_RECOVERY_KEY_FILENAME)))?.trim();
@@ -995,7 +1024,7 @@ async function prepareLegacyStopLookupContext(): Promise<LegacyStopLookupContext
 			...(keyText && STOP_RECOVERY_KEY_PATTERN.test(keyText) ? { usableKey: keyText } : {}),
 		});
 	}
-	return { installationSecret, directories };
+	return { secrets, directories };
 }
 
 async function readLegacyStopRecoveredReceiptPayloads(
@@ -1052,38 +1081,8 @@ async function readLegacyStopRecoveredReceiptPayloads(
 		return [];
 	}
 	const results: HostRecoveredReceiptPayload[] = [];
-	const { installationSecret, directories } = lookup;
+	const { secrets, directories } = lookup;
 	for (const payload of payloads) {
-		const envelope = hostEvidenceEnvelopeForExistingSecret(installationSecret, domain, payload);
-		if (!envelope) continue;
-		const digest = stopRecoveryDigest(domain, payload, envelope.hostAuth, envelope.hostAuthKeyId);
-		let matched: LegacyStopRecoveryReceipt | undefined;
-		for (const { directory, usableKey } of directories) {
-			const receipt = await readLegacyStopRecoveryReceipt(directory, digest, domain, usableKey, {
-				payload,
-				hostAuth: envelope.hostAuth,
-				keyId: envelope.hostAuthKeyId,
-			});
-			if (!receipt) continue;
-			if (receipt.usableKey) {
-				const expected = stopRecoveryHmac(
-					receipt.usableKey,
-					domain,
-					payload,
-					envelope.hostAuth,
-					envelope.hostAuthKeyId,
-				);
-				if (
-					receipt.hmac.length !== expected.length ||
-					!crypto.timingSafeEqual(Buffer.from(receipt.hmac, "hex"), Buffer.from(expected, "hex"))
-				) {
-					continue;
-				}
-			}
-			matched = receipt;
-			break;
-		}
-		if (!matched) continue;
 		let parts: unknown;
 		try {
 			parts = JSON.parse(payload);
@@ -1093,8 +1092,48 @@ async function readLegacyStopRecoveredReceiptPayloads(
 		if (!Array.isArray(parts) || parts.length < 3 || parts[1] !== markerCwdIdentity(cwd) || parts[2] !== sessionId) {
 			continue;
 		}
-		results.push({ parts, mtimeMs: matched.mtimeMs });
-		await migrateStopRecoveryReceipt(domain, cwd, sessionId, payload, envelope.hostAuth, envelope.hostAuthKeyId);
+		let matched: { receipt: LegacyStopRecoveryReceipt; envelope: HostEvidenceEnvelope } | undefined;
+		for (const secret of secrets) {
+			const envelope = hostEvidenceEnvelopeForExistingSecret(secret, domain, payload);
+			if (!envelope) continue;
+			const digest = stopRecoveryDigest(domain, payload, envelope.hostAuth, envelope.hostAuthKeyId);
+			for (const { directory, usableKey } of directories) {
+				const receipt = await readLegacyStopRecoveryReceipt(directory, digest, domain, usableKey, {
+					payload,
+					hostAuth: envelope.hostAuth,
+					keyId: envelope.hostAuthKeyId,
+				});
+				if (!receipt) continue;
+				if (receipt.usableKey) {
+					const expected = stopRecoveryHmac(
+						receipt.usableKey,
+						domain,
+						payload,
+						envelope.hostAuth,
+						envelope.hostAuthKeyId,
+					);
+					if (
+						receipt.hmac.length !== expected.length ||
+						!crypto.timingSafeEqual(Buffer.from(receipt.hmac, "hex"), Buffer.from(expected, "hex"))
+					) {
+						continue;
+					}
+				}
+				matched = { receipt, envelope };
+				break;
+			}
+			if (matched) break;
+		}
+		if (!matched) continue;
+		results.push({ parts, mtimeMs: matched.receipt.mtimeMs });
+		await migrateStopRecoveryReceipt(
+			domain,
+			cwd,
+			sessionId,
+			payload,
+			matched.envelope.hostAuth,
+			matched.envelope.hostAuthKeyId,
+		);
 	}
 	return results;
 }
