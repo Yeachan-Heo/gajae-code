@@ -3573,12 +3573,12 @@ export class ModelSelectorComponent extends Container {
 		this.#requestRender();
 	}
 
-	#switchToModelMode(seed?: string, options?: { imageRoleFilter?: boolean }): void {
+	#switchToModelMode(seed?: string, options?: { imageRoleFilter?: boolean; preserveRoleEdit?: boolean }): void {
 		// Presets can stay open across catalog/auth changes; always re-materialize the
 		// latest model list before rebuilding the models view so selections cannot
 		// point into the previous catalog.
 		if (this.#catalogLoaded) this.#refreshCatalogView();
-		if (this.#viewMode === "presets") this.#clearRoleEditState();
+		if (this.#viewMode === "presets" && !options?.preserveRoleEdit) this.#clearRoleEditState();
 		this.#searchScopeOriginTabId = undefined;
 		this.#viewMode = "models";
 		this.#browseFocused = false;
@@ -3586,7 +3586,9 @@ export class ModelSelectorComponent extends Container {
 		this.#resetPresetPreview();
 		this.#activeTabIndex = this.#providers.findIndex(tab => tab.id === ALL_TAB);
 		this.#selectedIndex = 0;
-		this.#imageRoleFilter = options?.imageRoleFilter ?? false;
+		if (!options?.preserveRoleEdit || options.imageRoleFilter !== undefined) {
+			this.#imageRoleFilter = options?.imageRoleFilter ?? false;
+		}
 		this.#setSearchInputValue(seed ?? this.#searchInput.getValue());
 		void this.#initializeCatalogView();
 		if (this.#catalogLoaded && !options?.imageRoleFilter && seed === undefined) {
@@ -4933,25 +4935,39 @@ export class ModelSelectorComponent extends Container {
 			// Typing always searches all models, even while the wide Browse rail has focus.
 			this.#browseFocused = false;
 			if (this.#viewMode === "presets") {
-				this.#switchToModelMode(printableText);
+				// Presets preview from the rail preserves the role edit target; carry it into search.
+				this.#switchToModelMode(undefined, { preserveRoleEdit: true });
+			} else if (this.#viewMode !== "models") {
 				return true;
+			} else if (!this.#isScopedGlobalSearchTab() && this.#getActiveTabId() !== ALL_TAB) {
+				const allIndex = this.#providers.findIndex(tab => tab.id === ALL_TAB);
+				if (allIndex >= 0) this.#activateTabIndex(allIndex);
 			}
-			if (this.#viewMode !== "models") return true;
-			if (this.#isScopedGlobalSearchTab()) {
-				const originTabId = this.#getActiveTabId();
-				this.#searchInput.handleInput(keyData);
-				const value = this.#searchInput.getValue();
-				this.#beginScopedGlobalSearch(originTabId);
-				this.#filterModels(value);
-				return true;
-			}
-			const allIndex = this.#providers.findIndex(tab => tab.id === ALL_TAB);
-			if (allIndex >= 0 && this.#activeTabIndex !== allIndex) this.#activateTabIndex(allIndex);
-			this.#searchInput.handleInput(keyData);
-			this.#filterModels(this.#searchInput.getValue());
+			this.#handleSearchInput(keyData);
 			return true;
 		}
 		return true;
+	}
+
+	#handleSearchInput(keyData: string): void {
+		const previous = this.#searchInput.getValue();
+		this.#searchInput.handleInput(keyData);
+		const value = this.#searchInput.getValue();
+		if (previous === value) return;
+		if (this.#searchScopeOriginTabId) {
+			if (value.trim().length === 0) {
+				this.#restoreSearchScope();
+				this.#selectedIndex = 0;
+				this.#pickerEffort = undefined;
+				this.#filterModels(value, this.#selectionByTab.get(this.#getActiveTabId()));
+				return;
+			}
+		} else if (value.trim().length > 0 && this.#isScopedGlobalSearchTab()) {
+			this.#beginScopedGlobalSearch(this.#getActiveTabId());
+		}
+		this.#selectedIndex = 0;
+		this.#pickerEffort = undefined;
+		this.#filterModels(value);
 	}
 
 	handleInput(keyData: string): void {
@@ -5319,24 +5335,7 @@ export class ModelSelectorComponent extends Container {
 			}
 		}
 		// Pass everything else to search input
-		const previous = this.#searchInput.getValue();
-		this.#searchInput.handleInput(keyData);
-		const value = this.#searchInput.getValue();
-		if (previous === value) return;
-		if (this.#searchScopeOriginTabId) {
-			if (value.trim().length === 0) {
-				this.#restoreSearchScope();
-				this.#selectedIndex = 0;
-				this.#pickerEffort = undefined;
-				this.#filterModels(value, this.#selectionByTab.get(this.#getActiveTabId()));
-				return;
-			}
-		} else if (value.trim().length > 0 && this.#isScopedGlobalSearchTab()) {
-			this.#beginScopedGlobalSearch(this.#getActiveTabId());
-		}
-		this.#selectedIndex = 0;
-		this.#pickerEffort = undefined;
-		this.#filterModels(value);
+		this.#handleSearchInput(keyData);
 	}
 
 	#handlePresetLandingInput(keyData: string): void {
