@@ -420,6 +420,12 @@ interface EarlierHeredocWriteFact {
 	body: string;
 }
 
+interface PythonPathSpec {
+	/** Known entries are strings; null marks an entry whose expansion could not be resolved. */
+	entries: Array<string | null>;
+	unresolved: boolean;
+}
+
 interface FileBackedInterpreterFact {
 	operand: string;
 	language: FileBackedInterpreterLanguage;
@@ -433,8 +439,8 @@ interface FileBackedInterpreterFact {
 	earlierHeredocs?: EarlierHeredocWriteFact[];
 	/** xargs stdin: the file's shell words are appended to this command. */
 	xargsCommand?: { interpreter: string; fixedArgs: string[] };
-	/** Effective PYTHONPATH: string literal, empty when absent, or null when unresolved. */
-	pythonPath?: string | null;
+	/** Effective PYTHONPATH entries, split into known paths and unresolved entries. */
+	pythonPath?: PythonPathSpec;
 }
 
 interface ModeState {
@@ -862,7 +868,14 @@ function addFileBackedInterpreter(
 					},
 				}
 			: {}),
-		...(details?.pythonPath !== undefined ? { pythonPath: details.pythonPath } : {}),
+		...(details?.pythonPath !== undefined
+			? {
+					pythonPath: {
+						entries: [...details.pythonPath.entries],
+						unresolved: details.pythonPath.unresolved,
+					},
+				}
+			: {}),
 	};
 	const signature = (value: FileBackedInterpreterFact): string => JSON.stringify(value);
 	if (!targets.fileBackedInterpreters.some(existing => signature(existing) === signature(entry))) {
@@ -3386,6 +3399,7 @@ function collectInterpreterOneLinerWrites(
 	heredocs: readonly ShellHeredocBody[] = [],
 	followShellLoads = false,
 	baseEnv: Readonly<Record<string, string>> = {},
+	pwdState?: ShellPwdResolution,
 ): void {
 	const api = new RegExp(BASH_INTERPRETER_WRITE_API, "i");
 	const names = new RegExp(
@@ -3411,17 +3425,17 @@ function collectInterpreterOneLinerWrites(
 			return earlierContext;
 		};
 		let pythonPathResolved = false;
-		let pythonPathForThisMatch: string | null = "";
-		const pythonPathForMatch = (): string | null => {
+		let pythonPathForThisMatch: PythonPathSpec = emptyPythonPathSpec();
+		const pythonPathForMatch = (): PythonPathSpec => {
 			if (!pythonPathResolved) {
 				pythonPathResolved = true;
-				pythonPathForThisMatch = resolvePythonPathForInvocation(command, start, baseEnv);
+				pythonPathForThisMatch = resolvePythonPathForInvocation(command, start, baseEnv, pwdState);
 			}
 			return pythonPathForThisMatch;
 		};
 		const detailsFor = (
 			language: FileBackedInterpreterLanguage,
-		): EarlierInterpreterWriteContext & { pythonPath?: string | null } =>
+		): EarlierInterpreterWriteContext & { pythonPath?: PythonPathSpec } =>
 			language === "py" ? { ...earlierForMatch(), pythonPath: pythonPathForMatch() } : earlierForMatch();
 		const tail = command.slice(start, interpreterStatementEnd(command, start));
 		const rawWords = shellWords(tail);
@@ -3676,7 +3690,7 @@ function collectInterpreterOneLinerWrites(
 					addFileBackedInterpreter(targets, file, "py", matchCwd, { ...earlierForMatch(), pythonPath });
 				}
 			}
-			if (!foundModule && pythonPath === null) {
+			if (!foundModule && pythonPath.unresolved) {
 				targets.explicitMutation = true;
 				targets.unknown = true;
 				addUndeterminedDetail(
@@ -6194,6 +6208,7 @@ function extractBashTargets(
 		heredoc.heredocs,
 		followShellLoads,
 		rawEnv,
+		shellPwdState,
 	);
 	collectSedScriptWrites(heredoc.masked, targets, recordGlobPathAt);
 	collectAwkProgramWrites(heredoc.masked, targets, recordGlobPathAt);
@@ -11050,54 +11065,238 @@ function shellExportedValuesAt(
 	return values;
 }
 
-function pythonPathAssignmentLiteral(raw: string, position: number): { known: boolean; value: string } {
-	const expanded = expandShellPwdInWord(raw, position, undefined);
-	if (hasUnresolvedShellExpansion(expanded) || hasUnquotedGlobCharacters(expanded)) {
-		return { known: false, value: "" };
-	}
-	const literal = shellLiteralArgument(expanded);
-	return literal === undefined ? { known: false, value: "" } : { known: true, value: literal };
+function emptyPythonPathSpec(): PythonPathSpec {
+	return { entries: [], unresolved: false };
 }
 
-/** Resolve every PYTHONPATH entry against the command's cwd. Null means the value was unresolved. */
-function pythonPathRoots(baseDir: string, pythonPath: string | null): string[] {
-	if (pythonPath === null) return [];
+function pythonPathSpecFromRaw(raw: string): PythonPathSpec {
+	return {
+		entries: raw.split(path.delimiter).filter(entry => entry.length > 0),
+		unresolved: false,
+	};
+}
+
+function pythonPathSpecFromEntries(entries: Array<string | null>): PythonPathSpec {
+	return { entries, unresolved: entries.some(entry => entry === null) };
+}
+
+/**
+ * Split one shell assignment word into PYTHONPATH entries before deciding
+ * resolvability: known entries are searched even when another entry (or a
+ * variable inside one) is unknown, and `$PYTHONPATH` expands the previous
+ * known entries. `$PWD`, `${PWD}`, and `$(pwd)` use the shell cwd resolver.
+ */
+function parsePythonPathAssignmentWord(
+	raw: string,
+	position: number,
+	pwdState: ShellPwdResolution | undefined,
+	previous: PythonPathSpec,
+	baseEnv: Readonly<Record<string, string>>,
+): PythonPathSpec {
+	const entries: Array<string | null> = [];
+	let text = "";
+	let unknown = false;
+	const flush = (): void => {
+		if (unknown) entries.push(null);
+		else if (text.length > 0) entries.push(text);
+		text = "";
+		unknown = false;
+	};
+	const appendText = (value: string): void => {
+		for (const character of value) {
+			if (character === path.delimiter) flush();
+			else text += character;
+		}
+	};
+	const appendUnknown = (): void => {
+		unknown = true;
+	};
+	let quote: "'" | '"' | null = null;
+	let index = 0;
+	while (index < raw.length) {
+		const character = raw[index] ?? "";
+		if (quote === "'") {
+			if (character === "'") {
+				quote = null;
+				index += 1;
+				continue;
+			}
+			appendText(character);
+			index += 1;
+			continue;
+		}
+		if (character === "\\") {
+			const next = raw[index + 1];
+			if (next !== undefined) {
+				appendText(next);
+				index += 2;
+			} else index += 1;
+			continue;
+		}
+		if (character === "'" && quote === null) {
+			quote = "'";
+			index += 1;
+			continue;
+		}
+		if (character === '"') {
+			quote = quote === '"' ? null : '"';
+			index += 1;
+			continue;
+		}
+		if (character === "$" || character === "`") {
+			const rest = raw.slice(index);
+			if (character === "$") {
+				const commandPwd = /^\$\(\s*pwd\s*\)/.exec(rest);
+				if (commandPwd) {
+					const cwd = pwdState?.cwdAt(position);
+					if (cwd === null || cwd === undefined) appendUnknown();
+					else appendText(cwd);
+					index += commandPwd[0].length;
+					continue;
+				}
+				const variable = /^\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/.exec(rest);
+				if (variable) {
+					const name = variable[1] ?? variable[2] ?? "";
+					if (name === "PWD") {
+						const pwd = shellPwdValueAt(pwdState, position);
+						if (pwd === undefined) appendUnknown();
+						else appendText(pwd);
+					} else if (name === "PYTHONPATH") {
+						for (let entryIndex = 0; entryIndex < previous.entries.length; entryIndex++) {
+							if (entryIndex > 0) appendText(path.delimiter);
+							const entry = previous.entries[entryIndex];
+							if (entry === null || entry === undefined) appendUnknown();
+							else appendText(entry);
+						}
+					} else if (Object.hasOwn(baseEnv, name)) {
+						appendText(baseEnv[name] ?? "");
+					} else {
+						appendUnknown();
+					}
+					index += variable[0].length;
+					continue;
+				}
+				const anyExpansion = /^\$(?:\{[^}]*\}|[0-9@*#?$!-])/.exec(rest);
+				if (anyExpansion) {
+					appendUnknown();
+					index += anyExpansion[0].length;
+					continue;
+				}
+				appendText(character);
+				index += 1;
+				continue;
+			}
+			const backtickPwd = /^`\s*pwd\s*`/.exec(rest);
+			if (backtickPwd) {
+				const cwd = pwdState?.cwdAt(position);
+				if (cwd === null || cwd === undefined) appendUnknown();
+				else appendText(cwd);
+				index += backtickPwd[0].length;
+				continue;
+			}
+			const closeBacktick = rest.indexOf("`", 1);
+			if (closeBacktick !== -1) {
+				appendUnknown();
+				index += closeBacktick + 1;
+				continue;
+			}
+			appendText(character);
+			index += 1;
+			continue;
+		}
+		appendText(character);
+		index += 1;
+	}
+	flush();
+	return pythonPathSpecFromEntries(entries);
+}
+
+/** Resolve every known PYTHONPATH entry against the command's cwd. */
+function pythonPathRoots(baseDir: string, spec: PythonPathSpec): string[] {
 	const roots: string[] = [];
-	for (const entry of pythonPath.split(path.delimiter)) {
-		if (!entry) continue;
+	for (const entry of spec.entries) {
+		if (entry === null || !entry) continue;
 		const resolved = resolveRawPath(baseDir, entry);
 		roots.push(resolved.unknown || !resolved.absolutePath ? entry : resolved.absolutePath);
 	}
 	return [...new Set(roots)];
 }
 
+function shellCommandSegmentStart(command: string, end: number): number {
+	const syntax = shellSyntaxMask(command);
+	let segmentStart = 0;
+	let substitutionDepth = 0;
+	for (let index = 0; index < end && index < syntax.length; index++) {
+		const character = syntax[index] ?? "";
+		if (character === "$" && syntax[index + 1] === "(") {
+			substitutionDepth = 1;
+			index += 1;
+			continue;
+		}
+		if (substitutionDepth > 0) {
+			if (character === "(") substitutionDepth += 1;
+			else if (character === ")") substitutionDepth -= 1;
+			continue;
+		}
+		if (
+			character === ";" ||
+			character === "|" ||
+			character === "\n" ||
+			character === "(" ||
+			character === ")" ||
+			character === "`"
+		) {
+			segmentStart = index + 1;
+			continue;
+		}
+		if (character === "&" && syntax[index + 1] !== ">") segmentStart = index + 1;
+	}
+	return segmentStart;
+}
+
 /**
  * Effective PYTHONPATH for one child command from prefix assignments, `env`
- * wrappers, earlier `export` statements, the tool-call env, and the inherited
- * environment. Returns null when any winning assignment is not a literal.
+ * wrappers, earlier `export` or `unset` statements, the tool-call env, and the
+ * inherited environment.
  */
 function resolvePythonPathForInvocation(
 	command: string,
 	invocationEnd: number,
 	baseEnv: Readonly<Record<string, string>>,
-): string | null {
+	pwdState?: ShellPwdResolution,
+): PythonPathSpec {
 	const segments = shellCommandSegments(command);
-	let segment = segments[0] ?? { start: 0, text: command };
-	for (const candidate of segments) {
-		if (candidate.start <= invocationEnd) segment = candidate;
-		else break;
+	const segmentStart = shellCommandSegmentStart(command, invocationEnd);
+	let spec: PythonPathSpec = Object.hasOwn(baseEnv, "PYTHONPATH")
+		? pythonPathSpecFromRaw(baseEnv.PYTHONPATH ?? "")
+		: emptyPythonPathSpec();
+	interface PythonPathEvent {
+		position: number;
+		kind: "assignment" | "unset";
+		value?: string;
 	}
-	let state: { known: boolean; value: string } = Object.hasOwn(baseEnv, "PYTHONPATH")
-		? { known: true, value: baseEnv.PYTHONPATH ?? "" }
-		: { known: true, value: "" };
+	const events: PythonPathEvent[] = [];
 	for (const match of shellSimpleVariableAssignmentMatches(command)) {
 		if (match.name !== "PYTHONPATH" || !match.exportedByKeyword) continue;
-		if (match.position >= segment.start) continue;
-		if (match.blockEnd <= segment.start) continue;
-		const literal = pythonPathAssignmentLiteral(match.value, match.position);
-		state = literal.known ? { known: true, value: literal.value } : { known: false, value: "" };
+		if (match.position >= segmentStart) continue;
+		if (match.blockEnd <= segmentStart) continue;
+		events.push({ position: match.position, kind: "assignment", value: match.value });
 	}
-	const prefixTokens = shellWords(command.slice(segment.start, invocationEnd));
+	for (const candidate of segments) {
+		if (candidate.start >= segmentStart) break;
+		const invocation = shellLoadCommandInvocation(candidate.text);
+		if (invocation?.command !== "unset") continue;
+		if (!invocation.args.map(cleanShellWord).some(arg => arg === "PYTHONPATH")) continue;
+		events.push({ position: candidate.start, kind: "unset" });
+	}
+	events.sort((left, right) => left.position - right.position);
+	for (const event of events) {
+		if (event.kind === "unset") spec = emptyPythonPathSpec();
+		else {
+			spec = parsePythonPathAssignmentWord(event.value ?? "", event.position, pwdState, spec, baseEnv);
+		}
+	}
+	const prefixTokens = shellWords(command.slice(segmentStart, invocationEnd));
 	prefixTokens.pop();
 	let sawEnv = false;
 	for (let index = 0; index < prefixTokens.length; index++) {
@@ -11112,13 +11311,13 @@ function resolvePythonPathForInvocation(
 			if (sawEnv && (cleaned === "-u" || cleaned === "--unset")) {
 				const next = prefixTokens[index + 1];
 				if (next !== undefined) {
-					if (cleanShellWord(next) === "PYTHONPATH") state = { known: true, value: "" };
+					if (cleanShellWord(next) === "PYTHONPATH") spec = emptyPythonPathSpec();
 					index += 1;
 				}
 				continue;
 			}
 			if (sawEnv && cleaned.startsWith("--unset=")) {
-				if (cleaned.slice("--unset=".length) === "PYTHONPATH") state = { known: true, value: "" };
+				if (cleaned.slice("--unset=".length) === "PYTHONPATH") spec = emptyPythonPathSpec();
 				continue;
 			}
 			continue;
@@ -11126,10 +11325,9 @@ function resolvePythonPathForInvocation(
 		const assignment = /^([A-Za-z_]\w*)=(.*)$/s.exec(raw);
 		if (!assignment) continue;
 		if (assignment[1] !== "PYTHONPATH") continue;
-		const literal = pythonPathAssignmentLiteral(assignment[2] ?? "", 0);
-		state = literal.known ? { known: true, value: literal.value } : { known: false, value: "" };
+		spec = parsePythonPathAssignmentWord(assignment[2] ?? "", segmentStart, pwdState, spec, baseEnv);
 	}
-	return state.known ? state.value : null;
+	return spec;
 }
 
 interface ShellCwdUpdate {
@@ -12417,7 +12615,7 @@ function scanFileBackedScriptTargets(
 }
 
 interface PythonInvocationEnv {
-	raw: string | null;
+	spec: PythonPathSpec;
 	dirs: string[];
 	unresolved: boolean;
 }
@@ -12435,14 +12633,12 @@ async function collectFileBackedInterpreterScriptTargets(
 		addUndeterminedDetail(merged, detail);
 	};
 	const pythonEnvForFact = (fact: FileBackedInterpreterFact, effectiveCwd: string): PythonInvocationEnv => {
-		const raw =
-			fact.pythonPath !== undefined
-				? fact.pythonPath
-				: initialEnv && Object.hasOwn(initialEnv, "PYTHONPATH")
-					? (initialEnv.PYTHONPATH ?? "")
-					: "";
-		if (raw === null) return { raw: null, dirs: [], unresolved: true };
-		return { raw, dirs: pythonPathRoots(effectiveCwd, raw), unresolved: false };
+		const spec =
+			fact.pythonPath ??
+			(initialEnv && Object.hasOwn(initialEnv, "PYTHONPATH")
+				? pythonPathSpecFromRaw(initialEnv.PYTHONPATH ?? "")
+				: emptyPythonPathSpec());
+		return { spec, dirs: pythonPathRoots(effectiveCwd, spec), unresolved: spec.unresolved };
 	};
 	const visit = async (
 		fact: FileBackedInterpreterFact,
@@ -12473,7 +12669,7 @@ async function collectFileBackedInterpreterScriptTargets(
 			fact.earlierUnresolvedWrite === true,
 			fact.earlierHeredocs ?? null,
 			initialEnv ?? null,
-			fact.pythonPath ?? inheritedPythonEnv?.raw ?? null,
+			fact.pythonPath ?? inheritedPythonEnv?.spec ?? null,
 		]);
 		if (visited.has(key)) return;
 		visited.add(key);

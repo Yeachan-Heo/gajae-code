@@ -7078,7 +7078,13 @@ describe("third review file-backed interpreter closure", () => {
 			"PYTHONPATH=py-lib python3 py-prefix.py",
 			"PYTHONPATH=other:py-lib python3 py-prefix.py",
 			"PYTHONPATH=py-lib python3 py-package.py",
+			"PYTHONPATH=$PWD/py-lib python3 py-prefix.py",
+			`PYTHONPATH=\${PWD}/py-lib python3 py-prefix.py`,
+			"PYTHONPATH=$(pwd)/py-lib python3 py-prefix.py",
+			"PYTHONPATH=./py-lib:$PYTHONPATH python3 py-prefix.py",
+			`PYTHONPATH="\${PWD}/py-lib:$NOPE" python3 py-prefix.py`,
 			"export PYTHONPATH=py-lib; python3 py-prefix.py",
+			"export PYTHONPATH=$(pwd)/py-lib; python3 py-prefix.py",
 			"env PYTHONPATH=py-lib python3 py-prefix.py",
 			"PYTHONPATH=py-lib python3 -m evil",
 			"python3 py-sysinsert.py",
@@ -7094,11 +7100,19 @@ describe("third review file-backed interpreter closure", () => {
 				reason: "gjc-target",
 			});
 		}
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			const decision = await decide(cwd, "unset PYTHONPATH; python3 py-prefix.py", { PYTHONPATH: "py-lib" });
+			expect({ blocked: decision.blocked, undetermined: decision.undetermined ?? false }).toEqual({
+				blocked: false,
+				undetermined: false,
+			});
+		}
 		await expectUndetermined(pair, 'PYTHONPATH="$NOPE" python3 py-prefix.py');
 		await expectUndetermined(pair, 'PYTHONPATH="$NOPE" python3 -m evil');
 		await expectUndetermined(pair, "python3 py-sysbad.py");
 		for (const command of [
 			"PYTHONPATH=py-lib python3 py-safe.py",
+			"PYTHONPATH=./py-lib:$NOPE python3 py-safe.py",
 			"PYTHONPATH=py-lib python3 -m fine",
 			"python3 py-installed.py",
 			"python3 py-syspage.py",
