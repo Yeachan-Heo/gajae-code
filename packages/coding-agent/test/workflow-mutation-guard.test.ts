@@ -5213,4 +5213,40 @@ print(config)'`,
 			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
 		}
 	});
+
+	it("restricts parenthesized Python assignment checks to stream receivers", async () => {
+		const cwd = await makeTempRoot();
+		const readOnlyCode = [
+			"from types import SimpleNamespace",
+			"items = [SimpleNamespace()]",
+			'next(iter(items)).stdout = "captured"',
+			"print(items)",
+		].join("\n");
+		for (const command of [
+			`python3 -c '${readOnlyCode}'`,
+			`python3 -c 'from types import SimpleNamespace; items = [SimpleNamespace()]; next(iter(items)).stdout = "captured"; print(items)'`,
+			`python3 -c 'from types import SimpleNamespace; items = [SimpleNamespace()]; next(iter(items)).stderr = "captured"; next(iter(items)).write = "captured"; print(items)'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+		const toolDecision = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("python"),
+			args: { code: readOnlyCode },
+		});
+		expect({ code: readOnlyCode, blocked: toolDecision.blocked }).toEqual({ code: readOnlyCode, blocked: false });
+
+		for (const command of [
+			`python3 -c 'import sys; (sys.stdout if True else sys.stderr).write = None; print("x")'`,
+			`python3 -c 'import sys; (sys if True else None).stdout = None; print("x")'`,
+			`python3 -c 'import sys; stream = sys.stdout; (stream if True else None).write = None; print("x")'`,
+			`python3 -c 'import sys; getattr(sys, "stdout").write = None; print("x")'`,
+			`python3 -c 'import sys; (lambda: sys.stdout)().write = None; print("x")'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+		}
+	});
 });

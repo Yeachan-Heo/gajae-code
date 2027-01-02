@@ -3465,8 +3465,6 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 			if (sysShadowed) break;
 		}
 	}
-	if (/\)\s*\.\s*(?:stdout|stderr|write)\b\s*(?:\|\|=|&&=|\?\?=|[+\-*/%&|^@]?=)(?!=|>)/.test(code)) compromised = true;
-
 	const sysAliases = new Set<string>(["sys"]);
 	const streamAliases = new Set<string>();
 	const redirectAliases = new Set<string>(["redirect_stdout", "redirect_stderr"]);
@@ -3597,6 +3595,64 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 			`(?<![\\w$.])${token}(?![\\w$])(?!\\s*(?:\\.\\s*[A-Za-z_]\\w*|\\[\\s*["'][A-Za-z_]\\w*["']\\s*\\]))`,
 		);
 		return bareReference.test(expression);
+	};
+	// A parenthesized receiver (`(sys.stdout if cond else sys.stderr).write = ...`)
+	// is only a stream mutation when the receiver expression actually references
+	// a proven `sys` or stream alias. Unrelated calls such as
+	// `next(iter(items)).stdout = "captured"` are ordinary object assignments.
+	const parenthesizedReceiverMutated = (): boolean => {
+		const receiverExpression = (source: string, closeAt: number): string => {
+			const matchingOpen = (closingAt: number): number => {
+				const closing = source[closingAt];
+				const opener = closing === ")" ? "(" : closing === "]" ? "[" : closing === "}" ? "{" : "";
+				if (!opener) return closingAt;
+				let depth = 0;
+				for (let index = closingAt; index >= 0; index--) {
+					if (source[index] === closing) depth += 1;
+					else if (source[index] === opener) {
+						depth -= 1;
+						if (depth === 0) return index;
+					}
+				}
+				return closingAt;
+			};
+			let start = matchingOpen(closeAt);
+			let head = start;
+			for (;;) {
+				let prev = head - 1;
+				while (prev >= 0 && /\s/.test(source[prev] ?? "")) prev -= 1;
+				if (prev < 0) return source.slice(start, closeAt + 1);
+				const character = source[prev] ?? "";
+				if (/[\w]/.test(character)) {
+					while (prev >= 0 && /[\w]/.test(source[prev] ?? "")) prev -= 1;
+					start = prev + 1;
+					let dot = prev;
+					while (dot >= 0 && /\s/.test(source[dot] ?? "")) dot -= 1;
+					if (source[dot] !== ".") return source.slice(start, closeAt + 1);
+					head = dot;
+					continue;
+				}
+				if (character === ")" || character === "]") {
+					head = matchingOpen(prev);
+					start = head;
+					continue;
+				}
+				return source.slice(start, closeAt + 1);
+			}
+		};
+		const pattern = /\)\s*\.\s*(?:stdout|stderr|write)\b\s*(?:\|\|=|&&=|\?\?=|[+\-*/%&|^@]?=)(?!=|>)/g;
+		for (const match of code.matchAll(pattern)) {
+			const closeAt = match.index ?? -1;
+			if (closeAt < 0) continue;
+			const receiver = receiverExpression(code, closeAt);
+			for (const alias of sysAliases) {
+				if (referencesMutableStream(receiver, alias)) return true;
+			}
+			for (const alias of streamAliases) {
+				if (referencesMutableStream(receiver, alias)) return true;
+			}
+		}
+		return false;
 	};
 	for (const match of code.matchAll(
 		/(?:^|[;\n:])[ \t]*[A-Za-z_]\w*[ \t]*(?::[^=\n;]+?)?[ \t]*=(?![=>])[ \t]*\(([^;\n]*)/g,
@@ -3842,7 +3898,8 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 		sysStreamMutation.test(code) ||
 		(streamObjectMutation?.test(code) ?? false) ||
 		sysIsRebound() ||
-		delattrCompromisesStream(script)
+		delattrCompromisesStream(script) ||
+		parenthesizedReceiverMutated()
 	) {
 		compromised = true;
 	}
