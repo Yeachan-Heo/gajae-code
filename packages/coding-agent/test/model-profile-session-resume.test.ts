@@ -1839,8 +1839,14 @@ describe("session-owned model profile state", () => {
 			const executorRow = rendered.split("\n").find(line => line.includes("EXECUTOR"));
 			expect(executorRow).toContain(restoredSelector);
 			expect(executorRow).not.toContain("anthropic/claude-opus-5-6");
-			selector.handleInput("\x1b[B");
-			selector.handleInput("t");
+			for (let i = 0; i < 30; i++) {
+				const selected = Bun.stripANSI(selector.render(140).join("\n"))
+					.split("\n")
+					.find(line => line.includes("›"));
+				if (selected?.includes("EXECUTOR")) break;
+				selector.handleInput("\x1b[B");
+			}
+			selector.handleInput("\x1b[1;3C");
 			await Bun.sleep(0);
 			expect(commits).toHaveLength(1);
 			expect(commits[0]!.expectedChain).toEqual([restoredSelector]);
@@ -4799,8 +4805,15 @@ describe("session-owned model profile state", () => {
 			const imageRow = rendered.split("\n").find(line => line.includes("IMAGE"));
 			expect(imageRow).toContain("claude-opus-5-6");
 			expect(imageRow).not.toContain("claude-sonnet-4-5");
-			for (let i = 0; i < 5; i++) selector.handleInput("\x1b[B");
-			selector.handleInput("x");
+			for (let i = 0; i < 30; i++) {
+				const selected = Bun.stripANSI(selector.render(150).join("\n"))
+					.split("\n")
+					.find(line => line.includes("›"));
+				if (selected?.includes("IMAGE")) break;
+				selector.handleInput("\x1b[B");
+			}
+			selector.handleInput("\x7f");
+			selector.handleInput("\x7f");
 			await Bun.sleep(0);
 			expect(commits).toHaveLength(1);
 			expect(commits[0]!.expectedChain[0]).toStartWith(editedImage);

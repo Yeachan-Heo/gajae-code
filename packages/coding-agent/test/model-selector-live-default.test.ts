@@ -712,13 +712,13 @@ describe("model selector Roles live default display", () => {
 		}
 	}, 30000);
 
-	test("pressing t in Roles cycles the saved DEFAULT effort without changing live thinking", async () => {
+	test("pressing Alt+Right in Roles advances the saved DEFAULT effort without changing live thinking", async () => {
 		const f = await createFixture();
 		try {
 			const selector = attachSelector(f).open();
 			await Bun.sleep(10);
 			expect(roleLine(selector, "DEFAULT")).toContain("openai-codex/gpt-6.3-astra (medium)");
-			selector.handleInput("t");
+			selector.handleInput("\x1b[1;3C");
 			await Bun.sleep(20);
 			expect(f.session.thinkingLevel).toBe(ThinkingLevel.Medium);
 			expect(f.session.getConfiguredModelChain("default")).toEqual([`${PRIMARY}:high`]);
