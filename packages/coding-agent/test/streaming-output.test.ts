@@ -3,6 +3,7 @@ import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { MAX_PARTIAL_PREVIEW_SECRET_CONTEXT_BYTES } from "../src/secrets/plain-secrets";
 import {
 	activePlainSecretContextBytes,
 	formatHeadTruncationNotice,
@@ -23,7 +24,6 @@ import {
 	truncateTailBytes,
 	truncateTailBytesWithSecretAwareness,
 } from "../src/session/streaming-output";
-import { MAX_PARTIAL_PREVIEW_SECRET_CONTEXT_BYTES } from "../src/secrets/plain-secrets";
 import { formatOutputNotice, outputMeta } from "../src/tools/output-meta";
 
 const createdTempDirs: string[] = [];

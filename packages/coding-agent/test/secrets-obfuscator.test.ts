@@ -16,9 +16,9 @@ import {
 	createSecretObfuscator,
 	loadSecrets,
 	loadSecretsWithStatus,
+	MAX_SECRET_CONTENT_BYTES,
 	MAX_SECRETS_ENTRY_COUNT,
 	MAX_SECRETS_FILE_BYTES,
-	MAX_SECRET_CONTENT_BYTES,
 } from "../src/secrets";
 import { deobfuscateSessionContext, obfuscateMessages, SecretObfuscator } from "../src/secrets/obfuscator";
 import { compileSecretRegex } from "../src/secrets/regex";

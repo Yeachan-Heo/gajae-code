@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { isEnoent, logger, pathIsWithin } from "@gajae-code/utils";
 import { YAML } from "bun";
 import { type SecretEntry, SecretObfuscator } from "./obfuscator";
-import { MAX_SECRETS_ENTRY_COUNT, MAX_SECRETS_FILE_BYTES, MAX_SECRET_CONTENT_BYTES } from "./plain-secrets";
+import { MAX_SECRET_CONTENT_BYTES, MAX_SECRETS_ENTRY_COUNT, MAX_SECRETS_FILE_BYTES } from "./plain-secrets";
 import { compileSecretRegex } from "./regex";
 
 const PROCESS_SECRET_OBFUSCATION_KEY = randomBytes(32);
@@ -15,17 +15,17 @@ export function createSecretObfuscator(entries: SecretEntry[]): SecretObfuscator
 }
 export { deobfuscateSessionContext, obfuscateMessages, type SecretEntry, SecretObfuscator } from "./obfuscator";
 export {
+	expandPlainSecretVariants,
+	MAX_PARTIAL_PREVIEW_SECRET_CONTEXT_BYTES,
+	MAX_SECRET_CONTENT_BYTES,
+	MAX_SECRETS_ENTRY_COUNT,
+	MAX_SECRETS_FILE_BYTES,
+	plainSecretVariants,
+} from "./plain-secrets";
+export {
 	createLinePreservingSecretRedactor,
 	type LinePreservingSecretRedactor,
 } from "./redact";
-export {
-	expandPlainSecretVariants,
-	MAX_PARTIAL_PREVIEW_SECRET_CONTEXT_BYTES,
-	MAX_SECRETS_ENTRY_COUNT,
-	MAX_SECRETS_FILE_BYTES,
-	MAX_SECRET_CONTENT_BYTES,
-	plainSecretVariants,
-} from "./plain-secrets";
 
 /** Unambiguous, length-safe identity for deduplication and policy pinning. */
 export function secretEntryKey(entry: Pick<SecretEntry, "type" | "content" | "flags">): string {
