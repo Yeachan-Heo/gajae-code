@@ -1396,6 +1396,22 @@ describe("truncateMiddleWindows", () => {
 		});
 	});
 
+	test("reports line 1 for an oversized LF-terminated tail-only partial line", () => {
+		const source = `${"x".repeat(200)}\n`;
+		const windows = truncateMiddleWindows(source, {
+			maxLines: 1,
+			maxBytes: 40,
+			maxHeadBytes: 0,
+			maxHeadLines: 0,
+		});
+		expect(windows.kind).toBe("tail-only");
+		expect(windows.tail).toMatchObject({
+			kind: "partial-line",
+			origin: { startLine: 1, endLine: 1 },
+			lastLinePartial: true,
+		});
+	});
+
 	test("classifies disjoint and overlapping retained candidates", () => {
 		const disjoint = truncateMiddleWindows("a\nb\nc\nd\ne\nf", { maxLines: 4, maxBytes: 100 });
 		expect(disjoint.kind).toBe("middle");

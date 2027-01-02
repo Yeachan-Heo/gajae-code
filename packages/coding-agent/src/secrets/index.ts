@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { markLocalDispatchRefusalError } from "@gajae-code/ai/utils/provider-dispatch";
 import { isEnoent, logger, pathIsWithin } from "@gajae-code/utils";
 import { YAML } from "bun";
 import { type SecretEntry, SecretObfuscator } from "./obfuscator";
@@ -38,6 +39,15 @@ export interface LoadSecretsResult {
 	entries: SecretEntry[];
 	/** True when a secrets file existed but could not be read, parsed, or validated reliably. */
 	failed: boolean;
+}
+
+/** Withhold a provider request when enabled secret loading is incomplete. */
+export function secretLoadingIncompleteError(): Error {
+	const error = new Error(
+		"Provider request withheld because configured secrets could not be loaded completely. Fix secrets.yml and restart.",
+	);
+	markLocalDispatchRefusalError(error);
+	return error;
 }
 
 /**

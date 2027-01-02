@@ -1261,18 +1261,19 @@ export function truncateMiddleWindows(content: string, options: TruncationOption
 		return withMiddleWindowReason(windows, result.truncatedBy === "lines" ? "lines" : "bytes");
 	};
 
-	// Keep this order identical to truncateMiddle: degenerate budgets are
-	// resolved before either one-sided truncator is called.
-	if (headBytes <= 0 || headLines <= 0) {
-		const tail = truncateTail(content, { maxBytes: tailBytes || maxBytes, maxLines: tailLines || maxLines });
-		return oneSided("tail-only", tail, totalLines - outputLineCount(tail) + 1);
-	}
 	const tailStartLine = (tail: TruncationResult): number => {
 		const kept = outputLineCount(tail);
 		const skippedTrailingEmpty =
 			tail.lastLinePartial === true && content.length > 0 && content.charCodeAt(content.length - 1) === 0x0a;
 		return totalLines - kept + (skippedTrailingEmpty ? 0 : 1);
 	};
+
+	// Keep this order identical to truncateMiddle: degenerate budgets are
+	// resolved before either one-sided truncator is called.
+	if (headBytes <= 0 || headLines <= 0) {
+		const tail = truncateTail(content, { maxBytes: tailBytes || maxBytes, maxLines: tailLines || maxLines });
+		return oneSided("tail-only", tail, tailStartLine(tail));
+	}
 	if (tailBytes <= 0 || tailLines <= 0) {
 		const head = truncateHead(content, { maxBytes: headBytes, maxLines: headLines });
 		// A degenerate tail line allocation from a non-zero total line budget (for
@@ -2148,6 +2149,9 @@ export class OutputSink {
 	/** Plain secrets captured when this sink is built inside an active redaction scope. */
 	readonly #plainSecrets?: readonly string[];
 	readonly #plainSecretContextChars: number;
+	/** Active plain secrets exceed the retained lookbehind, so column clipping must fail closed. */
+	readonly #columnSecretContextUnsafe: boolean;
+	#columnSecretClipWithheld = false;
 	/** Bytes retained before the match window so the redactor sees secrets that cross its boundary. */
 	readonly #matchSourceContextBytes: number;
 	/** Text already retained for the open line. A later chunk may shorten it. */
@@ -2240,6 +2244,8 @@ export class OutputSink {
 		this.#hasRegexRedaction = activeOutputRedactionHasRegex();
 		this.#redactionIncomplete = activeOutputRedactionIncomplete();
 		this.#plainSecrets = activePlainSecrets();
+		this.#columnSecretContextUnsafe =
+			this.#plainSecrets !== undefined && plainSecretsExceedContextCap(this.#plainSecrets);
 		if (view && (view.match !== undefined || this.#redact !== undefined)) this.#matchSource = new TailChunkQueue();
 		this.#sourceTruncated = sourceTruncated;
 		if (sourceTruncated && this.#matchSource) this.#matchSourceTrimmed = true;
@@ -2542,59 +2548,74 @@ export class OutputSink {
 						// kept-head suffix that is still a prefix of a plain secret, and
 						// do not end inside one the whole-string obfuscator must see whole.
 						const ellipsisBytes = 3; // "…" in UTF-8
-						const headRoom = Math.max(0, remaining - ellipsisBytes);
-						let keptBytes = 0;
-						let keptText = "";
-						if (headRoom > 0) {
-							const sliced = truncateHeadBytes(segment, headRoom);
-							keptText = sliced.text;
-							keptBytes = sliced.bytes;
-						}
 						const secrets = this.#plainSecrets;
-						let lineBytesReset = false;
-						if (secrets && segment.startsWith(keptText)) {
-							const prior = this.#columnLine;
-							const prefix = this.#columnLineContext + prior;
-							const text = prefix + segment;
-							const cut = prefix.length + keptText.length;
-							let end = cut;
-							while (end > 0) {
-								const next = Math.min(
-									columnHeadEndOutsideSecrets(text, end, secrets),
-									columnHeadEndBeforeOpenPrefix(text, end, secrets),
-								);
-								if (next >= end) break;
-								end = next;
+						if (secrets && this.#columnSecretContextUnsafe) {
+							// A secret longer than the retained context can continue from before
+							// the bounded lookbehind; clipping cannot prove the cut is outside it.
+							this.#columnSecretClipWithheld = true;
+							if (this.#captureProcessedOutput) {
+								this.#processedCapture = undefined;
+								this.#processedCaptureBytes = 0;
+								this.#processedCaptureOverflow = true;
 							}
-							if (end < cut) {
-								if (end < prefix.length) {
-									this.#retractColumnSuffix(prefix.slice(end));
-									if (end < this.#columnLineContext.length) {
-										this.#columnLineContext = this.#columnLineContext.slice(0, end);
-										this.#columnLine = "";
+							parts.push(ELLIPSIS);
+							this.#columnDroppedBytes += segBytes;
+							this.#columnTruncatedLines++;
+							this.#columnEllipsisAdded = true;
+						} else {
+							const headRoom = Math.max(0, remaining - ellipsisBytes);
+							let keptBytes = 0;
+							let keptText = "";
+							if (headRoom > 0) {
+								const sliced = truncateHeadBytes(segment, headRoom);
+								keptText = sliced.text;
+								keptBytes = sliced.bytes;
+							}
+							let lineBytesReset = false;
+							if (secrets && segment.startsWith(keptText)) {
+								const prior = this.#columnLine;
+								const prefix = this.#columnLineContext + prior;
+								const text = prefix + segment;
+								const cut = prefix.length + keptText.length;
+								let end = cut;
+								while (end > 0) {
+									const next = Math.min(
+										columnHeadEndOutsideSecrets(text, end, secrets),
+										columnHeadEndBeforeOpenPrefix(text, end, secrets),
+									);
+									if (next >= end) break;
+									end = next;
+								}
+								if (end < cut) {
+									if (end < prefix.length) {
+										this.#retractColumnSuffix(prefix.slice(end));
+										if (end < this.#columnLineContext.length) {
+											this.#columnLineContext = this.#columnLineContext.slice(0, end);
+											this.#columnLine = "";
+										} else {
+											this.#columnLine = prior.slice(0, end - this.#columnLineContext.length);
+										}
+										keptText = "";
+										keptBytes = 0;
 									} else {
-										this.#columnLine = prior.slice(0, end - this.#columnLineContext.length);
+										keptText = segment.slice(0, end - prefix.length);
+										keptBytes = Buffer.byteLength(keptText, "utf-8");
+										this.#columnLine = prior + keptText;
 									}
-									keptText = "";
-									keptBytes = 0;
+									// columnLine already includes the bytes kept from this segment.
+									this.#currentLineBytes = Buffer.byteLength(this.#columnLine, "utf-8");
+									lineBytesReset = true;
 								} else {
-									keptText = segment.slice(0, end - prefix.length);
-									keptBytes = Buffer.byteLength(keptText, "utf-8");
 									this.#columnLine = prior + keptText;
 								}
-								// columnLine already includes the bytes kept from this segment.
-								this.#currentLineBytes = Buffer.byteLength(this.#columnLine, "utf-8");
-								lineBytesReset = true;
-							} else {
-								this.#columnLine = prior + keptText;
 							}
+							if (keptText.length > 0) parts.push(keptText);
+							parts.push(ELLIPSIS);
+							this.#columnDroppedBytes += segBytes - keptBytes;
+							this.#columnTruncatedLines++;
+							this.#currentLineBytes += (lineBytesReset ? 0 : keptBytes) + ellipsisBytes;
+							this.#columnEllipsisAdded = true;
 						}
-						if (keptText.length > 0) parts.push(keptText);
-						parts.push(ELLIPSIS);
-						this.#columnDroppedBytes += segBytes - keptBytes;
-						this.#columnTruncatedLines++;
-						this.#currentLineBytes += (lineBytesReset ? 0 : keptBytes) + ellipsisBytes;
-						this.#columnEllipsisAdded = true;
 					}
 				}
 			}
@@ -2991,6 +3012,7 @@ export class OutputSink {
 		this.#coalesceBuf = "";
 		this.#columnLine = "";
 		this.#columnLineContext = "";
+		this.#columnSecretClipWithheld = false;
 		const replacementBytes = Buffer.byteLength(text, "utf-8");
 		this.#head = "";
 		this.#headBytes = 0;
@@ -3101,6 +3123,15 @@ export class OutputSink {
 				omitted: true,
 				cutByLines: false,
 				notice: "[output withheld: secret loading was incomplete, so filtered output is not shown]",
+			};
+		}
+		if (this.#columnSecretClipWithheld) {
+			return {
+				text: "",
+				omitted: true,
+				cutByLines: false,
+				notice:
+					"[output withheld: a configured secret exceeds the retained column-cap context and may have been split]",
 			};
 		}
 		if (view.match === undefined) {
@@ -3245,6 +3276,7 @@ export class OutputSink {
 		this.#unregisterMatchSourceBudget();
 		const viewTotalLines = this.#sawData ? this.#totalLines + (this.#endsWithNewline ? 0 : 1) : 0;
 		if (view?.omitted) this.#truncated = true;
+		if (this.#columnSecretClipWithheld) this.#truncated = true;
 
 		let artifactId: string | undefined;
 		let busyDiagnostic: string | undefined;
@@ -3336,6 +3368,11 @@ export class OutputSink {
 			body = parts.reduce((text, part) => `${text}${text === "" || text.endsWith(NL) ? "" : NL}${part}`, "");
 			outputBytes = Buffer.byteLength(view.text, "utf-8");
 			outputLines = logicalLineCount(view.text);
+		} else if (this.#columnSecretClipWithheld) {
+			body =
+				"[output withheld: a configured secret exceeds the retained column-cap context and may have been split]";
+			outputBytes = Buffer.byteLength(body, "utf-8");
+			outputLines = 1;
 		}
 
 		if (this.#columnDroppedBytes > 0) this.#truncated = true;

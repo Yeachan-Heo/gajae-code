@@ -777,10 +777,7 @@ describe("loadSecrets limits", () => {
 		const cwd = path.join(root, "project");
 		const agentDir = path.join(root, "agent");
 		try {
-			await fs.mkdir(cwd, { recursive: true });
-			await fs.mkdir(agentDir, { recursive: true });
 			const secretsPath = path.join(cwd, ".gjc", "secrets.yml");
-			await fs.mkdir(path.dirname(secretsPath), { recursive: true });
 
 			await Bun.write(secretsPath, `# ${`x`.repeat(MAX_SECRETS_FILE_BYTES)}\n[]\n`);
 			await expect(loadSecretsWithStatus(cwd, agentDir)).resolves.toEqual({ entries: [], failed: true });

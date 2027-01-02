@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentMessage } from "@gajae-code/agent-core";
 import * as ai from "@gajae-code/ai";
 import { type Api, getBundledModel, type Model } from "@gajae-code/ai";
 import fc from "fast-check";
+import { MAX_SECRET_CONTENT_BYTES, MAX_SECRETS_ENTRY_COUNT, MAX_SECRETS_FILE_BYTES } from "../src/secrets";
 import * as titleGenerator from "../src/utils/title-generator";
 
 const { generateSessionTitle } = titleGenerator;
@@ -22,7 +24,7 @@ function model(): Model<Api> {
 	return found;
 }
 
-function settings(enabled: boolean) {
+function settings(enabled: boolean, cwd = EMPTY_DIR, agentDir = join(EMPTY_DIR, "agent")) {
 	const selected = model();
 	return {
 		get(key: string) {
@@ -35,10 +37,10 @@ function settings(enabled: boolean) {
 			return undefined;
 		},
 		getCwd() {
-			return EMPTY_DIR;
+			return cwd;
 		},
 		getAgentDir() {
-			return join(EMPTY_DIR, "agent");
+			return agentDir;
 		},
 	} as never;
 }
@@ -96,6 +98,41 @@ describe("session title secret outbound", () => {
 		const straddled = outbound(completeSimple, 1);
 		expect(straddled).not.toContain(TOKEN);
 		expect(straddled).not.toContain(TOKEN.slice(0, 10));
+	});
+
+	it("withholds the title provider request when configured secrets fail to load", async () => {
+		const invalidFiles = [
+			`# ${"x".repeat(MAX_SECRETS_FILE_BYTES)}\n[]\n`,
+			JSON.stringify(
+				Array.from({ length: MAX_SECRETS_ENTRY_COUNT + 1 }, (_, index) => ({
+					type: "plain",
+					content: `secret-${index}`,
+				})),
+			),
+			JSON.stringify([{ type: "plain", content: "x".repeat(MAX_SECRET_CONTENT_BYTES + 1) }]),
+		];
+		const completeSimple = vi.spyOn(ai, "completeSimple").mockResolvedValue({
+			stopReason: "stop",
+			content: [{ type: "toolCall", id: "call", name: "set_title", arguments: { title: "Never Sent" } }],
+		} as never);
+		const selected = model();
+		for (const secretsYml of invalidFiles) {
+			const root = await fs.mkdtemp(join(tmpdir(), "title-secrets-invalid-"));
+			try {
+				await Bun.write(join(root, ".gjc", "secrets.yml"), secretsYml);
+				const title = await generateSessionTitle(
+					"rotate hidden-value-canary today",
+					registry(selected),
+					settings(true, root, join(root, "agent")),
+					undefined,
+					selected,
+				);
+				expect(title).toBeNull();
+				expect(completeSimple).not.toHaveBeenCalled();
+			} finally {
+				await fs.rm(root, { recursive: true, force: true });
+			}
+		}
 	});
 
 	it("obfuscates a rename secret before the 400-character digest cut", async () => {

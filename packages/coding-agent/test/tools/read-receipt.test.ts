@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
-import * as fsPromises from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolContext } from "@gajae-code/agent-core";
@@ -497,8 +496,6 @@ describe("read receipt by default", () => {
 		markitContent = `${`a`.repeat(10_240 - 24)}${secret}tail`;
 
 		const agentDir = path.join(testDir, "agent");
-		await fsPromises.mkdir(agentDir, { recursive: true });
-		await fsPromises.mkdir(path.join(testDir, ".gjc"), { recursive: true });
 		await Bun.write(path.join(agentDir, "config.yml"), "secrets:\n  enabled: true\n");
 		await Bun.write(path.join(testDir, ".gjc", "secrets.yml"), JSON.stringify([{ type: "plain", content: secret }]));
 		const settings = await Settings.loadForScope({ cwd: testDir, agentDir });
@@ -529,8 +526,6 @@ describe("read receipt by default", () => {
 		const leakedFragment = secret.slice(split);
 
 		const agentDir = path.join(testDir, "agent");
-		await fsPromises.mkdir(agentDir, { recursive: true });
-		await fsPromises.mkdir(path.join(testDir, ".gjc"), { recursive: true });
 		await Bun.write(path.join(agentDir, "config.yml"), "secrets:\n  enabled: true\n");
 		await Bun.write(path.join(testDir, ".gjc", "secrets.yml"), JSON.stringify([{ type: "plain", content: secret }]));
 		const localFile = path.join(testDir, "secret-tail.txt");
@@ -571,8 +566,6 @@ describe("read receipt by default", () => {
 		const forms = ["SECRET-NORMALIZED-CANARY-0123456789\tDISPLAY", "SECRET-NORMALIZED-CANARY-0123456789 DISPLAY"];
 
 		const agentDir = path.join(testDir, "normalized-head-agent");
-		await fsPromises.mkdir(agentDir, { recursive: true });
-		await fsPromises.mkdir(path.join(testDir, ".gjc"), { recursive: true });
 		await Bun.write(path.join(agentDir, "config.yml"), "secrets:\n  enabled: true\n");
 		await Bun.write(path.join(testDir, ".gjc", "secrets.yml"), JSON.stringify([{ type: "plain", content: secret }]));
 		const settings = await Settings.loadForScope({ cwd: testDir, agentDir });
@@ -608,8 +601,6 @@ describe("read receipt by default", () => {
 		const leakedFragment = form.slice(split);
 
 		const agentDir = path.join(testDir, "normalized-tail-agent");
-		await fsPromises.mkdir(agentDir, { recursive: true });
-		await fsPromises.mkdir(path.join(testDir, ".gjc"), { recursive: true });
 		await Bun.write(path.join(agentDir, "config.yml"), "secrets:\n  enabled: true\n");
 		await Bun.write(path.join(testDir, ".gjc", "secrets.yml"), JSON.stringify([{ type: "plain", content: secret }]));
 		const localFile = path.join(testDir, "normalized-secret-tail.txt");
@@ -646,8 +637,6 @@ describe("read receipt by default", () => {
 		const projectDir = path.join(testDir, "suppressed-tail-project");
 		const agentDir = path.join(testDir, "suppressed-tail-agent");
 		const file = path.join(projectDir, "suppressed-tail.txt");
-		await fsPromises.mkdir(projectDir, { recursive: true });
-		await fsPromises.mkdir(agentDir, { recursive: true });
 		await Bun.write(file, "x".repeat(20_000));
 		await Bun.write(path.join(agentDir, "config.yml"), "secrets:\n  enabled: true\n");
 		await Bun.write(
@@ -695,8 +684,6 @@ describe("read receipt by default", () => {
 		await Bun.write(file, "not a real pdf");
 		const projectDir = path.join(testDir, "regex-project");
 		const agentDir = path.join(testDir, "regex-agent");
-		await fsPromises.mkdir(projectDir, { recursive: true });
-		await fsPromises.mkdir(agentDir, { recursive: true });
 		const secret = "SECRET-REGEX-CANARY-0123456789-OVERSIZED-PREVIEW";
 		await Bun.write(path.join(agentDir, "config.yml"), "secrets:\n  enabled: true\n");
 		await Bun.write(

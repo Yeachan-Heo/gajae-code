@@ -166,6 +166,8 @@ export interface OutputMeta {
 export interface TruncationOptions {
 	direction: "head" | "tail" | "middle";
 	startLine?: number;
+	/** Authoritative source-line byte count for a partial tail line. */
+	sourceLineBytes?: number;
 	totalFileLines?: number;
 	artifactId?: string;
 	artifactFailureDiagnostic?: string;
@@ -224,7 +226,8 @@ export class OutputMetaBuilder {
 
 		const {
 			direction,
-			startLine = 1,
+			startLine,
+			sourceLineBytes,
 			totalFileLines,
 			artifactId,
 			artifactFailureDiagnostic,
@@ -276,13 +279,21 @@ export class OutputMetaBuilder {
 		let shownEnd: number;
 
 		if (direction === "tail") {
-			shownStart = result.totalLines - outputLines + 1;
-			shownEnd = result.totalLines;
+			shownStart = startLine ?? result.totalLines - outputLines + 1;
+			shownEnd = startLine !== undefined ? shownStart + outputLines - 1 : result.totalLines;
 		} else {
-			shownStart = startLine;
-			shownEnd = startLine + outputLines - 1;
+			shownStart = startLine ?? 1;
+			shownEnd = shownStart + outputLines - 1;
 		}
 
+		const partialLine =
+			direction === "tail" && result.lastLinePartial && startLine !== undefined
+				? {
+						line: shownStart,
+						bytes: outputBytes,
+						sourceBytes: sourceLineBytes ?? result.totalBytes,
+					}
+				: undefined;
 		this.#meta.truncation = {
 			direction,
 			truncatedBy,
@@ -293,6 +304,7 @@ export class OutputMetaBuilder {
 			outputBytes,
 			...(maxBytes !== undefined ? { maxBytes } : {}),
 			shownRange: { start: shownStart, end: shownEnd },
+			...(partialLine ? { partialLine } : {}),
 			artifactId,
 			artifactFailureDiagnostic,
 			nextOffset: direction === "head" ? shownEnd + 1 : undefined,
