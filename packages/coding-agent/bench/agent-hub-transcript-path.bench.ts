@@ -397,9 +397,9 @@ async function runSize(sizeMb: number, scenariosToRun: Set<string>): Promise<Siz
 					try {
 						const detail = (previewKey: string) =>
 							overlay.renderHubDetail(120, 40, { previewKey }).join("\n");
-						await waitFor(() => detail("GJC:child").includes(built.endMarker), 120_000);
 						await waitFor(() => detail("main").includes(built.endMarker), 120_000);
 						await waitFor(() => detail("GJC:child").includes(built.endMarker), 120_000);
+						await waitFor(() => detail("main").includes(built.endMarker), 120_000);
 					} finally {
 						overlay.dispose();
 					}
