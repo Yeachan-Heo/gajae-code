@@ -2474,7 +2474,10 @@ function lifecycleMutationRequest(
 async function resolveCloseAuthority(
 	lifecycle: SessionLifecycleService,
 	sessionId: string,
-): Promise<{ endpointGeneration: number; endpointIncarnation: string }> {
+): Promise<{
+	authority: { endpointGeneration: number; endpointIncarnation: string };
+	retryStoredUncertain: boolean;
+}> {
 	const listed = await lifecycle.list({
 		actor: SDK_SESSION_CLI_LIFECYCLE_ACTOR,
 		capability: "session.list",
@@ -2494,7 +2497,10 @@ async function resolveCloseAuthority(
 	)
 		// Refused while resolving authority: no close request was sent and no key was bound.
 		throw sdkPublicFailure("session_unavailable", { sessionId }, "pre-send");
-	return { endpointGeneration: row.endpointGeneration, endpointIncarnation: row.endpointIncarnation };
+	return {
+		authority: { endpointGeneration: row.endpointGeneration, endpointIncarnation: row.endpointIncarnation },
+		retryStoredUncertain: row.terminalUncertain === true || row.live === false,
+	};
 }
 
 function sessionCloseRequestKey(
@@ -2526,6 +2532,7 @@ async function runRawGlobal(
 	input: JsonRecord,
 	args: SdkSessionCliArgs,
 	lifecycleOverride?: SessionLifecycleService,
+	derivedCloseRequestKey?: string,
 ): Promise<unknown> {
 	if (args.page && operation !== "session.list")
 		throw new SdkSessionCliError("usage", "--page is only available for raw global session.list.", 2);
@@ -2587,7 +2594,19 @@ async function runRawGlobal(
 		throw new SdkSessionCliError("invalid_input", "--idempotency-key is required for lifecycle operations.", 2);
 	const lifecycle = lifecycleOverride ?? createBrokerSessionLifecycleService(agentDir);
 	const timeoutMs = lifecycleRequestTimeoutMs(operation, input);
-	const response = await lifecycle.execute(lifecycleMutationRequest(operation, input, args.idempotencyKey, timeoutMs));
+	let response = await lifecycle.execute(lifecycleMutationRequest(operation, input, args.idempotencyKey, timeoutMs));
+	if (
+		derivedCloseRequestKey !== undefined &&
+		operation === "session.close" &&
+		!response.ok &&
+		response.error.code === "terminal_uncertain" &&
+		input.ifIdle !== true &&
+		input.forceRetireStale !== true &&
+		input.forceReleaseStaleWorktree !== true
+	) {
+		const recoveryKey = `${derivedCloseRequestKey}:recovery`;
+		response = await lifecycle.execute(lifecycleMutationRequest(operation, input, recoveryKey, timeoutMs));
+	}
 	try {
 		if (!response.ok) {
 			const failure = lifecyclePublicFailure(response);
@@ -2718,15 +2737,22 @@ export async function runSdkSessionCli(
 			const lifecycle = deps.lifecycleService ?? createBrokerSessionLifecycleService(agentDir);
 			const hasExplicitAuthority =
 				Object.hasOwn(input, "endpointGeneration") || Object.hasOwn(input, "endpointIncarnation");
-			const authority = hasExplicitAuthority
-				? typeof input.endpointGeneration === "number" &&
+			let authority: { endpointGeneration: number; endpointIncarnation: string } | undefined;
+			let retryStoredUncertain = false;
+			if (hasExplicitAuthority) {
+				authority =
+					typeof input.endpointGeneration === "number" &&
 					Number.isSafeInteger(input.endpointGeneration) &&
 					input.endpointGeneration > 0 &&
 					typeof input.endpointIncarnation === "string" &&
 					/^[a-f0-9]{64}$/u.test(input.endpointIncarnation)
-					? { endpointGeneration: input.endpointGeneration, endpointIncarnation: input.endpointIncarnation }
-					: undefined
-				: await resolveCloseAuthority(lifecycle, sessionId);
+						? { endpointGeneration: input.endpointGeneration, endpointIncarnation: input.endpointIncarnation }
+						: undefined;
+			} else {
+				const resolved = await resolveCloseAuthority(lifecycle, sessionId);
+				authority = resolved.authority;
+				retryStoredUncertain = resolved.retryStoredUncertain;
+			}
 			if (hasExplicitAuthority && authority === undefined)
 				throw new SdkSessionCliError(
 					"invalid_input",
@@ -2734,6 +2760,7 @@ export async function runSdkSessionCli(
 					2,
 				);
 			const target = { ...input, sessionId, ...(authority ?? {}), ...(args.ifIdle ? { ifIdle: true } : {}) };
+			const derivedRequestKey = args.idempotencyKey === undefined;
 			const requestKey =
 				args.idempotencyKey ??
 				`${sessionCloseRequestKey(sessionId, authority!)}${target.ifIdle === true ? ":if-idle" : ""}`;
@@ -2756,6 +2783,7 @@ export async function runSdkSessionCli(
 							idempotencyKey: requestKey,
 						},
 						lifecycle,
+						derivedRequestKey && retryStoredUncertain ? requestKey : undefined,
 					),
 				),
 			);
