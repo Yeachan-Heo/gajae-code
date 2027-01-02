@@ -2405,6 +2405,11 @@ export class ModelSelectorComponent extends Container {
 		}
 	}
 
+	#startRolesSearch(keyData: string): void {
+		this.#openAllModels();
+		this.#handleSearchInput(keyData);
+	}
+
 	#openRoleChainPicker(role: ModelRoleTarget, index: number, append: boolean): void {
 		if (this.#blockProjectShadowedDefaultEdit(role)) return;
 		this.#browseFocused = false;
@@ -4838,6 +4843,8 @@ export class ModelSelectorComponent extends Container {
 		}
 		const targetTab = this.#providers[target.tab];
 		if (!targetTab) return;
+		// Showing the Roles list ends any role picking flow, even when previewing it.
+		if (targetTab.id === ROLES_TAB) this.#clearRoleEditState();
 		if (this.#viewMode === "models" && this.#activeTabIndex === target.tab) {
 			this.#requestRender();
 			return;
@@ -5063,7 +5070,7 @@ export class ModelSelectorComponent extends Container {
 			!this.#presetScopeMenuOpen &&
 			(matchesKey(keyData, "tab") || matchesKey(keyData, "shift+tab"))
 		) {
-			// Cycling through a category is not an explicit exit from a role picker.
+			// Tab/Shift+Tab preview the next category; showing Roles ends any active role picker.
 			this.#previewBrowseItem(this.#browseIndex() + (matchesKey(keyData, "tab") ? 1 : -1));
 			if (!this.#browseFocused && this.#viewMode === "models" && this.#getActiveProviderId()) {
 				this.#refreshSelectedProviderInBackground();
@@ -5161,8 +5168,7 @@ export class ModelSelectorComponent extends Container {
 				return;
 			}
 			if (this.#isSearchPasteInput(keyData)) {
-				this.#openAllModels();
-				this.#handleSearchInput(keyData);
+				this.#startRolesSearch(keyData);
 				return;
 			}
 			const entries = this.#roleBrowserRows();
@@ -5276,9 +5282,7 @@ export class ModelSelectorComponent extends Container {
 				return;
 			}
 			if (printableText !== undefined) {
-				this.#openAllModels();
-				this.#searchInput.handleInput(keyData);
-				this.#filterModels(this.#searchInput.getValue());
+				this.#startRolesSearch(keyData);
 			}
 			return;
 		}

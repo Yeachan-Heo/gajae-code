@@ -169,11 +169,30 @@ function switchToCategory(b: BrowserFixture, label: string): void {
 	throw new Error(`category ${label} not reachable`);
 }
 
+const RAIL_ORDER = ["Roles", "Presets", "All models", "Recent", "Canonical", "ALPHA", "BETA"] as const;
+
 function focusRailDestination(b: BrowserFixture, label: string): void {
 	b.press(KEY.left);
 	for (let i = 0; i < 12; i++) {
-		if (railCursorLabels(b.raw())[0] === label) return;
-		b.press("\t");
+		const current = railCursorLabels(b.raw())[0];
+		if (current === label) return;
+		let key: string = "\t";
+		if (label !== "Roles" && current && RAIL_ORDER.includes(current as (typeof RAIL_ORDER)[number])) {
+			const currentIndex = RAIL_ORDER.indexOf(current as (typeof RAIL_ORDER)[number]);
+			const targetIndex = RAIL_ORDER.indexOf(label as (typeof RAIL_ORDER)[number]);
+			if (targetIndex >= 0) {
+				let forwardPassesRoles = false;
+				for (
+					let step = (currentIndex + 1) % RAIL_ORDER.length;
+					step !== targetIndex;
+					step = (step + 1) % RAIL_ORDER.length
+				) {
+					if (step === 0) forwardPassesRoles = true;
+				}
+				if (forwardPassesRoles) key = "\x1b[Z";
+			}
+		}
+		b.press(key);
 	}
 	throw new Error(`rail destination ${label} not reachable: ${railCursorLabels(b.raw()).join(", ")}`);
 }
@@ -942,7 +961,7 @@ test("focused Browse rail typing matches the global search route across every de
 				const expectedFirst = destination === "BETA" || destination === "Recent" ? "beta/shared" : "alpha/shared";
 				expect(selectedContentLine(b)).toContain(expectedFirst);
 				const header =
-					state in RAIL_MATRIX_HEADERS
+					destination !== "Roles" && state in RAIL_MATRIX_HEADERS
 						? RAIL_MATRIX_HEADERS[state as keyof typeof RAIL_MATRIX_HEADERS]
 						: undefined;
 				if (header) {
@@ -975,7 +994,7 @@ test("focused Browse rail typing matches the global search route across every de
 	}
 });
 
-test("focused Browse rail typing applies Enter to the preserved role target from every destination", async () => {
+test("focused Browse rail typing applies Enter to the preserved role target outside Roles", async () => {
 	const cases = [
 		{ state: "assignment", role: "executor" },
 		{ state: "retry", role: "executor" },
@@ -988,6 +1007,17 @@ test("focused Browse rail typing applies Enter to the preserved role target from
 			const storage = destination === "Recent" ? recentUsageOrderSpy(b) : undefined;
 			try {
 				focusRailDestination(b, destination);
+				if (destination === "Roles") {
+					b.press(..."extra");
+					expect(b.selector.getSearchInput().getValue()).toBe("extra");
+					expect(selectedContentLine(b)).toContain("alpha/extra-0");
+					expect(b.render(110)).not.toContain(header);
+					b.press("\r");
+					expect(b.selections).toEqual([]);
+					expect(b.settings.getModelRole("default")).toBe("alpha/shared");
+					expect(b.settings.get("task.agentModelOverrides").executor).toBe("beta/shared");
+					continue;
+				}
 				b.press(..."extra");
 				expect(b.selector.getSearchInput().getValue()).toBe("extra");
 				expect(b.render(110)).toContain(header);
@@ -1238,19 +1268,83 @@ test("resizing between wide and narrow while in Presets keeps Browse order and c
 	expect(expectActiveRail(findRailLine(wide, "All models")).plain).toContain("All models");
 });
 
-test("narrow category cycling preserves the role assignment in progress", async () => {
-	const b = await browser(false, false, 0, 26, 60);
+type RolePickingFlow = "assignment" | "retry";
+type SelectorLayout = "wide" | "narrow";
+
+const ROLE_PICKING_SLOTS: Record<RolePickingFlow, string> = {
+	assignment: "primary model",
+	retry: "retry 1",
+};
+
+function startRolePicking(b: BrowserFixture, flow: RolePickingFlow, width: number): void {
 	selectRoleRow(b, "EXECUTOR");
+	if (flow === "retry") pressUntilContentSelected(b, line => line.includes("+ retry model"));
 	b.press("\r");
-	expectAssignHeader(b.raw(60), "EXECUTOR", "accent", "primary model");
-	for (const label of ["Recent", "Canonical", "ALPHA", "BETA", "Roles", "Presets", "All models"]) {
+	expectAssignHeader(b.raw(width), "EXECUTOR", "accent", ROLE_PICKING_SLOTS[flow]);
+}
+
+function navigateToRoles(b: BrowserFixture, layout: SelectorLayout, width: number): void {
+	if (layout === "wide") {
+		b.press("\x1b[Z");
+		expect(b.render(width)).toContain("Model presets");
+		b.press("\x1b[Z");
+		return;
+	}
+	for (const label of ["Recent", "Canonical", "ALPHA", "BETA"]) {
 		b.press("\t");
-		if (label !== "Roles") expectAssignHeader(b.raw(60), "EXECUTOR", "accent", "primary model");
 		expectNarrowCategory(b, label);
 	}
-	expect(b.selections).toEqual([]);
-	b.press("\r", "\r");
-	expect(b.selections).toEqual([expect.objectContaining({ role: "executor", selector: "beta/shared" })]);
+	b.press("\t");
+	expectNarrowCategory(b, "Roles");
+}
+
+test("showing Roles clears role picking in wide and narrow layouts for assignment and chain targets", async () => {
+	for (const layout of ["wide", "narrow"] as const) {
+		const width = layout === "wide" ? 110 : 60;
+		for (const flow of ["assignment", "retry"] as const) {
+			const b = await browser(false, false, 1, 26, width);
+			startRolePicking(b, flow, width);
+			if (layout === "narrow") {
+				for (const label of ["Recent", "Canonical", "ALPHA", "BETA"]) {
+					b.press("\t");
+					expectNarrowCategory(b, label);
+					expectAssignHeader(b.raw(width), "EXECUTOR", "accent", ROLE_PICKING_SLOTS[flow]);
+				}
+				b.press("\t");
+				expectNarrowCategory(b, "Roles");
+			} else {
+				navigateToRoles(b, layout, width);
+			}
+			const roles = b.render(width);
+			expect(roles).not.toContain("Assign ");
+			expect(roles).toContain("Cycle:");
+			b.press("\x1b[Z");
+			const after = b.render(width);
+			expect(after).not.toContain("Assign ");
+			expect(after).toContain("Models · BETA");
+			expect(b.selections).toEqual([]);
+		}
+	}
+});
+
+test("typing and pasting on Roles after category navigation are plain searches with no role target", async () => {
+	for (const layout of ["wide", "narrow"] as const) {
+		const width = layout === "wide" ? 110 : 60;
+		for (const flow of ["assignment", "retry"] as const) {
+			for (const input of ["type", "paste"] as const) {
+				const b = await browser(false, false, 1, 26, width);
+				startRolePicking(b, flow, width);
+				navigateToRoles(b, layout, width);
+				expect(b.render(width)).not.toContain("Assign ");
+				if (input === "paste") b.press(bracketedPaste("extra"));
+				else b.press(..."extra");
+				expect(b.selector.getSearchInput().getValue()).toBe("extra");
+				expect(b.render(width)).toContain("> extra");
+				expect(b.render(width)).not.toContain("Assign ");
+				expect(b.selections).toEqual([]);
+			}
+		}
+	}
 });
 
 test("narrow category hints match the real keys and stay bounded at 60 and 28 columns", async () => {
