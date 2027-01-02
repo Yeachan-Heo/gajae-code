@@ -175,6 +175,7 @@ const serviceProviderMap: Record<string, KeyResolver> = {
 	searchapi: "SEARCHAPI_API_KEY",
 	serpapi: "SERPAPI_API_KEY",
 	olostep: "OLOSTEP_API_KEY",
+	automatio: "AUTOMATIO_API_KEY",
 	// Kiro API keys use the ksk_ prefix; preserve the AWS bearer fallback for OAuth.
 	kiro: () => {
 		const apiKey = $credentialEnv("KIRO_API_KEY");

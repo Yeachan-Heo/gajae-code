@@ -13,7 +13,7 @@
 import { type AuthStorage, getEnvApiKey } from "@gajae-code/ai/core";
 import type { SearchResponse, SearchSource } from "../../../web/search/types";
 import { SearchProviderError } from "../../../web/search/types";
-import { clampNumResults, dateToAgeSeconds } from "../utils";
+import { clampNumResults, toAgeSeconds } from "../utils";
 import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
 import { classifyProviderHttpError, withHardTimeout } from "./utils";
@@ -28,17 +28,6 @@ const MAX_ERROR_MESSAGE_CHARS = 200;
 /** Whitespace, control, and format characters that remote text must not carry through. */
 const UNSAFE_TEXT_RUN = /[\s\p{Cc}\p{Cf}]+/gu;
 const UNSAFE_URL_CHAR = /[\s\p{Cc}\p{Cf}]/u;
-const RELATIVE_DATE = /^(\d+) (second|minute|hour|day|week|month|year)s? ago$/;
-
-const UNIT_SECONDS: Record<string, number> = {
-	second: 1,
-	minute: 60,
-	hour: 3600,
-	day: 86_400,
-	week: 604_800,
-	month: 2_592_000,
-	year: 31_536_000,
-};
 
 function asRecord(value: unknown): Record<string, unknown> | null {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
@@ -65,12 +54,6 @@ function usableUrl(value: unknown): URL | null {
 
 function isGoogleRedirect(url: URL): boolean {
 	return /(?:^|\.)google\.com$/.test(url.hostname) && url.pathname === "/goto";
-}
-
-/** Google dates are either absolute ("Sep 8, 2023") or relative ("3 days ago"). */
-function toAgeSeconds(date: string): number | undefined {
-	const relative = RELATIVE_DATE.exec(date);
-	return relative ? Number(relative[1]) * UNIT_SECONDS[relative[2]] : dateToAgeSeconds(date);
 }
 
 /** Map one organic row to a source, or null when the row has no http(s) URL to cite. */
