@@ -2195,6 +2195,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				const boundedMeta = outputMeta().truncationWindows(fullWindow, { maxBytes: budgetBytes }).get()?.truncation;
 				if (boundedMeta) {
 					resultBuilder.truncationMeta(boundedMeta);
+					if (details.truncation) {
+						details.truncation = { ...details.truncation, totalLines, totalBytes: fullTextBytes };
+					}
 				} else {
 					resultBuilder.truncationWindows(metadataWindow, { maxBytes: budgetBytes });
 				}
@@ -3360,7 +3363,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				return this.#buildInMemoryMultiRangeResult(selectorInput.text, parsedUrlTarget.ranges, {
 					details: { ...cached.details },
 					sourceUrl: cached.details.finalUrl,
-					disclosurePath: parsedUrlTarget.raw ? `${cached.details.url}:raw` : cached.details.url,
+					disclosurePath: parsedUrlTarget.raw ? `${parsedUrlTarget.path}:raw` : parsedUrlTarget.path,
 					entityLabel: "URL output",
 					immutable: true,
 					raw: parsedUrlTarget.raw,
@@ -4034,7 +4037,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 							boundedRawRange && firstLineExceedsLimit && (firstLinePreview?.text ?? "").length > 0;
 
 						const truncation: TruncationResult = {
-							content: selectedContent,
+							content:
+								boundedRawRange && firstLineExceedsLimit ? (firstLinePreview?.text ?? "") : selectedContent,
 							truncated: wasTruncated,
 							truncatedBy: stoppedByByteLimit ? "bytes" : wasTruncated ? "lines" : undefined,
 							totalLines: boundedRawRange ? totalFileLines : totalSelectedLines,

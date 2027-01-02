@@ -175,9 +175,9 @@ export function isReadableUrlPath(value: string): boolean {
 // A trailing `:range:raw` / `:raw:range` wins over a literal colon in the URL path, query, or
 // fragment; encode literal colon tails (for example `%3A1`) when they would otherwise parse.
 // A trailing `:raw` may follow a query or fragment, and range/compound selectors are peeled
-// after query/fragment trailing data too. Bare numeric suffixes follow the historical
-// selector precedence (so append `/` before `:N` when the colon is a URL port), and a literal
-// `:<digits>` path tail before `:raw` is preserved.
+// after query/fragment trailing data too. Bare numeric suffixes follow the historical selector
+// precedence: keep a URL port with a trailing slash (`https://example.com:80/`) and add `/:N`
+// after it for a line selector; a literal `:<digits>` path tail before `:raw` is preserved.
 const URL_LINE_RANGE_CHUNK_RE = /^(\d+)(?:([-+])(\d+))?$/;
 
 export interface UrlLineRange {
@@ -355,7 +355,7 @@ function tryExtractEmbeddedUrlSelector(readPath: string): { path: string; sel?: 
 	if (innerColonIndex > 0) {
 		const innerSelector = basePath.slice(innerColonIndex + 1);
 		const innerKind = urlSelectorChunkKind(innerSelector);
-		const preserveRawPathColon = candidateKind === "raw" && isBareNumericLineSelector(innerSelector);
+		const preserveRawPathColon = baseValid && candidateKind === "raw" && isBareNumericLineSelector(innerSelector);
 		if (innerKind !== null && innerKind !== candidateKind && !preserveRawPathColon) {
 			const peeledBase = basePath.slice(0, innerColonIndex);
 			const inQueryOrFragment = isAfterUrlQueryOrFragment(readPath, innerColonIndex);

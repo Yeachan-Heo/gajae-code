@@ -200,6 +200,12 @@ describe("read raw line ranges", () => {
 			shownRange: { start: 2, end: 2 },
 			nextOffset: 3,
 		});
+		expect(beforeOversized.details?.truncation).toMatchObject({
+			totalLines: 6,
+			totalBytes: contentBytes,
+			outputLines: 1,
+			outputBytes: 6,
+		});
 
 		const settings = Settings.isolated({ "read.summarize.enabled": false });
 		try {
@@ -557,6 +563,25 @@ describe("read raw line ranges", () => {
 			offset: 7,
 			limit: 2,
 		});
+		expect(parseReadUrlTarget("https://example.com:8080:raw")).toEqual({
+			path: "https://example.com:8080",
+			raw: true,
+		});
+		expect(parseReadUrlTarget("https://example.com:8080:7:raw")).toEqual({
+			path: "https://example.com:8080",
+			raw: true,
+			offset: 7,
+		});
+		expect(parseReadUrlTarget("https://user:pass@localhost:3000:5:raw")).toEqual({
+			path: "https://user:pass@localhost:3000",
+			raw: true,
+			offset: 5,
+		});
+		expect(parseReadUrlTarget("https://[2606:4700:4700::1111]:8443:5:raw")).toEqual({
+			path: "https://[2606:4700:4700::1111]:8443",
+			raw: true,
+			offset: 5,
+		});
 		expect(parseReadUrlTarget("https://example.com:8080")).toEqual({
 			path: "https://example.com",
 			raw: false,
@@ -814,6 +839,42 @@ describe("read raw line ranges", () => {
 		}
 	});
 
+	it("keeps URL multi-range continuation selectors replayable when the requested URL normalizes differently", async () => {
+		const baseUrl = "https://8.8.8.8";
+		const body = Array.from({ length: 400 }, (_, index) => `body ${index + 1} ${"X".repeat(600)}`).join("\n");
+		let fetches = 0;
+		const pageSpy = vi.spyOn(scrapers, "loadPage").mockImplementation(async () => {
+			fetches += 1;
+			return {
+				ok: true,
+				status: 200,
+				contentType: "text/plain",
+				finalUrl: "https://8.8.8.8/redirected",
+				content: body,
+			};
+		});
+		try {
+			const tool = new ReadTool(createSession(tmpDir));
+			const result = await tool.execute("normalized-redirect-cap", {
+				path: `${baseUrl}:1-300,350-351:raw`,
+				truncation: "head",
+			});
+			const text = textOf(result);
+			expect(text).toContain(`${baseUrl}:raw:`);
+			const continuation = /re-read (\S+) to continue/.exec(text)?.[1];
+			expect(continuation).toBeDefined();
+			const follow = await tool.execute("normalized-redirect-cap-follow", {
+				path: continuation!,
+				truncation: "head",
+			});
+			expect(textOf(follow)).toContain("body ");
+			expect(textOf(follow)).not.toContain("failed");
+			expect(fetches).toBe(1);
+		} finally {
+			pageSpy.mockRestore();
+		}
+	});
+
 	it("keeps bounded raw head cap metadata on the selected range", async () => {
 		const file = path.join(tmpDir, "bounded-cap-meta.txt");
 		const lines = [
@@ -861,6 +922,8 @@ describe("read raw line ranges", () => {
 			nextOffset: 4,
 			maxBytes: 2 * 1024 * 1024,
 		});
+		expect(onOversized.details?.truncation?.content.length).toBe(2 * 1024 * 1024);
+		expect(onOversized.details?.truncation?.content.startsWith("A")).toBe(true);
 
 		const both = await tool.execute("bounded-cap-both", {
 			path: `${file}:3-6:raw`,
