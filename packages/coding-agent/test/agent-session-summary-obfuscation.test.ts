@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AssistantMessage, Context } from "@gajae-code/ai";
 import * as ai from "@gajae-code/ai";
@@ -96,8 +95,7 @@ describe("summary requests obfuscate registered secrets", () => {
 		}
 
 		const cwd = tempDir.path();
-		fs.mkdirSync(path.join(cwd, ".gjc"), { recursive: true });
-		fs.writeFileSync(path.join(cwd, ".gjc", "secrets.yml"), secretsYml);
+		await Bun.write(path.join(cwd, ".gjc", "secrets.yml"), secretsYml);
 
 		const authStorage = await AuthStorage.create(path.join(cwd, "testauth.db"));
 		authStorages.push(authStorage);
