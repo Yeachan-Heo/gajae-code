@@ -1,8 +1,8 @@
 import type { DesktopMessage, DesktopMessageBlock } from "@gajae-code/desktop-host/protocol";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
-import { request } from "./bridge";
 import { Button, ErrorBanner } from "./components";
 import { t } from "./i18n";
+import { useWorkspaceBridge, type WorkspaceBridge } from "./RemoteWorkspace";
 
 interface AssistantBodyPayload {
 	text: string;
@@ -16,6 +16,8 @@ interface InflightRequest {
 
 interface ChunkRuntime {
 	identity: string;
+	/** The workspace requester whose replies populate this runtime. */
+	requester: WorkspaceBridge["request"];
 	/** Chunk text by `index:hash`; an unchanged prefix survives appends in the same session and epoch. */
 	cache: Map<string, string>;
 	/** Requests currently in flight, keyed like `cache`. */
@@ -180,6 +182,7 @@ export function AssistantBody({
 	view?: string;
 	children: (message: DesktopMessage) => ReactNode;
 }) {
+	const { request } = useWorkspaceBridge();
 	const bodyRef = message.bodyRef;
 	const identity = bodyRef ? `${bodyRef.sessionId}\u0000${message.id}\u0000${bodyRef.secretEpoch}\u0000${view}` : "";
 	const chunksKey = bodyRef ? bodyRef.chunks.join("\u0000") : "";
@@ -189,6 +192,11 @@ export function AssistantBody({
 	const runtimeRef = useRef<ChunkRuntime | null>(null);
 	const latestRef = useRef<LatestBody | null>(null);
 	const lastVisibleRef = useRef<LastVisibleBody | null>(null);
+	const requestRef = useRef(request);
+	if (requestRef.current !== request) {
+		requestRef.current = request;
+		lastVisibleRef.current = null;
+	}
 	const mountedRef = useRef(true);
 	const generation = bodyGeneration(message, view);
 	if (lastVisibleRef.current && lastVisibleRef.current.identity !== generation) lastVisibleRef.current = null;
@@ -216,8 +224,16 @@ export function AssistantBody({
 	const pump = useCallback(() => {
 		const latest = latestRef.current;
 		const runtime = runtimeRef.current;
-		if (!mountedRef.current || !latest || !runtime || runtime.identity !== latest.identity) return;
+		if (
+			!mountedRef.current ||
+			!latest ||
+			!runtime ||
+			runtime.identity !== latest.identity ||
+			runtime.requester !== requestRef.current
+		)
+			return;
 		const { identity: owner, messageId, sessionId, chunks, chunksKey: currentChunksKey } = latest;
+		const requester = requestRef.current;
 		const keys = chunks.map((hash, index) => `${index}:${hash}`);
 		const currentKeys = new Set(keys);
 		for (const [key, entry] of [...runtime.inflight]) if (!currentKeys.has(key)) entry.cancel();
@@ -263,6 +279,7 @@ export function AssistantBody({
 				!finished &&
 				mountedRef.current &&
 				runtimeRef.current === runtime &&
+				runtime.requester === requestRef.current &&
 				latestRef.current?.identity === owner &&
 				runtime.currentKeys.has(key) &&
 				runtime.inflight.get(key)?.token === token;
@@ -286,7 +303,7 @@ export function AssistantBody({
 						drop();
 						pump();
 					}, BODY_REQUEST_TIMEOUT_MS);
-					void request<{ text: string }>("message.body", { sessionId, messageId, index, hash }, undefined, {
+					void requester<{ text: string }>("message.body", { sessionId, messageId, index, hash }, undefined, {
 						signal: controller.signal,
 					})
 						.then(result => {
@@ -328,7 +345,7 @@ export function AssistantBody({
 							}
 							release();
 							if (releaseCurrent === release) releaseCurrent = undefined;
-							pump();
+							if (runtimeRef.current === runtime) pump();
 						});
 				},
 			};
@@ -350,7 +367,7 @@ export function AssistantBody({
 		runtime.parsedKey = currentChunksKey;
 		setError(previous => (previous?.identity === owner ? null : previous));
 		setLoaded({ identity: owner, body });
-	}, []);
+	}, [request]);
 
 	useEffect(() => {
 		const latest = latestRef.current;
@@ -362,10 +379,12 @@ export function AssistantBody({
 			return;
 		}
 		let runtime = runtimeRef.current;
-		if (!runtime || runtime.identity !== latest.identity) {
+		const requesterChanged = runtime !== null && runtime.requester !== request;
+		if (!runtime || runtime.identity !== latest.identity || requesterChanged) {
 			cancelRuntime(runtime);
 			runtime = {
 				identity: latest.identity,
+				requester: request,
 				cache: new Map(),
 				inflight: new Map(),
 				failed: new Set(),
@@ -374,11 +393,11 @@ export function AssistantBody({
 				parsedKey: null,
 			};
 			runtimeRef.current = runtime;
-			setLoaded(previous => (previous?.identity === latest.identity ? previous : null));
-			setError(previous => (previous?.identity === latest.identity ? previous : null));
+			setLoaded(previous => (previous?.identity === latest.identity && !requesterChanged ? previous : null));
+			setError(previous => (previous?.identity === latest.identity && !requesterChanged ? previous : null));
 		}
 		pump();
-	}, [chunksKey, identity, message.id, pump]);
+	}, [chunksKey, identity, message.id, pump, request]);
 
 	const resolved = loaded?.identity === identity ? applyBody(message, loaded.body) : undefined;
 	const visibleError = error?.identity === identity ? error : undefined;
@@ -401,7 +420,7 @@ export function AssistantBody({
 	const retry = () => {
 		const latest = latestRef.current;
 		const runtime = runtimeRef.current;
-		if (!latest || !runtime || runtime.identity !== latest.identity) return;
+		if (!latest || !runtime || runtime.identity !== latest.identity || runtime.requester !== request) return;
 		const owner = latest.identity;
 		runtime.failed.clear();
 		runtime.parseFailedKey = null;

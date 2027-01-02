@@ -11,7 +11,7 @@ export class StatePublishedError extends Error {
 /** Sync the new bytes before publication and the renamed entry before acknowledging the write. */
 export async function writeDesktopState(
 	directory: string,
-	name: "catalog" | "deliveries",
+	name: "catalog" | "deliveries" | "connections",
 	content: string,
 ): Promise<void> {
 	const temporary = path.join(directory, `${name}.${crypto.randomUUID()}.tmp`);

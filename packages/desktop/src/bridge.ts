@@ -6,6 +6,7 @@ import type {
 	DesktopFrame,
 	DesktopMethod,
 	DesktopRequest,
+	RemoteStatus,
 } from "@gajae-code/desktop-host/protocol";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -152,6 +153,73 @@ export async function request<T>(
 	} finally {
 		signal?.removeEventListener("abort", abort);
 	}
+}
+
+export function remoteAction<T>(action: string, params: Record<string, unknown> = {}): Promise<T> {
+	return request<T>("remote", { ...params, action });
+}
+
+export async function observeRemote(listener: (state: RemoteStatus) => void): Promise<() => void> {
+	let received = false;
+	const stop = await subscribe(frame => {
+		if (frame.type !== "remote-status") return;
+		received = true;
+		listener(frame.state);
+	});
+	try {
+		const state = await remoteAction<RemoteStatus>("status");
+		if (!received) listener(state);
+		return stop;
+	} catch (error) {
+		stop();
+		throw error;
+	}
+}
+
+/** Bind every request and subscription to the link that rendered the controls. */
+export function remoteClient(
+	target: string,
+	generation: string,
+): { request: typeof request; subscribe: typeof subscribe } {
+	return {
+		subscribe: listener =>
+			subscribe(frame => {
+				if (frame.type === "remote-frame" && frame.target === target && frame.generation === generation)
+					listener(frame.frame);
+			}),
+		request: async <T>(
+			method: DesktopMethod,
+			params: Record<string, unknown> = {},
+			id: string = crypto.randomUUID(),
+			options: RequestOptions = {},
+		): Promise<T> => {
+			validateDesktopRequest(method, params, id);
+			const inner: DesktopRequest = { method, params, id };
+			const response = await request<Extract<DesktopFrame, { type: "response" }>>(
+				"remote",
+				{
+					action: "request",
+					target,
+					generation,
+					request: inner,
+				},
+				crypto.randomUUID(),
+				options,
+			);
+			if (response.type !== "response" || response.id !== id)
+				throw new DesktopRequestError(id, "Unexpected remote response", "unknown");
+			if (!response.ok)
+				throw new DesktopRequestError(
+					id,
+					response.error,
+					response.deliveryDisposition,
+					response.preferenceOutcome,
+					response.connectionRefusal,
+					response.errorCode,
+				);
+			return response.result as T;
+		},
+	};
 }
 
 export async function openExternalUrl(url: string): Promise<void> {

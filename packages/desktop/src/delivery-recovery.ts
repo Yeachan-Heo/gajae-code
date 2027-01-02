@@ -1,6 +1,22 @@
 import type { DesktopDeliveryReceipt } from "@gajae-code/desktop-host/protocol";
 import type { DesktopAttachmentDraft } from "./AttachmentPicker";
+import { LOCAL_DRAFTS_KEY } from "./composer-draft";
 import { t } from "./i18n";
+
+/** The local host keeps its existing names; a remote host owns one namespace per target. */
+function namespaceHost(host?: string): string | undefined {
+	return host ? host : undefined;
+}
+
+export function draftStorageKey(host?: string): string {
+	const scoped = namespaceHost(host);
+	return scoped ? `${LOCAL_DRAFTS_KEY}:${scoped}` : LOCAL_DRAFTS_KEY;
+}
+
+export function recoveryDatabaseName(host?: string): string {
+	const scoped = namespaceHost(host);
+	return scoped ? `gjc.desktop.delivery-recovery:${scoped}` : "gjc.desktop.delivery-recovery";
+}
 
 export interface DeliveryRecovery {
 	id: string;
@@ -76,21 +92,24 @@ export interface DurableDraft {
 	attachments: DesktopAttachmentDraft[];
 }
 
-let database: Promise<IDBDatabase> | undefined;
-function openDatabase(): Promise<IDBDatabase> {
-	if (database) return database;
+const databases = new Map<string, Promise<IDBDatabase>>();
+function openDatabase(host?: string): Promise<IDBDatabase> {
+	const name = recoveryDatabaseName(host);
+	const existing = databases.get(name);
+	if (existing) return existing;
 	const { promise, resolve, reject } = Promise.withResolvers<IDBDatabase>();
-	database = promise;
+	databases.set(name, promise);
 	let rejected = false;
 	const fail = (error: Error) => {
 		if (rejected) return;
 		rejected = true;
-		if (database === promise) database = undefined;
+		if (databases.get(name) === promise) databases.delete(name);
 		reject(error);
 	};
 	let open: IDBOpenDBRequest;
 	try {
-		open = indexedDB.open("gjc.desktop.delivery-recovery", 2);
+		// The local host keeps its existing database name; a remote host gets its own.
+		open = namespaceHost(host) ? indexedDB.open(name, 2) : indexedDB.open("gjc.desktop.delivery-recovery", 2);
 	} catch (error) {
 		fail(error instanceof Error ? error : new Error(String(error)));
 		return promise;
@@ -109,10 +128,10 @@ function openDatabase(): Promise<IDBDatabase> {
 		}
 		db.onversionchange = () => {
 			db.close();
-			if (database === promise) database = undefined;
+			if (databases.get(name) === promise) databases.delete(name);
 		};
 		db.onclose = () => {
-			if (database === promise) database = undefined;
+			if (databases.get(name) === promise) databases.delete(name);
 		};
 		resolve(db);
 	};
@@ -128,24 +147,30 @@ function transactionResult<T>(tx: IDBTransaction, result: () => T): Promise<T> {
 	return promise;
 }
 
-async function transact<T>(mode: IDBTransactionMode, action: (store: IDBObjectStore) => IDBRequest<T>): Promise<T> {
-	const db = await openDatabase();
+async function transact<T>(
+	host: string | undefined,
+	mode: IDBTransactionMode,
+	action: (store: IDBObjectStore) => IDBRequest<T>,
+): Promise<T> {
+	const db = await openDatabase(host);
 	const tx = db.transaction("deliveries", mode);
 	const operation = action(tx.objectStore("deliveries"));
 	return transactionResult(tx, () => operation.result);
 }
 
 /** Records come back in submission order; the store itself orders them by id. */
-export const loadDeliveries = async () => {
-	const entries = await transact<DeliveryRecovery[]>("readonly", store => store.getAll());
+export const loadDeliveries = async (host?: string) => {
+	const entries = await transact<DeliveryRecovery[]>(host, "readonly", store => store.getAll());
 	seedDeliverySequence(entries);
 	return entries.sort((left, right) => (left.sequence ?? 0) - (right.sequence ?? 0));
 };
-export const saveDelivery = (entry: DeliveryRecovery) => transact<IDBValidKey>("readwrite", store => store.put(entry));
-export const deleteDelivery = (id: string) => transact<undefined>("readwrite", store => store.delete(id));
+export const saveDelivery = (entry: DeliveryRecovery, host?: string) =>
+	transact<IDBValidKey>(host, "readwrite", store => store.put(entry));
+export const deleteDelivery = (id: string, host?: string) =>
+	transact<undefined>(host, "readwrite", store => store.delete(id));
 
-export async function loadDrafts(): Promise<DurableDraft[]> {
-	const db = await openDatabase();
+export async function loadDrafts(host?: string): Promise<DurableDraft[]> {
+	const db = await openDatabase(host);
 	const tx = db.transaction("drafts", "readonly");
 	const result = tx.objectStore("drafts").getAll();
 	// Records saved before revisions existed rank below any revisioned localStorage copy.
@@ -157,8 +182,8 @@ export async function loadDrafts(): Promise<DurableDraft[]> {
 	);
 }
 
-export async function saveDrafts(drafts: DurableDraft[]): Promise<void> {
-	const db = await openDatabase();
+export async function saveDrafts(drafts: DurableDraft[], host?: string): Promise<void> {
+	const db = await openDatabase(host);
 	const tx = db.transaction("drafts", "readwrite");
 	try {
 		for (const draft of drafts) tx.objectStore("drafts").put(draft);
@@ -170,8 +195,12 @@ export async function saveDrafts(drafts: DurableDraft[]): Promise<void> {
 }
 
 /** The draft and delivery marker become durable together, or neither does. */
-export async function commitDraftAndDelivery(entry: DeliveryRecovery, draft: DurableDraft): Promise<void> {
-	const db = await openDatabase();
+export async function commitDraftAndDelivery(
+	entry: DeliveryRecovery,
+	draft: DurableDraft,
+	host?: string,
+): Promise<void> {
+	const db = await openDatabase(host);
 	const tx = db.transaction(["deliveries", "drafts"], "readwrite");
 	try {
 		tx.objectStore("drafts").put(draft);

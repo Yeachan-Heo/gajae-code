@@ -16,7 +16,7 @@ import type {
 	DesktopProviderSetupResult,
 } from "@gajae-code/desktop-host/protocol";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { DesktopRequestError, openExternalUrl, request, subscribe } from "./bridge";
+import { DesktopRequestError, openExternalUrl } from "./bridge";
 import { Modal } from "./components";
 import { t } from "./i18n";
 import { providerErrorText } from "./ProviderMethods";
@@ -38,6 +38,7 @@ import {
 	providerMethods,
 	visibleFlow,
 } from "./provider-status";
+import { useWorkspaceBridge } from "./RemoteWorkspace";
 
 export interface ProvidersDialogProps {
 	connected: boolean;
@@ -85,6 +86,7 @@ function unavailable(failure: unknown): boolean {
  * response, and `locked` admits one request at a time. Closing never cancels a flow.
  */
 function useProviderAuthorization(connected: boolean, models: readonly DesktopModel[]) {
+	const { request, subscribe } = useWorkspaceBridge();
 	const [providers, setProviders] = useState<DesktopAuthProvider[]>([]);
 	/** Display names typed for providers this dialog added, by provider id. */
 	const [typedNames, setTypedNames] = useState<ReadonlyMap<string, string>>(() => new Map());

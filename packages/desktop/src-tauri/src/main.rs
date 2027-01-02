@@ -395,6 +395,12 @@ where
 							value.get("ok") == Some(&Value::Bool(false))
 								&& matches!(disposition.as_str(), Some("refused" | "failed" | "unknown"))
 						}),
+						Some("remote-status") => value.get("state").is_some_and(Value::is_object),
+						Some("remote-frame") => {
+							value.get("target").is_some_and(Value::is_string)
+								&& value.get("generation").is_some_and(Value::is_string)
+								&& value.get("frame").is_some_and(Value::is_object)
+						},
 						Some("fatal") => value.get("error").is_some_and(Value::is_string),
 						Some(
 							"snapshot" | "session" | "auth" | "activity" | "gate" | "operator" | "btw",
@@ -564,6 +570,7 @@ fn encode_engine_request(request: &Value) -> Result<Vec<u8>, String> {
 	if !matches!(
 		method,
 		"bootstrap"
+			| "remote"
 			| "project.open"
 			| "session.create"
 			| "session.select"

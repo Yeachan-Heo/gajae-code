@@ -12,9 +12,10 @@ import {
 import { FileUp, Paperclip, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { AttachmentPreview } from "./AttachmentPreview";
-import { request } from "./bridge";
+import { request as localRequest } from "./bridge";
 import { Button } from "./components";
 import { t } from "./i18n";
+import type { WorkspaceBridge } from "./RemoteWorkspace";
 
 type LocalMedia = { kind: "video" | "audio"; name: string; file: File };
 type DraftAttachment = Exclude<DesktopAttachment, { uploadId: string }> | LocalMedia;
@@ -130,6 +131,7 @@ export function readyDesktopAttachments(drafts: DesktopAttachmentDraft[]): Draft
 export async function uploadDesktopAttachments(
 	drafts: DesktopAttachmentDraft[],
 	owner: { sessionId: string; sessionGeneration: number | null; writerId?: string },
+	requester: WorkspaceBridge["request"] = localRequest,
 ): Promise<DesktopAttachment[]> {
 	const result: DesktopAttachment[] = [];
 	for (const item of readyDesktopAttachments(drafts)) {
@@ -143,7 +145,7 @@ export async function uploadDesktopAttachments(
 		const chunk = 512 * 1024;
 		for (let offset = 0; offset < file.size; offset += chunk) {
 			const data = encodeBase64(new Uint8Array(await file.slice(offset, offset + chunk).arrayBuffer()));
-			const response = await request<{ uploadId: string }>("media.upload", {
+			const response = await requester<{ uploadId: string }>("media.upload", {
 				...owner,
 				kind,
 				name,

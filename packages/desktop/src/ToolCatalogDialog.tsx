@@ -3,9 +3,9 @@ import type { DesktopToolInfo, DesktopToolOrigin } from "@gajae-code/desktop-hos
 import { Search } from "lucide-react";
 import type { KeyboardEvent, RefObject } from "react";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { request } from "./bridge";
 import { Button, ErrorBanner, Modal } from "./components";
 import { t } from "./i18n";
+import { useWorkspaceBridge } from "./RemoteWorkspace";
 
 /** A validated `tools.list` answer: one entry per name `tools.set` accepts, in SDK order. */
 export interface ToolCatalog {
@@ -413,6 +413,7 @@ export interface ToolCatalogDialogProps {
  * turn cancels a tool search that is still activating tools.
  */
 export function ToolCatalogDialog({ session, connected, onClose }: ToolCatalogDialogProps) {
+	const { request } = useWorkspaceBridge();
 	const sessionId = session.id;
 	const [catalog, setCatalog] = useState<ToolCatalog | null>(null);
 	const [reading, setReading] = useState(true);

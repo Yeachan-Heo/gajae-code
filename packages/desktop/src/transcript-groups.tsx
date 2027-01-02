@@ -2,8 +2,9 @@ import type { DesktopMessage, DesktopSession } from "@gajae-code/desktop-host/pr
 import type { DesktopToolDetail, DesktopToolFamily } from "@gajae-code/desktop-host/tool-protocol";
 import { ChevronRight, CircleAlert } from "lucide-react";
 import { Fragment, type ReactNode, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { request } from "./bridge";
+import { request as localRequest } from "./bridge";
 import { type MessageKey, t } from "./i18n";
+import { useWorkspaceBridge, type WorkspaceBridge } from "./RemoteWorkspace";
 import { ToolCallLine, ToolDetailContext, type ToolDetailSource } from "./ToolCallCard";
 
 /** One rendered transcript entry. */
@@ -273,11 +274,15 @@ export interface TranscriptEntryProps {
 }
 
 /** `tool.detail` for one conversation, checked to be a detail for the requested call. */
-function toolDetailSource(sessionId: string, directory: string | undefined): ToolDetailSource {
+function toolDetailSource(
+	sessionId: string,
+	directory: string | undefined,
+	requester: WorkspaceBridge["request"] = localRequest,
+): ToolDetailSource {
 	return {
 		...(directory ? { directory } : {}),
 		async load(callId) {
-			const value = await request<unknown>("tool.detail", { sessionId, callId });
+			const value = await requester<unknown>("tool.detail", { sessionId, callId });
 			if (!value || typeof value !== "object" || (value as { callId?: unknown }).callId !== callId)
 				throw new Error(t("tools.detailInvalid"));
 			return value as DesktopToolDetail;
@@ -290,9 +295,10 @@ function toolDetailSource(sessionId: string, directory: string | undefined): Too
  * other entry message by message through `renderMessage`.
  */
 export function TranscriptEntry({ item, session, directory, connected, renderMessage }: TranscriptEntryProps) {
+	const { request } = useWorkspaceBridge();
 	const source = useMemo(
-		() => (connected ? toolDetailSource(session.id, directory) : null),
-		[connected, session.id, directory],
+		() => (connected ? toolDetailSource(session.id, directory, request) : null),
+		[connected, session.id, directory, request],
 	);
 	return (
 		<ToolDetailContext.Provider value={source}>

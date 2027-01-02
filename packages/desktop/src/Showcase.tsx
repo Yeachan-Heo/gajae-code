@@ -15,6 +15,7 @@ import { type ComponentProps, useState } from "react";
 import { AttachmentList, AttachmentPicker, type DesktopAttachmentDraft } from "./AttachmentPicker";
 import gajaeMark from "./assets/gajae-mark.png";
 import { BtwPanel, type BtwPanelProps } from "./BtwPanel";
+import { Connections } from "./Connections";
 import {
 	Button,
 	Composer,
@@ -35,6 +36,7 @@ import { ModelPicker, type PickerModelRole, type PickerSelectionScope } from "./
 import { ProvidersSummary } from "./ProvidersPanel";
 import { ProvidersShowcase, ProvidersShowcaseNav } from "./ProvidersShowcase";
 import { ReasoningSelect } from "./ReasoningSelect";
+import type { RemoteStatus } from "./remote-types";
 import { SessionHudPanel, type SessionHudPanelProps } from "./SessionHudPanel";
 import { SessionWorkPanel } from "./SessionWorkPanel";
 import { SettingsSection, type SettingsTab, SettingsTabs, settingsPanelId, settingsTabId } from "./SettingsTabs";
@@ -1331,8 +1333,249 @@ function FixtureSessionWorkPanel({ session }: { session: DesktopSession }) {
 	);
 }
 
+interface ConnectionsFixture {
+	enLabel: string;
+	koLabel: string;
+	hintEn: string;
+	hintKo: string;
+	state: RemoteStatus;
+	browse?: boolean;
+}
+
+const fixtureRemoteAliases = ["buildbox", "작업용-빌드-서버-아주-긴-별칭", "gpu-worker"];
+const fixtureRemoteHome = "/home/snowy/프로젝트/아주-긴-원격-작업-공간-경로";
+const fixtureConnectedStatus: RemoteStatus = {
+	target: "snowy@buildbox.internal",
+	status: "connected",
+	version: "0.1.0",
+	home: fixtureRemoteHome,
+	generation: "showcase",
+	aliases: fixtureRemoteAliases,
+	autoReconnect: true,
+	unknown: [],
+};
+
+const connectionsFixtures: ConnectionsFixture[] = [
+	{
+		enLabel: "Offline",
+		koLabel: "오프라인",
+		hintEn: "Disconnected workspaces stay stale, not failed.",
+		hintKo: "연결이 끊긴 작업 공간은 실패가 아니라 오래된 상태로 표시합니다.",
+		state: {
+			target: "snowy@한국어-호스트-이름이-아주-긴-원격-서버.internal",
+			status: "offline",
+			generation: "showcase",
+			aliases: fixtureRemoteAliases,
+			autoReconnect: false,
+			unknown: [],
+		},
+	},
+	{
+		enLabel: "Connecting",
+		koLabel: "연결 중",
+		hintEn: "A connection attempt is in progress.",
+		hintKo: "연결 시도가 진행 중입니다.",
+		state: {
+			target: "snowy@buildbox.internal",
+			status: "connecting",
+			generation: "showcase",
+			aliases: fixtureRemoteAliases,
+			autoReconnect: true,
+			unknown: [],
+		},
+	},
+	{
+		enLabel: "Connected",
+		koLabel: "연결됨",
+		hintEn: "Connected with version and home details.",
+		hintKo: "버전과 홈 폴더 정보가 있는 연결 상태입니다.",
+		state: fixtureConnectedStatus,
+	},
+	{
+		enLabel: "Folder browser",
+		koLabel: "폴더 탐색",
+		hintEn: "Initial browse screen with remote folders.",
+		hintKo: "원격 폴더 탐색으로 시작하는 화면입니다.",
+		state: fixtureConnectedStatus,
+		browse: true,
+	},
+	{
+		enLabel: "Error",
+		koLabel: "오류",
+		hintEn: "The SSH connection failed and shows its diagnostic.",
+		hintKo: "SSH 연결이 실패하고 진단 메시지를 표시합니다.",
+		state: {
+			target: "snowy@gpu-worker",
+			status: "error",
+			error: "ssh: connect to host gpu-worker port 22: Connection refused",
+			generation: "showcase",
+			aliases: fixtureRemoteAliases,
+			autoReconnect: false,
+			unknown: [],
+		},
+	},
+	{
+		enLabel: "Unknown outcomes",
+		koLabel: "미확인 요청",
+		hintEn: "Unknown outcomes are acknowledged separately and never rerun.",
+		hintKo: "미확인 요청은 재실행 없이 각각 확인 처리합니다.",
+		state: {
+			...fixtureConnectedStatus,
+			unknown: [
+				{ id: "DESIGN-ONLY-request-7f3a", method: "session.send" },
+				{ id: "DESIGN-ONLY-request-91bc", method: "workspace.open" },
+			],
+		},
+	},
+];
+
+function fixtureFolderListing(path?: string): { path: string; parent: string | null; folders: string[] } {
+	if (!path || path === "/home/snowy") {
+		return {
+			path: "/home/snowy",
+			parent: "/home",
+			folders: ["/home/snowy/프로젝트", "/home/snowy/문서", "/home/snowy/긴-한국어-폴더-이름-예시"],
+		};
+	}
+	if (path === "/home") return { path, parent: "/", folders: ["/home/snowy"] };
+	if (path === "/") return { path, parent: null, folders: ["/home"] };
+	if (path === "/home/snowy/프로젝트") {
+		return {
+			path,
+			parent: "/home/snowy",
+			folders: ["/home/snowy/프로젝트/gajae-code", "/home/snowy/프로젝트/desktop-app"],
+		};
+	}
+	if (path === "/home/snowy/프로젝트/gajae-code") {
+		return {
+			path,
+			parent: "/home/snowy/프로젝트",
+			folders: [
+				"/home/snowy/프로젝트/gajae-code/packages/desktop",
+				"/home/snowy/프로젝트/gajae-code/docs/아주-긴-한국어-문서-폴더-이름",
+			],
+		};
+	}
+	const cut = path.lastIndexOf("/");
+	return { path, parent: cut > 0 ? path.slice(0, cut) : "/", folders: [] };
+}
+
+function ConnectionsShowcase() {
+	const korean = useLocale() === "ko";
+	const [selected, setSelected] = useState(0);
+	const [open, setOpen] = useState(false);
+	const [live, setLive] = useState<RemoteStatus>(connectionsFixtures[0].state);
+	const [browseInitial, setBrowseInitial] = useState(Boolean(connectionsFixtures[0].browse));
+	const [notice, setNotice] = useState("");
+
+	function choose(index: number) {
+		const fixture = connectionsFixtures[index];
+		setSelected(index);
+		setLive(fixture.state);
+		setBrowseInitial(Boolean(fixture.browse));
+		setNotice(korean ? fixture.hintKo : fixture.hintEn);
+	}
+
+	async function act(action: string, params?: Record<string, unknown>): Promise<unknown> {
+		if (action === "connect") {
+			const target = typeof params?.target === "string" ? params.target : live.target;
+			const autoReconnect = params?.autoReconnect === true;
+			setLive(current => ({
+				...current,
+				target,
+				status: "connected",
+				autoReconnect,
+				error: undefined,
+				version: current.version ?? "0.1.0",
+				home: current.home ?? fixtureRemoteHome,
+			}));
+			setNotice(korean ? `연결 요청: ${target}` : `Connect requested: ${target}`);
+			return { ok: true };
+		}
+		if (action === "disconnect") {
+			setLive(current => ({
+				...current,
+				status: "offline",
+				error: undefined,
+				version: undefined,
+				home: undefined,
+			}));
+			setNotice(korean ? "연결 해제 요청됨" : "Disconnect requested");
+			return { ok: true };
+		}
+		if (action === "folders") {
+			const path = typeof params?.path === "string" ? params.path : undefined;
+			const listing = fixtureFolderListing(path);
+			setNotice(korean ? `폴더 조회: ${listing.path}` : `Folders requested: ${listing.path}`);
+			return listing;
+		}
+		if (action === "acknowledge") {
+			const id = typeof params?.id === "string" ? params.id : "";
+			setLive(current => ({
+				...current,
+				unknown: current.unknown.filter(item => item.id !== id),
+			}));
+			setNotice(korean ? `미확인 요청 확인: ${id}` : `Acknowledged: ${id}`);
+			return { ok: true };
+		}
+		setNotice(korean ? `로컬 픽스처 동작: ${action}` : `Local fixture action: ${action}`);
+		return { ok: true };
+	}
+
+	return (
+		<section id="showcase-connections">
+			<h2>{korean ? "연결" : "Connections"}</h2>
+			<p className="muted">
+				{korean
+					? "디자인 예시일 뿐이며 SSH, 데몬, 호스트로 실제 요청을 보내지 않습니다."
+					: "Design fixture only; nothing here connects to SSH, the daemon, or the Host."}
+			</p>
+			<div className="actions" role="group" aria-label={korean ? "연결 상태 예시" : "Connection state fixtures"}>
+				{connectionsFixtures.map((fixture, index) => (
+					<Button key={fixture.enLabel} aria-pressed={selected === index} onClick={() => choose(index)}>
+						{korean ? fixture.koLabel : fixture.enLabel}
+					</Button>
+				))}
+			</div>
+			<div className="actions">
+				<Button className="primary" onClick={() => setOpen(true)}>
+					{korean ? "연결 대화상자 열기" : "Open Connections dialog"}
+				</Button>
+			</div>
+			<p className="showcase-result" role="status">
+				{notice ||
+					(korean
+						? "상태를 고른 뒤 연결 대화상자를 열어 확인하세요."
+						: "Choose a state, then open the Connections dialog to inspect it.")}
+			</p>
+			{open && (
+				<Connections
+					state={live}
+					browse={browseInitial}
+					onClose={() => setOpen(false)}
+					onAction={act}
+					onSwitch={target =>
+						setNotice(
+							target
+								? korean
+									? `원격으로 전환 요청: ${target}`
+									: `Switch to remote requested: ${target}`
+								: korean
+									? "로컬로 전환 요청"
+									: "Switch to local requested",
+						)
+					}
+					onOpen={async path => {
+						setNotice(korean ? `현재 폴더 열기 요청: ${path}` : `Open current folder requested: ${path}`);
+					}}
+				/>
+			)}
+		</section>
+	);
+}
+
 export default function Showcase() {
-	useLocale();
+	const locale = useLocale();
 	const [draft, setDraft] = useState("");
 	const [attachments, setAttachments] = useState<DesktopAttachmentDraft[]>([]);
 	const [populatedDraft, setPopulatedDraft] = useState(t("showcase.draftPopulated"));
@@ -1384,6 +1627,7 @@ export default function Showcase() {
 					<ShowcaseToolCatalogNav />
 					<ProvidersShowcaseNav />
 					<ShowcaseSessionNav />
+					<a href="#showcase-connections">{locale === "ko" ? "연결" : "Connections"}</a>
 				</nav>
 			</header>
 			<section id="showcase-sessions">
@@ -1838,6 +2082,7 @@ export default function Showcase() {
 			<ShowcaseToolCatalog />
 			<ProvidersShowcase />
 			<ShowcaseSession />
+			<ConnectionsShowcase />
 			<p className="showcase-result" role="status">
 				{answer || t("showcase.answerIdle")}
 			</p>

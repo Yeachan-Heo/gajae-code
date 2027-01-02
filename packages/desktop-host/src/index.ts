@@ -13,7 +13,10 @@ import { createFrameWriter, createWritableFrameSink } from "./frame-writer";
 import { DesktopHost, desktopDataDir, UnsavedSessionShutdownError } from "./host";
 import { registerDesktopProcessShutdown } from "./process-lifecycle";
 import type { DesktopFrame, DesktopRequest } from "./protocol";
+import { RemoteManager } from "./remote/manager";
 import { serveProtocol } from "./transport";
+
+export { runRemoteConnect, runRemoteDaemon } from "./remote/daemon";
 
 export async function main(): Promise<void> {
 	// Capture the frame channel before redirecting diagnostics away from stdout.
@@ -60,6 +63,11 @@ export async function main(): Promise<void> {
 		// A broker the Host starts gets the user's environment, not the Host's sanitized one.
 		setBrokerLaunchEnvironment(desktopBrokerEnvironment);
 		const host = new DesktopHost({ emit, remoteControl: true, dataDir: instance.dataDir });
+		const remote = new RemoteManager(instance.dataDir, emit);
+		const close = async () => {
+			await remote.close();
+			await host.close();
+		};
 		// Opt-in request trace for diagnosing a desktop connection. Method names only:
 		// parameters can carry user text or credentials.
 		const traced = {
@@ -70,14 +78,15 @@ export async function main(): Promise<void> {
 				if (process.env.GJC_DESKTOP_TRACE === "1") {
 					process.stderr.write(`desktop host request: ${request.method}\n`);
 				}
+				if (request.method === "remote") return remote.handle(request);
 				await host.handle(request);
 			},
-			close: () => host.close(),
+			close,
 		};
 		unregisterShutdown = registerDesktopProcessShutdown({
 			close: () => {
 				stopping = true;
-				return host.close();
+				return close();
 			},
 			flush: () => drained.promise,
 			onError: error => {

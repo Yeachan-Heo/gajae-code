@@ -58,6 +58,7 @@ import {
 	Target,
 	Trash2,
 	Unplug,
+	WifiOff,
 	Wrench,
 } from "lucide-react";
 import {
@@ -85,10 +86,10 @@ import gajaeMark from "./assets/gajae-mark.png";
 import { BtwDialog } from "./BtwDialog";
 import {
 	DesktopRequestError,
+	type request as localRequest,
+	type subscribe as localSubscribe,
 	openExternalUrl,
-	request,
 	selectProject,
-	subscribe,
 	validateDesktopRequest,
 } from "./bridge";
 import {
@@ -117,6 +118,7 @@ import {
 	type DeliveryRecovery,
 	type DurableDraft,
 	deleteDelivery,
+	draftStorageKey,
 	loadDeliveries,
 	loadDrafts,
 	nextDeliverySequence,
@@ -137,6 +139,7 @@ import { ProvidersDialog } from "./ProvidersDialog";
 import { ProvidersSummary } from "./ProvidersPanel";
 import { ReasoningSelect } from "./ReasoningSelect";
 import { DeleteConversationConfirmation, RecoveryCard, recoveryDiscardLabel } from "./RecoveryConversation";
+import { RemoteWorkspace, useWorkspace } from "./RemoteWorkspace";
 import { Select } from "./Select";
 import {
 	HeldConversationNotice,
@@ -333,11 +336,11 @@ function focusHiddenByCard(card: HTMLElement, target: HTMLElement) {
 }
 
 /** An ack may commit before its response is lost. Retry only the idempotent ack, never the prompt. */
-async function acknowledgeDelivery(deliveryId: string): Promise<void> {
+async function acknowledgeDelivery(deliveryId: string, requestFn: typeof localRequest): Promise<void> {
 	for (let attempt = 0; attempt < 2; attempt++) {
 		const signal = AbortSignal.timeout(5000);
 		try {
-			await request("delivery.ack", { deliveryId }, undefined, { signal });
+			await requestFn("delivery.ack", { deliveryId }, undefined, { signal });
 			return;
 		} catch (error) {
 			if (!signal.aborted) throw error;
@@ -351,7 +354,21 @@ const NARROW_LAYOUT = "(max-width: 719px)";
 /** Cards dock beside the transcript until this width, then float over it. */
 const OVERLAY_CARD_LAYOUT = "(max-width: 1099px)";
 export default function App() {
-	useLocale();
+	return (
+		<RemoteWorkspace>
+			<AppWorkspace />
+		</RemoteWorkspace>
+	);
+}
+
+function AppWorkspace() {
+	const locale = useLocale();
+	const workspace = useWorkspace();
+	const request: typeof localRequest = workspace.request;
+	const subscribe: typeof localSubscribe = workspace.subscribe;
+	const isRemoteWorkspace = workspace.kind === "remote";
+	const recoveryHost = isRemoteWorkspace ? workspace.target : undefined;
+	const draftsKey = draftStorageKey(recoveryHost);
 	const updates = useDesktopUpdates();
 	const [snapshot, setSnapshot] = useState<DesktopSnapshot | null>(null);
 	const [selected, setSelected] = useState("");
@@ -406,6 +423,11 @@ export default function App() {
 	);
 	const gateViewsRef = useRef(gateViews);
 	gateViewsRef.current = gateViews;
+	// Remote replay can deliver a retirement without its earlier presented event. Keep the owning
+	// session/nonce and the retired identities so an absent or terminated approval stays absent.
+	const gateRetiringOwners = useRef(new Map<string, { sessionId: string; nonce: string }>());
+	const retiredGateIds = useRef(new Set<string>());
+	const gateRetiredAckPairs = useRef(new Set<string>());
 	const applyActivityUpdate = useCallback((update: DesktopActivityUpdate) => {
 		if (update.sessionId !== selectedRef.current) return;
 		setActivity(previous =>
@@ -473,7 +495,8 @@ export default function App() {
 	const locks = useRef(new Set<string>());
 	const [localDrafts] = useState(() => {
 		try {
-			return readLocalDrafts(localStorage.getItem(LOCAL_DRAFTS_KEY));
+			if (!recoveryHost) return readLocalDrafts(localStorage.getItem(LOCAL_DRAFTS_KEY));
+			return readLocalDrafts(localStorage.getItem(draftsKey));
 		} catch {
 			return { texts: {}, revisions: {}, repairs: new Map<string, string>() };
 		}
@@ -533,7 +556,7 @@ export default function App() {
 	const flushDraft = async (sessionId: string) => {
 		do {
 			drainDraft(sessionId);
-			await saveDrafts([durableDraft(sessionId)]);
+			await saveDrafts([durableDraft(sessionId)], recoveryHost);
 		} while (deferredText.current.has(sessionId) || deferredAttachments.current.has(sessionId));
 	};
 	const changeText = (sessionId: string, update: (text: string) => string) => {
@@ -598,13 +621,17 @@ export default function App() {
 				const attachments = restoreAttachments(currentAttachments, entry.attachments);
 				const next = { ...entry, restored: true };
 				const revision = nextDraftRevision();
-				await commitDraftAndDelivery(next, {
-					sessionId: entry.sessionId,
-					text,
-					revision,
-					repairedDeliveryId: repairedDeliveryBySession.current.get(entry.sessionId),
-					attachments: attachments.filter(item => item.status === "ready"),
-				});
+				await commitDraftAndDelivery(
+					next,
+					{
+						sessionId: entry.sessionId,
+						text,
+						revision,
+						repairedDeliveryId: repairedDeliveryBySession.current.get(entry.sessionId),
+						attachments: attachments.filter(item => item.status === "ready"),
+					},
+					recoveryHost,
+				);
 				updateRecoveries(recoveriesRef.current.map(item => (item.id === entry.id ? next : item)));
 				const latestText = draftsRef.current[entry.sessionId] ?? "";
 				const latestAttachments = attachmentsRef.current[entry.sessionId] ?? [];
@@ -623,21 +650,21 @@ export default function App() {
 				unlockDraft(entry.sessionId);
 			}
 		},
-		[updateRecoveries],
+		[updateRecoveries, recoveryHost],
 	);
 	const finalizeRecovery = useCallback(
 		async (entry: DeliveryRecovery) => {
 			const finalized = { ...entry, finalizing: true };
-			await saveDelivery(finalized);
+			await saveDelivery(finalized, recoveryHost);
 			updateRecoveries(recoveriesRef.current.map(item => (item.id === entry.id ? finalized : item)));
 			if (ackFlights.current.has(entry.id)) return;
 			ackFlights.current.add(entry.id);
-			void acknowledgeDelivery(entry.id)
+			void acknowledgeDelivery(entry.id, request)
 				.then(() => {
 					enqueueRecovery(async () => {
 						const current = recoveriesRef.current.find(item => item.id === entry.id);
 						if (!current?.finalizing) return;
-						await deleteDelivery(entry.id);
+						await deleteDelivery(entry.id, recoveryHost);
 						updateRecoveries(recoveriesRef.current.filter(item => item.id !== entry.id));
 					});
 				})
@@ -653,13 +680,13 @@ export default function App() {
 					ackFlights.current.delete(entry.id);
 				});
 		},
-		[updateRecoveries, enqueueRecovery],
+		[updateRecoveries, enqueueRecovery, recoveryHost, request],
 	);
 	/** The Host already forgot a deleted conversation's receipts; its local records go with it. */
 	const dropRecoveries = (sessionId: string) =>
 		enqueueRecovery(async () => {
 			for (const entry of recoveriesDroppedWithConversation(recoveriesRef.current, sessionId).dropped) {
-				await deleteDelivery(entry.id);
+				await deleteDelivery(entry.id, recoveryHost);
 				restorationFailures.current.delete(entry.id);
 				if (unsentRepairs.current.has(entry.id)) finishUnsentRepair(entry.id, sessionId);
 				updateRecoveries(recoveriesRef.current.filter(item => item.id !== entry.id));
@@ -674,7 +701,7 @@ export default function App() {
 			if (entry.prepared) {
 				if (repairedDeliveryBySession.current.get(entry.sessionId) === entry.id) {
 					const restored = { ...entry, disposition: "refused" as const, prepared: false, restored: true };
-					await commitDraftAndDelivery(restored, durableDraft(entry.sessionId));
+					await commitDraftAndDelivery(restored, durableDraft(entry.sessionId), recoveryHost);
 					updateRecoveries(recoveriesRef.current.map(item => (item.id === entry.id ? restored : item)));
 				} else await restoreRecovery({ ...entry, disposition: "refused", prepared: false });
 				const current = recoveriesRef.current.find(item => item.id === entry.id);
@@ -692,7 +719,7 @@ export default function App() {
 				? entry
 				: { ...entry, disposition: receipt.disposition, error: receipt.error };
 			try {
-				await saveDelivery(next);
+				await saveDelivery(next, recoveryHost);
 				updateRecoveries(recoveriesRef.current.map(item => (item.id === next.id ? next : item)));
 				if (next.disposition === "refused" || next.disposition === "removed") await restoreRecovery(next);
 			} catch (error) {
@@ -717,11 +744,11 @@ export default function App() {
 				if (unsentRepairs.current.has(entry.id)) finishUnsentRepair(entry.id, entry.sessionId);
 			}
 		},
-		[restoreRecovery, updateRecoveries, finalizeRecovery],
+		[restoreRecovery, updateRecoveries, finalizeRecovery, recoveryHost],
 	);
 	useEffect(() => {
 		enqueueRecovery(async () => {
-			const [entries, storedDrafts] = await Promise.all([loadDeliveries(), loadDrafts()]);
+			const [entries, storedDrafts] = await Promise.all([loadDeliveries(recoveryHost), loadDrafts(recoveryHost)]);
 			for (const entry of entries)
 				if (entry.prepared) {
 					unsentBlockedRef.current.add(entry.sessionId);
@@ -759,14 +786,14 @@ export default function App() {
 			setAttachmentDrafts(nextAttachments);
 			setRecoveryReady(true);
 		});
-	}, [enqueueRecovery, updateRecoveries]);
+	}, [enqueueRecovery, updateRecoveries, recoveryHost]);
 	useEffect(() => {
 		if (!recoveryReady) return;
 		enqueueRecovery(async () => {
 			const ids = new Set([...Object.keys(draftsRef.current), ...Object.keys(attachmentsRef.current)]);
-			await saveDrafts([...ids].map(durableDraft));
+			await saveDrafts([...ids].map(durableDraft), recoveryHost);
 		});
-	}, [drafts, attachmentDrafts, recoveryReady, enqueueRecovery]);
+	}, [drafts, attachmentDrafts, recoveryReady, enqueueRecovery, recoveryHost]);
 	const [questionDrafts, setQuestionDrafts] = useState<Record<string, string>>({});
 	const [dialog, setDialogState] = useState<Dialog>(null);
 	const dialogGeneration = useRef(0);
@@ -1046,7 +1073,7 @@ export default function App() {
 			: (errors[scope] ?? "");
 	};
 	const project = snapshot?.projects.find(item => item.id === session?.projectId);
-	const connected = snapshot !== null && !fatal && recoveryReady;
+	const connected = snapshot !== null && !fatal && recoveryReady && workspace.connected;
 	const bodyView = sessionBodyView(session, connected);
 	const forkHistoryView =
 		dialog === "fork" && session && dialogOwner === session.id ? historyPageView(session, connected) : "";
@@ -1180,7 +1207,7 @@ export default function App() {
 		try {
 			// Written from the authoritative refs, so each text is saved with its own revision.
 			localStorage.setItem(
-				LOCAL_DRAFTS_KEY,
+				draftsKey,
 				JSON.stringify(
 					Object.fromEntries(
 						Object.entries(draftsRef.current).map(([sessionId, text]) => [
@@ -1200,7 +1227,46 @@ export default function App() {
 				global: t("shell.draftSaveFailed"),
 			}));
 		}
-	}, [drafts, recoveryReady]);
+	}, [drafts, recoveryReady, draftsKey]);
+	const performGateRetiredAck = useCallback(
+		async (sessionId: string, presentationId: string, nonce: string) => {
+			const pair = JSON.stringify([presentationId, nonce]);
+			if (gateRetiredAckPairs.current.has(pair)) return;
+			gateRetiredAckPairs.current.add(pair);
+			retiredGateIds.current.add(presentationId);
+			try {
+				await request("gate.retired", { sessionId, presentationId, nonce });
+				gateRetiringOwners.current.delete(presentationId);
+				setGateViews(previous => {
+					if (!previous[presentationId]) return previous;
+					const next = { ...previous };
+					delete next[presentationId];
+					return next;
+				});
+			} catch (error) {
+				const detail = error instanceof Error ? error.message : String(error);
+				if (/invalid_retirement|No matching pending retirement/i.test(detail)) {
+					const latest =
+						gateRetiringOwners.current.get(presentationId)?.nonce ??
+						gateViewsRef.current[presentationId]?.retiring?.nonce;
+					// A newer retirement owns this presentation; keep it so its own nonce can be acknowledged.
+					if (latest !== undefined && latest !== nonce) return;
+					// Already terminal: never resurrect a surface whose retirement was acknowledged earlier.
+					gateRetiringOwners.current.delete(presentationId);
+					setGateViews(previous => {
+						if (!previous[presentationId]) return previous;
+						const next = { ...previous };
+						delete next[presentationId];
+						return next;
+					});
+					return;
+				}
+				gateRetiredAckPairs.current.delete(pair);
+				throw error;
+			}
+		},
+		[request],
+	);
 	useEffect(() => {
 		if (dialog && dialogOwner !== selected) closeDialog();
 	}, [selected, dialogOwner, dialog, closeDialog]);
@@ -1295,7 +1361,7 @@ export default function App() {
 						}
 					});
 				failed = true;
-				setHostStopped(true);
+				setHostStopped(!isRemoteWorkspace);
 				setFatal(true);
 				setConnection(event.error);
 				dialogGeneration.current += 1;
@@ -1322,19 +1388,43 @@ export default function App() {
 			if (event.type === "operator") rememberOperator(event.sessionId, event.event.operation);
 			if (event.type === "gate") {
 				const gateEvent = event.event;
-				setGateViews(previous => {
-					if (gateEvent.type === "presented") {
-						const id = gateEvent.presentation.id;
-						if (previous[id]) return previous;
-						return {
-							...previous,
-							[id]: { sessionId: event.sessionId, presentation: gateEvent.presentation, presented: false },
-						};
+				if (gateEvent.type === "presented") {
+					const id = gateEvent.presentation.id;
+					if (!retiredGateIds.current.has(id)) {
+						setGateViews(previous => {
+							if (retiredGateIds.current.has(id) || previous[id]) return previous;
+							return {
+								...previous,
+								[id]: { sessionId: event.sessionId, presentation: gateEvent.presentation, presented: false },
+							};
+						});
 					}
-					const view = previous[gateEvent.presentationId];
-					if (!view || view.sessionId !== event.sessionId) return previous;
-					return { ...previous, [gateEvent.presentationId]: { ...view, retiring: { nonce: gateEvent.nonce } } };
-				});
+				} else if (gateEvent.nonce) {
+					const { presentationId, nonce } = gateEvent;
+					gateRetiringOwners.current.set(presentationId, { sessionId: event.sessionId, nonce });
+					retiredGateIds.current.add(presentationId);
+					const view = gateViewsRef.current[presentationId];
+					if (view && view.sessionId === event.sessionId) {
+						if (view.retiring?.nonce === nonce) {
+							void performGateRetiredAck(event.sessionId, presentationId, nonce).catch(() => {});
+						} else {
+							setGateViews(previous => {
+								const current = previous[presentationId];
+								if (!current || current.sessionId !== event.sessionId) return previous;
+								return { ...previous, [presentationId]: { ...current, retiring: { nonce } } };
+							});
+						}
+					} else {
+						// Remote replay after remount can deliver a retirement without a mounted presentation;
+						// answer its valid nonce directly without creating a view that would reactivate it.
+						void performGateRetiredAck(event.sessionId, presentationId, nonce).catch(error => {
+							setErrors(previous => ({
+								...previous,
+								global: error instanceof Error ? error.message : t("shell.requestFailed"),
+							}));
+						});
+					}
+				}
 			}
 			if (event.type === "session")
 				setSnapshot(previous =>
@@ -1951,11 +2041,32 @@ export default function App() {
 			setOpening(current => (current === item.id ? null : current));
 		});
 	};
-	const openProject = () =>
-		run("global", async () => {
+	const openProject = () => {
+		if (isRemoteWorkspace) {
+			workspace.openConnections?.(true);
+			return Promise.resolve();
+		}
+		return run("global", async () => {
 			const path = await selectProject();
 			if (path) await request("project.open", { path });
 		});
+	};
+	useEffect(() => {
+		if (!isRemoteWorkspace) return;
+		const path = workspace.pendingOpenProject;
+		if (!path || !connected) return;
+		workspace.onPendingOpenProjectHandled?.(path);
+		void run("global", async () => {
+			await request("project.open", { path });
+		});
+	}, [
+		isRemoteWorkspace,
+		workspace.pendingOpenProject,
+		workspace.onPendingOpenProjectHandled,
+		connected,
+		request,
+		run,
+	]);
 	const openSettingsTab = (tab: SettingsTab) => {
 		setSettingsTab(tab);
 		if (settingsPanelsRef.current) settingsPanelsRef.current.scrollTop = 0;
@@ -2028,11 +2139,15 @@ export default function App() {
 		}
 		const queued = session.status === "running" || session.status === "waiting";
 		void run(queued ? `enqueue:${sessionId}` : sessionId, async () => {
-			const attachments = await uploadDesktopAttachments(ownedAttachments, {
-				sessionId,
-				sessionGeneration,
-				writerId: session.writerId,
-			});
+			const attachments = await uploadDesktopAttachments(
+				ownedAttachments,
+				{
+					sessionId,
+					sessionGeneration,
+					writerId: session.writerId,
+				},
+				request,
+			);
 			const id = crypto.randomUUID();
 			const params = {
 				sessionId,
@@ -2061,12 +2176,18 @@ export default function App() {
 					// The cleared text outranks the sent text, so a localStorage copy of it that was
 					// never overwritten cannot bring the sent message back on the next start.
 					const revision = nextDraftRevision();
-					await commitDraftAndDelivery(entry, {
-						sessionId,
-						text: currentText === text ? "" : currentText,
-						revision,
-						attachments: currentAttachments.filter(draft => !sentIds.has(draft.id) && draft.status === "ready"),
-					});
+					await commitDraftAndDelivery(
+						entry,
+						{
+							sessionId,
+							text: currentText === text ? "" : currentText,
+							revision,
+							attachments: currentAttachments.filter(
+								draft => !sentIds.has(draft.id) && draft.status === "ready",
+							),
+						},
+						recoveryHost,
+					);
 					updateRecoveries([...recoveriesRef.current, entry]);
 					const latestText = draftsRef.current[sessionId] ?? "";
 					setDraftText(
@@ -2081,7 +2202,7 @@ export default function App() {
 					try {
 						await flushDraft(sessionId);
 						const dispatching = { ...entry, prepared: false };
-						await saveDelivery(dispatching);
+						await saveDelivery(dispatching, recoveryHost);
 						updateRecoveries(recoveriesRef.current.map(item => (item.id === id ? dispatching : item)));
 					} catch (error) {
 						// Even if the atomic repair fails, edits to this restored text must not be
@@ -2099,7 +2220,7 @@ export default function App() {
 						setUnsentBlocked(previous => ({ ...previous, [sessionId]: true }));
 						try {
 							const restored = { ...entry, disposition: "refused" as const, prepared: false, restored: true };
-							await commitDraftAndDelivery(restored, durableDraft(sessionId));
+							await commitDraftAndDelivery(restored, durableDraft(sessionId), recoveryHost);
 							updateRecoveries(recoveriesRef.current.map(item => (item.id === id ? restored : item)));
 							await flushDraft(sessionId);
 							await finalizeRecovery(restored);
@@ -2164,7 +2285,7 @@ export default function App() {
 			sequence: nextDeliverySequence(),
 		};
 		const commit = recoveryWork.current.then(async () => {
-			await saveDelivery(entry);
+			await saveDelivery(entry, recoveryHost);
 			updateRecoveries([...recoveriesRef.current, entry]);
 		});
 		recoveryWork.current = commit.catch(() => {});
@@ -2590,14 +2711,15 @@ export default function App() {
 		// Answer/withdraw requests wait for this acknowledgement; it owns a distinct UI lock.
 		void run(`gate-retired:${presentationId}`, async () => {
 			const view = gateViewsRef.current[presentationId];
-			if (!view || view.retiring?.nonce !== nonce) throw new Error(t("shell.gateRetiredNonceMismatch"));
-			await request("gate.retired", { sessionId: view.sessionId, presentationId, nonce });
-			setGateViews(previous => {
-				if (previous[presentationId]?.retiring?.nonce !== nonce) return previous;
-				const next = { ...previous };
-				delete next[presentationId];
-				return next;
-			});
+			const remembered = gateRetiringOwners.current.get(presentationId);
+			const sessionId =
+				view?.retiring?.nonce === nonce
+					? view.sessionId
+					: remembered?.nonce === nonce
+						? remembered.sessionId
+						: undefined;
+			if (!sessionId) throw new Error(t("shell.gateRetiredNonceMismatch"));
+			await performGateRetiredAck(sessionId, presentationId, nonce);
 		});
 	};
 	const answerGate = (presentationId: string, answer: DesktopActivityGateAnswer) => {
@@ -2988,6 +3110,40 @@ export default function App() {
 			{sidebarCollapsed ? <PanelLeftOpen aria-hidden="true" /> : <PanelLeftClose aria-hidden="true" />}
 		</Button>
 	);
+	const korean = locale === "ko";
+	const remoteState = isRemoteWorkspace
+		? workspace.stale && workspace.status?.generation !== workspace.generation
+			? "offline"
+			: (workspace.status?.status ?? "offline")
+		: "connected";
+	const remoteStatusText =
+		remoteState === "connected"
+			? korean
+				? "연결됨"
+				: "Connected"
+			: remoteState === "connecting"
+				? korean
+					? "연결 중…"
+					: "Connecting…"
+				: remoteState === "error"
+					? korean
+						? "연결 오류"
+						: "Connection error"
+					: korean
+						? "오프라인"
+						: "Offline";
+	const connectionsLabel = korean ? "연결" : "Connections";
+	const switchLocalLabel = korean ? "로컬로 전환" : "Switch to local";
+	const remoteLocationLabel = isRemoteWorkspace
+		? korean
+			? `원격 작업 공간: ${workspace.target} (${remoteStatusText})`
+			: `Remote workspace: ${workspace.target} (${remoteStatusText})`
+		: "";
+	const openProjectLabel = isRemoteWorkspace
+		? korean
+			? "원격 프로젝트 열기"
+			: "Open remote project"
+		: t("shell.openProject");
 	const sidebarContent = (
 		<>
 			<header className="sidebar-heading">
@@ -2997,14 +3153,30 @@ export default function App() {
 				</strong>
 				{sidebarToggle}
 			</header>
+			{isRemoteWorkspace && (
+				<Button
+					className="sidebar-location"
+					aria-label={remoteLocationLabel}
+					title={remoteLocationLabel}
+					onClick={() => workspace.openConnections?.(false)}
+				>
+					<Network size={16} aria-hidden="true" />
+					<span className="sidebar-location-text">
+						<span className="sidebar-location-host">{workspace.target}</span>
+						<span className="sidebar-location-status" data-status={remoteState}>
+							{remoteStatusText}
+						</span>
+					</span>
+				</Button>
+			)}
 			<Button
 				className="sidebar-open-project"
-				aria-label={t("shell.openProject")}
-				title={t("shell.openProject")}
+				aria-label={openProjectLabel}
+				title={openProjectLabel}
 				disabled={!connected || pending.global}
 				onClick={() => void openProject()}
 			>
-				<FolderOpen size={16} aria-hidden="true" /> <span className="sidebar-label">{t("shell.openProject")}</span>
+				<FolderOpen size={16} aria-hidden="true" /> <span className="sidebar-label">{openProjectLabel}</span>
 			</Button>
 			<input
 				className="sidebar-search"
@@ -3278,6 +3450,15 @@ export default function App() {
 			</nav>
 			<footer>
 				<Button
+					className="sidebar-connections"
+					onClick={() => workspace.openConnections?.(false)}
+					aria-label={connectionsLabel}
+					title={connectionsLabel}
+				>
+					<Network size={16} aria-hidden="true" /> <span className="sidebar-label">{connectionsLabel}</span>
+				</Button>
+				<Button
+					className="sidebar-settings"
 					onClick={event => {
 						settingsTrigger.current = event.currentTarget;
 						openSettings();
@@ -3761,13 +3942,44 @@ export default function App() {
 					}}
 				>
 					<div className="conversation-column">
+						{isRemoteWorkspace && workspace.stale && (
+							<div className="remote-stale-banner" role="status">
+								<div className="remote-stale-banner-message">
+									<WifiOff aria-hidden="true" />
+									<span>
+										{korean
+											? `${workspace.target} 연결이 끊겨 마지막 화면을 유지하고 있습니다. (${remoteStatusText})`
+											: `Disconnected from ${workspace.target}. Showing the last view (${remoteStatusText}).`}
+									</span>
+								</div>
+								<div className="remote-stale-banner-actions">
+									<Button onClick={() => workspace.openConnections?.(false)}>{connectionsLabel}</Button>
+									<Button onClick={() => workspace.switchLocal?.()}>{switchLocalLabel}</Button>
+								</div>
+							</div>
+						)}
 						{connection && fatal && (
 							<ErrorBanner>
 								<div className="recovery-card-message">
 									<div>{t("shell.disconnected", { connection })}</div>
-									<div>{t(hostStopped ? "support.hostStoppedHint" : "support.hostStartupFailedHint")}</div>
+									<div>
+										{isRemoteWorkspace
+											? korean
+												? "원격 호스트에서 오류가 발생했습니다. 연결을 확인하거나 로컬로 전환하세요."
+												: "The remote host reported an error. Check the connection or switch to local."
+											: t(hostStopped ? "support.hostStoppedHint" : "support.hostStartupFailedHint")}
+									</div>
 									<div className="recovery-card-actions">
-										{!hostStopped && <Button onClick={retryConnection}>{t("support.hostRetry")}</Button>}
+										{isRemoteWorkspace ? (
+											<>
+												<Button onClick={() => workspace.openConnections?.(false)}>
+													{connectionsLabel}
+												</Button>
+												<Button onClick={() => workspace.switchLocal?.()}>{switchLocalLabel}</Button>
+											</>
+										) : (
+											!hostStopped && <Button onClick={retryConnection}>{t("support.hostRetry")}</Button>
+										)}
 										<Button onClick={copyConnectionDetails}>{t("support.hostCopyDetails")}</Button>
 										{connectionCopy === "copied" && (
 											<span className="recovery-copy-status" role="status">
@@ -3884,6 +4096,17 @@ export default function App() {
 								</div>
 								{recoveries.filter(item => item.sessionId === session.id).map(recoveryPanel)}
 								<div className="composer-area">
+									{isRemoteWorkspace && (
+										<div className="composer-location" role="note" title={remoteLocationLabel}>
+											<Network aria-hidden="true" />
+											<span>
+												{korean ? "실행 위치" : "Runs on"} <strong>{workspace.target}</strong>
+											</span>
+											<span className="sidebar-location-status" data-status={remoteState}>
+												{remoteStatusText}
+											</span>
+										</div>
+									)}
 									{pendingInputs.length > 0 && (
 										<div className="queued-inputs">
 											<strong role="status">
@@ -4090,7 +4313,7 @@ export default function App() {
 										</div>
 									) : (
 										<Button disabled={!connected || pending.global} onClick={() => void openProject()}>
-											{t("shell.chooseProjectFolder")}
+											{isRemoteWorkspace ? openProjectLabel : t("shell.chooseProjectFolder")}
 										</Button>
 									)}
 								</div>

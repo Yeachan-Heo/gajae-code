@@ -1,4 +1,6 @@
 @import "./attachment-preview.css";
+@import "./connections.css";
+@import "./remote-workspace.css";
 
 /* Fallback palette only: applyTheme() writes the selected bundled TUI theme at runtime. */
 :root {

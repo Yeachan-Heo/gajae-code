@@ -9,6 +9,7 @@ export const PROTOCOL_VERSION = 1;
 
 export const DESKTOP_METHODS = [
 	"bootstrap",
+	"remote",
 	"project.open",
 	"project.close",
 	"project.reorder",
@@ -791,7 +792,21 @@ export interface DesktopTaskCompletion {
 	sessionId: string;
 }
 
+export interface RemoteStatus {
+	target: string;
+	generation: string;
+	status: "offline" | "connecting" | "connected" | "error";
+	version?: string;
+	home?: string;
+	error?: string;
+	aliases: string[];
+	autoReconnect: boolean;
+	unknown: Array<{ id: string; method: string }>;
+}
+
 export type DesktopFrame =
+	| { type: "remote-status"; state: RemoteStatus }
+	| { type: "remote-frame"; target: string; generation: string; frame: DesktopFrame }
 	| { type: "response"; id: string; ok: true; result: unknown }
 	| {
 			type: "response";

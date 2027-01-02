@@ -1,0 +1,70 @@
+/* Connections dialog: one compact surface for remote connection state, saved aliases, remote folders
+   and location switching. Long host names and remote paths keep the global CJK-safe wrapping. */
+.connections-dialog { width: min(560px, calc(100vw - 32px)); }
+.connections-panel { display: grid; gap: 0.875rem; min-width: 0; }
+.connections-panel section { margin: 0; }
+.connections-panel .error-banner { margin: 0; }
+.connections-panel h3 { margin: 0 0 0.5rem; }
+.connections-summary { display: grid; gap: 0.625rem; min-width: 0; padding: 0.75rem 0.875rem; border: 1px solid var(--border-soft); border-radius: var(--radius-md); background: var(--surface-2); }
+.connections-summary-main { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem 0.75rem; min-width: 0; }
+.connections-target { min-width: 0; font-weight: 600; word-break: keep-all; overflow-wrap: anywhere; }
+.connections-target.muted { color: var(--muted); font-weight: 500; }
+.connections-status { display: inline-flex; flex: none; align-items: center; gap: 0.375rem; padding: 0.125rem 0.5rem; border: 1px solid var(--border-soft); border-radius: var(--radius-pill); background: var(--card); font-size: 0.75rem; font-weight: 500; line-height: 1.5; }
+.connections-status svg { flex: none; width: 0.875rem; height: 0.875rem; }
+.connections-status[data-status="offline"] { color: var(--muted); border-style: dashed; background: transparent; }
+.connections-status[data-status="connecting"] { color: var(--text); }
+.connections-status[data-status="connecting"] svg { color: var(--status-waiting); }
+.connections-status[data-status="connected"] { color: var(--text); }
+.connections-status[data-status="connected"] svg { color: var(--status-done); }
+.connections-status[data-status="error"] { color: color-mix(in srgb, var(--error) 72%, var(--text)); border-color: color-mix(in srgb, var(--error) 35%, var(--border-soft)); }
+.connections-status[data-status="error"] svg { color: var(--error); }
+.connections-details { display: grid; gap: 0.25rem; min-width: 0; margin: 0; }
+.connections-details > div { display: flex; flex-wrap: wrap; gap: 0.25rem 0.5rem; min-width: 0; }
+.connections-details dt { flex: none; color: var(--muted); font-size: 0.75rem; }
+.connections-details dd { min-width: 0; margin: 0; font-size: 0.75rem; }
+.connections-details dd.connections-path { font-family: var(--mono); overflow-wrap: anywhere; }
+.connections-summary-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.connections-summary-actions .button,
+.connections-switch > .button:not(.primary),
+.connections-folder-actions > .button:not(.primary),
+.connections-section-head > .button { border-color: var(--border-soft); }
+.connections-unknown-note { margin: 0 0 0.5rem; color: var(--muted); font-size: 0.75rem; }
+.connections-unknown-list { display: grid; gap: 0.375rem; min-width: 0; margin: 0; padding: 0; list-style: none; }
+.connections-unknown-item { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem; min-width: 0; padding: 0.5rem 0.625rem; border: 1px solid var(--border-soft); border-radius: var(--radius-sm); }
+.connections-unknown-id { display: grid; gap: 0.125rem; min-width: 0; }
+.connections-unknown-method { font-family: var(--mono); font-size: 0.8125rem; overflow-wrap: anywhere; }
+.connections-unknown-request { font-family: var(--mono); font-size: 0.6875rem; overflow-wrap: anywhere; }
+.connections-unknown-item > .button { flex: none; border-color: var(--border-soft); }
+.connections-connect { display: grid; gap: 0.5rem; min-width: 0; }
+.connections-field { display: grid; gap: 0.25rem; min-width: 0; }
+.connections-field > label { margin: 0; color: var(--muted); font-size: 0.75rem; }
+.connections-group-label { display: block; margin-bottom: 0.375rem; color: var(--muted); font-size: 0.75rem; }
+.connections-alias-group { min-width: 0; }
+.connections-aliases { display: flex; flex-wrap: wrap; gap: 0.375rem; min-width: 0; }
+.connections-alias { min-width: 0; justify-content: flex-start; border-color: var(--border-soft); text-align: left; word-break: keep-all; overflow-wrap: anywhere; }
+.connections-alias[aria-pressed="true"] { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 22%, var(--surface)); color: var(--text); }
+.connections-reconnect { margin: 0.125rem 0 0; color: var(--text); font-size: 0.8125rem; }
+.connections-reconnect input[type="checkbox"] { width: auto; padding: 0; accent-color: var(--accent); }
+.connections-connect-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.connections-section-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem; min-width: 0; }
+.connections-section-head h3 { margin: 0; }
+.connections-folders { display: grid; gap: 0.5rem; min-width: 0; margin-top: 0.5rem; }
+.connections-folder-current { display: grid; gap: 0.375rem; min-width: 0; }
+.connections-folder-current > code { display: block; min-width: 0; padding: 0.375rem 0.5rem; border: 1px solid var(--border-soft); border-radius: var(--radius-sm); background: var(--surface-2); }
+.connections-folder-path { min-width: 0; font-family: var(--mono); font-size: 0.75rem; overflow-wrap: anywhere; }
+.connections-folder-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.connections-folder-status { display: flex; align-items: center; gap: 0.375rem; margin: 0; color: var(--muted); font-size: 0.75rem; }
+.connections-folder-status svg { flex: none; width: 0.875rem; height: 0.875rem; }
+.connections-folder-list { display: grid; gap: 0.25rem; min-width: 0; margin: 0; padding: 0; list-style: none; }
+.connections-folder-item { width: 100%; justify-content: flex-start; gap: 0.375rem; padding: 0.375rem 0.5rem; text-align: left; }
+.connections-folder-item > svg { flex: none; width: 0.875rem; height: 0.875rem; color: var(--muted); }
+.connections-folder-empty { margin: 0; color: var(--muted); font-size: 0.75rem; }
+.connections-switch { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0.5rem; }
+
+@media (max-width: 480px) {
+	.connections-switch > .button,
+	.connections-connect-actions > .button,
+	.connections-folder-actions > .button,
+	.connections-summary-actions > .button,
+	.connections-unknown-item > .button { flex: 1 1 100%; width: 100%; }
+}

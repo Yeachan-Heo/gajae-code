@@ -1,9 +1,9 @@
 import type { DesktopBtwConversation } from "@gajae-code/desktop-host/btw-protocol";
 import { useEffect, useRef, useState } from "react";
 import { BtwPanel } from "./BtwPanel";
-import { request, subscribe } from "./bridge";
 import { ErrorBanner, Modal } from "./components";
 import { t } from "./i18n";
+import { useWorkspaceBridge } from "./RemoteWorkspace";
 
 interface BtwDialogOwner {
 	active: boolean;
@@ -25,6 +25,7 @@ export interface BtwDialogProps {
 
 /** This mounted surface owns one in-memory side conversation, not the main turn. */
 export function BtwDialog(props: BtwDialogProps) {
+	const { request, subscribe } = useWorkspaceBridge();
 	const [conversation, setConversation] = useState<DesktopBtwConversation | null>(null);
 	const [draft, setDraft] = useState(props.initialQuestion ?? "");
 	const [ready, setReady] = useState(false);
