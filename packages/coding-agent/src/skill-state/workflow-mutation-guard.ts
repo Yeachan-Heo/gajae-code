@@ -740,6 +740,22 @@ function normalizePosix(value: string): string {
 	return value.replace(/\\/g, "/");
 }
 
+function literalScriptChdirBase(raw: string | undefined): string | undefined {
+	if (raw === undefined) return undefined;
+	const literal = simpleLiteral(raw);
+	if (literal === null || literal.length === 0) return undefined;
+	const normalized = normalizePosix(literal);
+	return normalized.split("/").includes(".gjc") ? normalized : undefined;
+}
+
+function applyScriptCwdBase(value: string, base: string | undefined): string {
+	if (!base) return value;
+	const normalized = normalizePosix(value);
+	if (normalized.length === 0) return base;
+	if (path.posix.isAbsolute(normalized) || /^[A-Za-z]:\//.test(normalized)) return value;
+	return path.posix.join(base, normalized);
+}
+
 function addPath(targets: ExtractedTargets, value: unknown): void {
 	if (typeof value === "string" && value.trim().length > 0) {
 		targets.paths.push(value.trim());
@@ -3425,7 +3441,7 @@ function collectInterpreterOneLinerWrites(
 ): void {
 	const api = new RegExp(BASH_INTERPRETER_WRITE_API, "i");
 	const names = new RegExp(
-		`(?:^|[;&|\\n])\\s*(?:(?:if|then|else|elif|do|in|while|until)\\s+)*(?:!\\s+)?(?:\\w+=[^\\s]+\\s+)*(?:sudo\\s+)?${BASH_COMMAND_WRAPPER_SOURCE}(?:[^\\s;&|()]*\\/)?(?:busybox\\s+)?(python(?:\\d+(?:\\.\\d+)*)?|pypy(?:\\d+(?:\\.\\d+)*)?|node(?:js)?|bun|deno|ruby|jruby|perl|php(?:\\d+(?:\\.\\d+)*)?|lua(?:\\d+(?:\\.\\d+)*)?|bash|ash|sh|zsh|dash|ksh|fish)\\b`,
+		`(?:^|[;&|\\n])\\s*(?:(?:if|then|else|elif|do|in|while|until)\\s+)*(?:!\\s+)?(?:\\w+=[^\\s]+\\s+)*(?:sudo\\s+)?${BASH_COMMAND_WRAPPER_SOURCE}(?:[^\\s;&|()]*\\/)?(?:busybox\\s+)?(python(?:\\d+(?:\\.\\d+)*)?|pypy(?:\\d+(?:\\.\\d+)*)?|node(?:js)?(?:\\d+(?:\\.\\d+)*)?|bun|deno|j?ruby(?:\\d+(?:\\.\\d+)*)?|perl(?:\\d+(?:\\.\\d+)*)?|php(?:\\d+(?:\\.\\d+)*)?|lua(?:jit)?(?:\\d+(?:\\.\\d+)*)?|bash|ash|sh|zsh|dash|ksh|fish)\\b`,
 		"gi",
 	);
 	for (const match of command.matchAll(names)) {
@@ -3479,7 +3495,7 @@ function collectInterpreterOneLinerWrites(
 			parts.push(cleanShellWord(rawWord));
 		}
 		const binary = (match[1] ?? "").toLowerCase();
-		if (binary === "perl") {
+		if (/^perl/.test(binary)) {
 			if (perlStartupConfigured) {
 				targets.explicitMutation = true;
 				targets.unknown = true;
@@ -3540,7 +3556,7 @@ function collectInterpreterOneLinerWrites(
 				continue;
 			}
 			// Module/debugger switches, including bundled -wM, run unscanned code.
-			if (binary === "perl" && /^-[^eEImMd]*[mMd]/.test(part)) {
+			if (/^perl/.test(binary) && /^-[^eEImMd]*[mMd]/.test(part)) {
 				targets.explicitMutation = true;
 				targets.unknown = true;
 				return;
@@ -3572,7 +3588,7 @@ function collectInterpreterOneLinerWrites(
 			// Node/Bun preload flags may name an installed package the scanner never sees, so
 			// every detached, attached, and equals-form spelling leaves the command undetermined.
 			// A literal file is still scanned, and so is the program that follows.
-			if (/^(?:node|bun)$/.test(binary) && !scriptSeen) {
+			if ((isNodeInterpreterBinary(binary) || binary === "bun") && !scriptSeen) {
 				// `--` ends Node/Bun option parsing and the remaining words are the program's
 				// own argv, unless an option this scanner cannot model came first.
 				if (flagWord === "--" && !sawUnmodeledOption) {
@@ -3671,9 +3687,9 @@ function collectInterpreterOneLinerWrites(
 			}
 			const language = /^(?:python|pypy)/.test(binary)
 				? "py"
-				: /^(?:node|bun|deno)$/.test(binary)
+				: isNodeInterpreterBinary(binary) || binary === "bun" || binary === "deno"
 					? "js"
-					: /^(?:ruby|jruby)$/.test(binary)
+					: /^j?ruby(?:\d+(?:\.\d+)*)?$/.test(binary)
 						? "ruby"
 						: "perl";
 			if (/^(?:python|pypy)/.test(binary)) {
@@ -3793,11 +3809,11 @@ function collectInterpreterOneLinerWrites(
 		}
 		const language: FileBackedInterpreterLanguage = /^(?:python|pypy)/.test(binary)
 			? "py"
-			: /^(?:node|nodejs)$/.test(binary)
+			: isNodeInterpreterBinary(binary)
 				? "js"
 				: /^(?:bash|ash|sh|zsh|dash|ksh|fish)$/.test(binary)
 					? "shell"
-					: /^(?:ruby|jruby)$/.test(binary)
+					: /^j?ruby(?:\d+(?:\.\d+)*)?$/.test(binary)
 						? "ruby"
 						: /^perl/.test(binary)
 							? "perl"
@@ -3822,9 +3838,13 @@ function collectInterpreterOneLinerWrites(
 	}
 }
 
+function isNodeInterpreterBinary(binary: string): boolean {
+	return /^(?:node|nodejs)(?:\d+(?:\.\d+)*)?$/.test(binary);
+}
+
 function interpreterValueOptions(binary: string): Set<string> {
 	if (/^(?:python|pypy)/.test(binary)) return new Set(["-W", "-X", "-Q"]);
-	if (/^(?:node|nodejs|bun)$/.test(binary)) {
+	if (isNodeInterpreterBinary(binary) || binary === "bun") {
 		return new Set([
 			"--conditions",
 			"--title",
@@ -3842,7 +3862,7 @@ function interpreterValueOptions(binary: string): Set<string> {
 
 function interpreterCodeOptions(binary: string): string[] {
 	if (/^(?:python|pypy)/.test(binary)) return ["-c"];
-	if (/^(?:node|bun)$/.test(binary)) return ["-r", "--require", "-e", "--eval", "-p", "--print"];
+	if (isNodeInterpreterBinary(binary) || binary === "bun") return ["-r", "--require", "-e", "--eval", "-p", "--print"];
 	if (binary === "deno") return ["eval", "-e", "--eval"];
 	if (/^(?:ruby|jruby|perl|lua)/.test(binary)) return ["-e"];
 	if (/^php/.test(binary)) return ["-r"];
@@ -3851,7 +3871,10 @@ function interpreterCodeOptions(binary: string): string[] {
 }
 
 function containsOpaqueInterpreterSource(source: string, binary: string): boolean {
-	const text = /^(?:node|nodejs|bun|deno)$/.test(binary) ? maskJavaScriptTypeOnlyModuleDeclarations(source) : source;
+	const text =
+		isNodeInterpreterBinary(binary) || binary === "bun" || binary === "deno"
+			? maskJavaScriptTypeOnlyModuleDeclarations(source)
+			: source;
 	return (
 		(!/^(?:python|pypy)/.test(binary) && INTERPRETER_DYNAMIC_EXECUTION_RE.test(text)) ||
 		INTERPRETER_FILESYSTEM_REQUIRE_RE.test(text) ||
@@ -6454,7 +6477,7 @@ const TWO_ARG_MUTATORS = new Set(
 	),
 );
 const JS_FS_MUTATORS = new Set(
-	"writeFileSync writeFile appendFileSync appendFile rmSync rm rmdirSync rmdir unlinkSync unlink renameSync rename copyFileSync copyFile mkdirSync mkdir symlinkSync symlink linkSync link writeTextFileSync removeSync".split(
+	"writeFileSync writeFile appendFileSync appendFile rmSync rm rmdirSync rmdir unlinkSync unlink renameSync rename copyFileSync copyFile mkdirSync mkdir symlinkSync symlink linkSync link writeTextFileSync removeSync createWriteStream".split(
 		" ",
 	),
 );
@@ -7742,6 +7765,7 @@ function literalWrite(
 	position: number,
 	scriptDir?: string,
 	onWrite?: (raw: string | undefined, position: number) => void,
+	relativeBase?: string,
 ): void {
 	if (write === false) return;
 	if (onWrite) onWrite(raw, position);
@@ -7763,7 +7787,7 @@ function literalWrite(
 				);
 				if (!resolved.unknown && resolved.value.length > 0) {
 					if (write === null) targets.unknown = true;
-					else addPath(targets, resolved.value);
+					else addPath(targets, applyScriptCwdBase(resolved.value, relativeBase));
 					return;
 				}
 			}
@@ -7777,7 +7801,7 @@ function literalWrite(
 			);
 			if (!resolved.unknown && resolved.value.replace(/\\/g, "/").split("/").includes(".gjc")) {
 				if (write === null) targets.unknown = true;
-				else addPath(targets, resolved.value);
+				else addPath(targets, applyScriptCwdBase(resolved.value, relativeBase));
 				return;
 			}
 		}
@@ -7786,7 +7810,7 @@ function literalWrite(
 		targets.unknown = true;
 		return;
 	}
-	addPath(targets, literal);
+	addPath(targets, applyScriptCwdBase(literal, relativeBase));
 }
 
 /** Arguments of one Path() call, through its own closing parenthesis. */
@@ -7982,6 +8006,19 @@ function collectPythonFileImportAliases(code: string): PythonFileImportAliases {
 			const imported = match[1]!;
 			direct.set(match[2] ?? imported, { module, name: imported });
 		}
+	}
+	for (const statement of sanitized.matchAll(/(?:^|[;\n])[ \t]*([A-Za-z_]\w*)[ \t]*=(?!=)[ \t]*([^\n;]+)/g)) {
+		const local = statement[1];
+		const rhs = (statement[2] ?? "").trim();
+		if (!local) continue;
+		const value = /^([A-Za-z_]\w*)(?:[ \t]*\.[ \t]*([A-Za-z_]\w*))?$/.exec(rhs);
+		if (!value) continue;
+		const root = value[1] ?? "";
+		const member = value[2];
+		const module = modules.get(root) ?? known(root);
+		if (!module) continue;
+		if (member) direct.set(local, { module, name: member });
+		else modules.set(local, module);
 	}
 	return { direct, modules, star };
 }
@@ -8465,6 +8502,43 @@ function scriptLanguageLongBracketEnd(code: string, index: number): number | und
 	return found < 0 ? code.length : found + close.length;
 }
 
+function scriptLineBreakAfter(code: string, index: number): number {
+	for (let cursor = index; cursor < code.length; cursor += 1) {
+		const ch = code[cursor];
+		if (ch === "\r") return code[cursor + 1] === "\n" ? cursor + 2 : cursor + 1;
+		if (ch === "\n") return cursor + 1;
+	}
+	return code.length;
+}
+
+function scriptAtLineStart(code: string, index: number): boolean {
+	if (index === 0) return true;
+	const previous = code[index - 1];
+	return previous === "\n" || previous === "\r";
+}
+
+function scriptDirectiveWordAt(code: string, index: number, word: string): boolean {
+	if (!scriptAtLineStart(code, index) || !code.startsWith(word, index)) return false;
+	const next = code[index + word.length] ?? "";
+	return next.length === 0 || !/[A-Za-z0-9_]/.test(next);
+}
+
+function scriptBlockDirectiveEnd(code: string, index: number, endWord: string): number {
+	let cursor = scriptLineBreakAfter(code, index);
+	while (cursor < code.length) {
+		if (scriptDirectiveWordAt(code, cursor, endWord)) return scriptLineBreakAfter(code, cursor);
+		cursor = scriptLineBreakAfter(code, cursor);
+	}
+	return code.length;
+}
+
+function scriptLineIsMarker(code: string, index: number, marker: string): boolean {
+	if (!scriptAtLineStart(code, index) || !code.startsWith(marker, index)) return false;
+	let cursor = index + marker.length;
+	while (cursor < code.length && (code[cursor] === " " || code[cursor] === "\t" || code[cursor] === "\r")) cursor += 1;
+	return cursor >= code.length || code[cursor] === "\n";
+}
+
 function scriptLanguageNoiseAt(code: string, index: number, language: OtherScriptLanguage): ScriptNoiseSpan {
 	const ch = code[index] ?? "";
 	if (language === "php") {
@@ -8493,9 +8567,29 @@ function scriptLanguageNoiseAt(code: string, index: number, language: OtherScrip
 			const longEnd = scriptLanguageLongBracketEnd(code, index);
 			if (longEnd !== undefined) return { kind: "string", end: longEnd };
 		}
-	} else if (ch === "#") {
-		const end = code.indexOf("\n", index);
-		return { kind: "comment", end: end < 0 ? code.length : end };
+	} else {
+		if (ch === "#") {
+			const end = code.indexOf("\n", index);
+			return { kind: "comment", end: end < 0 ? code.length : end };
+		}
+		if (language === "ruby") {
+			if (ch === "=" && scriptDirectiveWordAt(code, index, "=begin")) {
+				return { kind: "comment", end: scriptBlockDirectiveEnd(code, index, "=end") };
+			}
+			if (ch === "_" && scriptLineIsMarker(code, index, "__END__")) {
+				return { kind: "comment", end: code.length };
+			}
+		} else if (language === "perl") {
+			if (ch === "=" && scriptAtLineStart(code, index) && /[A-Za-z]/.test(code[index + 1] ?? "")) {
+				return { kind: "comment", end: scriptBlockDirectiveEnd(code, index, "=cut") };
+			}
+			if (
+				ch === "_" &&
+				(scriptLineIsMarker(code, index, "__END__") || scriptLineIsMarker(code, index, "__DATA__"))
+			) {
+				return { kind: "comment", end: code.length };
+			}
+		}
 	}
 	if (ch === "'" || ch === '"') {
 		return { kind: "string", end: scriptLanguageQuoteEnd(code, index, ch) };
@@ -8683,18 +8777,28 @@ function writeOtherScriptArgs(
 	indices: readonly number[],
 	scriptDir: string | undefined,
 	position: number,
+	relativeBase?: string,
 ): void {
 	if (args.length === 0) {
-		literalWrite(targets, undefined, null, NO_INTERPRETER_ASSIGNMENTS, position, scriptDir);
+		literalWrite(targets, undefined, null, NO_INTERPRETER_ASSIGNMENTS, position, scriptDir, undefined, relativeBase);
 		return;
 	}
 	for (const index of indices) {
 		const raw = args[index];
 		if (raw === undefined) {
-			literalWrite(targets, undefined, null, NO_INTERPRETER_ASSIGNMENTS, position, scriptDir);
+			literalWrite(
+				targets,
+				undefined,
+				null,
+				NO_INTERPRETER_ASSIGNMENTS,
+				position,
+				scriptDir,
+				undefined,
+				relativeBase,
+			);
 			continue;
 		}
-		literalWrite(targets, raw, true, NO_INTERPRETER_ASSIGNMENTS, position, scriptDir);
+		literalWrite(targets, raw, true, NO_INTERPRETER_ASSIGNMENTS, position, scriptDir, undefined, relativeBase);
 	}
 }
 
@@ -8761,6 +8865,7 @@ function handlePerlOpenArgs(
 	args: readonly string[],
 	scriptDir: string | undefined,
 	position: number,
+	relativeBase?: string,
 ): void {
 	if (args.length === 2) {
 		const combined = simpleLiteral(args[1] ?? "");
@@ -8796,7 +8901,16 @@ function handlePerlOpenArgs(
 			);
 			return;
 		}
-		literalWrite(targets, JSON.stringify(pathValue), true, NO_INTERPRETER_ASSIGNMENTS, position, scriptDir);
+		literalWrite(
+			targets,
+			JSON.stringify(pathValue),
+			true,
+			NO_INTERPRETER_ASSIGNMENTS,
+			position,
+			scriptDir,
+			undefined,
+			relativeBase,
+		);
 		return;
 	}
 	if (args.length < 3) {
@@ -8815,7 +8929,16 @@ function handlePerlOpenArgs(
 		return;
 	}
 	if (perlReadOnlyOpenMode(modeLiteral)) return;
-	literalWrite(targets, args[2] ?? undefined, true, NO_INTERPRETER_ASSIGNMENTS, position, scriptDir);
+	literalWrite(
+		targets,
+		args[2] ?? undefined,
+		true,
+		NO_INTERPRETER_ASSIGNMENTS,
+		position,
+		scriptDir,
+		undefined,
+		relativeBase,
+	);
 }
 
 function scanOtherScriptLanguageWrites(
@@ -8825,6 +8948,7 @@ function scanOtherScriptLanguageWrites(
 	scriptDir?: string,
 ): void {
 	let index = 0;
+	let relativeBase: string | undefined;
 	while (index < code.length) {
 		const noise = scriptLanguageNoiseAt(code, index, language);
 		if (noise.kind !== "none") {
@@ -8904,6 +9028,13 @@ function scanOtherScriptLanguageWrites(
 			: language === "lua"
 				? [code.slice(callStart, scriptLanguageArgEnd(code, callStart, language, true)).trim()]
 				: readScriptBareArguments(code, callStart, language);
+		if (
+			(language === "ruby" && chain === "Dir.chdir") ||
+			((language === "perl" || language === "php") && chain === "chdir")
+		) {
+			relativeBase = args[0] === undefined ? undefined : literalScriptChdirBase(args[0]);
+			continue;
+		}
 
 		if (language === "ruby") {
 			const last = chainInfo.segments.at(-1) ?? "";
@@ -8917,11 +9048,11 @@ function scanOtherScriptLanguageWrites(
 							"a file-backed script opens a file with a mode that could not be verified statically",
 						);
 					} else if (/[wa+]/i.test(literal)) {
-						writeOtherScriptArgs(targets, args, [0], scriptDir, index);
+						writeOtherScriptArgs(targets, args, [0], scriptDir, index, relativeBase);
 					}
 				}
 			} else if (RUBY_WRITE_FIRST.has(chain)) {
-				writeOtherScriptArgs(targets, args, [0], scriptDir, index);
+				writeOtherScriptArgs(targets, args, [0], scriptDir, index, relativeBase);
 			} else if (RUBY_DELETE_ALL.has(chain)) {
 				writeOtherScriptArgs(
 					targets,
@@ -8929,9 +9060,10 @@ function scanOtherScriptLanguageWrites(
 					args.length > 0 ? args.map((_, argIndex) => argIndex) : [0],
 					scriptDir,
 					index,
+					relativeBase,
 				);
 			} else if (RUBY_TWO_ARGS.has(chain)) {
-				writeOtherScriptArgs(targets, args, [0, 1], scriptDir, index);
+				writeOtherScriptArgs(targets, args, [0, 1], scriptDir, index, relativeBase);
 			} else if (RUBY_SHELL_CALLS.has(chain)) {
 				markOtherScriptUnresolved(
 					targets,
@@ -8945,7 +9077,7 @@ function scanOtherScriptLanguageWrites(
 			}
 		} else if (language === "perl") {
 			if (chain === "open") {
-				handlePerlOpenArgs(targets, args, scriptDir, index);
+				handlePerlOpenArgs(targets, args, scriptDir, index, relativeBase);
 			} else if (chain === "unlink") {
 				writeOtherScriptArgs(
 					targets,
@@ -8953,11 +9085,12 @@ function scanOtherScriptLanguageWrites(
 					args.length > 0 ? args.map((_, argIndex) => argIndex) : [0],
 					scriptDir,
 					index,
+					relativeBase,
 				);
 			} else if (chain === "rename" || chain === "link" || chain === "symlink") {
-				writeOtherScriptArgs(targets, args, [0, 1], scriptDir, index);
+				writeOtherScriptArgs(targets, args, [0, 1], scriptDir, index, relativeBase);
 			} else if (chain === "mkdir" || chain === "rmdir" || chain === "truncate") {
-				writeOtherScriptArgs(targets, args, [0], scriptDir, index);
+				writeOtherScriptArgs(targets, args, [0], scriptDir, index, relativeBase);
 			} else if (PERL_SHELL_CALLS.has(chain)) {
 				markOtherScriptUnresolved(
 					targets,
@@ -8985,13 +9118,13 @@ function scanOtherScriptLanguageWrites(
 							"a file-backed script opens a file with a mode that could not be verified statically",
 						);
 					} else if (/[waxc+]/i.test(literal)) {
-						writeOtherScriptArgs(targets, args, [0], scriptDir, index);
+						writeOtherScriptArgs(targets, args, [0], scriptDir, index, relativeBase);
 					}
 				}
 			} else if (PHP_FIRST_MUTATORS.has(fn)) {
-				writeOtherScriptArgs(targets, args, [0], scriptDir, index);
+				writeOtherScriptArgs(targets, args, [0], scriptDir, index, relativeBase);
 			} else if (PHP_TWO_MUTATORS.has(fn)) {
-				writeOtherScriptArgs(targets, args, [0, 1], scriptDir, index);
+				writeOtherScriptArgs(targets, args, [0, 1], scriptDir, index, relativeBase);
 			} else if (PHP_SHELL_CALLS.has(fn)) {
 				markOtherScriptUnresolved(
 					targets,
@@ -9015,13 +9148,13 @@ function scanOtherScriptLanguageWrites(
 							"a file-backed script opens a file with a mode that could not be verified statically",
 						);
 					} else if (/[wa+]/i.test(literal)) {
-						writeOtherScriptArgs(targets, args, [0], scriptDir, index);
+						writeOtherScriptArgs(targets, args, [0], scriptDir, index, relativeBase);
 					}
 				}
 			} else if (chain === "os.remove") {
-				writeOtherScriptArgs(targets, args, [0], scriptDir, index);
+				writeOtherScriptArgs(targets, args, [0], scriptDir, index, relativeBase);
 			} else if (chain === "os.rename") {
-				writeOtherScriptArgs(targets, args, [0, 1], scriptDir, index);
+				writeOtherScriptArgs(targets, args, [0, 1], scriptDir, index, relativeBase);
 			} else if (chain === "os.execute" || chain === "io.popen") {
 				markOtherScriptUnresolved(
 					targets,
@@ -9288,6 +9421,7 @@ interface JsParsedChain {
 	member: string | null;
 	memberUnresolved: boolean;
 	callParenAt: number | null;
+	invocation: "call" | "apply" | null;
 	end: number;
 	rootName: string;
 }
@@ -9529,6 +9663,7 @@ function parseJavaScriptExpressionValue(
 			member: null,
 			memberUnresolved: false,
 			callParenAt: null,
+			invocation: null,
 			end: start,
 			rootName: "",
 		};
@@ -9539,7 +9674,22 @@ function parseJavaScriptExpressionValue(
 	let member: string | null = null;
 	let memberUnresolved = false;
 	let callParenAt: number | null = null;
+	let invocation: "call" | "apply" | null = null;
 	let end = cursor;
+	let wrappingDepth = 0;
+	{
+		let probe = start - 1;
+		while (probe >= 0) {
+			while (probe >= 0 && /\s/.test(code[probe] ?? "")) probe -= 1;
+			if (probe < 0 || code[probe] !== "(") break;
+			let before = probe - 1;
+			while (before >= 0 && /\s/.test(code[before] ?? "")) before -= 1;
+			const previous = code[before] ?? "";
+			if (previous.length > 0 && /[\w$)\]]/.test(previous)) break;
+			wrappingDepth += 1;
+			probe -= 1;
+		}
+	}
 	if (rootName === "require") {
 		const probe = skipJavaScriptTriviaWithin(code, cursor, limit);
 		if (code[probe] === "(") {
@@ -9572,6 +9722,12 @@ function parseJavaScriptExpressionValue(
 	while (cursor < limit) {
 		let probe = skipJavaScriptTriviaWithin(code, cursor, limit);
 		if (probe >= limit) break;
+		if (code[probe] === ")" && wrappingDepth > 0) {
+			wrappingDepth -= 1;
+			cursor = probe + 1;
+			end = cursor;
+			continue;
+		}
 		let hasChainOp = false;
 		if (code.startsWith("?.", probe)) {
 			hasChainOp = true;
@@ -9590,6 +9746,15 @@ function parseJavaScriptExpressionValue(
 			if (!bracket) break;
 			const key = resolveJavaScriptConstantString(bracket.raw, probe, state.assignments);
 			end = bracket.end;
+			if (key !== null && value.kind === "method" && (key === "call" || key === "apply")) {
+				const callProbe = skipJavaScriptTriviaWithin(code, bracket.end, limit);
+				if (code[callProbe] === "(") {
+					callParenAt = callProbe;
+					invocation = key;
+					end = callProbe;
+					break;
+				}
+			}
 			if (key === null) {
 				member = null;
 				memberUnresolved = true;
@@ -9630,6 +9795,15 @@ function parseJavaScriptExpressionValue(
 			const memberIdent = readJavaScriptIdentifierAt(code, probe, limit);
 			if (!memberIdent) break;
 			const key = memberIdent.name;
+			if (value.kind === "method" && (key === "call" || key === "apply")) {
+				const callProbe = skipJavaScriptTriviaWithin(code, memberIdent.end, limit);
+				if (code[callProbe] === "(") {
+					callParenAt = callProbe;
+					invocation = key;
+					end = callProbe;
+					break;
+				}
+			}
 			if (value.kind === "namespace" && value.module === "process" && key === "getBuiltinModule") {
 				const callProbe = skipJavaScriptTriviaWithin(code, memberIdent.end, limit);
 				if (code[callProbe] === "(") {
@@ -9670,7 +9844,7 @@ function parseJavaScriptExpressionValue(
 		}
 		break;
 	}
-	return { value, member, memberUnresolved, callParenAt, end, rootName };
+	return { value, member, memberUnresolved, callParenAt, invocation, end, rootName };
 }
 
 function addJavaScriptDestructuredAliases(
@@ -9960,6 +10134,31 @@ function preprocessPythonReflectiveCalls(code: string, aliases: PythonFileImport
 			continue;
 		}
 		const word = identifier.name;
+		if (word === "importlib") {
+			const dotAt = skipPythonInlineTrivia(code, identifier.end);
+			if (code[dotAt] === ".") {
+				const memberAt = skipPythonInlineTrivia(code, dotAt + 1);
+				const member = readOtherScriptIdentifier(code, memberAt);
+				if (member?.name === "import_module") {
+					const callAt = skipPythonInlineTrivia(code, member.end);
+					if (code[callAt] === "(") {
+						const call = readPythonCallArguments(code, callAt);
+						if (call.args.length === 1) {
+							const literal = simpleLiteral(call.args[0] ?? "");
+							const module = literal === null ? null : knownModule(literal);
+							if (module) {
+								result += module;
+								index = call.end;
+								continue;
+							}
+						}
+					}
+				}
+			}
+			result += word;
+			index = identifier.end;
+			continue;
+		}
 		if (word !== "__import__" && word !== "getattr") {
 			result += word;
 			index = identifier.end;
@@ -10014,6 +10213,13 @@ function preprocessPythonReflectiveCalls(code: string, aliases: PythonFileImport
 }
 
 /** Calls inside strings or comments are skipped. A non-literal write path fails closed. */
+function pythonImportStatementIdentifierAt(code: string, index: number): boolean {
+	const lineStart = code.lastIndexOf("\n", index - 1) + 1;
+	const before = code.slice(lineStart, index);
+	const statement = before.slice(before.lastIndexOf(";") + 1);
+	return /^\s*import\s+[^;]*$/.test(statement) || /^\s*from\s+[^;]*$/.test(statement);
+}
+
 function scanInterpreterWrites(
 	code: string,
 	language: "py" | "js" | OtherScriptLanguage,
@@ -10036,6 +10242,7 @@ function scanInterpreterWrites(
 	const bunShellBindings = language === "js" ? collectJavaScriptShellTemplateBindings(code) : new Set<string>();
 	const assignments = collectSimpleInterpreterAssignments(code, language);
 	const maskedCode = maskInterpreterExecutableCode(code, language);
+	let scriptRelativeBase: string | undefined;
 	const pythonGlobTaint =
 		language === "py" ? analyzePythonGlobWriteTaint(code, maskedCode, assignments, scriptDir) : undefined;
 	const onPythonWrite = pythonGlobTaint
@@ -10127,7 +10334,8 @@ function scanInterpreterWrites(
 		const name = ident[0];
 		if (
 			language === "py" &&
-			(PYTHON_DYNAMIC_EXECUTION_IDENTIFIER_RE.test(name) || PYTHON_SYS_MODULES_RE.test(code.slice(index)))
+			((PYTHON_DYNAMIC_EXECUTION_IDENTIFIER_RE.test(name) && !pythonImportStatementIdentifierAt(code, index)) ||
+				PYTHON_SYS_MODULES_RE.test(code.slice(index)))
 		) {
 			targets.explicitMutation = true;
 			targets.unknown = true;
@@ -10153,7 +10361,16 @@ function scanInterpreterWrites(
 					if (receiverModule === "io" || receiverModule === "codecs") {
 						const details = pythonOpenDetails(code, callAt + 1);
 						if (details)
-							literalWrite(targets, details.file, details.writes, assignments, index, scriptDir, onPythonWrite);
+							literalWrite(
+								targets,
+								details.file,
+								details.writes,
+								assignments,
+								index,
+								scriptDir,
+								onPythonWrite,
+								scriptRelativeBase,
+							);
 						else {
 							targets.explicitMutation = true;
 							targets.unknown = true;
@@ -10161,7 +10378,16 @@ function scanInterpreterWrites(
 					} else if (receiverModule === "os") {
 						const details = pythonOsOpenDetails(code, callAt + 1);
 						if (details)
-							literalWrite(targets, details.path, details.writes, assignments, index, scriptDir, onPythonWrite);
+							literalWrite(
+								targets,
+								details.path,
+								details.writes,
+								assignments,
+								index,
+								scriptDir,
+								onPythonWrite,
+								scriptRelativeBase,
+							);
 						else {
 							targets.explicitMutation = true;
 							targets.unknown = true;
@@ -10197,7 +10423,8 @@ function scanInterpreterWrites(
 								destinationEvaluationContext(assignments, index, scriptDir),
 							)
 						: UNKNOWN_DESTINATION_PATH_BASE;
-					if (!receiver.unknown && receiver.value.trim().length > 0) addPath(targets, receiver.value.trim());
+					if (!receiver.unknown && receiver.value.trim().length > 0)
+						addPath(targets, applyScriptCwdBase(receiver.value.trim(), scriptRelativeBase));
 					else targets.unknown = true;
 				}
 				index = Math.max(callAt + 1, index + name.length);
@@ -10212,6 +10439,7 @@ function scanInterpreterWrites(
 		let dotted = "";
 		let jsAliasModule: JsCallModuleKind | undefined;
 		let jsParsedCall: JsParsedChain | undefined;
+		let jsInvocation: "call" | "apply" | null = null;
 		if (language === "js" && jsAliasState) {
 			const parsed = parseJavaScriptExpressionValue(code, index, code.length, jsAliasState);
 			if (parsed.callParenAt !== null) {
@@ -10238,7 +10466,7 @@ function scanInterpreterWrites(
 							context,
 						);
 						if (!evaluated.unknown && evaluated.value.replace(/\\/g, "/").split("/").includes(".gjc")) {
-							addPath(targets, evaluated.value);
+							addPath(targets, applyScriptCwdBase(evaluated.value, scriptRelativeBase));
 						} else if (first.raw.includes(".gjc")) {
 							addDestinationGjcReferences(first.raw, targets, context);
 						}
@@ -10254,6 +10482,7 @@ function scanInterpreterWrites(
 					if (parsed.value.kind === "method") jsAliasModule = parsed.value.module;
 					cursor = parsed.callParenAt;
 					jsParsedCall = parsed;
+					jsInvocation = parsed.invocation;
 				}
 			}
 		}
@@ -10312,6 +10541,15 @@ function scanInterpreterWrites(
 				JS_FS_MUTATORS.has(dotted) ||
 				((name === "Bun" || jsAliasModule === "bun") && dotted === "write") ||
 				jsDenoCall);
+		const pythonChdir =
+			language === "py" &&
+			((dotted === "chdir" && moduleName === "os") ||
+				(dotted === "" && importedDirect?.module === "os" && importedDirect.name === "chdir"));
+		const jsProcessChdir =
+			language === "js" &&
+			dotted === "chdir" &&
+			(jsAliasModule === "process" ||
+				(jsParsedCall?.value.kind === "namespace" && jsParsedCall.value.module === "process"));
 		if (
 			!paren ||
 			(!helper &&
@@ -10321,13 +10559,35 @@ function scanInterpreterWrites(
 				!osCall &&
 				!jsCall &&
 				!jsShellCall &&
-				!jsBunSpawnCall)
+				!jsBunSpawnCall &&
+				!pythonChdir &&
+				!jsProcessChdir)
 		) {
 			index += name.length;
 			continue;
 		}
 		const argAt = cursor + paren[0].length;
-		const first = readArg(code, argAt);
+		let first = readArg(code, argAt);
+		let jsApplyArgs: string[] | null = null;
+		if (language === "js" && jsInvocation === "call") {
+			first = first ? nextCallArg(code, first.end) : null;
+		} else if (language === "js" && jsInvocation === "apply") {
+			const arrayArg = first ? nextCallArg(code, first.end) : null;
+			const parsedArray = arrayArg ? parseLiteralStringArray(arrayArg.raw) : null;
+			if (arrayArg && parsedArray) {
+				jsApplyArgs = parsedArray;
+				first = parsedArray.length > 0 ? { raw: JSON.stringify(parsedArray[0]), end: arrayArg.end } : null;
+			} else {
+				first = null;
+				targets.explicitMutation = true;
+				targets.unknown = true;
+			}
+		}
+		if (pythonChdir || jsProcessChdir) {
+			if (first) scriptRelativeBase = literalScriptChdirBase(first.raw);
+			index = Math.max(first?.end ?? argAt, index + 1);
+			continue;
+		}
 		if (pathCtor) {
 			const ctor = readPathConstructor(code, argAt);
 			if (!ctor) {
@@ -10350,12 +10610,22 @@ function scanInterpreterWrites(
 					if (writes === null || receiver === null || receiver.length === 0) {
 						targets.unknown = true;
 						addDestinationGjcReferencesForPathParts(ctor.parts, targets, context);
-					} else addPath(targets, receiver);
+					} else addPath(targets, applyScriptCwdBase(receiver, scriptRelativeBase));
 					if (method[1] === "rename" || method[1] === "replace") {
 						const callAt = ctor.after + method[0].indexOf("(");
 						const destination = readArg(code, callAt + 1);
 						if (!destination) targets.unknown = true;
-						else literalWrite(targets, destination.raw, true, assignments, index, scriptDir, onPythonWrite);
+						else
+							literalWrite(
+								targets,
+								destination.raw,
+								true,
+								assignments,
+								index,
+								scriptDir,
+								onPythonWrite,
+								scriptRelativeBase,
+							);
 					} else if (method[1] === "symlink_to" || method[1] === "hardlink_to") {
 						// The link receiver aliases its target operand; a later write through
 						// the fresh link reaches runtime-owned `.gjc/**` when the target does.
@@ -10377,7 +10647,7 @@ function scanInterpreterWrites(
 				index = Math.max(argAt, index + name.length);
 				continue;
 			}
-			literalWrite(targets, undefined, null, assignments, index, scriptDir, onPythonWrite);
+			literalWrite(targets, undefined, null, assignments, index, scriptDir, onPythonWrite, scriptRelativeBase);
 			index = Math.max(argAt, index + 1);
 			continue;
 		}
@@ -10446,7 +10716,17 @@ function scanInterpreterWrites(
 		}
 		if (pythonOsOpen) {
 			const details = pythonOsOpenDetails(code, argAt);
-			if (details) literalWrite(targets, details.path, details.writes, assignments, index, scriptDir, onPythonWrite);
+			if (details)
+				literalWrite(
+					targets,
+					details.path,
+					details.writes,
+					assignments,
+					index,
+					scriptDir,
+					onPythonWrite,
+					scriptRelativeBase,
+				);
 			else {
 				targets.explicitMutation = true;
 				targets.unknown = true;
@@ -10458,7 +10738,16 @@ function scanInterpreterWrites(
 			if (language === "py" && open && dotted === "") {
 				const details = pythonOpenDetails(code, argAt);
 				if (details)
-					literalWrite(targets, details.file, details.writes, assignments, index, scriptDir, onPythonWrite);
+					literalWrite(
+						targets,
+						details.file,
+						details.writes,
+						assignments,
+						index,
+						scriptDir,
+						onPythonWrite,
+						scriptRelativeBase,
+					);
 				else {
 					targets.explicitMutation = true;
 					targets.unknown = true;
@@ -10472,6 +10761,7 @@ function scanInterpreterWrites(
 					index,
 					scriptDir,
 					onPythonWrite,
+					scriptRelativeBase,
 				);
 			}
 			index = Math.max(first.end, index + 1);
@@ -10490,8 +10780,8 @@ function scanInterpreterWrites(
 					destination = secondArg.value;
 			}
 			if (destination !== undefined)
-				literalWrite(targets, destination, true, assignments, index, scriptDir, onPythonWrite);
-			else literalWrite(targets, undefined, null, assignments, index, scriptDir, onPythonWrite);
+				literalWrite(targets, destination, true, assignments, index, scriptDir, onPythonWrite, scriptRelativeBase);
+			else literalWrite(targets, undefined, null, assignments, index, scriptDir, onPythonWrite, scriptRelativeBase);
 			index = Math.max(second?.end ?? first.end, index + 1);
 			continue;
 		}
@@ -10503,22 +10793,27 @@ function scanInterpreterWrites(
 					(dotted === "" && (effectiveName === "rmSync" || effectiveName === "rm"))) &&
 				hasRecursiveOptionAfter(code, first.end));
 		if (!COPY_SOURCE_MUTATORS.has(mutatorName))
-			literalWrite(targets, firstValue, true, assignments, index, scriptDir, onPythonWrite);
+			literalWrite(targets, firstValue, true, assignments, index, scriptDir, onPythonWrite, scriptRelativeBase);
 		if (recursiveDelete) {
 			let literal = simpleLiteral(firstValue);
 			if (literal === null) {
 				const identifier = firstValue.trim();
 				if (/^[A-Za-z_$][\w$]*$/.test(identifier)) literal = assignments.resolve(identifier, index) ?? null;
 			}
-			if (literal && literal.length > 0) addRecursivePath(targets, literal);
+			if (literal && literal.length > 0) addRecursivePath(targets, applyScriptCwdBase(literal, scriptRelativeBase));
 		}
 		let end = first.end;
 		if (TWO_ARG_MUTATORS.has(mutatorName)) {
-			const second = nextCallArg(code, first.end);
-			if (!second) literalWrite(targets, undefined, null, assignments, index, scriptDir, onPythonWrite);
+			const second = jsApplyArgs
+				? jsApplyArgs.length > 1
+					? { raw: JSON.stringify(jsApplyArgs[1]), end: first.end }
+					: null
+				: nextCallArg(code, first.end);
+			if (!second)
+				literalWrite(targets, undefined, null, assignments, index, scriptDir, onPythonWrite, scriptRelativeBase);
 			else {
 				const secondValue = language === "py" ? pythonArgument(second.raw).value : second.raw;
-				literalWrite(targets, secondValue, true, assignments, index, scriptDir, onPythonWrite);
+				literalWrite(targets, secondValue, true, assignments, index, scriptDir, onPythonWrite, scriptRelativeBase);
 				end = second.end;
 			}
 		}
@@ -13735,7 +14030,7 @@ function shellStdinProgramLanguage(command: string, args: string[]): FileBackedI
 	let language: FileBackedInterpreterLanguage;
 	if (SHELL_STDIN_INTERPRETERS.has(command)) language = "shell";
 	else if (/^(?:python|pypy)(?:\d+(?:\.\d+)*)?$/.test(command)) language = "py";
-	else if (/^(?:node|nodejs|bun)$/.test(command)) language = "js";
+	else if (/^(?:node|nodejs)(?:\d+(?:\.\d+)*)?$/.test(command) || command === "bun") language = "js";
 	else return null;
 	const valueOptions = interpreterValueOptions(command);
 	let forceStdin = false;

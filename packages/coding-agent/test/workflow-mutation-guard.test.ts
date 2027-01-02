@@ -7943,4 +7943,185 @@ describe("third review file-backed interpreter closure", () => {
 			await expectClearBoth(pair, command);
 		}
 	});
+
+	it("ignores Ruby =begin comments, Perl POD and __END__/__DATA__ payload text", async () => {
+		const pair = await setupPair();
+		const files: Array<[string, string]> = [
+			["comment.rb", "=begin\nFile.write('.gjc/state/x','x')\n=end\nputs 1\n"],
+			["eof.rb", "puts 1\n__END__\nFile.write('.gjc/state/x','x')\n"],
+			["pod.pl", "=pod\n\nunlink '.gjc/state/x'\n\n=cut\nprint 1;\n"],
+			["head.pl", "=head1 NAME\n\nunlink '.gjc/state/x';\n\n=cut\nprint 1;\n"],
+			["end.pl", "print 1;\n__END__\nunlink '.gjc/state/x';\n"],
+			["data.pl", "print 1;\n__DATA__\nunlink '.gjc/state/x';\n"],
+			["real.rb", "=begin\nputs 1\n=end\nFile.write('.gjc/state/x','x')\n"],
+			["real.pl", "=pod\nx\n=cut\nunlink '.gjc/state/x';\n"],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) await Bun.write(path.join(cwd, file), body);
+		}
+		for (const command of [
+			"ruby comment.rb",
+			"ruby eof.rb",
+			"perl pod.pl",
+			"perl head.pl",
+			"perl end.pl",
+			"perl data.pl",
+		]) {
+			await expectClearBoth(pair, command);
+		}
+		for (const command of ["ruby real.rb", "perl real.pl"]) {
+			await expectBlockedBoth(pair, command);
+		}
+	});
+
+	it("recognises versioned and variant interpreter binary names", async () => {
+		const pair = await setupPair();
+		const files: Array<[string, string]> = [
+			["ver.js", "require('fs').writeFileSync('.gjc/state/x','x');\n"],
+			["ver.rb", "File.write('.gjc/state/x','x')\n"],
+			["ver.pl", "unlink '.gjc/state/x';\n"],
+			["ver.php", "<?php file_put_contents('.gjc/state/x','x');\n"],
+			["ver.lua", "os.remove('.gjc/state/x')\n"],
+			["safe.js", "console.log('ok');\n"],
+			["safe.rb", "puts 'ok'\n"],
+			["safe.pl", "print 'ok';\n"],
+			["safe.lua", "print('ok')\n"],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) await Bun.write(path.join(cwd, file), body);
+		}
+		for (const command of [
+			"node18 ver.js",
+			"ruby3.2 ver.rb",
+			"/usr/bin/ruby3.2 ver.rb",
+			"perl5.36 ver.pl",
+			"php8.3 ver.php",
+			"luajit ver.lua",
+			"lua5.4 ver.lua",
+		]) {
+			await expectBlockedBoth(pair, command);
+		}
+		for (const command of ["node18 safe.js", "ruby3.2 safe.rb", "perl5.36 safe.pl", "luajit safe.lua"]) {
+			await expectClearBoth(pair, command);
+		}
+	});
+
+	it("detects parenthesised, call/apply and createWriteStream JS writes", async () => {
+		const pair = await setupPair();
+		const files: Array<[string, string]> = [
+			["paren.js", "const fs=require('fs'); (fs.writeFileSync)('.gjc/state/x','x');\n"],
+			["paren-bracket.js", "const fs=require('fs'); (fs['writeFileSync'])('.gjc/state/x','x');\n"],
+			["call.js", "const fs=require('fs'); fs.writeFileSync.call(fs,'.gjc/state/x','x');\n"],
+			["call-bracket.js", "const fs=require('fs'); fs['writeFileSync'].call(fs,'.gjc/state/x','x');\n"],
+			["apply.js", "const fs=require('fs'); fs.writeFileSync.apply(fs,['.gjc/state/x','x']);\n"],
+			["apply-bracket.js", "const fs=require('fs'); fs['writeFileSync'].apply(fs,['.gjc/state/x','x']);\n"],
+			["ws.js", "const fs=require('fs'); const s=fs.createWriteStream('.gjc/state/x'); s.end('x');\n"],
+			["ws-bracket.js", "const fs=require('fs'); const s=fs['createWriteStream']('.gjc/state/x'); s.end('x');\n"],
+			["rs.js", "const fs=require('fs'); const s=fs.createReadStream('.gjc/state/x'); s.destroy();\n"],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) await Bun.write(path.join(cwd, file), body);
+		}
+		for (const command of [
+			"node paren.js",
+			"node paren-bracket.js",
+			"node call.js",
+			"node call-bracket.js",
+			"node apply.js",
+			"node apply-bracket.js",
+			"node ws.js",
+			"node ws-bracket.js",
+		]) {
+			await expectBlockedBoth(pair, command);
+		}
+		await expectClearBoth(pair, "node rs.js");
+	});
+
+	it("tracks Python mutator and importlib aliases without blocking local names", async () => {
+		const pair = await setupPair();
+		const files: Array<[string, string]> = [
+			["alias.py", "import os\nf=os.remove\nf('.gjc/x')\n"],
+			["getattr-var.py", "import os\nf=getattr(os,'remove')\nf('.gjc/x')\n"],
+			["importlib-direct.py", "import importlib\nimportlib.import_module('shutil').rmtree('.gjc/state')\n"],
+			["importlib-var.py", "import importlib\nm=importlib.import_module('shutil')\nm.rmtree('.gjc/state')\n"],
+			["importlib-os.py", "import importlib\nimportlib.import_module('os').remove('.gjc/x')\n"],
+			["local-fn.py", "def remove(p):\n    pass\nremove('.gjc/x')\n"],
+			["local-var.py", "remove = lambda p: None\nremove('.gjc/x')\n"],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) await Bun.write(path.join(cwd, file), body);
+		}
+		for (const command of [
+			"python3 alias.py",
+			"python3 getattr-var.py",
+			"python3 importlib-direct.py",
+			"python3 importlib-var.py",
+			"python3 importlib-os.py",
+		]) {
+			await expectBlockedBoth(pair, command);
+		}
+		for (const command of ["python3 local-fn.py", "python3 local-var.py"]) {
+			await expectClearBoth(pair, command);
+		}
+	});
+
+	it("treats writes after a literal interpreter chdir into .gjc as .gjc targets", async () => {
+		const pair = await setupPair();
+		const files: Array<[string, string]> = [
+			["chdir.py", "import os\nos.chdir('.gjc')\nopen('state/x','w').write('x')\n"],
+			["chdir-read.py", "import os\nos.chdir('.gjc')\nprint(open('state/x').read())\n"],
+			["chdir-out.py", "import os\nos.chdir('out')\nopen('state/x','w').write('x')\n"],
+			["jchdir.js", "process.chdir('.gjc'); require('fs').writeFileSync('state/x','x');\n"],
+			["jchdir-read.js", "process.chdir('.gjc'); require('fs').readFileSync('state/x','utf8');\n"],
+			["jchdir-out.js", "process.chdir('out'); require('fs').writeFileSync('state/x','x');\n"],
+			["rchdir.rb", "Dir.chdir('.gjc')\nFile.write('state/x','x')\n"],
+			["rchdir-block.rb", "Dir.chdir('.gjc') do\n  File.write('state/x','x')\nend\n"],
+			["rchdir-read.rb", "Dir.chdir('.gjc')\nputs File.read('state/x')\n"],
+			["rchdir-out.rb", "Dir.chdir('out')\nFile.write('state/x','x')\n"],
+			["pchdir.pl", "chdir '.gjc';\nopen(my $f,'>','state/x'); print $f 'x';\n"],
+			["pchdir-read.pl", "chdir '.gjc';\nopen(my $f,'<','state/x'); print <$f>;\n"],
+			["pchdir-out.pl", "chdir 'out';\nopen(my $f,'>','state/x'); print $f 'x';\n"],
+			["hchdir.php", "<?php chdir('.gjc'); file_put_contents('state/x','x');\n"],
+			["hchdir-read.php", "<?php chdir('.gjc'); echo file_get_contents('state/x');\n"],
+			["hchdir-out.php", "<?php chdir('out'); file_put_contents('state/x','x');\n"],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) await Bun.write(path.join(cwd, file), body);
+		}
+		for (const command of [
+			"python3 chdir.py",
+			"node jchdir.js",
+			"ruby rchdir.rb",
+			"ruby rchdir-block.rb",
+			"perl pchdir.pl",
+			"php hchdir.php",
+		]) {
+			await expectBlockedBoth(pair, command);
+		}
+		for (const command of [
+			"python3 chdir-read.py",
+			"node jchdir-read.js",
+			"ruby rchdir-read.rb",
+			"perl pchdir-read.pl",
+			"php hchdir-read.php",
+		]) {
+			await expectClearBoth(pair, command);
+		}
+		for (const command of [
+			"python3 chdir-out.py",
+			"node jchdir-out.js",
+			"ruby rchdir-out.rb",
+			"perl pchdir-out.pl",
+			"php hchdir-out.php",
+		]) {
+			const execDecision = await decide(pair.execCwd, command);
+			expect({ command, blocked: execDecision.blocked, reason: execDecision.reason }).toEqual({
+				command,
+				blocked: false,
+				reason: undefined,
+			});
+			const planDecision = await decide(pair.planCwd, command);
+			expect({ command, reason: planDecision.reason }).not.toEqual({ command, reason: "gjc-target" });
+		}
+	});
 });
