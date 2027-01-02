@@ -7012,4 +7012,56 @@ describe("third review file-backed interpreter closure", () => {
 		await expectClearBoth(pair, "bash xa-ok.sh");
 		await expectClearBoth(pair, "python3 dual-ok.txt; bash dual-ok.txt");
 	});
+
+	it("uses literal Bun.spawn and child_process cwd and marks unresolved cwd undetermined", async () => {
+		const pair = await setupPair();
+		const files: Array<[string, string]> = [
+			["run.sh", "echo decoy\n"],
+			["child/run.sh", "echo x > .gjc/state/x\n"],
+			["child/escape.sh", "echo x > ../.gjc/state/escape\n"],
+			["okdir/run.sh", "echo ok\n"],
+			["sp-object.ts", 'Bun.spawnSync({cmd:["bash","run.sh"],cwd:"child"});\n'],
+			["sp-array.ts", 'void Bun.spawn(["bash","run.sh"],{cwd:"child"});\n'],
+			["sp-var.ts", 'const cwd="child"; Bun.spawnSync({cmd:["bash","run.sh"],cwd});\n'],
+			["sp-escape.ts", 'Bun.spawnSync({cmd:["bash","escape.sh"],cwd:"child"});\n'],
+			["sp-unresolved.ts", 'Bun.spawnSync({cmd:["bash","run.sh"],cwd:process.argv[2]});\n'],
+			["sp-okdir.ts", 'Bun.spawnSync({cmd:["bash","run.sh"],cwd:"okdir"});\n'],
+			["sp-processcwd.ts", 'Bun.spawnSync({cmd:["git","status"],cwd:process.cwd()});\n'],
+			["sp-safe.ts", 'Bun.spawnSync(["echo","hello"]);\n'],
+			[
+				"cp-spawn.ts",
+				'import { spawnSync } from "node:child_process"; spawnSync("bash",["escape.sh"],{cwd:"child"});\n',
+			],
+			["cp-exec.ts", 'import { execSync } from "node:child_process"; execSync("bash escape.sh",{cwd:"child"});\n'],
+			["cp-ok.ts", 'import { execSync } from "node:child_process"; execSync("bash run.sh",{cwd:"okdir"});\n'],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) {
+				await fs.mkdir(path.dirname(path.join(cwd, file)), { recursive: true });
+				await Bun.write(path.join(cwd, file), body);
+			}
+		}
+		for (const command of ["bun sp-escape.ts", "bun cp-spawn.ts", "bun cp-exec.ts"]) {
+			await expectBlockedBoth(pair, command);
+		}
+		for (const command of ["bun sp-object.ts", "bun sp-array.ts", "bun sp-var.ts"]) {
+			const execDecision = await decide(pair.execCwd, command);
+			expect({ command, blocked: execDecision.blocked }).toEqual({ command, blocked: false });
+			const planDecision = await decide(pair.planCwd, command);
+			expect({ command, blocked: planDecision.blocked }).toEqual({ command, blocked: true });
+		}
+		await expectUndetermined(pair, "bun sp-unresolved.ts");
+		for (const command of ["bun sp-okdir.ts", "bun sp-processcwd.ts", "bun sp-safe.ts"]) {
+			await expectClearBoth(pair, command);
+		}
+		// child_process imports remain opaque file-backed JS; the literal safe cwd must
+		// still avoid a protected-path block in execution.
+		const cpOkExec = await decide(pair.execCwd, "bun cp-ok.ts");
+		expect({ blocked: cpOkExec.blocked, reason: cpOkExec.reason }).toEqual({ blocked: false, reason: undefined });
+		const cpOkPlan = await decide(pair.planCwd, "bun cp-ok.ts");
+		expect({ blocked: cpOkPlan.blocked, reason: cpOkPlan.reason }).toEqual({
+			blocked: true,
+			reason: "unknown-target",
+		});
+	});
 });

@@ -6208,15 +6208,166 @@ const DENO_WRITE_APIS = new Set(["writeTextFile", "writeTextFileSync", "remove",
 const JS_CHILD_PROCESS_COMMANDS = new Set(["execSync", "exec", "execFileSync", "execFile", "spawnSync", "spawn"]);
 const JS_CHILD_PROCESS_ARGV_COMMANDS = new Set(["execFileSync", "execFile", "spawnSync", "spawn"]);
 
-function parseBunSpawnArgv(raw: string): string[] | null {
+interface LiteralObjectProperty {
+	key: string;
+	value: string;
+}
+
+function splitTopLevelLiteralComma(inner: string): string[] | null {
+	const parts: string[] = [];
+	let start = 0;
+	let depth = 0;
+	let quote: string | null = null;
+	for (let index = 0; index < inner.length; index++) {
+		const character = inner[index] ?? "";
+		if (quote) {
+			if (character === "\\") {
+				index += 1;
+				continue;
+			}
+			if (character === quote) quote = null;
+			continue;
+		}
+		if (character === "'" || character === '"' || character === "`") {
+			quote = character;
+			continue;
+		}
+		if (character === "(" || character === "[" || character === "{") {
+			depth += 1;
+			continue;
+		}
+		if (character === ")" || character === "]" || character === "}") {
+			depth = Math.max(0, depth - 1);
+			continue;
+		}
+		if (character === "," && depth === 0) {
+			parts.push(inner.slice(start, index));
+			start = index + 1;
+		}
+	}
+	if (quote) return null;
+	parts.push(inner.slice(start));
+	return parts;
+}
+
+function topLevelLiteralColon(part: string): number {
+	let depth = 0;
+	let quote: string | null = null;
+	for (let index = 0; index < part.length; index++) {
+		const character = part[index] ?? "";
+		if (quote) {
+			if (character === "\\") {
+				index += 1;
+				continue;
+			}
+			if (character === quote) quote = null;
+			continue;
+		}
+		if (character === "'" || character === '"' || character === "`") {
+			quote = character;
+			continue;
+		}
+		if (character === "(" || character === "[" || character === "{") {
+			depth += 1;
+			continue;
+		}
+		if (character === ")" || character === "]" || character === "}") {
+			depth = Math.max(0, depth - 1);
+			continue;
+		}
+		if (character === ":" && depth === 0) return index;
+	}
+	return -1;
+}
+
+/** Parse top-level properties of a literal JS/Python object or options argument. */
+function parseLiteralObjectProperties(raw: string): LiteralObjectProperty[] | null {
 	const trimmed = raw.trim();
-	if (trimmed.startsWith("[")) return parseLiteralStringArray(trimmed);
+	if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null;
+	const parts = splitTopLevelLiteralComma(trimmed.slice(1, -1));
+	if (!parts) return null;
+	const properties: LiteralObjectProperty[] = [];
+	for (const rawPart of parts) {
+		const part = rawPart.trim();
+		if (!part) continue;
+		if (part.startsWith("...")) return null;
+		const colon = topLevelLiteralColon(part);
+		if (colon < 0) {
+			if (!/^[A-Za-z_$][\w$]*$/.test(part)) return null;
+			properties.push({ key: part, value: part });
+			continue;
+		}
+		const keyRaw = part.slice(0, colon).trim();
+		const key = simpleLiteral(keyRaw) ?? (/^[A-Za-z_$][\w$]*$/.test(keyRaw) ? keyRaw : null);
+		if (key === null) return null;
+		properties.push({ key, value: part.slice(colon + 1).trim() });
+	}
+	return properties;
+}
+
+/** Resolve a literal, simple-variable, or process.cwd() child cwd to an absolute path. */
+function resolveJavaScriptSpawnCwd(
+	raw: string,
+	assignments: SimpleInterpreterAssignmentResolver,
+	position: number,
+	baseCwd: string | null | undefined,
+): string | null | undefined {
+	const trimmed = raw.trim();
+	if (/^process\s*\.\s*cwd\s*\(\s*\)$/.test(trimmed)) {
+		if (baseCwd === null) return null;
+		return baseCwd === undefined ? undefined : path.resolve(baseCwd);
+	}
+	let literal = simpleLiteral(trimmed);
+	if (literal === null && /^[A-Za-z_$][\w$]*$/.test(trimmed)) {
+		literal = assignments.resolve(trimmed, position) ?? null;
+	}
+	if (literal === null || literal.length === 0) return null;
+	if (path.isAbsolute(literal)) return path.resolve(literal);
+	if (baseCwd === null || baseCwd === undefined) return null;
+	return path.resolve(baseCwd, literal);
+}
+
+interface BunSpawnRequestParse {
+	argv: string[] | null;
+	cwd: string | null | undefined;
+}
+
+function parseBunSpawnRequest(
+	raw: string,
+	assignments: SimpleInterpreterAssignmentResolver,
+	position: number,
+	baseCwd: string | null | undefined,
+): BunSpawnRequestParse | null {
+	const trimmed = raw.trim();
+	if (trimmed.startsWith("[")) return { argv: parseLiteralStringArray(trimmed), cwd: undefined };
 	if (!trimmed.startsWith("{")) return null;
-	const cmdMatch = /(?:^|[{,\s])(?:cmd|"cmd"|'cmd')\s*:\s*/.exec(trimmed);
-	if (!cmdMatch) return null;
-	const body = trimmed.endsWith("}") ? trimmed.slice(0, -1) : trimmed;
-	const argument = readArg(body, (cmdMatch.index ?? 0) + cmdMatch[0].length);
-	return argument ? parseLiteralStringArray(argument.raw) : null;
+	const properties = parseLiteralObjectProperties(trimmed);
+	if (!properties) return null;
+	let argv: string[] | null = null;
+	let cwd: string | null | undefined;
+	for (const property of properties) {
+		if (property.key === "cmd") argv = parseLiteralStringArray(property.value);
+		else if (property.key === "cwd") {
+			cwd = resolveJavaScriptSpawnCwd(property.value, assignments, position, baseCwd);
+		}
+	}
+	return { argv, cwd };
+}
+
+function parseSpawnOptionsCwd(
+	raw: string,
+	assignments: SimpleInterpreterAssignmentResolver,
+	position: number,
+	baseCwd: string | null | undefined,
+): string | null | undefined {
+	const properties = parseLiteralObjectProperties(raw.trim());
+	if (!properties) return null;
+	for (const property of properties) {
+		if (property.key === "cwd") {
+			return resolveJavaScriptSpawnCwd(property.value, assignments, position, baseCwd);
+		}
+	}
+	return undefined;
 }
 
 function parseLiteralStringArray(raw: string): string[] | null {
@@ -7911,9 +8062,22 @@ function scanInterpreterWrites(
 			continue;
 		}
 		if (jsBunSpawnCall) {
-			const argv = parseBunSpawnArgv(first.raw);
-			if (argv && argv.length > 0) mergeArgvTargets(argv, targets);
-			else {
+			const request = parseBunSpawnRequest(first.raw, assignments, index, cwd);
+			if (request) {
+				let spawnCwd = request.cwd;
+				if (first.raw.trim().startsWith("[")) {
+					const optionsArg = nextCallArg(code, first.end);
+					if (optionsArg) {
+						spawnCwd = parseSpawnOptionsCwd(optionsArg.raw, assignments, index, cwd);
+					}
+				}
+				if (request.argv && request.argv.length > 0) {
+					mergeArgvTargets(request.argv, targets, { cwd: spawnCwd, baseCwd: cwd });
+				} else {
+					targets.explicitMutation = true;
+					targets.unknown = true;
+				}
+			} else {
 				targets.explicitMutation = true;
 				targets.unknown = true;
 			}
@@ -7924,19 +8088,35 @@ function scanInterpreterWrites(
 			const command = simpleLiteral(first.raw);
 			if (command !== null) {
 				let argv: string[] | null = null;
-				if (JS_CHILD_PROCESS_ARGV_COMMANDS.has(dotted || effectiveName)) {
-					const argvArg = nextCallArg(code, first.end);
-					if (argvArg?.raw.trim().startsWith("[")) {
-						const parsed = parseLiteralStringArray(argvArg.raw);
-						if (parsed) argv = [command, ...parsed];
-						else {
-							targets.explicitMutation = true;
-							targets.unknown = true;
+				let childCwd: string | null | undefined;
+				const callName = dotted || effectiveName;
+				const argvCommand = JS_CHILD_PROCESS_ARGV_COMMANDS.has(callName);
+				const argvArg = nextCallArg(code, first.end);
+				if (argvArg) {
+					const argText = argvArg.raw.trim();
+					if (argText.startsWith("[")) {
+						if (argvCommand) {
+							const parsed = parseLiteralStringArray(argvArg.raw);
+							if (parsed) argv = [command, ...parsed];
+							else {
+								targets.explicitMutation = true;
+								targets.unknown = true;
+							}
+							const optionsArg = nextCallArg(code, argvArg.end);
+							if (optionsArg) {
+								childCwd = parseSpawnOptionsCwd(optionsArg.raw, assignments, index, cwd);
+							}
 						}
+					} else if (argText.startsWith("{")) {
+						childCwd = parseSpawnOptionsCwd(argvArg.raw, assignments, index, cwd);
+					} else {
+						// A dynamic arguments/options argument could carry a cwd the child
+						// depends on; keep the child command visible but undetermined.
+						childCwd = null;
 					}
 				}
-				if (argv) mergeArgvTargets(argv, targets);
-				else mergeExtractedTargets(targets, extractBashTargets({ command }, 1, false));
+				if (argv) mergeArgvTargets(argv, targets, { cwd: childCwd, baseCwd: cwd });
+				else mergeChildShellTargets(command, targets, { cwd: childCwd, baseCwd: cwd });
 			} else {
 				targets.explicitMutation = true;
 				targets.unknown = true;
@@ -8875,7 +9055,69 @@ function quoteShellArgument(value: string): string {
 	return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
-function mergeArgvTargets(argv: string[], targets: ExtractedTargets): void {
+interface SpawnChildCwdOptions {
+	cwd?: string | null;
+	baseCwd?: string | null;
+}
+
+function normalizeSpawnChildCwd(options?: SpawnChildCwdOptions): string | null | undefined {
+	const cwd = options?.cwd;
+	if (typeof cwd !== "string") return cwd;
+	const baseCwd = options?.baseCwd;
+	if (typeof baseCwd === "string" && path.resolve(cwd) === path.resolve(baseCwd)) return baseCwd;
+	return cwd;
+}
+
+function applySpawnChildCwdToTargets(
+	nested: ExtractedTargets,
+	cwd: string | null | undefined,
+	baseCwd: string | null | undefined,
+): void {
+	if (cwd === null) {
+		const hasRelative = (list?: string[]): boolean => list?.some(item => !path.isAbsolute(item)) === true;
+		const dependsOnCwd =
+			(nested.fileBackedInterpreters?.length ?? 0) > 0 ||
+			nested.unknown === true ||
+			nested.unresolved === true ||
+			hasRelative(nested.paths) ||
+			hasRelative(nested.recursivePaths) ||
+			hasRelative(nested.aliasSources) ||
+			hasRelative(nested.pathReferences) ||
+			(nested.explicitMutation === true &&
+				(nested.paths?.length ?? 0) === 0 &&
+				(nested.recursivePaths?.length ?? 0) === 0 &&
+				(nested.aliasSources?.length ?? 0) === 0);
+		if (!dependsOnCwd) return;
+		nested.explicitMutation = true;
+		nested.unknown = true;
+		addUndeterminedDetail(
+			nested,
+			"A child command working directory could not be resolved statically; its writes could not be verified.",
+		);
+		const keepAbsolute = (list?: string[]): string[] | undefined => list?.filter(item => path.isAbsolute(item));
+		if (nested.paths) nested.paths = keepAbsolute(nested.paths) ?? [];
+		if (nested.recursivePaths) nested.recursivePaths = keepAbsolute(nested.recursivePaths) ?? [];
+		if (nested.aliasSources) nested.aliasSources = keepAbsolute(nested.aliasSources) ?? [];
+		if (nested.pathReferences) nested.pathReferences = keepAbsolute(nested.pathReferences) ?? [];
+		return;
+	}
+	if (typeof cwd !== "string") return;
+	if (typeof baseCwd === "string" && path.resolve(cwd) === path.resolve(baseCwd)) return;
+	const mapPath = (item: string): string => (path.isAbsolute(item) ? item : path.resolve(cwd, item));
+	if (nested.paths) nested.paths = nested.paths.map(mapPath);
+	if (nested.recursivePaths) nested.recursivePaths = nested.recursivePaths.map(mapPath);
+	if (nested.aliasSources) nested.aliasSources = nested.aliasSources.map(mapPath);
+	if (nested.pathReferences) nested.pathReferences = nested.pathReferences.map(mapPath);
+}
+
+function mergeChildShellTargets(command: string, targets: ExtractedTargets, options?: SpawnChildCwdOptions): void {
+	const cwd = normalizeSpawnChildCwd(options);
+	const nested = extractBashTargets({ command }, 1, false, cwd);
+	applySpawnChildCwdToTargets(nested, cwd, options?.baseCwd);
+	mergeExtractedTargets(targets, nested);
+}
+
+function mergeArgvTargets(argv: string[], targets: ExtractedTargets, options?: SpawnChildCwdOptions): void {
 	const executable = argv[0];
 	if (!executable) return;
 	const base = /(?:^|\/)([^/]+)$/.exec(executable)?.[1] ?? executable;
@@ -8883,12 +9125,12 @@ function mergeArgvTargets(argv: string[], targets: ExtractedTargets): void {
 	if (/^(?:bash|sh|zsh|dash|ash|ksh|fish)$/.test(base)) {
 		const flagIndex = args.findIndex(arg => /^-[A-Za-z]*c[A-Za-z]*$/.test(arg));
 		if (flagIndex >= 0 && args[flagIndex + 1] !== undefined) {
-			mergeExtractedTargets(targets, extractBashTargets({ command: args[flagIndex + 1] ?? "" }, 1, false));
+			mergeChildShellTargets(args[flagIndex + 1] ?? "", targets, options);
 			return;
 		}
 	}
 	const command = [executable, ...args.map(quoteShellArgument)].join(" ");
-	mergeExtractedTargets(targets, extractBashTargets({ command }, 1, false));
+	mergeChildShellTargets(command, targets, options);
 }
 
 function mergePythonSubprocessCommand(script: string, start: number, targets: ExtractedTargets): void {
