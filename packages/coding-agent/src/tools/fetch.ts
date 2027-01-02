@@ -174,7 +174,8 @@ export function isReadableUrlPath(value: string): boolean {
 	return /^https?:\/\//i.test(value) || /^www\./i.test(value);
 }
 
-// URL line selectors mirror the file form: `:50`, `:50-100`, `:50+150`, `:raw`.
+// URL line selectors mirror the single/multi file forms: `:50`, `:50-100`, `:50+150`,
+// comma-separated ranges, `:raw`, and compound `:range:raw` / `:raw:range`.
 // A colon inside the URL authority is always a port (or userinfo separator), never a
 // selector: `https://example.com:8080` and `www.example.com:8080` fetch that host:port
 // with no line selector. To select a line on a bare host URL, add a trailing slash
@@ -186,6 +187,66 @@ export interface ParsedReadUrlTarget {
 	raw: boolean;
 	offset?: number;
 	limit?: number;
+	ranges?: UrlLineRange[];
+}
+
+export interface UrlLineRange {
+	startLine: number;
+	endLine: number | undefined;
+}
+
+function isUrlLineRangeSelector(selector: string): boolean {
+	if (selector.length === 0) return false;
+	return selector.split(",").every(chunk => URL_LINE_RANGE_RE.test(chunk));
+}
+
+function parseUrlLineRangeChunk(chunk: string): UrlLineRange | null {
+	const lineMatch = URL_LINE_RANGE_RE.exec(chunk);
+	if (!lineMatch) return null;
+	const startLine = Number.parseInt(lineMatch[1]!, 10);
+	if (startLine < 1) {
+		throw new ToolError("URL line selector 0 is invalid; lines are 1-indexed. Use :1.");
+	}
+	const sep = lineMatch[2];
+	const rhs = lineMatch[3] ? Number.parseInt(lineMatch[3], 10) : undefined;
+	let endLine: number | undefined;
+	if (sep === "+") {
+		if (rhs === undefined || rhs < 1) {
+			throw new ToolError(`Invalid range ${startLine}+${rhs ?? 0}: count must be >= 1.`);
+		}
+		endLine = startLine + rhs - 1;
+	} else if (sep === "-") {
+		if (rhs === undefined || rhs < startLine) {
+			throw new ToolError(`Invalid range ${startLine}-${rhs ?? 0}: end must be >= start.`);
+		}
+		endLine = rhs;
+	}
+	return { startLine, endLine };
+}
+
+function parseUrlLineRanges(selector: string): UrlLineRange[] | null {
+	const parsed: UrlLineRange[] = [];
+	for (const chunk of selector.split(",")) {
+		const range = parseUrlLineRangeChunk(chunk);
+		if (!range) return null;
+		parsed.push(range);
+	}
+	if (parsed.length === 0) return null;
+	parsed.sort((a, b) => a.startLine - b.startLine);
+	const merged: UrlLineRange[] = [parsed[0]!];
+	for (let index = 1; index < parsed.length; index++) {
+		const current = parsed[index]!;
+		const last = merged[merged.length - 1]!;
+		if (last.endLine === undefined) continue;
+		if (current.startLine <= last.endLine + 1) {
+			if (current.endLine === undefined || current.endLine > last.endLine) {
+				merged[merged.length - 1] = { startLine: last.startLine, endLine: current.endLine };
+			}
+			continue;
+		}
+		merged.push(current);
+	}
+	return merged;
 }
 
 export function parseReadUrlTarget(readPath: string): ParsedReadUrlTarget | null {
@@ -196,33 +257,35 @@ export function parseReadUrlTarget(readPath: string): ParsedReadUrlTarget | null
 	}
 
 	const selector = embedded?.sel;
-	const raw = selector === "raw";
-	const lineMatch = selector && selector !== "raw" ? URL_LINE_RANGE_RE.exec(selector) : null;
-	if (lineMatch) {
-		const startLine = Number.parseInt(lineMatch[1]!, 10);
-		if (startLine < 1) {
-			throw new ToolError("URL line selector 0 is invalid; lines are 1-indexed. Use :1.");
-		}
-		const sep = lineMatch[2];
-		const rhs = lineMatch[3] ? Number.parseInt(lineMatch[3], 10) : undefined;
-		let endLine: number | undefined;
-		if (sep === "+") {
-			if (rhs === undefined || rhs < 1) {
-				throw new ToolError(`Invalid range ${startLine}+${rhs ?? 0}: count must be >= 1.`);
+	let raw = selector === "raw";
+	let rangeSelector = selector !== undefined && selector !== "raw" && !selector.includes(":") ? selector : undefined;
+	if (selector?.includes(":")) {
+		const [first, second, ...rest] = selector.split(":");
+		rangeSelector = undefined;
+		if (rest.length === 0 && first && second) {
+			if (first === "raw" && isUrlLineRangeSelector(second)) {
+				raw = true;
+				rangeSelector = second;
+			} else if (second === "raw" && isUrlLineRangeSelector(first)) {
+				raw = true;
+				rangeSelector = first;
 			}
-			endLine = startLine + rhs - 1;
-		} else if (sep === "-") {
-			if (rhs === undefined || rhs < startLine) {
-				throw new ToolError(`Invalid range ${startLine}-${rhs ?? 0}: end must be >= start.`);
-			}
-			endLine = rhs;
 		}
-		return {
-			path: urlPath,
-			raw: false,
-			offset: startLine,
-			limit: endLine !== undefined ? endLine - startLine + 1 : undefined,
-		};
+	}
+	if (rangeSelector) {
+		const ranges = parseUrlLineRanges(rangeSelector);
+		if (ranges) {
+			if (ranges.length === 1) {
+				const only = ranges[0]!;
+				return {
+					path: urlPath,
+					raw,
+					offset: only.startLine,
+					limit: only.endLine !== undefined ? only.endLine - only.startLine + 1 : undefined,
+				};
+			}
+			return { path: urlPath, raw, ranges };
+		}
 	}
 
 	return { path: urlPath, raw };
@@ -259,6 +322,34 @@ function urlAuthorityEndIndex(readPath: string): number | null {
 	return readPath.length;
 }
 
+function urlSelectorChunkKind(chunk: string): "raw" | "range" | null {
+	if (chunk === "raw") return "raw";
+	if (isUrlLineRangeSelector(chunk)) return "range";
+	return null;
+}
+
+function isBareNumericLineSelector(selector: string): boolean {
+	return /^\d+$/.test(selector);
+}
+
+/** Only colons inside the URL pathname are eligible for literal `:<digits>:raw` preservation. */
+function isInUrlPathname(readPath: string, colonIndex: number): boolean {
+	const authorityEnd = urlAuthorityEndIndex(readPath);
+	if (authorityEnd === null || colonIndex <= authorityEnd) return false;
+	const pathnameEnd = readPath.slice(authorityEnd).search(/[?#]/);
+	return pathnameEnd === -1 || colonIndex < authorityEnd + pathnameEnd;
+}
+
+function isAfterUrlQueryOrFragment(readPath: string, colonIndex: number): boolean {
+	const authorityEnd = urlAuthorityEndIndex(readPath);
+	if (authorityEnd === null) return false;
+	const queryIndex = readPath.indexOf("?", authorityEnd);
+	const fragmentIndex = readPath.indexOf("#", authorityEnd);
+	const boundary =
+		queryIndex === -1 ? fragmentIndex : fragmentIndex === -1 ? queryIndex : Math.min(queryIndex, fragmentIndex);
+	return boundary !== -1 && colonIndex > boundary;
+}
+
 function tryExtractEmbeddedUrlSelector(readPath: string): { path: string; sel?: string } | null {
 	const lastColonIndex = readPath.lastIndexOf(":");
 	if (lastColonIndex <= 0) {
@@ -281,20 +372,42 @@ function tryExtractEmbeddedUrlSelector(readPath: string): { path: string; sel?: 
 	}
 
 	const candidateSelector = readPath.slice(lastColonIndex + 1);
-	const basePath = readPath.slice(0, lastColonIndex);
+	const candidateKind = urlSelectorChunkKind(candidateSelector);
+	if (candidateKind === null) {
+		return null;
+	}
+	let basePath = readPath.slice(0, lastColonIndex);
 	if (!isReadableUrlPath(basePath)) {
 		return null;
 	}
-
-	const isEmbeddedSelector = candidateSelector === "raw" || URL_LINE_RANGE_RE.test(candidateSelector);
-	if (!isEmbeddedSelector) {
-		return null;
+	let selector = candidateSelector;
+	const baseValid = isParsableReadableUrl(basePath);
+	const innerColonIndex = basePath.lastIndexOf(":");
+	if (innerColonIndex > 0) {
+		const innerSelector = basePath.slice(innerColonIndex + 1);
+		const innerKind = urlSelectorChunkKind(innerSelector);
+		const preserveRawPathColon =
+			baseValid &&
+			candidateKind === "raw" &&
+			isBareNumericLineSelector(innerSelector) &&
+			isInUrlPathname(readPath, innerColonIndex);
+		if (innerKind !== null && innerKind !== candidateKind && !preserveRawPathColon) {
+			const peeledBase = basePath.slice(0, innerColonIndex);
+			const inQueryOrFragment = isAfterUrlQueryOrFragment(readPath, innerColonIndex);
+			if (
+				(!baseValid || isInUrlPathname(readPath, innerColonIndex) || inQueryOrFragment) &&
+				isReadableUrlPath(peeledBase) &&
+				isParsableReadableUrl(peeledBase)
+			) {
+				basePath = peeledBase;
+				selector = `${innerSelector}:${candidateSelector}`;
+			}
+		}
 	}
-
 	if (!isParsableReadableUrl(basePath)) {
 		return null;
 	}
-	return { path: basePath, sel: candidateSelector };
+	return { path: basePath, sel: selector };
 }
 
 /**
