@@ -439,6 +439,25 @@ describe("Agent Hub immediate open and deferred retained loading", () => {
 		}
 	});
 
+	test("closing the Hub keeps focus on a transient mounted on Main", async () => {
+		const listAll = spyOn(SessionManager, "listAll").mockResolvedValue([]);
+		const harness = makeControllerHarness(() => []);
+		try {
+			const controller = new SelectorController(harness.ctx);
+			await controller.showSessionObserver(mainRegistry());
+			const hub = harness.handles[0]!.component;
+			const focus = { invalidate() {}, render: () => ["[selector]"] };
+			const component = { invalidate() {}, render: () => ["[selector]"] };
+			controller.showSelector(() => ({ component, focus }));
+			expect(harness.focused).toBe(focus);
+			hub.handleInput("\x13");
+			expect(harness.handles[0]!.hidden).toBe(true);
+			expect(harness.focused).toBe(focus);
+		} finally {
+			listAll.mockRestore();
+		}
+	});
+
 	test("double Ctrl+S while retained loading keeps one Hub and does not steal focus", async () => {
 		const stalled = Promise.withResolvers<SessionInfo[]>();
 		const listAll = spyOn(SessionManager, "listAll").mockImplementation(() => stalled.promise);

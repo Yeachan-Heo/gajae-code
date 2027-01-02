@@ -3827,7 +3827,9 @@ export class SelectorController {
 			} finally {
 				cleanup();
 			}
-			this.ctx.mainRoot.focusComposer();
+			// A transient mounted on Main (for example /model opened while the Hub
+			// was open) owns input. Do not steal focus to the hidden composer.
+			if (!this.ctx.mainRoot.transientActive) this.ctx.mainRoot.focusComposer();
 			this.ctx.ui.requestRender();
 		};
 

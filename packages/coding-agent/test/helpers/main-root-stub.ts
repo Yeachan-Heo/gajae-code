@@ -20,11 +20,12 @@ export interface MainRootStubOptions {
 
 export function createMainRootStub(options: MainRootStubOptions) {
 	const { editor, editorContainer, ui } = options;
+	let transientActive = false;
 	return {
 		editor,
 		editorContainer,
 		get transientActive(): boolean {
-			return false;
+			return transientActive;
 		},
 		setTransientListener(_listener: ((active: boolean) => void) | undefined): void {},
 		focus(component: unknown): void {
@@ -40,12 +41,14 @@ export function createMainRootStub(options: MainRootStubOptions) {
 			editorContainer.detachChild?.(editor);
 			editorContainer.clear();
 			editorContainer.addChild(component);
+			transientActive = true;
 			ui.setFocus(focus);
 			ui.requestRender();
 		},
 		restoreEditorSlot(): void {
 			editorContainer.clear();
 			editorContainer.addChild(editor);
+			transientActive = false;
 			ui.setFocus(editor);
 		},
 		restoreComposer(): void {
@@ -55,6 +58,7 @@ export function createMainRootStub(options: MainRootStubOptions) {
 				editorContainer.clear();
 				editorContainer.addChild(editor);
 			}
+			transientActive = false;
 			ui.setFocus(editor);
 			ui.requestRender();
 		},
