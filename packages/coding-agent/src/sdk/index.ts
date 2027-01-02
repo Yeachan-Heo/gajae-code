@@ -86,6 +86,7 @@ export * from "./diff-observation";
 export * from "./embedded-session";
 export * from "./embedding";
 export * from "./extension-interaction";
+export * from "./handoff-journal";
 export * as host from "./host";
 export type {
 	ExternalPermissionChannelInput,
