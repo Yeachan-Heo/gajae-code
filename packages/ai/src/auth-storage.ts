@@ -618,6 +618,8 @@ export interface CredentialDispatchTicket {
 export interface BindUnboundCredentialsToOriginOptions {
 	/** Skip rows the auth broker must never export (loopback or unbound local-inference keys). */
 	excludeBrokerRestrictedLocalInference?: boolean;
+	/** Bind only API keys with one of these stored values; other keys and OAuth sign-ins stay unbound. */
+	apiKeys?: ReadonlySet<string>;
 }
 
 /** Handed to a caller that is committing a provider endpoint origin change. */
@@ -1266,6 +1268,27 @@ const USAGE_CACHE_PREFIX = "usage_cache:";
 /** Durable marker for providers whose originless legacy rows remain quarantined after an endpoint removal. */
 export const ORIGIN_QUARANTINE_CACHE_PREFIX = "credential-origin-quarantine:";
 const ORIGIN_QUARANTINE_TTL_SECONDS = 315_360_000;
+/**
+ * Discovery evidence for a request sent with the literal stored API key `key`. Saved model catalogs
+ * hash it into their provenance, so changing this format hides which key fetched an existing catalog.
+ */
+function storedLiteralEvidence(
+	generation: number,
+	storageProvider: string,
+	key: string,
+	forkGenerationFingerprint = "",
+): string {
+	return crypto
+		.createHash("sha256")
+		.update(`${generation}\u0000stored-literal\u0000${storageProvider}\u0000${key}${forkGenerationFingerprint}`)
+		.digest("hex");
+}
+
+/**
+ * Generations tried when looking for the key that fetched a saved catalog. The counter restarts with
+ * each process and grows when credentials change; a launch that only reads the stored key uses 2.
+ */
+const MAX_RECORDED_EVIDENCE_GENERATION = 64;
 
 /**
  * Report-shape version per provider. Bump when a provider's limits change
@@ -2315,12 +2338,7 @@ export class AuthStorage {
 							process.env[credential.key] === undefined,
 					);
 		if (storedLiteral) {
-			return crypto
-				.createHash("sha256")
-				.update(
-					`${generation}\u0000stored-literal\u0000${storageProvider}\u0000${storedLiteral.key}${forkGenerationFingerprint}`,
-				)
-				.digest("hex");
+			return storedLiteralEvidence(generation, storageProvider, storedLiteral.key, forkGenerationFingerprint);
 		}
 		let selectedCredential: ({ index: number } & StoredCredential) | undefined;
 		try {
@@ -5093,6 +5111,42 @@ export class AuthStorage {
 				this.#clearOriginQuarantineMarker(decision.provider);
 			}
 		}
+	}
+
+	/**
+	 * Bind API keys saved before origins were recorded to `baseUrl`, but only keys that were already
+	 * used there (#9174). Every other originless credential stays quarantined.
+	 *
+	 * @param isRecordedEvidence whether a discovery evidence value is the one saved with a catalog that
+	 * was fetched from `baseUrl`.
+	 * @returns whether a key was bound.
+	 */
+	bindProvenLegacyApiKeys(
+		provider: string,
+		baseUrl: string,
+		isRecordedEvidence: (evidence: string) => boolean,
+	): boolean {
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		const apiKeys = new Set<string>();
+		for (const { credential } of this.#store.listAuthCredentials(storageProvider)) {
+			if (credential.type !== "api_key" || credential.origin !== undefined) continue;
+			for (let generation = 1; generation <= MAX_RECORDED_EVIDENCE_GENERATION; generation++) {
+				if (!isRecordedEvidence(storedLiteralEvidence(generation, storageProvider, credential.key))) continue;
+				apiKeys.add(credential.key);
+				break;
+			}
+		}
+		// A hybrid store binds only its local fallback rows here; the broker host binds its own.
+		if (!apiKeys.size || !this.#store.bindUnboundCredentialsToOrigin?.(storageProvider, baseUrl, { apiKeys })) {
+			return false;
+		}
+		const rows = this.#store.listAuthCredentials(storageProvider);
+		this.#setStoredCredentials(
+			storageProvider,
+			rows.map(row => ({ id: row.id, credential: row.credential, revision: row.revision })),
+		);
+		this.#resetProviderAssignments(storageProvider);
+		return true;
 	}
 
 	/** Snapshot the provider-aware quarantine set so staged reloads can roll it back. */
@@ -12029,6 +12083,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			for (const row of rows) {
 				const credential = deserializeCredential(row);
 				if (!credential || credential.origin !== undefined) continue;
+				if (options?.apiKeys && !(credential.type === "api_key" && options.apiKeys.has(credential.key))) continue;
 				if (excludeBrokerRestricted && isBrokerRestrictedLocalInferenceCredential(providerName, credential))
 					continue;
 				const serialized = serializeCredential(providerName, { ...credential, origin: canonicalOrigin });

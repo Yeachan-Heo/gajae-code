@@ -366,3 +366,23 @@ for (const status of [200, 404, 500]) {
 		}
 	});
 }
+
+test("a legacy key is bound in the local fallback store but never on the broker", async () => {
+	const baseUrl = "https://gateway.example.test/v1";
+	await backing.set("broker-owned", credential);
+	await remote.refreshSnapshot();
+	local.markBrokerLocalProvider("authority", "local-fallback");
+	local.replaceAuthCredentialsForProvider("authority:local-fallback", [credential]);
+	hybrid = new HybridAuthCredentialStore({ broker: remote, local, brokerAuthority: "authority" });
+	const auth = new AuthStorage(hybrid);
+	await auth.reload();
+
+	const bind = (provider: string) => {
+		const recorded = auth.getProviderEvidenceGeneration(provider, credential.key);
+		return auth.bindProvenLegacyApiKeys(provider, baseUrl, evidence => evidence === recorded);
+	};
+	expect(bind("local-fallback")).toBe(true);
+	expect(bind("broker-owned")).toBe(false);
+	expect(local.listAuthCredentials("authority:local-fallback")[0]?.credential.origin).toBe(new URL(baseUrl).origin);
+	expect(backing.get("broker-owned")?.origin).toBeUndefined();
+});

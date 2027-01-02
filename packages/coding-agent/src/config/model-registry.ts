@@ -1752,6 +1752,11 @@ function usesImpactRelayCatalog(providerConfig: DiscoveryProviderConfig): boolea
 // same provider identity, so v2 provenance must not be mistaken for current
 // withdrawal-aware evidence by fresh or authoritative cache reuse.
 const MODELS_LIST_METADATA_PARSER_VERSION = "advertised-metadata-v3";
+/**
+ * Parser policies of the releases that stored API keys without an endpoint: none up to v0.23, then v2
+ * in v0.24.0 and v0.24.1. Used only to recognize the catalogs those releases saved.
+ */
+const LEGACY_MODELS_LIST_METADATA_PARSER_VERSIONS = [null, "advertised-metadata-v2"] as const;
 
 function usesModelsListDiscovery(providerConfig: DiscoveryProviderConfig): boolean {
 	const type = providerConfig.discovery.type;
@@ -1795,6 +1800,7 @@ function fingerprintConfiguredDiscoveryRequestShape(
 	providerConfig: DiscoveryProviderConfig,
 	authEvidence: string,
 	endpoint: string,
+	metadataParserPolicy: string | null = MODELS_LIST_METADATA_PARSER_VERSION,
 ): string | undefined {
 	const sortEntries = (record: Record<string, string> | undefined) =>
 		Object.entries(record ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
@@ -1818,7 +1824,7 @@ function fingerprintConfiguredDiscoveryRequestShape(
 		api: providerConfig.api,
 		apiByModelPrefix: sortEntries(providerConfig.discovery.apiByModelPrefix),
 		modelsDevProvider: providerConfig.discovery.modelsDevProvider ?? "",
-		...(usesModelsListMetadata ? { metadataParserPolicy: MODELS_LIST_METADATA_PARSER_VERSION } : {}),
+		...(usesModelsListMetadata && metadataParserPolicy !== null ? { metadataParserPolicy } : {}),
 		// Older relay catalogs used reference or zero prices and skipped relay image detection.
 		...(usesImpactRelayCatalog(providerConfig) ? { catalogPolicy: "impact-relay-v1" } : {}),
 		...(providerConfig.discovery.catalogFormat === "kunavo" ? { kunavoCatalog: "chat-v2" } : {}),
@@ -3135,6 +3141,7 @@ export class ModelRegistry {
 	#credentiallessAuthFallbackProviders: Map<string, string> = new Map();
 	#storeCredentialDeclarationWarned: Set<string> = new Set();
 	#pendingStoreCredentialDeclarationWarnings: Set<string> = new Set();
+	#withheldStoreCredentialWarned: Set<string> = new Set();
 	#providerEvidenceApiKeys: Map<string, string | undefined> = new Map();
 	#providerActivity: ReadonlyMap<string, ProviderActivityEvidence> = new Map();
 	#configuredProviderIds: ReadonlySet<string> = new Set();
@@ -3854,6 +3861,7 @@ export class ModelRegistry {
 			try {
 				this.#swapReloadableState(registry);
 				stateSwapped = true;
+				this.#bindLegacyStoredKeys(nextConfigValue?.providers, this.#discoveryManager.providers);
 				// Reconciliation reads credential rows from the store; a supported local SQLite list
 				// query can throw, so it belongs inside the rollback-protected commit.
 				this.authStorage.reconcileAmbiguousLegacyCredentialOrigins(
@@ -3913,6 +3921,7 @@ export class ModelRegistry {
 			const warnings = pendingDeclarationWarnings;
 			pendingDeclarationWarnings = [];
 			this.#emitStoreCredentialDeclarationWarnings(warnings);
+			this.#warnWithheldStoreCredentials();
 			finished = true;
 			// Never a newer commit: one queued since staging is pending or failed on its own reload.
 			if (failedCommit && this.#savedModelCommit === failedCommit) this.#savedModelCommit = undefined;
@@ -6206,6 +6215,85 @@ export class ModelRegistry {
 		return added;
 	}
 
+	/**
+	 * Providers that declare `credential: store` and have a stored API key, none of which may be sent
+	 * to the configured `baseUrl`: the row predates endpoint tracking, or was saved for another origin.
+	 * Resolution fails closed for them, so discovery finds no models and reports no error.
+	 */
+	getWithheldStoreCredentialProviders(): string[] {
+		const withheld: string[] = [];
+		let storedCredentialRows: readonly AuthCredentialSnapshotEntry[] | undefined;
+		for (const [provider, config] of Object.entries(this.#acceptedConfigValue?.providers ?? {})) {
+			const baseUrl = config.baseUrl;
+			if (config.credential !== PROVIDER_CREDENTIAL_STORE || baseUrl === undefined) continue;
+			const storageProvider = resolveOAuthStorageProvider(provider);
+			// Another source still authenticates the provider, so nothing is hidden from the user.
+			if (this.authStorage.hasRuntimeApiKey(provider) || getEnvApiKey(storageProvider)) continue;
+			storedCredentialRows ??= this.authStorage.exportSnapshot().credentials;
+			if (!storedCredentialRows.some(entry => isStoredApiKeyCredentialForProvider(entry, provider))) continue;
+			const usable = storedCredentialRows.some(
+				row =>
+					row.provider === storageProvider &&
+					this.authStorage.credentialMatchesProviderOrigin(provider, row.credential, baseUrl),
+			);
+			if (!usable) withheld.push(provider);
+		}
+		return withheld;
+	}
+
+	/** Log each withheld provider once, and again if it recovers and is later withheld. */
+	#warnWithheldStoreCredentials(): void {
+		const withheld = new Set(this.getWithheldStoreCredentialProviders());
+		for (const provider of withheld) {
+			if (this.#withheldStoreCredentialWarned.has(provider)) continue;
+			logger.warn("stored API key not used: it is not recorded for the provider's configured endpoint", {
+				provider,
+			});
+		}
+		this.#withheldStoreCredentialWarned = withheld;
+	}
+
+	/**
+	 * Bind keys an older version stored without an endpoint (#9174). That version saved each catalog with
+	 * a hash of the endpoint and the key that fetched it, so a match proves the configured endpoint
+	 * already accepted this key. Without a match the key stays quarantined and is reported as withheld.
+	 * Only `credential: store` providers qualify: they declare that the stored key is theirs.
+	 */
+	#bindLegacyStoredKeys(
+		providers: ModelsConfig["providers"],
+		discoverableProviders: readonly DiscoveryProviderConfig[],
+	): void {
+		for (const [provider, { credential, baseUrl }] of Object.entries(providers ?? {})) {
+			if (credential !== PROVIDER_CREDENTIAL_STORE || baseUrl === undefined) continue;
+			try {
+				if (!this.authStorage.hasUnboundCredentials(provider)) continue;
+				const catalog = this.#readModelCache<Api>(provider, 0, Date.now, this.#cacheDbPath);
+				// A catalog that is not authoritative was saved after a failed fetch.
+				const provenance = catalog?.authoritative ? catalog.dynamicModelProvenance : undefined;
+				if (provenance === undefined) continue;
+				const discoverable = discoverableProviders.find(entry => entry.provider === provider);
+				const configured = discoverable && {
+					...discoverable,
+					baseUrl: this.#normalizeDiscoveryBaseUrl(discoverable.discovery.type, baseUrl),
+				};
+				const endpoint = this.#normalizeDiscoveryEvidenceEndpoint(configured?.baseUrl ?? baseUrl);
+				const bound = this.authStorage.bindProvenLegacyApiKeys(provider, baseUrl, evidence =>
+					configured
+						? LEGACY_MODELS_LIST_METADATA_PARSER_VERSIONS.some(
+								policy =>
+									fingerprintConfiguredDiscoveryRequestShape(configured, evidence, endpoint, policy) ===
+									provenance,
+							)
+						: fingerprintDescriptorDiscoveryProvenance(provider, evidence, endpoint) === provenance,
+				);
+				if (bound) logger.info("bound a stored key from an older version to its configured endpoint", { provider });
+			} catch (error) {
+				// The key stays quarantined and is reported as withheld; the next load tries again.
+				logger.warn("could not bind a stored key from an older version", { provider, error: String(error) });
+			}
+		}
+	}
+
 	#credentialPinSuppressesConfigKey(provider: string): boolean {
 		return !this.#stagedReloadCandidate && this.authStorage.hasAnyCredentialPin(provider);
 	}
@@ -6474,12 +6562,14 @@ export class ModelRegistry {
 		// add a literal key while a pin suppresses that key, leaving the stored row effective.
 		// Staged reload candidates must not mutate live quarantine state; publication applies it.
 		if (!this.#stagedReloadCandidate) {
+			this.#bindLegacyStoredKeys(value.providers, discoverableProviders);
 			this.authStorage.reconcileAmbiguousLegacyCredentialOrigins(
 				configuredProviders,
 				endpointOwnedCredentialProviderIds(value.providers, provider =>
 					this.#credentialPinSuppressesConfigKey(provider),
 				),
 			);
+			this.#warnWithheldStoreCredentials();
 		}
 
 		return {
@@ -7724,18 +7814,18 @@ export class ModelRegistry {
 			models: discoveredModels,
 		};
 	}
+	#normalizeDiscoveryBaseUrl(type: ProviderDiscovery["type"], baseUrl: string | undefined): string {
+		if (type === "ollama") return this.#normalizeOllamaBaseUrl(baseUrl);
+		if (type === "llama.cpp") return this.#normalizeLlamaCppBaseUrl(baseUrl);
+		return this.#normalizeOpenAIModelsListBaseUrl(baseUrl);
+	}
+
 	#effectiveDiscoveryProviderConfig(providerConfig: DiscoveryProviderConfig): DiscoveryProviderConfig {
 		const override = this.#runtimeProviderOverrides.get(providerConfig.provider);
 		const baseUrl = this.#getProviderBaseUrlForDiscovery(providerConfig.provider) ?? providerConfig.baseUrl;
-		const effectiveBaseUrl =
-			providerConfig.discovery.type === "ollama"
-				? this.#normalizeOllamaBaseUrl(baseUrl)
-				: providerConfig.discovery.type === "llama.cpp"
-					? this.#normalizeLlamaCppBaseUrl(baseUrl)
-					: this.#normalizeOpenAIModelsListBaseUrl(baseUrl);
 		return {
 			...providerConfig,
-			baseUrl: effectiveBaseUrl,
+			baseUrl: this.#normalizeDiscoveryBaseUrl(providerConfig.discovery.type, baseUrl),
 			headers: mergeCaseInsensitiveHeaders(providerConfig.headers, override?.headers),
 			compat: override?.compat ? mergeCompat(providerConfig.compat, override.compat) : providerConfig.compat,
 			requestTransform: mergeRequestTransform(providerConfig.requestTransform, override?.requestTransform),

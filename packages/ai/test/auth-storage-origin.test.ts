@@ -307,6 +307,88 @@ describe("stored credentials respect the saved destination", () => {
 		expect(fetchUsage).not.toHaveBeenCalled();
 	});
 
+	describe("binding keys saved before origins were recorded", () => {
+		const origins = () =>
+			store
+				.listAuthCredentials(provider)
+				.map(({ credential }) => [
+					credential.type === "api_key" ? credential.key : credential.type,
+					credential.origin,
+				]);
+
+		test("binds the key that was used, so the provider works there and nowhere else", async () => {
+			const before = new AuthStorage(store);
+			await before.set(provider, key);
+			const recorded = before.getProviderEvidenceGeneration(provider, key.key);
+			before.reconcileAmbiguousLegacyCredentialOrigins([provider]);
+
+			const auth = new AuthStorage(store);
+			expect(auth.bindProvenLegacyApiKeys(provider, baseUrl, evidence => evidence === recorded)).toBe(true);
+			auth.reconcileAmbiguousLegacyCredentialOrigins([provider]);
+			expect(auth.getOriginBoundProviders().has(provider)).toBe(false);
+			expect(await auth.peekApiKey(provider, { baseUrl })).toBe(key.key);
+			expect(await auth.peekApiKey(provider, { baseUrl: other })).toBeUndefined();
+		});
+
+		test("recognizes a key that was saved again during the older process", async () => {
+			const before = new AuthStorage(store);
+			await before.set(provider, key);
+			const first = before.getProviderEvidenceGeneration(provider, key.key);
+			for (const value of ["second", "third", key.key]) await before.set(provider, { ...key, key: value });
+			const recorded = before.getProviderEvidenceGeneration(provider, key.key);
+			expect(recorded).not.toBe(first);
+			const auth = new AuthStorage(store);
+			expect(auth.bindProvenLegacyApiKeys(provider, baseUrl, evidence => evidence === recorded)).toBe(true);
+		});
+
+		test("leaves the other keys and sign-ins of the provider unbound", async () => {
+			const signIn = {
+				type: "oauth" as const,
+				access: "access",
+				refresh: "refresh",
+				expires: Date.now() + 3600_000,
+			};
+			const unused = { ...key, key: "fixture-unused" };
+			const before = new AuthStorage(store);
+			await before.set(provider, [unused, key, signIn]);
+			const recorded = before.getProviderEvidenceGeneration(provider, key.key);
+			const auth = new AuthStorage(store);
+			expect(auth.bindProvenLegacyApiKeys(provider, baseUrl, evidence => evidence === recorded)).toBe(true);
+			expect(Object.fromEntries(origins())).toEqual({
+				[unused.key]: undefined,
+				[key.key]: origin,
+				oauth: undefined,
+			});
+		});
+
+		test("does not bind when a runtime key was used instead of the stored one", async () => {
+			const before = new AuthStorage(store);
+			await before.set(provider, key);
+			before.setRuntimeApiKey(provider, "fixture-runtime");
+			const recorded = before.getProviderEvidenceGeneration(provider, "fixture-runtime");
+			const auth = new AuthStorage(store);
+			expect(auth.bindProvenLegacyApiKeys(provider, baseUrl, evidence => evidence === recorded)).toBe(false);
+			expect(origins()).toEqual([[key.key, undefined]]);
+		});
+
+		test("an interrupted bind is completed by the next process", async () => {
+			const before = new AuthStorage(store);
+			await before.set(provider, key);
+			const recorded = before.getProviderEvidenceGeneration(provider, key.key);
+			const matches = (evidence: string) => evidence === recorded;
+			{
+				using _bind = vi.spyOn(store, "bindUnboundCredentialsToOrigin").mockImplementation(() => {
+					throw new Error("database is locked");
+				});
+				expect(() => new AuthStorage(store).bindProvenLegacyApiKeys(provider, baseUrl, matches)).toThrow(
+					"database is locked",
+				);
+			}
+			expect(origins()).toEqual([[key.key, undefined]]);
+			expect(new AuthStorage(store).bindProvenLegacyApiKeys(provider, baseUrl, matches)).toBe(true);
+		});
+	});
+
 	test("originless imports after reconciliation are quarantined for configured providers", async () => {
 		const auth = new AuthStorage(store);
 		auth.reconcileAmbiguousLegacyCredentialOrigins([provider]);
