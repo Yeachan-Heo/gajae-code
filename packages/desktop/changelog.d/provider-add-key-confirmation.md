@@ -1,0 +1,4 @@
+### Changed
+
+- Adding a ready-made provider or your own server at an address other than the one its key belongs to now asks once before adding it there. `Add at this address` saves the same entry; `Cancel` writes nothing. Before, the add was refused and the only way out was removing the stored key. A pasted key replaces the saved one. Changing an endpoint asks `Change the address?` in the same way. Environment or settings credentials may apply at the new address, but saved keys stay at the old address, including keys saved before address binding. The app notes when a saved key cannot be used at the new address and offers models only if the catalog refreshed. Older credential brokers now show the upgrade and restart instructions.
+- An add with a pasted key while your credentials come from a credential broker now says why it can't be saved and what to do instead, rather than "Something went wrong".

@@ -1,0 +1,2 @@
+### Fixed
+- A prompt whose turn starts a background job it waits for (`await:true`) and stops until the job finishes is now shown as sent. Before, the app marked it "outcome unknown" and offered the recovery card, although the turn had run and the conversation was idle. A queued message that the same run took is treated the same way. An edited prompt whose new turn waits for a job is also shown as sent, where it used to read "Prompt failed". The job's result still arrives in a turn of its own; the app sends no finished-task notification for the waiting turn.

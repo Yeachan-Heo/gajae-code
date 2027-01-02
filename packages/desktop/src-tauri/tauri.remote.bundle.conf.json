@@ -1,0 +1,8 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "resources": {
+      "binaries/gjc-remote-linux-x64": "gjc-remote-linux-x64"
+    }
+  }
+}

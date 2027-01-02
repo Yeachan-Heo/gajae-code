@@ -1,0 +1,4 @@
+### Fixed
+- **Current session only** in the model picker now changes the model, and any thinking level chosen with it, for that conversation only. Before, it also changed the default model for every new conversation.
+- A conversation now shows the session's own warnings and errors. These include a turn that ran without a claim because the lock timed out, an automatic compaction that did not run, and a background result that was not delivered. It also shows the notice that the app cannot check whether other processes have conversations open (Windows, or a filesystem without locks). Before, the app showed none of them.
+- **Continue here** that fails to open no longer drops the held card of a conversation the app is not writing. If the host it took the conversation from was already closed, the conversation shows as released and can be continued again. Errors from the session now read as their explanation instead of a machine code.
