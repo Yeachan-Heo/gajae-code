@@ -24,7 +24,7 @@ export const PORTABLE_WORKTREE_LIMITATIONS: readonly string[] = Object.freeze([
 	"Only the selected checkout is captured; other local branches, remote-tracking refs, tags, stashes, reflogs, and other worktrees are not transferred.",
 	"History is limited to commits reachable from the original HEAD and not reachable from the supplied common base commit; the destination must already have that base commit and matching object format.",
 	"Only explicitly selected non-ignored untracked files are included; other untracked and ignored files, empty directories, and filesystem metadata such as ownership, timestamps, ACLs, xattrs, sparse holes, and hard-link identity are not preserved.",
-	"File modes are limited to regular executable/non-executable files and safe relative symlinks; submodules, unsafe or escaping symlinks, unmerged index entries, and unsupported file types are refused.",
+	"Sparse checkouts and skip-worktree entries are unsupported. File modes are limited to regular executable/non-executable files and direct relative links to included regular files; submodules, unsafe or escaping symlinks, unmerged index entries, and unsupported file types are refused.",
 	"Path names must be valid UTF-8; case-insensitive or Unicode-normalizing destination filesystems may still alias distinct Linux paths.",
 	"Repository hooks, filters, external diff drivers, fsmonitor helpers, and repository configuration commands are never executed; line-ending conversion and Git LFS smudge are not applied, so committed blob bytes and working-tree bytes are transferred verbatim.",
 	"Restore creates a detached linked worktree at the original HEAD commit; it does not recreate or switch branches, modify remotes, or push commits.",
@@ -78,6 +78,7 @@ export type PortableWorktreeErrorCode =
 	| "base_not_found"
 	| "head_not_found"
 	| "base_not_ancestor"
+	| "sparse_index"
 	| "unmerged_index"
 	| "sensitive_path"
 	| "unsafe_path"
@@ -656,16 +657,25 @@ function validatePortablePath(value: string): string[] {
 	return segments;
 }
 
+function requireDirectFile(link: string, target: string, files: ReadonlySet<string>): void {
+	validateSymlinkTarget(link, target);
+	if (!files.has(path.posix.join(path.posix.dirname(link), target)))
+		throw new PortableWorktreeError("unsafe_symlink", "Link must point directly to a transferred regular file.", {
+			path: link,
+		});
+}
+
 function validateSymlinkTarget(linkPath: string, target: string): void {
 	if (!target || target.includes("\0") || target.startsWith("/")) {
 		throw new PortableWorktreeError("unsafe_symlink", `Unsafe symlink target at ${linkPath}.`, { path: linkPath });
 	}
 	const segments = validateRelativePath(linkPath);
 	const resolved = segments.slice(0, -1);
+	let traversed = false;
 	for (const part of target.split("/")) {
 		if (part === "" || part === ".") continue;
 		if (part === "..") {
-			if (resolved.length === 0) {
+			if (resolved.length === 0 || traversed) {
 				throw new PortableWorktreeError("unsafe_symlink", `Symlink escapes the worktree: ${linkPath}`, {
 					path: linkPath,
 				});
@@ -678,6 +688,7 @@ function validateSymlinkTarget(linkPath: string, target: string): void {
 				path: linkPath,
 			});
 		}
+		traversed = true;
 		resolved.push(part);
 	}
 	if (resolved.length === 0) {
@@ -885,7 +896,9 @@ function parseLsFilesOutput(bytes: Uint8Array, format: PortableWorktreeObjectFor
 	for (const record of records) {
 		const tab = record.indexOf("\t");
 		if (tab < 0) throw new PortableWorktreeError("restore_failed", "Malformed git ls-files output.");
-		const header = record.slice(0, tab).split(" ");
+		if (record.startsWith("S "))
+			throw new PortableWorktreeError("sparse_index", "Skip-worktree entries cannot be transferred.");
+		const header = record.slice(2, tab).split(" ");
 		const pathValue = record.slice(tab + 1);
 		if (header.length !== 3) throw new PortableWorktreeError("restore_failed", "Malformed git ls-files header.");
 		const [mode, oid, stage] = header;
@@ -932,7 +945,7 @@ async function listIndex(
 	format: PortableWorktreeObjectFormat,
 	signal?: AbortSignal,
 ): Promise<IndexEntry[]> {
-	const result = await runGit(target, ["ls-files", "--stage", "-z", "--full-name"], {
+	const result = await runGit(target, ["ls-files", "-t", "--stage", "-z", "--full-name"], {
 		signal,
 		maxStdoutBytes: MAX_GIT_LISTING_BYTES,
 	});
@@ -1499,6 +1512,8 @@ function serializePackage(
 	const digest = computePackageDigest(manifest, body);
 	const finalManifest = makeManifest(fields, sizeBytes, digest);
 	const manifestBytes = Buffer.from(JSON.stringify(finalManifest), "utf8");
+	if (manifestBytes.byteLength > MAX_MANIFEST_BYTES)
+		throw new PortableWorktreeError("oversize", "Manifest exceeds 1 MiB.");
 	const header = Buffer.alloc(HEADER_MAGIC.byteLength + 4);
 	HEADER_MAGIC.copy(header, 0);
 	header.writeUInt32BE(manifestBytes.byteLength, HEADER_MAGIC.byteLength);
@@ -1623,14 +1638,18 @@ export async function capturePortableWorktree(
 		}
 	}
 
+	const regularFiles = new Set<string>();
+	const workingLinks = new Map<string, string>();
 	const unstagedDrafts: UnstagedDraft[] = [];
 	for (const indexEntry of indexEntries) {
 		const inspected = await inspectWorktreePath(repoRoot, indexEntry.path);
+		if (inspected.kind === "file") regularFiles.add(indexEntry.path);
 		if (inspected.kind === "missing") {
 			unstagedDrafts.push({ path: indexEntry.path, change: "deleted", kind: null, mode: null, content: null });
 			continue;
 		}
 		if (inspected.kind === "symlink") {
+			workingLinks.set(indexEntry.path, inspected.target);
 			validateSymlinkTarget(indexEntry.path, inspected.target);
 			const targetBytes = new TextEncoder().encode(inspected.target);
 			const targetOid = gitBlobOid(format, targetBytes);
@@ -1693,6 +1712,11 @@ export async function capturePortableWorktree(
 	contentBytes += untrackedResult.contentBytes;
 	const untrackedDrafts = untrackedResult.drafts.sort((left, right) => compareCodePoints(left.path, right.path));
 
+	for (const entry of untrackedDrafts) {
+		if (entry.kind === "file") regularFiles.add(entry.path);
+		else workingLinks.set(entry.path, decodeUtf8Strict(entry.content, "unsafe_symlink", entry.path));
+	}
+	for (const [link, target] of workingLinks) requireDirectFile(link, target, regularFiles);
 	let packBytes: Uint8Array = new Uint8Array(0);
 	let historyPack: PortableWorktreeHistoryPack | null = null;
 	if (commitList.length > 0) {
@@ -3104,6 +3128,15 @@ export async function restorePortableWorktree(
 		const { expectedMap: expectedIndex, actualMap: actualIndex } = applied;
 		const desired = await buildDesiredEntries(actualIndex, manifest, parsed);
 
+		const regularFiles = new Set([...desired.values()].filter(e => e.kind === "file").map(e => e.path));
+		for (const entry of desired.values()) {
+			if (entry.kind !== "symlink") continue;
+			const bytes =
+				entry.source.type === "blob"
+					? await readGitBlob(worktreeTarget, entry.source.oid, MAX_SYMLINK_BYTES, options.signal)
+					: entry.source.content;
+			requireDirectFile(entry.path, decodeUtf8Strict(bytes, "unsafe_symlink", entry.path), regularFiles);
+		}
 		const blobEntries: DesiredEntry[] = [];
 		const rawEntries: DesiredEntry[] = [];
 		for (const entryPath of [...desired.keys()].sort(compareCodePoints)) {

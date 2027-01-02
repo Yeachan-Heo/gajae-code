@@ -560,6 +560,39 @@ describe("portable worktree SDK handoff", () => {
 		expect(git(dest, ["rev-parse", "HEAD"]).trim()).toBe(destHeadBefore);
 		expect(git(dest, ["status", "--porcelain=v1", "-uall"])).toBe(destStatusBefore);
 	});
+	it("refuses sparse omissions rather than transporting them as deletions", async () => {
+		const { source, baseCommit } = await createFixture();
+		git(source, ["sparse-checkout", "set", "--cone", "not-in-tree"]);
+		expect(await pathExists(path.join(source, "dir/keep.txt"))).toBe(false);
+		await expectPortableError(() => capturePortableWorktree({ cwd: source, base: baseCommit }), "sparse_index");
+	});
+
+	it("rejects chained and cyclic symlink destinations", async () => {
+		const { source, baseCommit } = await createFixture();
+		await fs.symlink("../safe", path.join(source, "dir/link"));
+		await fs.symlink("dir/link/../../.gitconfig", path.join(source, "escape"));
+		await expectPortableError(
+			() => capturePortableWorktree({ cwd: source, base: baseCommit, untracked: ["dir/link", "escape"] }),
+			"unsafe_symlink",
+		);
+		await fs.symlink("two", path.join(source, "one"));
+		await fs.symlink("one", path.join(source, "two"));
+		await expectPortableError(
+			() => capturePortableWorktree({ cwd: source, base: baseCommit, untracked: ["one", "two"] }),
+			"unsafe_symlink",
+		);
+	});
+
+	it("refuses a metadata-heavy manifest even without file payloads", async () => {
+		const { source } = await createFixture();
+		const oid = git(source, ["rev-parse", "HEAD:README.md"]).trim();
+		const records = Array.from({ length: 2500 }, (_, i) => `100644 ${oid}\t${"x".repeat(220)}-${i}\n`).join("");
+		const update = gitSync(source, ["update-index", "--index-info"], records);
+		expect(update.exitCode).toBe(0);
+		git(source, ["commit", "-qm", "large index"]);
+		await expectPortableError(() => capturePortableWorktree({ cwd: source, base: "HEAD" }), "oversize");
+	}, 30000);
+
 	it("supports base-only packages and rejects destinations missing the common base", async () => {
 		const fixture = await createFixture();
 		const captured = await capturePortableWorktree({ cwd: fixture.source, base: fixture.baseCommit });
