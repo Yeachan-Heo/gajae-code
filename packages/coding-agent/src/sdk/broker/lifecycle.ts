@@ -2519,15 +2519,22 @@ type StableProcessExitObserver = {
  * an unreaped zombie as present, which otherwise makes a timely SIGTERM exit
  * look unverifiable and incorrectly escalates the close to terminal uncertainty.
  */
-function stableProcessExitObserver(record: CloseRecord): StableProcessExitObserver | undefined {
-	if (!record.processIncarnation) return undefined;
+function stableProcessExitObserverForIncarnation(
+	pid: number,
+	incarnation: string | undefined,
+): StableProcessExitObserver | undefined {
+	if (!incarnation) return undefined;
 	try {
-		const reference = nativeLifecycle().Process.fromPid(record.pid);
-		if (!reference || reference.incarnation !== record.processIncarnation) return undefined;
+		const reference = nativeLifecycle().Process.fromPid(pid);
+		if (!reference || reference.incarnation !== incarnation) return undefined;
 		return { hasExited: () => reference.status() === "exited" };
 	} catch {
 		return undefined;
 	}
+}
+
+function stableProcessExitObserver(record: CloseRecord): StableProcessExitObserver | undefined {
+	return stableProcessExitObserverForIncarnation(record.pid, record.processIncarnation);
 }
 
 function observedProcessExited(
@@ -6212,7 +6219,10 @@ async function terminateSpawnedChild(
 		observation = observe();
 	}
 	if (observation === "alive") {
-		if (!(await signalVerifiedSession(broker, { locator: { stateRoot: root }, pid }, id, "SIGTERM", expected))) {
+		if (
+			(await signalVerifiedSession(broker, { locator: { stateRoot: root }, pid }, id, "SIGTERM", expected)) ===
+			"refused"
+		) {
 			observation = observe();
 			await recheckOwnedExitObservation();
 			if (observation !== "exited") {
@@ -6226,7 +6236,10 @@ async function terminateSpawnedChild(
 		}
 	}
 	if (observation === "alive") {
-		if (!(await signalVerifiedSession(broker, { locator: { stateRoot: root }, pid }, id, "SIGKILL", expected))) {
+		if (
+			(await signalVerifiedSession(broker, { locator: { stateRoot: root }, pid }, id, "SIGKILL", expected)) ===
+			"refused"
+		) {
 			observation = observe();
 			await recheckOwnedExitObservation();
 			if (observation !== "exited") {
@@ -6399,45 +6412,58 @@ async function terminateSpawnedChild(
 	return endpointGone && lifecycleProofWithinDeadline(proofBudget) ? true : failClosed();
 }
 
+type VerifiedSignalDelivery = "sent" | "already_exited" | "refused";
+
 async function signalVerifiedSession(
 	broker: BrokerIndex,
 	record: SignalTarget,
 	id: string,
 	signal: NodeJS.Signals,
 	expected?: EffectMarker,
-): Promise<boolean> {
+): Promise<VerifiedSignalDelivery> {
+	const absentOutcome = (): VerifiedSignalDelivery =>
+		observeProcessIncarnation(record.pid).status === "absent" ? "already_exited" : "refused";
 	// An exited process may remain a zombie until its parent reaps it. Its
 	// incarnation is intentionally unavailable at that point, but native
 	// observation positively classifies the pid as absent. Treat that as a
 	// successful no-op so close can continue with endpoint/index cleanup rather
 	// than escalating to an unverifiable signal and reporting terminal uncertainty.
-	if (!(await hasDurableProcessIdentity(broker, record, id, expected)))
-		return observeProcessIncarnation(record.pid).status === "absent";
+	if (!(await hasDurableProcessIdentity(broker, record, id, expected))) return absentOutcome();
 	try {
 		const proof = await hasDurableProcessIdentity(broker, record, id, expected);
-		if (!proof) return observeProcessIncarnation(record.pid).status === "absent";
-		if (processIncarnation(record.pid) !== proof.incarnation)
-			return observeProcessIncarnation(record.pid).status === "absent";
+		if (!proof) return absentOutcome();
+		if (processIncarnation(record.pid) !== proof.incarnation) return absentOutcome();
 		const signalNumber = os.constants.signals[signal];
-		if (signalNumber === undefined) return false;
+		if (signalNumber === undefined) return "refused";
 		const hostPlatform = lifecycleHostPlatform();
 		if (hostPlatform === "linux" || hostPlatform === "win32") {
 			// Bind delivery to the verified OS incarnation where the platform supports
 			// it (pidfd on Linux, process handle on Windows) so a later pid reuse cannot
 			// redirect the signal to another process.
 			const reference = nativeLifecycle().Process.fromPid(record.pid);
-			if (!reference) return observeProcessIncarnation(record.pid).status === "absent";
-			if (reference.incarnation !== proof.incarnation) return false;
-			if (reference.signalRoot(signalNumber)) return true;
-			return observeProcessIncarnation(record.pid).status === "absent";
+			if (!reference) return absentOutcome();
+			if (reference.incarnation !== proof.incarnation) return "refused";
+			if (reference.signalRoot(signalNumber)) return "sent";
+			return absentOutcome();
 		}
-		// Platforms without an identity-bound signal primitive (Darwin) cannot pin
-		// delivery to the verified incarnation: a raw process.kill after the
-		// incarnation check leaves a pid-reuse window that can signal a successor.
-		// Fail closed; close callers record terminal uncertainty after the bounded wait.
-		return false;
+		if (hostPlatform === "darwin") {
+			// Darwin has no pidfd or owned process handle, so delivery is a numeric
+			// kill(2). Recheck the incarnation immediately before the kill and send
+			// nothing unless it still matches the durable proof. The recheck and kill
+			// are not atomic: a PID that exits and is reused between them can still be
+			// signalled. That residual check-to-kill window remains open. Failing closed
+			// when retiring a broker only spares the broker; here it would leave an owned
+			// session host running and block its deletion, so this caller makes the same
+			// exception as signalOwnedProcessAlone in exec/bash-shell-release.ts.
+			if (processIncarnationForBroker(broker, record.pid) !== proof.incarnation) return absentOutcome();
+			process.kill(record.pid, signal);
+			return "sent";
+		}
+		// Other platforms without an identity-bound signal primitive fail closed;
+		// close callers record terminal uncertainty after the bounded wait.
+		return "refused";
 	} catch {
-		return observeProcessIncarnation(record.pid).status === "absent";
+		return absentOutcome();
 	}
 }
 
@@ -6667,11 +6693,12 @@ async function waitForClose(
 	record: CloseRecord,
 	timeoutMs: number,
 	processExitObserver?: StableProcessExitObserver,
-	mode: "observe_only" | "retire_dead" = "retire_dead",
+	mode: "observe_only" | "retire_dead" | "recover_uncertain" = "retire_dead",
 ): Promise<boolean> {
 	const timing = lifecycleTiming(broker);
 	const deadline = timing.now() + timeoutMs;
 	const durablePlaceholders = new Set<string>();
+	const exitIncarnation = mode === "recover_uncertain" ? effectiveCloseIncarnation(record) : record.processIncarnation;
 	while (timing.now() < deadline) {
 		await broker.index.refresh();
 		const registration = broker.index.findHostRegistration(
@@ -6681,11 +6708,11 @@ async function waitForClose(
 			record.lifecycleRequestId,
 		);
 		if (
+			mode !== "recover_uncertain" &&
 			registration &&
 			broker.index.hostUnregisteredAfter(registration) &&
 			(await endpointRemoved(record.locator.stateRoot, id)) &&
-			(ownerClosesInPlace(record) ||
-				observedProcessExited(record.pid, record.processIncarnation, processExitObserver)) &&
+			(ownerClosesInPlace(record) || observedProcessExited(record.pid, exitIncarnation, processExitObserver)) &&
 			(!record.lifecycleRequestId ||
 				!(await hasOwnedEndpointPayload(
 					record.locator.stateRoot,
@@ -6702,16 +6729,16 @@ async function waitForClose(
 		// on, so retire it here too instead of escalating signals at a pid that no
 		// longer exists and then reporting the teardown as unfinished.
 		if (
-			mode === "retire_dead" &&
+			(mode === "retire_dead" || mode === "recover_uncertain") &&
 			registration &&
-			observedProcessExited(record.pid, record.processIncarnation, processExitObserver)
+			observedProcessExited(record.pid, exitIncarnation, processExitObserver)
 		) {
 			const expected =
-				typeof record.lifecycleRequestId === "string" && typeof record.processIncarnation === "string"
+				typeof record.lifecycleRequestId === "string" && typeof exitIncarnation === "string"
 					? {
 							pid: record.pid,
 							effectMarker: record.lifecycleRequestId,
-							incarnation: record.processIncarnation,
+							incarnation: exitIncarnation,
 						}
 					: undefined;
 			let retainedUnknown = false;
@@ -6743,7 +6770,27 @@ async function waitForClose(
 				(await hasOwnedEndpointPayload(record.locator.stateRoot, id, expected.effectMarker, durablePlaceholders))
 			)
 				return false;
-			if (!(await broker.index.unregisterIfCurrent(registration))) return false;
+			if (!(await endpointRemoved(record.locator.stateRoot, id))) return false;
+			let released: boolean;
+			if (mode === "recover_uncertain") {
+				if (record.indexSeq === undefined) return false;
+				const recoveredCloseIdentity = {
+					sessionId: id,
+					locator: record.locator,
+					endpointGeneration: record.endpointGeneration,
+					pid: record.pid,
+					indexSeq: record.indexSeq,
+					...(record.endpointMtimeMs === undefined ? {} : { endpointMtimeMs: record.endpointMtimeMs }),
+					...(record.endpointFileId === undefined ? {} : { endpointFileId: record.endpointFileId }),
+					...(record.lifecycleRequestId === undefined ? {} : { lifecycleRequestId: record.lifecycleRequestId }),
+					...(record.processIncarnation === undefined ? {} : { processIncarnation: record.processIncarnation }),
+					...(record.hostIncarnation === undefined ? {} : { hostIncarnation: record.hostIncarnation }),
+				};
+				released =
+					(await broker.index.closeTerminalUncertainIfCurrent(recoveredCloseIdentity)) ||
+					(await broker.index.isTerminalUncertainRecoveredMatch(recoveredCloseIdentity));
+			} else released = await broker.index.unregisterIfCurrent(registration);
+			if (!released) return false;
 			return await endpointRemoved(record.locator.stateRoot, id);
 		}
 		await timing.sleep(POLL_MS);
@@ -8504,6 +8551,8 @@ type CloseRecord = {
 	endpointGeneration: number;
 	pid: number;
 	endpointMtimeMs?: number;
+	endpointFileId?: string;
+	indexSeq?: number;
 	lifecycleRequestId?: string;
 	closeCapability?: string;
 	processIncarnation?: string;
@@ -8642,6 +8691,192 @@ async function revalidateCloseGeneration(
 		if (retired) return undefined;
 	}
 	return fail("endpoint_stale", "session endpoint is stale");
+}
+
+type RecoverableUncertainClose = EffectMarker;
+
+/**
+ * A terminal-uncertain row left by a failed close of a host whose launch ledger
+ * row proves creation succeeded. Its exact indexed identity, recorded
+ * incarnation, and a unique source-root generation make it recoverable through
+ * the ordinary close path; uncertain creates, forced stale releases, and
+ * idle-fenced requests keep the existing refusal. A spawn-launched child's
+ * ordinary close routes through spawn authority before this path and leaves
+ * neither this index row nor a lifecycle close record, even when close fails or
+ * the broker dies mid-close. Idle-fenced or release_idle requests bypass that
+ * pre-route and can leave saved uncertainty, which keeps the existing refusal.
+ */
+function recoverableUncertainCloseAuthority(
+	broker: Broker,
+	id: string,
+	record: IndexedSession,
+	input: Input,
+): RecoverableUncertainClose | undefined {
+	if (record.forcedStaleRelease === true) return undefined;
+	if (input.ifIdle === true || input.forceReleaseStaleWorktree === true) return undefined;
+	if (!record.terminalUncertain || record.terminal || !isSessionAuthorityEligible(record)) return undefined;
+	if (
+		!Number.isSafeInteger(record.endpointGeneration) ||
+		record.endpointGeneration <= 0 ||
+		!Number.isSafeInteger(record.pid) ||
+		record.pid <= 0 ||
+		record.pid > 0x7fffffff
+	)
+		return undefined;
+	const incarnation = effectiveCloseIncarnation(record);
+	if (incarnation === undefined) return undefined;
+	const lifecycleRequestId = record.lifecycleRequestId;
+	if (typeof lifecycleRequestId !== "string" || lifecycleRequestId.length === 0) return undefined;
+	const root = record.locator.stateRoot;
+	const expectedRoot = path.resolve(root);
+	const launches = broker.ledger.findLaunchEntriesForSessionLifecycle(id, root, lifecycleRequestId);
+	if (launches.length !== 1) return undefined;
+	const launch = launches[0]!;
+	if (launch.state !== "terminal_ok" || launch.intendedSessionId !== id) return undefined;
+	const intent = launch.effectIntent;
+	if (intent?.sessionId !== id || intent.childOwnershipEstablished !== true) return undefined;
+	if (typeof intent.stateRoot !== "string" || path.resolve(intent.stateRoot) !== expectedRoot) return undefined;
+	const identities = broker.index.listSessionIdentities(new Map(), new Set([id]));
+	const exactMatches = identities.filter(
+		session =>
+			session.sessionId === id &&
+			session.endpointGeneration === record.endpointGeneration &&
+			session.pid === record.pid &&
+			path.resolve(session.locator.stateRoot) === expectedRoot &&
+			resolveEquivalentPath(session.locator.cwd) === resolveEquivalentPath(record.locator.cwd) &&
+			effectiveCloseIncarnation(session) === incarnation &&
+			session.lifecycleRequestId === lifecycleRequestId &&
+			session.terminalUncertain === true &&
+			!session.terminal &&
+			!session.ambiguous,
+	);
+	if (exactMatches.length !== 1) return undefined;
+	const exact = exactMatches[0]!;
+	if (exact.indexSeq !== record.indexSeq) return undefined;
+	if (identities.some(session => session.sessionId === id && session.endpointGeneration > record.endpointGeneration))
+		return undefined;
+	if (identities.some(session => session.sessionId === id && session !== exact && !session.terminal)) return undefined;
+	return { pid: record.pid, effectMarker: lifecycleRequestId, incarnation };
+}
+
+function classifyRecoverableUncertainCloseHost(
+	broker: Broker,
+	record: CloseRecord,
+	authority: EffectMarker,
+	observer: StableProcessExitObserver | undefined,
+): "alive" | "exited" | "mismatch" {
+	if (observedProcessExited(record.pid, authority.incarnation, observer)) return "exited";
+	const currentIncarnation = processIncarnationForBroker(broker, record.pid);
+	if (currentIncarnation === undefined) return "mismatch";
+	return currentIncarnation === authority.incarnation ? "alive" : "mismatch";
+}
+
+async function settleRecoveredUncertainCloseLedger(broker: Broker, id: string, identity: string): Promise<void> {
+	const identities = new Set([
+		...broker.ledger.uncertainCloseIdentitiesForSession(id, identity),
+		...broker.ledger.uncertainPreEffectDeleteIdentitiesForSession(id, identity),
+	]);
+	for (const uncertainIdentity of identities) {
+		const entry = broker.ledger.get(uncertainIdentity);
+		if (entry?.state !== "terminal_uncertain") continue;
+		const response = entry.response ?? {
+			ok: false as const,
+			error: {
+				code: "terminal_uncertain" as const,
+				message: "Session close was settled by a later exact-identity close recovery.",
+			},
+		};
+		await broker.ledger.transition(uncertainIdentity, "terminal_error", { response });
+	}
+}
+
+/**
+ * Retry ledger settlement when a previous close recovery already recorded the
+ * exact terminal index identity but crashed or failed before settling ledger
+ * fences. Delete and repeated close use this path so the settlement cannot
+ * become unreachable once the uncertain index row is gone.
+ */
+async function settleAlreadyRecoveredTerminalSession(
+	broker: Broker,
+	id: string,
+	excludingIdentity: string,
+): Promise<boolean> {
+	await broker.index.refresh();
+	const record = broker.index.listSessions().sessions.find(session => session.sessionId === id);
+	if (
+		!record?.terminal ||
+		record.terminalUncertain === true ||
+		record.ambiguous ||
+		record.terminalUncertainRecovered !== true
+	)
+		return false;
+	const identities = broker.index.listSessionIdentities(new Map(), new Set([id]));
+	if (
+		identities.some(
+			session =>
+				session.sessionId === id && (!session.terminal || session.endpointGeneration > record.endpointGeneration),
+		)
+	)
+		return false;
+	await settleRecoveredUncertainCloseLedger(broker, id, excludingIdentity);
+	return true;
+}
+
+async function closeRecoverableUncertainSession(
+	broker: Broker,
+	id: string,
+	record: IndexedSession,
+	input: Input,
+	identity: string,
+): Promise<BrokerResponse | undefined> {
+	const authority = recoverableUncertainCloseAuthority(broker, id, record, input);
+	if (!authority) return undefined;
+	const observer = stableProcessExitObserverForIncarnation(record.pid, authority.incarnation);
+	const hostState = classifyRecoverableUncertainCloseHost(broker, record, authority, observer);
+	if (hostState === "mismatch") return undefined;
+	const requestedAuthority = requestedCloseAuthority(input);
+	if ("error" in requestedAuthority) return requestedAuthority.error;
+	if (requestedAuthority.authority && !sameCloseAuthority(requestedAuthority.authority, record, id))
+		return fail("endpoint_stale", "session endpoint is stale");
+	await broker.ledger.transition(identity, "effect_started", { intendedSessionId: id, effectMarker: randomUUID() });
+	if (hostState === "exited") {
+		const closed = await waitForClose(broker, id, record, CLOSE_TIMEOUT_MS, observer, "recover_uncertain");
+		if (!closed)
+			return fail(
+				"terminal_uncertain",
+				"The session host had already exited, but its endpoint could not be removed and its terminal close could not be recorded.",
+			);
+		await settleRecoveredUncertainCloseLedger(broker, id, identity);
+		return { ok: true, result: { sessionId: id } };
+	}
+	let note: string | undefined;
+	const sigterm = await signalVerifiedSession(broker, record, id, "SIGTERM", authority);
+	if (sigterm === "refused")
+		return fail(
+			"terminal_uncertain",
+			"Session ownership is uncertain and its durable process identity could not be verified for shutdown escalation.",
+		);
+	if (sigterm === "sent")
+		note = "Session ownership was uncertain; sent SIGTERM to the durably identified session process.";
+	let closed = await waitForClose(broker, id, record, CLOSE_TIMEOUT_MS, observer, "recover_uncertain");
+	if (!closed) {
+		const sigkill = await signalVerifiedSession(broker, record, id, "SIGKILL", authority);
+		if (sigkill === "refused")
+			return fail(
+				"terminal_uncertain",
+				"Session did not close after SIGTERM and its durable process identity could not be verified for SIGKILL.",
+			);
+		if (sigkill === "sent")
+			note = "Session ownership was uncertain; sent SIGKILL to the durably identified session process.";
+		closed = await waitForClose(broker, id, record, CLOSE_TIMEOUT_MS, observer, "recover_uncertain");
+	}
+	if (!closed)
+		return fail(
+			"terminal_uncertain",
+			"Session did not unregister, remove its endpoint, and exit after bounded shutdown escalation.",
+		);
+	await settleRecoveredUncertainCloseLedger(broker, id, identity);
+	return { ok: true, result: { sessionId: id, ...(note ? { note } : {}) } };
 }
 
 function isTransportFailure(error: unknown): error is SdkClientError {
@@ -8787,8 +9022,12 @@ async function executeLifecycleResponse(
 		operation === "session.delete" &&
 		requestedSessionId &&
 		broker.ledger.hasUncertainCleanupForSession(requestedSessionId, identity)
-	)
-		return fail("terminal_uncertain", "Prior cleanup authority for this session is corrupt or incomplete.");
+	) {
+		if (!(await settleAlreadyRecoveredTerminalSession(broker, requestedSessionId, identity)))
+			return fail("terminal_uncertain", "Prior cleanup authority for this session is corrupt or incomplete.");
+		if (broker.ledger.hasUncertainCleanupForSession(requestedSessionId, identity))
+			return fail("terminal_uncertain", "Prior cleanup authority for this session is corrupt or incomplete.");
+	}
 	const requestedSourceSessionId = text(input.sourceSessionId) ?? text(input.sourceId);
 	if (requestedSourceSessionId !== undefined && !isCanonicalSessionId(requestedSourceSessionId))
 		return fail("invalid_input", "sourceSessionId must be a canonical safe identifier.");
@@ -9661,6 +9900,15 @@ async function executeLifecycleResponse(
 		if (input.ifIdle === true && (input.forceRetireStale === true || input.forceReleaseStaleWorktree === true))
 			return fail("invalid_input", "Idle-fenced close cannot force stale retirement.");
 		if (!record) return fail("not_found", "session is not indexed");
+		if (record.terminal && record.terminalUncertainRecovered === true) {
+			const requestedAuthority = requestedCloseAuthority(input);
+			if ("error" in requestedAuthority) return requestedAuthority.error;
+			if (requestedAuthority.authority && !sameCloseAuthority(requestedAuthority.authority, record, id))
+				return fail("endpoint_stale", "session endpoint is stale");
+			if (await settleAlreadyRecoveredTerminalSession(broker, id, identity))
+				return { ok: true, result: { sessionId: id } };
+			return fail("endpoint_stale", "session endpoint is stale");
+		}
 		// A forced stop of a session whose endpoint is already stale (its coordinator
 		// service went away mid-run) cannot reach the runtime to prove teardown. The
 		// caller has explicitly requested force, so when the endpoint proves stale
@@ -9669,8 +9917,11 @@ async function executeLifecycleResponse(
 		// row keeps holding its worktree forever, since an OS probe of a reused pid
 		// returns `uncertain` and never `exited` (#5581).
 		const forceReleaseStaleWorktree = input.forceReleaseStaleWorktree === true;
-		if (record.terminalUncertain)
+		if (record.terminalUncertain) {
+			const recovered = await closeRecoverableUncertainSession(broker, id, record, input, identity);
+			if (recovered) return recovered;
 			return fail("terminal_uncertain", "Session ownership is uncertain and cannot be closed safely.");
+		}
 		if (!isSessionAuthorityEligible(record))
 			return fail("endpoint_stale", "Session authority is ambiguous and cannot be closed safely.");
 		if (!record.live && !record.terminal) {
@@ -9678,8 +9929,11 @@ async function executeLifecycleResponse(
 			await broker.index.refresh();
 			record = broker.index.listSessions().sessions.find(session => session.sessionId === id);
 			if (!record) return fail("not_found", "session is not indexed");
-			if (record.terminalUncertain)
+			if (record.terminalUncertain) {
+				const recovered = await closeRecoverableUncertainSession(broker, id, record, input, identity);
+				if (recovered) return recovered;
 				return fail("terminal_uncertain", "Session ownership is uncertain and cannot be closed safely.");
+			}
 			if (!isSessionAuthorityEligible(record))
 				return fail("endpoint_stale", "Session authority is ambiguous and cannot be closed safely.");
 		}
@@ -9871,14 +10125,16 @@ async function executeLifecycleResponse(
 					processIncarnationForBroker(broker, value),
 				) === "exited";
 			if (!exited) {
-				if (!(await signalVerifiedSession(broker, record, id, "SIGTERM", signalAuthority)))
+				const delivery = await signalVerifiedSession(broker, record, id, "SIGTERM", signalAuthority);
+				if (delivery === "refused")
 					return fail(
 						"close_refused",
 						"Session endpoint is unavailable and its durable process identity could not be verified.",
 						undefined,
 						{ closeDispatched },
 					);
-				note = "Endpoint close was unreachable; sent SIGTERM to the durably identified session process.";
+				if (delivery === "sent")
+					note = "Endpoint close was unreachable; sent SIGTERM to the durably identified session process.";
 			}
 		}
 
@@ -9903,15 +10159,17 @@ async function executeLifecycleResponse(
 				signalAuthority,
 			);
 			if (stale) return stale;
-			if (!(await signalVerifiedSession(broker, record, id, "SIGTERM", signalAuthority))) {
+			const delivery = await signalVerifiedSession(broker, record, id, "SIGTERM", signalAuthority);
+			if (delivery === "refused") {
 				await recordTerminalUncertain(broker, id, record.locator.stateRoot, record.pid);
 				return fail(
 					"terminal_uncertain",
 					"Session acknowledged session.close but its durable process identity could not be verified for shutdown escalation.",
 				);
 			}
-			note =
-				"Session acknowledged session.close but graceful teardown did not complete within the bounded deadline; sent SIGTERM to the durably identified session process.";
+			if (delivery === "sent")
+				note =
+					"Session acknowledged session.close but graceful teardown did not complete within the bounded deadline; sent SIGTERM to the durably identified session process.";
 			closed = await waitForClose(broker, id, record, CLOSE_TIMEOUT_MS, processExitObserver);
 		}
 		if (!closed) {
@@ -9923,15 +10181,17 @@ async function executeLifecycleResponse(
 				signalAuthority,
 			);
 			if (stale) return stale;
-			if (!(await signalVerifiedSession(broker, record, id, "SIGKILL", signalAuthority))) {
+			const delivery = await signalVerifiedSession(broker, record, id, "SIGKILL", signalAuthority);
+			if (delivery === "refused") {
 				await recordTerminalUncertain(broker, id, record.locator.stateRoot, record.pid);
 				return fail(
 					"terminal_uncertain",
 					"Session did not close after SIGTERM and its durable process identity could not be verified for SIGKILL.",
 				);
 			}
-			note =
-				"Session teardown did not complete after SIGTERM within the bounded deadline; sent SIGKILL to the durably identified session process.";
+			if (delivery === "sent")
+				note =
+					"Session teardown did not complete after SIGTERM within the bounded deadline; sent SIGKILL to the durably identified session process.";
 			closed = await waitForClose(broker, id, record, CLOSE_TIMEOUT_MS, processExitObserver);
 		}
 		if (!closed) {
