@@ -3,7 +3,7 @@ import * as fsSync from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { ArtifactManager } from "../src/session/artifacts";
+import { ArtifactManager, type ArtifactPublishOutcome } from "../src/session/artifacts";
 import {
 	ManagedSessionDescendantStore,
 	ManagedSessionStorageTestHooks,
@@ -1504,21 +1504,28 @@ describe("named-claim artifact lookup", () => {
 		const toolType = "a".repeat(250);
 		expect(Buffer.byteLength(`0.${toolType}.log`)).toBeGreaterThan(255);
 		for (const targetKind of ["plain", "store"] as const) {
-			const expected = targetKind === "plain" ? "ENAMETOOLONG" : "durability_failed";
 			const asyncManagerRoot = await openRoot(0);
+			const asyncExpected =
+				targetKind === "plain" || !asyncManagerRoot.store.hasRetainedAuthority()
+					? "ENAMETOOLONG"
+					: "durability_failed";
 			const asyncManager = new ArtifactManager(
 				targetKind === "store" ? asyncManagerRoot.store : asyncManagerRoot.dir,
 			);
-			await expect(asyncManager.save("x", toolType)).rejects.toThrow(expected);
+			await expect(asyncManager.save("x", toolType)).rejects.toThrow(asyncExpected);
 			expect(fsSync.readFileSync(path.join(asyncManagerRoot.dir, ".artifact-id-0"))).toEqual(Buffer.alloc(0));
 			expect(await asyncManager.exists("0")).toBe(false);
 
 			const syncManagerRoot = await openRoot(0);
+			const syncExpected =
+				targetKind === "plain" || !syncManagerRoot.store.hasRetainedAuthority()
+					? "ENAMETOOLONG"
+					: "durability_failed";
 			const syncManager = new ArtifactManager(targetKind === "store" ? syncManagerRoot.store : syncManagerRoot.dir);
 			const { id } = await syncManager.allocatePath(toolType);
 			expect(id).toBe("0");
 			expect(fsSync.readFileSync(path.join(syncManagerRoot.dir, ".artifact-id-0"))).toEqual(Buffer.alloc(0));
-			expect(() => syncManager.publishAllocatedSync(id, toolType, Buffer.from("x"))).toThrow(expected);
+			expect(() => syncManager.publishAllocatedSync(id, toolType, Buffer.from("x"))).toThrow(syncExpected);
 			expect(await syncManager.exists("0")).toBe(false);
 		}
 	});
@@ -1530,7 +1537,8 @@ describe("named-claim artifact lookup", () => {
 			const manager = new ArtifactManager(targetKind === "store" ? store : dir);
 			const { id } = await manager.allocatePath("read");
 			expect(await fsp.readFile(path.join(dir, ".artifact-id-0"), "utf8")).toBe("0.read.log");
-			const expected = targetKind === "plain" ? "ENAMETOOLONG" : "durability_failed";
+			const expected =
+				targetKind === "plain" || !store.hasRetainedAuthority() ? "ENAMETOOLONG" : "durability_failed";
 			expect(() => manager.publishAllocatedSync(id, toolType, Buffer.from("x"))).toThrow(expected);
 			expect(fsSync.readFileSync(path.join(dir, ".artifact-id-0"))).toEqual(Buffer.alloc(0));
 			expect(await manager.exists("0")).toBe(false);
@@ -1717,6 +1725,111 @@ describe("named-claim artifact lookup", () => {
 			expect(fsSync.existsSync(path.join(dir, "0.other.log"))).toBe(false);
 		},
 	);
+
+	it.skipIf(process.platform !== "linux")(
+		"does not mutate a claim when sync publication is rejected by the writer fence",
+		async () => {
+			const { dir } = await openRoot(0);
+			const manager = new ArtifactManager(dir);
+			const { id } = await manager.allocatePath("read");
+			fsSync.writeFileSync(path.join(dir, "artifact-generation"), "", { flag: "wx", mode: 0o600 });
+			expect(() => manager.publishAllocatedSync(id, "other", Buffer.from("two"))).toThrow(
+				"artifact_namespace_present",
+			);
+			expect(await fsp.readFile(path.join(dir, ".artifact-id-0"), "utf8")).toBe("0.read.log");
+			expect(fsSync.existsSync(path.join(dir, "0.other.log"))).toBe(false);
+		},
+	);
+
+	it.skipIf(process.platform !== "linux")(
+		"preserves fail-closed claim evidence when a path-backed store rejects a named write",
+		async () => {
+			const previous = ManagedSessionStorageTestHooks.forcePathBacked;
+			ManagedSessionStorageTestHooks.forcePathBacked = true;
+			try {
+				const { store, dir } = await openRoot(0);
+				const manager = new ArtifactManager(store);
+				await manager.save("one", "read");
+				const claimPath = path.join(dir, ".artifact-id-0");
+				expect(await fsp.readFile(claimPath, "utf8")).toBe("0.read.log");
+				fsSync.writeFileSync(path.join(dir, ".gjc-replace-receipt-pending-1"), "garbage", {
+					flag: "wx",
+					mode: 0o600,
+				});
+				await expect(manager.replaceNamed("0.other.log", "two")).rejects.toThrow(
+					"managed_replace_cleanup_receipt_invalid",
+				);
+				expect(await fsp.readFile(claimPath, "utf8")).toBe("0.read.log");
+				expect(fsSync.existsSync(path.join(dir, "0.other.log"))).toBe(false);
+			} finally {
+				if (previous === undefined) delete ManagedSessionStorageTestHooks.forcePathBacked;
+				else ManagedSessionStorageTestHooks.forcePathBacked = previous;
+			}
+		},
+	);
+
+	it.skipIf(process.platform !== "linux")(
+		"preserves the published claim when publishExactText stops on a malformed receipt",
+		async () => {
+			const previous = ManagedSessionStorageTestHooks.forcePathBacked;
+			ManagedSessionStorageTestHooks.forcePathBacked = true;
+			try {
+				const { store, dir } = await openRoot(0);
+				const manager = new ArtifactManager(store);
+				await manager.save("warm", "task");
+				const receiptPath = path.join(dir, ".gjc-replace-receipt-pending-1");
+				let claimName: string | undefined;
+				let claimContent: string | undefined;
+				const realPublish = store.publishNoReplace.bind(store);
+				const publish = vi
+					.spyOn(store, "publishNoReplace")
+					.mockImplementation(async (relativePath, bytes, onPublished) => {
+						await realPublish(relativePath, bytes, onPublished);
+						if (!relativePath.startsWith(".artifact-id-")) return;
+						claimName = relativePath;
+						claimContent = await fsp.readFile(path.join(dir, relativePath), "utf8");
+						await fsp.writeFile(receiptPath, "garbage", { mode: 0o600 });
+					});
+				let outcome: ArtifactPublishOutcome;
+				try {
+					outcome = await manager.publishExactText("candidate");
+				} finally {
+					publish.mockRestore();
+				}
+				if (outcome.outcome !== "failed") throw new Error("expected failed publication outcome");
+				expect(outcome.diagnostic).toBe("managed_replace_cleanup_receipt_invalid");
+				expect(claimName).toBeDefined();
+				expect(claimContent).toBe("1.evicted.log");
+				expect(await fsp.readFile(path.join(dir, claimName!), "utf8")).toBe(claimContent!);
+				// publishAllocatedSync must likewise preserve the claim after the same fail-closed refusal.
+				const syncRoot = await openRoot(0);
+				const syncManager = new ArtifactManager(syncRoot.store);
+				const { id } = await syncManager.allocatePath("read");
+				expect(await fsp.readFile(path.join(syncRoot.dir, ".artifact-id-0"), "utf8")).toBe("0.read.log");
+				fsSync.writeFileSync(path.join(syncRoot.dir, ".gjc-replace-receipt-pending-1"), "garbage", {
+					flag: "wx",
+					mode: 0o600,
+				});
+				expect(() => syncManager.publishAllocatedSync(id, "other", Buffer.from("two"))).toThrow(
+					"managed_replace_cleanup_receipt_invalid",
+				);
+				expect(await fsp.readFile(path.join(syncRoot.dir, ".artifact-id-0"), "utf8")).toBe("0.read.log");
+			} finally {
+				if (previous === undefined) delete ManagedSessionStorageTestHooks.forcePathBacked;
+				else ManagedSessionStorageTestHooks.forcePathBacked = previous;
+			}
+		},
+	);
+
+	it("invalidates a cached lookup when output generation adds a payload after an empty claim", async () => {
+		const { store, dir } = await openRoot(0);
+		const manager = new ArtifactManager(store);
+		await manager.save("one", "read");
+		fsSync.writeFileSync(path.join(dir, ".artifact-id-0"), "");
+		expect(await manager.exists("0")).toBe(true);
+		await manager.publishManagedOutputGeneration("selector.json", "0", Buffer.from("out"), Buffer.from("meta"));
+		await expect(manager.exists("0")).rejects.toThrow("artifact://0 ambiguous id");
+	});
 
 	it.skipIf(process.platform !== "linux")("leaves a retained-store claim empty when its path cannot fit", async () => {
 		const { root } = await openRoot(0);

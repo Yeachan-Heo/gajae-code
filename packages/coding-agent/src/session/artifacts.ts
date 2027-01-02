@@ -542,12 +542,17 @@ export class ArtifactManager {
 			parsed.kind === "named" && (expected === undefined || parsed.filename === expected);
 		let directoryFd: number | undefined;
 		try {
-			if (this.#store?.hasRetainedAuthority()) {
+			if (this.#store) {
 				const current = this.#store.readExpected(claimName);
 				if (!current || current.bytes.byteLength === 0) return;
 				if (!matches(parseArtifactClaimBytes(current.bytes, id))) return;
-				this.#store.replaceSync(claimName, new Uint8Array());
-				return;
+				try {
+					this.#store.replaceSync(claimName, new Uint8Array());
+					this.#noteClaimChange(id);
+					return;
+				} catch (error) {
+					if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENAMETOOLONG") throw error;
+				}
 			}
 			let claimPath = path.join(this.#dir, claimName);
 			let usesDirectoryFd = false;
@@ -618,6 +623,7 @@ export class ArtifactManager {
 				} finally {
 					fsSync.closeSync(writableFd);
 				}
+				this.#noteClaimChange(id);
 				return;
 			}
 			const writeEmpty = () => writeExplicitOwnerOnlyTextSync(claimPath, "");
@@ -629,6 +635,7 @@ export class ArtifactManager {
 				fsSync.chmodSync(claimPath, Number(stat.mode & 0o777n) | 0o600);
 				writeEmpty();
 			}
+			this.#noteClaimChange(id);
 		} catch {
 			// Preserve the original publication failure.
 		} finally {
@@ -913,6 +920,8 @@ export class ArtifactManager {
 		this.#assertNamespace();
 		this.#demoteClaimForNamedArtifact(outputFilename);
 		this.#demoteClaimForNamedArtifact(selectorFilename);
+		this.#noteOwnRawPayload(outputFilename);
+		this.#noteOwnRawPayload(selectorFilename);
 		await this.#store.publishNoReplace(outputFilename, outputBytes);
 		assertPublicationOwner?.();
 		this.#assertNamespace();
@@ -1142,6 +1151,11 @@ export class ArtifactManager {
 		if (artifactFileId(filename) !== undefined) this.#markLookupExternalRootChange();
 	}
 
+	#noteClaimChange(id: string): void {
+		if (!this.#legacyArtifacts || !this.#lookupRootStamp) return;
+		if (/^\d+$/.test(id)) this.#markLookupExternalRootChange();
+	}
+
 	async #ensureLegacyLookupState(refresh: boolean): Promise<boolean> {
 		if (!refresh && this.#legacyArtifacts !== undefined) return false;
 		await this.#refreshExistingIds();
@@ -1279,23 +1293,24 @@ export class ArtifactManager {
 
 	/** Publish without yielding after the session's final lifecycle check. */
 	publishAllocatedSync(id: string, toolType: string, input: Uint8Array): void {
+		const bytes = this.#publicationBytes(input);
 		using _write = this.#beginWrite();
 		this.#assertNamespace();
-		const allocated = this.#allocatedIds.has(id);
+		if (!this.#isNamespaceScoped()) checkLegacyArtifactWriterSync(this.#dir, !!this.#store);
+		if (!this.#allocatedIds.has(id)) throw new Error("unmapped_staged_artifact");
+		const filename = this.#filename(id, toolType);
+		this.#trackNamespaceToolType(id, toolType, true);
 		try {
-			const bytes = this.#publicationBytes(input);
-			if (!this.#isNamespaceScoped()) checkLegacyArtifactWriterSync(this.#dir, !!this.#store);
-			if (!allocated) throw new Error("unmapped_staged_artifact");
-			const filename = this.#filename(id, toolType);
-			this.#trackNamespaceToolType(id, toolType, true);
 			this.#notePreOwnMutation();
 			if (this.#allocatedFilenames.get(id) !== filename) this.#demoteClaimForNamedArtifact(filename);
 			this.#publishBytesSync(bytes, filename);
 			this.#reserveOwnArtifactId(filename);
+			this.#noteOwnRawPayload(filename);
 			this.#noteOwnMutation();
 			if (this.#stagingParent) this.#savedFiles.set(filename, { size: bytes.byteLength, digest: sha256(bytes) });
 		} catch (error) {
-			if (allocated) this.#demoteClaimToEmpty(id);
+			if (!(error instanceof Error && error.message === "managed_replace_cleanup_receipt_invalid"))
+				this.#demoteClaimToEmpty(id);
 			throw error;
 		}
 	}
@@ -2041,6 +2056,7 @@ export class ArtifactManager {
 			});
 			this.#assertNamespace();
 			this.#reserveOwnArtifactId(filename);
+			this.#noteOwnRawPayload(filename);
 			this.#noteOwnMutation();
 			if (!published) throw new Error("managed_publish_identity_unavailable");
 			const written = this.#store
@@ -2067,7 +2083,11 @@ export class ArtifactManager {
 			};
 		} catch (error) {
 			if (published) await this.#rollbackPublication(published.filename, published.identity);
-			if (id !== undefined) this.#demoteClaimToEmpty(id);
+			if (
+				id !== undefined &&
+				!(error instanceof Error && error.message === "managed_replace_cleanup_receipt_invalid")
+			)
+				this.#demoteClaimToEmpty(id);
 			return { outcome: "failed", diagnostic: error instanceof Error ? error.message : String(error) };
 		}
 	}
