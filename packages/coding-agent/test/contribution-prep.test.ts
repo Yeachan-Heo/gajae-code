@@ -74,6 +74,14 @@ describe("contribution prep", () => {
 		expect(redacted).toBe(`OLOSTEP_API_KEY=[REDACTED_SECRET]\n${nearMiss}`);
 	});
 
+	it("redacts Automatio API key assignments without matching AUTOMATIOY-style lookalikes", () => {
+		const key = "opaque-automatio-value-12345";
+		const nearMiss = "AUTOMATIOY_API_KEY=visible-value-12345";
+		const redacted = redactContributionPrepText(`AUTOMATIO_API_KEY=${key}\n${nearMiss}`, process.cwd());
+
+		expect(redacted).toBe(`AUTOMATIO_API_KEY=[REDACTED_SECRET]\n${nearMiss}`);
+	});
+
 	it("redacts TinyFish API key assignments without matching TINYFISHY-style lookalikes", () => {
 		const key = "opaque-tinyfish-value-12345";
 		const nearMiss = "TINYFISHY_API_KEY=visible-value-12345";

@@ -119,6 +119,11 @@ const PROVIDER_META: Record<SearchProviderId, ProviderMeta> = {
 		label: "Olostep",
 		load: async () => new (await import("./providers/olostep")).OlostepProvider(),
 	},
+	automatio: {
+		id: "automatio",
+		label: "Automatio",
+		load: async () => new (await import("./providers/automatio")).AutomatioProvider(),
+	},
 	webrouter: {
 		id: "webrouter",
 		label: "WebRouter",
@@ -183,6 +188,7 @@ export const SEARCH_PROVIDER_ORDER: SearchProviderId[] = [
 	"searchapi",
 	"serpapi",
 	"olostep",
+	"automatio",
 	"webrouter",
 ];
 

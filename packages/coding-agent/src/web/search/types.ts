@@ -31,6 +31,7 @@ export type SearchProviderId =
 	| "searchapi"
 	| "serpapi"
 	| "olostep"
+	| "automatio"
 	| "webrouter"
 	| "openai-compatible";
 
@@ -88,6 +89,7 @@ export const CONFIGURABLE_SEARCH_PROVIDER_IDS = [
 	"searchapi",
 	"serpapi",
 	"olostep",
+	"automatio",
 	"webrouter",
 ] as const satisfies readonly SearchProviderId[];
 

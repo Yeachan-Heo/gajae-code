@@ -2796,6 +2796,7 @@
 						"searchapi",
 						"serpapi",
 						"olostep",
+						"automatio",
 						"webrouter"
 					],
 					"default": "auto"
@@ -2830,6 +2831,7 @@
 							"searchapi",
 							"serpapi",
 							"olostep",
+							"automatio",
 							"webrouter"
 						]
 					},
@@ -3300,6 +3302,7 @@
 						"searchapi",
 						"serpapi",
 						"olostep",
+						"automatio",
 						"webrouter"
 					],
 					"description": "Provider for web search tool",

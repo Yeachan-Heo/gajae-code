@@ -264,6 +264,23 @@ describe("red-team provider chain resolution", () => {
 		await expect(chainIds(undefined, { auth: ["olostep"] })).resolves.toEqual(["duckduckgo"]);
 	});
 
+	it("uses keyed Automatio only when selected with its own variable, never in auto", async () => {
+		const original = process.env.AUTOMATIO_API_KEY;
+		try {
+			delete process.env.AUTOMATIO_API_KEY;
+			await expect(chainIds(undefined, { preferred: "automatio", auth: ["automatio"] })).resolves.toEqual([
+				"duckduckgo",
+			]);
+			process.env.AUTOMATIO_API_KEY = "automatio-key";
+			await expect(chainIds(undefined, { preferred: "automatio" })).resolves.toEqual(["automatio", "duckduckgo"]);
+			await expect(chainIds(undefined, { fallback: ["automatio"] })).resolves.toEqual(["automatio", "duckduckgo"]);
+			await expect(chainIds(undefined)).resolves.toEqual(["duckduckgo"]);
+		} finally {
+			if (original === undefined) delete process.env.AUTOMATIO_API_KEY;
+			else process.env.AUTOMATIO_API_KEY = original;
+		}
+	});
+
 	it("only uses SerpApi when explicitly selected with its own credentials", async () => {
 		await expect(chainIds(undefined, { preferred: "serpapi", auth: ["serpapi"] })).resolves.toEqual([
 			"serpapi",
