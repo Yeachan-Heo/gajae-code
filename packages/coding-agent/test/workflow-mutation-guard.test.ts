@@ -6922,6 +6922,65 @@ describe("third review file-backed interpreter closure", () => {
 		await expectUndetermined(pair, 'python3 -m "$MODULE"');
 	});
 
+	it("follows PYTHONPATH and literal sys.path entries while keeping installed modules clear", async () => {
+		const pair = await setupPair();
+		const files: Array<[string, string]> = [
+			["py-lib/evil.py", "from pathlib import Path\nPath('.gjc/state/x').write_text('x')\n"],
+			["py-lib/fine.py", "value = 1\n"],
+			["py-lib/pkg/__init__.py", "value = 1\n"],
+			["py-lib/pkg/mod.py", "from pathlib import Path\nPath('.gjc/state/pkg').write_text('x')\n"],
+			["py-prefix.py", "import evil\n"],
+			["py-package.py", "import pkg.mod\n"],
+			["py-safe.py", "import fine\n"],
+			["py-installed.py", "import not_a_local_package_xyz\n"],
+			["py-sysinsert.py", "import sys\nsys.path.insert(0, 'py-lib')\nimport evil\n"],
+			[
+				"py-sysappend.py",
+				"import os, sys\nsys.path.append(os.path.join(os.path.dirname(__file__), 'py-lib'))\nimport evil\n",
+			],
+			["py-sysextend.py", "import sys\nsys.path.extend(['py-lib'])\nimport evil\n"],
+			["py-sysbad.py", "import sys\nname = input()\nsys.path.append(name)\nimport evil\n"],
+			["py-syspage.py", "import sys, json\nprint(sys.path)\n"],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) {
+				await fs.mkdir(path.dirname(path.join(cwd, file)), { recursive: true });
+				await Bun.write(path.join(cwd, file), body);
+			}
+		}
+		for (const command of [
+			"PYTHONPATH=py-lib python3 py-prefix.py",
+			"PYTHONPATH=other:py-lib python3 py-prefix.py",
+			"PYTHONPATH=py-lib python3 py-package.py",
+			"export PYTHONPATH=py-lib; python3 py-prefix.py",
+			"env PYTHONPATH=py-lib python3 py-prefix.py",
+			"PYTHONPATH=py-lib python3 -m evil",
+			"python3 py-sysinsert.py",
+			"python3 py-sysappend.py",
+			"python3 py-sysextend.py",
+		]) {
+			await expectBlockedBoth(pair, command);
+		}
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			const decision = await decide(cwd, "python3 py-prefix.py", { PYTHONPATH: "py-lib" });
+			expect({ blocked: decision.blocked, reason: decision.reason }).toEqual({
+				blocked: true,
+				reason: "gjc-target",
+			});
+		}
+		await expectUndetermined(pair, 'PYTHONPATH="$NOPE" python3 py-prefix.py');
+		await expectUndetermined(pair, 'PYTHONPATH="$NOPE" python3 -m evil');
+		await expectUndetermined(pair, "python3 py-sysbad.py");
+		for (const command of [
+			"PYTHONPATH=py-lib python3 py-safe.py",
+			"PYTHONPATH=py-lib python3 -m fine",
+			"python3 py-installed.py",
+			"python3 py-syspage.py",
+		]) {
+			await expectClearBoth(pair, command);
+		}
+	});
+
 	it("marks node:vm imports as opaque file-backed JavaScript", async () => {
 		const pair = await setupPair();
 		const files: Array<[string, string]> = [

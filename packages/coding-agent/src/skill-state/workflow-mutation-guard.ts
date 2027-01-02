@@ -430,6 +430,8 @@ interface FileBackedInterpreterFact {
 	earlierHeredocs?: EarlierHeredocWriteFact[];
 	/** xargs stdin: the file's shell words are appended to this command. */
 	xargsCommand?: { interpreter: string; fixedArgs: string[] };
+	/** Effective PYTHONPATH: string literal, empty when absent, or null when unresolved. */
+	pythonPath?: string | null;
 }
 
 interface ModeState {
@@ -857,6 +859,7 @@ function addFileBackedInterpreter(
 					},
 				}
 			: {}),
+		...(details?.pythonPath !== undefined ? { pythonPath: details.pythonPath } : {}),
 	};
 	const signature = (value: FileBackedInterpreterFact): string => JSON.stringify(value);
 	if (!targets.fileBackedInterpreters.some(existing => signature(existing) === signature(entry))) {
@@ -3358,6 +3361,7 @@ function collectInterpreterOneLinerWrites(
 	inheritedEnvForShellScript?: (script: string) => Readonly<Record<string, string>> | undefined,
 	heredocs: readonly ShellHeredocBody[] = [],
 	followShellLoads = false,
+	baseEnv: Readonly<Record<string, string>> = {},
 ): void {
 	const api = new RegExp(BASH_INTERPRETER_WRITE_API, "i");
 	const names = new RegExp(
@@ -3382,6 +3386,19 @@ function collectInterpreterOneLinerWrites(
 			}
 			return earlierContext;
 		};
+		let pythonPathResolved = false;
+		let pythonPathForThisMatch: string | null = "";
+		const pythonPathForMatch = (): string | null => {
+			if (!pythonPathResolved) {
+				pythonPathResolved = true;
+				pythonPathForThisMatch = resolvePythonPathForInvocation(command, start, baseEnv);
+			}
+			return pythonPathForThisMatch;
+		};
+		const detailsFor = (
+			language: FileBackedInterpreterLanguage,
+		): EarlierInterpreterWriteContext & { pythonPath?: string | null } =>
+			language === "py" ? { ...earlierForMatch(), pythonPath: pythonPathForMatch() } : earlierForMatch();
 		const tail = command.slice(start, interpreterStatementEnd(command, start));
 		const rawWords = shellWords(tail);
 		const words: string[] = [];
@@ -3626,8 +3643,22 @@ function collectInterpreterOneLinerWrites(
 				);
 				continue;
 			}
-			for (const file of localPythonModuleFiles(matchCwd, module)) {
-				addFileBackedInterpreter(targets, file, "py", matchCwd, earlierForMatch());
+			const pythonPath = pythonPathForMatch();
+			const moduleRoots = [...new Set([matchCwd, ...pythonPathRoots(matchCwd, pythonPath)])];
+			let foundModule = false;
+			for (const root of moduleRoots) {
+				for (const file of localPythonModuleFiles(root, module)) {
+					foundModule = true;
+					addFileBackedInterpreter(targets, file, "py", matchCwd, { ...earlierForMatch(), pythonPath });
+				}
+			}
+			if (!foundModule && pythonPath === null) {
+				targets.explicitMutation = true;
+				targets.unknown = true;
+				addUndeterminedDetail(
+					targets,
+					`The python -m module \`${module}\` may be resolved through an unresolved PYTHONPATH; its writes could not be verified statically.`,
+				);
 			}
 			continue;
 		}
@@ -3670,12 +3701,12 @@ function collectInterpreterOneLinerWrites(
 			for (const rawOperand of positionals) {
 				const operand = cleanShellWord(rawOperand);
 				if (operand && !operand.startsWith("-"))
-					addFileBackedInterpreter(targets, rawOperand, language, matchCwd, earlierForMatch());
+					addFileBackedInterpreter(targets, rawOperand, language, matchCwd, detailsFor(language));
 			}
 			continue;
 		}
 		const scriptOperand = positionals[0];
-		if (scriptOperand) addFileBackedInterpreter(targets, scriptOperand, language, matchCwd, earlierForMatch());
+		if (scriptOperand) addFileBackedInterpreter(targets, scriptOperand, language, matchCwd, detailsFor(language));
 	}
 }
 
@@ -5835,6 +5866,7 @@ function extractBashTargets(
 		return targets;
 	}
 	const envLiterals = { ...(inheritedEnv ?? {}), ...shellEnvLiterals(env) };
+	const rawEnv = shellRawEnvValues(env, inheritedEnv);
 	const rawCwdResolver = shellCwdResolver(rawCommand, cwd);
 	const command = resolveSimpleShellVariables(rawCommand, envLiterals, {
 		cwdAt: rawCwdResolver,
@@ -6113,6 +6145,7 @@ function extractBashTargets(
 		script => nestedShellEnvs.get(script) ?? shellExportedValuesAt(command, command.length, envLiterals),
 		heredoc.heredocs,
 		followShellLoads,
+		rawEnv,
 	);
 	collectSedScriptWrites(heredoc.masked, targets);
 	collectAwkProgramWrites(heredoc.masked, targets);
@@ -7805,6 +7838,146 @@ function interpreterReceiverExpression(code: string, masked: string, dotIndex: n
 	}
 	const raw = code.slice(start, end + 1).trim();
 	return raw.length > 0 ? raw : null;
+}
+
+interface PythonSysPathAnalysis {
+	dirs: string[];
+	unresolved: boolean;
+}
+
+function parsePythonLiteralStringSequence(raw: string): string[] | null {
+	const trimmed = raw.trim();
+	const open = trimmed[0];
+	const close = trimmed.at(-1);
+	if (!((open === "[" && close === "]") || (open === "(" && close === ")"))) return null;
+	const inner = trimmed.slice(1, -1);
+	const items: string[] = [];
+	let cursor = 0;
+	while (cursor < inner.length) {
+		while (cursor < inner.length && /\s/.test(inner[cursor] ?? "")) cursor++;
+		if (cursor >= inner.length) break;
+		if (inner[cursor] === ",") {
+			cursor++;
+			continue;
+		}
+		const arg = readArg(inner, cursor);
+		if (!arg) return null;
+		const literal = simpleLiteral(arg.raw);
+		if (literal === null) return null;
+		items.push(literal);
+		cursor = arg.end;
+		while (cursor < inner.length && /\s/.test(inner[cursor] ?? "")) cursor++;
+		if (cursor < inner.length) {
+			if (inner[cursor] === ",") {
+				cursor++;
+				continue;
+			}
+			return null;
+		}
+	}
+	return items;
+}
+
+function analyzePythonSysPath(code: string, scriptDir?: string): PythonSysPathAnalysis {
+	const masked = maskInterpreterExecutableCode(code, "py");
+	const assignments = collectSimpleInterpreterAssignments(code, "py");
+	const dirs: string[] = [];
+	let unresolved = false;
+	const evaluate = (raw: string, position: number): string | null => {
+		if (!raw.trim()) return null;
+		const context = destinationEvaluationContext(assignments, position, scriptDir);
+		const evaluated = evaluateDestinationExpression(
+			raw,
+			knownDestinationPathBase(""),
+			{ paths: [], unknown: false },
+			"",
+			context,
+		);
+		if (evaluated.unknown) return null;
+		const value = evaluated.value.trim();
+		return value.length > 0 ? value : null;
+	};
+	const addEvaluated = (raw: string, position: number): void => {
+		const value = evaluate(raw, position);
+		if (value === null) unresolved = true;
+		else dirs.push(value);
+	};
+	const mutators = new Set([
+		"pop",
+		"remove",
+		"clear",
+		"sort",
+		"reverse",
+		"__setitem__",
+		"__delitem__",
+		"__iadd__",
+		"__imul__",
+	]);
+	for (const match of masked.matchAll(/\bsys\s*\.\s*path\b/g)) {
+		const matchStart = match.index ?? 0;
+		const before = masked[matchStart - 1];
+		if (before !== undefined && (/[\w$]/.test(before) || before === ".")) continue;
+		let cursor = skipCallGap(code, matchStart + match[0].length);
+		if (code[cursor] === ".") {
+			const methodStart = skipCallGap(code, cursor + 1);
+			const methodMatch = /^[A-Za-z_]\w*/.exec(code.slice(methodStart));
+			if (!methodMatch) {
+				unresolved = true;
+				continue;
+			}
+			const method = methodMatch[0];
+			const afterMethod = skipCallGap(code, methodStart + method.length);
+			if (method === "insert" || method === "append" || method === "extend") {
+				if (code[afterMethod] !== "(") {
+					unresolved = true;
+					continue;
+				}
+				if (method === "append") {
+					const arg = readArg(code, afterMethod + 1);
+					if (!arg) unresolved = true;
+					else addEvaluated(arg.raw, afterMethod);
+				} else if (method === "insert") {
+					const first = readArg(code, afterMethod + 1);
+					const second = first ? nextCallArg(code, first.end) : null;
+					if (!first || !second) unresolved = true;
+					else addEvaluated(second.raw, afterMethod);
+				} else {
+					const arg = readArg(code, afterMethod + 1);
+					if (!arg) {
+						unresolved = true;
+						continue;
+					}
+					const items = parsePythonLiteralStringSequence(arg.raw);
+					if (items === null) {
+						unresolved = true;
+						continue;
+					}
+					dirs.push(...items);
+				}
+				continue;
+			}
+			if (mutators.has(method)) unresolved = true;
+			continue;
+		}
+		if (code[cursor] === "[") {
+			let depth = 1;
+			let scan = cursor + 1;
+			while (scan < code.length && depth > 0) {
+				const character = code[scan]!;
+				if (character === "'" || character === '"') {
+					scan = destinationQuotedEnd(code, scan);
+					continue;
+				}
+				if (character === "[") depth++;
+				else if (character === "]") depth--;
+				scan++;
+			}
+			cursor = skipCallGap(code, scan);
+		}
+		if (code[cursor] === "=" && code[cursor + 1] !== "=") unresolved = true;
+		else if ((code[cursor] === "+" || code[cursor] === "*") && code[cursor + 1] === "=") unresolved = true;
+	}
+	return { dirs: [...new Set(dirs)], unresolved };
 }
 
 function collectPythonGlobGjcReferences(code: string, targets: ExtractedTargets): void {
@@ -9808,7 +9981,7 @@ function shellBlockEndAt(frames: readonly ShellVariableBlockFrame[], position: n
 
 function shellVariableLiteral(raw: string): string | null {
 	if (raw.length === 0) return null;
-	const literal = simpleLiteral(raw) ?? (/^[A-Za-z0-9_./-]+$/.test(raw) ? raw : null);
+	const literal = simpleLiteral(raw) ?? (/^[A-Za-z0-9_./:-]+$/.test(raw) ? raw : null);
 	return literal && !/[$`*?[\]{}()\\]/.test(literal) ? literal : null;
 }
 
@@ -9902,8 +10075,28 @@ function shellEnvLiterals(env: unknown): Record<string, string> {
 				: typeof value === "number" || typeof value === "boolean"
 					? String(value)
 					: undefined;
-		if (raw === undefined || !/^[A-Za-z0-9_./-]+$/.test(raw)) continue;
+		if (raw === undefined || !/^[A-Za-z0-9_./:-]+$/.test(raw)) continue;
 		values[name] = raw;
+	}
+	return values;
+}
+
+/** Raw shell environment values, keeping path-list separators such as PYTHONPATH's colon. */
+function shellRawEnvValues(env: unknown, inheritedEnv?: Readonly<Record<string, string>>): Record<string, string> {
+	const values: Record<string, string> = {};
+	const add = (name: string, value: unknown): void => {
+		if (!/^[A-Za-z_]\w*$/.test(name)) return;
+		if (typeof value === "string") values[name] = value;
+		else if (typeof value === "number" || typeof value === "boolean") values[name] = String(value);
+		else if (value === undefined || value === null) delete values[name];
+	};
+	for (const [name, value] of Object.entries(inheritedBashShellEnv())) add(name, value);
+	if (inheritedEnv) {
+		for (const [name, value] of Object.entries(inheritedEnv)) add(name, value);
+	}
+	const record = getRecord(env);
+	if (record) {
+		for (const [name, value] of Object.entries(record)) add(name, value);
 	}
 	return values;
 }
@@ -10221,6 +10414,88 @@ function shellExportedValuesAt(
 		if (value !== null) values[name] = value;
 	}
 	return values;
+}
+
+function pythonPathAssignmentLiteral(raw: string, position: number): { known: boolean; value: string } {
+	const expanded = expandShellPwdInWord(raw, position, undefined);
+	if (hasUnresolvedShellExpansion(expanded) || hasUnquotedGlobCharacters(expanded)) {
+		return { known: false, value: "" };
+	}
+	const literal = shellLiteralArgument(expanded);
+	return literal === undefined ? { known: false, value: "" } : { known: true, value: literal };
+}
+
+/** Resolve every PYTHONPATH entry against the command's cwd. Null means the value was unresolved. */
+function pythonPathRoots(baseDir: string, pythonPath: string | null): string[] {
+	if (pythonPath === null) return [];
+	const roots: string[] = [];
+	for (const entry of pythonPath.split(path.delimiter)) {
+		if (!entry) continue;
+		const resolved = resolveRawPath(baseDir, entry);
+		roots.push(resolved.unknown || !resolved.absolutePath ? entry : resolved.absolutePath);
+	}
+	return [...new Set(roots)];
+}
+
+/**
+ * Effective PYTHONPATH for one child command from prefix assignments, `env`
+ * wrappers, earlier `export` statements, the tool-call env, and the inherited
+ * environment. Returns null when any winning assignment is not a literal.
+ */
+function resolvePythonPathForInvocation(
+	command: string,
+	invocationEnd: number,
+	baseEnv: Readonly<Record<string, string>>,
+): string | null {
+	const segments = shellCommandSegments(command);
+	let segment = segments[0] ?? { start: 0, text: command };
+	for (const candidate of segments) {
+		if (candidate.start <= invocationEnd) segment = candidate;
+		else break;
+	}
+	let state: { known: boolean; value: string } = Object.hasOwn(baseEnv, "PYTHONPATH")
+		? { known: true, value: baseEnv.PYTHONPATH ?? "" }
+		: { known: true, value: "" };
+	for (const match of shellSimpleVariableAssignmentMatches(command)) {
+		if (match.name !== "PYTHONPATH" || !match.exportedByKeyword) continue;
+		if (match.position >= segment.start) continue;
+		if (match.blockEnd <= segment.start) continue;
+		const literal = pythonPathAssignmentLiteral(match.value, match.position);
+		state = literal.known ? { known: true, value: literal.value } : { known: false, value: "" };
+	}
+	const prefixTokens = shellWords(command.slice(segment.start, invocationEnd));
+	prefixTokens.pop();
+	let sawEnv = false;
+	for (let index = 0; index < prefixTokens.length; index++) {
+		const raw = prefixTokens[index] ?? "";
+		const cleaned = cleanShellWord(raw);
+		const base = (cleaned.split("/").pop() ?? "").toLowerCase();
+		if (base === "env") {
+			sawEnv = true;
+			continue;
+		}
+		if (cleaned.startsWith("-")) {
+			if (sawEnv && (cleaned === "-u" || cleaned === "--unset")) {
+				const next = prefixTokens[index + 1];
+				if (next !== undefined) {
+					if (cleanShellWord(next) === "PYTHONPATH") state = { known: true, value: "" };
+					index += 1;
+				}
+				continue;
+			}
+			if (sawEnv && cleaned.startsWith("--unset=")) {
+				if (cleaned.slice("--unset=".length) === "PYTHONPATH") state = { known: true, value: "" };
+				continue;
+			}
+			continue;
+		}
+		const assignment = /^([A-Za-z_]\w*)=(.*)$/s.exec(raw);
+		if (!assignment) continue;
+		if (assignment[1] !== "PYTHONPATH") continue;
+		const literal = pythonPathAssignmentLiteral(assignment[2] ?? "", 0);
+		state = literal.known ? { known: true, value: literal.value } : { known: false, value: "" };
+	}
+	return state.known ? state.value : null;
 }
 
 interface ShellCwdUpdate {
@@ -11506,6 +11781,12 @@ function scanFileBackedScriptTargets(
 	};
 }
 
+interface PythonInvocationEnv {
+	raw: string | null;
+	dirs: string[];
+	unresolved: boolean;
+}
+
 async function collectFileBackedInterpreterScriptTargets(
 	cwd: string,
 	facts: readonly FileBackedInterpreterFact[],
@@ -11518,7 +11799,21 @@ async function collectFileBackedInterpreterScriptTargets(
 		merged.scriptUndetermined = true;
 		addUndeterminedDetail(merged, detail);
 	};
-	const visit = async (fact: FileBackedInterpreterFact, pythonRootHint?: string): Promise<void> => {
+	const pythonEnvForFact = (fact: FileBackedInterpreterFact, effectiveCwd: string): PythonInvocationEnv => {
+		const raw =
+			fact.pythonPath !== undefined
+				? fact.pythonPath
+				: initialEnv && Object.hasOwn(initialEnv, "PYTHONPATH")
+					? (initialEnv.PYTHONPATH ?? "")
+					: "";
+		if (raw === null) return { raw: null, dirs: [], unresolved: true };
+		return { raw, dirs: pythonPathRoots(effectiveCwd, raw), unresolved: false };
+	};
+	const visit = async (
+		fact: FileBackedInterpreterFact,
+		pythonRootHint?: string,
+		inheritedPythonEnv?: PythonInvocationEnv,
+	): Promise<void> => {
 		if (fact.language === "unknown") {
 			markUndetermined(
 				`The file-backed script \`${fact.operand}\` was not inspected (unknown language); its writes could not be verified statically.`,
@@ -11543,6 +11838,7 @@ async function collectFileBackedInterpreterScriptTargets(
 			fact.earlierUnresolvedWrite === true,
 			fact.earlierHeredocs ?? null,
 			initialEnv ?? null,
+			fact.pythonPath ?? inheritedPythonEnv?.raw ?? null,
 		]);
 		if (visited.has(key)) return;
 		visited.add(key);
@@ -11592,6 +11888,10 @@ async function collectFileBackedInterpreterScriptTargets(
 		// the resolved real directory; Python __file__ and bash BASH_SOURCE/$0 keep
 		// the path spelling given on the command line.
 		const interpreterScriptDir = fact.language === "js" ? scriptRealDir : scriptDir;
+		const activePythonEnv =
+			fact.language === "py" ? (inheritedPythonEnv ?? pythonEnvForFact(fact, effectiveCwd)) : undefined;
+		const sysPathAnalysis =
+			fact.language === "py" ? analyzePythonSysPath(sourceText, interpreterScriptDir) : undefined;
 		let scanSource = sourceText;
 		let scanLanguage = fact.language;
 		if (fact.xargsCommand) {
@@ -11750,17 +12050,20 @@ async function collectFileBackedInterpreterScriptTargets(
 				await visit(
 					{ operand: candidatePath, language: "py", cwd: effectiveCwd, ...earlierContext },
 					pythonSearchRoot,
+					activePythonEnv,
 				);
 				return "found";
 			};
-			const resolvePythonModule = async (searchRoot: string, parts: readonly string[]): Promise<void> => {
-				if (parts.length === 0) return;
+			const resolvePythonModule = async (searchRoot: string, parts: readonly string[]): Promise<boolean> => {
+				if (parts.length === 0) return false;
+				let found = false;
 				for (let index = 1; index <= parts.length; index++) {
 					const prefix = parts.slice(0, index);
 					const packageDir = path.join(searchRoot, ...prefix);
 					const packageInit = path.join(packageDir, "__init__.py");
 					const initStatus = await tryVisitPythonFile(packageInit, prefix.join("."));
-					if (initStatus === "unreadable") return;
+					if (initStatus === "unreadable") return found;
+					if (initStatus === "found") found = true;
 					if (index < parts.length) {
 						if (initStatus === "found") continue;
 						const directory = await inspectScriptCandidate(packageDir);
@@ -11768,16 +12071,27 @@ async function collectFileBackedInterpreterScriptTargets(
 							markUndetermined(
 								`The file-backed script \`${fact.operand}\` imports \`${prefix.join(".")}\`, which exists but could not be read; its writes could not be verified statically.`,
 							);
-							return;
+							return found;
 						}
-						if (directory.kind !== "directory") return;
+						if (directory.kind !== "directory") return found;
 						continue;
 					}
-					if (initStatus === "found") return;
-					await tryVisitPythonFile(`${packageDir}.py`, parts.join("."));
-					return;
+					if (initStatus === "found") return true;
+					const moduleStatus = await tryVisitPythonFile(`${packageDir}.py`, parts.join("."));
+					if (moduleStatus === "found") found = true;
+					return found;
 				}
+				return found;
 			};
+			const sysPathDirs = (sysPathAnalysis?.dirs ?? []).map(entry => {
+				const resolvedEntry = resolveRawPath(effectiveCwd, entry);
+				return resolvedEntry.unknown || !resolvedEntry.absolutePath ? entry : resolvedEntry.absolutePath;
+			});
+			const pythonExtraDirs = [...new Set([...(activePythonEnv?.dirs ?? []), ...sysPathDirs])];
+			const pythonSearchUnresolved = (activePythonEnv?.unresolved ?? false) || sysPathAnalysis?.unresolved === true;
+			const pythonAbsoluteRoots = [
+				...new Set([...(pythonRootHint ? [pythonRootHint] : []), scriptRealDir, ...pythonExtraDirs]),
+			];
 			for (const directive of collectPythonImportDirectives(sourceText)) {
 				if (directive.level === 0 && PYTHON_BUILTIN_MODULES.has(directive.moduleParts[0] ?? "")) continue;
 				let anchor = scriptRealDir;
@@ -11786,11 +12100,21 @@ async function collectFileBackedInterpreterScriptTargets(
 					if (parent === anchor) break;
 					anchor = parent;
 				}
-				const root = directive.level === 0 ? pythonSearchRoot : anchor;
-				if (directive.moduleParts.length > 0) await resolvePythonModule(root, directive.moduleParts);
-				for (const importedName of directive.importedNames) {
-					if (importedName === "*") continue;
-					await resolvePythonModule(root, [...directive.moduleParts, importedName]);
+				const roots = directive.level === 0 ? pythonAbsoluteRoots : [anchor];
+				let foundDirective = false;
+				for (const root of roots) {
+					if (directive.moduleParts.length > 0) {
+						if (await resolvePythonModule(root, directive.moduleParts)) foundDirective = true;
+					}
+					for (const importedName of directive.importedNames) {
+						if (importedName === "*") continue;
+						if (await resolvePythonModule(root, [...directive.moduleParts, importedName])) foundDirective = true;
+					}
+				}
+				if (!foundDirective && directive.level === 0 && pythonSearchUnresolved) {
+					markUndetermined(
+						`The file-backed script \`${fact.operand}\` imports \`${directive.moduleParts.join(".")}\`, which was not found locally, and PYTHONPATH or sys.path could not be resolved statically; its writes could not be verified statically.`,
+					);
 				}
 			}
 		}
