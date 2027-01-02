@@ -7,6 +7,7 @@ import fc from "fast-check";
 import type { SSHHost } from "../../src/capability/ssh";
 import { Settings } from "../../src/config/settings";
 import type { ToolSession } from "../../src/sdk";
+import { ArtifactManager } from "../../src/session/artifacts";
 import {
 	createReadonlySessionManager,
 	type SessionArtifactPublication,
@@ -901,6 +902,27 @@ describe("ssh remote output trust boundary", () => {
 			stalled.resolve({ id: "late", path: "/tmp/ssh-reserve-late.log" });
 			await run.catch(() => undefined);
 			await Bun.sleep(1);
+		}
+	});
+
+	it("saves a path-only SSH artifact that remains readable by artifact ID", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-ssh-lookup-"));
+		const manager = new ArtifactManager(path.join(root, "artifacts"));
+		const remote = overlongRemote("HEADMARKER", "TAILMARKER");
+		const session = {
+			settings: Settings.isolated({ "tools.artifactHeadBytes": 0 }),
+			allocateOutputArtifact: (toolType: string) => manager.allocatePath(toolType),
+		} as unknown as ToolSession;
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async () => sshResult(remote, 0);
+		try {
+			const result = await settle(tool(session).execute("ssh-lookup", { host: "box", command: "cat", timeout: 1 }));
+			const artifactId = result.details?.meta?.truncation?.artifactId;
+			expect(artifactId).toBeDefined();
+			expect(await manager.readRange(artifactId!)).toBe(remote);
+			expect(await manager.getPath(artifactId!)).toBe(path.join(manager.dir, `${artifactId}.ssh.log`));
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
 		}
 	});
 

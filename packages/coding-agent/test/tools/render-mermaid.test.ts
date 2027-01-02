@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { withTimeout } from "@gajae-code/utils";
+import { ArtifactManager } from "../../src/session/artifacts";
 import type { ToolSession } from "../../src/tools";
 import { RenderMermaidTool } from "../../src/tools/render-mermaid";
 
@@ -44,6 +45,106 @@ describe("RenderMermaidTool", () => {
 			expect(saved).toContain("Start");
 			expect(saved).toContain("Stop");
 		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("saves a path-only Mermaid artifact that remains readable by artifact ID", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-mermaid-lookup-"));
+		const manager = new ArtifactManager(path.join(root, "artifacts"));
+		try {
+			const session = {
+				allocateOutputArtifact: (toolType: string) => manager.allocatePath(toolType),
+			} as unknown as ToolSession;
+			const result = await new RenderMermaidTool(session).execute("render-mermaid-lookup", {
+				mermaid: "flowchart TD\nA[Start] --> B[Stop]",
+			});
+			const artifactId = result.details?.artifactId;
+			expect(artifactId).toBeDefined();
+			expect(await manager.readRange(artifactId!)).toContain("Start");
+			expect(await manager.getPath(artifactId!)).toBe(path.join(manager.dir, `${artifactId}.render_mermaid.log`));
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"keeps a failed path-only Mermaid save unreadable by artifact ID without exposing the victim",
+		async () => {
+			const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-mermaid-fail-lookup-"));
+			const manager = new ArtifactManager(path.join(root, "artifacts"));
+			const victim = path.join(root, "victim.txt");
+			await fs.writeFile(victim, "SECRET-VICTIM", { mode: 0o600 });
+			let failedId = "";
+			try {
+				const session = {
+					allocateOutputArtifact: async (toolType: string) => {
+						const allocated = await manager.allocatePath(toolType);
+						failedId = allocated.id;
+						if (allocated.path) await fs.symlink(victim, allocated.path);
+						return allocated;
+					},
+				} as unknown as ToolSession;
+				const result = await new RenderMermaidTool(session).execute("render-mermaid-fail-lookup", {
+					mermaid: "flowchart TD\nA[Start] --> B[Stop]",
+				});
+				expect(result.details?.artifactId).toBeUndefined();
+				expect(textOf(result)).toContain("Artifact storage failed: no artifact reference is available");
+				expect(textOf(result)).not.toContain("artifact://");
+				expect(await fs.readFile(victim, "utf8")).toBe("SECRET-VICTIM");
+				await expect(manager.readRange(failedId)).rejects.toThrow();
+				const readError = await manager.readRange(failedId).then(
+					value => value,
+					error => (error instanceof Error ? error.message : String(error)),
+				);
+				expect(readError).not.toBe("SECRET-VICTIM");
+			} finally {
+				await fs.rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("leaves a late path-only Mermaid save unreadable by artifact ID after a session switch", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-mermaid-late-lookup-"));
+		const manager = new ArtifactManager(path.join(root, "artifacts"));
+		let ownerToken = Symbol("lookup-owner-a");
+		let sessionFile = path.join(root, "owner-a.jsonl");
+		let sessionId = "lookup-owner-a";
+		let generation = 1;
+		const gate = Promise.withResolvers<void>();
+		const allocatedReady = Promise.withResolvers<{ id: string; path?: string }>();
+		const allocateOutputArtifact = vi.fn(async (toolType: string) => {
+			const allocated = await manager.allocatePath(toolType);
+			allocatedReady.resolve(allocated);
+			await gate.promise;
+			return allocated;
+		});
+		const session = {
+			getArtifactOwnerToken: () => ownerToken,
+			getSessionFile: () => sessionFile,
+			getSessionId: () => sessionId,
+			getSessionIdentityGeneration: () => generation,
+			allocateOutputArtifact,
+		} as unknown as ToolSession;
+		const run = new RenderMermaidTool(session).execute("render-mermaid-late-lookup", {
+			mermaid: "flowchart TD\nA[Start] --> B[Stop]",
+		});
+		try {
+			const allocated = await allocatedReady.promise;
+			const result = await withTimeout(run, 3_000, "render_mermaid late lookup blocked");
+			expect(result.details?.artifactId).toBeUndefined();
+			expect(textOf(result)).toContain("save timed out after 1000ms; no artifact reference is available");
+			ownerToken = Symbol("lookup-owner-b");
+			sessionFile = path.join(root, "owner-b.jsonl");
+			sessionId = "lookup-owner-b";
+			generation += 1;
+			gate.resolve();
+			await Bun.sleep(1);
+			await expect(manager.readRange(allocated.id)).rejects.toThrow(/not found/);
+			expect(JSON.stringify(result)).not.toContain("artifact://");
+		} finally {
+			gate.resolve();
+			await run.catch(() => undefined);
 			await fs.rm(root, { recursive: true, force: true });
 		}
 	});
