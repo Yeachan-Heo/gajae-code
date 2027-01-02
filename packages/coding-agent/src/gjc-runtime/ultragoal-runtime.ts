@@ -433,10 +433,155 @@ export function getUltragoalPaths(cwd: string, sessionId?: string | null): Ultra
 	};
 }
 
+const PENDING_GUARD_REFUSAL_PREFIX = "guard-refusal-pending-";
+const MAX_PENDING_GUARD_REFUSAL_FILES = 256;
+const MAX_PENDING_GUARD_REFUSAL_BYTES = 64 * 1024;
+
+export class UltragoalGuardRefusalNotRecordedError extends Error {
+	constructor(message = "The guard refusal could not be recorded durably.") {
+		super(message);
+		this.name = "UltragoalGuardRefusalNotRecordedError";
+	}
+}
+
 export function isEnoent(error: unknown): boolean {
 	return (
 		typeof error === "object" && error !== null && "code" in error && (error as { code?: unknown }).code === "ENOENT"
 	);
+}
+
+async function readRawUltragoalLedgerFile(ledgerPath: string): Promise<UltragoalLedgerEvent[]> {
+	try {
+		const raw = await Bun.file(ledgerPath).text();
+		return raw
+			.split(/\r?\n/)
+			.map(line => line.trim())
+			.filter(line => line.length > 0)
+			.map(line => JSON.parse(line) as UltragoalLedgerEvent);
+	} catch (error) {
+		if (isEnoent(error)) return [];
+		throw error;
+	}
+}
+
+interface PendingGuardRefusalFile {
+	filePath: string;
+	event: UltragoalLedgerEvent;
+}
+
+async function readPendingGuardRefusalFiles(dir: string): Promise<PendingGuardRefusalFile[]> {
+	let entries: Array<{ name: string; isFile(): boolean }> = [];
+	try {
+		entries = await fs.readdir(dir, { withFileTypes: true });
+	} catch (error) {
+		if (isEnoent(error)) return [];
+		throw error;
+	}
+	const files: PendingGuardRefusalFile[] = [];
+	for (const entry of entries) {
+		if (!entry.isFile()) continue;
+		if (!entry.name.startsWith(PENDING_GUARD_REFUSAL_PREFIX) || !entry.name.endsWith(".json")) continue;
+		if (files.length >= MAX_PENDING_GUARD_REFUSAL_FILES) break;
+		const filePath = path.join(dir, entry.name);
+		const stat = await fs.lstat(filePath).catch(() => undefined);
+		if (!stat?.isFile() || stat.isSymbolicLink()) continue;
+		if (stat.size > MAX_PENDING_GUARD_REFUSAL_BYTES) continue;
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(await fs.readFile(filePath, "utf-8"));
+		} catch {
+			continue;
+		}
+		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) continue;
+		const record = parsed as Record<string, unknown>;
+		if (record.event !== ULTRAGOAL_GUARD_REFUSAL_EVENT) continue;
+		if (typeof record.eventId !== "string" || record.eventId.trim().length === 0) continue;
+		files.push({ filePath, event: record as UltragoalLedgerEvent });
+	}
+	files.sort((left, right) => {
+		const leftTime = typeof left.event.timestamp === "string" ? left.event.timestamp : "";
+		const rightTime = typeof right.event.timestamp === "string" ? right.event.timestamp : "";
+		return leftTime.localeCompare(rightTime) || left.filePath.localeCompare(right.filePath);
+	});
+	return files;
+}
+
+function mergePendingGuardRefusalEvents(
+	ledger: readonly UltragoalLedgerEvent[],
+	pending: readonly PendingGuardRefusalFile[],
+): UltragoalLedgerEvent[] {
+	if (pending.length === 0) return [...ledger];
+	const existingIds = new Set(
+		ledger.map(event => (typeof event.eventId === "string" ? event.eventId : undefined)).filter(Boolean),
+	);
+	const merged = [...ledger];
+	for (const { event } of pending) {
+		const eventId = event.eventId;
+		if (typeof eventId !== "string" || existingIds.has(eventId)) continue;
+		existingIds.add(eventId);
+		const timestamp = typeof event.timestamp === "string" ? event.timestamp : "";
+		let insertAt = merged.length;
+		if (timestamp) {
+			const index = merged.findIndex(
+				existing => typeof existing.timestamp === "string" && existing.timestamp > timestamp,
+			);
+			if (index >= 0) insertAt = index;
+		}
+		merged.splice(insertAt, 0, event);
+	}
+	return merged;
+}
+
+async function writePendingGuardRefusalFile(
+	cwd: string,
+	sessionId: string,
+	event: UltragoalLedgerEvent,
+): Promise<void> {
+	const eventId = typeof event.eventId === "string" && event.eventId.length > 0 ? event.eventId : crypto.randomUUID();
+	const dir = sessionUltragoalDir(cwd, sessionId);
+	await fs.mkdir(dir, { recursive: true });
+	const filePath = path.join(dir, `${PENDING_GUARD_REFUSAL_PREFIX}${encodeURIComponent(eventId)}.json`);
+	let handle: fs.FileHandle | undefined;
+	try {
+		handle = await fs.open(filePath, "wx", 0o600);
+		await handle.writeFile(`${JSON.stringify({ ...event, eventId })}\n`, "utf-8");
+		await handle.sync();
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+	} finally {
+		await handle?.close();
+	}
+}
+
+async function importPendingGuardRefusals(cwd: string, sessionId: string, paths: UltragoalPaths): Promise<void> {
+	const pending = await readPendingGuardRefusalFiles(paths.dir);
+	if (pending.length === 0) return;
+	const ledger = await readRawUltragoalLedgerFile(paths.ledgerPath);
+	const existingIds = new Set(
+		ledger.map(event => (typeof event.eventId === "string" ? event.eventId : undefined)).filter(Boolean),
+	);
+	for (const { filePath, event } of pending) {
+		const eventId = event.eventId;
+		if (typeof eventId !== "string" || eventId.length === 0) continue;
+		if (!existingIds.has(eventId)) {
+			const entry: UltragoalLedgerEvent = {
+				...event,
+				eventId,
+				timestamp:
+					typeof event.timestamp === "string" && event.timestamp ? event.timestamp : new Date().toISOString(),
+			};
+			await appendJsonl(paths.ledgerPath, entry, {
+				cwd,
+				audit: { category: "ledger", verb: "append", owner: "gjc-runtime", sessionId },
+			});
+			existingIds.add(eventId);
+		}
+		try {
+			await fs.unlink(filePath);
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+		}
+	}
 }
 
 export async function appendLedger(
@@ -447,6 +592,11 @@ export async function appendLedger(
 	const resolvedSessionId =
 		sessionId?.trim() || resolveGjcSessionForWrite(cwd, { envSessionId: process.env.GJC_SESSION_ID }).gjcSessionId;
 	const paths = getUltragoalPaths(cwd, resolvedSessionId);
+	try {
+		await importPendingGuardRefusals(cwd, resolvedSessionId, paths);
+	} catch {
+		// Pending refusals stay durable on disk and remain visible to readers; importing is best effort.
+	}
 	const entry: UltragoalLedgerEvent = {
 		eventId: typeof event.eventId === "string" ? event.eventId : crypto.randomUUID(),
 		...event,
@@ -469,17 +619,16 @@ export async function readUltragoalLedger(cwd: string, sessionId?: string | null
 	const resolvedSessionId =
 		sessionId?.trim() ||
 		(await resolveGjcSessionForRead(cwd, { envSessionId: process.env.GJC_SESSION_ID })).gjcSessionId;
+	const paths = getUltragoalPaths(cwd, resolvedSessionId);
+	const ledger = await readRawUltragoalLedgerFile(paths.ledgerPath);
+	let pending: PendingGuardRefusalFile[];
 	try {
-		const raw = await Bun.file(getUltragoalPaths(cwd, resolvedSessionId).ledgerPath).text();
-		return raw
-			.split(/\r?\n/)
-			.map(line => line.trim())
-			.filter(line => line.length > 0)
-			.map(line => JSON.parse(line) as UltragoalLedgerEvent);
+		pending = await readPendingGuardRefusalFiles(paths.dir);
 	} catch (error) {
-		if (isEnoent(error)) return [];
+		if (isEnoent(error)) return ledger;
 		throw error;
 	}
+	return mergePendingGuardRefusalEvents(ledger, pending);
 }
 
 export const DEFAULT_ULTRAGOAL_NUDGE_BUDGET = 10;
@@ -716,25 +865,34 @@ export async function recordUltragoalGuardRefusal(input: {
 	const targetGoal = activeGoal ?? pendingGoal ?? completedGoal ?? plan.goals[0];
 	const goalId = targetGoal?.id;
 	const paths = getUltragoalPaths(input.cwd, sessionId);
+	const eventId = crypto.randomUUID();
+	const pendingEvent: UltragoalLedgerEvent = {
+		eventId,
+		event: ULTRAGOAL_GUARD_REFUSAL_EVENT,
+		tool: input.tool,
+		...(goalId ? { goalId } : {}),
+		...(targetGoal ? { goalStatus: targetGoal.status } : {}),
+		...(input.reason ? { reason: input.reason } : {}),
+		workableAlternative: true,
+		timestamp: new Date().toISOString(),
+	};
 	let recorded: UltragoalLedgerEvent | undefined;
-	await withWorkflowStateLock(
-		paths.ledgerPath,
-		async () => {
-			recorded = await appendLedger(
-				input.cwd,
-				{
-					event: ULTRAGOAL_GUARD_REFUSAL_EVENT,
-					tool: input.tool,
-					...(goalId ? { goalId } : {}),
-					...(targetGoal ? { goalStatus: targetGoal.status } : {}),
-					...(input.reason ? { reason: input.reason } : {}),
-					workableAlternative: true,
-				},
-				sessionId,
-			);
-		},
-		{ cwd: input.cwd },
-	);
+	try {
+		await withWorkflowStateLock(
+			paths.ledgerPath,
+			async () => {
+				recorded = await appendLedger(input.cwd, { ...pendingEvent }, sessionId);
+			},
+			{ cwd: input.cwd },
+		);
+	} catch {
+		try {
+			await writePendingGuardRefusalFile(input.cwd, sessionId, pendingEvent);
+			return pendingEvent;
+		} catch {
+			throw new UltragoalGuardRefusalNotRecordedError();
+		}
+	}
 	return recorded;
 }
 

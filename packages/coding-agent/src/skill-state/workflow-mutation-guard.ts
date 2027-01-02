@@ -18,7 +18,13 @@ import {
 import { resolveGjcSessionForRead } from "../gjc-runtime/session-resolution";
 import { ModeStateSchema } from "../gjc-runtime/state-schema";
 import { workflowEnvelopeChecksumStatus } from "../gjc-runtime/state-writer";
-import { recordUltragoalGuardRefusal, ultragoalGuardRefusalResolutionCommand } from "../gjc-runtime/ultragoal-runtime";
+import { migrateLegacyStopMarkersForProject } from "../gjc-runtime/ultragoal-cancellation";
+import {
+	recordUltragoalGuardRefusal,
+	UltragoalGuardRefusalNotRecordedError,
+	type UltragoalLedgerEvent,
+	ultragoalGuardRefusalResolutionCommand,
+} from "../gjc-runtime/ultragoal-runtime";
 import { getSkillManifest } from "../gjc-runtime/workflow-manifest";
 import { LocalProtocolHandler, resolveLocalUrlToPath } from "../internal-urls/local-protocol";
 import { isGithubReadOnlyArgs } from "../tools/github-side-effect";
@@ -13641,18 +13647,14 @@ export async function assertWorkflowMutationRawPathsAllowed(input: {
 		enforceWorkflowState: true,
 	});
 	if (!decision.blocked) return;
-	const refusal = await recordBlockedWorkflowMutation({
+	const recorded = await recordBlockedWorkflowMutation({
 		cwd: input.cwd,
 		sessionId: input.sessionId,
 		tool: "workflow-raw-paths",
 		reason: decision.reason ?? "gjc-target",
 	});
 	const message = decision.message ?? WORKFLOW_STATE_MUTATION_BLOCK_MESSAGE;
-	throw new ToolError(
-		refusal
-			? `${message}\nRecord the checkpoint clearing refusal ${String(refusal.eventId ?? "<unknown>")}: ${ultragoalGuardRefusalResolutionCommand(refusal)}`
-			: message,
-	);
+	throw new ToolError(blockedWorkflowMutationMessage(message, recorded, recorded.refusal));
 }
 
 function isUndeterminedMutation(toolName: string, targets: ExtractedTargets): boolean {
@@ -13871,16 +13873,35 @@ async function recordBlockedWorkflowMutation(input: {
 	reason?: string;
 }) {
 	try {
-		return await recordUltragoalGuardRefusal({
-			cwd: input.cwd,
-			sessionId: input.sessionId,
-			tool: input.tool,
-			reason: input.reason,
-		});
-	} catch {
-		// Recording structured refusal evidence is best effort and must not replace the ToolError.
-		return undefined;
+		return {
+			refusal: await recordUltragoalGuardRefusal({
+				cwd: input.cwd,
+				sessionId: input.sessionId,
+				tool: input.tool,
+				reason: input.reason,
+			}),
+			notRecorded: false,
+		};
+	} catch (error) {
+		// Recording structured refusal evidence must not replace the ToolError, but
+		// when even the lock-free pending file could not be written the message says so.
+		return {
+			refusal: undefined,
+			notRecorded: error instanceof UltragoalGuardRefusalNotRecordedError,
+		};
 	}
+}
+
+function blockedWorkflowMutationMessage(
+	baseMessage: string,
+	recorded: { refusal: UltragoalLedgerEvent | undefined; notRecorded: boolean },
+	refusalForCommand: UltragoalLedgerEvent | undefined,
+): string {
+	if (recorded.refusal) {
+		return `${baseMessage}\nRecord the checkpoint clearing refusal ${String(recorded.refusal.eventId ?? "<unknown>")}: ${ultragoalGuardRefusalResolutionCommand(refusalForCommand)}`;
+	}
+	if (recorded.notRecorded) return `${baseMessage}\nThe guard refusal was not recorded.`;
+	return baseMessage;
 }
 
 export async function getWorkflowMutationDecision(
@@ -13945,17 +13966,13 @@ export async function getWorkflowMutationDecision(
 export async function assertWorkflowMutationAllowed(input: WorkflowMutationGuardInput): Promise<void> {
 	const decision = await getWorkflowMutationDecision(input);
 	if (decision.blocked) {
-		const refusal = await recordBlockedWorkflowMutation({
+		const recorded = await recordBlockedWorkflowMutation({
 			cwd: input.cwd,
 			sessionId: input.sessionId,
 			tool: input.tool.name,
 			reason: decision.reason,
 		});
 		const message = decision.message ?? DEEP_INTERVIEW_MUTATION_BLOCK_MESSAGE;
-		throw new ToolError(
-			refusal
-				? `${message}\nRecord the checkpoint clearing refusal ${String(refusal.eventId ?? "<unknown>")}: ${ultragoalGuardRefusalResolutionCommand(refusal)}`
-				: message,
-		);
+		throw new ToolError(blockedWorkflowMutationMessage(message, recorded, recorded.refusal));
 	}
 }

@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { deflateSync } from "node:zlib";
+import type { AgentTool } from "@gajae-code/agent-core";
 import { runNativeRalplanCommand } from "@gajae-code/coding-agent/gjc-runtime/ralplan-runtime";
 import {
 	activeEntryPath,
@@ -39,6 +40,7 @@ import {
 	hashStructuredValue,
 	readUltragoalLedger,
 	readUltragoalPlan,
+	recordUltragoalBlockerClassification,
 	recordUltragoalGuardRefusal,
 	recordUltragoalReviewBlockers,
 	resolveCliReplayCommand,
@@ -48,6 +50,8 @@ import {
 	selectUltragoalNudgeTarget,
 	startNextUltragoalGoal,
 	type UltragoalCommandResult,
+	UltragoalGuardRefusalNotRecordedError,
+	type UltragoalLedgerEvent,
 	UltragoalReviewBlockerRecursionCapError,
 	ultragoalGuardRefusalResolutionCommand,
 	unresolvedUltragoalGuardRefusal,
@@ -61,6 +65,7 @@ import { ensureWorkflowSkillActivationSeed } from "@gajae-code/coding-agent/hook
 import { buildSessionProjectProgress } from "@gajae-code/coding-agent/progress/collect-project-progress";
 import * as activeStateModule from "@gajae-code/coding-agent/skill-state/active-state";
 import { readVisibleSkillActiveState, syncSkillActiveState } from "@gajae-code/coding-agent/skill-state/active-state";
+import { assertWorkflowMutationAllowed } from "@gajae-code/coding-agent/skill-state/workflow-mutation-guard";
 import {
 	captureRestartTargets,
 	completeRestartCleanup,
@@ -4500,6 +4505,106 @@ describe("native GJC ultragoal runtime", () => {
 		expect((await verifyUltragoalDurableCompletionState({ cwd: root, sessionId: TEST_SESSION_ID })).state).toBe(
 			"active_verified_complete",
 		);
+	});
+
+	it("keeps guard refusals durable outside the ledger lock and imports each refusal once", async () => {
+		const root = await tempDir();
+		await createUltragoalPlan({ cwd: root, brief: "Ship the fix" });
+		await startNextUltragoalGoal({ cwd: root });
+		const dir = sessionUltragoalDir(root, TEST_SESSION_ID);
+		const ledgerPath = getUltragoalPaths(root, TEST_SESSION_ID).ledgerPath;
+		await fs.mkdir(dir, { recursive: true });
+		try {
+			await fs.stat(ledgerPath);
+		} catch {
+			await Bun.write(ledgerPath, "");
+		}
+		await fs.chmod(ledgerPath, 0o400);
+		let refusal: UltragoalLedgerEvent | undefined;
+		try {
+			refusal = await recordUltragoalGuardRefusal({
+				cwd: root,
+				sessionId: TEST_SESSION_ID,
+				tool: "bash",
+				reason: "gjc-target",
+			});
+		} finally {
+			await fs.chmod(ledgerPath, 0o600);
+		}
+		expect(refusal?.eventId).toBeTruthy();
+		const pendingNames = (await fs.readdir(dir)).filter(name => name.startsWith("guard-refusal-pending-"));
+		expect(pendingNames).toHaveLength(1);
+		expect(unresolvedUltragoalGuardRefusal(await readUltragoalLedger(root, TEST_SESSION_ID))?.eventId).toBe(
+			refusal?.eventId,
+		);
+		// A duplicate pending file for the same refusal is also imported once.
+		const pendingContent = await Bun.file(path.join(dir, pendingNames[0]!)).text();
+		await Bun.write(path.join(dir, "guard-refusal-pending-duplicate.json"), pendingContent);
+		await expect(
+			recordUltragoalBlockerClassification({
+				cwd: root,
+				classification: "human_blocked",
+				evidence: "blocked",
+				goalId: "G001",
+			}),
+		).rejects.toThrow("Guard refusal");
+		await recordUltragoalBlockerClassification({
+			cwd: root,
+			classification: "resolvable",
+			evidence: "resolvable note",
+			goalId: "G001",
+		});
+		let ledger = await readUltragoalLedger(root, TEST_SESSION_ID);
+		expect(
+			ledger.filter(event => event.event === "guard_refusal" && event.eventId === refusal?.eventId),
+		).toHaveLength(1);
+		expect((await fs.readdir(dir)).filter(name => name.startsWith("guard-refusal-pending-"))).toEqual([]);
+		expect(unresolvedUltragoalGuardRefusal(ledger)?.eventId).toBe(refusal?.eventId);
+		await checkpointUltragoalGoal({
+			cwd: root,
+			goalId: "G001",
+			status: "active",
+			evidence: "used the alternative",
+			resolvedGuardRefusals: [{ eventId: refusal!.eventId!, alternative: "used the sanctioned CLI" }],
+		});
+		ledger = await readUltragoalLedger(root, TEST_SESSION_ID);
+		expect(unresolvedUltragoalGuardRefusal(ledger)).toBeUndefined();
+		expect(ledger.filter(event => event.event === "guard_refusal")).toHaveLength(1);
+	});
+
+	it("reports an unrecorded guard refusal in the ToolError when pending evidence cannot be written", async () => {
+		const root = await tempDir();
+		await createUltragoalPlan({ cwd: root, brief: "Ship the fix" });
+		await startNextUltragoalGoal({ cwd: root });
+		const dir = sessionUltragoalDir(root, TEST_SESSION_ID);
+		await fs.chmod(dir, 0o555);
+		try {
+			await expect(
+				recordUltragoalGuardRefusal({
+					cwd: root,
+					sessionId: TEST_SESSION_ID,
+					tool: "bash",
+					reason: "gjc-target",
+				}),
+			).rejects.toBeInstanceOf(UltragoalGuardRefusalNotRecordedError);
+			const bashTool = {
+				name: "bash",
+				label: "bash",
+				description: "bash",
+				parameters: {} as never,
+				execute: async () => ({ content: [{ type: "text" as const, text: "ok" }] }),
+			} as AgentTool;
+			await expect(
+				assertWorkflowMutationAllowed({
+					cwd: root,
+					sessionId: TEST_SESSION_ID,
+					tool: bashTool,
+					args: { command: "touch .gjc/state/x" },
+				}),
+			).rejects.toThrow("The guard refusal was not recorded.");
+		} finally {
+			await fs.chmod(dir, 0o700);
+		}
 	});
 
 	it("names the active goal in the guard refusal resolution command when it is not G001", async () => {

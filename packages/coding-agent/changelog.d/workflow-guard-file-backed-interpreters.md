@@ -12,6 +12,7 @@
 - Empty `PYTHONPATH` components (`:`, `lib:`, `a::b`) resolve to the command cwd in both shell words and raw environment values, while a completely empty `PYTHONPATH` is treated as unset.
 - `sitecustomize` and `usercustomize` found in `PYTHONPATH` roots are scanned for file-backed and `python -m` runs; they are not inspected under `-S`, `-I`, or `-E`, and a script-directory `sitecustomize` is not inspected.
 - Shell variable values are inserted into command text as data, not shell syntax: unquoted expansion splits only on whitespace and `;`, `|`, `&`, `<`, `>`, parentheses, quotes, `$`, backticks, `#`, and newlines from the value never become operators or syntax; `C='touch .gjc/example'; $C` and `bash -c "$C"` remain inspected and protected.
+- A guard refusal that cannot append to the ledger (for example after a lock timeout) is kept as an exclusive-create pending file in the session's ultragoal directory, visible with the same event id and clearing rules to every reader including another `gjc ultragoal` process; the next ledger writer imports pending refusals once without duplicating the same event id. If even that file cannot be written, the ToolError states that the guard refusal was not recorded.
 
 ### Changed
 
