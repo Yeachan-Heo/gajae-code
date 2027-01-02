@@ -3441,7 +3441,7 @@ function collectInterpreterOneLinerWrites(
 ): void {
 	const api = new RegExp(BASH_INTERPRETER_WRITE_API, "i");
 	const names = new RegExp(
-		`(?:^|[;&|\\n])\\s*(?:(?:if|then|else|elif|do|in|while|until)\\s+)*(?:!\\s+)?(?:\\w+=[^\\s]+\\s+)*(?:sudo\\s+)?${BASH_COMMAND_WRAPPER_SOURCE}(?:[^\\s;&|()]*\\/)?(?:busybox\\s+)?(python(?:\\d+(?:\\.\\d+)*)?|pypy(?:\\d+(?:\\.\\d+)*)?|node(?:js)?(?:\\d+(?:\\.\\d+)*)?|bun|deno|j?ruby(?:\\d+(?:\\.\\d+)*)?|perl(?:\\d+(?:\\.\\d+)*)?|php(?:\\d+(?:\\.\\d+)*)?|lua(?:jit)?(?:\\d+(?:\\.\\d+)*)?|bash|ash|sh|zsh|dash|ksh|fish)\\b`,
+		`(?:^|[;&|\\n])\\s*(?:(?:if|then|else|elif|do|in|while|until)\\s+)*(?:!\\s+)?(?:\\w+=[^\\s]+\\s+)*(?:sudo\\s+)?${BASH_COMMAND_WRAPPER_SOURCE}(?:[^\\s;&|()]*\\/)?(?:busybox\\s+)?(python(?:\\d+(?:\\.\\d+)*)?|pypy(?:\\d+(?:\\.\\d+)*)?|node(?:js)?(?:\\d+(?:\\.\\d+)*)?|bun|deno|j?ruby(?:\\d+(?:\\.\\d+)*)?|perl(?:\\d+(?:\\.\\d+)*)?|php(?:\\d+(?:\\.\\d+)*)?|lua(?:jit)?(?:\\d+(?:\\.\\d+)*)?|bash|ash|sh|zsh|dash|ksh|fish)(?:\\.exe)?\\b`,
 		"gi",
 	);
 	for (const match of command.matchAll(names)) {
@@ -14026,7 +14026,8 @@ function shellPipelineGroups(command: string): ShellPipelineStage[][] {
 	return groups;
 }
 
-function shellStdinProgramLanguage(command: string, args: string[]): FileBackedInterpreterLanguage | null {
+function shellStdinProgramLanguage(executable: string, args: string[]): FileBackedInterpreterLanguage | null {
+	const command = executable.replace(/\.exe$/i, "");
 	let language: FileBackedInterpreterLanguage;
 	if (SHELL_STDIN_INTERPRETERS.has(command)) language = "shell";
 	else if (/^(?:python|pypy)(?:\d+(?:\.\d+)*)?$/.test(command)) language = "py";

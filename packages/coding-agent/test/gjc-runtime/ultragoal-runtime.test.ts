@@ -30,6 +30,7 @@ import {
 
 import {
 	addUltragoalSubgoal,
+	appendLedger,
 	buildUltragoalHudSummary,
 	checkpointAndContinueUltragoalGoal,
 	checkpointUltragoalGoal,
@@ -4643,6 +4644,39 @@ describe("native GJC ultragoal runtime", () => {
 			.map(row => row.eventId);
 		expect(readerRefusalIds).toHaveLength(pendingCount);
 		expect(readerRefusalIds[0]).toBe(firstRefusal?.eventId);
+	});
+
+	it("keeps a refusal cleared when it is imported after the checkpoint that cleared it", async () => {
+		const root = await tempDir();
+		await createUltragoalPlan({ cwd: root, brief: "Ship the fix" });
+		await startNextUltragoalGoal({ cwd: root });
+		const dir = sessionUltragoalDir(root, TEST_SESSION_ID);
+		const started = Date.now();
+		// One import batch holds 256 files, so the last ones land after the checkpoint row.
+		for (let index = 0; index < 260; index++) {
+			const eventId = `pending-${String(index).padStart(3, "0")}`;
+			await Bun.write(
+				path.join(dir, `guard-refusal-pending-${eventId}.json`),
+				JSON.stringify({
+					eventId,
+					event: "guard_refusal",
+					goalId: "G001",
+					timestamp: new Date(started).toISOString(),
+				}),
+			);
+		}
+		await Bun.sleep(5);
+		await appendLedger(root, { event: "goal_checkpointed", goalId: "G001", status: "complete" }, TEST_SESSION_ID);
+		expect(unresolvedUltragoalGuardRefusal(await readUltragoalLedger(root, TEST_SESSION_ID))).toBeUndefined();
+		await appendLedger(root, { event: "test_marker" }, TEST_SESSION_ID);
+		expect((await fs.readdir(dir)).filter(name => name.startsWith("guard-refusal-pending-"))).toEqual([]);
+		const ledger = await readUltragoalLedger(root, TEST_SESSION_ID);
+		expect(ledger.filter(event => event.event === "guard_refusal")).toHaveLength(260);
+		expect(unresolvedUltragoalGuardRefusal(ledger)).toBeUndefined();
+		const later = await appendLedger(root, { event: "guard_refusal", goalId: "G001" }, TEST_SESSION_ID);
+		expect(unresolvedUltragoalGuardRefusal(await readUltragoalLedger(root, TEST_SESSION_ID))?.eventId).toBe(
+			later.eventId,
+		);
 	});
 
 	it("reports an unrecorded guard refusal in the ToolError when pending evidence cannot be written", async () => {

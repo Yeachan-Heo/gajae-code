@@ -461,18 +461,35 @@ async function readRawUltragoalLedgerFile(ledgerPath: string): Promise<Ultragoal
 			.filter(line => line.length > 0)
 			.map(line => JSON.parse(line) as UltragoalLedgerEvent);
 		const seenGuardRefusalIds = new Set<string>();
-		return parsed.filter(event => {
-			if (event?.event !== ULTRAGOAL_GUARD_REFUSAL_EVENT) return true;
-			const eventId = typeof event.eventId === "string" ? event.eventId : undefined;
-			if (!eventId) return true;
-			if (seenGuardRefusalIds.has(eventId)) return false;
-			seenGuardRefusalIds.add(eventId);
-			return true;
-		});
+		const ledger: UltragoalLedgerEvent[] = [];
+		for (const event of parsed) {
+			if (event?.event !== ULTRAGOAL_GUARD_REFUSAL_EVENT) {
+				ledger.push(event);
+				continue;
+			}
+			if (typeof event.eventId === "string" && event.eventId) {
+				if (seenGuardRefusalIds.has(event.eventId)) continue;
+				seenGuardRefusalIds.add(event.eventId);
+			}
+			insertGuardRefusalByTime(ledger, event);
+		}
+		return ledger;
 	} catch (error) {
 		if (isEnoent(error)) return [];
 		throw error;
 	}
+}
+
+/**
+ * Place a refusal where it happened. A pending refusal can be imported after a
+ * later checkpoint was appended; file order would then revive a cleared refusal.
+ */
+function insertGuardRefusalByTime(ledger: UltragoalLedgerEvent[], event: UltragoalLedgerEvent): void {
+	const timestamp = typeof event.timestamp === "string" ? event.timestamp : "";
+	const index = timestamp
+		? ledger.findIndex(existing => typeof existing?.timestamp === "string" && existing.timestamp > timestamp)
+		: -1;
+	ledger.splice(index >= 0 ? index : ledger.length, 0, event);
 }
 
 interface PendingGuardRefusalFile {
@@ -530,15 +547,7 @@ function mergePendingGuardRefusalEvents(
 		const eventId = event.eventId;
 		if (typeof eventId !== "string" || existingIds.has(eventId)) continue;
 		existingIds.add(eventId);
-		const timestamp = typeof event.timestamp === "string" ? event.timestamp : "";
-		let insertAt = merged.length;
-		if (timestamp) {
-			const index = merged.findIndex(
-				existing => typeof existing.timestamp === "string" && existing.timestamp > timestamp,
-			);
-			if (index >= 0) insertAt = index;
-		}
-		merged.splice(insertAt, 0, event);
+		insertGuardRefusalByTime(merged, event);
 	}
 	return merged;
 }
@@ -561,6 +570,14 @@ async function writePendingGuardRefusalFile(
 		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
 	} finally {
 		await handle?.close();
+	}
+	// Windows has no directory fsync barrier.
+	if (process.platform === "win32") return;
+	const directory = await fs.open(dir, "r");
+	try {
+		await directory.sync();
+	} finally {
+		await directory.close();
 	}
 }
 

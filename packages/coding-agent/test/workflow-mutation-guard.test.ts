@@ -7391,6 +7391,36 @@ describe("third review file-backed interpreter closure", () => {
 		}
 	});
 
+	it("reads the script operand after an interpreter name with an .exe suffix", async () => {
+		const pair = await setupPair();
+		const files: Array<[string, string]> = [
+			[".exe", "harmless\n"],
+			["evil.py", "open('.gjc/state/x', 'w').write('x')\n"],
+			["product.py", "open('src/product.ts', 'w').write('x')\n"],
+			["plain.py", "print(1)\n"],
+			["evil.js", 'require("fs").writeFileSync(".gjc/state/x", "x");\n'],
+			["evil.sh", "rm -rf .gjc/state\n"],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) await Bun.write(path.join(cwd, file), body);
+		}
+		for (const command of [
+			"python.exe evil.py",
+			"python3.12.exe evil.py",
+			"PYTHON.EXE evil.py",
+			"./venv/Scripts/python.exe -u evil.py",
+			"node.exe evil.js",
+			"bun.exe evil.js",
+			"bash.exe evil.sh",
+			"python.exe -c \"open('.gjc/state/x', 'w').write('x')\"",
+		]) {
+			await expectBlockedBoth(pair, command);
+		}
+		await expectClearBoth(pair, "python.exe plain.py");
+		expect((await decide(pair.planCwd, "python.exe product.py")).blocked).toBe(true);
+		expect((await decide(pair.execCwd, "python.exe product.py")).blocked).toBe(false);
+	});
+
 	it("scans sitecustomize and usercustomize from PYTHONPATH only when site startup is enabled", async () => {
 		const pair = await setupPair();
 		const evil = (target: string) => `from pathlib import Path\nPath('${target}').write_text('x')\n`;
