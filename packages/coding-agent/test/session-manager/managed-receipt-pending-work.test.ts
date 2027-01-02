@@ -2269,6 +2269,97 @@ function createNestedScope(targetRoot: string, relativeLength: number): string {
 	return scope;
 }
 
+describe("nested managed parents", () => {
+	it("reconciles a warm nested parent marker before another nested replacement without listing the root", async () => {
+		const scope = createScope(root);
+		const nestedRelative = ".gjc-task-artifact-owners/owner-1/manifest.json";
+		const nestedParent = path.join(scope, ".gjc-task-artifact-owners", "owner-1");
+		fs.mkdirSync(nestedParent, { recursive: true, mode: 0o700 });
+		const destination = path.join(scope, nestedRelative);
+		await writePrivateFile(destination, "predecessor\n");
+		const owner = openStore(root, scope);
+		const peer = openStore(root, scope);
+		try {
+			owner.publishNoReplaceSync("owner-warm.log", Buffer.from("owner warm\n"));
+			peer.publishNoReplaceSync("peer-warm.log", Buffer.from("peer warm\n"));
+			const seedExpected = peer.readExpected(nestedRelative)!;
+			peer.replaceExpectedIdentitySync(nestedRelative, Buffer.from("peer seed\n"), seedExpected.identity);
+			const before = peer.readExpected(nestedRelative)!;
+			ManagedSessionStorageTestHooks.afterReplaceStep = (step, target) => {
+				if (step === "pending-work" && target === destination) throw new Error("stop nested after pending");
+			};
+			expect(() =>
+				owner.replaceExpectedIdentitySync(nestedRelative, Buffer.from("interrupted\n"), before.identity),
+			).toThrow("stop nested after pending");
+			delete ManagedSessionStorageTestHooks.afterReplaceStep;
+			expect(await Bun.file(destination).text()).toBe("peer seed\n");
+			expect(markerFiles(root)).toHaveLength(1);
+			expect(fs.readdirSync(nestedParent).filter(name => name.startsWith(".gjc-replace-"))).toHaveLength(1);
+			const counter = installRootEntryCounter(scope);
+			try {
+				counter.reset();
+				peer.replaceExpectedIdentitySync(nestedRelative, Buffer.from("recovered\n"), before.identity);
+				expect(counter.entries).toBe(0);
+			} finally {
+				counter.restore();
+			}
+			expect(await Bun.file(destination).text()).toBe("recovered\n");
+		} finally {
+			peer.close();
+			owner.close();
+		}
+		expect(
+			fs
+				.readdirSync(path.join(scope, ".gjc-task-artifact-owners", "owner-1"))
+				.filter(name => name.startsWith(".gjc-replace-")),
+		).toEqual([]);
+		expect(markerFiles(root)).toEqual([]);
+	});
+
+	for (const step of ["receipt-pending", "pending-work", "cleanup-receipt", "replaced"] as const) {
+		it(`reopens and recovers a nested crash killed at ${step}`, async () => {
+			const child = Bun.spawn(
+				[
+					process.execPath,
+					"--no-env-file",
+					path.join(import.meta.dir, "../fixtures/managed-receipt-nested-crash.ts"),
+					root,
+					step,
+				],
+				{
+					cwd: repoRoot,
+					env: { ...process.env, GJC_SDK_DISABLE: "1", RAYON_NUM_THREADS: "1", UV_THREADPOOL_SIZE: "1" },
+					stdin: "ignore",
+					stdout: "ignore",
+					stderr: "pipe",
+				},
+			);
+			await child.exited;
+			if (child.exitCode !== null) {
+				throw new Error(
+					`Nested fixture exited ${child.exitCode} at ${step}: ${await new Response(child.stderr).text()}`,
+				);
+			}
+			const scope = path.join(root, "scope");
+			const nestedRelative = ".gjc-task-artifact-owners/owner-nested/manifest.json";
+			const nestedParent = path.join(scope, ".gjc-task-artifact-owners", "owner-nested");
+			const destination = path.join(scope, nestedRelative);
+			const recovered = openStore(root, scope);
+			try {
+				const afterCrash = recovered.readExpected(nestedRelative);
+				expect(afterCrash).not.toBeNull();
+				expect(afterCrash!.bytes.toString()).toBe(step === "replaced" ? "successor\n" : "predecessor\n");
+				recovered.replaceExpectedIdentitySync(nestedRelative, Buffer.from("recovered\n"), afterCrash!.identity);
+				expect(await Bun.file(destination).text()).toBe("recovered\n");
+			} finally {
+				recovered.close();
+			}
+			expect(fs.readdirSync(nestedParent).filter(name => name.startsWith(".gjc-replace-"))).toEqual([]);
+			expect(markerFiles(root)).toEqual([]);
+		});
+	}
+});
+
 describe("marker representation bounds", () => {
 	for (const [relativeLength, expectMarkers] of [
 		[1023, true],

@@ -968,7 +968,11 @@ const PENDING_WORK_ORPHAN_SWEEP_ROOTS = 64;
 const PENDING_WORK_ORPHAN_SWEEP_ENTRIES = 512;
 const PENDING_WORK_PARENT_COMPONENT_LENGTH_LIMIT = 1024;
 
-type RegisteredPendingWorkMarker = { readonly keyDir: string; readonly markerPath: string };
+type RegisteredPendingWorkMarker = {
+	readonly keyDir: string;
+	readonly markerPath: string;
+	readonly markerIdentity: PendingWorkReceiptIdentity;
+};
 
 interface PendingWorkMarkerNames {
 	readonly pendingName?: string;
@@ -987,6 +991,7 @@ type PendingReceiptReconcileResult = {
 type LoadedPendingWorkMarker = {
 	readonly markerPath: string;
 	readonly keyDir: string;
+	readonly parentPath: string;
 	readonly marker: PendingWorkMarkerNames;
 	readonly identity: ManagedFileSnapshot["identity"];
 };
@@ -1386,7 +1391,8 @@ function registerPendingWorkMarker(input: {
 			const existing = capturePendingWorkMarkerStrict(markerPath);
 			if (existing) {
 				const parsed = parsePendingWorkMarker(existing.bytes);
-				if (samePendingWorkMarkerNames(parsed, names)) return { keyDir, markerPath };
+				if (samePendingWorkMarkerNames(parsed, names))
+					return { keyDir, markerPath, markerIdentity: existing.identity };
 				const pendingExists = parsed.pendingName ? pendingWorkPathExists(input.parent, parsed.pendingName) : false;
 				const cleanupExists = parsed.cleanupName ? pendingWorkPathExists(input.parent, parsed.cleanupName) : false;
 				if (pendingExists || cleanupExists) throw pendingWorkInvalid();
@@ -1425,14 +1431,14 @@ function registerPendingWorkMarker(input: {
 			}
 			if (outcome.ok) {
 				fsyncDirectory(location);
-				return { keyDir: location, markerPath: finalPath };
+				return { keyDir: location, markerPath: finalPath, markerIdentity: staged };
 			}
 			if (outcome.reason === "destination_exists") {
 				removeOwnEntry(tempPath, staged, "pending-work marker staging");
 				const peer = capturePendingWorkMarker(finalPath);
 				if (peer && samePendingWorkMarkerNames(parsePendingWorkMarker(peer.bytes), names)) {
 					fsyncDirectory(location);
-					return { keyDir: location, markerPath: finalPath };
+					return { keyDir: location, markerPath: finalPath, markerIdentity: peer.identity };
 				}
 				throw pendingWorkInvalid();
 			}
@@ -3025,7 +3031,7 @@ export class ManagedSessionDescendantStore {
 	#immutableArtifactBucket = false;
 	#namespaceCounter = false;
 	#reconcilingReplacementCleanup = false;
-	#replacementCleanupReconciled = false;
+	#replacementCleanupReconciled = new Set<string>();
 	#remnantReapInFlight = false;
 	#remnantReapTimer: NodeJS.Timeout | undefined;
 	#knownRemnants = new Map<string, number>();
@@ -3564,6 +3570,7 @@ export class ManagedSessionDescendantStore {
 		read: ManagedFileSnapshot | undefined,
 		placeholderRemoved: boolean,
 		named: fs.BigIntStats | undefined,
+		parentPath: string = this.#baseDir,
 	): boolean {
 		const platform = managedStoragePlatform();
 		const admittedDev = canonicalPersistedDeviceId(admitted.dev, platform);
@@ -3579,7 +3586,7 @@ export class ManagedSessionDescendantStore {
 			return false;
 
 		for (const slotName of replacementReceiptRetirementNames(binding.receipt, binding.predecessor)) {
-			const slot = path.join(this.#baseDir, slotName);
+			const slot = path.join(parentPath, slotName);
 			let matched = false;
 			try {
 				const detached = captureManagedFileNoFollowBounded(
@@ -3619,6 +3626,7 @@ export class ManagedSessionDescendantStore {
 		maxBytes?: number,
 	): ManagedFileSnapshot {
 		const expected = binding.receipt;
+		const parentPath = path.dirname(pathname);
 		let admitted: ManagedFileIdentity | undefined;
 		let read: ManagedFileSnapshot | undefined;
 		let placeholderRemoved = false;
@@ -3637,7 +3645,7 @@ export class ManagedSessionDescendantStore {
 					// Native removal first parks its own placeholder at this name.
 					// Recheck the still-open descriptor if it has already been unlinked.
 					const parked = fs.lstatSync(
-						path.join(this.#baseDir, `.gjc-exact-unlink-placeholder-${dev.toString(16)}-${ino.toString(16)}`),
+						path.join(parentPath, `.gjc-exact-unlink-placeholder-${dev.toString(16)}-${ino.toString(16)}`),
 						{ bigint: true, throwIfNoEntry: false },
 					);
 					const current = restat();
@@ -3680,7 +3688,14 @@ export class ManagedSessionDescendantStore {
 				operation === "canonical_receipt" &&
 				(named || disappeared) &&
 				admitted &&
-				this.#observedReceiptRetirement(binding, admitted, read, disappeared && placeholderRemoved, named)
+				this.#observedReceiptRetirement(
+					binding,
+					admitted,
+					read,
+					disappeared && placeholderRemoved,
+					named,
+					parentPath,
+				)
 			) {
 				throw new ReplacementReceiptCaptureDeferredError(pathname, error);
 			}
@@ -3737,10 +3752,12 @@ export class ManagedSessionDescendantStore {
 		binding: ReplacementReceiptBinding,
 		placeholder: ManagedFileSnapshot,
 	): boolean {
+		const parentPath = path.dirname(receiptPath);
+		const parentIdentity = this.#replacementParentIdentity(parentPath);
 		if (placeholder.bytes.byteLength !== 0) return false;
 		let detachedReceipt: ManagedFileSnapshot | undefined;
 		for (const slotName of replacementReceiptRetirementNames(binding.receipt, binding.predecessor)) {
-			const detachedReceiptPath = path.join(this.#baseDir, slotName);
+			const detachedReceiptPath = path.join(parentPath, slotName);
 			let captured: ManagedFileSnapshot;
 			try {
 				captured = this.#captureReplacementCleanupReceipt(
@@ -3779,14 +3796,18 @@ export class ManagedSessionDescendantStore {
 			dev: placeholder.identity.dev,
 			ino: placeholder.identity.ino,
 			nlink: placeholder.identity.nlink,
-			parentDev: this.#subtreeRoot.dev,
-			parentIno: this.#subtreeRoot.ino,
+			parentDev: parentIdentity.dev,
+			parentIno: parentIdentity.ino,
 			size: BigInt(placeholder.identity.size),
 			mtimeNs: placeholder.identity.mtimeNs,
 			sha256: placeholder.identity.sha256,
 			quarantineName,
 		});
-		reportNativeRemnantNames(this.#baseDir, names => this.#noteCreatedRemnantNames(names), removed);
+		reportNativeRemnantNames(
+			parentPath,
+			parentPath === this.#baseDir ? names => this.#noteCreatedRemnantNames(names) : undefined,
+			removed,
+		);
 		if (isPeerOwnedReceiptRetirement(removed)) return true;
 		if (
 			(!exactUnlinkCompleted(removed) && removed.code !== "not_found") ||
@@ -3794,7 +3815,7 @@ export class ManagedSessionDescendantStore {
 			removed.retainedUnknownPath !== undefined
 		)
 			throw new Error(`managed_replace_receipt_cleanup_pending:${removed.code ?? "unknown"}`);
-		fsyncDirectory(this.#baseDir);
+		fsyncDirectory(parentPath);
 		return true;
 	}
 
@@ -3803,6 +3824,8 @@ export class ManagedSessionDescendantStore {
 		binding: ReplacementReceiptBinding,
 		receipt: ManagedFileSnapshot,
 	): boolean {
+		const parentPath = path.dirname(receiptPath);
+		const parentIdentity = this.#replacementParentIdentity(parentPath);
 		const parsed = parseReplacementCleanupReceipt(receipt.bytes);
 		const predecessor = parsed ? parseReplacementIdentity(parsed.predecessor) : undefined;
 		if (
@@ -3824,15 +3847,19 @@ export class ManagedSessionDescendantStore {
 			dev: receipt.identity.dev,
 			ino: receipt.identity.ino,
 			nlink: receipt.identity.nlink,
-			parentDev: this.#subtreeRoot.dev,
-			parentIno: this.#subtreeRoot.ino,
+			parentDev: parentIdentity.dev,
+			parentIno: parentIdentity.ino,
 			size: BigInt(receipt.identity.size),
 			mtimeNs: receipt.identity.mtimeNs,
 			sha256: receipt.identity.sha256,
 			detachOnly: true,
 			quarantineName,
 		});
-		reportNativeRemnantNames(this.#baseDir, names => this.#noteCreatedRemnantNames(names), detached);
+		reportNativeRemnantNames(
+			parentPath,
+			parentPath === this.#baseDir ? names => this.#noteCreatedRemnantNames(names) : undefined,
+			detached,
+		);
 		if (isPeerOwnedReceiptRetirement(detached)) return true;
 		if (
 			!detached.ok &&
@@ -3843,12 +3870,12 @@ export class ManagedSessionDescendantStore {
 			return true;
 		if (
 			(!detached.ok && detached.code !== "cleanup_pending") ||
-			detached.detachedPath !== path.join(this.#baseDir, quarantineName) ||
+			detached.detachedPath !== path.join(parentPath, quarantineName) ||
 			detached.retainedSuccessorPath ||
 			detached.retainedUnknownPath
 		)
 			throw new Error(`managed_replace_receipt_cleanup_pending:${detached.code ?? "unknown"}`);
-		fsyncDirectory(this.#baseDir);
+		fsyncDirectory(parentPath);
 		return true;
 	}
 
@@ -3866,7 +3893,11 @@ export class ManagedSessionDescendantStore {
 	 * or a removal that does not finish, keeps the canonical receipt for a later pass (a retryable
 	 * cleanup error).
 	 */
-	#reclaimRefusedReplacementStaging(bytes: Uint8Array): void {
+	#reclaimRefusedReplacementStaging(
+		bytes: Uint8Array,
+		parentPath: string,
+		parentIdentity: ReaperParentIdentity,
+	): void {
 		const parsed = parseReplacementCleanupReceipt(bytes);
 		const successor = parsed ? parseReplacementIdentity(parsed.successor) : undefined;
 		if (!parsed || !successor) return;
@@ -3879,7 +3910,8 @@ export class ManagedSessionDescendantStore {
 		if (!refused) return;
 		if (
 			refused.staging !== staging ||
-			path.dirname(staging) !== this.#baseDir ||
+			path.dirname(staging) !== parentPath ||
+			path.dirname(path.resolve(parsed.destination)) !== parentPath ||
 			!sameReplacementIdentity(refused.successor, successor)
 		) {
 			// The caller retires this receipt and no later pass can match the entry: drop it, or it stays
@@ -3892,7 +3924,7 @@ export class ManagedSessionDescendantStore {
 		// when it can neither finish the unlink nor restore the name, the copy stays at the other one,
 		// where the next pass finds it.
 		const quarantine = path.join(
-			this.#baseDir,
+			parentPath,
 			refusedCopyQuarantineName(path.basename(path.resolve(parsed.destination)), attempt),
 		);
 		let held: { path: string; nlink: bigint } | undefined;
@@ -3927,19 +3959,23 @@ export class ManagedSessionDescendantStore {
 			dev: staged.dev,
 			ino: staged.ino,
 			nlink: staged.nlink,
-			parentDev: this.#subtreeRoot.dev,
-			parentIno: this.#subtreeRoot.ino,
+			parentDev: parentIdentity.dev,
+			parentIno: parentIdentity.ino,
 			size: BigInt(staged.size),
 			mtimeNs: staged.mtimeNs,
 			sha256: staged.sha256,
 			quarantineName: path.basename(held.path === staging ? quarantine : staging),
 		});
-		reportNativeRemnantNames(this.#baseDir, names => this.#noteCreatedRemnantNames(names), removed);
+		reportNativeRemnantNames(
+			parentPath,
+			parentPath === this.#baseDir ? names => this.#noteCreatedRemnantNames(names) : undefined,
+			removed,
+		);
 		// Anything short of a finished unlink keeps the receipt, a vanished name included: the next pass
 		// retires it only once neither name holds the copy.
 		if (!removed.ok) throw pending;
 		try {
-			fsyncDirectory(this.#baseDir);
+			fsyncDirectory(parentPath);
 		} catch {
 			throw pending;
 		}
@@ -4040,6 +4076,8 @@ export class ManagedSessionDescendantStore {
 	}
 
 	#detachReplacementCleanupReceipt(receiptPath: string): void {
+		const parentPath = path.dirname(receiptPath);
+		const parentIdentity = this.#replacementParentIdentity(parentPath);
 		const binding = replacementCleanupReceiptBinding(path.basename(receiptPath));
 		if (!binding) throw new Error("managed_replace_cleanup_receipt_invalid");
 		let receipt: ManagedFileSnapshot;
@@ -4065,28 +4103,32 @@ export class ManagedSessionDescendantStore {
 		if (replacementReceiptIsOwned(receipt.bytes)) return;
 		// A stale writer can reach reconciliation before another reader repairs
 		// the interrupted exchange. Do not retire the evidence it will need.
-		const counter = path.join(this.#baseDir, "next-id");
+		const counter = path.join(parentPath, "next-id");
 		if (parseReplacementCleanupReceipt(receipt.bytes)?.destination === counter) {
 			const current = fs.lstatSync(counter, { bigint: true, throwIfNoEntry: false });
 			if (current && current.nlink > 1n) return;
 		}
-		this.#reclaimRefusedReplacementStaging(receipt.bytes);
-		this.#repairReplacementReceiptStaging(receipt.bytes, receiptPath);
+		this.#reclaimRefusedReplacementStaging(receipt.bytes, parentPath, parentIdentity);
+		this.#repairReplacementReceiptStaging(receipt.bytes, receiptPath, parentPath, parentIdentity);
 		const predecessor = binding.predecessor;
 		const quarantineName = replacementReceiptRetirementName(receipt.identity, predecessor);
 		const detached = nativeSessionStorage().exactUnlink(receiptPath, {
 			dev: receipt.identity.dev,
 			ino: receipt.identity.ino,
 			nlink: receipt.identity.nlink,
-			parentDev: this.#subtreeRoot.dev,
-			parentIno: this.#subtreeRoot.ino,
+			parentDev: parentIdentity.dev,
+			parentIno: parentIdentity.ino,
 			size: BigInt(receipt.identity.size),
 			mtimeNs: receipt.identity.mtimeNs,
 			sha256: receipt.identity.sha256,
 			detachOnly: true,
 			quarantineName,
 		});
-		reportNativeRemnantNames(this.#baseDir, names => this.#noteCreatedRemnantNames(names), detached);
+		reportNativeRemnantNames(
+			parentPath,
+			parentPath === this.#baseDir ? names => this.#noteCreatedRemnantNames(names) : undefined,
+			detached,
+		);
 		if (isPeerOwnedReceiptRetirement(detached)) return;
 		if (
 			!detached.ok &&
@@ -4097,15 +4139,17 @@ export class ManagedSessionDescendantStore {
 			return;
 		if (
 			(!detached.ok && detached.code !== "cleanup_pending") ||
-			detached.detachedPath !== path.join(this.#baseDir, quarantineName) ||
+			detached.detachedPath !== path.join(parentPath, quarantineName) ||
 			detached.retainedSuccessorPath ||
 			detached.retainedUnknownPath
 		)
 			throw new Error(`managed_replace_receipt_cleanup_pending:${detached.code ?? "unknown"}`);
-		fsyncDirectory(this.#baseDir);
+		fsyncDirectory(parentPath);
 	}
 
 	#reconcileLegacyReplacementCleanupReceipt(receiptPath: string, name: string): void {
+		const parentPath = path.dirname(receiptPath);
+		const parentIdentity = this.#replacementParentIdentity(parentPath);
 		const binding = legacyReplacementCleanupReceiptBinding(name);
 		if (!binding) throw new Error("managed_replace_cleanup_receipt_invalid");
 		let receipt: ManagedFileSnapshot;
@@ -4117,7 +4161,7 @@ export class ManagedSessionDescendantStore {
 		}
 		const parsed = parseLegacyReplacementCleanupReceipt(receipt.bytes);
 		const expectedPredecessor = path.join(
-			this.#baseDir,
+			parentPath,
 			`.gjc-exact-replace-destination-${binding.encodedDev}-${binding.encodedIno}`,
 		);
 		if (
@@ -4125,7 +4169,7 @@ export class ManagedSessionDescendantStore {
 			parsed.identity.dev !== binding.dev ||
 			parsed.identity.ino !== binding.ino ||
 			path.resolve(parsed.predecessor) !== expectedPredecessor ||
-			path.dirname(path.resolve(parsed.successor)) !== this.#baseDir
+			path.dirname(path.resolve(parsed.successor)) !== parentPath
 		)
 			throw new Error("managed_replace_cleanup_receipt_invalid");
 
@@ -4133,14 +4177,18 @@ export class ManagedSessionDescendantStore {
 			dev: parsed.identity.dev,
 			ino: parsed.identity.ino,
 			nlink: parsed.identity.nlink,
-			parentDev: this.#subtreeRoot.dev,
-			parentIno: this.#subtreeRoot.ino,
+			parentDev: parentIdentity.dev,
+			parentIno: parentIdentity.ino,
 			size: parsed.identity.size,
 			mtimeNs: parsed.identity.mtimeNs,
 			sha256: parsed.identity.sha256,
 			quarantineName: `.gjc-replace-retry-${parsed.identity.dev.toString(16)}-${parsed.identity.ino.toString(16)}`,
 		});
-		reportNativeRemnantNames(this.#baseDir, names => this.#noteCreatedRemnantNames(names), retired);
+		reportNativeRemnantNames(
+			parentPath,
+			parentPath === this.#baseDir ? names => this.#noteCreatedRemnantNames(names) : undefined,
+			retired,
+		);
 		if (!exactUnlinkCompleted(retired) && retired.code !== "not_found")
 			throw new Error(`managed_replace_cleanup_pending:${retired.code ?? "unknown"}`);
 
@@ -4149,7 +4197,7 @@ export class ManagedSessionDescendantStore {
 			currentReceipt = captureManagedFilePrefixNoFollow(receiptPath, REPLACEMENT_CLEANUP_RECEIPT_MAX_BYTES);
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-				fsyncDirectory(this.#baseDir);
+				fsyncDirectory(parentPath);
 				return;
 			}
 			throw error;
@@ -4163,20 +4211,25 @@ export class ManagedSessionDescendantStore {
 			dev: currentReceipt.identity.dev,
 			ino: currentReceipt.identity.ino,
 			nlink: currentReceipt.identity.nlink,
-			parentDev: this.#subtreeRoot.dev,
-			parentIno: this.#subtreeRoot.ino,
+			parentDev: parentIdentity.dev,
+			parentIno: parentIdentity.ino,
 			size: BigInt(currentReceipt.identity.size),
 			mtimeNs: currentReceipt.identity.mtimeNs,
 			sha256: currentReceipt.identity.sha256,
 			quarantineName: `.gjc-receipt-remove-${currentReceipt.identity.dev.toString(16)}-${currentReceipt.identity.ino.toString(16)}`,
 		});
-		reportNativeRemnantNames(this.#baseDir, names => this.#noteCreatedRemnantNames(names), removed);
+		reportNativeRemnantNames(
+			parentPath,
+			parentPath === this.#baseDir ? names => this.#noteCreatedRemnantNames(names) : undefined,
+			removed,
+		);
 		if (!exactUnlinkCompleted(removed) && removed.code !== "not_found")
 			throw new Error(`managed_replace_receipt_cleanup_pending:${removed.code ?? "unknown"}`);
-		fsyncDirectory(this.#baseDir);
+		fsyncDirectory(parentPath);
 	}
 
 	#reconcilePendingReplacementReceipt(receiptPath: string): PendingReceiptReconcileResult | undefined {
+		const parentPath = path.dirname(receiptPath);
 		const binding = replacementCleanupReceiptBinding(path.basename(receiptPath));
 		let admitted: ManagedFileIdentity | undefined;
 		let pending: ManagedFileSnapshot | undefined;
@@ -4202,9 +4255,9 @@ export class ManagedSessionDescendantStore {
 				// EOF before the first read leaves no record to parse. Old random
 				// pending names cannot authenticate a retirement in this case.
 				if (!binding) throw error;
-				const canonical = replacementReceiptPath(this.#baseDir, binding.predecessor, binding.receipt);
+				const canonical = replacementReceiptPath(parentPath, binding.predecessor, binding.receipt);
 				const named = fs.lstatSync(canonical, { bigint: true, throwIfNoEntry: false });
-				if (!this.#observedReceiptRetirement(binding, admitted, undefined, false, named)) throw error;
+				if (!this.#observedReceiptRetirement(binding, admitted, undefined, false, named, parentPath)) throw error;
 				return undefined;
 			}
 			changed = error;
@@ -4218,8 +4271,8 @@ export class ManagedSessionDescendantStore {
 				(binding.receipt.ino !== pending.identity.ino ||
 					binding.predecessor.dev !== predecessor.dev ||
 					binding.predecessor.ino !== predecessor.ino)) ||
-			path.dirname(path.resolve(parsed.staging)) !== this.#baseDir ||
-			path.dirname(path.resolve(parsed.destination)) !== this.#baseDir
+			path.dirname(path.resolve(parsed.staging)) !== parentPath ||
+			path.dirname(path.resolve(parsed.destination)) !== parentPath
 		)
 			throw changed ?? new Error("managed_replace_cleanup_receipt_invalid");
 		const reconciliation: PendingReceiptReconcileResult = {
@@ -4238,7 +4291,7 @@ export class ManagedSessionDescendantStore {
 				return reconciliation;
 			throw changed ?? new Error("managed_replace_cleanup_receipt_invalid");
 		}
-		const destination = replacementReceiptPath(this.#baseDir, predecessor, pending.identity);
+		const destination = replacementReceiptPath(parentPath, predecessor, pending.identity);
 		if (changed) {
 			// Never publish from a failed read. Account for the complete receipt
 			// at its canonical name or in its exact retirement slot.
@@ -4260,6 +4313,7 @@ export class ManagedSessionDescendantStore {
 					pending,
 					false,
 					named,
+					parentPath,
 				)
 			)
 				throw changed;
@@ -4270,7 +4324,7 @@ export class ManagedSessionDescendantStore {
 			nativeSessionStorage().renameNoReplacePath(receiptPath, destination),
 		);
 		if (outcome.ok) {
-			fsyncDirectory(this.#baseDir);
+			fsyncDirectory(parentPath);
 			return reconciliation;
 		}
 		if (
@@ -4294,7 +4348,7 @@ export class ManagedSessionDescendantStore {
 					existing.identity.sha256 !== pending.identity.sha256
 				)
 					throw new Error("managed_replace_cleanup_receipt_invalid");
-				fsyncDirectory(this.#baseDir);
+				fsyncDirectory(parentPath);
 				return reconciliation;
 			}
 			if (currentPending && !existing) throw publishFailure(outcome);
@@ -4403,12 +4457,11 @@ export class ManagedSessionDescendantStore {
 		)
 			return false;
 		if (preparedReceiptRemovalIsRetained(current.bytes)) return false;
-		removeOwnEntry(
+		return removeOwnEntry(
 			preparedPath,
 			{ dev: canonicalDeviceId(current.identity.dev), ino: canonicalFileId(current.identity.ino) },
 			"orphaned pending-work prepared receipt",
 		);
-		return true;
 	}
 
 	#removeOrphanPendingWorkMarker(
@@ -4424,8 +4477,7 @@ export class ManagedSessionDescendantStore {
 		)
 			return false;
 		if (this.#preparedPendingReceiptIsRetained(parentPath, markerPath, marker)) return false;
-		removeOwnEntry(markerPath, identity, "orphaned pending-work marker");
-		return true;
+		return removeOwnEntry(markerPath, identity, "orphaned pending-work marker");
 	}
 
 	#isRetainedReservedPendingWorkMarker(
@@ -4639,7 +4691,7 @@ export class ManagedSessionDescendantStore {
 		}
 	}
 
-	#loadPendingWorkMarkers(): {
+	#loadPendingWorkMarkers(parentPath: string = this.#baseDir): {
 		readonly entries: LoadedPendingWorkMarker[];
 		readonly keyDir: string | undefined;
 	} {
@@ -4649,7 +4701,7 @@ export class ManagedSessionDescendantStore {
 		const rootStat = lstatMaybeSync(markerRoot);
 		if (!rootStat) return { entries: [], keyDir: undefined };
 		if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw pendingWorkInvalid();
-		const keyDir = pendingWorkKeyDir(markerAuthority, this.#baseDir);
+		const keyDir = pendingWorkKeyDir(markerAuthority, parentPath);
 		const keyStat = lstatMaybeSync(keyDir);
 		if (!keyStat) return { entries: [], keyDir };
 		if (!keyStat.isDirectory() || keyStat.isSymbolicLink()) throw pendingWorkInvalid();
@@ -4691,16 +4743,16 @@ export class ManagedSessionDescendantStore {
 				const snapshot = capturePendingWorkMarkerStrict(markerPath);
 				if (!snapshot) continue;
 				const marker = parsePendingWorkMarker(snapshot.bytes);
-				const pendingExists = marker.pendingName ? pendingWorkPathExists(this.#baseDir, marker.pendingName) : false;
-				const cleanupExists = marker.cleanupName ? pendingWorkPathExists(this.#baseDir, marker.cleanupName) : false;
+				const pendingExists = marker.pendingName ? pendingWorkPathExists(parentPath, marker.pendingName) : false;
+				const cleanupExists = marker.cleanupName ? pendingWorkPathExists(parentPath, marker.cleanupName) : false;
 				if (!pendingExists && !cleanupExists) {
-					if (this.#isRetainedReservedPendingWorkMarker(this.#baseDir, markerPath, marker, snapshot)) {
+					if (this.#isRetainedReservedPendingWorkMarker(parentPath, markerPath, marker, snapshot)) {
 						occupied++;
 						if (occupied > REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT)
 							throw new Error("managed_replace_cleanup_receipt_limit_exceeded");
 						continue;
 					}
-					if (!this.#removeOrphanPendingWorkMarker(this.#baseDir, markerPath, snapshot.identity, marker)) {
+					if (!this.#removeOrphanPendingWorkMarker(parentPath, markerPath, snapshot.identity, marker)) {
 						occupied++;
 						if (occupied > REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT)
 							throw new Error("managed_replace_cleanup_receipt_limit_exceeded");
@@ -4710,7 +4762,7 @@ export class ManagedSessionDescendantStore {
 				occupied++;
 				if (occupied > REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT)
 					throw new Error("managed_replace_cleanup_receipt_limit_exceeded");
-				entries.push({ markerPath, keyDir, marker, identity: snapshot.identity });
+				entries.push({ markerPath, keyDir, parentPath, marker, identity: snapshot.identity });
 			}
 		} finally {
 			directory.closeSync();
@@ -4734,12 +4786,11 @@ export class ManagedSessionDescendantStore {
 
 	#processLoadedPendingWorkMarker(entry: LoadedPendingWorkMarker): void {
 		const marker = entry.marker;
-		const pendingPath = marker.pendingName ? path.join(this.#baseDir, marker.pendingName) : undefined;
-		const cleanupPath = marker.cleanupName ? path.join(this.#baseDir, marker.cleanupName) : undefined;
-		const pendingExists = () =>
-			marker.pendingName ? pendingWorkPathExists(this.#baseDir, marker.pendingName) : false;
-		const cleanupExists = () =>
-			marker.cleanupName ? pendingWorkPathExists(this.#baseDir, marker.cleanupName) : false;
+		const parentPath = entry.parentPath;
+		const pendingPath = marker.pendingName ? path.join(parentPath, marker.pendingName) : undefined;
+		const cleanupPath = marker.cleanupName ? path.join(parentPath, marker.cleanupName) : undefined;
+		const pendingExists = () => (marker.pendingName ? pendingWorkPathExists(parentPath, marker.pendingName) : false);
+		const cleanupExists = () => (marker.cleanupName ? pendingWorkPathExists(parentPath, marker.cleanupName) : false);
 		const detachCleanup = () => {
 			if (!cleanupPath) return;
 			try {
@@ -4763,13 +4814,17 @@ export class ManagedSessionDescendantStore {
 			return;
 		}
 		if (!pendingExists() && !cleanupExists()) {
-			if (!this.#removePreparedPendingReceipt(this.#baseDir, entry.markerPath, marker)) return;
+			if (!this.#removePreparedPendingReceipt(parentPath, entry.markerPath, marker)) return;
 			unregisterPendingWorkMarker(entry.markerPath, entry.keyDir, entry.identity);
 		}
 	}
 
-	#registerExistingCleanupReceiptMarker(name: string, bestEffort: boolean): boolean {
-		const receiptPath = path.join(this.#baseDir, name);
+	#registerExistingCleanupReceiptMarker(
+		name: string,
+		bestEffort: boolean,
+		parentPath: string = this.#baseDir,
+	): boolean {
+		const receiptPath = path.join(parentPath, name);
 		try {
 			const named = lstatBigIntMaybeSync(receiptPath);
 			if (!named) return false;
@@ -4778,7 +4833,7 @@ export class ManagedSessionDescendantStore {
 			if (!markerAuthority) return false;
 			registerPendingWorkMarker({
 				root: markerAuthority,
-				parent: this.#baseDir,
+				parent: parentPath,
 				policy: this.#policy,
 				cleanupName: name,
 				receiptIdentity: { dev: canonicalDeviceId(named.dev), ino: canonicalFileId(named.ino) },
@@ -4793,18 +4848,22 @@ export class ManagedSessionDescendantStore {
 		}
 	}
 
-	#reconcileRootReplacementReceipt(name: string, markerAuthority?: ManagedDirectoryRoot): void {
+	#reconcileRootReplacementReceipt(
+		name: string,
+		markerAuthority?: ManagedDirectoryRoot,
+		parentPath: string = this.#baseDir,
+	): void {
 		if (name.startsWith(".gjc-replace-receipt-pending-")) {
-			const result = this.#reconcilePendingReplacementReceipt(path.join(this.#baseDir, name));
+			const result = this.#reconcilePendingReplacementReceipt(path.join(parentPath, name));
 			if (!result || !markerAuthority) return;
-			const pendingExists = pendingWorkPathExists(this.#baseDir, name);
+			const pendingExists = pendingWorkPathExists(parentPath, name);
 			const cleanupName = path.basename(
-				replacementReceiptPath(this.#baseDir, result.predecessor, result.receiptIdentity),
+				replacementReceiptPath(parentPath, result.predecessor, result.receiptIdentity),
 			);
-			if (!pendingExists && !pendingWorkPathExists(this.#baseDir, cleanupName)) return;
+			if (!pendingExists && !pendingWorkPathExists(parentPath, cleanupName)) return;
 			registerPendingWorkMarker({
 				root: markerAuthority,
-				parent: this.#baseDir,
+				parent: parentPath,
 				policy: this.#policy,
 				pendingName: name,
 				cleanupName,
@@ -4814,31 +4873,31 @@ export class ManagedSessionDescendantStore {
 		}
 		if (replacementCleanupReceiptBinding(name)) {
 			try {
-				this.#detachReplacementCleanupReceipt(path.join(this.#baseDir, name));
+				this.#detachReplacementCleanupReceipt(path.join(parentPath, name));
 			} catch (error) {
 				if (error instanceof RefusedReplacementCleanupPendingError) {
-					if (markerAuthority) this.#registerExistingCleanupReceiptMarker(name, true);
+					if (markerAuthority) this.#registerExistingCleanupReceiptMarker(name, true, parentPath);
 					throw error;
 				}
 				if (!isRetryableReplacementReceiptCleanupError(error)) throw error;
 			}
-			if (markerAuthority) this.#registerExistingCleanupReceiptMarker(name, false);
+			if (markerAuthority) this.#registerExistingCleanupReceiptMarker(name, false, parentPath);
 			return;
 		}
 		if (legacyReplacementCleanupReceiptBinding(name)) {
-			this.#reconcileLegacyReplacementCleanupReceipt(path.join(this.#baseDir, name), name);
+			this.#reconcileLegacyReplacementCleanupReceipt(path.join(parentPath, name), name);
 			return;
 		}
 		throw new Error("managed_replace_cleanup_receipt_invalid");
 	}
 
-	#coldMigrateReplacementCleanupReceipts(): void {
-		const markerAuthority = this.#pendingWorkRoot;
+	#coldMigrateReplacementCleanupReceipts(parentPath: string = this.#baseDir): void {
+		const markerAuthority = this.#pendingWorkRootFor(parentPath);
 		const receiptNames: string[] = [];
 		const reapCandidates: string[] = [];
 		const pendingSlotNames: string[] = [];
 		let examined = 0;
-		const directory = fs.opendirSync(this.#baseDir);
+		const directory = fs.opendirSync(parentPath);
 		try {
 			// The limit bounds receipt reconciliation work, so it counts receipts —
 			// not every dirent in the directory. Counting all entries conflated
@@ -4869,13 +4928,27 @@ export class ManagedSessionDescendantStore {
 		// could never reclaim the inert remnants blocking eviction. Reaping is
 		// asynchronous and never fails the triggering mutation.
 		if (reapCandidates.length > 0) {
-			this.#noteColdRemnantNames(reapCandidates, pendingSlotNames);
-			this.#scheduleRemnantReap([...reapCandidates, ...pendingSlotNames]);
+			const names = [...reapCandidates, ...pendingSlotNames];
+			if (parentPath === this.#baseDir) {
+				this.#noteColdRemnantNames(reapCandidates, pendingSlotNames);
+				this.#scheduleRemnantReap(names);
+			} else {
+				const parentIdentity = this.#replacementParentIdentity(parentPath);
+				void reapScrubbedProtocolRemnants(
+					parentPath,
+					SCRUBBED_REMNANT_MIN_AGE_MS,
+					parentIdentity,
+					undefined,
+					names,
+				).catch((error: unknown) => {
+					logger.warn("Managed nested session remnant reaping failed", { parentPath, error: String(error) });
+				});
+			}
 		}
 		if (examined > REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT)
 			throw new Error("managed_replace_cleanup_receipt_limit_exceeded");
 		if (!markerAuthority) {
-			for (const name of receiptNames) this.#reconcileRootReplacementReceipt(name);
+			for (const name of receiptNames) this.#reconcileRootReplacementReceipt(name, undefined, parentPath);
 			return;
 		}
 		try {
@@ -4883,7 +4956,7 @@ export class ManagedSessionDescendantStore {
 		} catch {
 			// The orphan sweep is a best-effort hygiene pass and never blocks reconciliation.
 		}
-		const snapshot = this.#loadPendingWorkMarkers();
+		const snapshot = this.#loadPendingWorkMarkers(parentPath);
 		const covered = new Set<string>();
 		for (const entry of snapshot.entries) {
 			if (entry.marker.pendingName) covered.add(entry.marker.pendingName);
@@ -4891,12 +4964,12 @@ export class ManagedSessionDescendantStore {
 		}
 		for (const name of receiptNames) {
 			if (covered.has(name)) continue;
-			this.#reconcileRootReplacementReceipt(name, markerAuthority);
+			this.#reconcileRootReplacementReceipt(name, markerAuthority, parentPath);
 		}
-		this.#replacementCleanupReconciled = true;
+		this.#replacementCleanupReconciled.add(parentPath);
 		for (const entry of snapshot.entries) this.#processLoadedPendingWorkMarker(entry);
 		const processedMarkers = new Set(snapshot.entries.map(entry => entry.markerPath));
-		const refreshed = this.#loadPendingWorkMarkers();
+		const refreshed = this.#loadPendingWorkMarkers(parentPath);
 		for (const entry of refreshed.entries) {
 			if (!processedMarkers.has(entry.markerPath)) this.#processLoadedPendingWorkMarker(entry);
 		}
@@ -4904,21 +4977,33 @@ export class ManagedSessionDescendantStore {
 		if (snapshot.keyDir) this.#removeEmptyPendingWorkKeyDir(snapshot.keyDir);
 	}
 
-	#reconcileReplacementCleanupReceipts(): void {
+	#reconcileReplacementCleanupReceipts(parentPath: string = this.#baseDir): void {
 		if (this.#reconcilingReplacementCleanup) return;
 		this.#reconcilingReplacementCleanup = true;
 		try {
+			const markerAuthority = this.#pendingWorkRootFor(parentPath);
 			if (!this.#pendingWorkRoot) {
 				// Markerless root==base stores (including picker-style stores where markers
 				// cannot live safely) retain their existing per-mutation cold reconciliation.
-				this.#coldMigrateReplacementCleanupReceipts();
+				this.#coldMigrateReplacementCleanupReceipts(this.#baseDir);
+				if (parentPath !== this.#baseDir) this.#coldMigrateReplacementCleanupReceipts(parentPath);
 				return;
 			}
-			if (!this.#replacementCleanupReconciled) {
-				this.#coldMigrateReplacementCleanupReceipts();
+			if (!this.#replacementCleanupReconciled.has(this.#baseDir)) {
+				this.#coldMigrateReplacementCleanupReceipts(this.#baseDir);
+				if (parentPath === this.#baseDir) return;
+			}
+			if (!markerAuthority) {
+				// A nested parent whose marker representation would exceed the bounds uses
+				// markerless reconciliation on each mutation just like a markerless store.
+				if (parentPath !== this.#baseDir) this.#coldMigrateReplacementCleanupReceipts(parentPath);
 				return;
 			}
-			const snapshot = this.#loadPendingWorkMarkers();
+			if (!this.#replacementCleanupReconciled.has(parentPath)) {
+				this.#coldMigrateReplacementCleanupReceipts(parentPath);
+				return;
+			}
+			const snapshot = this.#loadPendingWorkMarkers(parentPath);
 			const coldPassAfterDeadPublisherRecovery = this.#deadPublisherColdPassRetry;
 			const deadPublisherKeys: string[] = [];
 			for (const entry of snapshot.entries) {
@@ -4929,7 +5014,7 @@ export class ManagedSessionDescendantStore {
 			if (snapshot.keyDir) this.#removeEmptyPendingWorkKeyDir(snapshot.keyDir);
 			if (coldPassAfterDeadPublisherRecovery || deadPublisherKeys.length > 0) {
 				this.#deadPublisherColdPassRetry = true;
-				this.#coldMigrateReplacementCleanupReceipts();
+				this.#coldMigrateReplacementCleanupReceipts(parentPath);
 				this.#deadPublisherColdPassRetry = false;
 				for (const key of deadPublisherKeys) this.#rememberDeadPublisherColdPassKey(key);
 			}
@@ -4942,10 +5027,38 @@ export class ManagedSessionDescendantStore {
 		if (this.#access === "read-only") throw new Error("managed_store_read_only");
 	}
 
-	#beforeMutation(): void {
+	#replacementParentIdentity(parentPath: string): ReaperParentIdentity {
+		if (parentPath === this.#baseDir) return { dev: this.#subtreeRoot.dev, ino: this.#subtreeRoot.ino };
+		const named = lstatBigIntMaybeSync(parentPath);
+		if (!named?.isDirectory() || named.isSymbolicLink()) throw new Error("managed_replace_cleanup_receipt_invalid");
+		return {
+			dev: canonicalDeviceId(named.dev, managedStoragePlatform()),
+			ino: canonicalFileId(named.ino),
+		};
+	}
+
+	#pendingWorkRootFor(parentPath: string): ManagedDirectoryRoot | undefined {
+		const markerAuthority = this.#pendingWorkRoot;
+		if (!markerAuthority) return undefined;
+		try {
+			return pendingWorkMarkerParentRepresentable(markerAuthority, parentPath) ? markerAuthority : undefined;
+		} catch {
+			return undefined;
+		}
+	}
+
+	#beforeMutation(relativePath?: string): void {
 		this.#assertWritable();
 		this.#assertBound();
-		this.#reconcileReplacementCleanupReceipts();
+		const targetPath = relativePath === undefined ? undefined : this.#resolve(relativePath);
+		const parentPath =
+			targetPath === undefined || targetPath === this.#baseDir ? this.#baseDir : path.dirname(targetPath);
+		const parentStat = parentPath === this.#baseDir ? undefined : lstatMaybeSync(parentPath);
+		const reconciliationParent =
+			parentPath === this.#baseDir || (parentStat?.isDirectory() && !parentStat.isSymbolicLink())
+				? parentPath
+				: this.#baseDir;
+		this.#reconcileReplacementCleanupReceipts(reconciliationParent);
 		this.#assertBound();
 	}
 
@@ -4979,11 +5092,12 @@ export class ManagedSessionDescendantStore {
 	#findExplainingPendingWorkMarker(
 		targetResolved: string,
 	): { readonly entry: LoadedPendingWorkMarker; readonly keyDir: string | undefined } | undefined {
-		if (!this.#pendingWorkRoot) return undefined;
-		const snapshot = this.#loadPendingWorkMarkers();
+		const parentPath = path.dirname(targetResolved);
+		if (!this.#pendingWorkRootFor(parentPath)) return undefined;
+		const snapshot = this.#loadPendingWorkMarkers(parentPath);
 		for (const entry of snapshot.entries) {
 			if (!entry.marker.cleanupName) continue;
-			const receiptPath = path.join(this.#baseDir, entry.marker.cleanupName);
+			const receiptPath = path.join(parentPath, entry.marker.cleanupName);
 			let receipt: ManagedFileSnapshot;
 			try {
 				receipt = captureManagedFileNoFollowBounded(receiptPath, REPLACEMENT_CLEANUP_RECEIPT_MAX_BYTES);
@@ -4996,7 +5110,7 @@ export class ManagedSessionDescendantStore {
 			if (!parsed || !successor || path.resolve(parsed.destination) !== targetResolved) continue;
 			const staging = path.resolve(parsed.staging);
 			if (
-				path.dirname(staging) !== this.#baseDir ||
+				path.dirname(staging) !== parentPath ||
 				replacementStagingDestination(path.basename(staging)) !== path.basename(targetResolved)
 			)
 				continue;
@@ -5018,11 +5132,11 @@ export class ManagedSessionDescendantStore {
 		return undefined;
 	}
 
-	#forceColdReconcileReplacementCleanupReceipts(): boolean {
+	#forceColdReconcileReplacementCleanupReceipts(parentPath: string = this.#baseDir): boolean {
 		if (this.#reconcilingReplacementCleanup) return false;
 		this.#reconcilingReplacementCleanup = true;
 		try {
-			this.#coldMigrateReplacementCleanupReceipts();
+			this.#coldMigrateReplacementCleanupReceipts(parentPath);
 			return true;
 		} finally {
 			this.#reconcilingReplacementCleanup = false;
@@ -5045,7 +5159,7 @@ export class ManagedSessionDescendantStore {
 			if (!name) continue;
 			try {
 				const receipt = captureManagedFilePrefixNoFollow(
-					path.join(this.#baseDir, name),
+					path.join(entry.parentPath, name),
 					REPLACEMENT_CLEANUP_RECEIPT_MAX_BYTES,
 				);
 				if (replacementReceiptPublisherIsVerifiedDead(receipt.bytes)) {
@@ -5069,10 +5183,11 @@ export class ManagedSessionDescendantStore {
 		if (!named?.isFile() || named.isSymbolicLink() || named.nlink <= 1n) return false;
 		const key = this.#hardLinkAttemptKey(named);
 		this.#assertBound();
+		const parentPath = path.dirname(resolved);
 		const explaining = this.#findExplainingPendingWorkMarker(resolved);
 		if (!explaining) {
 			if (this.#unindexedHardLinkAttempts.get(resolved) === key) return false;
-			this.#forceColdReconcileReplacementCleanupReceipts();
+			this.#forceColdReconcileReplacementCleanupReceipts(parentPath);
 			const after = lstatBigIntMaybeSync(resolved);
 			if (after?.isFile() && after.nlink > 1n) {
 				if (this.#unindexedHardLinkAttempts.size >= UNINDEXED_HARD_LINK_ATTEMPT_LIMIT) {
@@ -5091,7 +5206,7 @@ export class ManagedSessionDescendantStore {
 		if (explaining.keyDir) this.#removeEmptyPendingWorkKeyDir(explaining.keyDir);
 		if (deadPublisherKey !== undefined) {
 			this.#deadPublisherColdPassRetry = true;
-			if (this.#forceColdReconcileReplacementCleanupReceipts()) {
+			if (this.#forceColdReconcileReplacementCleanupReceipts(explaining.entry.parentPath)) {
 				this.#deadPublisherColdPassRetry = false;
 				this.#rememberDeadPublisherColdPassKey(deadPublisherKey);
 			}
@@ -5200,7 +5315,7 @@ export class ManagedSessionDescendantStore {
 	}
 
 	ensureDirectory(relativePath = ""): ManagedDirectoryRoot {
-		this.#beforeMutation();
+		this.#beforeMutation(relativePath);
 		this.#assertBound();
 		if (this.#authority) {
 			const relative = this.#relative(this.#resolve(relativePath));
@@ -5228,7 +5343,7 @@ export class ManagedSessionDescendantStore {
 		bytes: Uint8Array,
 		onPublished?: (identity: ManagedFileSnapshot["identity"]) => void,
 	): Promise<void> {
-		this.#beforeMutation();
+		this.#beforeMutation(relativePath);
 		const resolved = this.#resolve(relativePath);
 		if (this.#authority) {
 			this.#assertBound();
@@ -5258,7 +5373,7 @@ export class ManagedSessionDescendantStore {
 		modeOrOnPublished?: "artifact-id-control" | ((identity: ManagedFileSnapshot["identity"]) => void),
 		onPublicationAttempt?: () => void,
 	): void {
-		this.#beforeMutation();
+		this.#beforeMutation(relativePath);
 		const resolved = this.#resolve(relativePath);
 		const onPublished = typeof modeOrOnPublished === "function" ? modeOrOnPublished : undefined;
 		const mode: "artifact-id-control" | "capture" | undefined =
@@ -5290,7 +5405,7 @@ export class ManagedSessionDescendantStore {
 		destinationRelativePath: string,
 		expected: { bytes: number; sha256: string },
 	): void {
-		this.#beforeMutation();
+		this.#beforeMutation(destinationRelativePath);
 		this.#assertBound();
 		const source = this.#resolve(sourceRelativePath);
 		const destination = this.#resolve(destinationRelativePath);
@@ -5354,7 +5469,7 @@ export class ManagedSessionDescendantStore {
 	}
 
 	async #replaceImpl(relativePath: string, bytes: Uint8Array, assertOwner?: () => void): Promise<void> {
-		this.#beforeMutation();
+		this.#beforeMutation(relativePath);
 		this.#assertBound();
 		const resolved = this.#resolve(relativePath);
 		if (!this.#authority) {
@@ -5407,7 +5522,7 @@ export class ManagedSessionDescendantStore {
 		expected: ManagedFileIdentity,
 		mode?: "staged",
 	): ManagedFileIdentity {
-		this.#beforeMutation();
+		this.#beforeMutation(relativePath);
 		this.#assertBound();
 		const resolved = this.#resolve(relativePath);
 		if (!this.#authority) {
@@ -5516,7 +5631,7 @@ export class ManagedSessionDescendantStore {
 			// neither its staging nor displaced evidence lives in this directory.
 			this.assertArtifactCounterSupported();
 		} else {
-			this.#beforeMutation();
+			this.#beforeMutation(relativePath);
 		}
 		this.#assertBound();
 		const resolved = this.#resolve(relativePath);
@@ -5568,7 +5683,7 @@ export class ManagedSessionDescendantStore {
 	}
 
 	#replaceSyncImpl(relativePath: string, bytes: Uint8Array): void {
-		this.#beforeMutation();
+		this.#beforeMutation(relativePath);
 		this.#assertBound();
 		const resolved = this.#resolve(relativePath);
 		if (!this.#authority) {
@@ -5642,7 +5757,7 @@ export class ManagedSessionDescendantStore {
 		expected: ManagedBoundedAppendExpectation,
 		mode?: "staged",
 	): ManagedAppendReceipt {
-		this.#beforeMutation();
+		this.#beforeMutation(relativePath);
 		this.#assertBound();
 		let appendExpectation = expected;
 		if (!this.#authority) {
@@ -5753,7 +5868,7 @@ export class ManagedSessionDescendantStore {
 	}
 
 	#appendSyncImpl(relativePath: string, bytes: Uint8Array): ManagedAppendReceipt {
-		this.#beforeMutation();
+		this.#beforeMutation(relativePath);
 		this.#assertBound();
 		const resolved = this.#resolve(relativePath);
 		if (this.#authority) {
@@ -6697,7 +6812,7 @@ export class ManagedSessionDescendantStore {
 
 	/** Remove an exact captured file without reopening its pathname as authority. */
 	removeExpected(relativePath: string, expected: ManagedFileSnapshot, kind?: "staged-transcript"): void {
-		this.#beforeMutation();
+		this.#beforeMutation(relativePath);
 		this.#assertBound();
 		if (!this.#authority) {
 			removePublishedFileExpected(
@@ -6724,7 +6839,7 @@ export class ManagedSessionDescendantStore {
 
 	/** Remove one exact file without allocating its contents. */
 	removeIfExistsDescriptor(relativePath: string): boolean {
-		this.#beforeMutation();
+		this.#beforeMutation(relativePath);
 		this.#assertBound();
 		const resolved = this.#resolve(relativePath);
 		let named: fs.BigIntStats;
@@ -6752,7 +6867,7 @@ export class ManagedSessionDescendantStore {
 	}
 
 	async #consumeImpl(relativePath: string): Promise<Uint8Array | null> {
-		this.#beforeMutation();
+		this.#beforeMutation(relativePath);
 		this.#assertBound();
 		const resolved = this.#resolve(relativePath);
 		if (this.#authority) {
@@ -6791,7 +6906,7 @@ export class ManagedSessionDescendantStore {
 
 	/** Remove one managed descendant through retained authority when it exists. */
 	async remove(relativePath: string): Promise<void> {
-		this.#beforeMutation();
+		this.#beforeMutation(relativePath);
 		await this.consume(relativePath);
 	}
 
@@ -6829,7 +6944,7 @@ export class ManagedSessionDescendantStore {
 		destinationRelativePath: string,
 		snapshot: NativeDirectoryTreeSnapshot,
 	): Promise<void> {
-		this.#beforeMutation();
+		this.#beforeMutation(destinationRelativePath);
 		const actual = this.captureTree(sourceRelativePath);
 		if (JSON.stringify(actual) !== JSON.stringify(snapshot)) throw new Error("artifact_source_changed");
 		this.ensureDirectory(destinationRelativePath);
@@ -6877,7 +6992,7 @@ export class ManagedSessionDescendantStore {
 		destinationRelativePath: string,
 		expected: NativeDirectoryTreeSnapshot,
 	): Promise<NativeDirectoryTreeSnapshot> {
-		this.#beforeMutation();
+		this.#beforeMutation(destinationRelativePath);
 		this.#assertBound();
 		const source = this.#resolve(sourceRelativePath);
 		const destination = this.#resolve(destinationRelativePath);
@@ -6900,7 +7015,7 @@ export class ManagedSessionDescendantStore {
 		destinationRelativePath: string,
 		expected: NativeDirectoryTreeSnapshot,
 	): NativeDirectoryTreeSnapshot {
-		this.#beforeMutation();
+		this.#beforeMutation(destinationRelativePath);
 		this.#assertBound();
 		const moved = this.#authority
 			? this.#authority.renameManagedTreeNoReplace(
@@ -7020,7 +7135,7 @@ export class ManagedSessionDescendantStore {
 	}
 
 	removeTreeExpected(relativePath: string, expected: NativeDirectoryTreeSnapshot): void {
-		this.#beforeMutation();
+		this.#beforeMutation(relativePath);
 		this.#assertBound();
 		const targetPath = this.#resolve(relativePath);
 		let outcome: ManagedTreeRemovalOutcome;
@@ -7046,7 +7161,7 @@ export class ManagedSessionDescendantStore {
 		expected: NativeDirectoryTreeSnapshot,
 		parentIdentity: { dev: bigint; ino: bigint },
 	): NativeExactUnlinkResult {
-		this.#beforeMutation();
+		this.#beforeMutation(relativePath);
 		this.#assertBound();
 		const resolved = this.#resolve(relativePath);
 		const parentPath = path.dirname(resolved);
@@ -7977,6 +8092,7 @@ function replaceManagedFileGeneratedSync(
 		| {
 				readonly keyDir: string;
 				readonly markerPath: string;
+				readonly markerIdentity: PendingWorkReceiptIdentity;
 				readonly pendingPath: string;
 				readonly cleanupPath: string;
 		  }
@@ -8055,6 +8171,7 @@ function replaceManagedFileGeneratedSync(
 							pendingWorkMarker = {
 								keyDir: marker.keyDir,
 								markerPath: marker.markerPath,
+								markerIdentity: marker.markerIdentity,
 								pendingPath: stagedReceipt.destination,
 								cleanupPath: stagedCleanupPath,
 							};
@@ -8291,7 +8408,11 @@ function replaceManagedFileGeneratedSync(
 				const pendingStillExists = lstatMaybeSync(pendingWorkMarker.pendingPath) !== undefined;
 				const cleanupStillExists = lstatMaybeSync(pendingWorkMarker.cleanupPath) !== undefined;
 				if (!pendingStillExists && !cleanupStillExists) {
-					unregisterPendingWorkMarker(pendingWorkMarker.markerPath, pendingWorkMarker.keyDir);
+					unregisterPendingWorkMarker(
+						pendingWorkMarker.markerPath,
+						pendingWorkMarker.keyDir,
+						pendingWorkMarker.markerIdentity,
+					);
 					ManagedSessionStorageTestHooks.afterReplaceStep?.("pending-work-retired", destination);
 				}
 			} catch (error) {
