@@ -30,7 +30,12 @@
 import * as fs from "node:fs";
 import { isUnderTerminalMultiplexer } from "@gajae-code/tui";
 import { logger } from "@gajae-code/utils";
-import { createHerdrLifecycleListener, type HerdrAgentState, type HerdrSessionEvent } from "./herdr-pane";
+import {
+	createHerdrLifecycleListener,
+	type HerdrAgentState,
+	type HerdrBackgroundSource,
+	type HerdrSessionEvent,
+} from "./herdr-pane";
 
 const HC_TERMINAL_ID_ENV = "HC_TERMINAL_ID";
 const OSC7501_OPT_OUT_ENV = "GJC_OSC7501";
@@ -98,6 +103,8 @@ export interface HerdrCoreStatusOptions {
 	writeSync?: (data: string) => void;
 	/** End-of-turn state. Defaults to `idle` for herdr-core; Tern reports `done`. */
 	completionState?: HerdrCoreCompletionState;
+	/** Background work still running after a turn ends; while any runs, a finished turn reports `working`. */
+	background?: HerdrBackgroundSource;
 }
 
 export interface HerdrCoreStatusReporter {
@@ -167,15 +174,22 @@ export function createHerdrCoreStatusReporter(
 		}
 	};
 
+	/** The turn's own state; a resting turn shows `working` while background work runs. */
+	let turnState: HerdrCoreStatus = "idle";
+	const report = (state: HerdrCoreStatus): void => {
+		if (released) return;
+		turnState = state;
+		const resting = state === "idle" || state === "done";
+		send(resting && (options.background?.running() ?? 0) > 0 ? "working" : state);
+	};
+
 	let unsubscribe: (() => void) | null = subscribe(
-		createHerdrLifecycleListener(state => {
-			if (released) return;
-			// The shared lifecycle mapping ends a turn at `idle`; a terminal that
-			// distinguishes `done` from resting-at-prompt substitutes it here.
-			send(state === "idle" ? (options.completionState ?? "idle") : state);
-		}),
+		// The shared lifecycle mapping ends a turn at `idle`; a terminal that
+		// distinguishes `done` from resting-at-prompt substitutes it here.
+		createHerdrLifecycleListener(state => report(state === "idle" ? (options.completionState ?? "idle") : state)),
 	);
-	send("idle");
+	let unwatchBackground: (() => void) | null = options.background?.onChange(() => report(turnState)) ?? null;
+	report("idle");
 
 	return {
 		get state() {
@@ -186,6 +200,8 @@ export function createHerdrCoreStatusReporter(
 			released = true;
 			unsubscribe?.();
 			unsubscribe = null;
+			unwatchBackground?.();
+			unwatchBackground = null;
 			send("clear", writeSync);
 		},
 	};

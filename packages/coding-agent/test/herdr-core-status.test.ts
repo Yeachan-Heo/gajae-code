@@ -142,6 +142,51 @@ describe("createHerdrCoreStatusReporter", () => {
 		expect(syncWrites).toEqual(reports("clear"));
 	});
 
+	for (const completionState of ["idle", "done"] as const) {
+		it(`stays working until background jobs end, then reports ${completionState}`, () => {
+			const source = eventSource();
+			const writes: string[] = [];
+			let running = 0;
+			let notify: (() => void) | null = null;
+			const setRunning = (count: number) => {
+				running = count;
+				notify?.();
+			};
+			const reporter = createHerdrCoreStatusReporter(source.subscribe, {
+				completionState,
+				write: data => writes.push(data),
+				writeSync: data => writes.push(data),
+				background: {
+					running: () => running,
+					onChange: cb => {
+						notify = cb;
+						return () => {
+							notify = null;
+						};
+					},
+				},
+			});
+
+			source.emit({ type: "agent_start" });
+			setRunning(2);
+			source.emit({ type: "agent_end" });
+			setRunning(1);
+			expect(writes).toEqual(reports("idle", "working"));
+			setRunning(0);
+			expect(writes).toEqual(reports("idle", "working", completionState));
+
+			// An open ask outranks background work.
+			source.emit({ type: "agent_start" });
+			source.emit({ type: "tool_execution_start", toolName: "ask" });
+			setRunning(1);
+			expect(reporter.state).toBe("blocked");
+
+			reporter.release();
+			expect(notify).toBeNull();
+			expect(reporter.state).toBe("clear");
+		});
+	}
+
 	it("keeps tracking state when the terminal write fails", () => {
 		const source = eventSource();
 		const reporter = createHerdrCoreStatusReporter(source.subscribe, {
