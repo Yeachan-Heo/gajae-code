@@ -5059,6 +5059,152 @@ const GIT_MUTATING_SUBCOMMANDS = new Set([
 	"switch",
 	"am",
 ]);
+
+interface ParsedGitInvocation {
+	words: string[];
+	subcommand: string | undefined;
+	index: number;
+	worktreeOverrideUnknown: boolean;
+	effectiveCwd: string;
+}
+
+function parseGitInvocation(matchArgs: string, cwd: string): ParsedGitInvocation {
+	const words = shellWords(matchArgs).map(cleanShellWord).filter(Boolean);
+	let index = 0;
+	let subcommand: string | undefined;
+	let worktreeOverrideUnknown = false;
+	let effectiveCwd = cwd;
+	while (index < words.length) {
+		const word = words[index]!;
+		if (/^\w+=/.test(word)) {
+			index++;
+			continue;
+		}
+		if (word === "-C" || (word.startsWith("-C") && word.length > 2)) {
+			const target = word === "-C" ? words[index + 1] : word.slice(2);
+			if (!target || hasUnresolvedShellExpansion(target)) {
+				worktreeOverrideUnknown = true;
+			} else {
+				const resolved = resolveRawPath(effectiveCwd, target);
+				if (resolved.unknown || !resolved.absolutePath) worktreeOverrideUnknown = true;
+				else effectiveCwd = resolved.absolutePath;
+			}
+			index += word === "-C" ? 2 : 1;
+			continue;
+		}
+		if (
+			word === "-c" ||
+			word === "--git-dir" ||
+			word === "--work-tree" ||
+			word === "--namespace" ||
+			word === "--config-env"
+		) {
+			if (GIT_WORKTREE_OVERRIDE_OPTIONS.has(word)) {
+				worktreeOverrideUnknown = true;
+			}
+			index += 2;
+			continue;
+		}
+		if (word.startsWith("-")) {
+			index++;
+			continue;
+		}
+		subcommand = word.toLowerCase();
+		index++;
+		break;
+	}
+	return { words, subcommand, index, worktreeOverrideUnknown, effectiveCwd };
+}
+
+/**
+ * Git mutations other than `apply` are statically determined apart from the
+ * patch source `apply` needs to read. Extract them synchronously so both the
+ * direct command slot and nested/nested-xargs commands share one scanner.
+ */
+function extractGitNonApplyMutationTargets(dequoted: string, cwd: string, targets: ExtractedTargets): void {
+	for (const match of dequoted.matchAll(BASH_GIT_COMMAND_RE)) {
+		const parsed = parseGitInvocation(match[1] ?? "", cwd);
+		if (parsed.subcommand === "apply") continue;
+		const { words, subcommand, worktreeOverrideUnknown } = parsed;
+		const index = parsed.index;
+		if (subcommand === "stash") {
+			const action = words.slice(index).find(word => !word.startsWith("-"));
+			if (action === "list" || action === "show") continue;
+		}
+		if (subcommand !== "clean" && !GIT_MUTATING_SUBCOMMANDS.has(subcommand ?? "")) continue;
+		let dryRun = false;
+		let endOfOptions = false;
+		let expectsExclude = false;
+		const pathspecs: string[] = [];
+		for (const word of words.slice(index)) {
+			if (expectsExclude) {
+				expectsExclude = false;
+				continue;
+			}
+			if (!endOfOptions) {
+				if (word === "--") {
+					endOfOptions = true;
+					continue;
+				}
+				if (word === "-n" || word === "--dry-run") {
+					dryRun = true;
+					continue;
+				}
+				if (word === "--no-dry-run") {
+					dryRun = false;
+					continue;
+				}
+				if (word === "-e" || word === "--exclude") {
+					expectsExclude = true;
+					continue;
+				}
+				if (word.startsWith("--exclude=")) continue;
+				if (word.startsWith("--")) continue;
+				if (word.startsWith("-") && word.length > 1) {
+					if (word.slice(1).includes("n")) dryRun = true;
+					if (word === "-e" || (word.startsWith("-e") && word.length > 2)) continue;
+					continue;
+				}
+			}
+			pathspecs.push(word);
+		}
+		if (subcommand === "clean" && dryRun) continue;
+		targets.explicitMutation = true;
+		// A worktree override we cannot resolve or a subcommand whose pathspecs we
+		// cannot model fails closed: the real target can no longer be established.
+		if (worktreeOverrideUnknown || subcommand !== "clean") {
+			targets.unknown = true;
+			continue;
+		}
+		if (expectsExclude || pathspecs.length === 0) {
+			if (expectsExclude) {
+				targets.unknown = true;
+				continue;
+			}
+			pathspecs.push(".");
+		}
+		for (const rawPath of pathspecs) {
+			if (
+				hasUnresolvedShellExpansion(rawPath) ||
+				!rawPath ||
+				/[*?[\]{}]/.test(rawPath) ||
+				rawPath.startsWith(":") ||
+				rawPath.startsWith("!") ||
+				rawPath.startsWith("^")
+			) {
+				targets.unknown = true;
+				continue;
+			}
+			const resolvedPath =
+				parsed.effectiveCwd === cwd
+					? rawPath
+					: path.relative(cwd, path.resolve(parsed.effectiveCwd, rawPath)) || ".";
+			addPath(targets, resolvedPath);
+			// `git clean` removes entries recursively beneath each pathspec.
+			addRecursivePath(targets, resolvedPath);
+		}
+	}
+}
 const PATCH_APPLIER_OPTIONS_WITH_VALUE = new Set([
 	"-p",
 	"-C",
@@ -5440,53 +5586,11 @@ async function collectPatchApplicationWrites(
 		);
 	}
 	for (const match of gitMatches) {
-		const words = shellWords(match[1] ?? "")
-			.map(cleanShellWord)
-			.filter(Boolean);
-		let index = 0;
-		let subcommand: string | undefined;
-		let worktreeOverrideUnknown = false;
-		let effectiveCwd = cwd;
-		while (index < words.length) {
-			const word = words[index]!;
-			if (/^\w+=/.test(word)) {
-				index++;
-				continue;
-			}
-			if (word === "-C" || (word.startsWith("-C") && word.length > 2)) {
-				const target = word === "-C" ? words[index + 1] : word.slice(2);
-				if (!target || hasUnresolvedShellExpansion(target)) {
-					worktreeOverrideUnknown = true;
-				} else {
-					const resolved = resolveRawPath(effectiveCwd, target);
-					if (resolved.unknown || !resolved.absolutePath) worktreeOverrideUnknown = true;
-					else effectiveCwd = resolved.absolutePath;
-				}
-				index += word === "-C" ? 2 : 1;
-				continue;
-			}
-			if (
-				word === "-c" ||
-				word === "--git-dir" ||
-				word === "--work-tree" ||
-				word === "--namespace" ||
-				word === "--config-env"
-			) {
-				if (GIT_WORKTREE_OVERRIDE_OPTIONS.has(word)) {
-					worktreeOverrideUnknown = true;
-				}
-				index += 2;
-				continue;
-			}
-			if (word.startsWith("-")) {
-				index++;
-				continue;
-			}
-			subcommand = word.toLowerCase();
-			index++;
-			break;
-		}
-		if (subcommand === "apply") {
+		const parsed = parseGitInvocation(match[1] ?? "", cwd);
+		if (parsed.subcommand !== "apply") continue;
+		const { words, worktreeOverrideUnknown, effectiveCwd } = parsed;
+		let index = parsed.index;
+		{
 			let directoryPrefix: string | undefined;
 			let stripCount: PatchStripCount = 1;
 			const patchFiles: string[] = [];
@@ -5630,81 +5734,6 @@ async function collectPatchApplicationWrites(
 					...(producer ? { stdinProducer: { files: producer, cwd } } : {}),
 				},
 			);
-			continue;
-		}
-		if (subcommand === "stash") {
-			const action = words.slice(index).find(word => !word.startsWith("-"));
-			if (action === "list" || action === "show") continue;
-		}
-		if (subcommand !== "clean" && !GIT_MUTATING_SUBCOMMANDS.has(subcommand ?? "")) continue;
-		let dryRun = false;
-		let endOfOptions = false;
-		let expectsExclude = false;
-		const pathspecs: string[] = [];
-		for (const word of words.slice(index)) {
-			if (expectsExclude) {
-				expectsExclude = false;
-				continue;
-			}
-			if (!endOfOptions) {
-				if (word === "--") {
-					endOfOptions = true;
-					continue;
-				}
-				if (word === "-n" || word === "--dry-run") {
-					dryRun = true;
-					continue;
-				}
-				if (word === "--no-dry-run") {
-					dryRun = false;
-					continue;
-				}
-				if (word === "-e" || word === "--exclude") {
-					expectsExclude = true;
-					continue;
-				}
-				if (word.startsWith("--exclude=")) continue;
-				if (word.startsWith("--")) continue;
-				if (word.startsWith("-") && word.length > 1) {
-					if (word.slice(1).includes("n")) dryRun = true;
-					if (word === "-e" || (word.startsWith("-e") && word.length > 2)) continue;
-					continue;
-				}
-			}
-			pathspecs.push(word);
-		}
-		if (subcommand === "clean" && dryRun) continue;
-		targets.explicitMutation = true;
-		// A worktree override we cannot resolve or a subcommand whose pathspecs we
-		// cannot model fails closed: the real target can no longer be established.
-		if (worktreeOverrideUnknown || subcommand !== "clean") {
-			targets.unknown = true;
-			continue;
-		}
-		if (expectsExclude || pathspecs.length === 0) {
-			if (expectsExclude) {
-				targets.unknown = true;
-				continue;
-			}
-			pathspecs.push(".");
-		}
-		for (const rawPath of pathspecs) {
-			if (
-				hasUnresolvedShellExpansion(rawPath) ||
-				!rawPath ||
-				/[*?[\]{}]/.test(rawPath) ||
-				rawPath.startsWith(":") ||
-				rawPath.startsWith("!") ||
-				rawPath.startsWith("^")
-			) {
-				targets.unknown = true;
-				continue;
-			}
-			const resolvedPath =
-				effectiveCwd === cwd ? rawPath : path.relative(cwd, path.resolve(effectiveCwd, rawPath)) || ".";
-			addPath(targets, resolvedPath);
-			// `git clean` removes entries recursively beneath each pathspec.
-			addRecursivePath(targets, resolvedPath);
 		}
 	}
 }
@@ -6082,6 +6111,7 @@ function extractBashTargets(
 	);
 	collectSedScriptWrites(heredoc.masked, targets);
 	collectAwkProgramWrites(heredoc.masked, targets);
+	if (typeof cwd === "string") extractGitNonApplyMutationTargets(scanned.dequoted, cwd, targets);
 	return targets;
 }
 /**
@@ -8568,16 +8598,7 @@ async function inspectScriptCandidate(candidate: string): Promise<ScriptCandidat
 }
 
 const MAX_FILE_BACKED_INTERPRETER_INSPECTED_FILES = 16;
-const FILE_BACKED_JS_IMPORT_EXTENSIONS = [
-	".ts",
-	".tsx",
-	".js",
-	".jsx",
-	".mts",
-	".cts",
-	".mjs",
-	".cjs",
-] as const;
+const FILE_BACKED_JS_IMPORT_EXTENSIONS = [".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"] as const;
 const FILE_BACKED_JS_EXTENSION_REPLACEMENTS: Readonly<Record<string, readonly string[]>> = {
 	".js": [".ts", ".tsx"],
 	".jsx": [".tsx"],
@@ -8599,10 +8620,7 @@ type ScriptModuleResolution =
  * stay undetermined because their runtime resolution is not statically
  * guaranteed.
  */
-async function resolveScriptModuleSpecifier(
-	anchorDir: string,
-	specifier: string,
-): Promise<ScriptModuleResolution> {
+async function resolveScriptModuleSpecifier(anchorDir: string, specifier: string): Promise<ScriptModuleResolution> {
 	const suffixIndex = specifier.search(/[?#]/);
 	const raw = suffixIndex >= 0 ? specifier.slice(0, suffixIndex) : specifier;
 	if (!raw) return { kind: "missing" };
@@ -8785,12 +8803,7 @@ function collectJavaScriptRelativeImportSpecifiers(script: string): string[] {
 	const addSource = (source: string | undefined): void => {
 		if (!source) return;
 		if (
-			!(
-				source.startsWith("./") ||
-				source.startsWith("../") ||
-				source.startsWith("/") ||
-				/^file:\/\//i.test(source)
-			)
+			!(source.startsWith("./") || source.startsWith("../") || source.startsWith("/") || /^file:\/\//i.test(source))
 		) {
 			return;
 		}
@@ -10422,14 +10435,88 @@ function collectFileBackedShellPathReferences(command: string, targets: Extracte
 }
 
 const SHELL_STDIN_INTERPRETERS = new Set(["bash", "ash", "sh", "zsh", "dash", "ksh", "fish"]);
-const SHELL_XARGS_READ_INTERPRETERS_RE =
-	/^(?:bash|ash|sh|zsh|dash|ksh|fish|node|nodejs|bun)$|^(?:python|pypy)(?:\d+(?:\.\d+)*)?$/;
-const SHELL_XARGS_MUTATION_COMMANDS = new Set("tee touch rm mkdir cp mv install truncate chmod ln rsync".split(" "));
+const SHELL_HANDLED_COMMAND_WRAPPERS = new Set([
+	"sudo",
+	"builtin",
+	"command",
+	"exec",
+	"nohup",
+	"nice",
+	"env",
+	"ionice",
+	"stdbuf",
+	"setsid",
+	"time",
+]);
+const SHELL_WRAPPER_VALUE_OPTIONS: Readonly<Record<string, ReadonlySet<string>>> = {
+	sudo: new Set([
+		"-u",
+		"-g",
+		"-C",
+		"-D",
+		"-h",
+		"-p",
+		"-r",
+		"-t",
+		"-U",
+		"-T",
+		"--user",
+		"--group",
+		"--chdir",
+		"--prompt",
+		"--role",
+		"--type",
+		"--other-user",
+		"--command-timeout",
+	]),
+	env: new Set(["-u", "--unset", "-C", "--chdir", "-S", "--split-string"]),
+	nice: new Set(["-n", "--adjustment"]),
+	ionice: new Set(["-c", "--class", "-n", "--classdata", "-p", "--pid", "-P", "--pgid", "-u", "--uid"]),
+	stdbuf: new Set(["-i", "--input", "-o", "--output", "-e", "--error"]),
+	time: new Set(["-o", "--output", "-f", "--format"]),
+	exec: new Set(["-a"]),
+};
 
-/** Unknown xargs stdin matters only when the fixed command can run code or mutate a path. */
-function xargsCommandNeedsInputVerification(command: string): boolean {
-	const base = (command.split("/").pop() ?? "").toLowerCase();
-	return SHELL_XARGS_READ_INTERPRETERS_RE.test(base) || SHELL_XARGS_MUTATION_COMMANDS.has(base);
+/**
+ * Wrappers that already appear in the direct-command extractor are looked
+ * through by that extractor. Any other wrapper (such as `timeout`), or a
+ * wrapper with no following command, cannot be verified for an unresolved
+ * xargs operand and fails closed.
+ */
+function xargsFixedCommandHasUnverifiableWrapper(interpreter: string, fixedArgs: readonly string[]): boolean {
+	const words = [interpreter, ...fixedArgs];
+	let index = 0;
+	while (index < words.length) {
+		const word = words[index] ?? "";
+		if (/^[A-Za-z_]\w*=/.test(word)) {
+			index += 1;
+			continue;
+		}
+		const base = (word.split("/").pop() ?? "").toLowerCase();
+		if (base === "timeout") return true;
+		if (!SHELL_HANDLED_COMMAND_WRAPPERS.has(base)) return false;
+		const valueOptions = SHELL_WRAPPER_VALUE_OPTIONS[base];
+		index += 1;
+		while (index < words.length) {
+			const next = words[index] ?? "";
+			if (next === "--") {
+				index += 1;
+				break;
+			}
+			if (next.startsWith("-")) {
+				index += 1;
+				if (valueOptions?.has(next) && index < words.length) index += 1;
+				continue;
+			}
+			if (base === "env" && /^[A-Za-z_]\w*=/.test(next)) {
+				index += 1;
+				continue;
+			}
+			break;
+		}
+		if (index >= words.length) return true;
+	}
+	return false;
 }
 
 const SHELL_XARGS_SAFE_OPTIONS = new Set([
@@ -10919,6 +11006,29 @@ function collectFileBackedShellPrograms(
 	): void => {
 		addFileBackedInterpreter(targets, operand, "shell", cwd, { xargsCommand: plan });
 	};
+	const analyzeUnknownXargsInput = (
+		plan: { interpreter: string; fixedArgs: string[] },
+		cwd: string | null | undefined,
+	): void => {
+		if (xargsFixedCommandHasUnverifiableWrapper(plan.interpreter, plan.fixedArgs)) {
+			markUndetermined("a file-backed shell script runs xargs through a wrapper that cannot be verified statically");
+			return;
+		}
+		const commandText = [
+			quoteShellArgument(plan.interpreter),
+			...plan.fixedArgs.map(quoteShellArgument),
+			'"$UNKNOWN"',
+		].join(" ");
+		const nested = extractBashTargets(
+			{ command: commandText },
+			depth + 1,
+			perlStartupConfigured,
+			cwd,
+			undefined,
+			true,
+		);
+		mergeExtractedTargets(targets, nested);
+	};
 	const followRedirectFiles = (
 		redirects: string[],
 		language: FileBackedInterpreterLanguage,
@@ -11028,7 +11138,10 @@ function collectFileBackedShellPrograms(
 			scanTextProgram(input.text, language, cwd);
 			return;
 		}
-		if (xargsPlan && !xargsCommandNeedsInputVerification(xargsPlan.interpreter)) return;
+		if (xargsPlan) {
+			analyzeUnknownXargsInput(xargsPlan, cwd);
+			return;
+		}
 		markUndetermined(detail);
 	};
 	for (const group of shellPipelineGroups(command)) {
@@ -11076,7 +11189,7 @@ function collectFileBackedShellPrograms(
 					continue;
 				}
 				const xargsPlan = { interpreter: parsed.interpreter, fixedArgs: parsed.fixedArgs };
-				const detail = "a file-backed shell script runs xargs with an unresolved input for an interpreter";
+				const detail = "a file-backed shell script runs xargs with an unresolved input";
 				if (parsed.argFile) {
 					addXargsFile(parsed.argFile, cwd, xargsPlan);
 					continue;
@@ -11090,7 +11203,7 @@ function collectFileBackedShellPrograms(
 					consumeInput(shellPipelineInputFromStage(group[stageIndex - 1]!.text), "shell", cwd, detail, xargsPlan);
 					continue;
 				}
-				if (xargsCommandNeedsInputVerification(xargsPlan.interpreter)) markUndetermined(detail);
+				analyzeUnknownXargsInput(xargsPlan, cwd);
 				continue;
 			}
 			const stdinLanguage = shellStdinProgramLanguage(invocation.command, invocation.args);

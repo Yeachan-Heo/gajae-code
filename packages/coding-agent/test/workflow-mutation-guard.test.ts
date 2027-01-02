@@ -7088,6 +7088,53 @@ describe("third review file-backed interpreter closure", () => {
 		await expectClearBoth(pair, "python3 dual-ok.txt; bash dual-ok.txt");
 	});
 
+	it("analyses unresolved xargs fixed commands like ordinary unresolved operands", async () => {
+		const pair = await setupPair();
+		const files: Array<[string, string]> = [
+			["x_sed.sh", "git ls-files | xargs sed -i s/a/b/\n"],
+			["x_env.sh", 'cat "$1" | xargs env bash\n'],
+			["x_sudo.sh", 'cat "$1" | xargs sudo rm -f\n'],
+			["x_perl.sh", "git ls-files | xargs perl -pi -e s/a/b/\n"],
+			["x_gitrm.sh", "git ls-files | xargs git rm\n"],
+			["x_rm.sh", "git ls-files | xargs rm -f\n"],
+			["x_timeout.sh", "git ls-files | xargs timeout 5 bash\n"],
+			["x_nice.sh", "git ls-files | xargs nice rm -f\n"],
+			["x_command.sh", "git ls-files | xargs command bash\n"],
+			["x_prettier.sh", "git ls-files | xargs bunx prettier --write\n"],
+			["x_ok_wc.sh", "git ls-files | xargs wc -l\n"],
+			["x_ok_grep.sh", "git ls-files | xargs grep -n foo\n"],
+			["x_ok_sedn.sh", "git ls-files | xargs sed -n 1p\n"],
+			["x_ok_biome.sh", "git ls-files | xargs bunx biome check\n"],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) await Bun.write(path.join(cwd, file), body);
+		}
+		for (const command of [
+			"bash x_sed.sh",
+			"bash x_env.sh",
+			"bash x_sudo.sh",
+			"bash x_perl.sh",
+			"bash x_gitrm.sh",
+			"bash x_rm.sh",
+			"bash x_timeout.sh",
+			"bash x_nice.sh",
+			"bash x_command.sh",
+		]) {
+			await expectUndetermined(pair, command);
+		}
+		// `bunx prettier --write` also has no mutation extraction in its ordinary form,
+		// so xargs keeps it consistent with the direct command instead of a special case.
+		for (const command of [
+			"bash x_prettier.sh",
+			"bash x_ok_wc.sh",
+			"bash x_ok_grep.sh",
+			"bash x_ok_sedn.sh",
+			"bash x_ok_biome.sh",
+		]) {
+			await expectClearBoth(pair, command);
+		}
+	});
+
 	it("uses literal Bun.spawn and child_process cwd and marks unresolved cwd undetermined", async () => {
 		const pair = await setupPair();
 		const files: Array<[string, string]> = [
