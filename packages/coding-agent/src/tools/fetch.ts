@@ -169,8 +169,10 @@ export function isReadableUrlPath(value: string): boolean {
 }
 
 // URL line selectors mirror the file form: `:50`, `:50-100`, `:50+150`, `:raw`.
-// If a URL would otherwise look like `host:port`, add a trailing slash before the selector
-// (e.g. `https://example.com/:80` to read line 80 of the document at `https://example.com/`).
+// A colon inside the URL authority is always a port (or userinfo separator), never a
+// selector: `https://example.com:8080` and `www.example.com:8080` fetch that host:port
+// with no line selector. To select a line on a bare host URL, add a trailing slash
+// before the selector (e.g. `https://example.com/:80` reads line 80 of `https://example.com/`).
 const URL_LINE_RANGE_RE = /^(\d+)(?:([-+])(\d+))?$/;
 
 export interface ParsedReadUrlTarget {
@@ -220,10 +222,56 @@ export function parseReadUrlTarget(readPath: string): ParsedReadUrlTarget | null
 	return { path: urlPath, raw };
 }
 
+function isParsableReadableUrl(value: string): boolean {
+	try {
+		new URL(normalizeUrl(value));
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function urlAuthorityEndIndex(readPath: string): number | null {
+	const schemeMatch = /^https?:\/\//i.exec(readPath);
+	let authorityStart: number;
+	if (schemeMatch) {
+		authorityStart = schemeMatch[0].length;
+	} else if (/^www\./i.test(readPath)) {
+		authorityStart = 0;
+	} else {
+		return null;
+	}
+
+	// HTTP(S) URL parsing (including scheme-less www. targets, normalized to https)
+	// treats a backslash as a path separator too.
+	for (let index = authorityStart; index < readPath.length; index++) {
+		const char = readPath[index];
+		if (char === "/" || char === "\\" || char === "?" || char === "#") {
+			return index;
+		}
+	}
+	return readPath.length;
+}
+
 function tryExtractEmbeddedUrlSelector(readPath: string): { path: string; sel?: string } | null {
 	const lastColonIndex = readPath.lastIndexOf(":");
 	if (lastColonIndex <= 0) {
 		return null;
+	}
+
+	// Colons in userinfo (`user:pass@host`) and host:port (`host:8080`, `[::1]:8080`)
+	// belong to the authority. Treating them as selectors drops the port from the fetch URL.
+	const authorityEnd = urlAuthorityEndIndex(readPath);
+	if (authorityEnd === null) {
+		return null;
+	}
+	if (lastColonIndex < authorityEnd) {
+		// With no path/query/fragment delimiter, a trailing selector can still follow a
+		// complete authority (`host:raw`, `host:8080:10-20`). A valid URL means the final
+		// colon is an actual numeric port, not a selector.
+		if (authorityEnd < readPath.length || isParsableReadableUrl(readPath)) {
+			return null;
+		}
 	}
 
 	const candidateSelector = readPath.slice(lastColonIndex + 1);
@@ -237,12 +285,10 @@ function tryExtractEmbeddedUrlSelector(readPath: string): { path: string; sel?: 
 		return null;
 	}
 
-	try {
-		new URL(basePath.startsWith("http://") || basePath.startsWith("https://") ? basePath : `https://${basePath}`);
-		return { path: basePath, sel: candidateSelector };
-	} catch {
+	if (!isParsableReadableUrl(basePath)) {
 		return null;
 	}
+	return { path: basePath, sel: candidateSelector };
 }
 
 /**

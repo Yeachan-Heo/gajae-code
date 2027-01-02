@@ -77,7 +77,7 @@ For `.sqlite`, `.sqlite3`, `.db`, `.db3`:
 
 - Default reader-mode: HTML pages, GitHub issues/PRs, Stack Overflow, Wikipedia, Reddit, NPM, arXiv, RSS/Atom, JSON endpoints, PDFs → clean text/markdown.
 - `:raw` returns untouched HTML; line selectors (`:50`, `:50-100`, `:50+150`) paginate the cached fetched output.
-- Bare `host:port` URLs collide with the selector grammar — add a trailing slash before the selector: `https://example.com/:80`.
+- A colon in the URL authority is the port, never a line selector: `www.example.com:8080` and `https://example.com:8080` fetch that host:port with no line offset. Add a trailing slash before a selector on a bare host URL: `https://example.com/:80` reads line 80 of `https://example.com/`.
 
 # Internal URIs
 

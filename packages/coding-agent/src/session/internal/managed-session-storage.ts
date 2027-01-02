@@ -5032,6 +5032,10 @@ export class ManagedSessionDescendantStore {
 		}
 	}
 
+	hasRetainedAuthority(): boolean {
+		return this.#authority !== undefined;
+	}
+
 	#beforeMutation(relativePath?: string): void {
 		this.#assertWritable();
 		this.#assertBound();
