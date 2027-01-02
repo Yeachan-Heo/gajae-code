@@ -157,6 +157,35 @@ describe("read multiline secret cut fragments", () => {
 		expect(textOf(result)).toContain(SECOND_PART);
 	});
 
+	it("keeps raw URL reads verbatim while non-raw URL reads mask multiline fragments", async () => {
+		const { cwd, settings } = await secretSettings(root);
+		trackSettings(settings);
+		settings.override("fetch.enabled", true);
+		const session = createSession(cwd, settings);
+		const url = "https://example.com/raw-multiline-secret";
+		vi.spyOn(scrapers, "loadPage").mockImplementation(async requestedUrl => ({
+			ok: true,
+			status: 200,
+			contentType: "text/plain",
+			finalUrl: requestedUrl,
+			content: `${FIRST_PART}\n${SECOND_PART}\n`,
+		}));
+		const tool = wrapToolWithMetaNotice(new ReadTool(session));
+		const context = createContext(settings, cwd);
+
+		const rawResult = await tool.execute("url-raw", { path: `${url}:raw` }, undefined, undefined, context);
+		const rawText = textOf(rawResult);
+		expect(rawText).toContain(FIRST_PART);
+		expect(rawText).toContain(SECOND_PART);
+		expect(rawText).not.toContain("[REDACTED]");
+
+		const maskedResult = await tool.execute("url-non-raw", { path: url }, undefined, undefined, context);
+		const maskedText = textOf(maskedResult);
+		expect(maskedText).not.toContain(FIRST_PART);
+		expect(maskedText).not.toContain(SECOND_PART);
+		expect(maskedText).toContain("[REDACTED]");
+	});
+
 	it("leaves output unchanged when no secrets are configured or secrets are disabled", async () => {
 		for (const variant of ["none", "disabled"] as const) {
 			const subRoot = path.join(root, variant);

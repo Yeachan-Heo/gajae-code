@@ -1923,6 +1923,7 @@ export async function executeReadUrl(
 		maxBytes: DEFAULT_MAX_BYTES,
 		maxLines: FETCH_DEFAULT_MAX_LINES,
 		direction: effectiveDirection,
+		maskMultilineSecretFragments: !params.raw,
 	});
 	const partialTailLine = partialTailOrigin(truncationInput, truncation, effectiveDirection);
 	const needsArtifact = truncation.truncated;

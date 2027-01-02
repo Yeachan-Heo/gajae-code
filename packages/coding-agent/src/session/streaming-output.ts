@@ -537,6 +537,11 @@ export interface TruncationOptions {
 	maxHeadLines?: number;
 	/** Direction to dispatch through truncateContent (head, last, or both). */
 	direction?: TruncationDirection;
+	/**
+	 * Mask line fragments of configured multi-line plain secrets in the result.
+	 * Raw reads pass false to keep verbatim output. Default true.
+	 */
+	maskMultilineSecretFragments?: boolean;
 }
 
 /** Result from byte-level truncation helpers. */
@@ -1630,7 +1635,10 @@ export function truncateContent(content: string, options: TruncationOptions = {}
 			: options.direction === "both"
 				? truncateMiddle(content, options)
 				: truncateHead(content, options);
-	const masked = maskSecretsForText(result.content, activePlainSecrets());
+	const masked =
+		options.maskMultilineSecretFragments === false
+			? result.content
+			: maskSecretsForText(result.content, activePlainSecrets());
 	if (masked === result.content) return result;
 	return {
 		...result,
