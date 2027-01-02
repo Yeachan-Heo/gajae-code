@@ -419,7 +419,7 @@ export interface WorkflowGuardContext {
 	modeStates: ReadonlyMap<string, ModeState | null>;
 }
 
-type FileBackedInterpreterLanguage = "py" | "js" | "shell" | "unknown";
+type FileBackedInterpreterLanguage = "py" | "js" | "shell" | "ruby" | "perl" | "php" | "lua" | "unknown";
 
 interface EarlierHeredocWriteFact {
 	paths: string[];
@@ -3797,7 +3797,15 @@ function collectInterpreterOneLinerWrites(
 				? "js"
 				: /^(?:bash|ash|sh|zsh|dash|ksh|fish)$/.test(binary)
 					? "shell"
-					: "unknown";
+					: /^(?:ruby|jruby)$/.test(binary)
+						? "ruby"
+						: /^perl/.test(binary)
+							? "perl"
+							: /^php/.test(binary)
+								? "php"
+								: /^lua/.test(binary)
+									? "lua"
+									: "unknown";
 		if (sawUnmodeledOption && !scriptSeen) {
 			// Unknown options may consume the following word as their value. Treat
 			// every remaining non-flag word as a candidate script operand; unreadable
@@ -8423,14 +8431,849 @@ function analyzePythonGlobWriteTaint(
 	};
 }
 
+type OtherScriptLanguage = "ruby" | "perl" | "php" | "lua";
+
+interface ScriptNoiseSpan {
+	kind: "comment" | "string" | "command" | "none";
+	end: number;
+}
+
+function scriptLanguageQuoteEnd(code: string, index: number, quote: string): number {
+	let cursor = index + 1;
+	while (cursor < code.length) {
+		if (code[cursor] === "\\") {
+			cursor += 2;
+			continue;
+		}
+		if (code[cursor] === quote) return cursor + 1;
+		cursor += 1;
+	}
+	return code.length;
+}
+
+function scriptLanguageLongBracketEnd(code: string, index: number): number | undefined {
+	if (code[index] !== "[") return undefined;
+	let cursor = index + 1;
+	let equals = 0;
+	while (code[cursor] === "=") {
+		equals += 1;
+		cursor += 1;
+	}
+	if (code[cursor] !== "[") return undefined;
+	const close = `]${"=".repeat(equals)}]`;
+	const found = code.indexOf(close, cursor + 1);
+	return found < 0 ? code.length : found + close.length;
+}
+
+function scriptLanguageNoiseAt(code: string, index: number, language: OtherScriptLanguage): ScriptNoiseSpan {
+	const ch = code[index] ?? "";
+	if (language === "php") {
+		if (ch === "/" && code[index + 1] === "/") {
+			const end = code.indexOf("\n", index);
+			return { kind: "comment", end: end < 0 ? code.length : end };
+		}
+		if (ch === "#") {
+			const end = code.indexOf("\n", index);
+			return { kind: "comment", end: end < 0 ? code.length : end };
+		}
+		if (ch === "/" && code[index + 1] === "*") {
+			const end = code.indexOf("*/", index + 2);
+			return { kind: "comment", end: end < 0 ? code.length : end + 2 };
+		}
+	} else if (language === "lua") {
+		if (ch === "-" && code[index + 1] === "-") {
+			if (code[index + 2] === "[") {
+				const longEnd = scriptLanguageLongBracketEnd(code, index + 2);
+				if (longEnd !== undefined) return { kind: "comment", end: longEnd };
+			}
+			const end = code.indexOf("\n", index);
+			return { kind: "comment", end: end < 0 ? code.length : end };
+		}
+		if (ch === "[") {
+			const longEnd = scriptLanguageLongBracketEnd(code, index);
+			if (longEnd !== undefined) return { kind: "string", end: longEnd };
+		}
+	} else if (ch === "#") {
+		const end = code.indexOf("\n", index);
+		return { kind: "comment", end: end < 0 ? code.length : end };
+	}
+	if (ch === "'" || ch === '"') {
+		return { kind: "string", end: scriptLanguageQuoteEnd(code, index, ch) };
+	}
+	if (ch === "`" && language !== "lua") {
+		return { kind: "command", end: scriptLanguageQuoteEnd(code, index, "`") };
+	}
+	return { kind: "none", end: index };
+}
+
+function skipScriptTrivia(code: string, index: number, language: OtherScriptLanguage): number {
+	let cursor = index;
+	while (cursor < code.length) {
+		if (/\s/.test(code[cursor] ?? "")) {
+			cursor += 1;
+			continue;
+		}
+		const noise = scriptLanguageNoiseAt(code, cursor, language);
+		if (noise.kind === "comment") {
+			cursor = noise.end;
+			continue;
+		}
+		break;
+	}
+	return cursor;
+}
+
+function scriptLanguageArgEnd(
+	code: string,
+	start: number,
+	language: OtherScriptLanguage,
+	stopAtStatement: boolean,
+): number {
+	let cursor = start;
+	let paren = 0;
+	let bracket = 0;
+	let brace = 0;
+	while (cursor < code.length) {
+		const noise = scriptLanguageNoiseAt(code, cursor, language);
+		if (noise.kind !== "none") {
+			cursor = noise.end;
+			continue;
+		}
+		const ch = code[cursor] ?? "";
+		if (ch === "(") paren += 1;
+		else if (ch === ")") {
+			if (paren === 0 && bracket === 0 && brace === 0) return cursor;
+			paren = Math.max(0, paren - 1);
+		} else if (ch === "[") bracket += 1;
+		else if (ch === "]") bracket = Math.max(0, bracket - 1);
+		else if (ch === "{") brace += 1;
+		else if (ch === "}") {
+			if (brace === 0 && paren === 0 && bracket === 0) return cursor;
+			brace = Math.max(0, brace - 1);
+		}
+		if (paren === 0 && bracket === 0 && brace === 0) {
+			if (ch === ",") return cursor;
+			if (stopAtStatement) {
+				if (ch === ";" || ch === "\n" || ch === "\r") return cursor;
+				if (
+					language === "perl" &&
+					(ch === " " || ch === "\t") &&
+					/^(?:or|and|if|unless|while|until)\b/.test(code.slice(cursor + 1))
+				)
+					return cursor;
+				if (
+					language === "ruby" &&
+					(ch === " " || ch === "\t") &&
+					/^(?:if|unless|while|until|rescue)\b/.test(code.slice(cursor + 1))
+				)
+					return cursor;
+			}
+		}
+		cursor += 1;
+	}
+	return cursor;
+}
+
+function readScriptCallArguments(
+	code: string,
+	openParenAt: number,
+	language: OtherScriptLanguage,
+): { args: string[]; end: number } {
+	const args: string[] = [];
+	let cursor = openParenAt + 1;
+	while (cursor < code.length) {
+		cursor = skipScriptTrivia(code, cursor, language);
+		if (cursor >= code.length) return { args, end: code.length };
+		if (code[cursor] === ")") return { args, end: cursor + 1 };
+		const end = scriptLanguageArgEnd(code, cursor, language, false);
+		const raw = code.slice(cursor, end).trim();
+		if (raw.length > 0) args.push(raw);
+		cursor = skipScriptTrivia(code, end, language);
+		if (code[cursor] === ",") {
+			cursor += 1;
+			continue;
+		}
+		if (code[cursor] === ")") return { args, end: cursor + 1 };
+		if (end === cursor) break;
+		return { args, end: cursor };
+	}
+	return { args, end: cursor };
+}
+
+function readScriptBareArguments(code: string, start: number, language: OtherScriptLanguage): string[] {
+	const args: string[] = [];
+	let cursor = start;
+	while (cursor < code.length) {
+		cursor = skipScriptTrivia(code, cursor, language);
+		if (cursor >= code.length) break;
+		const ch = code[cursor] ?? "";
+		if (ch === ";" || ch === "\n" || ch === "\r" || ch === "}") break;
+		const end = scriptLanguageArgEnd(code, cursor, language, true);
+		const raw = code.slice(cursor, end).trim();
+		if (raw.length === 0) break;
+		args.push(raw);
+		cursor = skipScriptTrivia(code, end, language);
+		if (code[cursor] === ",") {
+			cursor += 1;
+			continue;
+		}
+		break;
+	}
+	return args;
+}
+
+function readOtherScriptIdentifier(code: string, index: number): { name: string; end: number } | undefined {
+	const match = /^[A-Za-z_][A-Za-z0-9_]*/.exec(code.slice(index));
+	if (!match) return undefined;
+	return { name: match[0], end: index + match[0].length };
+}
+
+function continueOtherScriptChain(
+	code: string,
+	identifier: { name: string; end: number },
+	language: OtherScriptLanguage,
+): { segments: string[]; end: number; colonMethod: boolean } {
+	const segments = [identifier.name];
+	let cursor = identifier.end;
+	let colonMethod = false;
+	while (cursor < code.length) {
+		let probe = cursor;
+		while (probe < code.length && /[ \t]/.test(code[probe] ?? "")) probe += 1;
+		let memberStart = -1;
+		let nextColon: boolean = colonMethod;
+		if (language === "ruby") {
+			if (code.startsWith("::", probe)) memberStart = probe + 2;
+			else if (code[probe] === "." && code[probe + 1] !== ".") memberStart = probe + 1;
+		} else if (language === "lua") {
+			if (code[probe] === "." && code[probe + 1] !== ".") memberStart = probe + 1;
+			else if (code[probe] === ":") {
+				memberStart = probe + 1;
+				nextColon = true;
+			}
+		} else if (language === "perl") {
+			if (code.startsWith("->", probe)) memberStart = probe + 2;
+		} else if (language === "php") {
+			if (code.startsWith("->", probe)) memberStart = probe + 2;
+			else if (code.startsWith("::", probe)) memberStart = probe + 2;
+		}
+		if (memberStart < 0) break;
+		const next = readOtherScriptIdentifier(code, memberStart);
+		if (!next) break;
+		segments.push(next.name);
+		cursor = next.end;
+		colonMethod = nextColon;
+	}
+	return { segments, end: cursor, colonMethod };
+}
+
+const NO_INTERPRETER_ASSIGNMENTS: SimpleInterpreterAssignmentResolver = {
+	resolve: () => undefined,
+	resolveExpression: () => undefined,
+};
+
+function markOtherScriptUnresolved(targets: ExtractedTargets, detail?: string): void {
+	targets.explicitMutation = true;
+	targets.unknown = true;
+	if (detail) addUndeterminedDetail(targets, detail);
+}
+
+function writeOtherScriptArgs(
+	targets: ExtractedTargets,
+	args: readonly string[],
+	indices: readonly number[],
+	scriptDir: string | undefined,
+	position: number,
+): void {
+	if (args.length === 0) {
+		literalWrite(targets, undefined, null, NO_INTERPRETER_ASSIGNMENTS, position, scriptDir);
+		return;
+	}
+	for (const index of indices) {
+		const raw = args[index];
+		if (raw === undefined) {
+			literalWrite(targets, undefined, null, NO_INTERPRETER_ASSIGNMENTS, position, scriptDir);
+			continue;
+		}
+		literalWrite(targets, raw, true, NO_INTERPRETER_ASSIGNMENTS, position, scriptDir);
+	}
+}
+
+const RUBY_WRITE_FIRST = new Set([
+	"File.write",
+	"File.binwrite",
+	"IO.write",
+	"IO.binwrite",
+	"File.truncate",
+	"Dir.mkdir",
+	"FileUtils.touch",
+	"FileUtils.mkdir",
+	"FileUtils.mkdir_p",
+]);
+const RUBY_DELETE_ALL = new Set([
+	"File.delete",
+	"File.unlink",
+	"Dir.delete",
+	"Dir.unlink",
+	"Dir.rmdir",
+	"FileUtils.rm",
+	"FileUtils.rm_f",
+	"FileUtils.rm_r",
+	"FileUtils.rm_rf",
+	"FileUtils.rmdir",
+	"FileUtils.remove_entry",
+	"FileUtils.remove_entry_secure",
+]);
+const RUBY_TWO_ARGS = new Set(["File.rename", "FileUtils.mv", "FileUtils.cp", "FileUtils.cp_r", "FileUtils.install"]);
+const RUBY_SHELL_CALLS = new Set([
+	"system",
+	"exec",
+	"spawn",
+	"Kernel.system",
+	"Kernel.exec",
+	"Kernel.spawn",
+	"IO.popen",
+	"Open3.capture2",
+	"Open3.capture3",
+	"Open3.popen3",
+]);
+const RUBY_DYNAMIC_CALLS = new Set([
+	"eval",
+	"instance_eval",
+	"class_eval",
+	"module_eval",
+	"send",
+	"public_send",
+	"__send__",
+]);
+const PERL_SHELL_CALLS = new Set(["system", "exec", "qx", "readpipe"]);
+const PHP_FIRST_MUTATORS = new Set(["file_put_contents", "unlink", "rmdir", "mkdir", "touch", "truncate", "chmod"]);
+const PHP_TWO_MUTATORS = new Set(["rename", "copy", "move_uploaded_file", "link", "symlink"]);
+const PHP_SHELL_CALLS = new Set(["system", "exec", "shell_exec", "passthru", "popen", "proc_open"]);
+const PHP_DYNAMIC_CALLS = new Set(["eval", "assert", "create_function"]);
+const PHP_STREAM_WRITES = new Set(["fwrite", "fputs"]);
+
+function perlReadOnlyOpenMode(mode: string): boolean {
+	return mode.startsWith("<") && !mode.startsWith("<+") && !mode.includes("|");
+}
+
+function handlePerlOpenArgs(
+	targets: ExtractedTargets,
+	args: readonly string[],
+	scriptDir: string | undefined,
+	position: number,
+): void {
+	if (args.length === 2) {
+		const combined = simpleLiteral(args[1] ?? "");
+		if (combined === null) {
+			markOtherScriptUnresolved(
+				targets,
+				"a file-backed script opens a file with a mode that could not be verified statically",
+			);
+			return;
+		}
+		const modeMatch = /^([+<>|]+)([\s\S]*)$/.exec(combined);
+		if (!modeMatch) {
+			markOtherScriptUnresolved(
+				targets,
+				"a file-backed script opens a file with a mode that could not be verified statically",
+			);
+			return;
+		}
+		const mode = modeMatch[1] ?? "";
+		const pathValue = modeMatch[2] ?? "";
+		if (mode.includes("|")) {
+			markOtherScriptUnresolved(
+				targets,
+				"a file-backed script opens a pipe whose command could not be verified statically",
+			);
+			return;
+		}
+		if (perlReadOnlyOpenMode(mode)) return;
+		if (!pathValue) {
+			markOtherScriptUnresolved(
+				targets,
+				"a file-backed script opens a file whose path could not be verified statically",
+			);
+			return;
+		}
+		literalWrite(targets, JSON.stringify(pathValue), true, NO_INTERPRETER_ASSIGNMENTS, position, scriptDir);
+		return;
+	}
+	if (args.length < 3) {
+		markOtherScriptUnresolved(
+			targets,
+			"a file-backed script calls open with arguments that could not be verified statically",
+		);
+		return;
+	}
+	const modeLiteral = simpleLiteral(args[1] ?? "");
+	if (modeLiteral === null || modeLiteral.includes("|")) {
+		markOtherScriptUnresolved(
+			targets,
+			"a file-backed script opens a file with a mode that could not be verified statically",
+		);
+		return;
+	}
+	if (perlReadOnlyOpenMode(modeLiteral)) return;
+	literalWrite(targets, args[2] ?? undefined, true, NO_INTERPRETER_ASSIGNMENTS, position, scriptDir);
+}
+
+function scanOtherScriptLanguageWrites(
+	code: string,
+	language: OtherScriptLanguage,
+	targets: ExtractedTargets,
+	scriptDir?: string,
+): void {
+	let index = 0;
+	while (index < code.length) {
+		const noise = scriptLanguageNoiseAt(code, index, language);
+		if (noise.kind !== "none") {
+			if (noise.kind === "command") {
+				markOtherScriptUnresolved(
+					targets,
+					"a file-backed script runs a shell command whose effects could not be verified statically",
+				);
+			} else if (noise.kind === "string") {
+				const raw = code.slice(index, noise.end);
+				if (language === "ruby" && code[index] === '"' && raw.includes("#{")) {
+					markOtherScriptUnresolved(
+						targets,
+						"a file-backed script interpolates code in a string that could not be verified statically",
+					);
+				} else if (language === "perl" && code[index] === '"' && raw.includes("@{[")) {
+					markOtherScriptUnresolved(
+						targets,
+						"a file-backed script interpolates code in a string that could not be verified statically",
+					);
+				}
+			}
+			index = noise.end;
+			continue;
+		}
+		const ch = code[index] ?? "";
+		if (language === "ruby" && ch === "%" && code[index + 1] === "x") {
+			markOtherScriptUnresolved(
+				targets,
+				"a file-backed script runs a shell command whose effects could not be verified statically",
+			);
+			index += 2;
+			continue;
+		}
+		if (!/[A-Za-z_]/.test(ch)) {
+			index += 1;
+			continue;
+		}
+		const previous = code[index - 1] ?? "";
+		if (language === "php" && previous === "$") {
+			index += 1;
+			continue;
+		}
+		if (language === "perl" && (previous === "$" || previous === "@" || previous === "%" || previous === "&")) {
+			index += 1;
+			continue;
+		}
+		if (language === "ruby" && (previous === "$" || previous === "@")) {
+			index += 1;
+			continue;
+		}
+		const identifier = readOtherScriptIdentifier(code, index);
+		if (!identifier) {
+			index += 1;
+			continue;
+		}
+		const chainInfo = continueOtherScriptChain(code, identifier, language);
+		let chain = chainInfo.segments.join(".");
+		if (language === "perl" && chainInfo.segments.length === 2 && chainInfo.segments[0] === "CORE") {
+			chain = chainInfo.segments[1] ?? chain;
+		}
+		index = Math.max(chainInfo.end, index + 1);
+		const callStart = skipScriptTrivia(code, chainInfo.end, language);
+		const parenthesized = code[callStart] === "(";
+		let isCall = parenthesized;
+		if (!parenthesized) {
+			const nextChar = code[callStart] ?? "";
+			if (language === "lua" && (chain === "require" || chain === "dofile" || chain === "loadfile")) {
+				isCall = nextChar === '"' || nextChar === "'";
+			} else if (language === "ruby" || language === "perl") {
+				isCall = nextChar.length > 0 && /["'`$@A-Za-z_%([{/]/.test(nextChar);
+			}
+		}
+		if (!isCall) continue;
+		const args = parenthesized
+			? readScriptCallArguments(code, callStart, language).args
+			: language === "lua"
+				? [code.slice(callStart, scriptLanguageArgEnd(code, callStart, language, true)).trim()]
+				: readScriptBareArguments(code, callStart, language);
+
+		if (language === "ruby") {
+			const last = chainInfo.segments.at(-1) ?? "";
+			if (chain === "File.open" || chain === "File.new") {
+				const mode = args[1];
+				if (mode !== undefined) {
+					const literal = simpleLiteral(mode);
+					if (literal === null) {
+						markOtherScriptUnresolved(
+							targets,
+							"a file-backed script opens a file with a mode that could not be verified statically",
+						);
+					} else if (/[wa+]/i.test(literal)) {
+						writeOtherScriptArgs(targets, args, [0], scriptDir, index);
+					}
+				}
+			} else if (RUBY_WRITE_FIRST.has(chain)) {
+				writeOtherScriptArgs(targets, args, [0], scriptDir, index);
+			} else if (RUBY_DELETE_ALL.has(chain)) {
+				writeOtherScriptArgs(
+					targets,
+					args,
+					args.length > 0 ? args.map((_, argIndex) => argIndex) : [0],
+					scriptDir,
+					index,
+				);
+			} else if (RUBY_TWO_ARGS.has(chain)) {
+				writeOtherScriptArgs(targets, args, [0, 1], scriptDir, index);
+			} else if (RUBY_SHELL_CALLS.has(chain)) {
+				markOtherScriptUnresolved(
+					targets,
+					"a file-backed script runs a shell command whose effects could not be verified statically",
+				);
+			} else if (RUBY_DYNAMIC_CALLS.has(chain) || RUBY_DYNAMIC_CALLS.has(last)) {
+				markOtherScriptUnresolved(
+					targets,
+					"a file-backed script evaluates dynamic code that could not be verified statically",
+				);
+			}
+		} else if (language === "perl") {
+			if (chain === "open") {
+				handlePerlOpenArgs(targets, args, scriptDir, index);
+			} else if (chain === "unlink") {
+				writeOtherScriptArgs(
+					targets,
+					args,
+					args.length > 0 ? args.map((_, argIndex) => argIndex) : [0],
+					scriptDir,
+					index,
+				);
+			} else if (chain === "rename" || chain === "link" || chain === "symlink") {
+				writeOtherScriptArgs(targets, args, [0, 1], scriptDir, index);
+			} else if (chain === "mkdir" || chain === "rmdir" || chain === "truncate") {
+				writeOtherScriptArgs(targets, args, [0], scriptDir, index);
+			} else if (PERL_SHELL_CALLS.has(chain)) {
+				markOtherScriptUnresolved(
+					targets,
+					"a file-backed script runs a shell command whose effects could not be verified statically",
+				);
+			} else if (chain === "eval") {
+				markOtherScriptUnresolved(
+					targets,
+					"a file-backed script evaluates dynamic code that could not be verified statically",
+				);
+			}
+		} else if (language === "php") {
+			const fn = chainInfo.segments.at(-1) ?? chain;
+			if (fn === "fopen") {
+				if (args[1] === undefined) {
+					markOtherScriptUnresolved(
+						targets,
+						"a file-backed script opens a file with a mode that could not be verified statically",
+					);
+				} else {
+					const literal = simpleLiteral(args[1]);
+					if (literal === null) {
+						markOtherScriptUnresolved(
+							targets,
+							"a file-backed script opens a file with a mode that could not be verified statically",
+						);
+					} else if (/[waxc+]/i.test(literal)) {
+						writeOtherScriptArgs(targets, args, [0], scriptDir, index);
+					}
+				}
+			} else if (PHP_FIRST_MUTATORS.has(fn)) {
+				writeOtherScriptArgs(targets, args, [0], scriptDir, index);
+			} else if (PHP_TWO_MUTATORS.has(fn)) {
+				writeOtherScriptArgs(targets, args, [0, 1], scriptDir, index);
+			} else if (PHP_SHELL_CALLS.has(fn)) {
+				markOtherScriptUnresolved(
+					targets,
+					"a file-backed script runs a shell command whose effects could not be verified statically",
+				);
+			} else if (PHP_DYNAMIC_CALLS.has(fn) || PHP_STREAM_WRITES.has(fn)) {
+				markOtherScriptUnresolved(
+					targets,
+					"a file-backed script performs a write or dynamic evaluation that could not be verified statically",
+				);
+			}
+		} else if (language === "lua") {
+			const last = chainInfo.segments.at(-1) ?? "";
+			if (chain === "io.open") {
+				const mode = args[1];
+				if (mode !== undefined) {
+					const literal = simpleLiteral(mode);
+					if (literal === null) {
+						markOtherScriptUnresolved(
+							targets,
+							"a file-backed script opens a file with a mode that could not be verified statically",
+						);
+					} else if (/[wa+]/i.test(literal)) {
+						writeOtherScriptArgs(targets, args, [0], scriptDir, index);
+					}
+				}
+			} else if (chain === "os.remove") {
+				writeOtherScriptArgs(targets, args, [0], scriptDir, index);
+			} else if (chain === "os.rename") {
+				writeOtherScriptArgs(targets, args, [0, 1], scriptDir, index);
+			} else if (chain === "os.execute" || chain === "io.popen") {
+				markOtherScriptUnresolved(
+					targets,
+					"a file-backed script runs a shell command whose effects could not be verified statically",
+				);
+			} else if (chain === "load" || chain === "loadstring") {
+				markOtherScriptUnresolved(
+					targets,
+					"a file-backed script evaluates dynamic code that could not be verified statically",
+				);
+			} else if (chainInfo.colonMethod && last === "write") {
+				markOtherScriptUnresolved(
+					targets,
+					"a file-backed script writes through a file handle that could not be verified statically",
+				);
+			}
+		}
+	}
+}
+
+function stripOtherScriptLanguageComments(code: string, language: OtherScriptLanguage): string {
+	let result = "";
+	let index = 0;
+	while (index < code.length) {
+		const noise = scriptLanguageNoiseAt(code, index, language);
+		if (noise.kind === "comment") {
+			index = noise.end;
+			continue;
+		}
+		if (noise.kind === "string" || noise.kind === "command") {
+			result += code.slice(index, noise.end);
+			index = noise.end;
+			continue;
+		}
+		result += code[index] ?? "";
+		index += 1;
+	}
+	return result;
+}
+
+interface ScriptLoadSpec {
+	loader: string;
+	specifier: string;
+	anchor: "script" | "cwd";
+}
+
+interface ScriptLoadAnalysis {
+	loads: ScriptLoadSpec[];
+	unresolved: boolean;
+}
+
+const SCRIPT_LOAD_COUNT_LIMIT = 32;
+const PERL_PRAGMA_MODULES = new Set([
+	"strict",
+	"warnings",
+	"utf8",
+	"feature",
+	"bytes",
+	"integer",
+	"constant",
+	"experimental",
+	"overload",
+	"open",
+	"vars",
+	"subs",
+	"lib",
+]);
+
+function collectScriptLocalLoads(code: string, language: OtherScriptLanguage): ScriptLoadAnalysis {
+	const loads: ScriptLoadSpec[] = [];
+	let unresolved = false;
+	let index = 0;
+	while (index < code.length) {
+		const noise = scriptLanguageNoiseAt(code, index, language);
+		if (noise.kind !== "none") {
+			index = noise.end;
+			continue;
+		}
+		if (!/[A-Za-z_]/.test(code[index] ?? "")) {
+			index += 1;
+			continue;
+		}
+		const previous = code[index - 1] ?? "";
+		if (
+			previous === "." ||
+			previous === ":" ||
+			previous === "$" ||
+			previous === "@" ||
+			previous === "%" ||
+			previous === "&"
+		) {
+			index += 1;
+			continue;
+		}
+		const identifier = readOtherScriptIdentifier(code, index);
+		if (!identifier) {
+			index += 1;
+			continue;
+		}
+		index = identifier.end;
+		const word = identifier.name;
+		if (language === "perl" && (word === "use" || word === "no")) {
+			const cursor = skipScriptTrivia(code, identifier.end, language);
+			const pragmaIdent = readOtherScriptIdentifier(code, cursor);
+			const pragmaToken = pragmaIdent?.name ?? "";
+			if (!PERL_PRAGMA_MODULES.has(pragmaToken) && !/^(?:v?\d)/.test(code.slice(cursor))) unresolved = true;
+			continue;
+		}
+		let isLoad = false;
+		let anchor: "script" | "cwd" = "cwd";
+		if (language === "ruby") {
+			if (word === "require_relative") {
+				isLoad = true;
+				anchor = "script";
+			} else if (word === "require" || word === "load") isLoad = true;
+		} else if (language === "perl") {
+			if (word === "require" || word === "do") isLoad = true;
+		} else if (language === "php") {
+			if (word === "include" || word === "include_once" || word === "require" || word === "require_once") {
+				isLoad = true;
+			}
+		} else if (language === "lua") {
+			if (word === "dofile" || word === "loadfile" || word === "require") isLoad = true;
+		}
+		if (!isLoad) continue;
+		const callStart = skipScriptTrivia(code, identifier.end, language);
+		if (language === "perl" && word === "do" && code[callStart] === "{") continue;
+		const args: string[] = [];
+		if (callStart < code.length && code[callStart] === "(") {
+			args.push(...readScriptCallArguments(code, callStart, language).args);
+		} else if (callStart < code.length) {
+			const nextChar = code[callStart] ?? "";
+			if (nextChar !== ";" && nextChar !== "\n" && nextChar !== "\r" && nextChar !== "}" && nextChar !== ")") {
+				const end = scriptLanguageArgEnd(code, callStart, language, true);
+				const raw = code.slice(callStart, end).trim();
+				if (raw) args.push(raw);
+			}
+		}
+		if (args.length === 0) {
+			unresolved = true;
+			continue;
+		}
+		const literal = simpleLiteral(args[0] ?? "");
+		if (literal === null) {
+			unresolved = true;
+			continue;
+		}
+		if (language === "ruby") {
+			if (word === "require_relative") {
+				loads.push({ loader: word, specifier: literal, anchor });
+			} else if (word === "require") {
+				if (literal.startsWith("./") || literal.startsWith("../") || literal.startsWith("/")) {
+					loads.push({ loader: word, specifier: literal, anchor });
+				} else unresolved = true;
+			} else if (word === "load") {
+				loads.push({ loader: word, specifier: literal, anchor });
+			}
+		} else if (language === "perl") {
+			if (literal.startsWith("./") || literal.startsWith("../") || literal.startsWith("/")) {
+				loads.push({ loader: word, specifier: literal, anchor });
+			} else unresolved = true;
+		} else if (language === "php") {
+			loads.push({ loader: word, specifier: literal, anchor });
+		} else if (language === "lua") {
+			loads.push({ loader: word, specifier: literal, anchor });
+		}
+	}
+	return { loads, unresolved };
+}
+
+function scriptLoadCandidatePaths(
+	language: OtherScriptLanguage,
+	load: ScriptLoadSpec,
+	effectiveCwd: string,
+	scriptRealDir: string,
+): string[] {
+	const candidates: string[] = [];
+	const add = (candidate: string): void => {
+		if (!candidates.includes(candidate)) candidates.push(candidate);
+	};
+	const addWithExtensions = (basePath: string, extensions: readonly string[]): void => {
+		add(basePath);
+		if (path.extname(basePath) === "") {
+			for (const extension of extensions) add(`${basePath}${extension}`);
+		}
+	};
+	if (language === "ruby") {
+		const anchor = load.anchor === "script" ? scriptRealDir : effectiveCwd;
+		const base = path.resolve(anchor, load.specifier);
+		addWithExtensions(base, [".rb"]);
+	} else if (language === "perl") {
+		const base = path.resolve(effectiveCwd, load.specifier);
+		addWithExtensions(base, [".pl", ".pm"]);
+	} else if (language === "php") {
+		for (const baseDir of [effectiveCwd, scriptRealDir]) {
+			const base = path.isAbsolute(load.specifier) ? load.specifier : path.resolve(baseDir, load.specifier);
+			addWithExtensions(base, [".php"]);
+		}
+	} else {
+		if (load.loader === "require") {
+			const specifier = load.specifier;
+			const isPath = specifier.startsWith("./") || specifier.startsWith("../") || specifier.startsWith("/");
+			if (isPath) {
+				const bases = path.isAbsolute(specifier) ? [""] : [effectiveCwd, scriptRealDir];
+				for (const baseDir of bases) {
+					const base = path.isAbsolute(specifier) ? specifier : path.resolve(baseDir, specifier);
+					addWithExtensions(base, [".lua"]);
+					add(path.join(base, "init.lua"));
+				}
+			} else {
+				const modulePath = specifier.replace(/\./g, "/");
+				for (const baseDir of [effectiveCwd, scriptRealDir]) {
+					add(path.join(baseDir, `${modulePath}.lua`));
+					add(path.join(baseDir, modulePath, "init.lua"));
+				}
+			}
+		} else {
+			const bases = path.isAbsolute(load.specifier) ? [""] : [effectiveCwd, scriptRealDir];
+			for (const baseDir of bases) {
+				const base = path.isAbsolute(load.specifier) ? load.specifier : path.resolve(baseDir, load.specifier);
+				add(base);
+			}
+		}
+	}
+	return candidates;
+}
+
+async function resolveScriptLoadFiles(
+	candidates: readonly string[],
+): Promise<{ files: string[]; unreadable: boolean }> {
+	const files: string[] = [];
+	let unreadable = false;
+	for (const candidate of candidates) {
+		const inspection = await inspectScriptCandidate(candidate);
+		if (inspection.kind === "file") files.push(inspection.path);
+		else if (inspection.kind === "unreadable") unreadable = true;
+	}
+	return { files, unreadable };
+}
+
 /** Calls inside strings or comments are skipped. A non-literal write path fails closed. */
 function scanInterpreterWrites(
 	code: string,
-	language: "py" | "js",
+	language: "py" | "js" | OtherScriptLanguage,
 	targets: ExtractedTargets,
 	scriptDir?: string,
 	cwd?: string | null,
 ): void {
+	if (language !== "py" && language !== "js") {
+		scanOtherScriptLanguageWrites(code, language, targets, scriptDir);
+		return;
+	}
 	let index = 0;
 	const recognizedPathMethodIndexes = new Set<number>();
 	const pythonAliases = language === "py" ? collectPythonFileImportAliases(code) : undefined;
@@ -12809,7 +13652,7 @@ function collectFileBackedShellLoads(
  */
 function scanFileBackedScriptTargets(
 	script: string,
-	language: "py" | "js" | "shell",
+	language: "py" | "js" | "shell" | OtherScriptLanguage,
 	cwd?: string | null,
 	initialEnv?: Readonly<Record<string, string>>,
 	scriptDir?: string,
@@ -12834,6 +13677,8 @@ function scanFileBackedScriptTargets(
 	if (language === "py") {
 		collectPythonSystemWrites(script, scanned, 0, false);
 		collectPythonSubprocessLiteralWrites(script, scanned);
+	} else if (language === "ruby" || language === "perl" || language === "php" || language === "lua") {
+		collectGjcPathReferences(stripOtherScriptLanguageComments(script, language), scanned);
 	}
 	return {
 		paths: scanned.paths,
@@ -13427,6 +14272,41 @@ async function collectFileBackedInterpreterScriptTargets(
 					for (const parts of partsList) {
 						await resolvePythonParts(entries, parts, parts.join("."), true, true);
 					}
+				}
+			}
+		} else if (
+			fact.language === "ruby" ||
+			fact.language === "perl" ||
+			fact.language === "php" ||
+			fact.language === "lua"
+		) {
+			const loadAnalysis = collectScriptLocalLoads(sourceText, fact.language);
+			if (loadAnalysis.unresolved) {
+				markUndetermined(
+					`The file-backed script \`${fact.operand}\` contains a load whose target could not be verified statically; its writes could not be verified statically.`,
+				);
+			}
+			if (loadAnalysis.loads.length > SCRIPT_LOAD_COUNT_LIMIT) {
+				markUndetermined(
+					`The file-backed script \`${fact.operand}\` exceeds the ${SCRIPT_LOAD_COUNT_LIMIT}-load script inspection limit; its writes could not be verified statically.`,
+				);
+			}
+			for (const load of loadAnalysis.loads.slice(0, SCRIPT_LOAD_COUNT_LIMIT)) {
+				const candidates = scriptLoadCandidatePaths(fact.language, load, effectiveCwd, scriptRealDir);
+				const resolvedLoad = await resolveScriptLoadFiles(candidates);
+				if (resolvedLoad.files.length > 0) {
+					for (const loadedPath of resolvedLoad.files) {
+						await visit({
+							operand: loadedPath,
+							language: fact.language,
+							cwd: effectiveCwd,
+							...earlierContext,
+						});
+					}
+				} else {
+					markUndetermined(
+						`The file-backed script \`${fact.operand}\` loads \`${load.specifier}\`, which ${resolvedLoad.unreadable ? "could not be read (unreadable)" : "could not be read (not found)"}; its writes could not be verified statically.`,
+					);
 				}
 			}
 		}

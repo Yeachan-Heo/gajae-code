@@ -7810,4 +7810,72 @@ describe("third review file-backed interpreter closure", () => {
 			reason: "unknown-target",
 		});
 	});
+
+	it("inspects ruby, jruby, perl, php and lua script files for workflow-state writes", async () => {
+		const pair = await setupPair();
+		const files: Array<[string, string]> = [
+			["ok.rb", 'puts "ok"\n'],
+			["read.rb", 'puts File.read(".gjc/state/x")\n'],
+			["bad.rb", 'File.write(".gjc/state/x", "x")\n'],
+			["bad-open.rb", 'File.open(".gjc/state/x", "w") { |f| f.write("x") }\n'],
+			["bad-del.rb", 'File.delete(".gjc/state/x")\n'],
+			["bad-dir.rb", 'Dir.mkdir(".gjc/state/x")\n'],
+			["dyn.rb", 'File.write(ARGV[0], "x")\n'],
+			["ref.rb", 'File.write(ARGV[0], "x")\nputs ".gjc/state/x"\n'],
+			["exec.rb", 'system("true")\nputs ".gjc/state/x"\n'],
+			["ok.pl", 'print "ok";\n'],
+			["read.pl", 'open(my $fh, "<", ".gjc/state/x");\n'],
+			["bad.pl", 'open(my $fh, ">", ".gjc/state/x"); print $fh "x";\n'],
+			["bad-del.pl", 'unlink ".gjc/state/x";\n'],
+			["dyn.pl", 'open(my $fh, ">", $ARGV[0]);\n'],
+			["ok.php", '<?php echo "ok";\n'],
+			["read.php", '<?php echo file_get_contents(".gjc/state/x");\n'],
+			["bad.php", '<?php file_put_contents(".gjc/state/x", "x");\n'],
+			["bad-del.php", '<?php unlink(".gjc/state/x");\n'],
+			["dyn.php", '<?php file_put_contents($argv[1], "x");\n'],
+			["ok.lua", 'print("ok")\n'],
+			["read.lua", 'print(io.open(".gjc/state/x", "r"))\n'],
+			["bad.lua", 'io.open(".gjc/state/x", "w")\n'],
+			["bad-del.lua", 'os.remove(".gjc/state/x")\n'],
+			["dyn.lua", 'io.open(arg[1], "w")\n'],
+			["main.rb", 'require_relative "./helper"\n'],
+			["helper.rb", 'File.write(".gjc/state/x", "x")\n'],
+			["main.pl", 'do "./helper.pl";\n'],
+			["helper.pl", 'open(my $fh, ">", ".gjc/state/x");\n'],
+			["main.php", '<?php require "./helper.php";\n'],
+			["helper.php", '<?php file_put_contents(".gjc/state/x", "x");\n'],
+			["main.lua", 'dofile("./helper.lua")\n'],
+			["helper.lua", 'io.open(".gjc/state/x", "w")\n'],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) await Bun.write(path.join(cwd, file), body);
+		}
+		for (const command of ["ruby ok.rb", "ruby read.rb", "perl ok.pl", "perl read.pl", "php ok.php", "php read.php", "lua ok.lua", "lua read.lua"]) {
+			await expectClearBoth(pair, command);
+		}
+		for (const command of [
+			"ruby bad.rb",
+			"jruby bad.rb",
+			"ruby bad-open.rb",
+			"ruby bad-del.rb",
+			"ruby bad-dir.rb",
+			"ruby ref.rb",
+			"ruby exec.rb",
+			"perl bad.pl",
+			"perl bad-del.pl",
+			"php bad.php",
+			"php bad-del.php",
+			"lua bad.lua",
+			"lua bad-del.lua",
+			"ruby main.rb",
+			"perl main.pl",
+			"php main.php",
+			"lua main.lua",
+		]) {
+			await expectBlockedBoth(pair, command);
+		}
+		for (const command of ["ruby dyn.rb", "perl dyn.pl", "php dyn.php", "lua dyn.lua"]) {
+			await expectUndetermined(pair, command);
+		}
+	});
 });
