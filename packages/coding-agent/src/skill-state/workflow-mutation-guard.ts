@@ -1,5 +1,6 @@
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
+import * as nodeModule from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as nodeUrl from "node:url";
@@ -8967,6 +8968,280 @@ async function resolveScriptModuleSpecifier(anchorDir: string, specifier: string
 	}
 	return unreadable ? { kind: "unreadable" } : { kind: "missing" };
 }
+type WorkspaceBareSpecifierResolution =
+	| { kind: "clear" }
+	| { kind: "found"; paths: string[] }
+	| { kind: "undetermined"; detail: string };
+
+type WorkspacePackageJsonRead =
+	| { kind: "ok"; data: Record<string, unknown> }
+	| { kind: "missing" }
+	| { kind: "invalid" };
+
+function isNodeOrBunBuiltinSpecifier(specifier: string): boolean {
+	if (specifier.startsWith("node:") || specifier === "bun" || specifier.startsWith("bun:")) return true;
+	const name = specifier.split("/")[0] ?? specifier;
+	return nodeModule.builtinModules.includes(specifier) || nodeModule.builtinModules.includes(name);
+}
+
+function isLocalJavaScriptSpecifier(specifier: string): boolean {
+	return (
+		specifier.startsWith("./") ||
+		specifier.startsWith("../") ||
+		specifier.startsWith("/") ||
+		/^file:\/\//i.test(specifier)
+	);
+}
+
+function parseBareJavaScriptSpecifier(specifier: string): { name: string; subpath: string } | null {
+	if (!specifier || specifier.startsWith("#") || specifier.startsWith(".") || specifier.startsWith("/")) return null;
+	if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(specifier)) return null;
+	const parts = specifier.split("/");
+	if (specifier.startsWith("@")) {
+		if (parts.length < 2 || !parts[0] || !parts[1]) return null;
+		return { name: `${parts[0]}/${parts[1]}`, subpath: parts.slice(2).join("/") };
+	}
+	const name = parts[0] ?? "";
+	if (!name) return null;
+	return { name, subpath: parts.slice(1).join("/") };
+}
+
+function pathIsInsideNodeModules(realPath: string): boolean {
+	return realPath.split(path.sep).includes("node_modules");
+}
+
+async function readWorkspacePackageJson(dir: string): Promise<WorkspacePackageJsonRead> {
+	const packageJsonPath = path.join(dir, "package.json");
+	const inspection = await inspectScriptCandidate(packageJsonPath);
+	if (inspection.kind === "missing") return { kind: "missing" };
+	if (inspection.kind !== "file") return { kind: "invalid" };
+	try {
+		const parsed: unknown = JSON.parse(await Bun.file(inspection.path).text());
+		const record = getRecord(parsed);
+		if (!record) return { kind: "invalid" };
+		return { kind: "ok", data: record };
+	} catch {
+		return { kind: "invalid" };
+	}
+}
+
+function collectPackageExportTargets(value: unknown, wildcard: string | null, out: string[]): boolean {
+	if (typeof value === "string") {
+		if (value.includes("*")) {
+			if (wildcard === null) return false;
+			out.push(value.split("*").join(wildcard));
+		} else {
+			out.push(value);
+		}
+		return true;
+	}
+	if (value === null) return true;
+	if (Array.isArray(value)) {
+		for (const item of value) {
+			if (!collectPackageExportTargets(item, wildcard, out)) return false;
+		}
+		return true;
+	}
+	if (value && typeof value === "object") {
+		for (const item of Object.values(value)) {
+			if (!collectPackageExportTargets(item, wildcard, out)) return false;
+		}
+		return true;
+	}
+	return false;
+}
+
+async function resolvePackageExportsTargets(
+	packageRoot: string,
+	exportsValue: unknown,
+	request: string,
+): Promise<WorkspaceBareSpecifierResolution> {
+	const selections: Array<{ value: unknown; wildcard: string | null }> = [];
+	if (exportsValue === null) {
+		return { kind: "undetermined", detail: "package exports did not expose the requested subpath" };
+	}
+	if (typeof exportsValue === "string" || Array.isArray(exportsValue)) {
+		if (request !== ".") {
+			return { kind: "undetermined", detail: "package exports only expose the package root" };
+		}
+		selections.push({ value: exportsValue, wildcard: null });
+	} else if (typeof exportsValue === "object") {
+		const record = exportsValue as Record<string, unknown>;
+		const keys = Object.keys(record);
+		const subpathKeys = keys.filter(key => key.startsWith("."));
+		if (subpathKeys.length === 0) {
+			if (request !== ".") {
+				return { kind: "undetermined", detail: "package conditional exports only expose the package root" };
+			}
+			selections.push({ value: exportsValue, wildcard: null });
+		} else {
+			const exact = subpathKeys.filter(key => !key.includes("*") && key === request);
+			if (exact.length > 0) {
+				for (const key of exact) selections.push({ value: record[key], wildcard: null });
+			} else {
+				for (const key of subpathKeys) {
+					if (!key.includes("*")) continue;
+					const star = key.indexOf("*");
+					const prefix = key.slice(0, star);
+					const suffix = key.slice(star + 1);
+					if (!request.startsWith(prefix) || !request.endsWith(suffix)) continue;
+					if (request.length < prefix.length + suffix.length) continue;
+					const wildcard = request.slice(prefix.length, request.length - suffix.length);
+					selections.push({ value: record[key], wildcard });
+				}
+			}
+			if (selections.length === 0) {
+				return { kind: "undetermined", detail: "package exports did not match the requested subpath" };
+			}
+		}
+	} else {
+		return { kind: "undetermined", detail: "package exports had an unsupported shape" };
+	}
+	const targets: string[] = [];
+	for (const selection of selections) {
+		if (!collectPackageExportTargets(selection.value, selection.wildcard, targets)) {
+			return { kind: "undetermined", detail: "package exports contained an unsupported target" };
+		}
+	}
+	if (targets.length === 0) {
+		return { kind: "undetermined", detail: "package exports did not expose a target" };
+	}
+	const found = new Set<string>();
+	for (const target of targets) {
+		if (!target.startsWith("./")) continue;
+		const resolved = await resolveScriptModuleSpecifier(packageRoot, target);
+		if (resolved.kind === "found") {
+			for (const resolvedPath of resolved.paths) found.add(resolvedPath);
+		}
+	}
+	if (found.size > 0) return { kind: "found", paths: [...found] };
+	return { kind: "undetermined", detail: "package exports target could not be resolved" };
+}
+
+async function resolveWorkspacePackageRootTargets(
+	packageRoot: string,
+	packageJson: Record<string, unknown> | undefined,
+	request: string,
+): Promise<WorkspaceBareSpecifierResolution> {
+	if (packageJson && Object.hasOwn(packageJson, "exports") && packageJson.exports !== undefined) {
+		return resolvePackageExportsTargets(packageRoot, packageJson.exports, request);
+	}
+	const found = new Set<string>();
+	const collectTarget = async (target: string): Promise<void> => {
+		const resolved = await resolveScriptModuleSpecifier(packageRoot, target);
+		if (resolved.kind === "found") {
+			for (const resolvedPath of resolved.paths) found.add(resolvedPath);
+		}
+	};
+	if (request === ".") {
+		if (typeof packageJson?.module === "string") await collectTarget(packageJson.module);
+		if (typeof packageJson?.main === "string") await collectTarget(packageJson.main);
+		if (found.size === 0) {
+			for (const extension of FILE_BACKED_JS_IMPORT_EXTENSIONS) await collectTarget(`./index${extension}`);
+		}
+	} else {
+		const subpath = request.slice(2);
+		if (!subpath || subpath.includes("..")) {
+			return { kind: "undetermined", detail: "package subpath could not be resolved" };
+		}
+		await collectTarget(`./${subpath}`);
+	}
+	if (found.size > 0) return { kind: "found", paths: [...found] };
+	return { kind: "undetermined", detail: "workspace package source could not be resolved" };
+}
+
+function tsconfigPathKeyMatches(key: string, specifier: string): boolean {
+	if (!key.includes("*")) return key === specifier;
+	const star = key.indexOf("*");
+	const prefix = key.slice(0, star);
+	const suffix = key.slice(star + 1);
+	return (
+		specifier.startsWith(prefix) && specifier.endsWith(suffix) && specifier.length >= prefix.length + suffix.length
+	);
+}
+
+async function matchesTsconfigPathAlias(anchorDir: string, specifier: string): Promise<boolean> {
+	let dir = path.resolve(anchorDir);
+	while (true) {
+		const configPath = path.join(dir, "tsconfig.json");
+		const inspection = await inspectScriptCandidate(configPath);
+		if (inspection.kind === "file") {
+			try {
+				const parsed: unknown = JSON.parse(await Bun.file(inspection.path).text());
+				const compilerOptions = getRecord(getRecord(parsed)?.compilerOptions);
+				const paths = getRecord(compilerOptions?.paths);
+				if (paths && Object.keys(paths).some(key => tsconfigPathKeyMatches(key, specifier))) return true;
+			} catch {}
+			return false;
+		}
+		const parent = path.dirname(dir);
+		if (parent === dir) break;
+		dir = parent;
+	}
+	return false;
+}
+
+async function resolveBareJavaScriptSpecifier(
+	anchorDir: string,
+	specifier: string,
+): Promise<WorkspaceBareSpecifierResolution> {
+	if (await matchesTsconfigPathAlias(anchorDir, specifier)) {
+		return { kind: "undetermined", detail: "matches a tsconfig paths alias" };
+	}
+	const parsed = parseBareJavaScriptSpecifier(specifier);
+	if (!parsed) return { kind: "undetermined", detail: "bare specifier could not be parsed" };
+	const request = parsed.subpath ? `./${parsed.subpath}` : ".";
+	let dir = path.resolve(anchorDir);
+	const selfRoot = await (async (): Promise<{ root: string; data: Record<string, unknown> } | undefined> => {
+		while (true) {
+			const read = await readWorkspacePackageJson(dir);
+			if (read.kind === "ok") {
+				return read.data.name === parsed.name ? { root: dir, data: read.data } : undefined;
+			}
+			if (read.kind === "invalid") return undefined;
+			const parent = path.dirname(dir);
+			if (parent === dir) return undefined;
+			dir = parent;
+		}
+	})();
+	if (selfRoot) {
+		if (pathIsInsideNodeModules(selfRoot.root)) return { kind: "clear" };
+		return resolveWorkspacePackageRootTargets(selfRoot.root, selfRoot.data, request);
+	}
+	let current = path.resolve(anchorDir);
+	let candidateReal: string | undefined;
+	while (true) {
+		const candidate = path.join(current, "node_modules", parsed.name);
+		const inspection = await inspectScriptCandidate(candidate);
+		if (inspection.kind === "missing") {
+			const parent = path.dirname(current);
+			if (parent === current) break;
+			current = parent;
+			continue;
+		}
+		if (inspection.kind === "unreadable") {
+			return { kind: "undetermined", detail: "node_modules package could not be read" };
+		}
+		if (inspection.kind === "file") {
+			return pathIsInsideNodeModules(inspection.path)
+				? { kind: "clear" }
+				: { kind: "undetermined", detail: "workspace package path was not a directory" };
+		}
+		candidateReal = await fs.realpath(candidate).catch(() => undefined);
+		if (!candidateReal) return { kind: "undetermined", detail: "node_modules package link could not be resolved" };
+		break;
+	}
+	if (!candidateReal) {
+		return { kind: "undetermined", detail: "package was not found in node_modules or as a self import" };
+	}
+	if (pathIsInsideNodeModules(candidateReal)) return { kind: "clear" };
+	const read = await readWorkspacePackageJson(candidateReal);
+	if (read.kind === "invalid") {
+		return { kind: "undetermined", detail: "workspace package.json could not be read" };
+	}
+	return resolveWorkspacePackageRootTargets(candidateReal, read.kind === "ok" ? read.data : undefined, request);
+}
+
 const PYTHON_BUILTIN_MODULES = new Set([
 	"__future__",
 	"abc",
@@ -9080,15 +9355,10 @@ function fileBackedJavaScriptIsOpaque(script: string): boolean {
 	return interpreterCodeContainsWriteApi(script, "js", undefined, { allowLiteralFilesystemModules: true });
 }
 
-function collectJavaScriptRelativeImportSpecifiers(script: string): string[] {
+function collectJavaScriptImportSpecifiers(script: string): string[] {
 	const specs = new Set<string>();
 	const addSource = (source: string | undefined): void => {
 		if (!source) return;
-		if (
-			!(source.startsWith("./") || source.startsWith("../") || source.startsWith("/") || /^file:\/\//i.test(source))
-		) {
-			return;
-		}
 		specs.add(source);
 	};
 	const addRaw = (raw: string | undefined): void => {
@@ -11978,23 +12248,51 @@ async function collectFileBackedInterpreterScriptTargets(
 				`The file-backed script \`${fact.operand}\` path could not be resolved statically; its relative imports were not inspected.`,
 			);
 		} else if (fact.language === "js") {
-			for (const specifier of collectJavaScriptRelativeImportSpecifiers(sourceText)) {
-				const resolved = await resolveScriptModuleSpecifier(scriptRealDir, specifier);
-				if (resolved.kind === "found") {
-					for (const resolvedPath of resolved.paths) {
+			for (const specifier of collectJavaScriptImportSpecifiers(sourceText)) {
+				if (isLocalJavaScriptSpecifier(specifier)) {
+					const resolved = await resolveScriptModuleSpecifier(scriptRealDir, specifier);
+					if (resolved.kind === "found") {
+						for (const resolvedPath of resolved.paths) {
+							await visit({ operand: resolvedPath, language: "js", cwd: effectiveCwd, ...earlierContext });
+						}
+						continue;
+					}
+					const detail =
+						resolved.kind === "undetermined"
+							? "could not be resolved"
+							: resolved.kind === "unreadable"
+								? "could not be read (unreadable)"
+								: "could not be read (not found)";
+					markUndetermined(
+						`The file-backed script \`${fact.operand}\` imports \`${specifier}\`, which ${detail}; its writes could not be verified statically.`,
+					);
+					continue;
+				}
+				if (isNodeOrBunBuiltinSpecifier(specifier)) continue;
+				if (specifier.startsWith("#")) {
+					markUndetermined(
+						`The file-backed script \`${fact.operand}\` imports \`${specifier}\`, which uses package imports resolution and could not be resolved statically; its writes could not be verified statically.`,
+					);
+					continue;
+				}
+				if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(specifier)) {
+					markUndetermined(
+						`The file-backed script \`${fact.operand}\` imports \`${specifier}\`, which uses an unsupported module scheme; its writes could not be verified statically.`,
+					);
+					continue;
+				}
+				const bare = await resolveBareJavaScriptSpecifier(scriptRealDir, specifier);
+				if (bare.kind === "found") {
+					for (const resolvedPath of bare.paths) {
 						await visit({ operand: resolvedPath, language: "js", cwd: effectiveCwd, ...earlierContext });
 					}
 					continue;
 				}
-				const detail =
-					resolved.kind === "undetermined"
-						? "could not be resolved"
-						: resolved.kind === "unreadable"
-							? "could not be read (unreadable)"
-							: "could not be read (not found)";
-				markUndetermined(
-					`The file-backed script \`${fact.operand}\` imports \`${specifier}\`, which ${detail}; its writes could not be verified statically.`,
-				);
+				if (bare.kind === "undetermined") {
+					markUndetermined(
+						`The file-backed script \`${fact.operand}\` imports \`${specifier}\`, which could not be resolved statically (${bare.detail}); its writes could not be verified statically.`,
+					);
+				}
 			}
 			const workerAnalysis = analyzeJavaScriptWorkerLoads(sourceText);
 			if (workerAnalysis.undetermined) {

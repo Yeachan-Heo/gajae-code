@@ -6544,6 +6544,77 @@ describe("third review file-backed interpreter closure", () => {
 		}
 	});
 
+	it("follows workspace package imports, self imports, and package exports while leaving installed packages clear", async () => {
+		const pair = await setupPair();
+		const badBody =
+			'import { writeFileSync } from "node:fs"; writeFileSync(".gjc/state/x", "x");\nexport const v = 1;\n';
+		const importsBody =
+			'import { writeFileSync } from "node:fs"; writeFileSync(".gjc/state/x", "x");\nexport function put(p: string) { writeFileSync(p, "x"); }\n';
+		const files: Array<[string, string]> = [
+			[
+				"packages/w/package.json",
+				'{"name":"@x/w","exports":{".":"./src/index.ts","./sub":{"import":"./src/sub.ts", "require":"./src/sub.ts"},"./g/*":"./src/g/*.ts"}}\n',
+			],
+			["packages/w/src/index.ts", badBody],
+			["packages/w/src/sub.ts", badBody],
+			["packages/w/src/g/one.ts", badBody],
+			["packages/mod/package.json", '{"name":"@x/mod","module":"./safe.ts","main":"./main.ts"}\n'],
+			["packages/mod/safe.ts", "export const v = 1;\n"],
+			["packages/mod/main.ts", importsBody],
+			["packages/idx/package.json", '{"name":"@x/idx"}\n'],
+			["packages/idx/index.ts", badBody],
+			["packages/self/package.json", '{"name":"@x/self","main":"./main.ts"}\n'],
+			["packages/self/src/consumer.ts", 'import "@x/self";\nconsole.log(1);\n'],
+			["packages/self/main.ts", badBody],
+			["node_modules/inst/package.json", '{"name":"inst","main":"./i.js"}\n'],
+			["node_modules/inst/i.js", badBody],
+			["imports/w-export.ts", 'import "@x/w";\n'],
+			["imports/w-sub.ts", 'export { v } from "@x/w/sub";\n'],
+			["imports/w-pattern.ts", 'const m = await import("@x/w/g/one");\nconsole.log(m);\n'],
+			["imports/w-require.ts", 'require("@x/w");\n'],
+			["imports/mod.ts", 'import "@x/mod";\n'],
+			["imports/idx.ts", 'import "@x/idx";\n'],
+			["imports/inst.ts", 'import i from "inst";\nconsole.log(i);\n'],
+			["imports/typeonly.ts", 'import type { T } from "@x/w";\nconsole.log(1);\n'],
+			[
+				"imports/builtins.ts",
+				'import * as fs from "node:fs";\nimport { test } from "bun:test";\nconsole.log(fs, test);\n',
+			],
+			["imports/hash.ts", 'import "#in";\n'],
+			["imports/unknown.ts", 'import "missing-pkg";\n'],
+			["imports/tsalias.ts", 'import "@/z";\n'],
+			["tsconfig.json", '{"compilerOptions":{"paths":{"@/*":["./aliased/*"]}}}\n'],
+			["aliased/z.ts", badBody],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) {
+				await fs.mkdir(path.dirname(path.join(cwd, file)), { recursive: true });
+				await Bun.write(path.join(cwd, file), body);
+			}
+			await fs.mkdir(path.join(cwd, "node_modules/@x"), { recursive: true });
+			for (const name of ["w", "mod", "idx"]) {
+				await fs.symlink(path.join(cwd, "packages", name), path.join(cwd, "node_modules/@x", name));
+			}
+		}
+		for (const command of [
+			"bun imports/w-export.ts",
+			"bun imports/w-sub.ts",
+			"bun imports/w-pattern.ts",
+			"bun imports/w-require.ts",
+			"bun imports/mod.ts",
+			"bun imports/idx.ts",
+			"bun packages/self/src/consumer.ts",
+		]) {
+			await expectBlockedBoth(pair, command);
+		}
+		for (const command of ["bun imports/inst.ts", "bun imports/typeonly.ts", "bun imports/builtins.ts"]) {
+			await expectClearBoth(pair, command);
+		}
+		for (const command of ["bun imports/hash.ts", "bun imports/unknown.ts", "bun imports/tsalias.ts"]) {
+			await expectUndetermined(pair, command);
+		}
+	});
+
 	it("follows literal file-backed shell source and eval and marks dynamic forms undetermined", async () => {
 		const pair = await setupPair();
 		const files: Array<[string, string]> = [
