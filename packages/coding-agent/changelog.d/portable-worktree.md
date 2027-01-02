@@ -1,0 +1,3 @@
+### Added
+
+- Added public opt-in SDK handoff APIs (`capturePortableWorktree` and `restorePortableWorktree`) that package unpushed commits plus staged, unstaged, and explicitly selected untracked changes into a reviewed, digest-pinned package and restore them into a fresh detached worktree. Capture is read-only against the source checkout; restore verifies objects in quarantine, refuses sensitive paths/history, unsafe links, submodules, and oversize transfers, and disables hooks and filters during transfer. Failed restoration may leave a partial worktree for manual reconciliation; shared Git objects are never purged. Default transfer limit is 32 MiB.
