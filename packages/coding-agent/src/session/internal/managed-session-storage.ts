@@ -4731,9 +4731,11 @@ export class ManagedSessionDescendantStore {
 		if (!this.#pendingWorkRoot) return { entries: [], keyDirs: [] };
 		const resolvedParent = path.resolve(parentPath);
 		const ownRootPath = path.resolve(this.#pendingWorkRoot.canonicalPath);
-		const entries: LoadedPendingWorkMarker[] = [];
-		const keyDirs: string[] = [];
-		let occupied = 0;
+		const state: {
+			entries: LoadedPendingWorkMarker[];
+			keyDirs: string[];
+			occupied: number;
+		} = { entries: [], keyDirs: [], occupied: 0 };
 		// Another configured root can reach the same physical parent, and every marker
 		// root is an ancestor of that parent. Look up one fixed key path per ancestor
 		// without listing the parent. Security failures in an ancestor that is not this
@@ -4741,143 +4743,137 @@ export class ManagedSessionDescendantStore {
 		let ancestor = path.dirname(resolvedParent);
 		for (;;) {
 			const rootPath = path.resolve(ancestor);
-			const own = rootPath === ownRootPath;
 			const components = pendingWorkAncestorComponents(rootPath, resolvedParent);
-			if (components) {
-				const markerRoot = path.join(rootPath, PENDING_WORK_ROOT_NAME);
-				let rootStat: fs.BigIntStats | undefined;
-				try {
-					rootStat = lstatBigIntMaybeSync(markerRoot);
-				} catch (error) {
-					if (own && (error as NodeJS.ErrnoException).code !== "ENAMETOOLONG") throw error;
-				}
-				if (rootStat && !pendingWorkMarkerParentRepresentableForComponents(rootPath, resolvedParent, components))
-					rootStat = undefined;
-				if (rootStat) {
-					if (!pendingWorkDirectorySecure(markerRoot, rootStat)) {
-						if (own) throw pendingWorkInvalid();
-					} else {
-						const keyDir = path.join(markerRoot, pendingWorkParentKeyForComponents(components));
-						let keyStat: fs.BigIntStats | undefined;
-						try {
-							keyStat = lstatBigIntMaybeSync(keyDir);
-						} catch (error) {
-							if (own && (error as NodeJS.ErrnoException).code !== "ENAMETOOLONG") throw error;
-						}
-						if (keyStat) {
-							if (!pendingWorkDirectorySecure(keyDir, keyStat)) {
-								if (own) throw pendingWorkInvalid();
-							} else {
-								keyDirs.push(keyDir);
-								const authority: PendingWorkMarkerAuthority = { canonicalPath: rootPath };
-								let directory: fs.Dir | undefined;
-								try {
-									directory = fs.opendirSync(keyDir);
-								} catch (error) {
-									if (!isEnoent(error) && own) throw error;
-								}
-								if (directory) {
-									try {
-										for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
-											const name = entry.name;
-											if (PENDING_WORK_TEMP_NAME.test(name)) {
-												const tempPath = path.join(keyDir, name);
-												const named = lstatBigIntMaybeSync(tempPath);
-												if (!named) continue;
-												if (!named.isFile() || named.isSymbolicLink()) throw pendingWorkInvalid();
-												if (
-													Number(named.mtimeNs / 1_000_000n) <= Date.now() - SCRUBBED_REMNANT_MIN_AGE_MS &&
-													!this.#pendingWorkMarkerStagingIsRetained(authority, keyDir, tempPath)
-												) {
-													removeOwnEntry(
-														tempPath,
-														{
-															dev: canonicalDeviceId(named.dev),
-															ino: canonicalFileId(named.ino),
-														},
-														"pending-work marker staging",
-													);
-													if (!lstatBigIntMaybeSync(tempPath)) continue;
-												}
-												occupied++;
-												if (occupied > REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT)
-													throw new Error("managed_replace_cleanup_receipt_limit_exceeded");
-												continue;
-											}
-											if (!PENDING_WORK_MARKER_NAME.test(name)) throw pendingWorkInvalid();
-											const markerPath = path.join(keyDir, name);
-											const snapshot = capturePendingWorkMarkerStrict(markerPath);
-											if (!snapshot) continue;
-											const marker = parsePendingWorkMarker(snapshot.bytes);
-											let markerParentPath: string;
-											try {
-												markerParentPath = pendingWorkParentPath(
-													authority,
-													validatePendingWorkParentComponents(marker.parentComponents),
-												);
-											} catch {
-												throw pendingWorkInvalid();
-											}
-											if (path.resolve(markerParentPath) !== resolvedParent) throw pendingWorkInvalid();
-											const pendingExists = marker.pendingName
-												? pendingWorkPathExists(markerParentPath, marker.pendingName)
-												: false;
-											const cleanupExists = marker.cleanupName
-												? pendingWorkPathExists(markerParentPath, marker.cleanupName)
-												: false;
-											if (!pendingExists && !cleanupExists) {
-												if (
-													this.#isRetainedReservedPendingWorkMarker(
-														markerParentPath,
-														markerPath,
-														marker,
-														snapshot,
-													)
-												) {
-													occupied++;
-													if (occupied > REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT)
-														throw new Error("managed_replace_cleanup_receipt_limit_exceeded");
-													continue;
-												}
-												if (
-													!this.#removeOrphanPendingWorkMarker(
-														markerParentPath,
-														markerPath,
-														snapshot.identity,
-														marker,
-													)
-												) {
-													occupied++;
-													if (occupied > REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT)
-														throw new Error("managed_replace_cleanup_receipt_limit_exceeded");
-												}
-												continue;
-											}
-											occupied++;
-											if (occupied > REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT)
-												throw new Error("managed_replace_cleanup_receipt_limit_exceeded");
-											entries.push({
-												markerPath,
-												keyDir,
-												parentPath: markerParentPath,
-												marker,
-												identity: snapshot.identity,
-											});
-										}
-									} finally {
-										directory.closeSync();
-									}
-								}
-							}
-						}
-					}
-				}
-			}
+			if (components)
+				this.#loadPendingWorkMarkerAuthority(rootPath, rootPath === ownRootPath, resolvedParent, components, state);
 			const next = path.dirname(ancestor);
 			if (next === ancestor) break;
 			ancestor = next;
 		}
-		return { entries, keyDirs };
+		return { entries: state.entries, keyDirs: state.keyDirs };
+	}
+
+	#loadPendingWorkMarkerAuthority(
+		rootPath: string,
+		own: boolean,
+		resolvedParent: string,
+		components: readonly string[],
+		state: {
+			entries: LoadedPendingWorkMarker[];
+			keyDirs: string[];
+			occupied: number;
+		},
+	): void {
+		const markerRoot = path.join(rootPath, PENDING_WORK_ROOT_NAME);
+		let rootStat: fs.BigIntStats | undefined;
+		try {
+			rootStat = lstatBigIntMaybeSync(markerRoot);
+		} catch (error) {
+			if (own && (error as NodeJS.ErrnoException).code !== "ENAMETOOLONG") throw error;
+		}
+		if (!rootStat) return;
+		if (!pendingWorkMarkerParentRepresentableForComponents(rootPath, resolvedParent, components)) return;
+		if (!pendingWorkDirectorySecure(markerRoot, rootStat)) {
+			if (own) throw pendingWorkInvalid();
+			return;
+		}
+		const keyDir = path.join(markerRoot, pendingWorkParentKeyForComponents(components));
+		let keyStat: fs.BigIntStats | undefined;
+		try {
+			keyStat = lstatBigIntMaybeSync(keyDir);
+		} catch (error) {
+			if (own && (error as NodeJS.ErrnoException).code !== "ENAMETOOLONG") throw error;
+		}
+		if (!keyStat) return;
+		if (!pendingWorkDirectorySecure(keyDir, keyStat)) {
+			if (own) throw pendingWorkInvalid();
+			return;
+		}
+		state.keyDirs.push(keyDir);
+		const authority: PendingWorkMarkerAuthority = { canonicalPath: rootPath };
+		let directory: fs.Dir | undefined;
+		try {
+			directory = fs.opendirSync(keyDir);
+		} catch (error) {
+			if (!isEnoent(error) && own) throw error;
+		}
+		if (!directory) return;
+		try {
+			for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
+				const name = entry.name;
+				if (PENDING_WORK_TEMP_NAME.test(name)) {
+					const tempPath = path.join(keyDir, name);
+					const named = lstatBigIntMaybeSync(tempPath);
+					if (!named) continue;
+					if (!named.isFile() || named.isSymbolicLink()) throw pendingWorkInvalid();
+					if (
+						Number(named.mtimeNs / 1_000_000n) <= Date.now() - SCRUBBED_REMNANT_MIN_AGE_MS &&
+						!this.#pendingWorkMarkerStagingIsRetained(authority, keyDir, tempPath)
+					) {
+						removeOwnEntry(
+							tempPath,
+							{
+								dev: canonicalDeviceId(named.dev),
+								ino: canonicalFileId(named.ino),
+							},
+							"pending-work marker staging",
+						);
+						if (!lstatBigIntMaybeSync(tempPath)) continue;
+					}
+					state.occupied++;
+					if (state.occupied > REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT)
+						throw new Error("managed_replace_cleanup_receipt_limit_exceeded");
+					continue;
+				}
+				if (!PENDING_WORK_MARKER_NAME.test(name)) throw pendingWorkInvalid();
+				const markerPath = path.join(keyDir, name);
+				const snapshot = capturePendingWorkMarkerStrict(markerPath);
+				if (!snapshot) continue;
+				const marker = parsePendingWorkMarker(snapshot.bytes);
+				let markerParentPath: string;
+				try {
+					markerParentPath = pendingWorkParentPath(
+						authority,
+						validatePendingWorkParentComponents(marker.parentComponents),
+					);
+				} catch {
+					throw pendingWorkInvalid();
+				}
+				if (path.resolve(markerParentPath) !== resolvedParent) throw pendingWorkInvalid();
+				const pendingExists = marker.pendingName
+					? pendingWorkPathExists(markerParentPath, marker.pendingName)
+					: false;
+				const cleanupExists = marker.cleanupName
+					? pendingWorkPathExists(markerParentPath, marker.cleanupName)
+					: false;
+				if (!pendingExists && !cleanupExists) {
+					if (this.#isRetainedReservedPendingWorkMarker(markerParentPath, markerPath, marker, snapshot)) {
+						state.occupied++;
+						if (state.occupied > REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT)
+							throw new Error("managed_replace_cleanup_receipt_limit_exceeded");
+						continue;
+					}
+					if (!this.#removeOrphanPendingWorkMarker(markerParentPath, markerPath, snapshot.identity, marker)) {
+						state.occupied++;
+						if (state.occupied > REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT)
+							throw new Error("managed_replace_cleanup_receipt_limit_exceeded");
+					}
+					continue;
+				}
+				state.occupied++;
+				if (state.occupied > REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT)
+					throw new Error("managed_replace_cleanup_receipt_limit_exceeded");
+				state.entries.push({
+					markerPath,
+					keyDir,
+					parentPath: markerParentPath,
+					marker,
+					identity: snapshot.identity,
+				});
+			}
+		} finally {
+			directory.closeSync();
+		}
 	}
 
 	#removeEmptyPendingWorkKeyDir(keyDir: string): void {
