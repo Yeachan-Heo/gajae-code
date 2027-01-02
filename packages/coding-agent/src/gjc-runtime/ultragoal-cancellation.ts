@@ -482,7 +482,7 @@ async function markStopRecoveryReceiptPublished(
 				0o600,
 			);
 			try {
-				await handle.write(Buffer.from(`${digest}\n`));
+				await Bun.write(Bun.file(handle.fd), `${digest}\n`);
 				await handle.chmod(0o600);
 				await handle.sync();
 			} finally {
