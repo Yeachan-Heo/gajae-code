@@ -5,6 +5,8 @@ import { PublicCommandFailure, renderPublicCommandFailure } from "../src/cli/pub
 import { runSdkSessionCli, type SdkSessionCliDependencies, sdkPublicFailure } from "../src/sdk/cli/session-cli";
 
 const captured: { requests: unknown[]; listCalls: number } = { requests: [], listCalls: 0 };
+let listSessionsOverride: unknown[] | undefined;
+let executeQueue: unknown[] = [];
 let executeResult: unknown = {
 	ok: true,
 	operation: "session.close",
@@ -18,7 +20,7 @@ const lifecycle: SdkSessionCliDependencies["lifecycleService"] = {
 			operation: "session.list",
 			result: {
 				indexSeq: 1,
-				sessions: [
+				sessions: listSessionsOverride ?? [
 					{
 						sessionId: "sess-1",
 						endpointGeneration: 3,
@@ -33,7 +35,7 @@ const lifecycle: SdkSessionCliDependencies["lifecycleService"] = {
 	},
 	execute: async (request: unknown) => {
 		captured.requests.push(request);
-		return executeResult;
+		return executeQueue.length > 0 ? executeQueue.shift() : executeResult;
 	},
 } as unknown as SdkSessionCliDependencies["lifecycleService"];
 
@@ -73,6 +75,8 @@ async function run(args: Record<string, unknown>): Promise<{ outputs: unknown[];
 beforeEach(() => {
 	captured.requests = [];
 	captured.listCalls = 0;
+	listSessionsOverride = undefined;
+	executeQueue = [];
 	executeResult = { ok: true, operation: "session.close", result: { sessionId: "sess-1" } };
 });
 
@@ -154,6 +158,60 @@ test("a retried close replays the identical request key for one endpoint generat
 
 test("an explicit idempotency key wins over the derived one", async () => {
 	await run({ action: "close", sessionId: "sess-1", idempotencyKey: "attempt-7" });
+	expect(captured.requests[0]).toMatchObject({ requestKey: "attempt-7" });
+});
+
+test("a stored terminal_uncertain close response retries with a derived recovery key", async () => {
+	listSessionsOverride = [
+		{
+			sessionId: "sess-1",
+			endpointGeneration: 3,
+			endpointIncarnation: "a".repeat(64),
+			live: false,
+			terminalUncertain: true,
+		},
+	];
+	executeQueue = [
+		{
+			ok: false,
+			operation: "session.close",
+			certainty: "uncertain",
+			error: { code: "terminal_uncertain", message: "Private broker details" },
+		},
+		{ ok: true, operation: "session.close", result: { sessionId: "sess-1" } },
+	];
+	const { outputs, exitCode } = await run({ action: "close", sessionId: "sess-1" });
+	expect(exitCode).toBeUndefined();
+	expect(outputs[0]).toMatchObject({ ok: true, operation: "session.close" });
+	const keys = captured.requests.map(request => (request as { requestKey: string }).requestKey);
+	expect(keys).toEqual([
+		`sdk:session-cli:session.close:sess-1:3:${"a".repeat(64)}`,
+		`sdk:session-cli:session.close:sess-1:3:${"a".repeat(64)}:recovery`,
+	]);
+});
+
+test("an explicit idempotency key does not auto-retry a terminal_uncertain close response", async () => {
+	listSessionsOverride = [
+		{
+			sessionId: "sess-1",
+			endpointGeneration: 3,
+			endpointIncarnation: "a".repeat(64),
+			live: false,
+			terminalUncertain: true,
+		},
+	];
+	executeQueue = [
+		{
+			ok: false,
+			operation: "session.close",
+			certainty: "uncertain",
+			error: { code: "terminal_uncertain", message: "Private broker details" },
+		},
+		{ ok: true, operation: "session.close", result: { sessionId: "sess-1" } },
+	];
+	const { exitCode } = await run({ action: "close", sessionId: "sess-1", idempotencyKey: "attempt-7" });
+	expect(exitCode).toBe(1);
+	expect(captured.requests).toHaveLength(1);
 	expect(captured.requests[0]).toMatchObject({ requestKey: "attempt-7" });
 });
 
