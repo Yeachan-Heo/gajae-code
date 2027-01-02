@@ -1605,6 +1605,63 @@ describe("named-claim artifact lookup", () => {
 		},
 	);
 
+	it.skipIf(process.platform !== "linux")(
+		"preserves a deep path-backed claim on fail-closed preflight and uses the directory-fd demotion branch",
+		async () => {
+			const previous = ManagedSessionStorageTestHooks.forcePathBacked;
+			ManagedSessionStorageTestHooks.forcePathBacked = true;
+			try {
+				const { root } = await openRoot(0);
+				let dir = path.join(root, "deep");
+				await fsp.mkdir(dir, { mode: 0o700 });
+				while (Buffer.byteLength(dir) < 3900) {
+					dir = path.join(dir, "d".repeat(100));
+					await fsp.mkdir(dir, { mode: 0o700 });
+				}
+				const remaining = 4070 - Buffer.byteLength(dir) - 1;
+				if (remaining > 0) {
+					dir = path.join(dir, "e".repeat(remaining));
+					await fsp.mkdir(dir, { mode: 0o700 });
+				}
+				expect(Buffer.byteLength(dir)).toBe(4070);
+				const store = new ManagedSessionDescendantStore(managedDirectoryRoot(root), dir);
+				stores.push(store);
+				const manager = new ArtifactManager(store);
+				// Initializes the manager before the deep claim and receipt exist.
+				await expect(manager.save("warm", "read")).rejects.toThrow("ENAMETOOLONG");
+				const id = "1000000000000000";
+				const withDirectoryFd = <T>(run: (named: (name: string) => string) => T): T => {
+					const { O_RDONLY, O_DIRECTORY } = fsSync.constants;
+					const directoryFd = fsSync.openSync(dir, O_RDONLY | (O_DIRECTORY ?? 0));
+					try {
+						return run(name => path.join(`/proc/self/fd/${directoryFd}`, name));
+					} finally {
+						fsSync.closeSync(directoryFd);
+					}
+				};
+				withDirectoryFd(write => {
+					fsSync.writeFileSync(write(`.artifact-id-${id}`), `${id}.b.log`, { flag: "wx", mode: 0o600 });
+					fsSync.writeFileSync(write(".gjc-replace-cleanup-invalid"), "garbage", {
+						flag: "wx",
+						mode: 0o600,
+					});
+				});
+				await expect(manager.replaceNamed(`${id}.a.log`, "two")).rejects.toThrow(
+					"managed_replace_cleanup_receipt_invalid",
+				);
+				expect(withDirectoryFd(read => fsSync.readFileSync(read(`.artifact-id-${id}`), "utf8"))).toBe(
+					`${id}.b.log`,
+				);
+				withDirectoryFd(remove => fsSync.unlinkSync(remove(".gjc-replace-cleanup-invalid")));
+				await expect(manager.replaceNamed(`${id}.a.log`, "two")).rejects.toThrow("ENAMETOOLONG");
+				expect(withDirectoryFd(read => fsSync.readFileSync(read(`.artifact-id-${id}`), "utf8"))).toBe("");
+			} finally {
+				if (previous === undefined) delete ManagedSessionStorageTestHooks.forcePathBacked;
+				else ManagedSessionStorageTestHooks.forcePathBacked = previous;
+			}
+		},
+	);
+
 	it("empties a named claim when save fails after publishing its claim", async () => {
 		for (const targetKind of ["plain", "store"] as const) {
 			const { store, dir } = await openRoot(0);

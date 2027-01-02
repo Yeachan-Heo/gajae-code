@@ -3411,6 +3411,12 @@ export class ManagedSessionDescendantStore {
 		this.#assertBound();
 	}
 
+	/** Run the fail-closed mutation preflight for a raw path write outside the store's writers. */
+	assertMutationPreflight(): void {
+		this.#beforeMutation();
+		this.#assertBound();
+	}
+
 	verifyRootSecurity(): void {
 		this.#assertBound();
 		if (this.#authority) {
