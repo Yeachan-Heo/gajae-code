@@ -952,9 +952,11 @@ async function readLegacyStopRecoveryReceipt(
 	if (typeof parsed.hmac !== "string" || !HOST_AUTH_PATTERN.test(parsed.hmac)) return undefined;
 	const hasCurrentFields = "payload" in parsed || "hostAuth" in parsed || "hostAuthKeyId" in parsed;
 	if (hasCurrentFields) {
-		// Current-format receipts carry their payload and host envelope; match them
-		// against the candidate envelope so a payload-bearing receipt remains
-		// discoverable when its index or key is unavailable.
+		// Current-format receipts are indexed evidence. Keep the pre-indexing rule
+		// that an unindexed current receipt is not authoritative with a usable key
+		// (a failed workspace publication can leave one behind); only the missing/
+		// malformed-key gap falls back to candidate-envelope matching.
+		if (usableKey !== undefined) return undefined;
 		if (!("payload" in parsed) || !("hostAuth" in parsed) || !("hostAuthKeyId" in parsed)) return undefined;
 		if (parsed.payload !== expected.payload || parsed.hostAuth !== expected.hostAuth) return undefined;
 		const parsedKeyId = parsed.hostAuthKeyId === null ? undefined : parsed.hostAuthKeyId;

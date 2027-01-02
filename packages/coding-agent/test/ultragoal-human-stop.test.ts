@@ -6543,12 +6543,15 @@ describe("human-authoritative Ultragoal stop", () => {
 				expect(await readStoppedHistoryState(root, legacySession)).toBe("stopped");
 				await writeMalformedKeys();
 				expect(await isUltragoalRunHeld(root, legacySession)).toBe(true);
-
-				// A genuine resume in the same missing-key/lost-marker state is not undone.
+				// Restoring a usable key must not make an unindexed current receipt
+				// authoritative (a failed workspace publication can leave one behind).
 				for (const directory of recoveryDirs) {
 					const key = savedKeys.get(directory) ?? "ab".repeat(32);
 					await Bun.write(path.join(directory, "recovery.secret"), `${key}\n`);
 				}
+				expect(await isUltragoalRunHeld(root, legacySession)).toBe(false);
+
+				// A genuine resume in the same missing-key/lost-marker state is not undone.
 				const resumedSession = "resumed-current-session";
 				const resumedStop = "resumed-current-stop";
 				const stopped = await createStoppedHistoryMarker(root, resumedSession, "stopped", [resumedStop]);
