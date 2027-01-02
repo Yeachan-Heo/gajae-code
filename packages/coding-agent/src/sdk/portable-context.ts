@@ -2,6 +2,7 @@ import { canContinuePersistedHistory } from "@gajae-code/agent-core";
 import { stripLegacyThinkingParts } from "@gajae-code/agent-core/compaction/utils";
 import { redactCrashSecrets } from "@gajae-code/utils";
 import { sessionClaimSetOf } from "../session/internal/session-claim-set";
+import { wrapUntrustedContent } from "../session/messages";
 import { reservePortableSession, SessionManager } from "../session/session-manager";
 
 export { reservePortableSession };
@@ -67,13 +68,22 @@ export function capturePortableContext(
 	const sourceId = source.getSessionId();
 	const leaf = source.getLeafId();
 	const branch = source.getBranch();
+	const latest = branch.findLast(entry => entry.type === "compaction");
+	let kept = !latest;
+	if (latest) add("summary", latest.summary);
 	let parent: string | null = null;
 	for (const entry of branch) {
 		if (entry.parentId !== parent) throw new Error("Incomplete handoff branch");
 		parent = entry.id;
+		if (entry === latest && !kept) throw new Error("Incomplete handoff compaction boundary");
+		if (entry.id === latest?.firstKeptEntryId) kept = true;
+		if (!kept || entry.type === "compaction") {
+			if (entry !== latest) omitted++;
+			continue;
+		}
 		// An active summary is part of the reviewed continuation, even at the root.
 		// Never follow fromId into the abandoned branch.
-		if (entry.type === "compaction" || entry.type === "branch_summary") add("summary", entry.summary);
+		if (entry.type === "branch_summary") add("summary", entry.summary);
 		else if (
 			entry.type === "custom_message" &&
 			entry.customType === "session-handoff" &&
@@ -86,8 +96,9 @@ export function capturePortableContext(
 			entry.details.contentDigest === digest(entry.content)
 		) {
 			// Flatten an earlier handoff. Reapply this destination's redaction and tool policy.
-			bounded(entry.content);
-			const prior: unknown = JSON.parse(entry.content);
+			const body = entry.content.split("\n")[1];
+			if (!body || wrapUntrustedContent(body) !== entry.content) throw new Error("Invalid prior handoff framing");
+			const prior: unknown = JSON.parse(body);
 			if (
 				!prior ||
 				typeof prior !== "object" ||
@@ -202,7 +213,11 @@ export async function importPortableContext(
 		if (claims.claiming && (await claims.refusal())) throw new Error("Handoff writer unavailable");
 		await options.beforePublish(id);
 		publishing = true;
-		const content = JSON.stringify({ historicalConversation: history });
+		// Escape tag openers in JSON, not in the underlying text: onward capture can
+		// recover the original values without allowing history to close the frame.
+		const content = wrapUntrustedContent(
+			JSON.stringify({ historicalConversation: history }).replaceAll("<", "\\u003c"),
+		);
 		manager.appendCustomMessageEntry(
 			"session-handoff",
 			content,
