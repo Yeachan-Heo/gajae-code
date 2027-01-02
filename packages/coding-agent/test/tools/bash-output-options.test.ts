@@ -15,6 +15,8 @@ import {
 	runWithOutputRedaction,
 } from "@gajae-code/coding-agent/session/streaming-output";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
+import { collectEnvSecrets, createLinePreservingSecretRedactor } from "../../src/secrets";
+import { MAX_PARTIAL_PREVIEW_SECRET_CONTEXT_BYTES } from "../../src/secrets/plain-secrets";
 import { BashTool, type BashToolInput } from "../../src/tools/bash";
 import { OutputMetaBuilder, wrapToolWithMetaNotice } from "../../src/tools/output-meta";
 
@@ -194,6 +196,38 @@ describe("OutputSink view", () => {
 		);
 		expect(output).not.toContain("key-second");
 		expect(output).toContain("output filter withheld");
+	});
+
+	it("fails closed when an environment-derived plain secret longer than the preview cap crosses the search window", async () => {
+		const envName = "GJC_MATCH_FILTER_LONG_SECRET_KEY";
+		const previousEnv = process.env[envName];
+		const secret = `LEAK-HEAD\n${"7".repeat(MAX_PARTIAL_PREVIEW_SECRET_CONTEXT_BYTES + 1000)}\nLEAK-TAIL\n`;
+		process.env[envName] = secret;
+		try {
+			const entries = collectEnvSecrets().filter(entry => entry.content === secret);
+			expect(entries).toHaveLength(1);
+			const redactor = createLinePreservingSecretRedactor(entries);
+			const output = await runWithOutputRedaction(
+				entries.map(entry => entry.content),
+				async () => {
+					// Column clipping stays disabled; the full secret lookbehind must still
+					// cover the match-source context prefix after eviction.
+					const sink = new OutputSink({ view: { match: "LEAK-TAIL", maxBytes: 1024 } });
+					sink.push(`${"p".repeat(2048)}${secret}${"y".repeat(DEFAULT_ARTIFACT_MAX_BYTES - 128)}`);
+					const summary = await sink.dump();
+					expect(summary.truncated).toBe(true);
+					return summary.output;
+				},
+				text => redactor.redact(text),
+				false,
+			);
+			expect(output).not.toContain("LEAK-TAIL");
+			expect(output).not.toContain("7".repeat(32));
+			expect(output).toBe("[output filter: 0 matching lines in the last 10.0MB of output]");
+		} finally {
+			if (previousEnv === undefined) delete process.env[envName];
+			else process.env[envName] = previousEnv;
+		}
 	});
 
 	it("marks omission when redaction expands a matching line past the column cap", async () => {

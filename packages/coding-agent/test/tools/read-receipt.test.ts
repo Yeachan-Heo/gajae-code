@@ -488,6 +488,281 @@ describe("read receipt by default", () => {
 		expect(textOf(completeBare)).not.toContain("re-read");
 	});
 
+	it("does not leak a configured plain-secret prefix through the oversized bare receipt preview", async () => {
+		const file = path.join(testDir, "secret-document.pdf");
+		await Bun.write(file, "not a real pdf");
+		const secret = "SECRET-CANARY-ALPHA-0123456789-OVERSIZED-PREVIEW";
+		const prefix = secret.slice(0, 24);
+		markitContent = `${`a`.repeat(10_240 - 24)}${secret}tail`;
+
+		const agentDir = path.join(testDir, "agent");
+		await Bun.write(path.join(agentDir, "config.yml"), "secrets:\n  enabled: true\n");
+		await Bun.write(path.join(testDir, ".gjc", "secrets.yml"), JSON.stringify([{ type: "plain", content: secret }]));
+		const settings = await Settings.loadForScope({ cwd: testDir, agentDir });
+		try {
+			const result = await read(file, settings);
+			const body = bodyOf(result);
+			const text = textOf(result);
+			const bodyBytes = Buffer.byteLength(body, "utf8");
+
+			expect(body.length).toBeGreaterThan(0);
+			expect(bodyBytes).toBeLessThanOrEqual(10 * 1024);
+			expect(body.length).toBeLessThan(markitContent.length);
+			expect(body).not.toContain(secret);
+			expect(body).not.toContain(prefix);
+			expect(text).not.toContain(prefix);
+			expect(result.details?.truncation?.outputBytes).toBe(bodyBytes);
+			expect(result.details?.meta?.truncation?.outputBytes).toBe(bodyBytes);
+		} finally {
+			await settings.close();
+		}
+	});
+
+	it("does not leak a configured plain-secret suffix through an oversized tail receipt preview", async () => {
+		const file = path.join(testDir, "secret-tail.pdf");
+		await Bun.write(file, "not a real pdf");
+		const secret = "SECRET-CANARY-BETA-0123456789-OVERSIZED-TAIL-PREVIEW";
+		const split = 12;
+		const leakedFragment = secret.slice(split);
+
+		const agentDir = path.join(testDir, "agent");
+		await Bun.write(path.join(agentDir, "config.yml"), "secrets:\n  enabled: true\n");
+		await Bun.write(path.join(testDir, ".gjc", "secrets.yml"), JSON.stringify([{ type: "plain", content: secret }]));
+		const localFile = path.join(testDir, "secret-tail.txt");
+		const settings = await Settings.loadForScope({ cwd: testDir, agentDir });
+		try {
+			for (const direction of ["last", "both"] as const) {
+				const tailBudget = direction === "last" ? 10 * 1024 : 5 * 1024;
+				const before = "a".repeat(direction === "last" ? 100 : 6 * 1024);
+				const after = "b".repeat(tailBudget - secret.length + split);
+				const payload = `${before}${secret}${after}`;
+				markitContent = payload;
+				await Bun.write(localFile, payload);
+
+				for (const target of [file, localFile]) {
+					const result = await read(target, settings, { truncation: direction });
+					const body = bodyOf(result);
+					const text = textOf(result);
+
+					expect(body.length).toBeGreaterThan(0);
+					expect(body).not.toContain(secret);
+					expect(body).not.toContain(leakedFragment);
+					expect(text).not.toContain(leakedFragment);
+					if (direction === "last") {
+						expect(body).not.toContain("a");
+						expect(Buffer.byteLength(body, "utf8")).toBeLessThanOrEqual(10 * 1024);
+					}
+				}
+			}
+		} finally {
+			await settings.close();
+		}
+	});
+
+	it("does not leak normalized plain-secret variants split at the oversized head receipt cutoff", async () => {
+		const file = path.join(testDir, "normalized-secret-head.pdf");
+		await Bun.write(file, "not a real pdf");
+		const secret = "\x1b[31mSECRET-NORMALIZED-CANARY-0123456789\tDISPLAY\x1b[0m";
+		const forms = ["SECRET-NORMALIZED-CANARY-0123456789\tDISPLAY", "SECRET-NORMALIZED-CANARY-0123456789 DISPLAY"];
+
+		const agentDir = path.join(testDir, "normalized-head-agent");
+		await Bun.write(path.join(agentDir, "config.yml"), "secrets:\n  enabled: true\n");
+		await Bun.write(path.join(testDir, ".gjc", "secrets.yml"), JSON.stringify([{ type: "plain", content: secret }]));
+		const settings = await Settings.loadForScope({ cwd: testDir, agentDir });
+		try {
+			for (const form of forms) {
+				const prefix = form.slice(0, 28);
+				markitContent = `${`a`.repeat(10_240 - prefix.length)}${form}tail`;
+
+				const result = await read(file, settings);
+				const body = bodyOf(result);
+				const text = textOf(result);
+				const bodyBytes = Buffer.byteLength(body, "utf8");
+
+				expect(body.length).toBeGreaterThan(0);
+				expect(bodyBytes).toBeLessThanOrEqual(10 * 1024);
+				expect(body).not.toContain(prefix);
+				expect(body).not.toContain(form);
+				expect(text).not.toContain(prefix);
+				expect(result.details?.truncation?.outputBytes).toBe(bodyBytes);
+				expect(result.details?.meta?.truncation?.outputBytes).toBe(bodyBytes);
+			}
+		} finally {
+			await settings.close();
+		}
+	});
+
+	it("does not leak a normalized plain-secret display form split at oversized tail preview cutoffs", async () => {
+		const file = path.join(testDir, "normalized-secret-tail.pdf");
+		await Bun.write(file, "not a real pdf");
+		const secret = "\x1b[31mSECRET-NORMALIZED-CANARY-0123456789\tDISPLAY\x1b[0m";
+		const form = "SECRET-NORMALIZED-CANARY-0123456789 DISPLAY";
+		const split = 16;
+		const leakedFragment = form.slice(split);
+
+		const agentDir = path.join(testDir, "normalized-tail-agent");
+		await Bun.write(path.join(agentDir, "config.yml"), "secrets:\n  enabled: true\n");
+		await Bun.write(path.join(testDir, ".gjc", "secrets.yml"), JSON.stringify([{ type: "plain", content: secret }]));
+		const localFile = path.join(testDir, "normalized-secret-tail.txt");
+		const settings = await Settings.loadForScope({ cwd: testDir, agentDir });
+		try {
+			for (const direction of ["last", "both"] as const) {
+				const tailBudget = direction === "last" ? 10 * 1024 : 5 * 1024;
+				const before = "a".repeat(direction === "last" ? 100 : 6 * 1024);
+				const after = "b".repeat(tailBudget - form.length + split);
+				const payload = `${before}${form}${after}`;
+				markitContent = payload;
+				await Bun.write(localFile, payload);
+
+				for (const target of [file, localFile]) {
+					const result = await read(target, settings, { truncation: direction });
+					const body = bodyOf(result);
+					const text = textOf(result);
+
+					expect(body.length).toBeGreaterThan(0);
+					expect(body).not.toContain(leakedFragment);
+					expect(body).not.toContain(form);
+					expect(text).not.toContain(leakedFragment);
+					if (direction === "last") {
+						expect(Buffer.byteLength(body, "utf8")).toBeLessThanOrEqual(10 * 1024);
+					}
+				}
+			}
+		} finally {
+			await settings.close();
+		}
+	});
+
+	it("uses a truthful tail notice and zero metadata when a secret-suppressed tail preview is empty", async () => {
+		const projectDir = path.join(testDir, "suppressed-tail-project");
+		const agentDir = path.join(testDir, "suppressed-tail-agent");
+		const file = path.join(projectDir, "suppressed-tail.txt");
+		await Bun.write(file, "x".repeat(20_000));
+		await Bun.write(path.join(agentDir, "config.yml"), "secrets:\n  enabled: true\n");
+		await Bun.write(
+			path.join(agentDir, "secrets.yml"),
+			JSON.stringify([{ type: "regex", content: "SUPPRESSED-[0-9]+" }]),
+		);
+		const settings = await Settings.loadForScope({ cwd: projectDir, agentDir });
+		const tool = wrapToolWithMetaNotice(new ReadTool(createSession(projectDir, settings)));
+		try {
+			const result = await tool.execute(
+				"read-suppressed-tail",
+				{ path: file, truncation: "last" },
+				undefined,
+				undefined,
+				createContext(settings, projectDir),
+			);
+			const text = textOf(result);
+
+			expect(text).not.toContain("Showing first");
+			expect(text).not.toContain("x".repeat(64));
+			expect(text).toContain("Showing last 0 of 1 lines");
+			expect(text).toContain("no tail preview is available");
+			expect(text).toContain(`re-read ${file}:1-1 or ${file}:raw`);
+			expect(result.details?.displayContent?.text ?? "").toBe("");
+			expect(result.details?.truncation?.outputLines).toBe(0);
+			expect(result.details?.truncation?.outputBytes).toBe(0);
+			expect(result.details?.truncation?.lastLinePartial).toBe(false);
+			expect(result.details?.meta?.truncation).toMatchObject({
+				direction: "tail",
+				truncatedBy: "bytes",
+				totalLines: 1,
+				totalBytes: 20_000,
+				outputLines: 0,
+				outputBytes: 0,
+				maxBytes: 10 * 1024,
+			});
+			expect(result.details?.meta?.truncation?.partialLine).toBeUndefined();
+		} finally {
+			await settings.close();
+		}
+	});
+
+	it("does not leak a configured regex-only secret fragment through oversized head and tail previews", async () => {
+		const file = path.join(testDir, "regex-secret.pdf");
+		await Bun.write(file, "not a real pdf");
+		const projectDir = path.join(testDir, "regex-project");
+		const agentDir = path.join(testDir, "regex-agent");
+		const secret = "SECRET-REGEX-CANARY-0123456789-OVERSIZED-PREVIEW";
+		await Bun.write(path.join(agentDir, "config.yml"), "secrets:\n  enabled: true\n");
+		await Bun.write(
+			path.join(agentDir, "secrets.yml"),
+			JSON.stringify([{ type: "regex", content: "SECRET-REGEX-CANARY-[0-9]+-OVERSIZED-PREVIEW" }]),
+		);
+		const settings = await Settings.loadForScope({ cwd: projectDir, agentDir });
+		const localFile = path.join(projectDir, "regex-secret.txt");
+		const tool = wrapToolWithMetaNotice(new ReadTool(createSession(projectDir, settings)));
+		const execute = (pathArg: string, params: Record<string, unknown> = {}) =>
+			tool.execute(
+				"read-regex-secret",
+				{ path: pathArg, ...params },
+				undefined,
+				undefined,
+				createContext(settings, projectDir),
+			);
+		try {
+			const headPayload = `${`a`.repeat(10 * 1024 - 24)}${secret}tail`;
+			const headFragment = secret.slice(0, 24);
+			markitContent = headPayload;
+			await Bun.write(localFile, headPayload);
+			for (const target of [file, localFile]) {
+				const result = await execute(target);
+				const text = textOf(result);
+				const body = bodyOf(result);
+				expect(body).not.toContain(headFragment);
+				expect(text).not.toContain(headFragment);
+				expect(text).not.toContain(secret);
+			}
+
+			for (const direction of ["last", "both"] as const) {
+				const tailBudget = direction === "last" ? 10 * 1024 : 5 * 1024;
+				const before = "a".repeat(direction === "last" ? 100 : 6 * 1024);
+				const after = "b".repeat(tailBudget - secret.length + 12);
+				const payload = `${before}${secret}${after}`;
+				const leakedFragment = secret.slice(12);
+				markitContent = payload;
+				await Bun.write(localFile, payload);
+				for (const target of [file, localFile]) {
+					const result = await execute(target, { truncation: direction });
+					const text = textOf(result);
+					const body = bodyOf(result);
+					expect(body).not.toContain(leakedFragment);
+					expect(text).not.toContain(leakedFragment);
+					expect(text).not.toContain(secret);
+				}
+			}
+		} finally {
+			await settings.close();
+		}
+	});
+
+	it("lets the partial head receipt footer own the truncation notice", async () => {
+		const file = path.join(testDir, "oversized-head-receipt.pdf");
+		await Bun.write(file, "not a real pdf");
+		markitContent = `${`a`.repeat(10 * 1024)}tail`;
+
+		const result = await read(file);
+		const body = bodyOf(result);
+		const text = textOf(result);
+
+		expect(text).toContain("Showing first");
+		expect(text).toContain("of line 1");
+		expect(text).not.toContain("Showing 0");
+		expect(result.details?.truncation?.outputBytes).toBe(Buffer.byteLength(body, "utf8"));
+	});
+
+	it("does not apply the oversized head fallback when the receipt line budget is zero", async () => {
+		const file = path.join(testDir, "zero-line-budget.pdf");
+		await Bun.write(file, "not a real pdf");
+		const payload = "zero-line-budget-content-must-not-leak";
+		markitContent = payload;
+
+		const result = await read(file, receiptSettings({ "read.receiptBudgetLines": 0 }));
+		expect(bodyOf(result)).toBe("");
+		expect(textOf(result)).not.toContain(payload);
+	});
+
 	it("spills complete converted raw content instead of its 50 KiB preview", async () => {
 		const file = path.join(testDir, "large-document.pdf");
 		fs.writeFileSync(file, "not a real pdf");
@@ -506,6 +781,31 @@ describe("read receipt by default", () => {
 		expect(artifactPath).not.toBeNull();
 		expect(await Bun.file(artifactPath ?? "").text()).toBe(markitContent);
 	});
+	it("keeps partial previews for an LF-terminated oversized converted document", async () => {
+		const file = path.join(testDir, "oversized-lf.pdf");
+		await Bun.write(file, "not a real pdf");
+		markitContent = `${`x`.repeat(60_000)}\n`;
+		const settings = receiptSettings({ "read.receiptBudgetLines": 1 });
+
+		for (const truncation of ["last", "both"] as const) {
+			const result = await read(file, settings, { truncation });
+			const text = textOf(result);
+			const meta = result.details?.meta?.truncation;
+
+			expect(text).toContain("x");
+			expect(text).toContain("Showing last");
+			expect(text).toContain("of line 1");
+			expect(result.details?.truncation?.lastLinePartial).toBe(true);
+			expect(meta?.direction).toBe("tail");
+			expect(meta?.truncatedBy).toBe("bytes");
+			expect(meta?.partialLine).toEqual({
+				line: 1,
+				bytes: truncation === "last" ? 10_240 : 5_120,
+				sourceBytes: 60_000,
+			});
+		}
+	});
+
 	it("keeps an oversized multibyte first bare line within the receipt byte budget", async () => {
 		const file = path.join(testDir, "oversized-first-line.txt");
 		fs.writeFileSync(file, "😀".repeat(6_000));

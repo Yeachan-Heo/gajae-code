@@ -131,6 +131,10 @@ type RemoteFrame = {
 	text: string;
 	truncation?: TruncationResult;
 	direction?: "head" | "tail" | "middle";
+	/** Authoritative source line where a one-sided retained window starts. */
+	startLine?: number;
+	/** Full source-line byte count for a partial-line tail window. */
+	sourceLineBytes?: number;
 	/** True only after the full remote text is already stored. */
 	shrunk: boolean;
 	visibleLines: number;
@@ -211,10 +215,20 @@ function frameRemoteOutputWithin(
 	if (text === wrapUntrustedContent(output)) return frameFullRemoteOutput(output);
 	if (windows.kind === "full") return frameFullRemoteOutput(output);
 	const direction = windows.kind === "middle" ? "middle" : windows.kind === "head-only" ? "head" : "tail";
+	const startLine =
+		windows.kind === "tail-only"
+			? windows.tail?.origin.startLine
+			: windows.kind === "head-only"
+				? windows.head?.origin.startLine
+				: undefined;
+	const sourceLineBytes =
+		windows.kind === "tail-only" && windows.tail?.kind === "partial-line" ? windows.tail.sourceLineBytes : undefined;
 	return {
 		text,
 		truncation,
 		direction,
+		...(startLine !== undefined ? { startLine } : {}),
+		...(sourceLineBytes !== undefined ? { sourceLineBytes } : {}),
 		shrunk: true,
 		visibleLines: (windows.head?.lines ?? 0) + (windows.tail?.lines ?? 0),
 		visibleBytes: Buffer.byteLength(prefix, "utf-8") + (windows.head?.bytes ?? 0) + (windows.tail?.bytes ?? 0),
@@ -623,6 +637,8 @@ export class SshTool implements AgentTool<typeof sshSchema, SSHToolDetails> {
 		if (framed?.shrunk && framed.truncation && storedArtifactId) {
 			resultBuilder.truncation(framed.truncation, {
 				direction: framed.direction ?? "tail",
+				...(framed.startLine !== undefined ? { startLine: framed.startLine } : {}),
+				...(framed.sourceLineBytes !== undefined ? { sourceLineBytes: framed.sourceLineBytes } : {}),
 				artifactId: storedArtifactId,
 			});
 		} else {
@@ -672,6 +688,9 @@ export class SshTool implements AgentTool<typeof sshSchema, SSHToolDetails> {
 			truncation.artifactId = storedArtifactId;
 			truncation.artifactTruncatedBytes = result.artifactTruncatedBytes;
 			truncation.artifactFailureDiagnostic = result.artifactFailureDiagnostic;
+			if (truncation.partialLine) {
+				truncation.partialLine = { ...truncation.partialLine, bytes: truncation.outputBytes };
+			}
 			delete truncation.shownRange;
 			delete truncation.headRange;
 			delete truncation.tailRange;

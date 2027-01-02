@@ -2629,11 +2629,16 @@ async function createRegisteredSession(
 		let obfuscator: SecretObfuscator | undefined;
 		let deobfuscateSessionContextFn: typeof import("../secrets").deobfuscateSessionContext | undefined;
 		let obfuscateMessagesFn: typeof import("../secrets").obfuscateMessages | undefined;
+		let secretLoadingIncomplete = false;
+		let secretLoadingIncompleteErrorFn: (() => Error) | undefined;
 		if (settings.get("secrets.enabled")) {
 			const secrets = await import("../secrets");
 			deobfuscateSessionContextFn = secrets.deobfuscateSessionContext;
 			obfuscateMessagesFn = secrets.obfuscateMessages;
-			const fileEntries = await logger.time("loadSecrets", secrets.loadSecrets, cwd, agentDir);
+			secretLoadingIncompleteErrorFn = secrets.secretLoadingIncompleteError;
+			const loadedSecrets = await logger.time("loadSecrets", secrets.loadSecretsWithStatus, cwd, agentDir);
+			secretLoadingIncomplete = loadedSecrets.failed;
+			const fileEntries = loadedSecrets.entries;
 			const envEntries = secrets.collectEnvSecrets();
 			const allEntries = [...envEntries, ...fileEntries];
 			if (allEntries.length > 0) {
@@ -8179,6 +8184,7 @@ async function createRegisteredSession(
 			},
 			getAuthCredentialType: resolvedCredentialType,
 			streamFn: async (streamModel, context, streamOptions) => {
+				if (secretLoadingIncomplete) throw secretLoadingIncompleteErrorFn!();
 				const requestStartedAt = performance.now();
 				let stream: Awaited<ReturnType<typeof streamSimple>>;
 				// Detach the shared model before any deferred work. A registry lookup renders
@@ -8660,6 +8666,7 @@ async function createRegisteredSession(
 			// A sub-session answers its parent agent, not the user.
 			responseLanguageReminders: !isCanonicalSubSession,
 			obfuscator,
+			secretLoadingIncomplete,
 			agentId: resolvedAgentId,
 			agentRegistry,
 			asyncJobProviderSessionId: options.providerSessionId,

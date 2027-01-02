@@ -282,6 +282,33 @@ describe("streaming ReadWindow parity with truncateMiddleWindows and directional
 		}
 	});
 
+	test("keeps a zero total line budget empty while one-line budgets keep a partial tail", async () => {
+		const content = "x".repeat(200);
+		const filePath = path.join(tempDir, "zero-line-budget.txt");
+		await Bun.write(filePath, content);
+
+		const zero = await collectWindow(filePath, "both", {
+			name: "zero-line-budget",
+			content,
+			maxLines: 0,
+			maxBytes: 40,
+		});
+		expect(zero.kind).toBe("head-only");
+		expect(zero.head).toBeUndefined();
+		expect(zero.tail).toBeUndefined();
+		expect(renderWindow(zero)).toBe("");
+
+		const one = await collectWindow(filePath, "both", {
+			name: "one-line-budget",
+			content,
+			maxLines: 1,
+			maxBytes: 40,
+		});
+		expect(one.kind).toBe("tail-only");
+		expect(one.tail).toMatchObject({ kind: "partial-line", bytes: 20, sourceLineBytes: 200 });
+		expect(renderWindow(one)).toBe("x".repeat(20));
+	});
+
 	for (const fixture of fixtures) {
 		for (const direction of ["head", "last", "both"] as const) {
 			test(`${fixture.name}/${direction}`, async () => {

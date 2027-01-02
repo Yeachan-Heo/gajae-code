@@ -6,6 +6,7 @@ import type { AgentToolUpdateCallback } from "@gajae-code/agent-core";
 import { search } from "@gajae-code/natives";
 
 import { formatBytes, sanitizeText } from "@gajae-code/utils";
+import { expandPlainSecretVariants, MAX_PARTIAL_PREVIEW_SECRET_CONTEXT_BYTES } from "../secrets/plain-secrets";
 import { sanitizeWithOptionalSixelPassthrough } from "../utils/sixel";
 
 function sanitizeOutputChunk(rawChunk: string): string {
@@ -152,7 +153,12 @@ export function runWithOutputRedaction<T>(
 	redactionIncomplete = false,
 ): T {
 	return outputRedactionScope.run(
-		{ plainSecrets, redact, hasRegex: redact !== undefined && hasRegex, redactionIncomplete },
+		{
+			plainSecrets: expandPlainSecretVariants(plainSecrets),
+			redact,
+			hasRegex: redact !== undefined && hasRegex,
+			redactionIncomplete,
+		},
 		fn,
 	);
 }
@@ -176,6 +182,11 @@ function activeOutputRedactionIncomplete(): boolean {
 function activePlainSecrets(): readonly string[] | undefined {
 	const secrets = outputRedactionScope.getStore()?.plainSecrets;
 	return secrets && secrets.length > 0 ? secrets : undefined;
+}
+
+/** Whether the active output-redaction scope has any configured plain secrets. */
+export function hasActivePlainSecrets(): boolean {
+	return activePlainSecrets()?.some(secret => secret.length > 0) ?? false;
 }
 
 export type MaskedArtifactContent =
@@ -228,14 +239,46 @@ export function maskActiveSecretsForArtifact(content: string): MaskedArtifactCon
 	);
 }
 
-function activePlainSecretContextBytes(): number {
+function activePlainSecretContextBytesUncapped(): number {
+	let max = 0;
+	for (const secret of activePlainSecrets() ?? []) {
+		max = Math.max(max, Buffer.byteLength(secret, "utf-8"));
+	}
+	return max;
+}
+
+function plainSecretsExceedContextCap(secrets: readonly string[]): boolean {
+	for (const secret of secrets) {
+		if (Buffer.byteLength(secret, "utf-8") > MAX_PARTIAL_PREVIEW_SECRET_CONTEXT_BYTES) return true;
+	}
+	return false;
+}
+
+/** Bounded secret lookbehind retained by single-line tail/both capture. */
+export function activePlainSecretContextBytes(): number {
+	return Math.min(activePlainSecretContextBytesUncapped(), MAX_PARTIAL_PREVIEW_SECRET_CONTEXT_BYTES);
+}
+
+/** Bounded secret lookbehind in UTF-16 code units for line context buffers. */
+export function activePlainSecretContextChars(): number {
+	let max = 0;
+	for (const secret of activePlainSecrets() ?? []) max = Math.max(max, secret.length);
+	return Math.min(max, MAX_PARTIAL_PREVIEW_SECRET_CONTEXT_BYTES);
+}
+
+/**
+ * Partial previews crop a single line before outbound masking runs. A configured
+ * regex can match across that crop, leaving a fragment that provider-side
+ * redaction can no longer recognize, so partial previews fail closed whenever
+ * regex masking is active or secret loading was incomplete. Preview boundaries
+ * also fail closed when the configured plain-secret lookbehind exceeds the
+ * finite per-read context cap instead of retaining unbounded state.
+ */
+export function partialPreviewMustBeSuppressed(): boolean {
 	return (
-		activePlainSecrets()?.reduce((max, secret) => {
-			for (const value of [secret, sanitizeText(secret)]) {
-				max = Math.max(max, Buffer.byteLength(value, "utf-8"));
-			}
-			return max;
-		}, 0) ?? 0
+		activeOutputRedactionHasRegex() ||
+		activeOutputRedactionIncomplete() ||
+		activePlainSecretContextBytesUncapped() > MAX_PARTIAL_PREVIEW_SECRET_CONTEXT_BYTES
 	);
 }
 
@@ -538,6 +581,25 @@ function findUtf8BoundaryBackward(buf: Buffer, cut: number): number {
 // Byte-level truncation (windowed encoding)
 // =============================================================================
 
+function decodeBoundedBytes(slice: Buffer, maxBytes: number, mode: "head" | "tail"): ByteTruncationResult {
+	const text = slice.toString("utf-8");
+	const bytes = Buffer.byteLength(text, "utf-8");
+	if (bytes <= maxBytes) return { text, bytes };
+	// Lenient decoding of malformed bytes replaces each invalid byte with a
+	// three-byte U+FFFD, which can expand past the allocated byte budget. Clamp
+	// the decoded text so the emitted preview and its metadata stay within budget.
+	const buf = Buffer.from(text, "utf-8");
+	if (mode === "head") {
+		const end = findUtf8BoundaryBackward(buf, maxBytes);
+		if (end <= 0) return { text: "", bytes: 0 };
+		const bounded = buf.subarray(0, end);
+		return { text: bounded.toString("utf-8"), bytes: bounded.length };
+	}
+	const start = findUtf8BoundaryForward(buf, buf.length - maxBytes);
+	const bounded = buf.subarray(start);
+	return { text: bounded.toString("utf-8"), bytes: bounded.length };
+}
+
 function truncateBytesWindowed(
 	data: string | Uint8Array,
 	maxBytesRaw: number,
@@ -581,18 +643,16 @@ function truncateBytesWindowed(
 	// Uint8Array / Buffer path
 	// --------------------------
 	const buf = asBuffer(data);
-	if (buf.length <= maxBytes) return { text: buf.toString("utf-8"), bytes: buf.length };
+	if (buf.length <= maxBytes) return decodeBoundedBytes(buf, maxBytes, mode);
 
 	if (mode === "head") {
 		const end = findUtf8BoundaryBackward(buf, maxBytes);
 		if (end <= 0) return { text: "", bytes: 0 };
-		const slice = buf.subarray(0, end);
-		return { text: slice.toString("utf-8"), bytes: slice.length };
+		return decodeBoundedBytes(buf.subarray(0, end), maxBytes, "head");
 	} else {
 		const startAt = buf.length - maxBytes;
 		const start = findUtf8BoundaryForward(buf, startAt);
-		const slice = buf.subarray(start);
-		return { text: slice.toString("utf-8"), bytes: slice.length };
+		return decodeBoundedBytes(buf.subarray(start), maxBytes, "tail");
 	}
 }
 
@@ -605,11 +665,108 @@ export function truncateTailBytes(data: string | Uint8Array, maxBytes: number): 
 }
 
 /**
+ * Advance a tail-window start past any configured plain secret that crosses it.
+ * A retained suffix that begins inside a secret cannot be recognized by the
+ * downstream whole-secret obfuscator, so keep only bytes after the secret.
+ */
+function columnTailStartOutsideSecrets(text: string, start: number, secrets: readonly string[]): number {
+	let cut = start;
+	while (cut < text.length) {
+		let next = cut;
+		for (const secret of secrets) {
+			const secretChars = secret.length;
+			if (secretChars < 2) continue;
+			let occurrence = text.indexOf(secret, Math.max(0, cut - secretChars + 1));
+			while (occurrence !== -1 && occurrence < cut) {
+				if (occurrence + secretChars > cut) next = Math.max(next, occurrence + secretChars);
+				occurrence = text.indexOf(secret, occurrence + 1);
+			}
+		}
+		if (next === cut) break;
+		cut = next;
+	}
+	return cut;
+}
+
+/**
+ * Truncate a string/buffer to fit within a byte limit while keeping the tail,
+ * advancing the cut past any configured plain secret that the tail cutoff
+ * would partially expose. The returned byte count matches the adjusted text so
+ * truncation metadata stays accurate after secret-aware trimming.
+ */
+export function truncateTailBytesWithSecretAwareness(
+	data: string | Uint8Array,
+	maxBytes: number,
+	secrets?: readonly string[],
+): ByteTruncationResult {
+	if (partialPreviewMustBeSuppressed()) return { text: "", bytes: 0 };
+	const tail = truncateTailBytes(data, maxBytes);
+	const activeSecrets = secrets ?? activePlainSecrets();
+	if (tail.bytes === 0 || !activeSecrets?.some(secret => secret.length > 0)) return tail;
+	if (plainSecretsExceedContextCap(activeSecrets)) return { text: "", bytes: 0 };
+	const sourceBytes = typeof data === "string" ? Buffer.byteLength(data, "utf-8") : asBuffer(data).length;
+	if (sourceBytes <= maxBytes) return tail;
+	const source = typeof data === "string" ? data : asBuffer(data).toString("utf-8");
+	let start: number;
+	if (typeof data === "string") {
+		const windowStart = Math.max(0, source.length - maxBytes);
+		const window = source.substring(windowStart);
+		const buf = Buffer.from(window, "utf-8");
+		const startAt = Math.max(0, buf.length - maxBytes);
+		const startByte = findUtf8BoundaryForward(buf, startAt);
+		start = windowStart + buf.subarray(0, startByte).toString("utf-8").length;
+	} else {
+		start = source.length - tail.text.length;
+	}
+	const adjusted = columnTailStartOutsideSecrets(source, start, activeSecrets);
+	if (adjusted <= start) return tail;
+	const text = source.slice(adjusted);
+	return { text, bytes: Buffer.byteLength(text, "utf-8") };
+}
+
+/**
  * Truncate a string/buffer to fit within a byte limit, keeping the head.
  * Handles multi-byte UTF-8 boundaries correctly.
  */
 export function truncateHeadBytes(data: string | Uint8Array, maxBytes: number): ByteTruncationResult {
 	return truncateBytesWindowed(data, maxBytes, "head");
+}
+
+/**
+ * Truncate a string/buffer to fit within a byte limit while keeping the head,
+ * pulling the cut back before any configured plain secret that the preview
+ * cutoff would partially expose. The returned byte count matches the adjusted
+ * text so truncation metadata stays accurate after masking.
+ */
+export function truncateHeadBytesWithSecretAwareness(
+	data: string | Uint8Array,
+	maxBytes: number,
+	secrets?: readonly string[],
+): ByteTruncationResult {
+	if (partialPreviewMustBeSuppressed()) return { text: "", bytes: 0 };
+	const head = truncateHeadBytes(data, maxBytes);
+	const activeSecrets = secrets ?? activePlainSecrets();
+	if (head.bytes === 0 || !activeSecrets?.some(secret => secret.length > 0)) return head;
+	if (plainSecretsExceedContextCap(activeSecrets)) return { text: "", bytes: 0 };
+	const source = typeof data === "string" ? data : asBuffer(data).toString("utf-8");
+	let cut = head.text.length;
+	while (cut > 0) {
+		const next = Math.min(
+			columnHeadEndOutsideSecrets(source, cut, activeSecrets),
+			columnHeadEndBeforeOpenPrefix(source, cut, activeSecrets),
+		);
+		if (next >= cut) break;
+		cut = next;
+	}
+	while (cut > 0 && cut < source.length) {
+		const prev = source.charCodeAt(cut - 1);
+		const curr = source.charCodeAt(cut);
+		if (prev >= 0xd800 && prev <= 0xdbff && curr >= 0xdc00 && curr <= 0xdfff) cut--;
+		else break;
+	}
+	if (cut >= head.text.length) return head;
+	const text = source.slice(0, cut);
+	return { text, bytes: Buffer.byteLength(text, "utf-8") };
 }
 
 // =============================================================================
@@ -624,21 +781,222 @@ export function truncateLine(
 	maxChars: number = DEFAULT_MAX_COLUMN,
 ): { text: string; wasTruncated: boolean } {
 	if (line.length <= maxChars) return { text: line, wasTruncated: false };
-	return { text: `${line.slice(0, maxChars)}…`, wasTruncated: true };
+	const end = alignHeadEndToUnicodeBoundary(line, maxChars);
+	return { text: `${line.slice(0, end)}…`, wasTruncated: true };
+}
+
+/** Surrounding source coordinates for a single-line preview. */
+export interface SecretSourceContext {
+	/** Full source text containing the preview. */
+	sourceText: string;
+	/** Character offset of the preview's first character within `sourceText`. */
+	contentStart: number;
+}
+
+function isHighSurrogateCode(code: number): boolean {
+	return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogateCode(code: number): boolean {
+	return code >= 0xdc00 && code <= 0xdfff;
+}
+
+/** Advance a suffix start past the low half of a split surrogate pair. */
+function alignTailStartToUnicodeBoundary(line: string, start: number): number {
+	if (
+		start > 0 &&
+		start < line.length &&
+		isLowSurrogateCode(line.charCodeAt(start)) &&
+		isHighSurrogateCode(line.charCodeAt(start - 1))
+	) {
+		return start + 1;
+	}
+	return start;
+}
+
+/** Move a prefix end backward off the high half of a split surrogate pair. */
+function alignHeadEndToUnicodeBoundary(line: string, end: number): number {
+	if (
+		end > 0 &&
+		end < line.length &&
+		isHighSurrogateCode(line.charCodeAt(end - 1)) &&
+		isLowSurrogateCode(line.charCodeAt(end))
+	) {
+		return end - 1;
+	}
+	return end;
+}
+
+function truncateSingleLineTailWithSecretContext(
+	line: string,
+	maxChars: number,
+	activeSecrets: readonly string[] | undefined,
+	sourceContext: SecretSourceContext,
+): { text: string; wasTruncated: boolean } {
+	let start = line.length > maxChars ? line.length - maxChars : 0;
+	const columnTruncated = start > 0;
+	if (start > 0) start = alignTailStartToUnicodeBoundary(line, start);
+	const usableSecrets = activeSecrets?.filter(secret => secret.length > 0) ?? [];
+	let secretTrimmed = false;
+	if (usableSecrets.length > 0 && start < line.length) {
+		const maxSecretChars = usableSecrets.reduce((max, secret) => Math.max(max, secret.length), 0);
+		const absEnd = sourceContext.contentStart + line.length;
+		let moved = true;
+		while (moved && start < line.length) {
+			moved = false;
+			const absStart = sourceContext.contentStart + start;
+			const windowStart = Math.max(0, absStart - maxSecretChars + 1);
+			const windowEnd = Math.min(sourceContext.sourceText.length, absEnd + maxSecretChars);
+			const region = sourceContext.sourceText.slice(windowStart, windowEnd);
+			for (const secret of usableSecrets) {
+				let found = region.indexOf(secret);
+				while (found !== -1) {
+					const occurrenceStart = windowStart + found;
+					const occurrenceEnd = occurrenceStart + secret.length;
+					if (occurrenceEnd > absStart && occurrenceStart < absEnd) {
+						const completeInPreview = occurrenceStart >= absStart && occurrenceEnd <= absEnd;
+						if (!completeInPreview) {
+							if (occurrenceEnd > absEnd) {
+								// A multiline secret continues past this preview; no suffix of the
+								// line can retain it without exposing a fragment.
+								return { text: "", wasTruncated: true };
+							}
+							const nextStart = alignTailStartToUnicodeBoundary(
+								line,
+								occurrenceEnd - sourceContext.contentStart,
+							);
+							if (nextStart > start) {
+								start = nextStart;
+								secretTrimmed = true;
+								moved = true;
+								break;
+							}
+						}
+					}
+					found = region.indexOf(secret, found + 1);
+				}
+				if (moved) break;
+			}
+		}
+	}
+	return { text: line.slice(start), wasTruncated: columnTruncated || secretTrimmed };
 }
 
 /**
  * Truncate each line to max characters without leaving a configured plain-secret
  * prefix in the retained text. Prior uncapped lines remain in scope because a
- * later line's cut can split a multiline secret.
+ * later line's cut can split a multiline secret. When `sourceContext` is given
+ * for a single-line tail preview, surrounding source text is searched so a
+ * multiline secret is matched before the crop drops its other component.
  */
+export function truncateTextTailWithSecretAwareness(
+	text: string,
+	maxChars: number = DEFAULT_MAX_COLUMN,
+	secrets?: readonly string[],
+	sourceContext?: SecretSourceContext,
+): { text: string; wasTruncated: boolean } {
+	const activeSecrets = secrets ?? activePlainSecrets();
+	if (sourceContext && !text.includes(NL)) {
+		return truncateSingleLineTailWithSecretContext(text, maxChars, activeSecrets, sourceContext);
+	}
+	const lines = text.split(NL);
+	let wasTruncated = false;
+	const truncated = lines.map(line => {
+		if (line.length <= maxChars) return line;
+		wasTruncated = true;
+		let start = line.length - maxChars;
+		start = alignTailStartToUnicodeBoundary(line, start);
+		if (activeSecrets?.some(secret => secret.length > 0)) {
+			let moved = true;
+			while (moved && start < line.length) {
+				moved = false;
+				for (const secret of activeSecrets) {
+					if (secret.length === 0) continue;
+					const from = Math.max(0, start - secret.length + 1);
+					let found = line.indexOf(secret, from);
+					while (found !== -1 && found < start) {
+						const end = found + secret.length;
+						if (end > start) {
+							start = alignTailStartToUnicodeBoundary(line, end);
+							moved = true;
+							break;
+						}
+						found = line.indexOf(secret, found + 1);
+					}
+					if (moved) break;
+				}
+			}
+		}
+		return line.slice(start);
+	});
+	return { text: truncated.join(NL), wasTruncated };
+}
+
+function truncateSingleLineHeadWithSecretContext(
+	line: string,
+	maxChars: number,
+	activeSecrets: readonly string[] | undefined,
+	sourceContext: SecretSourceContext,
+): { text: string; wasTruncated: boolean } {
+	let end = alignHeadEndToUnicodeBoundary(line, Math.min(line.length, maxChars));
+	const columnTruncated = line.length > maxChars;
+	const usableSecrets = activeSecrets?.filter(secret => secret.length > 0) ?? [];
+	let secretTrimmed = false;
+	if (usableSecrets.length > 0 && end > 0) {
+		const maxSecretChars = usableSecrets.reduce((max, secret) => Math.max(max, secret.length), 0);
+		const absStart = sourceContext.contentStart;
+		let changed = true;
+		while (changed && end > 0) {
+			changed = false;
+			const absEnd = absStart + end;
+			const windowStart = Math.max(0, absStart - maxSecretChars + 1);
+			const windowEnd = Math.min(sourceContext.sourceText.length, absEnd + maxSecretChars);
+			const region = sourceContext.sourceText.slice(windowStart, windowEnd);
+			for (const secret of usableSecrets) {
+				let found = region.indexOf(secret);
+				while (found !== -1) {
+					const occurrenceStart = windowStart + found;
+					const occurrenceEnd = occurrenceStart + secret.length;
+					if (occurrenceEnd > absStart && occurrenceStart < absEnd) {
+						const completeInPreview = occurrenceStart >= absStart && occurrenceEnd <= absEnd;
+						if (!completeInPreview) {
+							const nextEnd = alignHeadEndToUnicodeBoundary(
+								line,
+								Math.min(end, Math.max(0, occurrenceStart - absStart)),
+							);
+							if (nextEnd < end) {
+								end = nextEnd;
+								secretTrimmed = true;
+								changed = true;
+								break;
+							}
+						}
+					}
+					found = region.indexOf(secret, found + 1);
+				}
+				if (changed) break;
+			}
+		}
+	}
+	if (end === 0) {
+		return { text: "", wasTruncated: columnTruncated || secretTrimmed };
+	}
+	if (!columnTruncated && !secretTrimmed) return { text: line, wasTruncated: false };
+	end = alignHeadEndToUnicodeBoundary(line, end);
+	return { text: `${line.slice(0, end)}${ELLIPSIS}`, wasTruncated: true };
+}
+
 export function truncateTextWithSecretAwareness(
 	text: string,
 	maxChars: number = DEFAULT_MAX_COLUMN,
 	secrets?: readonly string[],
+	sourceContext?: SecretSourceContext,
 ): { text: string; wasTruncated: boolean } {
-	const lines = text.split(NL);
 	const activeSecrets = secrets ?? activePlainSecrets();
+	if (sourceContext && !text.includes(NL)) {
+		return truncateSingleLineHeadWithSecretContext(text, maxChars, activeSecrets, sourceContext);
+	}
+	const lines = text.split(NL);
 	if (!activeSecrets?.some(secret => secret.length > 0)) {
 		let wasTruncated = false;
 		const truncated = lines.map(line => {
@@ -664,15 +1022,16 @@ export function truncateTextWithSecretAwareness(
 
 		wasTruncated = true;
 		const combined = context + line;
-		let end = context.length + maxChars;
+		let end = alignHeadEndToUnicodeBoundary(combined, context.length + maxChars);
 		while (end > 0) {
 			const next = Math.min(
 				columnHeadEndOutsideSecrets(combined, end, activeSecrets),
 				columnHeadEndBeforeOpenPrefix(combined, end, activeSecrets),
 			);
 			if (next >= end) break;
-			end = next;
+			end = alignHeadEndToUnicodeBoundary(combined, next);
 		}
+		end = alignHeadEndToUnicodeBoundary(combined, end);
 
 		if (end < context.length) {
 			const retract = context.slice(end);
@@ -834,7 +1193,50 @@ export function truncateTail(content: string, options: TruncationOptions = {}): 
 
 	let truncatedBy: "lines" | "bytes" = "lines";
 
+	const partialTailResult = (tail: ByteTruncationResult, lines: number, bytes: number): TruncationResult => {
+		if (tail.bytes === 0 || tail.text.length === 0) {
+			return {
+				content: "",
+				truncated: true,
+				truncatedBy: "bytes",
+				totalLines: lines,
+				totalBytes: bytes,
+				outputLines: 0,
+				outputBytes: 0,
+				lastLinePartial: false,
+				firstLineExceedsLimit: false,
+				lastLineExceedsLimit: true,
+			};
+		}
+		return {
+			content: tail.text,
+			truncated: true,
+			truncatedBy: "bytes",
+			totalLines: lines,
+			totalBytes: bytes,
+			outputLines: 1,
+			outputBytes: tail.bytes,
+			lastLinePartial: true,
+			firstLineExceedsLimit: false,
+			lastLineExceedsLimit: true,
+		};
+	};
+
 	while (includedLines < maxLines) {
+		// A terminal LF is a line terminator, not a content line. When the preceding
+		// content line cannot fit the byte budget, keep that oversized line as the
+		// tail candidate instead of returning only the synthetic empty EOF record.
+		if (includedLines === 0 && end === content.length && content.length > 1 && content.charCodeAt(end - 1) === 0x0a) {
+			const prevNl = content.lastIndexOf(NL, end - 2);
+			const prevStart = prevNl === -1 ? 0 : prevNl + 1;
+			const prevEnd = end - 1;
+			const prevCodeUnits = prevEnd - prevStart;
+			if (prevCodeUnits > 0) {
+				const prevBytes =
+					prevCodeUnits > maxBytes ? prevCodeUnits : Buffer.byteLength(content.slice(prevStart, prevEnd), "utf-8");
+				if (prevBytes > maxBytes) end = prevEnd;
+			}
+		}
 		const nl = content.lastIndexOf(NL, end - 1);
 		const lineStart = nl === -1 ? 0 : nl + 1;
 
@@ -852,22 +1254,13 @@ export function truncateTail(content: string, options: TruncationOptions = {}): 
 		if (lineCodeUnits > remaining) {
 			truncatedBy = "bytes";
 			if (includedLines === 0) {
-				// Window the line substring to avoid materializing a giant string.
+				// Window the line substring to avoid materializing a giant string,
+				// keeping a bounded prefix as context for secret-crossing detection.
 				const windowStart = Math.max(lineStart, end - maxBytes);
-				const window = content.substring(windowStart, end);
-				const tail = truncateTailBytes(window, maxBytes);
-				return {
-					content: tail.text,
-					truncated: true,
-					truncatedBy: "bytes",
-					totalLines,
-					totalBytes,
-					outputLines: 1,
-					outputBytes: tail.bytes,
-					lastLinePartial: true,
-					firstLineExceedsLimit: false,
-					lastLineExceedsLimit: true,
-				};
+				const secretContextChars = activePlainSecretContextChars();
+				const window = content.substring(Math.max(lineStart, windowStart - secretContextChars), end);
+				const tail = truncateTailBytesWithSecretAwareness(window, maxBytes);
+				return partialTailResult(tail, totalLines, totalBytes);
 			}
 			break;
 		}
@@ -878,19 +1271,8 @@ export function truncateTail(content: string, options: TruncationOptions = {}): 
 		if (lineBytes > remaining) {
 			truncatedBy = "bytes";
 			if (includedLines === 0) {
-				const tail = truncateTailBytes(lineText, maxBytes);
-				return {
-					content: tail.text,
-					truncated: true,
-					truncatedBy: "bytes",
-					totalLines,
-					totalBytes,
-					outputLines: 1,
-					outputBytes: tail.bytes,
-					lastLinePartial: true,
-					firstLineExceedsLimit: false,
-					lastLineExceedsLimit: true,
-				};
+				const tail = truncateTailBytesWithSecretAwareness(lineText, maxBytes);
+				return partialTailResult(tail, totalLines, totalBytes);
 			}
 			break;
 		}
@@ -981,8 +1363,11 @@ function outputByteCount(result: TruncationResult): number {
 }
 
 function lastSourceLineBytes(content: string): number {
-	const lineStart = content.lastIndexOf(NL) + 1;
-	return Buffer.byteLength(content.slice(lineStart), "utf-8");
+	// A trailing LF terminates the last content line instead of adding another line.
+	let end = content.length;
+	if (end > 0 && content.charCodeAt(end - 1) === 0x0a) end -= 1;
+	const lineStart = content.lastIndexOf(NL, end - 1) + 1;
+	return Buffer.byteLength(content.slice(lineStart, end), "utf-8");
 }
 
 function makeReadSegment(
@@ -1083,14 +1468,28 @@ export function truncateMiddleWindows(content: string, options: TruncationOption
 		return withMiddleWindowReason(windows, result.truncatedBy === "lines" ? "lines" : "bytes");
 	};
 
+	const tailStartLine = (tail: TruncationResult): number => {
+		const kept = outputLineCount(tail);
+		const skippedTrailingEmpty =
+			tail.lastLinePartial === true && content.length > 0 && content.charCodeAt(content.length - 1) === 0x0a;
+		return totalLines - kept + (skippedTrailingEmpty ? 0 : 1);
+	};
+
 	// Keep this order identical to truncateMiddle: degenerate budgets are
 	// resolved before either one-sided truncator is called.
 	if (headBytes <= 0 || headLines <= 0) {
 		const tail = truncateTail(content, { maxBytes: tailBytes || maxBytes, maxLines: tailLines || maxLines });
-		return oneSided("tail-only", tail, totalLines - outputLineCount(tail) + 1);
+		return oneSided("tail-only", tail, tailStartLine(tail));
 	}
 	if (tailBytes <= 0 || tailLines <= 0) {
 		const head = truncateHead(content, { maxBytes: headBytes, maxLines: headLines });
+		// A degenerate tail line allocation from a non-zero total line budget (for
+		// example maxLines=1) still allows one partial line; a zero total line
+		// budget must keep its empty head window.
+		if (head.firstLineExceedsLimit && maxLines > 0) {
+			const tail = truncateTail(content, { maxBytes: tailBytes || maxBytes, maxLines: Math.max(1, tailLines) });
+			return oneSided("tail-only", tail, tailStartLine(tail));
+		}
 		return oneSided("head-only", head, 1);
 	}
 
@@ -1103,13 +1502,13 @@ export function truncateMiddleWindows(content: string, options: TruncationOption
 
 	// Head unusable (first line exceeds budget) → tail-only.
 	if (headLinesKept === 0 || head.firstLineExceedsLimit) {
-		return oneSided("tail-only", tail, totalLines - tailLinesKept + 1);
+		return oneSided("tail-only", tail, tailStartLine(tail));
 	}
 	// Tail unusable → head-only.
 	if (tailLinesKept === 0) return oneSided("head-only", head, 1);
 
 	const headEnd = headLinesKept;
-	const tailStart = totalLines - tailLinesKept + 1;
+	const tailStart = tailStartLine(tail);
 	const overlap: ReadWindow["overlap"] =
 		headEnd + 1 < tailStart ? "disjoint" : headEnd + 1 === tailStart ? "adjacent" : "overlapping";
 	const tailPartial = tail.lastLinePartial === true;
@@ -1957,7 +2356,14 @@ export class OutputSink {
 	/** Plain secrets captured when this sink is built inside an active redaction scope. */
 	readonly #plainSecrets?: readonly string[];
 	readonly #plainSecretContextChars: number;
-	/** Bytes retained before the match window so the redactor sees secrets that cross its boundary. */
+	/** Active plain secrets exceed the retained lookbehind, so column clipping must fail closed. */
+	readonly #columnSecretContextUnsafe: boolean;
+	#columnSecretClipWithheld = false;
+	/**
+	 * Bytes retained before the match window so the redactor sees secrets that
+	 * cross its boundary. This must span the full plain secret: unlike partial
+	 * previews, a match filter cannot withhold only a cropped line.
+	 */
 	readonly #matchSourceContextBytes: number;
 	/** Text already retained for the open line. A later chunk may shorten it. */
 	#columnLine = "";
@@ -2049,11 +2455,13 @@ export class OutputSink {
 		this.#hasRegexRedaction = activeOutputRedactionHasRegex();
 		this.#redactionIncomplete = activeOutputRedactionIncomplete();
 		this.#plainSecrets = activePlainSecrets();
+		this.#columnSecretContextUnsafe =
+			this.#plainSecrets !== undefined && plainSecretsExceedContextCap(this.#plainSecrets);
 		if (view && (view.match !== undefined || this.#redact !== undefined)) this.#matchSource = new TailChunkQueue();
 		this.#sourceTruncated = sourceTruncated;
 		if (sourceTruncated && this.#matchSource) this.#matchSourceTrimmed = true;
-		this.#plainSecretContextChars = this.#plainSecrets?.reduce((max, secret) => Math.max(max, secret.length), 0) ?? 0;
-		this.#matchSourceContextBytes = activePlainSecretContextBytes();
+		this.#plainSecretContextChars = activePlainSecretContextChars();
+		this.#matchSourceContextBytes = activePlainSecretContextBytesUncapped();
 		this.#matchSourceBudget = matchSourceBudget;
 		if (this.#matchSource && this.#matchSourceBudget) {
 			this.#matchSourceBudgetRegistered = true;
@@ -2351,59 +2759,74 @@ export class OutputSink {
 						// kept-head suffix that is still a prefix of a plain secret, and
 						// do not end inside one the whole-string obfuscator must see whole.
 						const ellipsisBytes = 3; // "…" in UTF-8
-						const headRoom = Math.max(0, remaining - ellipsisBytes);
-						let keptBytes = 0;
-						let keptText = "";
-						if (headRoom > 0) {
-							const sliced = truncateHeadBytes(segment, headRoom);
-							keptText = sliced.text;
-							keptBytes = sliced.bytes;
-						}
 						const secrets = this.#plainSecrets;
-						let lineBytesReset = false;
-						if (secrets && segment.startsWith(keptText)) {
-							const prior = this.#columnLine;
-							const prefix = this.#columnLineContext + prior;
-							const text = prefix + segment;
-							const cut = prefix.length + keptText.length;
-							let end = cut;
-							while (end > 0) {
-								const next = Math.min(
-									columnHeadEndOutsideSecrets(text, end, secrets),
-									columnHeadEndBeforeOpenPrefix(text, end, secrets),
-								);
-								if (next >= end) break;
-								end = next;
+						if (secrets && this.#columnSecretContextUnsafe) {
+							// A secret longer than the retained context can continue from before
+							// the bounded lookbehind; clipping cannot prove the cut is outside it.
+							this.#columnSecretClipWithheld = true;
+							if (this.#captureProcessedOutput) {
+								this.#processedCapture = undefined;
+								this.#processedCaptureBytes = 0;
+								this.#processedCaptureOverflow = true;
 							}
-							if (end < cut) {
-								if (end < prefix.length) {
-									this.#retractColumnSuffix(prefix.slice(end));
-									if (end < this.#columnLineContext.length) {
-										this.#columnLineContext = this.#columnLineContext.slice(0, end);
-										this.#columnLine = "";
+							parts.push(ELLIPSIS);
+							this.#columnDroppedBytes += segBytes;
+							this.#columnTruncatedLines++;
+							this.#columnEllipsisAdded = true;
+						} else {
+							const headRoom = Math.max(0, remaining - ellipsisBytes);
+							let keptBytes = 0;
+							let keptText = "";
+							if (headRoom > 0) {
+								const sliced = truncateHeadBytes(segment, headRoom);
+								keptText = sliced.text;
+								keptBytes = sliced.bytes;
+							}
+							let lineBytesReset = false;
+							if (secrets && segment.startsWith(keptText)) {
+								const prior = this.#columnLine;
+								const prefix = this.#columnLineContext + prior;
+								const text = prefix + segment;
+								const cut = prefix.length + keptText.length;
+								let end = cut;
+								while (end > 0) {
+									const next = Math.min(
+										columnHeadEndOutsideSecrets(text, end, secrets),
+										columnHeadEndBeforeOpenPrefix(text, end, secrets),
+									);
+									if (next >= end) break;
+									end = next;
+								}
+								if (end < cut) {
+									if (end < prefix.length) {
+										this.#retractColumnSuffix(prefix.slice(end));
+										if (end < this.#columnLineContext.length) {
+											this.#columnLineContext = this.#columnLineContext.slice(0, end);
+											this.#columnLine = "";
+										} else {
+											this.#columnLine = prior.slice(0, end - this.#columnLineContext.length);
+										}
+										keptText = "";
+										keptBytes = 0;
 									} else {
-										this.#columnLine = prior.slice(0, end - this.#columnLineContext.length);
+										keptText = segment.slice(0, end - prefix.length);
+										keptBytes = Buffer.byteLength(keptText, "utf-8");
+										this.#columnLine = prior + keptText;
 									}
-									keptText = "";
-									keptBytes = 0;
+									// columnLine already includes the bytes kept from this segment.
+									this.#currentLineBytes = Buffer.byteLength(this.#columnLine, "utf-8");
+									lineBytesReset = true;
 								} else {
-									keptText = segment.slice(0, end - prefix.length);
-									keptBytes = Buffer.byteLength(keptText, "utf-8");
 									this.#columnLine = prior + keptText;
 								}
-								// columnLine already includes the bytes kept from this segment.
-								this.#currentLineBytes = Buffer.byteLength(this.#columnLine, "utf-8");
-								lineBytesReset = true;
-							} else {
-								this.#columnLine = prior + keptText;
 							}
+							if (keptText.length > 0) parts.push(keptText);
+							parts.push(ELLIPSIS);
+							this.#columnDroppedBytes += segBytes - keptBytes;
+							this.#columnTruncatedLines++;
+							this.#currentLineBytes += (lineBytesReset ? 0 : keptBytes) + ellipsisBytes;
+							this.#columnEllipsisAdded = true;
 						}
-						if (keptText.length > 0) parts.push(keptText);
-						parts.push(ELLIPSIS);
-						this.#columnDroppedBytes += segBytes - keptBytes;
-						this.#columnTruncatedLines++;
-						this.#currentLineBytes += (lineBytesReset ? 0 : keptBytes) + ellipsisBytes;
-						this.#columnEllipsisAdded = true;
 					}
 				}
 			}
@@ -2800,6 +3223,7 @@ export class OutputSink {
 		this.#coalesceBuf = "";
 		this.#columnLine = "";
 		this.#columnLineContext = "";
+		this.#columnSecretClipWithheld = false;
 		const replacementBytes = Buffer.byteLength(text, "utf-8");
 		this.#head = "";
 		this.#headBytes = 0;
@@ -2910,6 +3334,15 @@ export class OutputSink {
 				omitted: true,
 				cutByLines: false,
 				notice: "[output withheld: secret loading was incomplete, so filtered output is not shown]",
+			};
+		}
+		if (this.#columnSecretClipWithheld) {
+			return {
+				text: "",
+				omitted: true,
+				cutByLines: false,
+				notice:
+					"[output withheld: a configured secret exceeds the retained column-cap context and may have been split]",
 			};
 		}
 		if (view.match === undefined) {
@@ -3054,6 +3487,7 @@ export class OutputSink {
 		this.#unregisterMatchSourceBudget();
 		const viewTotalLines = this.#sawData ? this.#totalLines + (this.#endsWithNewline ? 0 : 1) : 0;
 		if (view?.omitted) this.#truncated = true;
+		if (this.#columnSecretClipWithheld) this.#truncated = true;
 
 		let artifactId: string | undefined;
 		let busyDiagnostic: string | undefined;
@@ -3145,6 +3579,11 @@ export class OutputSink {
 			body = parts.reduce((text, part) => `${text}${text === "" || text.endsWith(NL) ? "" : NL}${part}`, "");
 			outputBytes = Buffer.byteLength(view.text, "utf-8");
 			outputLines = logicalLineCount(view.text);
+		} else if (this.#columnSecretClipWithheld) {
+			body =
+				"[output withheld: a configured secret exceeds the retained column-cap context and may have been split]";
+			outputBytes = Buffer.byteLength(body, "utf-8");
+			outputLines = 1;
 		}
 
 		if (this.#columnDroppedBytes > 0) this.#truncated = true;

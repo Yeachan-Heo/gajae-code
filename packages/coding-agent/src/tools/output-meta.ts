@@ -166,6 +166,10 @@ export interface OutputMeta {
 export interface TruncationOptions {
 	direction: "head" | "tail" | "middle";
 	startLine?: number;
+	/** Authoritative source-line byte count for a partial tail line. */
+	sourceLineBytes?: number;
+	/** Explicit partial tail line origin when the legacy result lacks window coordinates. */
+	partialLine?: { line: number; bytes: number; sourceBytes: number };
 	totalFileLines?: number;
 	artifactId?: string;
 	artifactFailureDiagnostic?: string;
@@ -224,7 +228,9 @@ export class OutputMetaBuilder {
 
 		const {
 			direction,
-			startLine = 1,
+			startLine,
+			sourceLineBytes,
+			partialLine: explicitPartialLine,
 			totalFileLines,
 			artifactId,
 			artifactFailureDiagnostic,
@@ -252,6 +258,7 @@ export class OutputMetaBuilder {
 			const keptLines = Math.max(0, outputLines - 1); // -1 for marker line
 			const headLines = Math.ceil(keptLines / 2);
 			const tailLines = keptLines - headLines;
+			const partialLine = result.lastLinePartial ? explicitPartialLine : undefined;
 			this.#meta.truncation = {
 				direction: "middle",
 				truncatedBy: "middle",
@@ -263,7 +270,12 @@ export class OutputMetaBuilder {
 				...(maxBytes !== undefined ? { maxBytes } : {}),
 				headRange: headLines > 0 ? { start: 1, end: headLines } : undefined,
 				tailRange:
-					tailLines > 0 ? { start: effectiveTotalLines - tailLines + 1, end: effectiveTotalLines } : undefined,
+					tailLines > 0
+						? partialLine
+							? { start: partialLine.line, end: partialLine.line }
+							: { start: effectiveTotalLines - tailLines + 1, end: effectiveTotalLines }
+						: undefined,
+				...(partialLine ? { partialLine } : {}),
 				elidedLines,
 				elidedBytes,
 				artifactId,
@@ -274,15 +286,27 @@ export class OutputMetaBuilder {
 
 		let shownStart: number;
 		let shownEnd: number;
+		const tailStart = startLine ?? (direction === "tail" ? explicitPartialLine?.line : undefined);
 
 		if (direction === "tail") {
-			shownStart = result.totalLines - outputLines + 1;
-			shownEnd = result.totalLines;
+			shownStart = tailStart ?? result.totalLines - outputLines + 1;
+			shownEnd = tailStart !== undefined ? shownStart + outputLines - 1 : result.totalLines;
 		} else {
-			shownStart = startLine;
-			shownEnd = startLine + outputLines - 1;
+			shownStart = startLine ?? 1;
+			shownEnd = shownStart + outputLines - 1;
 		}
 
+		const partialLine =
+			direction === "tail" && result.lastLinePartial
+				? (explicitPartialLine ??
+					(tailStart !== undefined
+						? {
+								line: shownStart,
+								bytes: outputBytes,
+								sourceBytes: sourceLineBytes ?? result.totalBytes,
+							}
+						: undefined))
+				: undefined;
 		this.#meta.truncation = {
 			direction,
 			truncatedBy,
@@ -293,6 +317,7 @@ export class OutputMetaBuilder {
 			outputBytes,
 			...(maxBytes !== undefined ? { maxBytes } : {}),
 			shownRange: { start: shownStart, end: shownEnd },
+			...(partialLine ? { partialLine } : {}),
 			artifactId,
 			artifactFailureDiagnostic,
 			nextOffset: direction === "head" ? shownEnd + 1 : undefined,
@@ -326,7 +351,7 @@ export class OutputMetaBuilder {
 			const headBytes = windows.head?.bytes ?? 0;
 			const separatorBytes = windows.head ? 1 : 0;
 			const markerBytes =
-				windows.elidedLines > 0
+				windows.kind === "middle" && windows.elidedLines > 0
 					? Buffer.byteLength(formatMiddleElisionMarker(windows.elidedLines, windows.elidedBytes), "utf-8") + 1
 					: 0;
 			this.#meta.truncation = {
@@ -372,7 +397,7 @@ export class OutputMetaBuilder {
 			return this;
 		}
 
-		if (windows.kind === "tail-only" && windows.tail) {
+		if (windows.kind === "tail-only") {
 			const { tail } = windows;
 			this.#meta.truncation = {
 				direction: "tail",
@@ -381,10 +406,10 @@ export class OutputMetaBuilder {
 				...rangeBaseMeta,
 				totalLines: windows.totalLines,
 				totalBytes: windows.totalBytes,
-				outputLines: outputLinesOverride ?? tail.lines,
-				outputBytes: outputBytesOverride ?? tail.bytes,
+				outputLines: outputLinesOverride ?? tail?.lines ?? 0,
+				outputBytes: outputBytesOverride ?? tail?.bytes ?? 0,
 				...(maxBytes !== undefined ? { maxBytes } : {}),
-				shownRange: { start: tail.origin.startLine, end: tail.origin.endLine },
+				...(tail ? { shownRange: { start: tail.origin.startLine, end: tail.origin.endLine } } : {}),
 				artifactId,
 			};
 			return this;

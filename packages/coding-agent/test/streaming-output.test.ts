@@ -3,21 +3,26 @@ import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { MAX_PARTIAL_PREVIEW_SECRET_CONTEXT_BYTES } from "../src/secrets/plain-secrets";
 import {
+	activePlainSecretContextBytes,
 	formatHeadTruncationNotice,
 	formatMiddleElisionMarker,
 	formatTailTruncationNotice,
 	MAX_PENDING_ARTIFACT_OPERATIONS,
 	OutputSink,
+	runWithOutputRedaction,
 	TailBuffer,
 	truncateContent,
 	truncateHead,
 	truncateHeadBytes,
+	truncateHeadBytesWithSecretAwareness,
 	truncateLine,
 	truncateMiddle,
 	truncateMiddleWindows,
 	truncateTail,
 	truncateTailBytes,
+	truncateTailBytesWithSecretAwareness,
 } from "../src/session/streaming-output";
 import { formatOutputNotice, outputMeta } from "../src/tools/output-meta";
 
@@ -1374,6 +1379,39 @@ describe("truncateMiddleWindows", () => {
 		expect(overlap.overlap).toBe("adjacent");
 	});
 
+	test("preserves a zero total line budget while a one-line budget keeps a partial tail", () => {
+		const source = "x".repeat(200);
+		const zeroBudget = truncateMiddleWindows(source, { maxLines: 0, maxBytes: 40 });
+		expect(zeroBudget.kind).toBe("head-only");
+		expect(zeroBudget.head).toBeUndefined();
+		expect(zeroBudget.tail).toBeUndefined();
+
+		const oneLineBudget = truncateMiddleWindows(source, { maxLines: 1, maxBytes: 40 });
+		expect(oneLineBudget.kind).toBe("tail-only");
+		expect(oneLineBudget.tail).toMatchObject({
+			kind: "partial-line",
+			bytes: 20,
+			sourceLineBytes: 200,
+			lastLinePartial: true,
+		});
+	});
+
+	test("reports line 1 for an oversized LF-terminated tail-only partial line", () => {
+		const source = `${"x".repeat(200)}\n`;
+		const windows = truncateMiddleWindows(source, {
+			maxLines: 1,
+			maxBytes: 40,
+			maxHeadBytes: 0,
+			maxHeadLines: 0,
+		});
+		expect(windows.kind).toBe("tail-only");
+		expect(windows.tail).toMatchObject({
+			kind: "partial-line",
+			origin: { startLine: 1, endLine: 1 },
+			lastLinePartial: true,
+		});
+	});
+
 	test("classifies disjoint and overlapping retained candidates", () => {
 		const disjoint = truncateMiddleWindows("a\nb\nc\nd\ne\nf", { maxLines: 4, maxBytes: 100 });
 		expect(disjoint.kind).toBe("middle");
@@ -1655,5 +1693,26 @@ describe("OutputSink maxColumns (per-line cap)", () => {
 		expect(dumped.columnTruncatedLines).toBe(1);
 		expect(dumped.elidedBytes).toBeUndefined();
 		expect(dumped.totalBytes).toBe(byteLength(input));
+	});
+});
+
+describe("secret-aware byte preview bounds", () => {
+	test("clamps malformed UTF-8 preview output to its allocated byte budget", () => {
+		const malformed = new Uint8Array(5_120).fill(0xff);
+		for (const preview of [truncateTailBytes(malformed, 5_120), truncateHeadBytes(malformed, 5_120)]) {
+			expect(preview.bytes).toBeGreaterThan(0);
+			expect(preview.bytes).toBeLessThanOrEqual(5_120);
+			expect(byteLength(preview.text)).toBe(preview.bytes);
+			expect(Buffer.from(preview.text, "utf8").toString("utf8")).toBe(preview.text);
+		}
+	});
+
+	test("suppresses partial previews when plain-secret lookbehind exceeds the finite cap", () => {
+		const longSecret = "s".repeat(MAX_PARTIAL_PREVIEW_SECRET_CONTEXT_BYTES + 1);
+		runWithOutputRedaction([longSecret], () => {
+			expect(activePlainSecretContextBytes()).toBe(MAX_PARTIAL_PREVIEW_SECRET_CONTEXT_BYTES);
+			expect(truncateHeadBytesWithSecretAwareness("x".repeat(20_000), 1_024)).toEqual({ text: "", bytes: 0 });
+			expect(truncateTailBytesWithSecretAwareness("x".repeat(20_000), 1_024)).toEqual({ text: "", bytes: 0 });
+		});
 	});
 });
