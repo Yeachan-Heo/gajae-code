@@ -2499,7 +2499,7 @@ async function resolveCloseAuthority(
 		throw sdkPublicFailure("session_unavailable", { sessionId }, "pre-send");
 	return {
 		authority: { endpointGeneration: row.endpointGeneration, endpointIncarnation: row.endpointIncarnation },
-		retryStoredUncertain: row.terminalUncertain === true || row.live === false,
+		retryStoredUncertain: row.terminal === true || row.terminalUncertain === true,
 	};
 }
 
