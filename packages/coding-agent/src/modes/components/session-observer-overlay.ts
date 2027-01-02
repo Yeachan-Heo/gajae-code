@@ -229,6 +229,50 @@ function recordProjectionCounter(
 	if (__sessionObserverProjectionCounters.enabled) __sessionObserverProjectionCounters[counter] += amount;
 }
 
+export const __sessionObserverPathCounters = {
+	enabled: false,
+	entriesRecomputes: 0,
+	richPrefixBuilds: 0,
+	richPrefixExtensions: 0,
+	richSuffixBuilds: 0,
+	contextRecomputes: 0,
+	snapshotBytesRead: 0,
+	sliceBytesRead: 0,
+	splitBytesRead: 0,
+	snapshot() {
+		return {
+			entriesRecomputes: this.entriesRecomputes,
+			richPrefixBuilds: this.richPrefixBuilds,
+			richPrefixExtensions: this.richPrefixExtensions,
+			richSuffixBuilds: this.richSuffixBuilds,
+			contextRecomputes: this.contextRecomputes,
+			snapshotBytesRead: this.snapshotBytesRead,
+			sliceBytesRead: this.sliceBytesRead,
+			splitBytesRead: this.splitBytesRead,
+		};
+	},
+	enable(): void {
+		this.enabled = true;
+	},
+	disable(): void {
+		this.enabled = false;
+	},
+	reset(): void {
+		this.entriesRecomputes = 0;
+		this.richPrefixBuilds = 0;
+		this.richPrefixExtensions = 0;
+		this.richSuffixBuilds = 0;
+		this.contextRecomputes = 0;
+		this.snapshotBytesRead = 0;
+		this.sliceBytesRead = 0;
+		this.splitBytesRead = 0;
+	},
+};
+
+function recordPathCounter(counter: keyof ReturnType<typeof __sessionObserverPathCounters.snapshot>, amount = 1): void {
+	if (__sessionObserverPathCounters.enabled) __sessionObserverPathCounters[counter] += amount;
+}
+
 const EMPTY_SESSION_ENTRIES: readonly SessionMessageEntry[] = [];
 
 type RichSourceMessage = { message: AgentMessage; entryId: string | undefined };
@@ -236,14 +280,32 @@ type RichPrefixCache = {
 	source: readonly SessionMessageEntry[];
 	sourceLength: number;
 	hostKey: string;
-	nonSummary: readonly RichSourceMessage[];
+	nonSummary: RichSourceMessage[];
+	summaries: RichSourceMessage[];
+	knownCalls: Set<string>;
+	knownResults: Set<string>;
+	sourceRunningResults: Set<string>;
 	cut: number;
 	blockCount: number;
 	components: Component[];
 	entries: TranscriptViewerEntry[];
 	summaryComponents: Component[];
 	summaryBlocks: TranscriptBuildBlock[];
+	summaryEntries: TranscriptViewerEntry[];
 };
+
+const ENTRY_EXTENSION_BASE = new WeakMap<readonly SessionMessageEntry[], readonly SessionMessageEntry[]>();
+
+function extendSessionEntries(
+	previous: SessionMessageEntry[],
+	reconstructed: SessionMessageEntry[],
+): SessionMessageEntry[] {
+	if (!isMessageEntryPrefix(previous, reconstructed)) return reconstructed;
+	if (reconstructed.length === previous.length) return previous;
+	const merged = [...previous, ...reconstructed.slice(previous.length)];
+	ENTRY_EXTENSION_BASE.set(merged, previous);
+	return merged;
+}
 type RichSuffixPending = {
 	component: Component & ToolExecutionHandle;
 	block: TranscriptBuildBlock;
@@ -351,7 +413,9 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#service?: FocusService;
 	#detail?: HostedFocus;
 	#views = new Map<string, TranscriptViewState>();
-	#lastEntrySignatures = new Map<string, string | undefined>();
+	#lastEntrySignatures = new Map<string, { id: string; kind: string; label: string; text: string } | undefined>();
+	#liveToolResultSigCache = new WeakMap<object, string>();
+	#settlementSigCache = new WeakMap<object, string>();
 	#hostedStates = new Map<string, { turnRef: string; state: HubSessionState }>();
 	#polledHostedTurns = new Set<string>();
 	#hostedPollTimer?: ReturnType<typeof setTimeout>;
@@ -1336,7 +1400,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			if (sessionFile) {
 				if (this.#deferTranscriptLoad) {
 					this.#requestDeferredLoad(sessionFile, undefined, this.#selectedKey ?? "");
-					this.refresh(undefined, true);
+					this.refreshWhenEntriesChanged(true);
 					this.#trackOutput();
 					return;
 				}
@@ -1401,7 +1465,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		const leafId = session.kind === "main" ? this.#renderOptions.getLeafId?.() : undefined;
 		if (this.#deferTranscriptLoad) {
 			this.#requestDeferredLoad(session.sessionFile, leafId, this.#selectedKey ?? "main");
-			this.refresh(undefined, true);
+			this.refreshWhenEntriesChanged(true);
 			this.#trackOutput();
 			return;
 		}
@@ -1417,11 +1481,19 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		const last = this.#entries().at(-1);
 		if (!last && this.#previewLoading) return;
 		const signature = last
-			? `${last.id}\u0000${last.kind}\u0000${last.label ?? ""}\u0000${last.payload.text}`
+			? { id: last.id, kind: last.kind, label: last.label ?? "", text: last.payload.text }
 			: undefined;
 		if (this.#lastEntrySignatures.has(key)) {
 			const previous = this.#lastEntrySignatures.get(key);
-			if (previous !== signature && !this.followingTail) this.#newOutput = true;
+			const changed =
+				previous === undefined
+					? signature !== undefined
+					: signature === undefined ||
+						previous.id !== signature.id ||
+						previous.kind !== signature.kind ||
+						previous.label !== signature.label ||
+						previous.text !== signature.text;
+			if (changed && !this.followingTail) this.#newOutput = true;
 		}
 		this.#lastEntrySignatures.set(key, signature);
 	}
@@ -1557,10 +1629,23 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			| undefined;
 		const last = Array.isArray(yieldItems) ? yieldItems.at(-1) : undefined;
 		let lastSignature = "";
-		try {
-			lastSignature = JSON.stringify(last ?? null);
-		} catch {
-			lastSignature = "?";
+		if (last && typeof last === "object") {
+			let cached = this.#settlementSigCache.get(last);
+			if (cached === undefined) {
+				try {
+					cached = JSON.stringify(last) ?? "null";
+				} catch {
+					cached = "?";
+				}
+				this.#settlementSigCache.set(last, cached);
+			}
+			lastSignature = cached;
+		} else {
+			try {
+				lastSignature = JSON.stringify(last ?? null);
+			} catch {
+				lastSignature = "?";
+			}
 		}
 		return `${isTerminalHubState(taskHubState(session.status))}:${session.status}:${lastSignature}`;
 	}
@@ -1621,32 +1706,38 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		}
 		return hash.digest("hex");
 	}
+	#liveToolResultSignature(result: ToolResultMessage): string {
+		const cached = this.#liveToolResultSigCache.get(result);
+		if (cached !== undefined) return cached;
+		let details = "";
+		if (result.details !== undefined) {
+			try {
+				details = JSON.stringify(result.details) ?? "";
+			} catch {
+				details = "?";
+			}
+		}
+		const signature = `${result.timestamp}:${result.isError ? 1 : 0}:${result.content
+			.map(part => (part.type === "text" ? part.text : `[${part.type}]`))
+			.join("\n")}:${details}`;
+		this.#liveToolResultSigCache.set(result, signature);
+		return signature;
+	}
 	#liveToolsSignature(liveTools: ObservableSession["liveTools"]): string {
 		if (!liveTools?.size) return "";
-		return [...liveTools.entries()]
-			.map(([id, tool]) => {
-				let args = "";
-				try {
-					args = JSON.stringify(tool.call.arguments);
-				} catch {
-					args = "?";
-				}
-				let details = "";
-				if (tool.result?.details !== undefined) {
-					try {
-						details = JSON.stringify(tool.result.details) ?? "";
-					} catch {
-						details = "?";
-					}
-				}
-				const result = tool.result
-					? `${tool.result.timestamp}:${tool.result.isError ? 1 : 0}:${tool.result.content
-							.map(part => (part.type === "text" ? part.text : `[${part.type}]`))
-							.join("\n")}:${details}`
-					: "";
-				return `${id}:${tool.call.name}:${args}:${result}`;
-			})
-			.join("|");
+		let joined = "";
+		for (const [id, tool] of liveTools.entries()) {
+			let args = "";
+			try {
+				args = JSON.stringify(tool.call.arguments);
+			} catch {
+				args = "?";
+			}
+			const result = tool.result ? this.#liveToolResultSignature(tool.result) : "";
+			const part = `${id}:${tool.call.name}:${args}:${result}`;
+			joined = joined ? `${joined}|${part}` : part;
+		}
+		return joined;
 	}
 	#transcriptHost(): TranscriptRenderHost {
 		const options = this.#renderOptions;
@@ -1824,11 +1915,22 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		host: TranscriptRenderHost,
 		hostKey: string,
 	): RichPrefixCache {
+		recordPathCounter("richPrefixBuilds");
 		const nonSummary: RichSourceMessage[] = [];
 		const summaries: RichSourceMessage[] = [];
+		const knownCalls = new Set<string>();
+		const knownResults = new Set<string>();
+		const sourceRunningResults = new Set<string>();
 		for (const entry of sourceEntries) {
 			const record = { message: entry.message, entryId: entry.id };
-			if (entry.message.role === "compactionSummary") summaries.push(record);
+			const message = entry.message;
+			if (message.role === "assistant") {
+				for (const part of message.content) if (part.type === "toolCall") knownCalls.add(part.id);
+			} else if (message.role === "toolResult") {
+				knownResults.add(message.toolCallId);
+				if (isRunningBackgroundResult(message)) sourceRunningResults.add(message.toolCallId);
+			}
+			if (message.role === "compactionSummary") summaries.push(record);
 			else nonSummary.push(record);
 		}
 		const cut = richClosedPrefixCut(nonSummary);
@@ -1848,13 +1950,81 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			sourceLength: sourceEntries.length,
 			hostKey,
 			nonSummary,
+			summaries,
+			knownCalls,
+			knownResults,
+			sourceRunningResults,
 			cut,
 			blockCount: prefixResult.blocks.length,
 			components: prefixResult.components,
 			entries: prefixResult.blocks.map((block, index) => this.#richEntryFromBlock(block, index)),
 			summaryComponents: summaryResult.components,
 			summaryBlocks: summaryResult.blocks,
+			summaryEntries: summaryResult.blocks.map((block, index) =>
+				this.#richEntryFromBlock(block, prefixResult.blocks.length + index),
+			),
 		};
+	}
+	#extendRichPrefix(
+		prefix: RichPrefixCache,
+		sourceEntries: readonly SessionMessageEntry[],
+		host: TranscriptRenderHost,
+	): void {
+		const start = prefix.sourceLength;
+		const appendedNonSummary: RichSourceMessage[] = [];
+		const appendedSummaries: RichSourceMessage[] = [];
+		for (let index = start; index < sourceEntries.length; index++) {
+			const entry = sourceEntries[index]!;
+			const record = { message: entry.message, entryId: entry.id };
+			const message = entry.message;
+			if (message.role === "assistant") {
+				for (const part of message.content) if (part.type === "toolCall") prefix.knownCalls.add(part.id);
+			} else if (message.role === "toolResult") {
+				prefix.knownResults.add(message.toolCallId);
+				if (isRunningBackgroundResult(message)) prefix.sourceRunningResults.add(message.toolCallId);
+			}
+			if (message.role === "compactionSummary") appendedSummaries.push(record);
+			else appendedNonSummary.push(record);
+		}
+		for (const record of appendedNonSummary) prefix.nonSummary.push(record);
+		for (const record of appendedSummaries) prefix.summaries.push(record);
+		const previousCut = prefix.cut;
+		const cut = appendedNonSummary.length > 0 ? richClosedPrefixCut(prefix.nonSummary) : previousCut;
+		const extensionMessages = cut > previousCut ? prefix.nonSummary.slice(previousCut, cut) : [];
+		if (extensionMessages.length > 0) {
+			const extensionResult = buildTranscriptComponents(
+				extensionMessages.map(entry => entry.message),
+				host,
+				{ entryIds: extensionMessages.map(entry => entry.entryId), history: true },
+			);
+			const blockOffset = prefix.blockCount;
+			prefix.components.push(...extensionResult.components);
+			prefix.entries.push(
+				...extensionResult.blocks.map((block, index) => this.#richEntryFromBlock(block, blockOffset + index)),
+			);
+			prefix.blockCount += extensionResult.blocks.length;
+		}
+		prefix.cut = cut;
+		if (appendedSummaries.length > 0) {
+			this.#disposeComponents(prefix.summaryComponents);
+			const summaryResult = buildTranscriptComponents(
+				prefix.summaries.map(entry => entry.message),
+				host,
+				{ entryIds: prefix.summaries.map(entry => entry.entryId), history: true },
+			);
+			prefix.summaryComponents = summaryResult.components;
+			prefix.summaryBlocks = summaryResult.blocks;
+			prefix.summaryEntries = prefix.summaryBlocks.map((block, index) =>
+				this.#richEntryFromBlock(block, prefix.blockCount + index),
+			);
+		}
+		prefix.source = sourceEntries;
+		prefix.sourceLength = sourceEntries.length;
+		if (this.#richSuffix) {
+			this.#disposeComponents(this.#richSuffix.components);
+			this.#richSuffix = undefined;
+		}
+		recordPathCounter("richPrefixExtensions");
 	}
 	#entries(): readonly TranscriptViewerEntry[] {
 		const session = this.#detail?.live ?? this.#sessionForSource();
@@ -1865,7 +2035,9 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		const liveSig = this.#liveToolsSignature(liveTools);
 		const settlementSig = this.#entrySettlementSignature();
 		if (this.#richSettlementSig !== settlementSig) {
-			this.invalidateLayoutEntries(this.#richEntries.map(entry => entry.id));
+			// Settlement only affects pending tools at the tail; the closed prefix never calls settleToolCall.
+			const pendingEntryIds = this.#richSuffix?.entries.map(entry => entry.id) ?? [];
+			if (pendingEntryIds.length > 0) this.invalidateLayoutEntries(pendingEntryIds);
 		}
 		if (
 			this.#richSource === sourceEntries &&
@@ -1877,34 +2049,36 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			return this.#richEntries;
 		}
 
+		recordPathCounter("entriesRecomputes");
 		const host = this.#transcriptHost();
 		const hostKey = richHostKey(host);
+		const extensionBase = ENTRY_EXTENSION_BASE.get(sourceEntries);
 		const reusablePrefix =
 			this.#richPrefix &&
-			this.#richPrefix.source === sourceEntries &&
-			this.#richPrefix.sourceLength === sourceEntries.length &&
-			this.#richPrefix.hostKey === hostKey
+			this.#richPrefix.hostKey === hostKey &&
+			((this.#richPrefix.source === sourceEntries && this.#richPrefix.sourceLength === sourceEntries.length) ||
+				(this.#richPrefix.source === extensionBase && this.#richPrefix.sourceLength === extensionBase.length))
 				? this.#richPrefix
 				: undefined;
 		if (!reusablePrefix) {
 			this.#disposeRichPrefix(this.#richPrefix);
 			this.#richPrefix = this.#buildRichPrefix(sourceEntries, host, hostKey);
+		} else if (reusablePrefix.source !== sourceEntries) {
+			this.#extendRichPrefix(reusablePrefix, sourceEntries, host);
 		}
 		const prefix = this.#richPrefix!;
 
 		const liveMessageAppended = liveMessage !== undefined && sourceEntries.at(-1)?.message !== liveMessage;
-		const sourceRunningResults = new Set<string>();
-		const knownCalls = new Set<string>();
-		const knownResults = new Set<string>();
+		const sourceRunningResults = prefix.sourceRunningResults;
+		const localKnownCalls = new Set<string>();
+		const localKnownResults = new Set<string>();
+		const hasKnownCall = (id: string): boolean => localKnownCalls.has(id) || prefix.knownCalls.has(id);
+		const hasKnownResult = (id: string): boolean => localKnownResults.has(id) || prefix.knownResults.has(id);
 		const recordKnown = (message: AgentMessage): void => {
 			if (message.role === "assistant") {
-				for (const part of message.content) if (part.type === "toolCall") knownCalls.add(part.id);
-			} else if (message.role === "toolResult") knownResults.add(message.toolCallId);
+				for (const part of message.content) if (part.type === "toolCall") localKnownCalls.add(part.id);
+			} else if (message.role === "toolResult") localKnownResults.add(message.toolCallId);
 		};
-		for (const entry of sourceEntries) {
-			recordKnown(entry.message);
-			if (isRunningBackgroundResult(entry.message)) sourceRunningResults.add(entry.message.toolCallId);
-		}
 		if (liveMessageAppended && liveMessage) recordKnown(liveMessage);
 
 		const partialToolResultIds = new Set<string>();
@@ -1918,12 +2092,12 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		}[] = [];
 		const liveToolKeyParts: string[] = [];
 		for (const [callId, tool] of liveTools?.entries() ?? []) {
-			const needsSynthetic = !knownCalls.has(callId);
-			if (needsSynthetic) knownCalls.add(callId);
+			const needsSynthetic = !hasKnownCall(callId);
+			if (needsSynthetic) localKnownCalls.add(callId);
 			const normalizedResult = tool.result ? normalizeLiveToolResult(tool.result) : undefined;
 			const substitutesRunning = normalizedResult !== undefined && sourceRunningResults.has(callId);
-			const appendResult = normalizedResult !== undefined && !substitutesRunning && !knownResults.has(callId);
-			if (appendResult) knownResults.add(callId);
+			const appendResult = normalizedResult !== undefined && !substitutesRunning && !hasKnownResult(callId);
+			if (appendResult) localKnownResults.add(callId);
 			const effectiveResult = substitutesRunning || appendResult ? normalizedResult : undefined;
 			if (effectiveResult) {
 				liveResultsByCallId.set(callId, effectiveResult);
@@ -2006,6 +2180,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			suffixEntries = cachedSuffix.entries;
 			suffixBlockCount = cachedSuffix.blockCount;
 		} else {
+			recordPathCounter("richSuffixBuilds");
 			this.#disposeComponents(this.#richSuffix?.components ?? []);
 			const capturedPending = new Map<string, Component & ToolExecutionHandle>();
 			const suffixHost: TranscriptRenderHost = {
@@ -2042,10 +2217,14 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				pending,
 			};
 		}
-		const summaryOffset = prefix.blockCount + suffixBlockCount;
-		const summaryEntries = prefix.summaryBlocks.map((block, index) =>
-			this.#richEntryFromBlock(block, summaryOffset + index),
-		);
+		const summaryEntries =
+			prefix.summaryEntries.length === prefix.summaryBlocks.length &&
+			(suffixBlockCount === 0 ||
+				prefix.summaryBlocks.every(block => block.primaryEntryId !== undefined || block.entryId !== undefined))
+				? prefix.summaryEntries
+				: prefix.summaryBlocks.map((block, index) =>
+						this.#richEntryFromBlock(block, prefix.blockCount + suffixBlockCount + index),
+					);
 		this.#richEntries = [...prefix.entries, ...suffixEntries, ...summaryEntries];
 		this.#richSource = sourceEntries;
 		this.#richLiveMessage = liveMessage;
@@ -2151,10 +2330,12 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				return false;
 			}
 			if (cache.leafId === leafId) return true;
-			const entries = contextMessageEntries(cache.rawEntries, leafId);
-			const projection = isMessageEntryPrefix(cache.entries, entries)
-				? this.#appendProjection(cache, entries.slice(cache.entries.length))
-				: { state: fullProjection(entries), preserveLayoutCache: false };
+			const reconstructed = contextMessageEntries(cache.rawEntries, leafId);
+			const isPrefix = isMessageEntryPrefix(cache.entries, reconstructed);
+			const entries = isPrefix ? extendSessionEntries(cache.entries, reconstructed) : reconstructed;
+			const projection = isPrefix
+				? this.#appendProjection(cache, reconstructed.slice(cache.entries.length))
+				: { state: fullProjection(reconstructed), preserveLayoutCache: false };
 			this.#cache = { ...cache, leafId, entries, ...projection.state };
 			return projection.preserveLayoutCache;
 		}
@@ -2179,10 +2360,12 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		}
 
 		const rawEntries = [...cache.rawEntries, ...parsed.sessionEntries];
-		const entries = contextMessageEntries(rawEntries, leafId);
-		const projection = isMessageEntryPrefix(cache.entries, entries)
-			? this.#appendProjection(cache, entries.slice(cache.entries.length))
-			: { state: fullProjection(entries), preserveLayoutCache: false };
+		const reconstructed = contextMessageEntries(rawEntries, leafId);
+		const isPrefix = isMessageEntryPrefix(cache.entries, reconstructed);
+		const entries = isPrefix ? extendSessionEntries(cache.entries, reconstructed) : reconstructed;
+		const projection = isPrefix
+			? this.#appendProjection(cache, reconstructed.slice(cache.entries.length))
+			: { state: fullProjection(reconstructed), preserveLayoutCache: false };
 		this.#cache = {
 			...cache,
 			leafId,
@@ -2445,20 +2628,18 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.#requestRender();
 	}
 
-	#projectionForEntries(cache: ObserverCache, entries: ObserverCache["entries"]): ProjectionUpdate {
-		return isMessageEntryPrefix(cache.entries, entries)
-			? this.#appendProjection(cache, entries.slice(cache.entries.length))
-			: { state: fullProjection(entries), preserveLayoutCache: false };
-	}
-
 	#leafUpdate(
 		cache: ObserverCache,
 		rawEntries: readonly SessionEntry[],
 		leafId: string | null | undefined,
 	): LeafCacheUpdate | undefined {
 		if (hasRequestedLeaf(leafId) && !rawEntries.some(entry => entry.id === leafId)) return undefined;
-		const entries = contextMessageEntries(rawEntries, leafId);
-		const projection = this.#projectionForEntries(cache, entries);
+		const reconstructed = contextMessageEntries(rawEntries, leafId);
+		const prefix = isMessageEntryPrefix(cache.entries, reconstructed);
+		const entries = extendSessionEntries(cache.entries, reconstructed);
+		const projection = prefix
+			? this.#appendProjection(cache, reconstructed.slice(cache.entries.length))
+			: { state: fullProjection(reconstructed), preserveLayoutCache: false };
 		return {
 			leafId,
 			entries,
@@ -2574,22 +2755,18 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 					if (!parsed) return { status: "unavailable", reason: "Transcript contains malformed JSONL." };
 					if (!parsed.hasEntryPatchRecords) {
 						const rawEntries = [...existing.rawEntries, ...parsed.sessionEntries];
-						const prefixDigest = crypto
-							.createHash("sha256")
-							.update(slice.prefix)
-							.update(complete.bytes)
-							.digest("hex");
+						// Prefix segments validate appends incrementally; prefixDigest is only used by
+						// caches without segments, so it need not be rehashed once segments are present.
+						const prefixDigest = existing.prefixSegments
+							? existing.prefixDigest
+							: crypto.createHash("sha256").update(slice.prefix).update(complete.bytes).digest("hex");
 						let prefixSegments = existing.prefixSegments;
 						if (prefixSegments) {
-							const last = prefixSegments.at(-1);
-							const previousBytes = last
-								? slice.prefix.subarray(slice.prefix.length - last.length)
-								: Buffer.alloc(0);
-							const merged = {
-								length: (last?.length ?? 0) + complete.bytes.length,
-								digest: crypto.createHash("sha256").update(previousBytes).update(complete.bytes).digest("hex"),
+							const appended = {
+								length: complete.bytes.length,
+								digest: digest(complete.bytes),
 							};
-							prefixSegments = [...prefixSegments.slice(0, -1), merged];
+							prefixSegments = appended.length > 0 ? [...prefixSegments, appended] : prefixSegments;
 						}
 						const updated = this.#leafUpdate(existing, rawEntries, target.leafId);
 						if (
@@ -2700,6 +2877,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		candidate.fileSize = slice.size;
 		candidate.mtimeNs = slice.mtimeNs;
 		candidate.ctimeNs = slice.ctimeNs;
+		candidate.prefixSegments = [{ length: candidate.completeOffset, digest: candidate.prefixDigest }];
 		if (
 			hasRequestedLeaf(target.leafId) &&
 			!candidate.rawEntries.some(entry => entry.id === target.leafId) &&
@@ -3042,6 +3220,7 @@ function readStableSnapshot(filePath: string, completeOffset: number): SnapshotR
 		const offset = offsetReset ? 0 : completeOffset;
 		const prefix = readExactly(fd, 0, offset);
 		const tail = readExactly(fd, offset, size - offset);
+		recordPathCounter("snapshotBytesRead", prefix.length + tail.length);
 		const after = fs.fstatSync(fd, { bigint: true });
 		if (
 			before.dev !== after.dev ||
@@ -3150,6 +3329,7 @@ async function readTranscriptSlice(
 				if (bytesRead === 0) throw new UnstableSnapshotError("Short session file read");
 				offset += bytesRead;
 			}
+			recordPathCounter("sliceBytesRead", bytes.length);
 			const after = await handle.stat({ bigint: true });
 			if (
 				before.dev !== after.dev ||
@@ -3218,6 +3398,7 @@ async function readTranscriptSplit(
 				if (bytesRead === 0) throw new UnstableSnapshotError("Short session file read");
 				position += bytesRead;
 			}
+			recordPathCounter("splitBytesRead", prefix.length + bytes.length);
 			const after = await handle.stat({ bigint: true });
 			if (
 				before.dev !== after.dev ||
@@ -3435,6 +3616,7 @@ function normalizeLegacyParentChain(entries: readonly SessionEntry[]): SessionEn
 }
 
 function contextMessageEntries(entries: readonly SessionEntry[], leafId?: string | null): SessionMessageEntry[] {
+	recordPathCounter("contextRecomputes");
 	if (entries.length === 0) return [];
 	const context = buildSessionContext(normalizeLegacyParentChain(entries), leafId);
 	return context.messages.map((message, index) => {
