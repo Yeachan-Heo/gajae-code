@@ -5,6 +5,12 @@
 /** Whitespace, control, and format characters that remote text must not carry through. */
 const UNSAFE_TEXT_RUN = /[\s\p{Cc}\p{Cf}]+/gu;
 const UNSAFE_URL_CHAR = /[\s\p{Cc}\p{Cf}]/u;
+/**
+ * Whitespace and invisible characters that can split a reflected key. Wider than
+ * `UNSAFE_TEXT_RUN`: it adds the default-ignorable marks (such as variation selectors).
+ */
+const KEY_SEPARATORS = "[\\s\\p{Cc}\\p{Cf}\\p{DI}]*";
+const KEY_SEPARATOR_RUN = /[\s\p{Cc}\p{Cf}\p{DI}]+/gu;
 const REDACTED_KEY = "[redacted]";
 /** Generic suffix for error shapes that must not echo provider-supplied text. */
 const GENERIC_ERROR_MESSAGE = "unexpected error response";
@@ -59,8 +65,9 @@ function encodedKeyCharPattern(char: string): string {
 	return `(?:${alternatives.join("|")})`;
 }
 
+/** Match the key with each character literal or percent-encoded, and separators allowed in between. */
 function encodedApiKeyPattern(apiKey: string): RegExp {
-	return new RegExp(Array.from(apiKey, encodedKeyCharPattern).join(""), "g");
+	return new RegExp(Array.from(apiKey, encodedKeyCharPattern).join(KEY_SEPARATORS), "gu");
 }
 
 /** Decode one pass of valid percent escapes without throwing on malformed input. */
@@ -101,26 +108,45 @@ function decodeJsonEscapes(text: string): string {
 	});
 }
 
-/** True when the text, or any percent- or JSON-decoded form, contains the API key. */
+/** True when the text, or any percent- or JSON-decoded form, contains the API key, separators ignored. */
 function containsEncodedApiKey(text: string, apiKey: string): boolean {
+	const key = apiKey.replace(KEY_SEPARATOR_RUN, "");
+	const containsKey = (value: string) => value.replace(KEY_SEPARATOR_RUN, "").includes(key);
 	let current = text;
 	for (let pass = 0; pass < MAX_KEY_DECODE_DEPTH; pass++) {
-		if (current.includes(apiKey)) return true;
+		if (containsKey(current)) return true;
 		const decoded = decodeJsonEscapes(decodePercentEscapes(current));
 		if (decoded === current) return false;
 		current = decoded;
 	}
 	// Fail closed if the decoding budget is exhausted with percent escapes remaining.
-	return current.includes(apiKey) || current.includes("%");
+	return containsKey(current) || current.includes("%");
 }
 
-/** Replace exact, percent-encoded, and JSON-escaped occurrences of the API key in provider-controlled text. */
+/**
+ * Replace exact, percent-encoded, and JSON-escaped occurrences of the API key in
+ * provider-controlled text, also when whitespace or invisible characters split the key.
+ */
 export function redactApiKey(text: string, apiKey: string): string {
 	let redacted = text.split(apiKey).join(REDACTED_KEY);
 	redacted = redacted.replace(encodedApiKeyPattern(apiKey), REDACTED_KEY);
 	// Fail closed on deeper or partial encodings the per-character matcher misses.
 	if (containsEncodedApiKey(redacted, apiKey)) return REDACTED_KEY;
 	return redacted;
+}
+
+/** Read a response body as text, or return null once it passes `maxBytes`. Read errors propagate. */
+export async function readBoundedText(response: Response, maxBytes: number): Promise<string | null> {
+	if (!response.body) return "";
+	const chunks: Uint8Array[] = [];
+	let bytes = 0;
+	for await (const chunk of response.body) {
+		bytes += chunk.byteLength;
+		// Leaving the loop cancels the rest of the stream.
+		if (bytes > maxBytes) return null;
+		chunks.push(chunk);
+	}
+	return new TextDecoder().decode(Buffer.concat(chunks));
 }
 
 function getErrorMessage(value: unknown): string | null {

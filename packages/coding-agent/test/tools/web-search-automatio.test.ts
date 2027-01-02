@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import type { AuthStorage } from "@gajae-code/ai";
+import { AuthStorage, getEnvApiKey, listEnvApiKeyNames } from "@gajae-code/ai";
 import { hookFetch } from "@gajae-code/utils";
 import { formatSearchResponseForLlm } from "../../src/web/search";
 import { AutomatioProvider, searchAutomatio } from "../../src/web/search/providers/automatio";
@@ -18,12 +18,13 @@ describe("Automatio web search provider", () => {
 		else process.env.AUTOMATIO_API_KEY = originalApiKey;
 	});
 
+	/** Every lookup fails: the provider must never read or send a credential from AuthStorage. */
 	const fakeAuthStorage = {
-		async getApiKey() {
-			return process.env.AUTOMATIO_API_KEY ?? undefined;
+		getApiKey() {
+			throw new Error("unexpected AuthStorage read");
 		},
 		hasAuth() {
-			return false;
+			throw new Error("unexpected AuthStorage read");
 		},
 	} as unknown as AuthStorage;
 
@@ -40,7 +41,6 @@ describe("Automatio web search provider", () => {
 		expect(provider.isAvailable(fakeAuthStorage)).toBe(true);
 		delete process.env.AUTOMATIO_API_KEY;
 		expect(provider.isAvailable(fakeAuthStorage)).toBe(false);
-		expect(provider.isAvailable({ hasAuth: () => true } as unknown as AuthStorage)).toBe(true);
 	});
 
 	it("rejects a missing key before any request", async () => {
@@ -52,23 +52,46 @@ describe("Automatio web search provider", () => {
 		});
 
 		await expect(searchAutomatio(makeParams("no key"))).rejects.toThrow(
-			'Automatio credentials not found. Set AUTOMATIO_API_KEY or configure an API key for provider "automatio".',
+			"Automatio credentials not found. Set AUTOMATIO_API_KEY.",
 		);
 		expect(called).toBe(false);
 	});
 
-	it("resolves the key for the Automatio search origin", async () => {
-		const lookups: unknown[] = [];
-		const authStorage = {
-			async getApiKey(provider: string, sessionId: string | undefined, options: { baseUrl?: string }) {
-				lookups.push([provider, sessionId, options.baseUrl]);
-				return "automatio_test_key";
-			},
-		} as unknown as AuthStorage;
-		using _hook = hookFetch(() => Response.json({ data: { results: [] } }));
+	it("keeps the search key away from a custom model provider named automatio", async () => {
+		expect(getEnvApiKey("automatio")).toBeUndefined();
+		expect(listEnvApiKeyNames("automatio")).toEqual([]);
 
-		await searchAutomatio({ ...makeParams("stored key"), authStorage, sessionId: "session-1" });
-		expect(lookups).toEqual([["automatio", "session-1", "https://automatio.ai/api/v1/tools/web_search"]]);
+		const authStorage = await AuthStorage.create(":memory:");
+		try {
+			expect(authStorage.hasAuth("automatio")).toBe(false);
+			await expect(
+				authStorage.getApiKey("automatio", undefined, { baseUrl: "https://models.example.invalid/v1" }),
+			).resolves.toBeUndefined();
+		} finally {
+			authStorage.close();
+		}
+	});
+
+	it("never sends a model provider's stored key to the search API", async () => {
+		const authStorage = await AuthStorage.create(":memory:");
+		const sent: (string | null)[] = [];
+		using _hook = hookFetch((_input, init) => {
+			sent.push(new Headers(init?.headers).get("Authorization"));
+			return Response.json({ data: { results: [] } });
+		});
+		try {
+			authStorage.setRuntimeApiKey("automatio", "model-provider-key");
+			await searchAutomatio({ ...makeParams("own key only"), authStorage });
+
+			delete process.env.AUTOMATIO_API_KEY;
+			expect(new AutomatioProvider().isAvailable(authStorage)).toBe(false);
+			await expect(searchAutomatio({ ...makeParams("no search key"), authStorage })).rejects.toThrow(
+				"Automatio credentials not found",
+			);
+			expect(sent).toEqual(["Bearer automatio_test_key"]);
+		} finally {
+			authStorage.close();
+		}
 	});
 
 	it("sends a keyed POST request and maps rows into SearchResponse", async () => {
@@ -544,5 +567,111 @@ describe("Automatio web search provider", () => {
 			expect(error.message).toContain("[redacted]");
 			expect(error.message).not.toContain("automatio_test_key");
 		}
+	});
+
+	it("redacts a key split by separators in every field that reaches the model", async () => {
+		const splits = [
+			"automatio\u200b_test_key",
+			"auto matio_te\n\tst_key",
+			Array.from("automatio_test_key").join("\u2060"),
+			"automatio\ufe0f_test_key",
+			"automatio%E2%80%8B_test_key",
+			"automatio\\u200b_test_key",
+		];
+		for (const split of splits) {
+			using _hook = hookFetch(() =>
+				Response.json({
+					data: {
+						results: [
+							{
+								title: `Title ${split}`,
+								url: "https://example.com/plain",
+								description: `Text ${split} end`,
+								date: `1 day ago ${split}`,
+							},
+							{ title: "In the URL", url: `https://example.com/?k=${encodeURIComponent(split)}` },
+						],
+					},
+				}),
+			);
+
+			const response = await searchAutomatio(makeParams("split key"));
+			expect(response.sources[0]?.title).toContain("[redacted]");
+			for (const output of [JSON.stringify(response), formatSearchResponseForLlm(response)]) {
+				let text = output;
+				for (let pass = 0; pass < 3; pass++) {
+					expect(text.replace(/[\s\p{Cc}\p{Cf}\p{DI}]|\\[nt]/gu, "")).not.toContain("automatio_test_key");
+					text = text.replace(/(?:%[0-9a-f]{2})+/gi, decodeURIComponent).replaceAll("\\u200b", "");
+				}
+			}
+		}
+	});
+
+	it("redacts a split key reflected in an error body", async () => {
+		using _hook = hookFetch(() => Response.json({ error: "bad automatio\u200b_test_key" }, { status: 500 }));
+
+		await expect(searchAutomatio(makeParams("split key"))).rejects.toMatchObject({
+			message: "Automatio API error (500): bad [redacted]",
+		});
+	});
+
+	it.each([200, 500])("stops reading a %i body at 1 MiB", async status => {
+		const chunk = new Uint8Array(64 * 1024).fill(32);
+		let sent = 0;
+		let cancelled = false;
+		const body = new ReadableStream<Uint8Array>({
+			pull(controller) {
+				// Without the limit this stream ends at 8 MiB, so the test fails instead of hanging.
+				if (sent >= 128) controller.close();
+				else {
+					sent++;
+					controller.enqueue(chunk);
+				}
+			},
+			cancel() {
+				cancelled = true;
+			},
+		});
+		using _hook = hookFetch(() => new Response(body, { status, statusText: "Upstream" }));
+
+		await expect(searchAutomatio(makeParams("oversized"))).rejects.toMatchObject({
+			provider: "automatio",
+			status: status === 200 ? 502 : 500,
+			message:
+				status === 200
+					? "Automatio API returned malformed response body (larger than 1 MiB)"
+					: "Automatio API error (500): Upstream",
+		});
+		expect(cancelled).toBe(true);
+		expect(sent).toBeLessThan(24);
+	});
+
+	it("looks at 100 rows at most and stops once it has enough", async () => {
+		const good = { title: "Good", url: "https://example.com/good" };
+		const unusable = Array.from({ length: 100 }, () => ({ title: "No URL" }));
+		let results: unknown[] = [...unusable, good];
+		using _hook = hookFetch(() => Response.json({ data: { results } }));
+
+		await expect(searchAutomatio(makeParams("late row"))).rejects.toMatchObject({ status: 502 });
+		results = [...unusable.slice(1), good];
+		expect((await searchAutomatio(makeParams("last row"))).sources).toHaveLength(1);
+		results = [good, { title: "Second", url: "https://example.com/second" }];
+		expect((await searchAutomatio({ ...makeParams("one"), limit: 1 })).sources.map(s => s.title)).toEqual(["Good"]);
+	});
+
+	it("bounds each field", async () => {
+		const longUrl = `https://example.com/${"a".repeat(2048)}`;
+		const results = [
+			{ title: "Long URL", url: longUrl },
+			{ title: "t".repeat(5000), url: "https://example.com/title", description: "d".repeat(5000) },
+			{ title: "x".repeat(10_001), url: "https://example.com/huge", description: "y".repeat(10_001) },
+		];
+		using _hook = hookFetch(() => Response.json({ data: { results } }));
+
+		const { sources } = await searchAutomatio(makeParams("long fields"));
+		expect(sources.map(source => source.url)).toEqual(["https://example.com/title", "https://example.com/huge"]);
+		expect(sources[0]?.title).toHaveLength(300);
+		expect(sources[0]?.snippet).toHaveLength(2000);
+		expect(sources[1]).toMatchObject({ title: "https://example.com/huge", snippet: undefined });
 	});
 });

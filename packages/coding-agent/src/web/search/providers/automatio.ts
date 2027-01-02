@@ -2,22 +2,38 @@
  * Automatio Web Search Provider
  *
  * Calls the Automatio web search API with a user-provided API key and maps result
- * descriptions into the unified SearchResponse shape. Requires AUTOMATIO_API_KEY
- * or a stored "automatio" credential.
+ * descriptions into the unified SearchResponse shape. Requires AUTOMATIO_API_KEY.
  */
-import { type AuthStorage, getEnvApiKey } from "@gajae-code/ai/core";
+import type { AuthStorage } from "@gajae-code/ai/core";
+import { $credentialEnv } from "@gajae-code/utils";
 import type { SearchResponse, SearchSource } from "../../../web/search/types";
 import { SearchProviderError } from "../../../web/search/types";
 import { clampNumResults, toAgeSeconds } from "../utils";
 import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
-import { asRecord, cleanText, describeErrorBody, redactApiKey, truncateText, usableUrl } from "./remote-text";
+import {
+	asRecord,
+	cleanText,
+	describeErrorBody,
+	readBoundedText,
+	redactApiKey,
+	truncateText,
+	usableUrl,
+} from "./remote-text";
 import { classifyProviderHttpError, withHardTimeout } from "./utils";
 
 const AUTOMATIO_SEARCH_URL = "https://automatio.ai/api/v1/tools/web_search";
 const DEFAULT_NUM_RESULTS = 10;
 /** The API has no count parameter, so the count is applied to the answer. */
 const MAX_NUM_RESULTS = 10;
+/** A normal answer is a few KB. A larger body is refused before it is parsed. */
+const MAX_RESPONSE_BYTES = 1024 * 1024;
+/** Rows looked at while searching for usable ones. */
+const MAX_RESULT_ROWS = 100;
+/** A longer field counts as missing. It is not cut, because a cut could leave half of a reflected key. */
+const MAX_FIELD_CHARS = 10_000;
+const MAX_URL_CHARS = 2048;
+const MAX_TITLE_CHARS = 300;
 /** Keep each result to a readable snippet. */
 const MAX_SNIPPET_CHARS = 2000;
 /** Cap on provider-supplied error text surfaced in fallback warnings and tool errors. */
@@ -58,17 +74,25 @@ function parseSearchResponse(value: unknown): AutomatioSearchResponse {
 	return { results: data.results };
 }
 
+function boundedField(value: unknown, maxChars: number): string {
+	return typeof value === "string" && value.length <= maxChars ? value : "";
+}
+
+/** Clean one remote text field and remove a reflected key from it. */
+function cleanField(value: unknown, apiKey: string): string {
+	return redactApiKey(cleanText(boundedField(value, MAX_FIELD_CHARS)), apiKey);
+}
+
 /** Map one result row to a source, or null when the row has no http(s) URL to cite. */
 function toSource(row: unknown, apiKey: string): SearchSource | null {
 	const result = asRecord(row) as AutomatioSearchResult | null;
 	if (!result) return null;
-	const rawUrl = typeof result.url === "string" ? redactApiKey(result.url, apiKey) : result.url;
-	const url = usableUrl(rawUrl);
-	if (!url) return null;
-	const publishedDate = redactApiKey(cleanText(result.date), apiKey);
+	const url = usableUrl(redactApiKey(boundedField(result.url, MAX_URL_CHARS), apiKey));
+	if (!url || url.length > MAX_URL_CHARS) return null;
+	const publishedDate = cleanField(result.date, apiKey);
 	const ageSeconds = toAgeSeconds(publishedDate);
-	const title = redactApiKey(cleanText(result.title), apiKey);
-	const description = redactApiKey(cleanText(result.description), apiKey);
+	const title = truncateText(cleanField(result.title, apiKey), MAX_TITLE_CHARS);
+	const description = cleanField(result.description, apiKey);
 	return {
 		title: title || url,
 		url,
@@ -78,13 +102,13 @@ function toSource(row: unknown, apiKey: string): SearchSource | null {
 	};
 }
 
-/** Find Automatio API key through AuthStorage's unified refresh pipeline. */
-export async function findApiKey(
-	authStorage: AuthStorage,
-	sessionId: string | undefined,
-	signal: AbortSignal | undefined,
-): Promise<string | null> {
-	return (await authStorage.getApiKey("automatio", sessionId, { signal, baseUrl: AUTOMATIO_SEARCH_URL })) ?? null;
+/**
+ * Read the key from its own variable only. A credential stored under the name "automatio"
+ * can belong to a custom model provider, and a model provider of that name must not get this
+ * key, so the key is neither in the provider-to-variable map of `@gajae-code/ai` nor in AuthStorage.
+ */
+function findApiKey(): string | undefined {
+	return $credentialEnv("AUTOMATIO_API_KEY")?.trim() || undefined;
 }
 
 /** Exported for testing. Builds the Automatio search body from unified params. */
@@ -113,7 +137,7 @@ async function callAutomatioSearch(apiKey: string, params: AutomatioSearchParams
 	}
 
 	if (!response.ok) {
-		const errorText = await response.text();
+		const errorText = (await readBoundedText(response, MAX_RESPONSE_BYTES)) ?? "";
 		const classified = classifyProviderHttpError("automatio", response.status, errorText);
 		if (classified) throw classified;
 		// The body is remote text that ends up in model-facing output; a key reflected in it must not.
@@ -125,10 +149,14 @@ async function callAutomatioSearch(apiKey: string, params: AutomatioSearchParams
 		);
 	}
 
-	const body = await response.json().catch(error => {
-		if (error instanceof SyntaxError) malformedResponse("invalid JSON");
-		throw error;
-	});
+	const text = await readBoundedText(response, MAX_RESPONSE_BYTES);
+	if (text === null) malformedResponse("larger than 1 MiB");
+	let body: unknown;
+	try {
+		body = JSON.parse(text);
+	} catch {
+		malformedResponse("invalid JSON");
+	}
 	return parseSearchResponse(body);
 }
 
@@ -138,19 +166,18 @@ export async function searchAutomatio(params: SearchParams): Promise<SearchRespo
 		query: params.query,
 		signal: params.signal,
 	};
-	const apiKey = (await findApiKey(params.authStorage, params.sessionId, params.signal))?.trim();
+	const apiKey = findApiKey();
 	if (!apiKey) {
-		throw new Error(
-			'Automatio credentials not found. Set AUTOMATIO_API_KEY or configure an API key for provider "automatio".',
-		);
+		throw new Error("Automatio credentials not found. Set AUTOMATIO_API_KEY.");
 	}
 
 	const numResults = clampNumResults(params.numSearchResults ?? params.limit, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS);
 	const response = await callAutomatioSearch(apiKey, automatioParams);
 	const sources: SearchSource[] = [];
-	for (const row of response.results) {
+	for (const row of response.results.slice(0, MAX_RESULT_ROWS)) {
 		const source = toSource(row, apiKey);
 		if (source) sources.push(source);
+		if (sources.length >= numResults) break;
 	}
 	// A nonempty array with nothing citable is as broken as a missing one: throw so
 	// the fallback chain runs. `results: []` stays a valid no-hit answer.
@@ -158,7 +185,7 @@ export async function searchAutomatio(params: SearchParams): Promise<SearchRespo
 
 	return {
 		provider: "automatio",
-		sources: sources.slice(0, numResults),
+		sources,
 		authMode: "api_key",
 	};
 }
@@ -168,8 +195,8 @@ export class AutomatioProvider extends SearchProvider {
 	readonly id = "automatio";
 	readonly label = "Automatio";
 
-	isAvailable(authStorage: AuthStorage): boolean {
-		return authStorage.hasAuth("automatio") || !!getEnvApiKey("automatio");
+	isAvailable(_authStorage: AuthStorage): boolean {
+		return findApiKey() !== undefined;
 	}
 
 	search(params: SearchParams): Promise<SearchResponse> {
