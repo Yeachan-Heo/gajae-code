@@ -5731,6 +5731,48 @@ print(config)'`,
 		}
 	});
 
+	it("treats falsey Python logging.basicConfig filenames as console-only", async () => {
+		const cwd = await makeTempRoot();
+		const falseyCommands = [
+			`python3 -S -c 'import logging; logging.basicConfig(filename=None, level=logging.INFO); logging.info("ok")'`,
+			`python3 -S -c 'import logging; logging.basicConfig(filename="", level=logging.INFO); logging.info("ok")'`,
+			`python3 -S -c 'import logging; logging.basicConfig(filename=False, filemode="w", level=logging.INFO); logging.info("ok")'`,
+			`python3 -S -c 'import logging; logging.basicConfig(filename=0, level=logging.INFO); logging.info("ok")'`,
+			`python3 -S -c 'import logging; logging.basicConfig(filename=r"", level=logging.INFO); logging.info("ok")'`,
+		];
+		for (const command of falseyCommands) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+		const protectedDecision = await decideBash(
+			cwd,
+			`python3 -S -c 'import logging; logging.basicConfig(filename=".gjc/state/skill-active-state.json", level=logging.INFO); logging.info("ok")'`,
+		);
+		expect(protectedDecision.blocked).toBe(true);
+		const dynamicDecision = await decideBash(
+			cwd,
+			`python3 -S -c 'import logging; path = "src/product.ts"; logging.basicConfig(filename=path, level=logging.INFO); logging.info("ok")'`,
+		);
+		expect({ blocked: dynamicDecision.blocked, reason: dynamicDecision.reason }).toEqual({
+			blocked: true,
+			reason: "unknown-target",
+		});
+
+		await writeActiveSkill(cwd, "deep-interview", "interviewing");
+		for (const command of falseyCommands) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+		const productDecision = await decideBash(
+			cwd,
+			`python3 -S -c 'import logging; logging.basicConfig(filename="src/product.ts", level=logging.INFO); logging.info("ok")'`,
+		);
+		expect({ blocked: productDecision.blocked, reason: productDecision.reason }).toEqual({
+			blocked: true,
+			reason: "phase-boundary",
+		});
+	});
+
 	it("blocks Python stdout piped into a shell or interpreter that executes stdin", async () => {
 		const cwd = await makeTempRoot();
 		await writeActiveSkill(cwd, "deep-interview", "interviewing");

@@ -7211,6 +7211,21 @@ function readLoggingBasicConfigArgument(code: string, index: number): { raw: str
 	return raw.length > 0 ? { raw, end: cursor } : null;
 }
 
+const PYTHON_FALSEY_LITERAL_TOKENS = new Set(["None", "False"]);
+const PYTHON_EMPTY_STRING_LITERAL_RE = /^(?:[rRuUbBfF]{0,2})(?:''''''|""""""|''|"")$/;
+const PYTHON_ZERO_LITERAL_RE =
+	/^(?:[+-]?0+(?:_?0)*(?:\.0*(?:_?0)*)?(?:[eE][+-]?0+(?:_?0)*)?[jJ]?|0[bB]_?0+|0[oO]_?0+|0[xX]_?0+)$/;
+
+/** Python logging treats any falsey `filename` like an omitted one (console-only handler). */
+function isKnownFalseyPythonLiteral(raw: string): boolean {
+	const trimmed = raw.trim();
+	return (
+		PYTHON_FALSEY_LITERAL_TOKENS.has(trimmed) ||
+		PYTHON_EMPTY_STRING_LITERAL_RE.test(trimmed) ||
+		PYTHON_ZERO_LITERAL_RE.test(trimmed)
+	);
+}
+
 /** `undefined` means no file handler; `null` means the destination cannot be classified. */
 function loggingBasicConfigTarget(
 	code: string,
@@ -7258,7 +7273,7 @@ function loggingBasicConfigTarget(
 		return null;
 	}
 	if (unclassifiable) return null;
-	if (!hasFilename) return undefined;
+	if (!hasFilename || isKnownFalseyPythonLiteral(filenameRaw ?? "")) return undefined;
 	return { raw: filenameRaw ?? "", writes: loggingBasicConfigModeWrites(filemodeRaw) };
 }
 
