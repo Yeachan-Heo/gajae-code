@@ -3401,9 +3401,13 @@ function localPythonModuleFiles(cwd: string, module: string): string[] {
 		if (exists(parentInit)) found.push(parentInit);
 	}
 	const base = path.join(cwd, ...parts);
-	for (const candidate of [`${base}.py`, path.join(base, "__init__.py"), path.join(base, "__main__.py")]) {
-		if (exists(candidate)) found.push(candidate);
-	}
+	// Python picks a regular package over a same-named module file, and that file over a namespace package.
+	const packageInit = path.join(base, "__init__.py");
+	const moduleFile = `${base}.py`;
+	if (exists(packageInit)) found.push(packageInit);
+	else if (exists(moduleFile)) return [...found, moduleFile];
+	const packageMain = path.join(base, "__main__.py");
+	if (exists(packageMain)) found.push(packageMain);
 	return found;
 }
 
@@ -13226,18 +13230,19 @@ async function collectFileBackedInterpreterScriptTargets(
 							continue;
 						}
 						const dir = entry.path;
-						const moduleFile = path.join(dir, `${name}.py`);
-						const moduleStatus = await visitPythonCandidate(moduleFile, prefixLabel);
-						if (moduleStatus === "unreadable") return;
-						if (moduleStatus === "found") {
-							regularFile = moduleFile;
-							break;
-						}
+						// In one directory Python picks a regular package over a same-named module file.
 						const packageDir = path.join(dir, name);
 						const initStatus = await visitPythonCandidate(path.join(packageDir, "__init__.py"), prefixLabel);
 						if (initStatus === "unreadable") return;
 						if (initStatus === "found") {
 							regularPackageDir = packageDir;
+							break;
+						}
+						const moduleFile = path.join(dir, `${name}.py`);
+						const moduleStatus = await visitPythonCandidate(moduleFile, prefixLabel);
+						if (moduleStatus === "unreadable") return;
+						if (moduleStatus === "found") {
+							regularFile = moduleFile;
 							break;
 						}
 						const directoryStatus = await inspectScriptCandidate(packageDir);
@@ -13300,15 +13305,6 @@ async function collectFileBackedInterpreterScriptTargets(
 						const name = parts[partIndex]!;
 						const last = partIndex === parts.length - 1;
 						const prefixLabel = parts.slice(0, partIndex + 1).join(".");
-						const moduleStatus = await visitPythonCandidate(path.join(dir, `${name}.py`), prefixLabel);
-						if (moduleStatus === "unreadable") {
-							rootFound = true;
-							break;
-						}
-						if (moduleStatus === "found") {
-							rootFound = true;
-							break;
-						}
 						const packageDir = path.join(dir, name);
 						const initStatus = await visitPythonCandidate(path.join(packageDir, "__init__.py"), prefixLabel);
 						if (initStatus === "unreadable") {
@@ -13320,6 +13316,15 @@ async function collectFileBackedInterpreterScriptTargets(
 							if (last) break;
 							dir = packageDir;
 							continue;
+						}
+						const moduleStatus = await visitPythonCandidate(path.join(dir, `${name}.py`), prefixLabel);
+						if (moduleStatus === "unreadable") {
+							rootFound = true;
+							break;
+						}
+						if (moduleStatus === "found") {
+							rootFound = true;
+							break;
 						}
 						const directoryStatus = await inspectScriptCandidate(packageDir);
 						if (directoryStatus.kind === "directory") {
@@ -13354,9 +13359,12 @@ async function collectFileBackedInterpreterScriptTargets(
 							unknownBefore = true;
 							continue;
 						}
-						const moduleStatus = await visitPythonCandidate(path.join(root, `${startupName}.py`), startupName);
-						if (moduleStatus === "unreadable") break;
-						if (moduleStatus === "found") {
+						const initStatus = await visitPythonCandidate(
+							path.join(root, startupName, "__init__.py"),
+							startupName,
+						);
+						if (initStatus === "unreadable") break;
+						if (initStatus === "found") {
 							if (unknownBefore) {
 								markUndetermined(
 									`The file-backed script \`${fact.operand}\` may load Python startup module \`${startupName}\` after an unresolved PYTHONPATH entry; its writes could not be verified statically.`,
@@ -13364,12 +13372,9 @@ async function collectFileBackedInterpreterScriptTargets(
 							}
 							break;
 						}
-						const initStatus = await visitPythonCandidate(
-							path.join(root, startupName, "__init__.py"),
-							startupName,
-						);
-						if (initStatus === "unreadable") break;
-						if (initStatus === "found") {
+						const moduleStatus = await visitPythonCandidate(path.join(root, `${startupName}.py`), startupName);
+						if (moduleStatus === "unreadable") break;
+						if (moduleStatus === "found") {
 							if (unknownBefore) {
 								markUndetermined(
 									`The file-backed script \`${fact.operand}\` may load Python startup module \`${startupName}\` after an unresolved PYTHONPATH entry; its writes could not be verified statically.`,

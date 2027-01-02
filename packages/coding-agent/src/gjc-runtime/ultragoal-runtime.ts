@@ -488,7 +488,7 @@ async function readPendingGuardRefusalFiles(dir: string): Promise<PendingGuardRe
 		if (stat.size > MAX_PENDING_GUARD_REFUSAL_BYTES) continue;
 		let parsed: unknown;
 		try {
-			parsed = JSON.parse(await fs.readFile(filePath, "utf-8"));
+			parsed = JSON.parse(await Bun.file(filePath).text());
 		} catch {
 			continue;
 		}
@@ -544,7 +544,7 @@ async function writePendingGuardRefusalFile(
 	let handle: fs.FileHandle | undefined;
 	try {
 		handle = await fs.open(filePath, "wx", 0o600);
-		await handle.writeFile(`${JSON.stringify({ ...event, eventId })}\n`, "utf-8");
+		await Bun.write(Bun.file(handle.fd), `${JSON.stringify({ ...event, eventId })}\n`);
 		await handle.sync();
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;

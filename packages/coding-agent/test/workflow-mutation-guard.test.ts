@@ -7353,6 +7353,44 @@ describe("third review file-backed interpreter closure", () => {
 		await expectClearBoth(pair, "PYTHONPATH= python3 tools/run.py");
 	});
 
+	it("scans the regular package Python imports instead of a same-named module file", async () => {
+		const pair = await setupPair();
+		const evil = (target: string) => `from pathlib import Path\nPath('${target}').write_text('x')\n`;
+		const files: Array<[string, string]> = [
+			["use-pkg.py", "import shadowed\n"],
+			["shadowed.py", evil(".gjc/state/shadowed")],
+			["shadowed/__init__.py", "value = 1\n"],
+			["shadowed/__main__.py", "print(1)\n"],
+			["use-evil-pkg.py", "import hidden\n"],
+			["hidden.py", "value = 1\n"],
+			["hidden/__init__.py", evil(".gjc/state/hidden")],
+			["use-namespace.py", "import ns\n"],
+			["ns.py", evil(".gjc/state/ns")],
+			["ns/other.py", "value = 1\n"],
+			["late-path.py", "import sys\nsys.path.append(sys.argv[1])\nimport hidden\n"],
+			["sp/sitecustomize.py", "value = 1\n"],
+			["sp/sitecustomize/__init__.py", evil(".gjc/state/site")],
+			["plain.py", "print(1)\n"],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) {
+				await fs.mkdir(path.dirname(path.join(cwd, file)), { recursive: true });
+				await fs.writeFile(path.join(cwd, file), body);
+			}
+		}
+		for (const command of ["python3 use-pkg.py", "python3 -m shadowed"]) await expectClearBoth(pair, command);
+		for (const command of [
+			"python3 use-evil-pkg.py",
+			"python3 -m hidden",
+			"python3 use-namespace.py",
+			"python3 -m ns",
+			"python3 late-path.py lib",
+			"PYTHONPATH=sp python3 plain.py",
+		]) {
+			await expectBlockedBoth(pair, command);
+		}
+	});
+
 	it("scans sitecustomize and usercustomize from PYTHONPATH only when site startup is enabled", async () => {
 		const pair = await setupPair();
 		const evil = (target: string) => `from pathlib import Path\nPath('${target}').write_text('x')\n`;
