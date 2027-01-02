@@ -8694,4 +8694,83 @@ describe("ultragoal guard refusal recording and checkpoint clearing", () => {
 			await fs.chmod(paths.ledgerPath, 0o600);
 		}
 	});
+
+	it("does not resurrect an active_verified_complete Ultragoal run or record refusals while another workflow skill is active", async () => {
+		const root = await makeGuardTempDir();
+		await createUltragoalPlan({ cwd: root, brief: "Ship the fix" });
+		await startNextUltragoalGoal({ cwd: root });
+		await checkpointUltragoalGoal({
+			cwd: root,
+			goalId: "G001",
+			status: "complete",
+			evidence: "all checks verified",
+			qualityGateJson: await passingLiveQualityGate(root),
+		});
+
+		expect((await verifyUltragoalDurableCompletionState({ cwd: root, sessionId: TEST_SESSION_ID })).state).toBe(
+			"active_verified_complete",
+		);
+		expect((await isUltragoalAskBlocked(root, { sessionId: TEST_SESSION_ID })).active).toBe(false);
+		const ledgerBefore = await readUltragoalLedger(root, TEST_SESSION_ID);
+
+		// A guard refusal after verified completion must not append guard_refusal or re-lock ask/stop.
+		await expect(
+			assertWorkflowMutationAllowed({
+				cwd: root,
+				sessionId: TEST_SESSION_ID,
+				tool: { name: "bash" } as never,
+				args: { command: "touch .gjc/state/after-complete.json" },
+			}),
+		).rejects.toThrow(/runtime-owned/);
+		expect(
+			await recordUltragoalGuardRefusal({
+				cwd: root,
+				sessionId: TEST_SESSION_ID,
+				tool: "bash",
+				reason: "gjc-target",
+			}),
+		).toBeUndefined();
+
+		const ledgerAfter = await readUltragoalLedger(root, TEST_SESSION_ID);
+		expect(ledgerAfter.filter(event => event.event === "guard_refusal")).toEqual([]);
+		expect(ledgerAfter).toHaveLength(ledgerBefore.length);
+		expect((await verifyUltragoalDurableCompletionState({ cwd: root, sessionId: TEST_SESSION_ID })).state).toBe(
+			"active_verified_complete",
+		);
+		expect((await isUltragoalAskBlocked(root, { sessionId: TEST_SESSION_ID })).active).toBe(false);
+
+		// Also verify a non-Ultragoal active skill does not record refusals into an incomplete Ultragoal ledger.
+		const root2 = await makeGuardTempDir();
+		await createUltragoalPlan({ cwd: root2, brief: "Incomplete ultragoal" });
+		await startNextUltragoalGoal({ cwd: root2 });
+		await ensureWorkflowSkillActivationSeed({
+			cwd: root2,
+			sessionId: TEST_SESSION_ID,
+			skill: "ralplan",
+		});
+		await expect(
+			assertWorkflowMutationAllowed({
+				cwd: root2,
+				sessionId: TEST_SESSION_ID,
+				tool: { name: "write" } as never,
+				args: { path: "src/product.ts", content: "x" },
+			}),
+		).rejects.toThrow(/Ralplan/);
+		const ledgerRalplan = await readUltragoalLedger(root2, TEST_SESSION_ID);
+		expect(ledgerRalplan.filter(event => event.event === "guard_refusal")).toEqual([]);
+
+		// And when input.sessionId is omitted, resolved guardContext.sessionId is forwarded for active Ultragoal runs.
+		const root3 = await makeGuardTempDir();
+		await createUltragoalPlan({ cwd: root3, brief: "Auto-resolved session" });
+		await startNextUltragoalGoal({ cwd: root3 });
+		delete process.env.GJC_SESSION_ID;
+		await expect(
+			assertWorkflowMutationAllowed({
+				cwd: root3,
+				tool: { name: "bash" } as never,
+				args: { command: "touch .gjc/state/auto-session.json" },
+			}),
+		).rejects.toThrow(/--resolved-guard-refusal-id/);
+		expect(unresolvedUltragoalGuardRefusal(await readUltragoalLedger(root3, TEST_SESSION_ID))).toBeDefined();
+	});
 });

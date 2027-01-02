@@ -4908,8 +4908,102 @@ describe("slim workflow guard script inspection, phase separation, and PR #9144 
 			`python3 -c 'import sys; sys.stdout = open("out.txt", "w"); sys.stdout.write("x")'`,
 			`python3 -c 'sys = fake; sys.stdout.write("x")'`,
 			`python3 -c 'import evil as sys; sys.stdout.write("x")'`,
+			`python3 -c 'import os, evil as sys; sys.stdout.write("x")'`,
+			`python3 -c 'a, sys = 1, fake; sys.stdout.write("x")'`,
+			`python3 -c 'sys.stdout, x = fake, 1; sys.stdout.write("x")'`,
+			`python3 -c 'sys: object = fake; sys.stdout.write("x")'`,
 			`deno eval 'Deno.stdout.write = fn; Deno.stdout.write("x")'`,
 			`deno eval 'const s = Deno.stdout; s.write("x")'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+		}
+
+		const benignPrintWithStdout = await decideBash(
+			cwd,
+			`python3 -c 'import sys; print("a", sys.stdout.write("ok"), end="")'`,
+		);
+		expect(benignPrintWithStdout.blocked).toBe(false);
+	});
+
+	it("handles adversarial shell reassignment, unknown-var cwd rebasing, Bun.file().writer(), Deno writes, and non-docstring Python triple quotes", async () => {
+		const cwd = await makeTempRoot();
+		await fs.mkdir(path.join(cwd, "sub"), { recursive: true });
+		await writeActiveSkill(cwd, "ultragoal", "active");
+
+		// 1. Conditional &&, double-quoted $(...), variable-mutating builtins, multi-assign, and mid-word `#`.
+		for (const command of [
+			'OUT=.gjc/state/pwn.json; false && OUT=out.txt; echo hi > "$OUT"',
+			'OUT=out.txt; echo "$(OUT=.gjc/state/pwn.json; echo hi > $OUT)"',
+			'OUT=.gjc/state/pwn.json; export OUT=out.txt; echo hi > "$OUT"',
+			'OUT=out.txt; X=1 OUT=.gjc/state/pwn.json; echo hi > "$OUT"',
+			'OUT=.gjc/state/pwn.json; echo foo#bar; echo hi > "$OUT"',
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
+				command,
+				blocked: true,
+				reason: "gjc-target",
+			});
+		}
+
+		// 2. Unknown shell variable prefix under bash args.cwd keeps unpositioned `.gjc` candidate.
+		const unknownVarCwd = await decideBash(
+			cwd,
+			'ROOT=$(git rev-parse --show-toplevel); echo hi > "$ROOT/.gjc/state/pwn.json"',
+			{ cwd: "sub" },
+		);
+		expect({ blocked: unknownVarCwd.blocked, reason: unknownVarCwd.reason }).toEqual({
+			blocked: true,
+			reason: "gjc-target",
+		});
+
+		// 3. File-backed JS/TS `Bun.file(...).writer().write(...)` and `Deno` file-mutating APIs.
+		await Bun.write(path.join(cwd, "bun-writer-gjc.ts"), 'Bun.file(".gjc/state/pwn.json").writer().write("{}");\n');
+		await Bun.write(path.join(cwd, "bun-writer-prod.ts"), 'Bun.file("src/product.ts").writer().write("x");\n');
+		await Bun.write(path.join(cwd, "deno-gjc.ts"), 'Deno.writeTextFileSync(".gjc/state/pwn.json", "{}");\n');
+		await Bun.write(path.join(cwd, "deno-rm-gjc.ts"), 'Deno.removeSync(".gjc/state/pwn.json");\n');
+		await Bun.write(path.join(cwd, "deno-prod.ts"), 'Deno.writeTextFileSync("src/product.ts", "x");\n');
+
+		for (const command of [
+			"bun bun-writer-gjc.ts",
+			"deno run deno-gjc.ts",
+			"deno run deno-rm-gjc.ts",
+			`deno eval 'Deno.writeTextFileSync(".gjc/state/pwn.json", "{}")'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
+				command,
+				blocked: true,
+				reason: "gjc-target",
+			});
+		}
+
+		// 4. Multiline Python triple-quoted strings inside expressions, dicts, or line continuations are NOT docstrings.
+		for (const code of [
+			'p = (\n    """.gjc/state/pwn.json"""\n)\nopen(p, "w").write("{}")\n',
+			'd = {"k": """.gjc/state/pwn.json"""}\nopen(d["k"], "w").write("{}")\n',
+			'p = \\\n""".gjc/state/pwn.json"""\nopen(p, "w").write("{}")\n',
+		]) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("python"),
+				args: { code },
+			});
+			expect({ code, blocked: decision.blocked, reason: decision.reason }).toEqual({
+				code,
+				blocked: true,
+				reason: "gjc-target",
+			});
+		}
+
+		// Planning phase blocks Bun.file().writer() and Deno writes to product paths.
+		await writeActiveSkill(cwd, "ralplan", "planner");
+		for (const command of [
+			"bun bun-writer-prod.ts",
+			"deno run deno-prod.ts",
+			`deno eval 'Deno.writeTextFileSync("src/product.ts", "x")'`,
 		]) {
 			const decision = await decideBash(cwd, command);
 			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });

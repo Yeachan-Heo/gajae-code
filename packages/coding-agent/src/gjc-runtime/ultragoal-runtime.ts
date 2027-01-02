@@ -707,6 +707,33 @@ export function ultragoalGuardRefusalResolutionCommand(
 	return `gjc ultragoal checkpoint --goal-id ${refusalGoalId} --status active --evidence "<progress after using the workable alternative>" --resolved-guard-refusal-id ${refusalEventId} --guard-refusal-alternative "<the workable alternative you used>"`;
 }
 
+function isUltragoalPlanVerifiedComplete(plan: UltragoalPlan, ledger: readonly UltragoalLedgerEvent[]): boolean {
+	if (plan.stopHeld) return false;
+	if (plan.goals.some(goal => goal.status === "review_blocked")) return false;
+	if (getUltragoalRunCompletionState(plan).incompleteGoals.length > 0) return false;
+	const required = plan.goals.filter(goal => goal.status !== "superseded");
+	if (required.length === 0) return false;
+	if (plan.gjcGoalMode === "per-story") {
+		return required.every(goal => {
+			const receipt = goal.completionVerification;
+			if (receipt?.receiptKind !== "per-goal") return false;
+			return validateReceiptFreshBase({ plan, ledger, goal, receipt, receiptKind: "per-goal" }) === null;
+		});
+	}
+	const finalReceiptGoal = [...required]
+		.reverse()
+		.find(goal => goal.completionVerification?.receiptKind === "final-aggregate");
+	const receipt = finalReceiptGoal?.completionVerification;
+	if (!finalReceiptGoal || !receipt) return false;
+	if (
+		validateReceiptFreshBase({ plan, ledger, goal: finalReceiptGoal, receipt, receiptKind: "final-aggregate" }) !==
+		null
+	) {
+		return false;
+	}
+	return !finalAggregateReceiptMissingCriticOkay(ledger, receipt);
+}
+
 export async function recordUltragoalGuardRefusal(input: {
 	cwd: string;
 	sessionId?: string | null;
@@ -717,6 +744,10 @@ export async function recordUltragoalGuardRefusal(input: {
 	if (!sessionId) return undefined;
 	const plan = await readUltragoalPlan(input.cwd, sessionId);
 	if (!plan || plan.supersededPlanSha256) return undefined;
+	if (getUltragoalRunCompletionState(plan).incompleteGoals.length === 0) {
+		const ledger = await readUltragoalLedger(input.cwd, sessionId).catch(() => null);
+		if (ledger && isUltragoalPlanVerifiedComplete(plan, ledger)) return undefined;
+	}
 	const activeGoal = plan.goals.find(goal => goal.status === "active");
 	const pendingGoal = plan.goals.find(goal => goal.status === "pending");
 	const completedGoal = plan.goals.findLast(goal => goal.status === "complete");

@@ -15,6 +15,7 @@ import {
 import { resolveGjcSessionForRead } from "../gjc-runtime/session-resolution";
 import { ModeStateSchema } from "../gjc-runtime/state-schema";
 import { workflowEnvelopeChecksumStatus } from "../gjc-runtime/state-writer";
+import { verifyUltragoalDurableCompletionState } from "../gjc-runtime/ultragoal-guard";
 import {
 	recordUltragoalGuardRefusal,
 	UltragoalGuardRefusalNotRecordedError,
@@ -187,6 +188,7 @@ const BASH_CWD_CHANGE_COMMAND_RE = new RegExp(
 const BASH_INTERPRETER_WRITE_API_PATTERNS = [
 	"open\\s*\\(",
 	"writeFile(?:Sync)?\\s*\\(",
+	"writeTextFile(?:Sync)?\\s*\\(",
 	"appendFile(?:Sync)?\\s*\\(",
 	"file_put_contents\\s*\\(",
 	"fwrite\\s*\\(",
@@ -196,17 +198,28 @@ const BASH_INTERPRETER_WRITE_API_PATTERNS = [
 	"mkdir\\s*\\(",
 	"rmdir\\s*\\(",
 	"copy\\s*\\(",
-	"symlink\\s*\\(",
-	"link\\s*\\(",
+	"copyFile(?:Sync)?\\s*\\(",
+	"symlink(?:Sync)?\\s*\\(",
+	"link(?:Sync)?\\s*\\(",
 	"move_uploaded_file\\s*\\(",
-	"truncate\\s*\\(",
+	"truncate(?:Sync)?\\s*\\(",
 	"touch\\s*\\(",
 	"\\.write\\s*\\(",
+	"\\.writer\\s*\\(",
+	"createWriteStream\\s*\\(",
+	"Deno\\s*\\.\\s*(?:writeTextFile|writeFile|remove|create|open|mkdir|rename|copyFile|symlink|link|truncate)(?:Sync)?\\s*\\(",
 	"shutil\\s*\\.\\s*(?:copy2?|copyfileobj|copyfile)\\s*\\(",
 	"os\\s*\\.\\s*symlink\\s*\\(",
 ] as const;
 const BASH_INTERPRETER_WRITE_API = `(?:${BASH_INTERPRETER_WRITE_API_PATTERNS.join("|")})`;
 const BASH_INTERPRETER_WRITE_API_EXCLUDING_OPEN = `(?:${BASH_INTERPRETER_WRITE_API_PATTERNS.slice(1).join("|")})`;
+/** Write APIs in file-backed JS/TS scripts not already modeled as concrete targets by `scanInterpreterWrites`. */
+const JS_FILE_SCRIPT_UNMODELED_WRITE_API =
+	/(?:\.\s*write\s*\(|\.\s*writer\s*\(|createWriteStream\s*\(|(?:^|[^\w$])(?:open|unlink|rename|mkdir|rmdir|copyFile|symlink|link|truncate)\s*\()/i;
+const PYTHON_SYS_REBIND_RE =
+	/^(?:sys(?:\s*\.\s*(?:stdout|stderr)(?:\s*\.\s*\w+)?)?\s*(?::[^=\n;()]+)?(?:,\s*[A-Za-z_][\w.]*)*\s*=(?!=)|import\s+[^;\n]*\bas\s+sys\b|from\s+[\w.]+\s+import\s+(?:\([^)]*\bsys\b[^)]*\)|[^;\n]*\bsys\b))/;
+const PYTHON_TUPLE_SYS_REBIND_RE =
+	/^,\s*(?:[A-Za-z_][\w.]*\s*,\s*)*sys(?:\s*\.\s*(?:stdout|stderr)(?:\s*\.\s*\w+)?)?\s*(?:,\s*[A-Za-z_][\w.]*)*\s*=(?!=)/;
 const INTERPRETER_OUTPUT_METHOD_ASSIGNMENT_RE =
 	/^\b(?:(?:process|Bun|Deno|sys)(?:\s*\.\s*(?:stdout|stderr)|\s*\[\s*["'`](?:stdout|stderr)["'`]\s*\])|(?:process|Bun|Deno|sys)\s*\[\s*[^\]]+\s*\]\s*(?:\.\s*write|\[\s*["'`]write["'`]\s*\])|(?:(?:globalThis|global)\s*\.\s*)?console)(?:\s*(?:\.\s*[\w$]+|\[\s*[^\]]+\s*\]))?\s*(?:\|\|=|&&=|\?\?=|[+\-*/%&|^]?=(?!=|>))/;
 
@@ -908,7 +921,22 @@ function isStandalonePythonTripleString(code: string, start: number, end: number
 		if (before >= 0 && /[rRuUbB]/.test(code[before] ?? "")) before--;
 		while (before >= 0 && (code[before] === " " || code[before] === "\t")) before--;
 	}
-	const validStart = before < 0 || code[before] === "\n" || code[before] === ";" || code[before] === ":";
+	let validStart = false;
+	if (before < 0 || code[before] === ";") {
+		validStart = true;
+	} else if (code[before] === "\n") {
+		let prev = before - 1;
+		if (prev >= 0 && code[prev] === "\r") prev--;
+		// A trailing backslash continues the prior expression onto this line.
+		validStart = prev < 0 || code[prev] !== "\\";
+	} else if (code[before] === ":") {
+		// Allow `def f(): """doc"""` compound headers, not dict entries or annotations.
+		const lineStart = code.lastIndexOf("\n", before - 1) + 1;
+		const header = code.slice(lineStart, before).trimStart();
+		validStart = /^(?:async\s+)?(?:def|class|if|elif|else|for|while|try|except|finally|with|match|case)\b/.test(
+			header,
+		);
+	}
 	if (!validStart) return false;
 	let after = end;
 	while (after < code.length && (code[after] === " " || code[after] === "\t")) after++;
@@ -923,6 +951,7 @@ function isStandalonePythonTripleString(code: string, start: number, end: number
  */
 function stripInterpreterNoiseForReferences(code: string, language: "py" | "js"): string {
 	let result = "";
+	let pyDepth = 0;
 	for (let index = 0; index < code.length; ) {
 		const ch = code[index]!;
 		if (language === "py") {
@@ -933,7 +962,7 @@ function stripInterpreterNoiseForReferences(code: string, language: "py" | "js")
 			const triple = code.startsWith('"""', index) ? '"""' : code.startsWith("'''", index) ? "'''" : null;
 			if (triple) {
 				const end = pythonTripleQuoteEnd(code, index, triple);
-				if (isStandalonePythonTripleString(code, index, end)) {
+				if (pyDepth === 0 && isStandalonePythonTripleString(code, index, end)) {
 					index = end;
 					continue;
 				}
@@ -941,6 +970,8 @@ function stripInterpreterNoiseForReferences(code: string, language: "py" | "js")
 				index = end;
 				continue;
 			}
+			if (ch === "(" || ch === "[" || ch === "{") pyDepth++;
+			else if (ch === ")" || ch === "]" || ch === "}") pyDepth = Math.max(0, pyDepth - 1);
 		} else {
 			if (ch === "/" && code[index + 1] === "/") {
 				while (index < code.length && code[index] !== "\n") index++;
@@ -1009,8 +1040,9 @@ function collectGjcPathReferences(source: string, targets: ExtractedTargets): vo
 /**
  * Resolve simple unconditional top-level `VAR=literal` assignments and
  * reassignments (e.g. `OUT=.gjc/x; OUT=out.txt; echo hi > "$OUT"`). Any
- * control-flow construct, pipe, subshell, `||`, or `eval`/`source` bails out
- * conservatively and returns the original command untouched.
+ * control-flow construct, conditional list (`&&`/`||`), pipe, subshell, command
+ * substitution, or variable-mutating builtin bails out conservatively and
+ * returns the original command untouched.
  */
 function resolveSimpleUnconditionalShellVars(command: string): string {
 	if (!/[A-Za-z_]\w*=/.test(command)) return command;
@@ -1029,6 +1061,8 @@ function resolveSimpleUnconditionalShellVars(command: string): string {
 				index++;
 				continue;
 			}
+			// Command substitutions inside double quotes can execute nested assignments.
+			if (ch === "`" || (ch === "$" && command[index + 1] === "(")) return command;
 			if (ch === '"') quote = null;
 			continue;
 		}
@@ -1040,19 +1074,11 @@ function resolveSimpleUnconditionalShellVars(command: string): string {
 			quote = ch;
 			continue;
 		}
-		if (ch === "#") {
+		if (ch === "#" && (index === 0 || /[\s;&|()]/.test(command[index - 1] ?? ""))) {
 			while (index < command.length && command[index] !== "\n") index++;
 			continue;
 		}
-		if (ch === "|" || ch === "(" || ch === ")" || ch === "{" || ch === "}" || ch === "`") return command;
-		if (ch === "&") {
-			if (command[index + 1] === "&") {
-				segments.push(command.slice(start, index));
-				separators.push("&&");
-				index++;
-				start = index + 1;
-				continue;
-			}
+		if (ch === "|" || ch === "&" || ch === "(" || ch === ")" || ch === "{" || ch === "}" || ch === "`") {
 			return command;
 		}
 		if (ch === ";" || ch === "\n") {
@@ -1064,7 +1090,8 @@ function resolveSimpleUnconditionalShellVars(command: string): string {
 	if (quote !== null) return command;
 	segments.push(command.slice(start));
 
-	const controlFlowRe = /^(?:if|then|else|elif|fi|for|while|until|do|done|case|esac|function|eval|source|\.)(?:\s|$)/;
+	const controlFlowRe =
+		/^(?:if|then|else|elif|fi|for|while|until|do|done|case|esac|function|eval|source|\.|export|declare|local|typeset|readonly|read|printf|let)(?:\s|$)/;
 	const simpleAssignRe = /^([A-Za-z_]\w*)=(?:'([^']*)'|"([^"$`\\]*)"|([A-Za-z0-9_./:-]*))$/;
 	const safeLiteralRe = /^[A-Za-z0-9_./:-]+$/;
 	const vars = new Map<string, string>();
@@ -1142,8 +1169,9 @@ function resolveSimpleUnconditionalShellVars(command: string): string {
 			emitted.push({ text: raw, sep });
 			continue;
 		}
-		const nonSimpleAssign = /^([A-Za-z_]\w*)=/.exec(trimmed);
-		if (nonSimpleAssign) vars.delete(nonSimpleAssign[1]!);
+		for (const match of trimmed.matchAll(/(?:^|\s)([A-Za-z_]\w*)=/g)) {
+			vars.delete(match[1]!);
+		}
 		emitted.push({ text: substituteVars(raw), sep });
 	}
 	if (!changed) return command;
@@ -3538,6 +3566,10 @@ function collectInterpreterOneLinerWrites(
 				collectPythonSystemWrites(script, targets, depth, perlStartupConfigured);
 				continue;
 			}
+			if (language === "js") {
+				collectGjcPathReferences(stripInterpreterNoiseForReferences(script, "js"), targets);
+				scanInterpreterWrites(script, "js", targets);
+			}
 			if (interpreterCodeContainsWriteApi(script, language, api)) {
 				targets.explicitMutation = true;
 				targets.unknown = true;
@@ -3615,6 +3647,7 @@ function interpreterCodeContainsWriteApi(
 	script: string,
 	language: "py" | "js" | "ruby" | "perl",
 	api?: RegExp,
+	options?: { bunWriteScanned?: boolean },
 ): boolean {
 	const apiAtStart = api ? new RegExp(`^(?:${api.source})`, "i") : undefined;
 	// Reflective mutation of a stream object defeats the stdout/stderr write
@@ -3671,9 +3704,8 @@ function interpreterCodeContainsWriteApi(
 			language === "py" &&
 			(PYTHON_DYNAMIC_EXECUTION_IDENTIFIER_RE.test(script.slice(index)) ||
 				PYTHON_SYS_MODULES_RE.test(script.slice(index)) ||
-				(!/[\w.]/.test(script[index - 1] ?? "") &&
-					(/^(?:sys\s*=(?!=)|import\s+[\w.]+\s+as\s+sys\b)/.test(script.slice(index)) ||
-						/^from\s+[\w.]+\s+import\s+(?:\([^)]*\bsys\b[^)]*\)|[^;\n]*\bsys\b)/.test(script.slice(index)))))
+				PYTHON_TUPLE_SYS_REBIND_RE.test(script.slice(index)) ||
+				(!/[\w.]/.test(script[index - 1] ?? "") && PYTHON_SYS_REBIND_RE.test(script.slice(index))))
 		)
 			return true;
 		if (
@@ -3732,7 +3764,12 @@ function interpreterCodeContainsWriteApi(
 					: language === "js"
 						? /(?:^|[^\w$.])(?:process|Bun|Deno)\s*\.\s*(?:stdout|stderr)\s*$/.test(script.slice(0, index))
 						: false);
-			if (!outputWrite) return true;
+			const scannedBunWrite =
+				options?.bunWriteScanned === true &&
+				language === "js" &&
+				/^\.\s*write\s*\(/.test(script.slice(index)) &&
+				/(?:^|[^\w$.])Bun\s*$/.test(script.slice(0, index));
+			if (!outputWrite && !scannedBunWrite) return true;
 		}
 		index += 1;
 	}
@@ -5766,10 +5803,17 @@ const PY_OS_MUTATORS = new Set(
 );
 /** Copy and rename write the destination, not only the source. */
 const TWO_ARG_MUTATORS = new Set(
-	"rename replace move copy copy2 copyfile symlink link renameSync copyFileSync".split(" "),
+	"rename replace move copy copy2 copyfile copyFile symlink link renameSync copyFileSync symlinkSync linkSync".split(
+		" ",
+	),
 );
 const JS_FS_MUTATORS = new Set(
-	"writeFileSync writeFile appendFileSync appendFile rmSync unlinkSync renameSync copyFileSync mkdirSync openSync".split(
+	"writeFileSync writeFile writeTextFile writeTextFileSync appendFileSync appendFile rmSync unlinkSync renameSync copyFileSync mkdirSync openSync".split(
+		" ",
+	),
+);
+const DENO_FS_MUTATORS = new Set(
+	"writeTextFile writeTextFileSync writeFile writeFileSync remove removeSync create createSync open openSync mkdir mkdirSync rename renameSync copyFile copyFileSync symlink symlinkSync link linkSync truncate truncateSync".split(
 		" ",
 	),
 );
@@ -6001,7 +6045,10 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 		}
 		if (
 			INTERPRETER_OUTPUT_METHOD_ASSIGNMENT_RE.test(code.slice(index)) ||
-			INTERPRETER_OUTPUT_STREAM_MUTATION_RE.test(code.slice(index))
+			INTERPRETER_OUTPUT_STREAM_MUTATION_RE.test(code.slice(index)) ||
+			(language === "py" &&
+				(PYTHON_TUPLE_SYS_REBIND_RE.test(code.slice(index)) ||
+					(!/[\w.]/.test(code[index - 1] ?? "") && PYTHON_SYS_REBIND_RE.test(code.slice(index)))))
 		) {
 			targets.explicitMutation = true;
 			targets.unknown = true;
@@ -6079,7 +6126,10 @@ function scanInterpreterWrites(code: string, language: "py" | "js", targets: Ext
 				(importedDirect === undefined && moduleName !== undefined && PY_OS_MUTATORS.has(dotted)) ||
 				starMutator);
 		const jsCall =
-			language === "js" && ((JS_FS_MUTATORS.has(name) && dotted === "") || (name === "Bun" && dotted === "write"));
+			language === "js" &&
+			((JS_FS_MUTATORS.has(name) && dotted === "") ||
+				(name === "Bun" && dotted === "write") ||
+				(name === "Deno" && DENO_FS_MUTATORS.has(dotted)));
 		if (!paren || (!helper && !(open && dotted === "") && !pathCtor && !osCall && !jsCall)) {
 			index += name.length;
 			continue;
@@ -6439,7 +6489,10 @@ async function readFileBackedScript(cwd: string, operand: string): Promise<FileB
 	if (before.size > MAX_FILE_BACKED_INTERPRETER_SCRIPT_BYTES) return { ok: false, reason: "oversized" };
 	let handle: fs.FileHandle | undefined;
 	try {
-		handle = await fs.open(absolutePath, fsSync.constants.O_RDONLY | (fsSync.constants.O_NOFOLLOW ?? 0));
+		handle = await fs.open(
+			absolutePath,
+			fsSync.constants.O_RDONLY | (fsSync.constants.O_NOFOLLOW ?? 0) | (fsSync.constants.O_NONBLOCK ?? 0),
+		);
 		const stat = await handle.stat();
 		if (
 			!stat.isFile() ||
@@ -6452,7 +6505,9 @@ async function readFileBackedScript(cwd: string, operand: string): Promise<FileB
 				reason: stat.size > MAX_FILE_BACKED_INTERPRETER_SCRIPT_BYTES ? "oversized" : "changed while reading",
 			};
 		}
-		const buffer = await Bun.file(handle.fd).bytes();
+		const buffer = await Bun.file(handle.fd)
+			.slice(0, MAX_FILE_BACKED_INTERPRETER_SCRIPT_BYTES + 1)
+			.bytes();
 		if (buffer.byteLength > MAX_FILE_BACKED_INTERPRETER_SCRIPT_BYTES) return { ok: false, reason: "oversized" };
 		return { ok: true, text: new TextDecoder().decode(buffer) };
 	} catch {
@@ -6474,7 +6529,9 @@ function scanFileBackedScriptTargets(script: string, language: "py" | "js" | "sh
 			scanned.explicitMutation = true;
 			scanned.unknown = true;
 		}
-	} else if (interpreterCodeContainsWriteApi(script, "js")) {
+	} else if (
+		interpreterCodeContainsWriteApi(script, "js", JS_FILE_SCRIPT_UNMODELED_WRITE_API, { bunWriteScanned: true })
+	) {
 		scanned.explicitMutation = true;
 		scanned.unknown = true;
 	}
@@ -6775,9 +6832,10 @@ export async function assertWorkflowMutationRawPathsAllowed(input: {
 	if (!decision.blocked) return;
 	const recorded = await recordBlockedWorkflowMutation({
 		cwd: input.cwd,
-		sessionId: input.sessionId,
+		sessionId: guardContext.sessionId ?? input.sessionId,
 		tool: "workflow-raw-paths",
 		reason: decision.reason ?? "gjc-target",
+		guardContext,
 	});
 	const message = decision.message ?? WORKFLOW_STATE_MUTATION_BLOCK_MESSAGE;
 	throw new ToolError(blockedWorkflowMutationMessage(message, recorded));
@@ -6973,8 +7031,14 @@ function rebaseShellTargetPaths(
 	if (targets.recursivePaths) targets.recursivePaths = targets.recursivePaths.map(mapPath);
 	if (targets.aliasSources) targets.aliasSources = targets.aliasSources.map(mapPath);
 	if (targets.pathReferences) {
-		// References carry no position, so after a `cd` they may still name the session's own `.gjc`.
-		const unpositioned = changesCwd ? targets.pathReferences : [];
+		// References carry no position, so after a `cd` or with an unknown variable
+		// prefix (e.g. `$ROOT/.gjc/...`) they may still name the session's own `.gjc`.
+		const hasUnknownVarPrefix = (reference: string): boolean => {
+			const trimmed = reference.trim().replace(/\\/g, "/");
+			if (/^\$(?:PWD|\{PWD\})\//.test(trimmed)) return false;
+			return /^\$\{?[A-Za-z_]\w*\}?\//.test(trimmed);
+		};
+		const unpositioned = changesCwd ? targets.pathReferences : targets.pathReferences.filter(hasUnknownVarPrefix);
 		const rebased = targets.pathReferences.map(reference => {
 			const normalized = normalizeGjcReferencePath(reference) ?? reference;
 			if (path.isAbsolute(normalized)) return reference;
@@ -7000,7 +7064,30 @@ async function recordBlockedWorkflowMutation(input: {
 	sessionId?: string | null;
 	tool: string;
 	reason?: string;
+	guardContext?: WorkflowGuardContext;
 }): Promise<{ refusal: UltragoalLedgerEvent | undefined; notRecorded: boolean }> {
+	if (input.guardContext) {
+		const activeSkills = listActiveSkills(input.guardContext.activeState);
+		if (activeSkills.some(entry => entry.skill !== "ultragoal")) {
+			return { refusal: undefined, notRecorded: false };
+		}
+		for (const [skill, state] of input.guardContext.modeStates) {
+			if (skill !== "ultragoal" && state?.active === true) {
+				return { refusal: undefined, notRecorded: false };
+			}
+		}
+	}
+	try {
+		const completion = await verifyUltragoalDurableCompletionState({
+			cwd: input.cwd,
+			sessionId: input.sessionId,
+		});
+		if (completion.state === "inactive" || completion.state === "active_verified_complete") {
+			return { refusal: undefined, notRecorded: false };
+		}
+	} catch {
+		// Fall through to recordUltragoalGuardRefusal, which performs its own plan check.
+	}
 	try {
 		return {
 			refusal: await recordUltragoalGuardRefusal({
@@ -7087,13 +7174,17 @@ export async function getWorkflowMutationDecision(
 }
 
 export async function assertWorkflowMutationAllowed(input: WorkflowMutationGuardInput): Promise<void> {
-	const decision = await getWorkflowMutationDecision(input);
+	const guardContext =
+		input.guardContext ??
+		(await readWorkflowGuardContext(input.cwd, { sessionId: input.sessionId, threadId: input.threadId }));
+	const decision = await getWorkflowMutationDecision({ ...input, guardContext });
 	if (decision.blocked) {
 		const recorded = await recordBlockedWorkflowMutation({
 			cwd: input.cwd,
-			sessionId: input.sessionId,
+			sessionId: guardContext.sessionId ?? input.sessionId,
 			tool: input.tool.name,
 			reason: decision.reason,
+			guardContext,
 		});
 		const message = decision.message ?? DEEP_INTERVIEW_MUTATION_BLOCK_MESSAGE;
 		throw new ToolError(blockedWorkflowMutationMessage(message, recorded));
