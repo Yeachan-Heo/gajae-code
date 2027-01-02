@@ -2463,6 +2463,89 @@ describe("owner-aware disk session retirement", () => {
 		}
 	});
 
+	it("journal boundary: a new directory reusing an artifacts_removed root inode is not treated as displaced", async () => {
+		const fixture = makeFixture(5);
+		await backdate(fixture.transcriptPath, 90);
+		writeSession(fixture.scope, "newest-session", fixture.cwd);
+		const sibling = fixture.transcriptPath.slice(0, -6);
+		fs.mkdirSync(sibling, { mode: 0o700 });
+		await Bun.write(path.join(sibling, "3.bash.log"), "old output", { mode: 0o600 });
+		const target = bindManagedGcSessionRetirementTarget(fixture.scope, fixture.transcriptPath);
+		const evidence = captureTaskArtifactOwnerDeletionEvidence(
+			taskArtifactOwnerStorageContextForScope(fixture.scope),
+			fixture.sessionId,
+			fixture.locator,
+		);
+		if (!evidence) throw new Error("fixture_owner_evidence_missing");
+		const quarantineName = `.gjc-delete-gc-${crypto.randomUUID()}-artifacts`;
+		const artifactPlan = captureGcArtifactPlan(fixture.transcriptPath, quarantineName);
+		const prepared = await publishManagedGcSessionRetirementReceipt(fixture.scope, {
+			...target,
+			state: "prepared",
+			artifactPlan,
+			taskArtifactOwnerDeletionEvidence: evidence,
+		});
+		expect(prepared.state).toBe("prepared");
+		const removal = new LegacyArtifactGcFence();
+		removal.beginPreparedReplay(artifactPlan);
+		const original = fs.lstatSync(sibling, { bigint: true });
+		fs.rmSync(sibling, { recursive: true });
+		removal.recordRemoval(fixture.transcriptPath, original);
+		const removed = await publishManagedGcSessionRetirementReceipt(
+			fixture.scope,
+			{
+				...target,
+				state: "artifacts_removed",
+				taskArtifactOwnerDeletionEvidence: evidence,
+				artifactsRemoved: true,
+			},
+			removal,
+		);
+		expect(removed.state).toBe("artifacts_removed");
+		fs.unlinkSync(fixture.transcriptPath);
+		const quarantinePath = path.join(fixture.scope.directoryPath, quarantineName);
+		fs.mkdirSync(quarantinePath, { mode: 0o700 });
+		await Bun.write(path.join(quarantinePath, "next-id"), "counter", { mode: 0o600 });
+		const before = snapshotTree(fixture.root);
+		const owner = snapshotTree(fixture.ownerPath);
+		const journal = journalRecords(fixture.scope.directoryPath);
+		const originalLstat = fs.lstatSync.bind(fs);
+		for (const prune of [false, true]) {
+			const lstat = vi.spyOn(fs, "lstatSync").mockImplementation(((
+				pathname: fs.PathLike,
+				options?: fs.StatSyncOptions,
+			) => {
+				const result = originalLstat(pathname as never, options as never);
+				if (
+					options?.bigint &&
+					path.resolve(String(pathname)) === path.resolve(quarantinePath) &&
+					result.isDirectory()
+				)
+					return Object.assign(Object.create(Object.getPrototypeOf(result)), result, {
+						dev: original.dev,
+						ino: original.ino,
+					}) as fs.BigIntStats;
+				return result;
+			}) as typeof fs.lstatSync);
+			const report = await runGc(fixture, prune);
+			lstat.mockRestore();
+			const record = report.surfaces.sessions.records.find(item => item.path === fixture.transcriptPath);
+			if (prune) {
+				expect(record?.action).toBe("reclaim_failed");
+				expect(record?.reason).toContain("artifact_quarantine_retained");
+			} else {
+				expect(record?.action).toBe("keep");
+			}
+			expect(snapshotTree(fixture.root)).toEqual(before);
+			expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
+			expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
+			expect(await Bun.file(path.join(quarantinePath, "next-id")).text()).toBe("counter");
+			expect(await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath)).toEqual(
+				removed,
+			);
+		}
+	});
+
 	it("journal boundary: keeps a verified sibling scope's owner-free retirement and per-file cleanup working when another scope fails discovery", async () => {
 		const fixture = makeFixture();
 		const cwdB = path.join(fixture.root, "workspace-b");

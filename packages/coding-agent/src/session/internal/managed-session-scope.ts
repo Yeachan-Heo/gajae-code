@@ -4757,13 +4757,10 @@ async function discoverManagedGcSessionRetirementReceiptsWithOperation(
 				if (!receipt) throw new Error("task_artifact_owner_continuation_state_missing");
 				managedGcReserveInventoryWork(operation);
 				if (input.onReservations) protectedTranscripts.push(receipt);
-				// Terminal journals remain for audit, but a retired, unlinked session
-				// no longer reserves an inode the filesystem is free to reuse.
-				if (
-					input.onReservations &&
-					read.prepared &&
-					(receipt.state !== "owner_retired" || fs.lstatSync(receipt.transcriptPath, { throwIfNoEntry: false }))
-				)
+				// Only a prepared journal still protects an artifact tree that may have
+				// moved. Every later state records proven artifact removal, so its
+				// inode is free to be reused by an unrelated directory.
+				if (input.onReservations && read.prepared && receipt.state === "prepared")
 					rememberReservation(reservations, scope, read.prepared);
 				result.push({ scope, receipt });
 			}
