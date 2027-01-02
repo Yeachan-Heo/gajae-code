@@ -211,8 +211,10 @@ export async function importPortableContext(
 	try {
 		const claims = sessionClaimSetOf(manager);
 		if (claims.claiming && (await claims.refusal())) throw new Error("Handoff writer unavailable");
-		await options.beforePublish(id);
+		// The callback may commit the receipt and then lose its acknowledgement.
+		// Reconcile that same id even when no transcript has been written yet.
 		publishing = true;
+		await options.beforePublish(id);
 		// Escape tag openers in JSON, not in the underlying text: onward capture can
 		// recover the original values without allowing history to close the frame.
 		const content = wrapUntrustedContent(

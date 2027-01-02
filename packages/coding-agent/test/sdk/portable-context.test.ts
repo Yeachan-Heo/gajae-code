@@ -3,7 +3,12 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { safeRm } from "../../../../scripts/safe-cleanup";
-import { capturePortableContext, importPortableContext, reservePortableSession } from "../../src/sdk/portable-context";
+import {
+	capturePortableContext,
+	importPortableContext,
+	PortableContextPublicationUnknown,
+	reservePortableSession,
+} from "../../src/sdk/portable-context";
 import { convertToLlm } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
 
@@ -292,14 +297,17 @@ test("rejects tampering, executable roles, and refused journal writes before pub
 		source.appendMessage({ role: "user", content: "hello", timestamp: 1 });
 		const packet = capturePortableContext(source, { redact });
 		let attempted = 0;
+		const receipt = Bun.file(path.join(cwd, "receipt"));
+		const failure = new Error("journal unavailable");
 		const options = {
 			cwd,
 			managed: true as const,
 			agentDir: path.join(cwd, "agent"),
 			reviewedDigest: packet.digest,
-			beforePublish: async () => {
+			beforePublish: async (id: string) => {
 				attempted++;
-				throw new Error("journal unavailable");
+				await Bun.write(receipt, id);
+				throw failure;
 			},
 		};
 		await expect(importPortableContext(`${packet.json} `, options)).rejects.toThrow("match review");
@@ -311,7 +319,10 @@ test("rejects tampering, executable roles, and refused journal writes before pub
 			}),
 		).rejects.toThrow("Invalid handoff item");
 		expect(attempted).toBe(0);
-		await expect(importPortableContext(packet.json, options)).rejects.toThrow("journal unavailable");
+		const result = await importPortableContext(packet.json, options).catch((error: unknown) => error);
+		if (!(result instanceof PortableContextPublicationUnknown)) throw new Error("Missing reconciliation identity");
+		expect(result.cause).toBe(failure);
+		expect(result.sessionId).toBe(await receipt.text());
 		expect(attempted).toBe(1);
 		expect(await Array.fromAsync(new Bun.Glob("**/*.jsonl").scan({ cwd, dot: true }))).toEqual([]);
 	} finally {
