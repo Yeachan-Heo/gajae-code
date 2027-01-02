@@ -285,6 +285,46 @@ function selectMenuAction(selector: ModelSelectorComponent, actionIndex: number)
 	selector.handleInput("\n");
 }
 
+const UI_KEY = {
+	up: "\x1b[A",
+	down: "\x1b[B",
+	enter: "\n",
+	backspace: "\x7f",
+	altRight: "\x1b[1;3C",
+	shiftDown: "\x1b[1;2B",
+} as const;
+
+function selectedRoleLine(selector: ModelSelectorComponent): string {
+	return (
+		Bun.stripANSI(selector.render(110).join("\n"))
+			.split("\n")
+			.find(line => line.includes("›")) ?? ""
+	);
+}
+
+function selectRoleRow(selector: ModelSelectorComponent, label: string): void {
+	for (let index = 0; index < 80; index++) {
+		if (selectedRoleLine(selector).includes(label)) return;
+		selector.handleInput(UI_KEY.down);
+	}
+	throw new Error(`role row ${label} not reachable`);
+}
+
+function selectAddRowForSelectedRole(selector: ModelSelectorComponent): void {
+	for (let index = 0; index < 20; index++) {
+		const line = selectedRoleLine(selector);
+		if (line.includes("+ retry model") || line.includes("+ alternative")) return;
+		selector.handleInput(UI_KEY.down);
+	}
+	throw new Error("add-model row not reachable");
+}
+
+async function openAddRetryPicker(selector: ModelSelectorComponent): Promise<void> {
+	selectAddRowForSelectedRole(selector);
+	selector.handleInput(UI_KEY.enter);
+	await settleSelectorInput();
+}
+
 describe("SelectorController model batch assignments", () => {
 	beforeAll(async () => {
 		testTheme = await loadTestTheme();
@@ -1131,9 +1171,8 @@ describe("SelectorController model batch assignments", () => {
 		settings.override("task.agentModelOverrides", { executor: "provider-a/selected" });
 		const selector = await openReadySelector(ctx);
 
-		selector.handleInput("\x1b[B");
-		selector.handleInput("f");
-		await settleSelectorInput();
+		selectRoleRow(selector, "EXECUTOR");
+		await openAddRetryPicker(selector);
 		for (const char of "next") selector.handleInput(char);
 		selector.handleInput("\n");
 		await settleSelectorInput();
@@ -1144,8 +1183,9 @@ describe("SelectorController model batch assignments", () => {
 			"provider-a/next",
 		]);
 
-		selector.handleInput("\x1b[A");
-		selector.handleInput("x");
+		selector.handleInput(UI_KEY.up);
+		selector.handleInput(UI_KEY.backspace);
+		selector.handleInput(UI_KEY.backspace);
 		await settleSelectorInput();
 		await settleSelectorInput();
 		expect(settings.get("task.agentModelOverrides")?.executor).toBeUndefined();
@@ -1179,9 +1219,8 @@ describe("SelectorController model batch assignments", () => {
 		settings.override("task.agentModelOverrides", { executor: "provider-a/selected" });
 		const selector = await openReadySelector(ctx);
 
-		selector.handleInput("\x1b[B");
-		selector.handleInput("f");
-		await settleSelectorInput();
+		selectRoleRow(selector, "EXECUTOR");
+		await openAddRetryPicker(selector);
 		for (const char of "next") selector.handleInput(char);
 		selector.handleInput("\n");
 		await settleSelectorInput();
@@ -1213,9 +1252,8 @@ describe("SelectorController model batch assignments", () => {
 		settings.override("task.agentModelOverrides", { executor: "provider-a/selected" });
 		const selector = await openReadySelector(ctx);
 
-		selector.handleInput("\x1b[B");
-		selector.handleInput("f");
-		await settleSelectorInput();
+		selectRoleRow(selector, "EXECUTOR");
+		await openAddRetryPicker(selector);
 		settings.set("task.agentModelOverrides", { executor: "provider-a/newer" });
 		selector.handleInput("\n");
 		await settleSelectorInput();
@@ -1227,8 +1265,7 @@ describe("SelectorController model batch assignments", () => {
 	test("editing global default fallback refreshes a global-owned session chain", async () => {
 		const { ctx, session } = createControllerContext();
 		const selector = await openReadySelector(ctx);
-		selector.handleInput("f");
-		await settleSelectorInput();
+		await openAddRetryPicker(selector);
 		selector.handleInput("\n");
 		await settleSelectorInput();
 		await settleSelectorInput();
@@ -1251,8 +1288,7 @@ describe("SelectorController model batch assignments", () => {
 			explicitHead: true,
 		});
 		const selector = await openReadySelector(ctx);
-		selector.handleInput("f");
-		await settleSelectorInput();
+		await openAddRetryPicker(selector);
 		selector.handleInput("\n");
 		await settleSelectorInput();
 		await settleSelectorInput();
@@ -1275,8 +1311,7 @@ describe("SelectorController model batch assignments", () => {
 			explicitHead: true,
 		});
 		const selector = await openReadySelector(ctx);
-		selector.handleInput("f");
-		await settleSelectorInput();
+		await openAddRetryPicker(selector);
 		selector.handleInput("\n");
 		await settleSelectorInput();
 		await settleSelectorInput();
@@ -1296,8 +1331,7 @@ describe("SelectorController model batch assignments", () => {
 			explicitHead: true,
 		});
 		const selector = await openReadySelector(ctx);
-		selector.handleInput("f");
-		await settleSelectorInput();
+		await openAddRetryPicker(selector);
 		selector.handleInput("\n");
 		await settleSelectorInput();
 		await settleSelectorInput();
@@ -1317,7 +1351,8 @@ describe("SelectorController model batch assignments", () => {
 			explicitHead: true,
 		});
 		const selector = await openReadySelector(ctx);
-		selector.handleInput("x");
+		selector.handleInput(UI_KEY.backspace);
+		selector.handleInput(UI_KEY.backspace);
 		await settleSelectorInput();
 		await settleSelectorInput();
 		expect(session.recordResumeDefaultModel).toHaveBeenCalledWith(undefined);
@@ -1348,8 +1383,7 @@ describe("SelectorController model batch assignments", () => {
 				explicitHead: true,
 			});
 			const selector = await openReadySelector(ctx);
-			selector.handleInput("f");
-			await settleSelectorInput();
+			await openAddRetryPicker(selector);
 			selector.handleInput("\n");
 			for (let i = 0; i < 50 && session.setConfiguredModelChain.mock.calls.length === 0; i++) {
 				await Bun.sleep(10);
@@ -1388,7 +1422,8 @@ describe("SelectorController model batch assignments", () => {
 				explicitHead: true,
 			});
 			const selector = await openReadySelector(ctx);
-			selector.handleInput("x");
+			selector.handleInput(UI_KEY.backspace);
+			selector.handleInput(UI_KEY.backspace);
 			await Bun.sleep(50);
 			expect(session.recordResumeDefaultModel).not.toHaveBeenCalled();
 			expect(session.setConfiguredModelChain).not.toHaveBeenCalled();
@@ -1410,7 +1445,8 @@ describe("SelectorController model batch assignments", () => {
 			explicitHead: true,
 		});
 		const selector = await openReadySelector(ctx);
-		selector.handleInput("x");
+		selector.handleInput(UI_KEY.backspace);
+		selector.handleInput(UI_KEY.backspace);
 		for (let i = 0; i < 50 && session.recordResumeDefaultModel.mock.calls.length === 0; i++) {
 			await Bun.sleep(10);
 		}
@@ -1428,8 +1464,7 @@ describe("SelectorController model batch assignments", () => {
 			explicitHead: true,
 		});
 		const selector = await openReadySelector(ctx);
-		selector.handleInput("f");
-		await settleSelectorInput();
+		await openAddRetryPicker(selector);
 		selector.handleInput("\n");
 		await settleSelectorInput();
 		await settleSelectorInput();
@@ -1452,8 +1487,7 @@ describe("SelectorController model batch assignments", () => {
 			explicitHead: true,
 		});
 		const selector = await openReadySelector(ctx);
-		selector.handleInput("f");
-		await settleSelectorInput();
+		await openAddRetryPicker(selector);
 		selector.handleInput("\n");
 		await settleSelectorInput();
 		await settleSelectorInput();
@@ -1483,8 +1517,7 @@ describe("SelectorController model batch assignments", () => {
 			explicitHead: true,
 		});
 		const selector = await openReadySelector(ctx);
-		selector.handleInput("f");
-		await settleSelectorInput();
+		await openAddRetryPicker(selector);
 		selector.handleInput("\n");
 		await settleSelectorInput();
 		await settleSelectorInput();
@@ -1518,8 +1551,7 @@ describe("SelectorController model batch assignments", () => {
 		session.getConfiguredModelChainState = () => chainState;
 		session.getConfiguredModelChain = () => chainState.entries;
 		const selector = await openReadySelector(ctx);
-		selector.handleInput("f");
-		await settleSelectorInput();
+		await openAddRetryPicker(selector);
 		for (const char of "next") selector.handleInput(char);
 		selector.handleInput("\n");
 		await settleSelectorInput();
@@ -1562,8 +1594,7 @@ describe("SelectorController model batch assignments", () => {
 				explicitHead: true,
 			});
 			const selector = await openReadySelector(ctx);
-			selector.handleInput("f");
-			await settleSelectorInput();
+			await openAddRetryPicker(selector);
 			selector.handleInput("\n");
 			await Bun.sleep(50);
 			expect(session.setConfiguredModelChain).not.toHaveBeenCalled();
@@ -1616,8 +1647,7 @@ describe("SelectorController model batch assignments", () => {
 				explicitHead: true,
 			});
 			const selector = await openReadySelector(ctx);
-			selector.handleInput("f");
-			await settleSelectorInput();
+			await openAddRetryPicker(selector);
 			selector.handleInput("\n");
 			await Bun.sleep(50);
 			expect(session.setConfiguredModelChain).not.toHaveBeenCalled();
@@ -1663,8 +1693,7 @@ describe("SelectorController model batch assignments", () => {
 			session.setActiveModelProfile(profile.name);
 			session.getConfiguredModelChain = () => undefined;
 			const selector = await openReadySelector(ctx);
-			selector.handleInput("f");
-			await settleSelectorInput();
+			await openAddRetryPicker(selector);
 			selector.handleInput("\n");
 			await Bun.sleep(50);
 			expect(session.setConfiguredModelChain).not.toHaveBeenCalled();
@@ -1701,7 +1730,7 @@ describe("SelectorController model batch assignments", () => {
 				explicitHead: true,
 			});
 			const selector = await openReadySelector(ctx);
-			selector.handleInput("]");
+			selector.handleInput(UI_KEY.shiftDown);
 			for (let i = 0; i < 50 && settings.getGlobal("cycleOrder")?.[0] !== "executor"; i++) {
 				await Bun.sleep(10);
 			}
@@ -1709,7 +1738,7 @@ describe("SelectorController model batch assignments", () => {
 			expect(settings.getGlobal("modelRoles")?.default).toEqual(initialGlobalDefault);
 
 			selector.handleInput("\x1b[B");
-			selector.handleInput("t");
+			selector.handleInput(UI_KEY.altRight);
 			await Bun.sleep(50);
 			expect(settings.getGlobal("modelRoles")?.default).toEqual(initialGlobalDefault);
 			expect(session.setConfiguredModelChain).not.toHaveBeenCalled();
@@ -1739,14 +1768,15 @@ describe("SelectorController model batch assignments", () => {
 			const initialGlobalDefault = settings.getGlobal("modelRoles")?.default;
 			const { ctx, session } = createControllerContext({ settings });
 			const selector = await openReadySelector(ctx);
-			selector.handleInput("]");
+			selector.handleInput(UI_KEY.shiftDown);
 			for (let i = 0; i < 50 && settings.getGlobal("cycleOrder")?.[0] !== "executor"; i++) {
 				await Bun.sleep(10);
 			}
 			expect(settings.getGlobal("cycleOrder")).toEqual(["executor", "default"]);
 			expect(settings.getGlobal("modelRoles")?.default).toEqual(initialGlobalDefault);
 
-			selector.handleInput("f");
+			selectAddRowForSelectedRole(selector);
+			selector.handleInput(UI_KEY.enter);
 			await Bun.sleep(50);
 			expect(settings.getGlobal("modelRoles")?.default).toEqual(initialGlobalDefault);
 			expect(session.setConfiguredModelChain).not.toHaveBeenCalled();
@@ -1755,5 +1785,81 @@ describe("SelectorController model batch assignments", () => {
 		} finally {
 			dir.removeSync();
 		}
+	});
+
+	test("session-scoped edits of an unmapped role avoid global persistence", async () => {
+		const { ctx, settings, session } = createControllerContext();
+		const imageSelector = "provider-a/image-model";
+		settings.set("modelRoles", { default: "provider-a/original-default:medium", image: imageSelector });
+		const profile: ModelProfileDefinition = {
+			name: "profile-a",
+			displayName: "Profile Alpha",
+			requiredProviders: ["provider-a"],
+			modelMapping: { default: "provider-a/original-default:medium" },
+			source: "user",
+		};
+		(session.modelRegistry as unknown as { getModelProfile: () => ModelProfileDefinition }).getModelProfile = () =>
+			profile;
+		(
+			session.modelRegistry as unknown as { getModelProfiles: () => Map<string, ModelProfileDefinition> }
+		).getModelProfiles = () => new Map([[profile.name, profile]]);
+		session.setActiveModelProfile("profile-a");
+		const scopedAssignments: Array<Map<string, unknown>> = [];
+		(
+			session as unknown as {
+				isSessionScopedModelProfileSelection: () => boolean;
+				setSessionModelRoleAssignments: (assignments: Map<string, unknown>) => boolean;
+			}
+		).isSessionScopedModelProfileSelection = () => true;
+		(
+			session as unknown as {
+				setSessionModelRoleAssignments: (assignments: Map<string, unknown>) => boolean;
+			}
+		).setSessionModelRoleAssignments = assignments => {
+			scopedAssignments.push(assignments);
+			return true;
+		};
+		const selector = await openReadySelector(ctx);
+		selectRoleRow(selector, "IMAGE");
+		selector.handleInput(UI_KEY.backspace);
+		selector.handleInput(UI_KEY.backspace);
+		await settleSelectorInput();
+		await settleSelectorInput();
+		expect(scopedAssignments.length).toBeGreaterThan(0);
+		expect(scopedAssignments[0]?.has("image")).toBe(true);
+		expect(settings.getGlobal("modelRoles")?.image).toBe(imageSelector);
+		expect(settings.get("modelRoles")?.image).toBe(imageSelector);
+	});
+
+	test("session-scoped edits avoid global persistence after the preset definition disappears", async () => {
+		const { ctx, settings, session } = createControllerContext();
+		const executorSelector = "provider-a/original-executor:low";
+		settings.set("task.agentModelOverrides", { executor: executorSelector });
+		session.setActiveModelProfile("missing-profile");
+		const scopedAssignments: Array<Map<string, unknown>> = [];
+		(
+			session as unknown as {
+				isSessionScopedModelProfileSelection: () => boolean;
+				setSessionModelRoleAssignments: (assignments: Map<string, unknown>) => boolean;
+			}
+		).isSessionScopedModelProfileSelection = () => true;
+		(
+			session as unknown as {
+				setSessionModelRoleAssignments: (assignments: Map<string, unknown>) => boolean;
+			}
+		).setSessionModelRoleAssignments = assignments => {
+			scopedAssignments.push(assignments);
+			return true;
+		};
+		const selector = await openReadySelector(ctx);
+		selectRoleRow(selector, "EXECUTOR");
+		selector.handleInput(UI_KEY.backspace);
+		selector.handleInput(UI_KEY.backspace);
+		await settleSelectorInput();
+		await settleSelectorInput();
+		expect(scopedAssignments.length).toBeGreaterThan(0);
+		expect(scopedAssignments[0]?.has("executor")).toBe(true);
+		expect(settings.getGlobal("task.agentModelOverrides")?.executor).toBe(executorSelector);
+		expect(settings.get("task.agentModelOverrides")?.executor).toBe(executorSelector);
 	});
 });

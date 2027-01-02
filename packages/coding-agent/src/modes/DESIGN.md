@@ -18,13 +18,25 @@ categories, window each pane independently and pad short lists. Recompute
 the row budget on terminal resize; prioritize focused rows over extra hints.
 Enter drills into search for that role, Esc restores the cursor, and F2
 opens presets. Role rows support inline editing without a separate full-screen
-editor: `f` appends a fallback shown as indented `retry N`/`alt N` rows, `t`
-cycles that row's thinking effort, `x` clears the row or chain, `[`/`]` reorder
-retries or cycle order, `c` toggles text-role cycle membership, `l` cycles the
-compaction limit, and `n` names a new role. The footer displays `Cycle:` and
-`Compaction:`; image rows explain availability-only alternatives. Each edit
-commits atomically (with a `Saving…` notice and an error notice on failure), and
-Esc cancels the current picker or name entry without changing settings.
+editor: the selectable `+ retry model` / `+ alternative` row under the selected
+role opens its picker, `+ new role` names a new role, `Alt+←/→` cycles the
+selected model row's thinking effort, `Shift+↑/↓` reorders retries or cycle
+membership, `Space` toggles text-role cycle membership, and `Backspace` removes
+a selected retry immediately or clears a selected role after a second
+confirmation press. Any other key, selection change, tab change, or external refresh
+cancels a pending clear.
+The selectable `Compaction:` row steps through the documented limits with
+`Alt+←/→`. The footer displays `Cycle:` and `Compaction:`; image rows explain
+availability-only alternatives. Each edit commits atomically (with a `Saving…`
+notice and an error notice on failure), and Esc cancels the current picker or
+name entry without changing settings.
+
+Typing any printable character (except Space in Roles) starts a search across
+all models. From provider or Recent scopes this switches to All models, ranks
+origin-scope matches first, and clearing the query restores the origin scope.
+The `@role` query still limits results to configured assignments; image and
+reasoning filters, the image-role picker, and role assignment/retry pickers
+keep their existing limits.
 Tab opens the browser from F2. At 90 cells the assignment browser pairs a windowed
 provider rail with search, results and selected model details. The picker
 supports Ctrl+V image-input and Ctrl+R reasoning filters, Ctrl+P pinned
@@ -154,11 +166,44 @@ observer attachments. Copied attach commands are shell-quoted; native Windows
 commands use cmd.exe quoting and label the destination shell in the affordance,
 with an explicit PowerShell variant available to callers.
 
+Print and ACP parents run the same hosted-child service without becoming fake
+conversation clients or transferable writers. Print runs the normal session
+host with `hasUI=false`, keeps text/JSON stdout owned only by the assistant
+output stream, and marks an exact trusted print parent surface only after the
+real runtime bootstrap; `--no-session` still requires explicit
+`--allow-persisted-children` consent. ACP attaches its editor as a reverse
+capability lease over the broker-hosted parent session, so closing the editor
+connection detaches only that client socket and does not close the parent host
+or orphan its children. Child activity is namespaced in ACP tool updates under
+`_meta.gjcSubsession` with the parent session id, handle, child session id, and
+`gjc attach <sessionId>` target; child deltas never become parent assistant
+chunks. Parent enrollment exports runtime-only keys and selectors only as a
+sealed inherited-context handoff, never via broker ambient environment, argv or
+unscoped logs; parent client-only capabilities (fs bridge, terminal,
+permission) are reported in the inherited context as unavailable to children
+rather than silently bypassing the parent's permission mode. Hosted children
+inherit the root session id and depth through signed context; the Broker counts
+all nested children against the root's four-host budget and refuses depth
+beyond the 2-level cap with a typed capacity error until confirmed release.
+
+The PR 4 fixture states (`sessions-print-child`, `sessions-acp-child`,
+`sessions-nested-owner-closing`, `attach-print-child`, `attach-acp-child`,
+`attach-pending-permission`, and `attach-capacity-refusal`) extend the existing
+attach/hub production component vocabulary with deterministic fixture data and
+no live-provider claim; clean print stdout is verified by print process tests
+separately from these TUI captures. Default agent guidance (PR 6) now prefers the
+`subsession` tool over shell-launched `gjc`/`gjc -p` for persistent or externally
+attachable delegation, keeps `task`/`subagent` for lightweight in-process lanes,
+and treats CLI smoke/reviewer invocations as explicit exceptions. The complete
+fixture capture matrix remains deterministic and does not substitute for the
+operator-run live external-provider two-terminal acceptance gate.
+
 `test/fixtures/tui/agent-hub-showcase.ts` also drives the attach terminal states
 (`attach-read-only-refusal`, `attach-control-composer`, `attach-pending-gate`,
 `attach-close-confirm`, `attach-reconnecting`, `attach-unavailable`,
-`attach-generation-replaced`, `attach-roster`, `attach-read-only-scroll`, and
-`attach-cjk-narrow`) through the production `AttachTerminalComponent` and
+`attach-generation-replaced`, `attach-roster`, `attach-read-only-scroll`,
+`attach-cjk-narrow`, `attach-print-child`, `attach-acp-child`,
+`attach-pending-permission`, and `attach-capacity-refusal`) through the production `AttachTerminalComponent` and
 `AttachedSession` with a deterministic fixture transport. The real-PTY matrix
 lives in `test/attach-pty.test.ts` and uses a deterministic provider fixture
 (`attach-pty-fixture`) through two real PTY terminals; it exercises live

@@ -96,6 +96,9 @@ export function normalizeConfiguredModelChainEntry(entry: unknown): ConfiguredMo
 			role: candidate.role,
 			entries: [],
 			origin: typeof candidate.origin === "string" ? candidate.origin : "session",
+			...("sessionModelProfileState" in candidate && candidate.sessionModelProfileState !== undefined
+				? { sessionModelProfileState: candidate.sessionModelProfileState }
+				: {}),
 			explicitHead: candidate.explicitHead === true,
 			cleared: true,
 		};
@@ -109,6 +112,15 @@ export function normalizeConfiguredModelChainEntry(entry: unknown): ConfiguredMo
 		origin: typeof candidate.origin === "string" ? candidate.origin : "session",
 		...(typeof candidate.identity === "string" ? { identity: candidate.identity } : {}),
 		...(preservesGlobalProfile(candidate) ? { preserveGlobalProfile: true } : {}),
+		...("sessionModelProfileState" in candidate && candidate.sessionModelProfileState !== undefined
+			? { sessionModelProfileState: candidate.sessionModelProfileState }
+			: {}),
+		...(typeof candidate.roleSelectionCorrelationId === "string" && candidate.roleSelectionCorrelationId.length > 0
+			? { roleSelectionCorrelationId: candidate.roleSelectionCorrelationId }
+			: {}),
+		...(candidate.roleSelectionProvenance === "default_only"
+			? { roleSelectionProvenance: "default_only" as const }
+			: {}),
 		explicitHead: candidate.explicitHead === true,
 	};
 }
@@ -152,6 +164,11 @@ export function inspectSessionSchema(entries: readonly FileEntry[]): "known" | "
 			case "configured_model_chain": {
 				const chain = normalizeConfiguredModelChainEntry(value);
 				if (!chain || value.preserveGlobalProfile !== chain.preserveGlobalProfile) return false;
+				if (
+					value.roleSelectionProvenance !== undefined &&
+					value.roleSelectionProvenance !== chain.roleSelectionProvenance
+				)
+					return false;
 				if (
 					value.selectionThinkingLevel !== undefined &&
 					value.selectionThinkingLevel !== null &&

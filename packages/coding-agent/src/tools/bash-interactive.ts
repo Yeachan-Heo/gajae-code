@@ -17,7 +17,13 @@ import type { Terminal as XtermTerminalType } from "@xterm/headless";
 import { Settings } from "../config/settings";
 import { NON_INTERACTIVE_ENV } from "../exec/non-interactive-env";
 import type { Theme } from "../modes/theme/theme";
-import { OutputSink, type OutputSummary, type TerminalArtifactPublisher } from "../session/streaming-output";
+import {
+	type MatchSourceBudget,
+	OutputSink,
+	type OutputSummary,
+	type OutputView,
+	type TerminalArtifactPublisher,
+} from "../session/streaming-output";
 import { sanitizeWithOptionalSixelPassthrough } from "../utils/sixel";
 import { resolveBashOutputSinkHeadBytes, resolveBashOutputSinkTailBytes, resolveOutputMaxColumns } from "./output-meta";
 import { formatStatusIcon, replaceTabs } from "./render-utils";
@@ -113,10 +119,6 @@ class BashInteractiveOverlayComponent implements Component {
 	#session: PtySession | null = null;
 	#lastCols = 0;
 	#lastRows = 0;
-	#writeQueue: string[] = [];
-	#writeOffset = 0;
-	#flushResolvers: Array<() => void> = [];
-	#writing = false;
 	#onFoldKey: () => boolean = () => false;
 
 	constructor(
@@ -147,47 +149,9 @@ class BashInteractiveOverlayComponent implements Component {
 	}
 
 	appendOutput(chunk: string): void {
-		this.#writeQueue.push(chunk);
-		this.#drainQueue();
-	}
-
-	#drainQueue(): void {
-		if (this.#writing) return;
-		if (this.#writeOffset >= this.#writeQueue.length) {
-			this.#resolveFlushWaiters();
-			return;
-		}
-		this.#writing = true;
-		const data = this.#writeQueue[this.#writeOffset]!;
-		this.#terminal.write(data, () => {
-			this.#writing = false;
-			this.#writeOffset += 1;
-			if (this.#writeOffset >= this.#writeQueue.length) {
-				this.#writeQueue = [];
-				this.#writeOffset = 0;
-				this.#resolveFlushWaiters();
-			}
-			this.#drainQueue();
-		});
-	}
-
-	#resolveFlushWaiters(): void {
-		if (this.#writing || this.#writeOffset < this.#writeQueue.length) return;
-		if (this.#flushResolvers.length === 0) return;
-		const resolvers = this.#flushResolvers;
-		this.#flushResolvers = [];
-		for (const resolve of resolvers) {
-			resolve();
-		}
-	}
-
-	flushOutput(): Promise<void> {
-		if (!this.#writing && this.#writeOffset >= this.#writeQueue.length) {
-			return Promise.resolve();
-		}
-		const { promise, resolve } = Promise.withResolvers<void>();
-		this.#flushResolvers.push(resolve);
-		return promise;
+		// xterm queues writes itself. Never start another write from a delayed
+		// parser callback outside the runner's display-error boundary.
+		this.#terminal.write(chunk);
 	}
 
 	setSession(session: PtySession): void {
@@ -300,8 +264,8 @@ class BashInteractiveOverlayComponent implements Component {
 	invalidate(): void {}
 
 	dispose(): void {
-		this.#terminal.dispose();
 		this.#onDispose();
+		this.#terminal.dispose();
 	}
 }
 
@@ -346,6 +310,8 @@ export async function runInteractiveBashPty(
 		artifactPublisher?: TerminalArtifactPublisher;
 		spillThreshold?: number;
 		headBytes?: number;
+		outputView?: OutputView;
+		matchSourceBudget?: MatchSourceBudget;
 		settings?: Settings;
 		/** Receives live controls once the session is running; used to register a fold. */
 		onControls?: (controls: InteractivePtyControls) => void;
@@ -356,14 +322,6 @@ export async function runInteractiveBashPty(
 ): Promise<BashInteractiveResult> {
 	const settings = options.settings ?? (await Settings.init());
 	const { shell: resolvedShell } = settings.getShellConfig();
-	const sink = new OutputSink({
-		artifactPath: options.artifactPath,
-		artifactId: options.artifactId,
-		artifactPublisher: options.artifactPublisher,
-		spillThreshold: options.spillThreshold ?? resolveBashOutputSinkTailBytes(settings),
-		headBytes: options.headBytes ?? resolveBashOutputSinkHeadBytes(settings),
-		maxColumns: resolveOutputMaxColumns(settings),
-	});
 	const { default: xterm } = await import("@xterm/headless");
 	const XtermTerminal = xterm.Terminal;
 	const PtySession = await ptySessionNative();
@@ -380,24 +338,49 @@ export async function runInteractiveBashPty(
 	};
 
 	const session = new PtySession();
+	const sink = new OutputSink({
+		artifactPath: options.artifactPath,
+		artifactId: options.artifactId,
+		artifactPublisher: options.artifactPublisher,
+		spillThreshold: options.spillThreshold ?? resolveBashOutputSinkTailBytes(settings),
+		headBytes: options.headBytes ?? resolveBashOutputSinkHeadBytes(settings),
+		maxColumns: resolveOutputMaxColumns(settings),
+		view: options.outputView,
+		matchSourceBudget: options.matchSourceBudget,
+	});
 	const processAbortController = new AbortController();
 	const forwardForegroundAbort = () => processAbortController.abort();
 	if (options.signal?.aborted) processAbortController.abort();
 	else options.signal?.addEventListener("abort", forwardForegroundAbort, { once: true });
 	let observer: BashInteractiveOverlayComponent | undefined;
-	let settleForeground: ((result: BashInteractiveResult) => void) | undefined;
 	let settled = false;
 	let inputAttached = true;
 	const foreground = Promise.withResolvers<BashInteractiveResult>();
 	const terminal = Promise.withResolvers<BashInteractiveResult>();
 
+	const detachView = () => {
+		inputAttached = false;
+		observer = undefined;
+	};
+	const displayFailed = () => {
+		// A focused view can still forward stdin, Escape and fold keys when
+		// rendering fails. Only host teardown or settlement detaches input.
+		observer = undefined;
+		try {
+			logger.warn("Interactive PTY overlay unavailable; continuing without the view");
+		} catch {
+			// Neither display nor diagnostics own the process result.
+		}
+	};
+	const viewFailed = () => {
+		detachView();
+		displayFailed();
+	};
 	const settle = (result: BashInteractiveResult): "resolved" | "already-settled" => {
 		if (settled) return "already-settled";
 		settled = true;
-		// Prefer ui.custom's own `done` so the overlay tears down through its normal
-		// path; fall back to the outer promise when no overlay was ever attached.
-		if (settleForeground) settleForeground(result);
-		else foreground.resolve(result);
+		detachView();
+		foreground.resolve(result);
 		return "resolved";
 	};
 
@@ -405,9 +388,15 @@ export async function runInteractiveBashPty(
 	const finalize = (run: PtyRunResult): void => {
 		if (finished) return;
 		finished = true;
-		observer?.setComplete({ exitCode: run.exitCode, cancelled: run.cancelled, timedOut: run.timedOut });
+		inputAttached = false;
+		try {
+			observer?.setComplete({ exitCode: run.exitCode, cancelled: run.cancelled, timedOut: run.timedOut });
+		} catch {
+			viewFailed();
+		}
 		void (async () => {
-			await observer?.flushOutput();
+			// The sink already owns every chunk. Rendering can stall or be disposed
+			// without another xterm write callback, even after the child has exited.
 			const summary = await sink.dump();
 			const outcome: BashInteractiveResult = {
 				exitCode: run.exitCode,
@@ -425,37 +414,46 @@ export async function runInteractiveBashPty(
 
 	// The original deadline rides on the run itself, so a folded command expires
 	// exactly when it would have in the foreground.
-	void session
-		.start(
-			{
-				command: options.command,
-				cwd: options.cwd,
-				timeoutMs: options.timeoutMs,
-				// The PTY child inherits the process env; drop project hook variables
-				// unless this call sets them explicitly. A dropped HOME is replaced by
-				// the trusted account home so the shell and git still have one.
-				env: { ...ptyHomeOverride(options.env), ...NON_INTERACTIVE_ENV, ...options.env },
-				unsetEnv: [...(options.unsetEnv ?? []), ...ptyUnsetHookNames(options.env)],
-				signal: processAbortController.signal,
-				cols: initialPtySize.cols,
-				rows: initialPtySize.rows,
-				shell: resolvedShell,
-			},
-			(err, chunk) => {
-				if (finished || err || !chunk) return;
-				// The sink is fed unconditionally: output stays continuous across a
-				// fold, when no overlay exists, and after the overlay is disposed.
-				const normalizedChunk = normalizeCaptureChunk(chunk);
-				sink.push(normalizedChunk);
-				options.onOutput?.(normalizedChunk);
-				observer?.appendOutput(chunk);
-			},
-		)
-		.then(finalize)
-		.catch(error => {
-			sink.push(`PTY error: ${error instanceof Error ? error.message : String(error)}\n`);
-			finalize({ exitCode: undefined, cancelled: false, timedOut: false });
-		});
+	try {
+		void session
+			.start(
+				{
+					command: options.command,
+					cwd: options.cwd,
+					timeoutMs: options.timeoutMs,
+					// The PTY child inherits the process env; drop project hook variables
+					// unless this call sets them explicitly. A dropped HOME is replaced by the
+					// trusted account home so the shell and git still have one.
+					env: { ...ptyHomeOverride(options.env), ...NON_INTERACTIVE_ENV, ...options.env },
+					unsetEnv: [...(options.unsetEnv ?? []), ...ptyUnsetHookNames(options.env)],
+					signal: processAbortController.signal,
+					cols: initialPtySize.cols,
+					rows: initialPtySize.rows,
+					shell: resolvedShell,
+				},
+				(err, chunk) => {
+					if (finished || err || !chunk) return;
+					// The sink is fed unconditionally: output stays continuous across a
+					// fold, when no overlay exists, and after the overlay is disposed.
+					const normalizedChunk = normalizeCaptureChunk(chunk);
+					sink.push(normalizedChunk);
+					options.onOutput?.(normalizedChunk);
+					try {
+						observer?.appendOutput(chunk);
+					} catch {
+						displayFailed();
+					}
+				},
+			)
+			.then(finalize)
+			.catch(error => {
+				sink.pushDiagnostic(`PTY error: ${error instanceof Error ? error.message : String(error)}\n`);
+				finalize({ exitCode: undefined, cancelled: false, timedOut: false });
+			});
+	} catch (error) {
+		sink.dispose();
+		throw error;
+	}
 
 	options.onControls?.({
 		terminalCompletion: terminal.promise,
@@ -467,10 +465,7 @@ export async function runInteractiveBashPty(
 			// Stop accepting bytes synchronously at the ownership-transfer boundary.
 			// Overlay teardown may be deferred by the host, so disposal alone is not
 			// a sufficient input fence for a folded, output-only PTY.
-			inputAttached = false;
-			const outcome = settle(foldResult);
-			if (outcome === "resolved") observer = undefined;
-			return outcome;
+			return settle(foldResult);
 		},
 	});
 
@@ -479,11 +474,12 @@ export async function runInteractiveBashPty(
 	if (settled) return await foreground.promise;
 
 	try {
-		const overlayResult = await Promise.race([
-			foreground.promise,
-			ui.custom<BashInteractiveResult>(
+		// The host may close early, or never resolve even after done. It can
+		// observe the foreground outcome but cannot supply or delay that outcome.
+		void ui
+			.custom<BashInteractiveResult>(
 				(tui, uiTheme, _keybindings, done) => {
-					settleForeground = done;
+					void foreground.promise.then(result => done({ ...result })).catch(viewFailed);
 					const component = new BashInteractiveOverlayComponent(
 						options.command,
 						uiTheme,
@@ -506,25 +502,17 @@ export async function runInteractiveBashPty(
 							if (!inputAttached) return;
 							(options.onDismiss ?? (() => session.kill()))();
 						},
-						() => {},
+						detachView,
 						() => inputAttached && (options.onFoldKey?.() ?? false),
 					);
-					observer = component;
+					if (inputAttached) observer = component;
 					return component;
 				},
 				{ overlay: true },
-			),
-		]);
-		return overlayResult;
-	} catch (error) {
-		// Overlay creation or view init failed. The process is already running and
-		// owned here, so surface the failure without orphaning it: the run keeps
-		// writing to the sink and settles the foreground on its own.
-		logger.warn("Interactive PTY overlay unavailable; continuing without the view", {
-			error: error instanceof Error ? error.message : String(error),
-		});
-		observer = undefined;
-		settleForeground = undefined;
-		return await foreground.promise;
+			)
+			.then(detachView, viewFailed);
+	} catch {
+		viewFailed();
 	}
+	return await foreground.promise;
 }

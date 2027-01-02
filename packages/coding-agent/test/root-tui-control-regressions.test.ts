@@ -232,7 +232,7 @@ async function expectPresetApplied(f: Fixture): Promise<void> {
 	expect(f.session.agent.state.thinkingLevel).toBe(ThinkingLevel.High);
 	expect(f.session.getActiveModelProfile()).toBe(profileName);
 	expect(f.session.getSessionDefaultModelSelector()).toBe(selectedSelector);
-	expect(f.settings.get("task.agentModelOverrides").executor).toBe(fallbackSelector);
+	expect(f.session.getAgentModelOverrides().executor).toBe(fallbackSelector);
 	for (const manager of [f.manager, await reopen(f)]) {
 		const context = manager.buildSessionContext();
 		expect(context.models).toMatchObject({ default: selectedSelector, temporary: selectedSelector });
@@ -428,17 +428,21 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 				assignments: assignments(),
 			}),
 		).toBe(true);
-		expect(f.session.getActiveModelProfile()).toBeUndefined();
-		expect(f.settings.get("task.agentModelOverrides").executor).toBe(selectedSelector);
+		expect(f.session.getActiveModelProfile()).toBe(profileName);
+		expect(f.session.getAgentModelOverrides().executor).toBe(selectedSelector);
+		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: initialSelector });
 		expect(f.manager.getLeafEntry()).toMatchObject({
-			type: "configured_model_chain",
+			type: "custom",
+			customType: "session_model_profile_state",
 			parentId: leaf,
-			role: "default",
-			origin: "modelRoles",
 		});
 		expect((await Bun.file(f.file).text()).startsWith(before)).toBe(true);
 		const reopened = (await reopen(f)).buildSessionContext();
-		expect(reopened.configuredModelChains.default).toMatchObject({ origin: "modelRoles" });
+		expect(reopened.configuredModelChains.default).toMatchObject({
+			origin: "profile-activation",
+			identity: profileName,
+		});
+		expect(reopened.sessionModelProfileState?.roleOverrides.agentModelOverrides.executor).toBe(selectedSelector);
 		expect(reopened.messages.at(-1)).toMatchObject({ content: "canonical shared user" });
 	});
 
@@ -447,7 +451,7 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 			const f = await fixture({ durableDefaultProfile });
 			await activatePreset(f);
 			expect(f.session.getActiveModelProfile()).toBe(profileName);
-			expect(f.settings.get("task.agentModelOverrides").executor).toBe(fallbackSelector);
+			expect(f.session.getAgentModelOverrides().executor).toBe(fallbackSelector);
 			const initial = f.registry.find(provider, "initial");
 			if (!initial) throw new Error(`Missing fixture model: ${initialSelector}`);
 
@@ -457,11 +461,13 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 				thinkingLevel: ThinkingLevel.Off,
 			});
 
-			expect(f.session.getActiveModelProfile()).toBeUndefined();
+			expect(f.session.getActiveModelProfile()).toBe(profileName);
 			expect(f.session.thinkingLevel).toBe(ThinkingLevel.Off);
-			expect(f.settings.get("modelRoles").default).toBe(`${initialSelector}:off`);
-			expect(f.settings.get("task.agentModelOverrides").executor).toBe(fallbackSelector);
-			expect(f.settings.get("modelProfile.default")).toBeUndefined();
+			expect(f.session.getConfiguredModelChainState("default")?.entries[0]).toBe(`${initialSelector}:off`);
+			expect(f.session.getAgentModelOverrides().executor).toBe(fallbackSelector);
+			expect(f.settings.get("modelProfile.default")).toBe(durableDefaultProfile);
+			expect(f.settings.getGlobal("modelRoles")).toEqual({ default: initialSelector });
+			expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: initialSelector });
 		});
 	}
 
@@ -480,9 +486,12 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 			thinkingLevel: ThinkingLevel.Off,
 		});
 
-		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
+		expect(f.session.getActiveModelProfile()).toBe(profileName);
+		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: initialSelector });
+		expect(f.session.getConfiguredModelChainState("default")?.entries[0]).toBe(`${initialSelector}:off`);
 		expect(f.settings.get("modelRoles")?.image).toBe(fallbackSelector);
-		expect(f.settings.getGlobal("task.agentModelOverrides")?.executor).toBe(fallbackSelector);
+		expect(f.settings.getGlobal("task.agentModelOverrides")?.executor).toBe(initialSelector);
+		expect(f.session.getAgentModelOverrides().executor).toBe(fallbackSelector);
 	});
 
 	it("preserves unrelated runtime role overrides in their layer on materialization", async () => {
@@ -501,7 +510,9 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 			thinkingLevel: ThinkingLevel.Off,
 		});
 
-		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
+		expect(f.session.getActiveModelProfile()).toBe(profileName);
+		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: initialSelector });
+		expect(f.session.getConfiguredModelChainState("default")?.entries[0]).toBe(`${initialSelector}:off`);
 		expect(f.settings.getOverride("modelRoles")?.image).toBe(fallbackSelector);
 		expect(f.settings.get("modelRoles")?.image).toBe(fallbackSelector);
 	});
@@ -522,13 +533,17 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 			thinkingLevel: ThinkingLevel.Off,
 		});
 
-		expect(f.session.getActiveModelProfile()).toBeUndefined();
+		expect(f.session.getActiveModelProfile()).toBe(profileName);
+		expect(f.session.getConfiguredModelChainState("default")?.entries[0]).toBe(`${initialSelector}:off`);
+		expect(f.settings.get("modelRoles").image).toBe(retiredAlias);
+		expect(f.session.getAgentModelOverrides().executor).toBe(fallbackSelector);
+		expect(f.session.getAgentModelOverrides().critic).toBe(retiredAlias);
 		expect(f.settings.getGlobal("modelRoles")).toEqual({
-			default: `${initialSelector}:off`,
+			default: initialSelector,
 			image: retiredAlias,
 		});
 		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({
-			executor: fallbackSelector,
+			executor: initialSelector,
 			critic: retiredAlias,
 		});
 	});
@@ -537,7 +552,7 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 		const unavailableAlias = "retired-shared-root-alias";
 		const f = await fixture({ profileExecutor: [unavailableAlias, fallbackSelector] });
 		await activatePreset(f);
-		expect(f.settings.get("task.agentModelOverrides").executor).toEqual([unavailableAlias, fallbackSelector]);
+		expect(f.session.getAgentModelOverrides().executor).toEqual([unavailableAlias, fallbackSelector]);
 		const initial = f.registry.find(provider, "initial");
 		if (!initial) throw new Error(`Missing fixture model: ${initialSelector}`);
 
@@ -547,11 +562,11 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 			thinkingLevel: ThinkingLevel.Off,
 		});
 
-		expect(f.session.getActiveModelProfile()).toBeUndefined();
-		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
-		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({
-			executor: [unavailableAlias, fallbackSelector],
-		});
+		expect(f.session.getActiveModelProfile()).toBe(profileName);
+		expect(f.session.getConfiguredModelChainState("default")?.entries[0]).toBe(`${initialSelector}:off`);
+		expect(f.session.getAgentModelOverrides().executor).toEqual([unavailableAlias, fallbackSelector]);
+		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: initialSelector });
+		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: initialSelector });
 	});
 
 	it("preserves unrelated runtime role overrides on role-only materialization", async () => {
@@ -570,13 +585,14 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 			}),
 		).toBe(true);
 
-		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: selectedSelector });
-		expect(f.settings.getOverride("task.agentModelOverrides")?.critic).toBe(selectedSelector);
-		expect(f.settings.getOverride("task.agentModelOverrides")?.executor).toBeUndefined();
-		expect(f.settings.get("task.agentModelOverrides")).toEqual({
+		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: initialSelector });
+		expect(f.session.getAgentModelOverrides().critic).toBe(selectedSelector);
+		expect(f.session.getAgentModelOverrides().executor).toBe(selectedSelector);
+		expect(f.session.getAgentModelOverrides()).toEqual({
 			executor: selectedSelector,
 			critic: selectedSelector,
 		});
+		expect(f.session.getActiveModelProfile()).toBe(profileName);
 	});
 
 	it("does not materialize a project-sourced default profile into global config", async () => {
@@ -592,7 +608,7 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 		});
 		expect(f.session.getActiveModelProfile()).toBe(profileName);
 		expect(f.settings.getGlobal("modelProfile.default")).toBeUndefined();
-		expect(f.settings.get("task.agentModelOverrides").executor).toBe(fallbackSelector);
+		expect(f.session.getAgentModelOverrides().executor).toBe(fallbackSelector);
 		const initial = f.registry.find(provider, "initial");
 		if (!initial) throw new Error(`Missing fixture model: ${initialSelector}`);
 
@@ -732,7 +748,7 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 	it("preserves a durable role edit made while a session preset is active before default selection", async () => {
 		const f = await fixture();
 		await activatePreset(f);
-		expect(f.settings.getOverride("task.agentModelOverrides")?.executor).toBe(fallbackSelector);
+		expect(f.session.getAgentModelOverrides().executor).toBe(fallbackSelector);
 		await f.settings.commitAtomicBatchWithCurrent(current => {
 			const task = current.task as Record<string, unknown> | undefined;
 			const overrides = {
@@ -742,7 +758,7 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 			return [{ path: "task.agentModelOverrides", op: "set", value: overrides }];
 		});
 		expect(f.settings.getGlobal("task.agentModelOverrides")?.executor).toBe(selectedSelector);
-		expect(f.settings.getOverride("task.agentModelOverrides")?.executor).toBe(fallbackSelector);
+		expect(f.session.getAgentModelOverrides().executor).toBe(fallbackSelector);
 		const initial = f.registry.find(provider, "initial");
 		if (!initial) throw new Error(`Missing fixture model: ${initialSelector}`);
 
@@ -752,16 +768,17 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 			thinkingLevel: ThinkingLevel.Off,
 		});
 
-		expect(f.session.getActiveModelProfile()).toBeUndefined();
-		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
+		expect(f.session.getActiveModelProfile()).toBe(profileName);
+		expect(f.session.getConfiguredModelChainState("default")?.entries[0]).toBe(`${initialSelector}:off`);
+		expect(f.session.getAgentModelOverrides().executor).toBe(fallbackSelector);
+		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: initialSelector });
 		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: selectedSelector });
-		expect(f.settings.get("task.agentModelOverrides").executor).toBe(selectedSelector);
 	});
 
 	it("preserves a legacy durable role edit adopted by hot reload before default selection", async () => {
 		const f = await fixture();
 		await activatePreset(f);
-		expect(f.settings.getOverride("task.agentModelOverrides")?.executor).toBe(fallbackSelector);
+		expect(f.session.getAgentModelOverrides().executor).toBe(fallbackSelector);
 		const configPath = path.join(f.agentDir, "config.yml");
 		const modelsPath = path.join(f.agentDir, "models.yml");
 		const config = Bun.YAML.parse(await Bun.file(configPath).text()) as {
@@ -784,7 +801,7 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 		});
 		expect(f.session.getActiveModelProfile()).toBe(profileName);
 		expect(f.settings.getGlobal("task.agentModelOverrides")?.executor).toBe(selectedSelector);
-		expect(f.settings.getOverride("task.agentModelOverrides")?.executor).toBe(fallbackSelector);
+		expect(f.session.getAgentModelOverrides().executor).toBe(fallbackSelector);
 		const initial = f.registry.find(provider, "initial");
 		if (!initial) throw new Error(`Missing fixture model: ${initialSelector}`);
 
@@ -794,8 +811,10 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 			thinkingLevel: ThinkingLevel.Off,
 		});
 
-		expect(f.session.getActiveModelProfile()).toBeUndefined();
-		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
+		expect(f.session.getActiveModelProfile()).toBe(profileName);
+		expect(f.session.getConfiguredModelChainState("default")?.entries[0]).toBe(`${initialSelector}:off`);
+		expect(f.session.getAgentModelOverrides().executor).toBe(fallbackSelector);
+		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: initialSelector });
 		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: selectedSelector });
 	});
 
@@ -818,8 +837,10 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 			thinkingLevel: ThinkingLevel.Off,
 		});
 
-		expect(f.session.getActiveModelProfile()).toBeUndefined();
-		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
+		expect(f.session.getActiveModelProfile()).toBe(profileName);
+		expect(f.session.getConfiguredModelChainState("default")?.entries[0]).toBe(`${initialSelector}:off`);
+		expect(f.session.getAgentModelOverrides().executor).toBe(fallbackSelector);
+		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: initialSelector });
 		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: initialSelector });
 	});
 
@@ -843,8 +864,10 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 			thinkingLevel: ThinkingLevel.Off,
 		});
 
-		expect(f.session.getActiveModelProfile()).toBeUndefined();
-		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
+		expect(f.session.getActiveModelProfile()).toBe(profileName);
+		expect(f.session.getConfiguredModelChainState("default")?.entries[0]).toBe(`${initialSelector}:off`);
+		expect(f.session.getAgentModelOverrides().executor).toBe(fallbackSelector);
+		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: initialSelector });
 		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: initialSelector });
 	});
 
@@ -877,8 +900,10 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 		releaseStage.resolve();
 		await selection;
 
-		expect(f.session.getActiveModelProfile()).toBeUndefined();
-		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
+		expect(f.session.getActiveModelProfile()).toBe(profileName);
+		expect(f.session.getConfiguredModelChainState("default")?.entries[0]).toBe(`${initialSelector}:off`);
+		expect(f.session.getAgentModelOverrides().executor).toBe(fallbackSelector);
+		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: initialSelector });
 		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: initialSelector });
 	});
 
@@ -906,9 +931,13 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 		releaseStage.resolve();
 		await selection;
 
-		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
+		expect(f.session.getActiveModelProfile()).toBe(profileName);
+		expect(f.session.getConfiguredModelChainState("default")?.entries[0]).toBe(`${initialSelector}:off`);
+		expect(f.session.getAgentModelOverrides().executor).toBe(fallbackSelector);
+		expect(f.session.getAgentModelOverrides().critic).toBe(selectedSelector);
+		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: initialSelector });
 		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({
-			executor: fallbackSelector,
+			executor: initialSelector,
 			critic: selectedSelector,
 		});
 	});
@@ -939,9 +968,12 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 		releaseStage.resolve();
 		await selection;
 
-		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
-		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: selectedSelector });
-		expect(f.settings.get("task.agentModelOverrides").executor).toBe(selectedSelector);
+		expect(f.session.getActiveModelProfile()).toBe(profileName);
+		expect(f.session.getConfiguredModelChainState("default")?.entries[0]).toBe(`${initialSelector}:off`);
+		expect(f.session.getAgentModelOverrides().executor).toBe(fallbackSelector);
+		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: initialSelector });
+		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: initialSelector });
+		expect(separateSettings.getGlobal("task.agentModelOverrides")).toEqual({ executor: selectedSelector });
 	});
 
 	it("preserves an equal-valued concurrent role selection during default selection", async () => {
@@ -971,10 +1003,11 @@ describe("#7824 profile assignment materialization in a root TUI session", () =>
 		releaseStage.resolve();
 		await selection;
 
-		expect(f.session.getActiveModelProfile()).toBeUndefined();
-		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
+		expect(f.session.getActiveModelProfile()).toBe(profileName);
+		expect(f.session.getConfiguredModelChainState("default")?.entries[0]).toBe(`${initialSelector}:off`);
+		expect(f.session.getAgentModelOverrides().executor).toBe(fallbackSelector);
+		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: initialSelector });
 		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: initialSelector });
-		expect(f.settings.get("task.agentModelOverrides").executor).toBe(initialSelector);
 	});
 });
 
@@ -988,7 +1021,7 @@ describe("#7824 model selection after a session-scoped preset in a root TUI sess
 		const f = await fixture({ streamFn: promptStream() });
 		await activatePreset(f);
 		expect(f.session.model).toMatchObject({ provider, id: "selected" });
-		expect(f.settings.get("task.agentModelOverrides").executor).toBe(fallbackSelector);
+		expect(f.session.getAgentModelOverrides().executor).toBe(fallbackSelector);
 		const fallback = f.registry.find(provider, "fallback");
 		if (!fallback) throw new Error(`Missing fixture model: ${fallbackSelector}`);
 
@@ -1001,9 +1034,9 @@ describe("#7824 model selection after a session-scoped preset in a root TUI sess
 		const expectSelectionKept = () => {
 			expect(f.session.model).toMatchObject({ provider, id: "fallback" });
 			expect(f.session.thinkingLevel).toBe(ThinkingLevel.Off);
-			expect(f.session.getActiveModelProfile()).toBeUndefined();
-			expect(f.settings.get("modelRoles").default).toBe(`${fallbackSelector}:off`);
-			expect(f.settings.get("task.agentModelOverrides").executor).toBe(fallbackSelector);
+			expect(f.session.getActiveModelProfile()).toBe(profileName);
+			expect(f.session.getConfiguredModelChainState("default")?.entries[0]).toBe(`${fallbackSelector}:off`);
+			expect(f.session.getAgentModelOverrides().executor).toBe(fallbackSelector);
 		};
 		expectSelectionKept();
 
@@ -1036,9 +1069,10 @@ describe("#7824 model selection after a session-scoped preset in a root TUI sess
 				assignments: new Map([["executor" as const, selectedSelector]]),
 			}),
 		).toBe(true);
-		expect(f.session.getActiveModelProfile()).toBeUndefined();
+		expect(f.session.getActiveModelProfile()).toBe(profileName);
 		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${selectedSelector}:high` });
-		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: selectedSelector });
+		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: initialSelector });
+		expect(f.session.getAgentModelOverrides().executor).toBe(selectedSelector);
 	});
 
 	it("keeps an explicit profile thinking selector when a role assignment follows a temporary thinking-level change", async () => {
@@ -1058,16 +1092,20 @@ describe("#7824 model selection after a session-scoped preset in a root TUI sess
 			}),
 		).toBe(true);
 		expect(f.settings.getGlobal("modelRoles")).toEqual({
-			default: `${selectedSelector}:off`,
+			default: initialSelector,
 		});
-		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: selectedSelector });
+		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: initialSelector });
+		expect(f.session.getAgentModelOverrides().executor).toBe(selectedSelector);
+		expect(f.session.getActiveModelProfile()).toBe(profileName);
+		expect(f.session.getSessionDefaultModelSelector()).toBe(selectedSelector);
+		expect(f.session.getConfiguredModelChainState("default")?.entries[0]).toBe(`${selectedSelector}:off`);
 	});
 
 	it("keeps the preset default model when overriding a non-default role across the next prompt and session reload", async () => {
 		const f = await fixture({ streamFn: promptStream() });
 		await activatePreset(f);
 		expect(f.session.model).toMatchObject({ provider, id: "selected" });
-		expect(f.settings.get("task.agentModelOverrides").executor).toBe(fallbackSelector);
+		expect(f.session.getAgentModelOverrides().executor).toBe(fallbackSelector);
 		const selected = f.registry.find(provider, "selected");
 		if (!selected) throw new Error(`Missing fixture model: ${selectedSelector}`);
 		const assignments = new Map([["executor" as const, selectedSelector]]);
@@ -1081,9 +1119,10 @@ describe("#7824 model selection after a session-scoped preset in a root TUI sess
 
 		const expectSelectionKept = () => {
 			expect(f.session.model).toMatchObject({ provider, id: "selected" });
-			expect(f.session.getActiveModelProfile()).toBeUndefined();
-			expect(f.settings.get("task.agentModelOverrides").executor).toBe(selectedSelector);
-			expect(f.settings.get("modelRoles").default).toBe(`${selectedSelector}:high`);
+			expect(f.session.getActiveModelProfile()).toBe(profileName);
+			expect(f.session.getAgentModelOverrides().executor).toBe(selectedSelector);
+			expect(f.session.getSessionDefaultModelSelector()).toBe(selectedSelector);
+			expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: initialSelector });
 		};
 		expectSelectionKept();
 
@@ -1242,10 +1281,12 @@ describe("#7824 configuration reload that changes the active profile in a root T
 			thinkingLevel: ThinkingLevel.Off,
 		});
 
-		expect(f.session.getActiveModelProfile()).toBeUndefined();
+		expect(f.session.getActiveModelProfile()).toBe(profileName);
 		expect(f.settings.getGlobal("modelProfile.default")).toBeUndefined();
-		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
-		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: fallbackSelector });
+		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: initialSelector });
+		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: initialSelector });
+		expect(f.session.getConfiguredModelChainState("default")?.entries[0]).toBe(`${initialSelector}:off`);
+		expect(f.session.getAgentModelOverrides().executor).toBe(fallbackSelector);
 	});
 });
 

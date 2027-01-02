@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
+import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 
@@ -74,8 +75,48 @@ function fakeGjcScript(options: {
 	].join("\n");
 }
 
+const DAEMON_RUNTIME = {
+	mode: "compiled",
+	execPath: "/usr/local/bin/gjc",
+	reloadPicksUpSourceEdits: false,
+} as const;
+
+function daemonStatus(kind: string, configured: boolean, health: string) {
+	return {
+		kind,
+		configured,
+		health,
+		runtime: { ...DAEMON_RUNTIME },
+	};
+}
+
+function daemonResult(kind: string, ok: boolean, configured: boolean, beforeHealth: string, afterHealth: string) {
+	return {
+		kind,
+		action: "stop",
+		ok,
+		before: daemonStatus(kind, configured, beforeHealth),
+		after: daemonStatus(kind, configured, afterHealth),
+	};
+}
+
+// v0.24.1 daemon stop --json success output is the raw DaemonOperationResult array.
+function daemonStopOutputResult(
+	kind: string,
+	ok: boolean,
+	configured: boolean,
+	beforeHealth: string,
+	afterHealth: string,
+) {
+	return {
+		...daemonResult(kind, ok, configured, beforeHealth, afterHealth),
+		message: ok ? `stopped ${kind} daemon` : `${kind} notifications are not configured`,
+		warnings: [],
+	};
+}
+
 // Legacy candidate without retire-only: it supports update-recovery and emits
-// the public daemon error envelope that the installer must parse per provider.
+// the v0.24.1 public daemon error envelope that the installer must parse per provider.
 function legacyCandidateScript(options: {
 	version: string;
 	logPrefix?: string;
@@ -84,11 +125,23 @@ function legacyCandidateScript(options: {
 	stopJson: string;
 	stopExit?: number;
 	recoveryFails?: boolean;
+	createStateOnStop?: string;
 }): string {
 	const logPrefix = options.logPrefix ?? "";
+	const createStateOnStop = options.createStateOnStop
+		? `  mkdir -p "$(dirname '${options.createStateOnStop.replace(/'/g, "'\\''")}')"\n  printf '%s\\n' '{"pid":1}' > '${options.createStateOnStop.replace(/'/g, "'\\''")}'`
+		: "";
 	const statusJson =
 		options.statusJson ??
-		'[{"kind":"telegram","configured":false,"health":"not_configured"},{"kind":"discord","configured":false,"health":"not_configured"},{"kind":"slack","configured":false,"health":"not_configured"}]';
+		JSON.stringify(
+			[
+				daemonStatus("telegram", false, "not_configured"),
+				daemonStatus("discord", false, "not_configured"),
+				daemonStatus("slack", false, "not_configured"),
+			],
+			null,
+			2,
+		);
 	const statusExit = options.statusExit ?? 0;
 	const stopExit = options.stopExit ?? 1;
 	const recovery = options.recoveryFails ? "exit 1" : "exit 0";
@@ -106,6 +159,7 @@ function legacyCandidateScript(options: {
 		`  exit ${statusExit}`,
 		"fi",
 		`if [ "$1" = "daemon" ] && [ "$2" = "stop" ]; then`,
+		...(createStateOnStop ? [createStateOnStop] : []),
 		"  cat <<'JSON'",
 		options.stopJson,
 		"JSON",
@@ -116,18 +170,118 @@ function legacyCandidateScript(options: {
 	].join("\n");
 }
 
-function daemonMixedErrorEnvelope(partialResults: Array<Record<string, unknown>>): string {
+function stoppedTelegramState(overrides: Record<string, unknown> = {}) {
+	return {
+		pid: 4242,
+		incarnation: "linux:123456",
+		ownerId: "owner-a",
+		acquisitionId: "owner-a",
+		ownershipPhase: "ready",
+		tokenFingerprint: "fingerprint",
+		chatId: "42",
+		startedAt: 1_000,
+		heartbeatAt: 1_500,
+		stoppedAt: 2_000,
+		stopCause: "stop",
+		version: 1,
+		generation: 248,
+		servingEpoch: 88,
+		...overrides,
+	};
+}
+
+function stoppedChatState(kind: "discord" | "slack", overrides: Record<string, unknown> = {}) {
+	return {
+		version: 1,
+		kind,
+		pid: 4242,
+		ownerId: "owner-a",
+		identity: "old-identity",
+		incarnation: "linux:123456",
+		startedAt: 1_000,
+		heartbeatAt: 1_500,
+		transportHealthy: false,
+		generation: kind === "discord" ? 97 : 104,
+		stoppedAt: 2_000,
+		...overrides,
+	};
+}
+
+function unconfiguredStopJson(): string {
+	return daemonMixedErrorEnvelope([
+		daemonResult("telegram", false, false, "not_configured", "not_configured"),
+		daemonResult("discord", false, false, "not_configured", "not_configured"),
+		daemonResult("slack", false, false, "not_configured", "not_configured"),
+	]);
+}
+
+function writeLegacyStopInstallFixture(stopJson = unconfiguredStopJson()): void {
+	const payload = legacyCandidateScript({ version: VERSION, logPrefix: "new:", stopJson });
+	writeCurlShim(sandbox.shimDir, {
+		assets: {
+			[hostBinaryName()]: payload,
+			"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+		},
+	});
+}
+
+function daemonMixedErrorEnvelope(
+	partialResults: Array<Record<string, unknown>>,
+	errorCode = "daemon_mixed",
+): string {
+	const targets = partialResults.map(result => ({
+		kind: result.kind,
+		outcome: result.ok === true ? "applied" : "unknown",
+	}));
+	const outcomeCertainty = targets.every(target => target.outcome === "applied")
+		? "applied"
+		: targets.every(target => target.outcome === "not-applied")
+			? "not-applied"
+			: "unknown";
+	const nextSteps: Array<{
+		description: string;
+		disruption: string;
+		requiresConfirmation: boolean;
+		executable?: string;
+		argv?: string[];
+	}> = (["telegram", "discord", "slack"] as const).flatMap(kind => {
+		const matches = targets.filter(target => target.kind === kind);
+		if (matches.length === 0) return [];
+		const outcome = matches.every(target => target.outcome === "applied")
+			? "applied"
+			: matches.every(target => target.outcome === "not-applied")
+				? "not-applied"
+				: "unknown";
+		return [
+			{
+				description: `${kind}: outcome ${outcome}. Inspect this target; do not replay a successful mutation.`,
+				disruption: "none",
+				requiresConfirmation: false,
+				executable: "gjc",
+				argv: ["daemon", "status", kind],
+			},
+		];
+	});
+	if (outcomeCertainty === "unknown") {
+		nextSteps.push({
+			description: "The operation outcome is unknown. Reconcile available evidence and do not blindly retry.",
+			disruption: "none",
+			requiresConfirmation: false,
+		});
+	}
 	return JSON.stringify({
 		schema: "gjc.command-error",
 		version: 1,
 		ok: false,
 		command: ["daemon", "stop"],
 		error: {
-			kind: "daemon_mixed",
-			proof: "unknown",
-			code: "daemon_mixed",
+			code: errorCode,
+			category: "operation",
 			message: "Some daemon targets failed. Do not repeat mutations that already succeeded.",
-			steps: [],
+			retryability: "unknown",
+			outcomeCertainty,
+			references: [],
+			nextSteps,
 			partialResults,
 		},
 		omittedOptional: [],
@@ -135,16 +289,6 @@ function daemonMixedErrorEnvelope(partialResults: Array<Record<string, unknown>>
 		evidence: { status: "inline" },
 		continuation: null,
 	});
-}
-
-function daemonResult(kind: string, ok: boolean, configured: boolean, beforeHealth: string, afterHealth: string) {
-	return {
-		kind,
-		action: "stop",
-		ok,
-		before: { kind, configured, health: beforeHealth },
-		after: { kind, configured, health: afterHealth },
-	};
 }
 
 interface Sandbox {
@@ -415,6 +559,10 @@ async function runInstaller(
 			HOME: sandbox.root,
 			GITHUB_TOKEN: "",
 			GH_TOKEN: "",
+			GJC_CONFIG_DIR: "",
+			PI_CONFIG_DIR: "",
+			GJC_CODING_AGENT_DIR: "",
+			PI_CODING_AGENT_DIR: "",
 			...env,
 		},
 		stdout: "pipe",
@@ -442,6 +590,10 @@ async function runPipedInstaller(
 			HOME: sandbox.root,
 			GITHUB_TOKEN: "",
 			GH_TOKEN: "",
+			GJC_CONFIG_DIR: "",
+			PI_CONFIG_DIR: "",
+			GJC_CODING_AGENT_DIR: "",
+			PI_CODING_AGENT_DIR: "",
 			...env,
 		},
 		stdout: "pipe",
@@ -1196,12 +1348,715 @@ exec "${realMv}" "$@"
 		expect(calls).not.toContain("old:update update-recovery");
 	});
 
+	test("legacy candidate upgrade fails closed when the existing destination runtime may be mid-startup", async () => {
+		const existingPath = path.join(sandbox.installDir, "gjc");
+		const existing = fakeGjcScript({
+			version: "0.24.1",
+			supportsRetireOnly: false,
+			logPrefix: "old:",
+		});
+		await Bun.write(existingPath, existing);
+		await fsp.chmod(existingPath, 0o755);
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const payload = legacyCandidateScript({ version: VERSION, logPrefix: "new:", stopJson: unconfiguredStopJson() });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
+		expect(result.exitCode).not.toBe(0);
+		expect((await Bun.file(existingPath).text())).toBe(existing);
+		expect(result.stderr + result.stdout).toContain("an older installed gjc runtime may be starting");
+		expect(result.stderr + result.stdout).toContain("Install the latest gjc release, which supports --retire-only.");
+		const calls = (await Bun.file(invocationLog).text()).trim().split("\n");
+		expect(calls).not.toContain("new:daemon stop --all --force --json");
+	});
+
+	test("legacy candidate upgrade fails closed when an installed runtime is resolvable outside the destination", async () => {
+		const installedPath = path.join(sandbox.root, ".bun", "bin", "gjc");
+		await Bun.write(installedPath, fakeGjcScript({ version: "0.24.1", supportsRetireOnly: false }));
+		await fsp.chmod(installedPath, 0o755);
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const payload = legacyCandidateScript({ version: VERSION, logPrefix: "new:", stopJson: unconfiguredStopJson() });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
+		expect(result.exitCode).not.toBe(0);
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
+		expect(result.stderr + result.stdout).toContain("an older installed gjc runtime may be starting");
+		expect(result.stderr + result.stdout).toContain("Install the latest gjc release, which supports --retire-only.");
+		const calls = (await Bun.file(invocationLog).text()).trim().split("\n");
+		expect(calls).not.toContain("new:daemon stop --all --force --json");
+	});
+
+	test("fresh install accepts the real v0.24.1 daemon_mixed envelope when all providers are unconfigured", async () => {
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const stopJson = daemonMixedErrorEnvelope([
+			daemonResult("telegram", false, false, "not_configured", "not_configured"),
+			daemonResult("discord", false, false, "not_configured", "not_configured"),
+			daemonResult("slack", false, false, "not_configured", "not_configured"),
+		]);
+		const payload = legacyCandidateScript({ version: VERSION, logPrefix: "new:", stopJson });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
+		expect(result.exitCode).toBe(0);
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(true);
+		const calls = (await Bun.file(invocationLog).text()).trim().split("\n");
+		expect(calls).toContain("new:daemon stop --all --force --json");
+		expect(calls).toContain("new:update update-recovery");
+	});
+
+	test("fresh install refuses an ambiguous live daemon owner reported as unconfigured", async () => {
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const statePath = path.join(sandbox.root, ".gjc", "agent", "sdk", "daemons", "discord", "state.json");
+		await Bun.write(
+			statePath,
+			JSON.stringify({
+				version: 1,
+				kind: "discord",
+				pid: process.pid,
+				ownerId: "old-owner",
+				identity: "old-identity",
+				incarnation: "unavailable",
+				startedAt: 1,
+				heartbeatAt: 1,
+				transportHealthy: false,
+			}),
+		);
+		const stopJson = daemonMixedErrorEnvelope([
+			daemonResult("telegram", false, false, "not_configured", "not_configured"),
+			daemonResult("discord", false, false, "not_configured", "not_configured"),
+			daemonResult("slack", false, false, "not_configured", "not_configured"),
+		]);
+		const payload = legacyCandidateScript({ version: VERSION, logPrefix: "new:", stopJson });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("pre-update daemon retirement failed");
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
+		const calls = (await Bun.file(invocationLog).text()).trim().split("\n");
+		expect(calls).toContain("new:daemon status --all --json");
+		expect(calls).not.toContain("new:daemon stop --all --force --json");
+	});
+
+	test("legacy pre-publish stop refuses malformed and unreadable daemon owner state", async () => {
+		const stopJson = daemonMixedErrorEnvelope([
+			daemonResult("telegram", false, false, "not_configured", "not_configured"),
+			daemonResult("discord", false, false, "not_configured", "not_configured"),
+			daemonResult("slack", false, false, "not_configured", "not_configured"),
+		]);
+		const payload = legacyCandidateScript({ version: VERSION, logPrefix: "new:", stopJson });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const malformedPath = path.join(
+			sandbox.root,
+			".gjc",
+			"agent",
+			"notifications",
+			"telegram-daemon.state.json",
+		);
+		await Bun.write(malformedPath, "{not-json");
+		const malformed = await runInstaller(["--binary"]);
+		expect(malformed.exitCode).not.toBe(0);
+		expect(malformed.stderr + malformed.stdout).toContain("pre-update daemon retirement failed");
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
+
+		const unreadablePath = path.join(sandbox.root, ".gjc", "agent", "sdk", "daemons", "slack", "state.json");
+		await Bun.write(unreadablePath, "{}");
+		await fsp.chmod(unreadablePath, 0o000);
+		try {
+			const unreadable = await runInstaller(["--binary"]);
+			expect(unreadable.exitCode).not.toBe(0);
+			expect(unreadable.stderr + unreadable.stdout).toContain("pre-update daemon retirement failed");
+			expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
+		} finally {
+			await fsp.chmod(unreadablePath, 0o600);
+		}
+	}, 30_000);
+
+	test.skipIf(process.getuid?.() === 0)(
+		"legacy pre-publish stop needs only search permission on parents to prove owner state absent",
+		async () => {
+			const parent = path.join(sandbox.root, "search-only");
+			const agentDir = path.join(parent, "agent");
+			await fsp.mkdir(agentDir, { recursive: true });
+			const stopJson = daemonMixedErrorEnvelope([
+				daemonResult("telegram", false, false, "not_configured", "not_configured"),
+				daemonResult("discord", false, false, "not_configured", "not_configured"),
+				daemonResult("slack", false, false, "not_configured", "not_configured"),
+			]);
+			const payload = legacyCandidateScript({ version: VERSION, logPrefix: "new:", stopJson });
+			writeCurlShim(sandbox.shimDir, {
+				assets: {
+					[hostBinaryName()]: payload,
+					"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+				},
+			});
+
+			await fsp.chmod(parent, 0o311);
+			try {
+				const result = await runInstaller(["--binary"], { GJC_CODING_AGENT_DIR: agentDir });
+				expect(result.exitCode).toBe(0);
+				expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(true);
+			} finally {
+				await fsp.chmod(parent, 0o700);
+			}
+		},
+	);
+
+	test("legacy pre-publish stop refuses a Telegram owner marker left without canonical state files", async () => {
+		const markerPath = path.join(
+			sandbox.root,
+			".gjc",
+			"agent",
+			"notifications",
+			"telegram-daemon-owners",
+			"old-owner.json",
+		);
+		await Bun.write(markerPath, "{}");
+		const stopJson = daemonMixedErrorEnvelope([
+			daemonResult("telegram", false, false, "not_configured", "not_configured"),
+			daemonResult("discord", false, false, "not_configured", "not_configured"),
+			daemonResult("slack", false, false, "not_configured", "not_configured"),
+		]);
+		const payload = legacyCandidateScript({ version: VERSION, logPrefix: "new:", stopJson });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"]);
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("pre-update daemon retirement failed");
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
+	});
+
+	test("legacy pre-publish stop resolves the CLI agent directory for a backslash-delimited config name", async () => {
+		writeLegacyStopInstallFixture();
+
+		const result = await runInstaller(["--binary"], { GJC_CONFIG_DIR: "foo\\..\\bar" });
+		expect(result.exitCode).toBe(0);
+		const intentPath = path.join(
+			sandbox.root,
+			".gjc",
+			"agent",
+			"notifications",
+			"notification-recovery-intent.json",
+		);
+		expect(fs.existsSync(intentPath)).toBe(true);
+		expect(
+			fs.existsSync(
+				path.join(
+					sandbox.root,
+					"foo\\..\\bar",
+					"agent",
+					"notifications",
+					"notification-recovery-intent.json",
+				),
+			),
+		).toBe(false);
+	});
+
+	test("legacy pre-publish stop refuses daemon owner state under the CLI-selected directory for a backslash-delimited config name", async () => {
+		writeLegacyStopInstallFixture();
+		const statePath = path.join(
+			sandbox.root,
+			".gjc",
+			"agent",
+			"notifications",
+			"telegram-daemon.state.json",
+		);
+		await Bun.write(statePath, JSON.stringify(stoppedTelegramState({ stoppedAt: undefined })));
+
+		const result = await runInstaller(["--binary"], { GJC_CONFIG_DIR: "foo\\..\\bar" });
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("pre-update daemon retirement failed");
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
+	});
+
+	test("legacy pre-publish stop falls back past a backslash-delimited GJC config name to PI_CONFIG_DIR", async () => {
+		writeLegacyStopInstallFixture();
+		const statePath = path.join(
+			sandbox.root,
+			"custom",
+			"agent",
+			"notifications",
+			"telegram-daemon.state.json",
+		);
+		await Bun.write(statePath, JSON.stringify(stoppedTelegramState({ stoppedAt: undefined })));
+
+		const result = await runInstaller(["--binary"], {
+			GJC_CONFIG_DIR: "foo\\..\\bar",
+			PI_CONFIG_DIR: "custom",
+		});
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("pre-update daemon retirement failed");
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
+	});
+
+	test.each(["/../cfg", "//../cfg", "/foo/../../cfg"])("legacy pre-publish stop refuses rooted parent name %p that older versions resolved outside HOME", async configDir => {
+		writeLegacyStopInstallFixture();
+		const nestedHome = path.join(sandbox.root, "home", "user");
+		await fsp.mkdir(nestedHome, { recursive: true });
+
+		const result = await runInstaller(["--binary"], {
+			HOME: nestedHome,
+			GJC_CONFIG_DIR: configDir,
+		});
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain(
+			`Set GJC_CODING_AGENT_DIR to ${path.join(sandbox.root, "home", "cfg", "agent")} `,
+		);
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
+		expect(fs.existsSync(path.join(sandbox.root, "home", "cfg"))).toBe(false);
+
+		const retried = await runInstaller(["--binary"], {
+			HOME: nestedHome,
+			GJC_CONFIG_DIR: configDir,
+			GJC_CODING_AGENT_DIR: path.join(sandbox.root, "home", "cfg", "agent"),
+		});
+		expect(retried.exitCode).toBe(0);
+	}, 30_000);
+
+	test.each([
+		["custom", "custom"],
+		["", ".gjc"],
+	])("legacy pre-publish stop skips a rooted name no version accepted (PI_CONFIG_DIR=%p)", async (piConfigDir, expected) => {
+		writeLegacyStopInstallFixture();
+		const result = await runInstaller(["--binary"], {
+			GJC_CONFIG_DIR: "/safe\\..\\cfg",
+			PI_CONFIG_DIR: piConfigDir,
+		});
+		expect(result.stderr + result.stdout).not.toContain("points outside the home directory");
+		expect(result.exitCode).toBe(0);
+		expect(
+			await Bun.file(
+				path.join(sandbox.root, expected, "agent", "notifications", "notification-recovery-intent.json"),
+			).exists(),
+		).toBe(true);
+	}, 30_000);
+
+	test("source install refuses an escaping config root before the installed runtime retires daemons", async () => {
+		const home = path.join(sandbox.root, "home", "user");
+		const installedPath = path.join(home, ".bun", "bin", "gjc");
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const bunLog = path.join(sandbox.root, "bun-commands.log");
+		await Bun.write(installedPath, fakeGjcScript({ version: "0.24.3" }));
+		await fsp.chmod(installedPath, 0o755);
+		const bunPath = path.join(sandbox.shimDir, "bun");
+		await Bun.write(
+			bunPath,
+			`#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.4.2"; exit 0; fi
+if [ "$1" = "pm" ]; then echo "$HOME/.bun/bin"; exit 0; fi
+if [ "$1" = "install" ]; then echo "$*" >> "$GJC_BUN_LOG"; exit 0; fi
+exit 98
+`,
+		);
+		await fsp.chmod(bunPath, 0o755);
+		const env = {
+			HOME: home,
+			GJC_CONFIG_DIR: "/../cfg",
+			GJC_FAKE_GJC_LOG: invocationLog,
+			GJC_BUN_LOG: bunLog,
+		};
+		const oldAgentDir = path.join(sandbox.root, "home", "cfg", "agent");
+
+		const refused = await runInstaller(["--source"], env);
+		expect(refused.exitCode).not.toBe(0);
+		expect(refused.stderr).toContain(`Set GJC_CODING_AGENT_DIR to ${oldAgentDir} `);
+		expect(await Bun.file(bunLog).exists()).toBe(false);
+		const calls = (await Bun.file(invocationLog).exists()) ? await Bun.file(invocationLog).text() : "";
+		expect(calls).not.toContain("--retire-only");
+
+		const retried = await runInstaller(["--source"], { ...env, GJC_CODING_AGENT_DIR: oldAgentDir });
+		expect(retried.exitCode).toBe(0);
+		expect(await Bun.file(invocationLog).text()).toContain("update update-recovery --retire-only");
+		expect(await Bun.file(bunLog).text()).toContain("install -g");
+	}, 30_000);
+
+	test("legacy pre-publish stop accepts a cleanly stopped Telegram tombstone", async () => {
+		writeLegacyStopInstallFixture();
+		const statePath = path.join(
+			sandbox.root,
+			".gjc",
+			"agent",
+			"notifications",
+			"telegram-daemon.state.json",
+		);
+		await Bun.write(statePath, `${JSON.stringify(stoppedTelegramState(), null, 2)}\n`);
+
+		const result = await runInstaller(["--binary"]);
+		expect(result.exitCode).toBe(0);
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(true);
+	});
+
+	test("legacy pre-publish stop tolerates an empty Telegram owner-registry directory", async () => {
+		writeLegacyStopInstallFixture();
+		const notificationsDir = path.join(sandbox.root, ".gjc", "agent", "notifications");
+		await fsp.mkdir(path.join(notificationsDir, "telegram-daemon-owners"), { recursive: true });
+		await Bun.write(
+			path.join(notificationsDir, "telegram-daemon.state.json"),
+			`${JSON.stringify(stoppedTelegramState(), null, 2)}\n`,
+		);
+
+		const result = await runInstaller(["--binary"]);
+		expect(result.exitCode).toBe(0);
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(true);
+	});
+
+	test("legacy pre-publish stop accepts an empty Telegram owner-registry directory without state", async () => {
+		writeLegacyStopInstallFixture();
+		const ownersDir = path.join(sandbox.root, ".gjc", "agent", "notifications", "telegram-daemon-owners");
+		await fsp.mkdir(ownersDir, { recursive: true });
+
+		const result = await runInstaller(["--binary"]);
+		expect(result.exitCode).toBe(0);
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(true);
+	});
+
+	test("legacy pre-publish stop accepts cleanly stopped Discord and Slack tombstones", async () => {
+		writeLegacyStopInstallFixture();
+		const discordState = path.join(sandbox.root, ".gjc", "agent", "sdk", "daemons", "discord", "state.json");
+		await Bun.write(discordState, `${JSON.stringify(stoppedChatState("discord"))}\n`);
+
+		const discord = await runInstaller(["--binary"]);
+		expect(discord.exitCode).toBe(0);
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(true);
+		await fsp.rm(path.join(sandbox.installDir, "gjc"));
+		await fsp.rm(discordState);
+
+		const slackState = path.join(sandbox.root, ".gjc", "agent", "sdk", "daemons", "slack", "state.json");
+		await Bun.write(slackState, `${JSON.stringify(stoppedChatState("slack"))}\n`);
+
+		const slack = await runInstaller(["--binary"]);
+		expect(slack.exitCode).toBe(0);
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(true);
+	}, 30_000);
+
+	test("legacy pre-publish stop refuses Telegram tombstones with remaining ownership artifacts", async () => {
+		writeLegacyStopInstallFixture();
+		const notificationsDir = path.join(sandbox.root, ".gjc", "agent", "notifications");
+		await fsp.mkdir(notificationsDir, { recursive: true });
+		const statePath = path.join(notificationsDir, "telegram-daemon.state.json");
+		await Bun.write(statePath, `${JSON.stringify(stoppedTelegramState(), null, 2)}\n`);
+
+		const artifacts = [
+			path.join(notificationsDir, "telegram-daemon.lock"),
+			path.join(notificationsDir, "telegram-daemon.ownership"),
+			path.join(notificationsDir, "telegram-daemon-owners", "old-owner.json"),
+		];
+		for (const artifact of artifacts) {
+			await Bun.write(artifact, "{}\n");
+			try {
+				const result = await runInstaller(["--binary"]);
+				expect(result.exitCode).not.toBe(0);
+				expect(result.stderr + result.stdout).toContain("pre-update daemon retirement failed");
+				expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
+			} finally {
+				await fsp.rm(artifact, { force: true });
+			}
+		}
+		await fsp.rm(path.join(notificationsDir, "telegram-daemon-owners"), { recursive: true, force: true });
+
+		await fsp.mkdir(path.join(notificationsDir, "telegram-daemon-owners"), { recursive: true });
+		await Bun.write(path.join(notificationsDir, "telegram-daemon-owners", ".hidden"), "x");
+		const hidden = await runInstaller(["--binary"]);
+		expect(hidden.exitCode).not.toBe(0);
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
+	}, 30_000);
+
+	test("legacy pre-publish stop refuses Discord and Slack tombstones with owner locks", async () => {
+		writeLegacyStopInstallFixture();
+		for (const kind of ["discord", "slack"] as const) {
+			const dir = path.join(sandbox.root, ".gjc", "agent", "sdk", "daemons", kind);
+			await fsp.mkdir(dir, { recursive: true });
+			await Bun.write(path.join(dir, "state.json"), `${JSON.stringify(stoppedChatState(kind))}\n`);
+			await Bun.write(path.join(dir, "owner.lock"), "{}\n");
+			const result = await runInstaller(["--binary"]);
+			expect(result.exitCode).not.toBe(0);
+			expect(result.stderr + result.stdout).toContain("pre-update daemon retirement failed");
+			expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
+			await fsp.rm(dir, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("legacy pre-publish stop refuses malformed or partial stopped tombstones", async () => {
+		writeLegacyStopInstallFixture();
+		const statePath = path.join(
+			sandbox.root,
+			".gjc",
+			"agent",
+			"notifications",
+			"telegram-daemon.state.json",
+		);
+		await fsp.mkdir(path.dirname(statePath), { recursive: true });
+		const validJson = JSON.stringify(stoppedTelegramState(), null, 2);
+		const variants: Array<[string, string]> = [
+			["null stoppedAt", JSON.stringify(stoppedTelegramState({ stoppedAt: null }))],
+			["string stoppedAt", JSON.stringify(stoppedTelegramState({ stoppedAt: "2000" }))],
+			["boolean stoppedAt", JSON.stringify(stoppedTelegramState({ stoppedAt: true }))],
+			["object stoppedAt", JSON.stringify(stoppedTelegramState({ stoppedAt: { value: 2000 } }))],
+			["array stoppedAt", JSON.stringify(stoppedTelegramState({ stoppedAt: [2000] }))],
+			["negative stoppedAt", JSON.stringify(stoppedTelegramState({ stoppedAt: -1 }))],
+			["fractional stoppedAt", JSON.stringify(stoppedTelegramState({ stoppedAt: 1.5 }))],
+			[
+				"nested stoppedAt only",
+				JSON.stringify({
+					version: 1,
+					pid: 4242,
+					ownerId: "owner-a",
+					nested: { stoppedAt: 2000 },
+				}),
+			],
+			["missing ownerId", JSON.stringify(stoppedTelegramState({ ownerId: undefined }))],
+			["live state", JSON.stringify(stoppedTelegramState({ stoppedAt: undefined }))],
+			["truncated JSON", validJson.slice(0, -8)],
+			["trailing data", `${validJson} trailing`],
+			["top-level array", JSON.stringify([stoppedTelegramState()])],
+			[
+				"duplicate stoppedAt",
+				'{"version":1,"pid":4242,"ownerId":"owner-a","tokenFingerprint":"f","chatId":"42","startedAt":1,"heartbeatAt":1,"stoppedAt":2000,"stoppedAt":3000}',
+			],
+		];
+		for (const [label, content] of variants) {
+			await Bun.write(statePath, content);
+			const result = await runInstaller(["--binary"]);
+			expect(result.exitCode, label).not.toBe(0);
+			expect(result.stderr + result.stdout, label).toContain("pre-update daemon retirement failed");
+			expect(fs.existsSync(path.join(sandbox.installDir, "gjc")), label).toBe(false);
+		}
+	}, 30_000);
+
+	test("legacy pre-publish stop refuses a symlinked or unreadable Telegram tombstone", async () => {
+		writeLegacyStopInstallFixture();
+		const notificationsDir = path.join(sandbox.root, ".gjc", "agent", "notifications");
+		await fsp.mkdir(notificationsDir, { recursive: true });
+		const targetPath = path.join(sandbox.root, "stopped-target.json");
+		await Bun.write(targetPath, `${JSON.stringify(stoppedTelegramState(), null, 2)}\n`);
+		const statePath = path.join(notificationsDir, "telegram-daemon.state.json");
+		await fsp.symlink(targetPath, statePath);
+		const symlinked = await runInstaller(["--binary"]);
+		expect(symlinked.exitCode).not.toBe(0);
+		expect(symlinked.stderr + symlinked.stdout).toContain("pre-update daemon retirement failed");
+		await fsp.rm(statePath, { force: true });
+
+		if (process.getuid?.() !== 0) {
+			await Bun.write(statePath, `${JSON.stringify(stoppedTelegramState(), null, 2)}\n`);
+			await fsp.chmod(statePath, 0o000);
+			try {
+				const unreadable = await runInstaller(["--binary"]);
+				expect(unreadable.exitCode).not.toBe(0);
+				expect(unreadable.stderr + unreadable.stdout).toContain("pre-update daemon retirement failed");
+			} finally {
+				await fsp.chmod(statePath, 0o600);
+			}
+		}
+
+		const ownersTarget = path.join(sandbox.root, "empty-owners-target");
+		await fsp.mkdir(ownersTarget, { recursive: true });
+		await fsp.symlink(ownersTarget, path.join(notificationsDir, "telegram-daemon-owners"));
+		const linkedOwners = await runInstaller(["--binary"]);
+		expect(linkedOwners.exitCode).not.toBe(0);
+	}, 30_000);
+
+	test("legacy pre-publish stop honors a custom agent dir when refusing daemon owner state", async () => {
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const agentDir = path.join(sandbox.root, "custom-agent");
+		const statePath = path.join(agentDir, "sdk", "daemons", "discord", "state.json");
+		await Bun.write(statePath, "{}");
+		const stopJson = daemonMixedErrorEnvelope([
+			daemonResult("telegram", false, false, "not_configured", "not_configured"),
+			daemonResult("discord", false, false, "not_configured", "not_configured"),
+			daemonResult("slack", false, false, "not_configured", "not_configured"),
+		]);
+		const payload = legacyCandidateScript({ version: VERSION, logPrefix: "new:", stopJson });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"], {
+			GJC_FAKE_GJC_LOG: invocationLog,
+			GJC_CODING_AGENT_DIR: agentDir,
+		});
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("pre-update daemon retirement failed");
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
+		expect(fs.existsSync(path.join(sandbox.root, ".gjc", "agent"))).toBe(false);
+	});
+
+	test("legacy pre-publish stop refuses an unconfigured failure when owner state appears during stop", async () => {
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const statePath = path.join(sandbox.root, ".gjc", "agent", "sdk", "daemons", "discord", "state.json");
+		const stopJson = daemonMixedErrorEnvelope([
+			daemonResult("telegram", false, false, "not_configured", "not_configured"),
+			daemonResult("discord", false, false, "not_configured", "not_configured"),
+			daemonResult("slack", false, false, "not_configured", "not_configured"),
+		]);
+		const payload = legacyCandidateScript({
+			version: VERSION,
+			logPrefix: "new:",
+			stopJson,
+			createStateOnStop: statePath,
+		});
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("pre-update daemon retirement failed");
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
+		const calls = (await Bun.file(invocationLog).text()).trim().split("\n");
+		expect(calls).toContain("new:daemon stop --all --force --json");
+	});
+
+	test("legacy pre-publish zero-exit success accepts a stopped provider that keeps its state file", async () => {
+		const statePath = path.join(sandbox.root, ".gjc", "agent", "notifications", "telegram-daemon.state.json");
+		const stopped = JSON.stringify([
+			daemonStopOutputResult("telegram", true, true, "running", "stopped"),
+			daemonStopOutputResult("discord", true, false, "not_configured", "not_configured"),
+			daemonStopOutputResult("slack", true, false, "not_configured", "not_configured"),
+		]);
+		const payload = legacyCandidateScript({
+			version: VERSION,
+			logPrefix: "new:",
+			stopJson: stopped,
+			stopExit: 0,
+			createStateOnStop: statePath,
+		});
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"]);
+		expect(fs.existsSync(statePath)).toBe(true);
+		expect(result.exitCode).toBe(0);
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(true);
+	});
+
+	test("legacy pre-publish zero-exit success refuses unconfigured owner state", async () => {
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const statePath = path.join(sandbox.root, ".gjc", "agent", "sdk", "daemons", "slack", "state.json");
+		const stopped = JSON.stringify([
+			daemonStopOutputResult("telegram", true, true, "running", "stopped"),
+			daemonStopOutputResult("discord", true, false, "not_configured", "not_configured"),
+			daemonStopOutputResult("slack", true, false, "not_configured", "not_configured"),
+		]);
+		const payload = legacyCandidateScript({
+			version: VERSION,
+			logPrefix: "new:",
+			stopJson: stopped,
+			stopExit: 0,
+			createStateOnStop: statePath,
+		});
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("pre-update daemon retirement failed");
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
+		const calls = (await Bun.file(invocationLog).text()).trim().split("\n");
+		expect(calls).toContain("new:daemon stop --all --force --json");
+	});
+
+	test("legacy pre-publish stop refuses a missing provider in the daemon_mixed envelope", async () => {
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const stopJson = daemonMixedErrorEnvelope([
+			daemonResult("telegram", false, false, "not_configured", "not_configured"),
+			daemonResult("discord", false, false, "not_configured", "not_configured"),
+		]);
+		const payload = legacyCandidateScript({ version: VERSION, logPrefix: "new:", stopJson });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("pre-update daemon retirement failed");
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
+		const calls = (await Bun.file(invocationLog).text()).trim().split("\n");
+		expect(calls).toContain("new:daemon stop --all --force --json");
+		expect(calls).not.toContain("new:update update-recovery");
+	});
+
+	test("legacy pre-publish stop refuses an unknown error code in the command-error envelope", async () => {
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const stopJson = daemonMixedErrorEnvelope(
+			[
+				daemonResult("telegram", false, false, "not_configured", "not_configured"),
+				daemonResult("discord", false, false, "not_configured", "not_configured"),
+				daemonResult("slack", false, false, "not_configured", "not_configured"),
+			],
+			"operation_failed",
+		);
+		const payload = legacyCandidateScript({ version: VERSION, logPrefix: "new:", stopJson });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("pre-update daemon retirement failed");
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
+		const calls = (await Bun.file(invocationLog).text()).trim().split("\n");
+		expect(calls).toContain("new:daemon stop --all --force --json");
+		expect(calls).not.toContain("new:update update-recovery");
+	});
+
 	test("legacy pre-publish zero-exit success must prove stopped final health before publication", async () => {
 		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
 		const stopped = JSON.stringify([
-			daemonResult("telegram", true, true, "running", "stopped"),
-			daemonResult("discord", true, false, "not_configured", "not_configured"),
-			daemonResult("slack", true, false, "not_configured", "not_configured"),
+			daemonStopOutputResult("telegram", true, true, "running", "stopped"),
+			daemonStopOutputResult("discord", true, false, "not_configured", "not_configured"),
+			daemonStopOutputResult("slack", true, false, "not_configured", "not_configured"),
 		]);
 		const payload = legacyCandidateScript({
 			version: VERSION,
@@ -1226,9 +2081,9 @@ exec "${realMv}" "$@"
 	test("legacy pre-publish zero-exit stop rejects a final running daemon state", async () => {
 		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
 		const stillLive = JSON.stringify([
-			daemonResult("telegram", true, true, "running", "running"),
-			daemonResult("discord", true, false, "not_configured", "not_configured"),
-			daemonResult("slack", true, false, "not_configured", "not_configured"),
+			daemonStopOutputResult("telegram", true, true, "running", "running"),
+			daemonStopOutputResult("discord", true, false, "not_configured", "not_configured"),
+			daemonStopOutputResult("slack", true, false, "not_configured", "not_configured"),
 		]);
 		const payload = legacyCandidateScript({
 			version: VERSION,
@@ -1307,9 +2162,9 @@ exec "${realMv}" "$@"
 		fs.writeFileSync(oldRuntime, fakeGjcScript({ version: "0.8.1", logPrefix: "old:" }));
 		fs.chmodSync(oldRuntime, 0o755);
 		const stopped = JSON.stringify([
-			daemonResult("telegram", true, true, "running", "stopped"),
-			daemonResult("discord", true, false, "not_configured", "not_configured"),
-			daemonResult("slack", true, false, "not_configured", "not_configured"),
+			daemonStopOutputResult("telegram", true, true, "running", "stopped"),
+			daemonStopOutputResult("discord", true, false, "not_configured", "not_configured"),
+			daemonStopOutputResult("slack", true, false, "not_configured", "not_configured"),
 		]);
 		const payload = legacyCandidateScript({
 			version: VERSION,
@@ -1412,11 +2267,15 @@ exec "${realMv}" "$@"
 			daemonResult("discord", false, false, "not_configured", "not_configured"),
 			daemonResult("slack", false, false, "not_configured", "not_configured"),
 		]);
-		const activeStatus = JSON.stringify([
-			{ kind: "telegram", configured: true, health: "running" },
-			{ kind: "discord", configured: false, health: "not_configured" },
-			{ kind: "slack", configured: false, health: "not_configured" },
-		]);
+		const activeStatus = JSON.stringify(
+			[
+				daemonStatus("telegram", true, "running"),
+				daemonStatus("discord", false, "not_configured"),
+				daemonStatus("slack", false, "not_configured"),
+			],
+			null,
+			2,
+		);
 		const payload = legacyCandidateScript({
 			version: VERSION,
 			logPrefix: "new:",
@@ -1433,6 +2292,7 @@ exec "${realMv}" "$@"
 		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
 		expect(result.exitCode).not.toBe(0);
 		expect(result.stderr + result.stdout).toContain("no installed gjc runtime supports update-recovery");
+		expect(result.stderr + result.stdout).toContain("Install the latest gjc release, which supports --retire-only.");
 		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
 		expect(calls).toContain("new:daemon status --all --json");
 		expect(calls).not.toContain("new:daemon stop --all --force --json");

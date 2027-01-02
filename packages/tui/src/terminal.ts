@@ -35,7 +35,7 @@ const TERMINAL_PROGRESS_CLEAR_SEQUENCE = "\x1b]9;4;0;\x07";
 
 /**
  * Capability-probe reply shapes that only this layer solicits (OSC 11 background
- * color, the Mode 2031 appearance DSR, and the Kitty keyboard-flags report).
+ * color, the Mode 2031 appearance DSR, the DSR status report, and the Kitty keyboard-flags report).
  * These are terminal-to-host replies and are NEVER legitimate user input, so a
  * reply that arrives outside its pending-query window is dropped defensively.
  *
@@ -49,6 +49,7 @@ export const PROBE_REPLY_PATTERNS: ReadonlyArray<{ name: string; issuedProbe: st
 		pattern: /^\x1b\]11;rgba?:[0-9a-fA-F]{1,4}\/[0-9a-fA-F]{1,4}\/[0-9a-fA-F]{1,4}(?:\x07|\x1b\\)$/,
 	},
 	{ name: "mode2031-dsr", issuedProbe: "\x1b[?2031h", pattern: /^\x1b\[\?997;[12]n$/ },
+	{ name: "dsr-status", issuedProbe: "\x1b[5n", pattern: /^\x1b\[\d+n$/ },
 	{ name: "kitty-flags", issuedProbe: "\x1b[?u", pattern: /^\x1b\[\?\d+u$/ },
 ];
 
@@ -138,6 +139,16 @@ export function emergencyTerminalRestore(): void {
 }
 /** Terminal-reported appearance (dark/light mode). */
 export type TerminalAppearance = "dark" | "light";
+export interface HostResizeState {
+	columns: number;
+	rows: number;
+	historySize: number;
+	cursorColumns: number;
+	cursorRows: number;
+	/** Physical history rows from the tail of tmux history, in screen order. */
+	historyLines: string[];
+}
+
 export interface Terminal {
 	// Start the terminal with input and resize handlers
 	start(onInput: (data: string) => void, onResize: () => void): void;
@@ -229,6 +240,12 @@ export interface Terminal {
 	// Enable or disable the periodic OSC 11 re-query. The startup query and Mode 2031
 	// notifications are unaffected. Implementations without a poll may ignore this.
 	setAppearancePolling?(enabled: boolean): void;
+	/**
+	 * Write a cursor position request after all pending output and wait for the
+	 * terminal's reply. Used to order an authoritative pane query after earlier
+	 * frame output without losing input responsiveness.
+	 */
+	drainOutput?(signal?: AbortSignal): Promise<boolean>;
 }
 
 interface TerminalSizeStream {
@@ -370,6 +387,16 @@ export class ProcessTerminal implements Terminal {
 	#modifyOtherKeysActive = false;
 	#modifyOtherKeysTimeout?: Timer;
 	#stdinBuffer?: StdinBuffer;
+	#pendingOutputDrain?: {
+		resolve: (ok: boolean) => void;
+		timer: Timer;
+		signal?: AbortSignal;
+		onAbort?: () => void;
+		buffer: string;
+	};
+	#lateOutputDrains = 0;
+	#lateOutputDrainBuffer = "";
+	#lateOutputDrainTimer?: Timer;
 	#stdinDataHandler?: (data: string | Buffer) => void;
 	#dead = false;
 	#writeLogPath = $pickenv("GJC_TUI_WRITE_LOG", "PI_TUI_WRITE_LOG") || "";
@@ -397,7 +424,7 @@ export class ProcessTerminal implements Terminal {
 	// stdin.
 	#osc11QueryWatchdog?: Timer;
 	#mode2031DebounceTimer?: Timer;
-	#progressTimer?: ReturnType<typeof setInterval>;
+	#progressTimer?: Timer;
 	#mouseEnabled = false;
 	#alternateScreenActive = false;
 	#started: boolean | undefined; // undefined before the first start; false after stop().
@@ -613,6 +640,53 @@ export class ProcessTerminal implements Terminal {
 	 * This is done here (after stdinBuffer parsing) rather than on raw stdin
 	 * to handle the case where the response arrives split across multiple events.
 	 */
+	#finishOutputDrain(ok: boolean): void {
+		const pending = this.#pendingOutputDrain;
+		if (!pending) return;
+		this.#pendingOutputDrain = undefined;
+		clearTimeout(pending.timer);
+		if (pending.signal && pending.onAbort) pending.signal.removeEventListener("abort", pending.onAbort);
+		if (!ok) {
+			// A timed-out or aborted drain may still receive its DSR status
+			// reply later. Swallow that late reply instead of feeding it to the editor.
+			this.#lateOutputDrains++;
+			if (this.#lateOutputDrainTimer) clearTimeout(this.#lateOutputDrainTimer);
+			this.#lateOutputDrainTimer = setTimeout(() => {
+				this.#lateOutputDrainTimer = undefined;
+				this.#lateOutputDrains = 0;
+				this.#lateOutputDrainBuffer = "";
+			}, 1000);
+			this.#lateOutputDrainTimer.unref?.();
+		}
+		pending.resolve(ok);
+	}
+
+	drainOutput(signal?: AbortSignal): Promise<boolean> {
+		if (!this.#started || this.#dead || this.#pendingOutputDrain) return Promise.resolve(false);
+		if (signal?.aborted) return Promise.resolve(false);
+		const { promise, resolve } = Promise.withResolvers<boolean>();
+		const pending = {
+			resolve,
+			timer: setTimeout(() => this.#finishOutputDrain(false), 150),
+			signal,
+			onAbort: () => this.#finishOutputDrain(false),
+			buffer: "",
+		};
+		this.#pendingOutputDrain = pending;
+		if (signal) signal.addEventListener("abort", pending.onAbort, { once: true });
+		this.#safeWrite("\x1b[5n");
+		return promise;
+	}
+
+	#consumeLateOutputDrain(): void {
+		this.#lateOutputDrainBuffer = "";
+		if (this.#lateOutputDrains > 0) this.#lateOutputDrains--;
+		if (this.#lateOutputDrains === 0 && this.#lateOutputDrainTimer) {
+			clearTimeout(this.#lateOutputDrainTimer);
+			this.#lateOutputDrainTimer = undefined;
+		}
+	}
+
 	#setupStdinBuffer(): void {
 		this.#stdinBuffer = new StdinBuffer({ timeout: 10 });
 
@@ -629,6 +703,12 @@ export class ProcessTerminal implements Terminal {
 		// DA1 (Primary Device Attributes) response: \x1b[?...c
 		const da1ResponsePattern = /^\x1b\[\?[\d;]*c$/;
 
+		// Terminal status report: \x1b[statusn (the reply to DSR CSI 5n).
+		// Unlike a cursor position report this shape cannot collide with a key.
+		const statusReportPattern = /^\x1b\[\d+n$/;
+		const statusPrefixPattern = /^\x1b\[[\d;]*$/u;
+		const statusBufferPattern = /^\x1b\[[\d;]*n?$/u;
+
 		// Private CSI partial: \x1b[?<digits/semicolons>... — incomplete probe response
 		// that the StdinBuffer flushed before the terminator arrived (split across
 		// stdin reads). Used to reassemble DA1, kitty, and Mode 2031 replies.
@@ -636,6 +716,40 @@ export class ProcessTerminal implements Terminal {
 
 		// Forward individual sequences to the input handler
 		this.#stdinBuffer.on("data", (sequence: string) => {
+			const pendingDrain = this.#pendingOutputDrain;
+			if (pendingDrain) {
+				if (statusReportPattern.test(sequence)) {
+					this.#finishOutputDrain(true);
+					return;
+				}
+				if (pendingDrain.buffer || statusPrefixPattern.test(sequence)) {
+					pendingDrain.buffer += sequence;
+					if (!statusBufferPattern.test(pendingDrain.buffer) || pendingDrain.buffer.length > 32) {
+						pendingDrain.buffer = "";
+					} else if (statusReportPattern.test(pendingDrain.buffer)) {
+						this.#finishOutputDrain(true);
+						return;
+					} else if (statusPrefixPattern.test(pendingDrain.buffer)) {
+						return;
+					}
+				}
+			} else if (this.#lateOutputDrains > 0) {
+				if (statusReportPattern.test(sequence)) {
+					this.#consumeLateOutputDrain();
+					return;
+				}
+				if (this.#lateOutputDrainBuffer || statusPrefixPattern.test(sequence)) {
+					this.#lateOutputDrainBuffer += sequence;
+					if (statusReportPattern.test(this.#lateOutputDrainBuffer)) {
+						this.#consumeLateOutputDrain();
+						return;
+					}
+					if (statusPrefixPattern.test(this.#lateOutputDrainBuffer) && this.#lateOutputDrainBuffer.length <= 32) {
+						return;
+					}
+					this.#lateOutputDrainBuffer = "";
+				}
+			}
 			// Reassemble split private CSI responses (DA1, kitty keyboard, Mode 2031).
 			// When the terminal writes the response slowly enough that the StdinBuffer's
 			// flush timeout elapses mid-sequence, the prefix `\x1b[?<digits>` arrives as
@@ -1104,6 +1218,7 @@ export class ProcessTerminal implements Terminal {
 		this.#osc11ResponseBuffer = "";
 		this.#privateCsiResponseBuffer = "";
 		this.#pendingDa1Sentinels = 0;
+		this.#finishOutputDrain(false);
 
 		// Disable Kitty keyboard protocol if not already done by drainInput()
 		if (this.#kittyProtocolActive) {

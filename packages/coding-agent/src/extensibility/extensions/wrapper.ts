@@ -21,7 +21,7 @@ import type { Theme } from "../../modes/theme/theme";
 import { ToolAbortError } from "../../tools/tool-errors";
 import { applyToolProxy } from "../tool-proxy";
 import { type ExtensionRunner, isFailedToolResultMediation } from "./runner";
-import type { RegisteredTool, ToolCallEventResult } from "./types";
+import type { RegisteredTool, ToolCallEventResult, ToolResultEventResult } from "./types";
 
 function toolAbortReason(signal: AbortSignal | undefined, fallback: string): Error {
 	return signal?.reason instanceof Error ? signal.reason : new ToolAbortError(fallback);
@@ -73,6 +73,10 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 		_context?: AgentToolContext,
 	) {
 		return this.registeredTool.definition.execute(toolCallId, params, signal, onUpdate, this.runner.createContext());
+	}
+
+	getDefinition() {
+		return this.registeredTool.definition;
 	}
 }
 
@@ -139,12 +143,23 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			toolCallId,
 			input: params as Record<string, unknown>,
 		};
+		const hasToolCallHandlers = this.runner.hasHandlers("tool_call");
+		const deliversToolResult = this.runner.hasHandlers("tool_result");
+		// Tool-call mediation and pre-dispatch require the exact session file.
+		// Result mediation may follow a same-session relocation (same manager, id, generation).
+		const assertEntryOwner =
+			hasToolCallHandlers || deliversToolResult ? this.runner.captureSessionOwnerGuard() : undefined;
+		const resultOwnerGuard = deliversToolResult
+			? this.runner.captureSessionOwnerGuard({ allowRelocation: true })
+			: undefined;
+
 		// Emit tool_call event - extensions can block execution
-		if (this.runner.hasHandlers("tool_call")) {
+		if (hasToolCallHandlers) {
 			try {
 				const callResult = (await this.runner.emitToolCall(toolCallEvent, scope, {
 					signal,
 					correlationId: toolCallId,
+					assertOwner: assertEntryOwner,
 				})) as ToolCallEventResult | undefined;
 
 				if (signal?.aborted) throw toolAbortReason(signal, "Tool call aborted during Function Hook mediation");
@@ -175,11 +190,13 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			}
 		}
 
+		// A hook may await across a cold fork; reject stale ownership before dispatch.
+		assertEntryOwner?.();
+
 		// Execute the actual tool
 		let result: AgentToolResult<TDetails>;
 		let executionError: Error | undefined;
 		const mediatesToolResult = this.runner.hasToolResultMediation(this.tool.name);
-		const deliversToolResult = this.runner.hasHandlers("tool_result");
 		const effectiveOnUpdate = mediatesToolResult ? undefined : onUpdate;
 
 		try {
@@ -198,20 +215,36 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// Emit tool_result event - extensions can modify the result and error status
 		if (signal?.aborted) throw toolAbortReason(signal, "Tool execution aborted");
 		if (deliversToolResult) {
-			const resultResult = await this.runner.emitToolResult(
-				{
-					type: "tool_result",
-					toolName: this.tool.name,
-					toolCallId,
-					input: params as Record<string, unknown>,
-					content: result.content,
-					details: result.details,
-					isError: !!executionError,
-				},
-				scope,
-				{ signal, correlationId: toolCallId },
-			);
+			const assertResultOwner = (): void => {
+				try {
+					resultOwnerGuard?.();
+				} catch (ownerError) {
+					throw executionError ?? ownerError;
+				}
+			};
+			assertResultOwner();
+			let resultResult: ToolResultEventResult | undefined;
+			try {
+				resultResult = await this.runner.emitToolResult(
+					{
+						type: "tool_result",
+						toolName: this.tool.name,
+						toolCallId,
+						input: params as Record<string, unknown>,
+						content: result.content,
+						details: result.details,
+						isError: !!executionError,
+					},
+					scope,
+					{ signal, correlationId: toolCallId, assertOwner: resultOwnerGuard },
+				);
+			} catch (err) {
+				if (signal?.aborted) throw toolAbortReason(signal, "Tool result mediation aborted");
+				assertResultOwner();
+				throw err;
+			}
 			if (signal?.aborted) throw toolAbortReason(signal, "Tool result mediation aborted");
+			assertResultOwner();
 
 			if (resultResult) {
 				const modifiedContent: (TextContent | ImageContent)[] = Object.hasOwn(resultResult, "content")

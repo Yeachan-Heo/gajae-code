@@ -1,15 +1,14 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { canonicalFileId } from "../../sdk/session-readonly/inspection";
-import { type ArtifactIdInventory, inventoryArtifactIds } from "./artifact-id-inventory";
+import { type ArtifactIdInventory, inspectLegacyReceiptScope, inventoryArtifactIds } from "./artifact-id-inventory";
 import {
 	type ArtifactTranscriptInventory,
 	captureInventoryTranscript,
 	inventoryArtifactTranscript,
 } from "./artifact-transcript-inventory";
-import { ManagedSessionDescendantStore } from "./managed-session-storage";
+import { ManagedSessionDescendantStore, managedDirectoryRootFromStat } from "./managed-session-storage";
 
-interface LegacyArtifactEvidence {
+export interface LegacyArtifactEvidence {
 	readonly transcript: ArtifactTranscriptInventory;
 	/** Absence is distinct from an existing empty directory. */
 	readonly artifacts: ArtifactIdInventory | null;
@@ -35,20 +34,22 @@ export async function inspectLegacyArtifactMigration(
 	const initial = fs.lstatSync(canonicalPath, { bigint: true, throwIfNoEntry: false });
 	let payload: ManagedSessionDescendantStore | undefined;
 	if (initial) {
-		const dev = canonicalFileId(initial.dev);
-		if (!initial.isDirectory() || initial.isSymbolicLink() || dev !== store.subtreeRootAuthority.dev)
-			throw new Error("unsafe_artifacts");
+		if (!initial.isDirectory() || initial.isSymbolicLink()) throw new Error("unsafe_artifacts");
+		const payloadRoot = managedDirectoryRootFromStat(canonicalPath, initial);
+		if (payloadRoot.dev !== store.subtreeRootAuthority.dev) throw new Error("unsafe_artifacts");
 		payload = new ManagedSessionDescendantStore(
 			store.subtreeRootAuthority,
 			canonicalPath,
 			undefined,
 			store.securityPolicy,
 			store.profileAgentDir,
-			{ canonicalPath, dev, ino: canonicalFileId(initial.ino) },
+			payloadRoot,
 			"read-only",
 		);
 	}
 	try {
+		const recheckScope = await inspectLegacyReceiptScope(store, signal);
+		recheckScope();
 		const transcript = await inventoryArtifactTranscript(store, name, sessionId, signal);
 		const artifacts = payload ? await inventoryArtifactIds(payload, signal) : null;
 		// The transcript may have been replaced during the directory walk, or
@@ -64,8 +65,7 @@ export async function inspectLegacyArtifactMigration(
 			initial?.ctimeNs !== after?.ctimeNs
 		)
 			throw new Error("artifact_inventory_changed");
-		store.verifyRootSecurity();
-		signal?.throwIfAborted();
+		recheckScope();
 		return { transcript, artifacts, allocation: "historical_bound_unproven" };
 	} finally {
 		payload?.close();

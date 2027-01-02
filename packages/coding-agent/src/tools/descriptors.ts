@@ -4,6 +4,7 @@ import { $which } from "@gajae-code/utils";
 import { resolveBrowserBackend } from "../browser-backend";
 import { spawnSubstrateAvailability } from "../sdk/broker/spawn-substrate";
 import type { ToolFactory, ToolSession } from ".";
+import { captureToolArtifactOwner } from "./artifact-owner";
 import { selectAskParameters } from "./ask-contract";
 import { isComputerCallable, isComputerLoadablePlatform } from "./computer-policy";
 import {
@@ -274,10 +275,14 @@ export class LazyAgentTool implements AgentTool<any, any, any> {
 	}
 
 	readonly execute: AgentTool<any, any, any>["execute"] = async (...args) => {
+		const session = this.#session;
+		const assertOwner = session ? captureToolArtifactOwner(session) : undefined;
 		const tool = await this.#get();
 		// Lazy loading can await; a call cancelled meanwhile must not start the tool.
 		const signal = args[2];
 		if (signal?.aborted) throw new ToolAbortError();
+		// Lazy loading can also await across a cold fork; reject stale ownership before dispatch.
+		assertOwner?.();
 		return tool.execute.call(tool, ...args);
 	};
 }

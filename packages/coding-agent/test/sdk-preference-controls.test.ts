@@ -37,6 +37,7 @@ import {
 	isSdkPreferenceOperation,
 	isSdkPreferenceQueryOperation,
 	SDK_PREFERENCE_CONTROL_OPERATIONS,
+	type SdkModelDefaultsSnapshot,
 	SdkPreferenceControls,
 	SdkPreferenceError,
 } from "../src/sdk/preference-controls";
@@ -835,6 +836,52 @@ describe("SDK preference controls", () => {
 			effective: { provider: "fixture", modelId: "first", thinkingLevel: Effort.Low },
 			source: "global",
 		});
+	});
+
+	it("reads session model-role overlays in default snapshots", async () => {
+		const f = await fixture();
+		f.settings.setGlobalModelRole("default", "fixture/nested/second:high");
+		f.settings.setGlobalModelRole("image", "fixture/first:low");
+		const pick = await f.controls.selectProfile({ name: profile.name, scope: "session" });
+		expect(pick).toMatchObject({ scope: "session", applied: true });
+		const roleDefault = (defaults: SdkModelDefaultsSnapshot, role: string) =>
+			defaults.roles.find(entry => entry.target === "modelRoles" && entry.role === role);
+		expect(roleDefault(f.controls.readRoles().defaults, "default")).toMatchObject({
+			configured: "fixture/nested/second:high",
+			effective: { provider: "fixture", modelId: "nested/second", thinkingLevel: Effort.High },
+		});
+		expect(roleDefault(f.controls.readRoles().defaults, "image")).toMatchObject({
+			configured: "fixture/first:low",
+			effective: { provider: "fixture", modelId: "first", thinkingLevel: Effort.Low },
+		});
+		expect(
+			f.session.setSessionModelRoleAssignments(
+				new Map([
+					["default", "fixture/first:low"],
+					["image", "fixture/nested/second:high"],
+				]),
+			),
+		).toBe(true);
+		const edited = f.controls.readRoles().defaults;
+		expect(roleDefault(edited, "default")).toMatchObject({
+			configured: "fixture/first:low",
+			effective: { provider: "fixture", modelId: "first", thinkingLevel: Effort.Low },
+		});
+		expect(roleDefault(edited, "image")).toMatchObject({
+			configured: "fixture/nested/second:high",
+			effective: { provider: "fixture", modelId: "nested/second", thinkingLevel: Effort.High },
+		});
+		expect(
+			f.session.setSessionModelRoleAssignments(
+				new Map([
+					["default", null],
+					["image", null],
+				]),
+			),
+		).toBe(true);
+		const cleared = f.controls.readRoles().defaults;
+		expect(roleDefault(cleared, "default")?.configured).toEqual([]);
+		expect(roleDefault(cleared, "image")?.configured).toEqual([]);
 	});
 
 	it("atomically writes global role defaults, retry chains, cycle order, and compaction limits", async () => {
@@ -6963,6 +7010,21 @@ describe("SDK preference controls", () => {
 		expect(refresh).toHaveBeenCalledTimes(1);
 		expect(activate).not.toHaveBeenCalled();
 		expect(f.session.getActiveModelProfile()).toBeUndefined();
+	});
+
+	it("commits a global model selection beneath a session-scoped profile", async () => {
+		const f = await fixture(true);
+		installProfiles(f, firstDefaultProfile);
+		const selected = await f.controls.selectProfile({ name: firstDefaultProfile.name, scope: "session" });
+		expect(selected).toMatchObject({ scope: "session", durability: "session", applied: true });
+		expect(f.session.isSessionScopedModelProfileSelection()).toBe(true);
+		const result = await f.controls.selectModel({ provider: first.provider, modelId: second.id, scope: "global" });
+		expect(result).toMatchObject({ scope: "global", durability: "persisted", applied: true });
+		expect(await globalConfig(f)).toMatchObject({
+			modelRoles: { default: expect.stringContaining(`fixture/${second.id}`) },
+		});
+		expect(f.settings.getGlobal("modelRoles")?.default).toContain(`fixture/${second.id}`);
+		expect(f.session.model).toMatchObject({ provider: first.provider, id: second.id });
 	});
 
 	it("persists global config atomically and project config without simulating live application", async () => {

@@ -11,6 +11,14 @@ The session CLI is advisory tooling over the SDK: every semantic verb resolves
 sessions through the SDK broker, and output is rendered through a versioned,
 credential-free DTO. Endpoint credentials are never printed.
 
+for hosted child sessions owned by an ordinary interactive, print or ACP parent,
+use the `subsession` tool inside that parent and observe the child from another
+terminal with `gjc attach <sessionId>`. Generated attach commands include
+`--agent-dir <dir>` when the parent uses a custom agent directory so attach
+selects the same broker. `gjc attach` is observer-only by default
+and never takes or transfers the owner's writer claim; `gjc sdk session send`
+and the master-only `gjc sdk spawn` control plane remain separate SDK operations.
+
 ## Read-only model preflight
 
 `gjc sdk model resolve [selector] [--profile <name>] --json` resolves models without
@@ -381,8 +389,23 @@ most recent retained entries.
 indexed authority, asks the host to shut down gracefully, escalates to SIGTERM
 against the durably identified session process when graceful teardown exceeds
 the bounded deadline, and appends terminal `session_closed` evidence. A session
-whose ownership is `terminalUncertain` is refused rather than signalled — that
-is what `retire` is for.
+whose ownership is `terminalUncertain` is normally refused rather than
+signalled. A row left by a failed close can be closed again when it still names
+one exact identity — same session, generation, state root, pid, and recorded
+process incarnation, unambiguous, with no newer generation, and backed by a
+successful launch in the lifecycle ledger: a live host with that incarnation is
+stopped through the verified escalation, an already-exited host is cleaned up
+without any signal, and only after the exit is proven and the endpoint is gone
+an ordinary terminal close is recorded so `session.delete` can proceed. After
+that recovery, a previously refused `session.delete` row that never started an
+effect is settled so deletion proceeds normally; a delete that may have started
+removing files stays fenced. If the broker restarts or the ledger write fails
+after the terminal close is recorded, a later close or delete for that exact
+recovered identity retries the ledger settlement. Rows from an uncertain create
+remain with `retire`; `forcedStaleRelease`, `--if-idle`, and mismatched,
+unreadable, or missing incarnations keep their existing refusal. A retry that
+fails again leaves the row uncertain. When the final recheck finds the host
+already gone, the response does not claim that a signal was sent.
 
 ```sh
 gjc sdk session close <sessionId> [--if-idle] [--agent-dir <agent-dir>] [--idempotency-key <key>]
@@ -398,7 +421,12 @@ default request key is derived from the session id and the current endpoint
 generation/incarnation. A retry against the same live host replays the same
 lifecycle request; a host resumed under the same session id receives a fresh
 request identity and is closed by a new lifecycle operation. Pass
-`--idempotency-key` explicitly to supply a caller-chosen attempt key.
+`--idempotency-key` explicitly to supply a caller-chosen attempt key. When the
+listed session is already closed or `terminalUncertain`, a default-key close
+that gets a stored `terminal_uncertain` response retries once with a derived
+recovery key; an explicit `--idempotency-key` never auto-retries and keeps its
+idempotent replay. If a recovery retry still leaves the outcome uncertain,
+rerun with a new explicit `--idempotency-key` to start a fresh close attempt.
 
 `--if-idle` passes `ifIdle: true` to the existing broker operation. The runtime
 atomically checks streaming and pending turns, prompt queues, running owned
@@ -807,6 +835,15 @@ request cannot succeed until the session restarts on a current gjc.
 an SDK-core implementation detail. The raw hatch validates operation names and
 adapter dispositions up front and never renders endpoint-disclosure results.
 
+### Human goal stop
+
+An operator terminal abort targets the selected execution, not the durable Ultragoal workflow. `/goal pause` and `/goal drop` disable only inline continuation. To abandon the run, enter `/goal drop --force` directly in the owning interactive TUI and confirm the prompt there.
+
+There is no force-drop equivalent in the raw SDK CLI, Broker `session.control`, SDK `mode.goal.operate`, ACP, MCP or the model `goal` tool. A caller can supply `--confirm` and an idempotency key without human involvement. `runtime.capabilities.humanGoalStopVersion` is `1` on hosts that implement this fence; older hosts omit it and silently ignore `force` in `mode.goal.operate`, so clients must not route force-drop to them.
+
+Durable cancellation must commit before terminal abort is dispatched. A persistence failure prevents abort dispatch and requires retrying the human stop. Cancellation records a ledger event, discards pending create requests, disables automatic continuation, drops the inline goal and demotes the workflow. Goals and receipts remain intact; unfinished goals are not marked complete. A cancelled run cannot be resumed or recreated by status, restore or compaction recovery; a new explicit start requires a new session.
+
+Cancellation alone does not prove execution stopped. The TUI requests terminal abort with owned scope. With `GJC_SDK_DISABLE=1` and no notification host, it uses local owned-scope abort and can report both the turn and owned work stopped when the turn settles and owned-work registration proof is complete. An absent turn, missing proof, timeout or unavailable abort does not establish that owned work stopped. Independently requested work is not globally cancelled.
 ## Durable session exit receipts
 
 The Broker keeps a durable exit receipt for every session host incarnation that

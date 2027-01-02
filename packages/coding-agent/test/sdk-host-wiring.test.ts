@@ -171,6 +171,8 @@ type SdkPermissionProvider =
 	NonNullable<ExtensionContextActions["setSdkPermissionProvider"]> extends (provider: infer T) => void ? T : never;
 
 const dirs: string[] = [];
+const pendingHostStarts: Promise<unknown>[] = [];
+const fixtureProfiles = new Set<string>();
 const sockets: WebSocket[] = [];
 const restoreEnv: (() => void)[] = [];
 // Tests that use the lifecycle capability need to auto-start the SDK broker.
@@ -184,8 +186,16 @@ afterEach(async () => {
 	// the directory in `dirs` (and the env unrestored) re-threw the same error
 	// from every later afterEach and failed the rest of the file.
 	const ownedDirs = dirs.splice(0);
-	let brokerStopFailure: unknown;
-	for (const dir of ownedDirs) {
+	// A transport can be ready before ensureBroker registers its child. Join
+	// startup at teardown, not during the intentional startup/shutdown races.
+	const starts = await Promise.allSettled(pendingHostStarts.splice(0));
+	let brokerStopFailure: unknown = starts.find(result => result.status === "rejected")?.reason;
+	const ownedProfiles = new Set(ownedDirs.map(dir => path.resolve(dir)));
+	for (const profile of fixtureProfiles) {
+		if (ownedDirs.some(dir => profile.startsWith(path.resolve(dir) + path.sep))) ownedProfiles.add(profile);
+	}
+	fixtureProfiles.clear();
+	for (const dir of ownedProfiles) {
 		try {
 			await brokerOwnerForTest(dir)?.stop();
 		} catch (error) {
@@ -411,7 +421,14 @@ function start(
 			return Promise.resolve(submission);
 		},
 	} as never;
-	if (lifecycle) attachLifecycleStartupCapability(api, lifecycle.startupCapability);
+	if (lifecycle) {
+		// This fixture uses the workspace as the broker profile. Prepare its
+		// private publication parents before workspace endpoint creation, even
+		// on hosts with a group-writable default umask. Never chmod existing paths.
+		if (!settings && typeof ctx.cwd === "string")
+			fs.mkdirSync(path.join(ctx.cwd, ".gjc", "state"), { recursive: true, mode: 0o700 });
+		attachLifecycleStartupCapability(api, lifecycle.startupCapability);
+	}
 	const effectiveSettings =
 		settings ??
 		(lifecycle || typeof ctx.waitForRunSettlement === "function"
@@ -484,7 +501,13 @@ function start(
 				}
 			: undefined,
 	);
-	if (autoStart) void handlers.get("session_start")?.({ type: "session_start" }, ctx);
+	if (autoStart) {
+		const started = Promise.resolve(handlers.get("session_start")?.({ type: "session_start" }, ctx));
+		started.catch(() => {});
+		pendingHostStarts.push(started);
+		const profile = effectiveSettings?.getAgentDir?.();
+		if (profile) fixtureProfiles.add(path.resolve(profile));
+	}
 	return handlers;
 }
 
@@ -725,7 +748,13 @@ test("lifecycle teardown swallows dual owner failures without surfacing an exten
 				],
 			]),
 		};
-		const runner = new ExtensionRunner([shutdownExt as never], {} as never, cwd, {} as never, {} as never);
+		const runner = new ExtensionRunner(
+			[shutdownExt as never],
+			{} as never,
+			cwd,
+			SessionManager.inMemory(cwd),
+			{} as never,
+		);
 		runner.initialize({} as never, {} as never);
 		const surfaced: Array<{ event: string }> = [];
 		runner.onError(error => surfaced.push(error));
@@ -1827,7 +1856,13 @@ test.each([
 				],
 			]),
 		};
-		const runner = new ExtensionRunner([startupExt as never], {} as never, cwd, {} as never, {} as never);
+		const runner = new ExtensionRunner(
+			[startupExt as never],
+			{} as never,
+			cwd,
+			SessionManager.inMemory(cwd),
+			{} as never,
+		);
 		runner.initialize({} as never, {} as never);
 		const surfaced: Array<{ event: string }> = [];
 		runner.onError(error => surfaced.push(error));
@@ -1943,7 +1978,13 @@ test("SDK broker registration records an absolute lifecycle scope", async () => 
 test("ExtensionRunner forwards SDK permission providers into its production context", () => {
 	let installed: SdkPermissionProvider;
 
-	const runner = new ExtensionRunner([], {} as never, process.cwd(), {} as never, {} as never);
+	const runner = new ExtensionRunner(
+		[],
+		{} as never,
+		process.cwd(),
+		SessionManager.inMemory(process.cwd()),
+		{} as never,
+	);
 	runner.initialize(
 		{} as ExtensionActions,
 		{
@@ -4154,9 +4195,17 @@ test("bus btw.ask forwards caller exchanges to the session runner and advertises
 		const endpoint = await Bun.file(endpointFile).json();
 		client = await SdkClient.connect(endpoint.url, endpoint.token);
 		const capabilities = await client.query("runtime.capabilities", {});
-		const advertised = (capabilities as unknown as { page?: { items?: Array<{ btwAskExchangesVersion?: number }> } })
-			.page?.items?.[0];
+		const advertised = (
+			capabilities as unknown as {
+				page?: { items?: Array<{ btwAskExchangesVersion?: number; humanGoalStopVersion?: number }> };
+			}
+		).page?.items?.[0];
 		expect(advertised?.btwAskExchangesVersion).toBe(1);
+		expect(advertised?.humanGoalStopVersion).toBe(1);
+		await expect(client.control("mode.goal.operate", { op: "drop", force: true })).rejects.toMatchObject({
+			code: "invalid_input",
+			message: "Confirm /goal drop --force in the owning terminal instead.",
+		});
 		const result = await client.control("btw.ask", {
 			question: "follow-up",
 			exchanges: [{ question: "earlier", reply: "earlier reply" }],
@@ -11401,6 +11450,34 @@ test("SDK endpoint applies typed skill, plan, goal, and config controls with obs
 			input: { op: "create", objective: "Ship it" },
 		}),
 	).toMatchObject({ ok: true });
+	expect(await request("q04", { type: "query_request", id: "q04", query: "Q04" })).toMatchObject({
+		ok: true,
+		page: { items: [{ enabled: true, goal: { objective: "Ship it", status: "active" } }] },
+	});
+	expect(
+		await request("goal-force", {
+			type: "control_request",
+			id: "goal-force",
+			operation: "mode.goal.operate",
+			input: { op: "drop", force: true },
+		}),
+	).toMatchObject({ ok: false, error: { code: "operation_prohibited" } });
+	expect(
+		await request("goal-force-field", {
+			type: "control_request",
+			id: "goal-force-field",
+			operation: "mode.goal.operate",
+			input: { op: "drop", forceDrop: true },
+		}),
+	).toMatchObject({ ok: false, error: { code: "invalid_input" } });
+	expect(
+		await request("goal-force-op", {
+			type: "control_request",
+			id: "goal-force-op",
+			operation: "mode.goal.operate",
+			input: { op: "drop --force" },
+		}),
+	).toMatchObject({ ok: false, error: { code: "invalid_input" } });
 	expect(await request("q04", { type: "query_request", id: "q04", query: "Q04" })).toMatchObject({
 		ok: true,
 		page: { items: [{ enabled: true, goal: { objective: "Ship it", status: "active" } }] },

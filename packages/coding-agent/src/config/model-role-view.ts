@@ -110,6 +110,8 @@ export function normalizeSavedDefaultModelChain(input: NormalizeSavedDefaultMode
 
 export interface DefaultModelRoleViewInput {
 	savedChain?: readonly string[];
+	/** The persisted session state explicitly cleared the DEFAULT role binding. */
+	savedCleared?: boolean;
 	settings: Settings;
 	modelRegistry: ModelRegistry;
 	credentialSessionId?: string;
@@ -119,7 +121,7 @@ export interface DefaultModelRoleViewInput {
 	fallbackActive?: boolean;
 }
 
-export type DefaultModelRoleRelation = "none" | "thinking" | "fallback" | "temporary" | "unavailable";
+export type DefaultModelRoleRelation = "none" | "thinking" | "fallback" | "temporary" | "unavailable" | "cleared";
 
 export interface DefaultModelRoleView {
 	savedChain: readonly string[];
@@ -152,7 +154,7 @@ export function resolveDefaultModelRoleView(input: DefaultModelRoleViewInput): D
 			savedUnavailable: false,
 			displayModel: input.liveModel,
 			displayThinkingLevel: liveThinkingLevel,
-			relation: "none",
+			relation: input.savedCleared ? "cleared" : "none",
 		};
 	}
 	const allModels = input.modelRegistry.getAll(input.credentialSessionId);

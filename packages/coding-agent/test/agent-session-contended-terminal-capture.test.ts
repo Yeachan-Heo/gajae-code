@@ -9,7 +9,26 @@ import { ensureWorkflowSkillActivationState } from "@gajae-code/coding-agent/hoo
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import { DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS } from "@gajae-code/coding-agent/session/streaming-output";
 import { TempDir, withTimeout } from "@gajae-code/utils";
+
+/**
+ * The pre-admission spill timer is a real one-second product limit. Slow CI can
+ * trip it while the test deliberately holds the publisher, so give that specific
+ * timer a test-only margin without changing the product limit.
+ */
+function extendArtifactFinalizationTimerForTest(): void {
+	const realSetTimeout = globalThis.setTimeout;
+	const interceptTimer = (handler: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+		const stack = new Error().stack ?? "";
+		const effectiveDelay =
+			delay === DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS && stack.includes("runArtifactOperation")
+				? DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS * 30
+				: delay;
+		return realSetTimeout(handler, effectiveDelay, ...args);
+	};
+	vi.spyOn(globalThis, "setTimeout").mockImplementation(interceptTimer as typeof setTimeout);
+}
 
 describe("AgentSession contended terminal assistant capture (#4565 finding)", () => {
 	let tempDir: TempDir | undefined;
@@ -25,6 +44,7 @@ describe("AgentSession contended terminal assistant capture (#4565 finding)", ()
 	});
 
 	it("still schedules the deep-interview continuation when the terminal's admission is contended behind a gated spill", async () => {
+		extendArtifactFinalizationTimerForTest();
 		tempDir = TempDir.createSync("@gjc-contended-di-capture-");
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
 		authStorage.setRuntimeApiKey("anthropic", "test-key");
@@ -44,10 +64,17 @@ describe("AgentSession contended terminal assistant capture (#4565 finding)", ()
 			},
 		});
 		sessionManager = SessionManager.inMemory(tempDir.path());
-		(sessionManager as unknown as { saveArtifact: typeof sessionManager.saveArtifact }).saveArtifact = async () => {
-			await spillGate.promise;
-			return { uri: "artifact://1", bytes: 4, sha256: "0".repeat(64) } as never;
-		};
+		const capturePublication = sessionManager.captureArtifactPublication.bind(sessionManager);
+		vi.spyOn(sessionManager, "captureArtifactPublication").mockImplementation(() => {
+			const publish = capturePublication();
+			const gated = (async (content, toolType) => {
+				await spillGate.promise;
+				return publish(content, toolType);
+			}) as typeof publish;
+			gated.awaitMoveSettlement = publish.awaitMoveSettlement;
+			gated.withPublication = publish.withPublication;
+			return gated;
+		});
 		session = new AgentSession({
 			agent,
 			sessionManager,
@@ -119,6 +146,9 @@ describe("AgentSession contended terminal assistant capture (#4565 finding)", ()
 		// The deep-interview stop check runs async durable state reads; allow
 		// them, then release the gate and settle.
 		await Bun.sleep(50);
+		expect(
+			sessionManager.getBranch().some(entry => entry.type === "message" && entry.message.role === "toolResult"),
+		).toBe(false);
 		spillGate.resolve();
 		await withTimeout(session.awaitSessionSettlement(), 5_000, "gated admission deadlocked");
 		await session.waitForIdle();

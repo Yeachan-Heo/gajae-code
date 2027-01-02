@@ -13,7 +13,14 @@ import { type Theme, theme } from "../modes/theme/theme";
 import type { ToolSession } from "../sdk";
 import type { AgentStorage } from "../session/agent-storage";
 import { escapeUntrustedContent, wrapUntrustedContent } from "../session/messages";
-import { DEFAULT_MAX_BYTES, type TruncationDirection, truncateContent } from "../session/streaming-output";
+import {
+	artifactSaveFailureText,
+	awaitBoundedArtifactOperation,
+	DEFAULT_MAX_BYTES,
+	type TruncationDirection,
+	type TruncationResult,
+	truncateContent,
+} from "../session/streaming-output";
 import { CachedOutputBlock } from "../tui/output-block";
 import { renderStatusLine } from "../tui/status-line";
 import { rasterizeSvgInputBytes } from "../utils/image-loading";
@@ -30,8 +37,9 @@ import {
 	type SpecialHandler,
 } from "../web/scrapers/types";
 import { convertWithMarkit, fetchBinary } from "../web/scrapers/utils";
+import { captureToolArtifactOwner } from "./artifact-owner";
 import { applyListLimit } from "./list-limit";
-import { formatStyledArtifactReference, type OutputMeta } from "./output-meta";
+import { formatStyledArtifactReference, hasTruncatedOutput, type OutputMeta } from "./output-meta";
 import { formatExpandHint, getDomain, replaceTabs } from "./render-utils";
 import { ToolAbortError, ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
@@ -167,9 +175,12 @@ export function isReadableUrlPath(value: string): boolean {
 	return /^https?:\/\//i.test(value) || /^www\./i.test(value);
 }
 
-// URL line selectors mirror the file form: `:50`, `:50-100`, `:50+150`, `:raw`.
-// If a URL would otherwise look like `host:port`, add a trailing slash before the selector
-// (e.g. `https://example.com/:80` to read line 80 of the document at `https://example.com/`).
+// URL line selectors mirror the single/multi file forms: `:50`, `:50-100`, `:50+150`,
+// comma-separated ranges, `:raw`, and compound `:range:raw` / `:raw:range`.
+// A colon inside the URL authority is always a port (or userinfo separator), never a
+// selector: `https://example.com:8080` and `www.example.com:8080` fetch that host:port
+// with no line selector. To select a line on a bare host URL, add a trailing slash
+// before the selector (e.g. `https://example.com/:80` reads line 80 of `https://example.com/`).
 const URL_LINE_RANGE_RE = /^(\d+)(?:([-+])(\d+))?$/;
 
 export interface ParsedReadUrlTarget {
@@ -177,6 +188,66 @@ export interface ParsedReadUrlTarget {
 	raw: boolean;
 	offset?: number;
 	limit?: number;
+	ranges?: UrlLineRange[];
+}
+
+export interface UrlLineRange {
+	startLine: number;
+	endLine: number | undefined;
+}
+
+function isUrlLineRangeSelector(selector: string): boolean {
+	if (selector.length === 0) return false;
+	return selector.split(",").every(chunk => URL_LINE_RANGE_RE.test(chunk));
+}
+
+function parseUrlLineRangeChunk(chunk: string): UrlLineRange | null {
+	const lineMatch = URL_LINE_RANGE_RE.exec(chunk);
+	if (!lineMatch) return null;
+	const startLine = Number.parseInt(lineMatch[1]!, 10);
+	if (startLine < 1) {
+		throw new ToolError("URL line selector 0 is invalid; lines are 1-indexed. Use :1.");
+	}
+	const sep = lineMatch[2];
+	const rhs = lineMatch[3] ? Number.parseInt(lineMatch[3], 10) : undefined;
+	let endLine: number | undefined;
+	if (sep === "+") {
+		if (rhs === undefined || rhs < 1) {
+			throw new ToolError(`Invalid range ${startLine}+${rhs ?? 0}: count must be >= 1.`);
+		}
+		endLine = startLine + rhs - 1;
+	} else if (sep === "-") {
+		if (rhs === undefined || rhs < startLine) {
+			throw new ToolError(`Invalid range ${startLine}-${rhs ?? 0}: end must be >= start.`);
+		}
+		endLine = rhs;
+	}
+	return { startLine, endLine };
+}
+
+function parseUrlLineRanges(selector: string): UrlLineRange[] | null {
+	const parsed: UrlLineRange[] = [];
+	for (const chunk of selector.split(",")) {
+		const range = parseUrlLineRangeChunk(chunk);
+		if (!range) return null;
+		parsed.push(range);
+	}
+	if (parsed.length === 0) return null;
+	parsed.sort((a, b) => a.startLine - b.startLine);
+	const merged: UrlLineRange[] = [parsed[0]!];
+	for (let index = 1; index < parsed.length; index++) {
+		const current = parsed[index]!;
+		const last = merged[merged.length - 1]!;
+		if (last.endLine === undefined) continue;
+		if (current.startLine <= last.endLine + 1) {
+			if (current.endLine === undefined || current.endLine > last.endLine) {
+				merged[merged.length - 1] = { startLine: last.startLine, endLine: current.endLine };
+			}
+			continue;
+		}
+		merged.push(current);
+	}
+	return merged;
 }
 
 export function parseReadUrlTarget(readPath: string): ParsedReadUrlTarget | null {
@@ -187,36 +258,97 @@ export function parseReadUrlTarget(readPath: string): ParsedReadUrlTarget | null
 	}
 
 	const selector = embedded?.sel;
-	const raw = selector === "raw";
-	const lineMatch = selector && selector !== "raw" ? URL_LINE_RANGE_RE.exec(selector) : null;
-	if (lineMatch) {
-		const startLine = Number.parseInt(lineMatch[1]!, 10);
-		if (startLine < 1) {
-			throw new ToolError("URL line selector 0 is invalid; lines are 1-indexed. Use :1.");
-		}
-		const sep = lineMatch[2];
-		const rhs = lineMatch[3] ? Number.parseInt(lineMatch[3], 10) : undefined;
-		let endLine: number | undefined;
-		if (sep === "+") {
-			if (rhs === undefined || rhs < 1) {
-				throw new ToolError(`Invalid range ${startLine}+${rhs ?? 0}: count must be >= 1.`);
+	let raw = selector === "raw";
+	let rangeSelector = selector !== undefined && selector !== "raw" && !selector.includes(":") ? selector : undefined;
+	if (selector?.includes(":")) {
+		const [first, second, ...rest] = selector.split(":");
+		rangeSelector = undefined;
+		if (rest.length === 0 && first && second) {
+			if (first === "raw" && isUrlLineRangeSelector(second)) {
+				raw = true;
+				rangeSelector = second;
+			} else if (second === "raw" && isUrlLineRangeSelector(first)) {
+				raw = true;
+				rangeSelector = first;
 			}
-			endLine = startLine + rhs - 1;
-		} else if (sep === "-") {
-			if (rhs === undefined || rhs < startLine) {
-				throw new ToolError(`Invalid range ${startLine}-${rhs ?? 0}: end must be >= start.`);
-			}
-			endLine = rhs;
 		}
-		return {
-			path: urlPath,
-			raw: false,
-			offset: startLine,
-			limit: endLine !== undefined ? endLine - startLine + 1 : undefined,
-		};
+	}
+	if (rangeSelector) {
+		const ranges = parseUrlLineRanges(rangeSelector);
+		if (ranges) {
+			if (ranges.length === 1) {
+				const only = ranges[0]!;
+				return {
+					path: urlPath,
+					raw,
+					offset: only.startLine,
+					limit: only.endLine !== undefined ? only.endLine - only.startLine + 1 : undefined,
+				};
+			}
+			return { path: urlPath, raw, ranges };
+		}
 	}
 
 	return { path: urlPath, raw };
+}
+
+function isParsableReadableUrl(value: string): boolean {
+	try {
+		new URL(normalizeUrl(value));
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function urlAuthorityEndIndex(readPath: string): number | null {
+	const schemeMatch = /^https?:\/\//i.exec(readPath);
+	let authorityStart: number;
+	if (schemeMatch) {
+		authorityStart = schemeMatch[0].length;
+	} else if (/^www\./i.test(readPath)) {
+		authorityStart = 0;
+	} else {
+		return null;
+	}
+
+	// HTTP(S) URL parsing (including scheme-less www. targets, normalized to https)
+	// treats a backslash as a path separator too.
+	for (let index = authorityStart; index < readPath.length; index++) {
+		const char = readPath[index];
+		if (char === "/" || char === "\\" || char === "?" || char === "#") {
+			return index;
+		}
+	}
+	return readPath.length;
+}
+
+function urlSelectorChunkKind(chunk: string): "raw" | "range" | null {
+	if (chunk === "raw") return "raw";
+	if (isUrlLineRangeSelector(chunk)) return "range";
+	return null;
+}
+
+function isBareNumericLineSelector(selector: string): boolean {
+	return /^\d+$/.test(selector);
+}
+
+/** Only colons inside the URL pathname are eligible for literal `:<digits>:raw` preservation. */
+function isInUrlPathname(readPath: string, colonIndex: number): boolean {
+	const authorityEnd = urlAuthorityEndIndex(readPath);
+	if (authorityEnd === null || colonIndex <= authorityEnd) return false;
+	const pathnameEnd = readPath.slice(authorityEnd).search(/[?#]/);
+	return pathnameEnd === -1 || colonIndex < authorityEnd + pathnameEnd;
+}
+
+function isAfterUrlQueryOrFragment(readPath: string, colonIndex: number): boolean {
+	const authorityEnd = urlAuthorityEndIndex(readPath);
+	if (authorityEnd === null) return false;
+	const queryIndex = readPath.indexOf("?", authorityEnd);
+	const fragmentIndex = readPath.indexOf("#", authorityEnd);
+	const boundary =
+		queryIndex === -1 ? fragmentIndex : fragmentIndex === -1 ? queryIndex : Math.min(queryIndex, fragmentIndex);
+	return boundary !== -1 && colonIndex > boundary;
 }
 
 function tryExtractEmbeddedUrlSelector(readPath: string): { path: string; sel?: string } | null {
@@ -225,23 +357,58 @@ function tryExtractEmbeddedUrlSelector(readPath: string): { path: string; sel?: 
 		return null;
 	}
 
+	// Colons in userinfo (`user:pass@host`) and host:port (`host:8080`, `[::1]:8080`)
+	// belong to the authority. Treating them as selectors drops the port from the fetch URL.
+	const authorityEnd = urlAuthorityEndIndex(readPath);
+	if (authorityEnd === null) {
+		return null;
+	}
+	if (lastColonIndex < authorityEnd) {
+		// With no path/query/fragment delimiter, a trailing selector can still follow a
+		// complete authority (`host:raw`, `host:8080:10-20`). A valid URL means the final
+		// colon is an actual numeric port, not a selector.
+		if (authorityEnd < readPath.length || isParsableReadableUrl(readPath)) {
+			return null;
+		}
+	}
+
 	const candidateSelector = readPath.slice(lastColonIndex + 1);
-	const basePath = readPath.slice(0, lastColonIndex);
+	const candidateKind = urlSelectorChunkKind(candidateSelector);
+	if (candidateKind === null) {
+		return null;
+	}
+	let basePath = readPath.slice(0, lastColonIndex);
 	if (!isReadableUrlPath(basePath)) {
 		return null;
 	}
-
-	const isEmbeddedSelector = candidateSelector === "raw" || URL_LINE_RANGE_RE.test(candidateSelector);
-	if (!isEmbeddedSelector) {
+	let selector = candidateSelector;
+	const baseValid = isParsableReadableUrl(basePath);
+	const innerColonIndex = basePath.lastIndexOf(":");
+	if (innerColonIndex > 0) {
+		const innerSelector = basePath.slice(innerColonIndex + 1);
+		const innerKind = urlSelectorChunkKind(innerSelector);
+		const preserveRawPathColon =
+			baseValid &&
+			candidateKind === "raw" &&
+			isBareNumericLineSelector(innerSelector) &&
+			isInUrlPathname(readPath, innerColonIndex);
+		if (innerKind !== null && innerKind !== candidateKind && !preserveRawPathColon) {
+			const peeledBase = basePath.slice(0, innerColonIndex);
+			const inQueryOrFragment = isAfterUrlQueryOrFragment(readPath, innerColonIndex);
+			if (
+				(!baseValid || isInUrlPathname(readPath, innerColonIndex) || inQueryOrFragment) &&
+				isReadableUrlPath(peeledBase) &&
+				isParsableReadableUrl(peeledBase)
+			) {
+				basePath = peeledBase;
+				selector = `${innerSelector}:${candidateSelector}`;
+			}
+		}
+	}
+	if (!isParsableReadableUrl(basePath)) {
 		return null;
 	}
-
-	try {
-		new URL(basePath.startsWith("http://") || basePath.startsWith("https://") ? basePath : `https://${basePath}`);
-		return { path: basePath, sel: candidateSelector };
-	} catch {
-		return null;
-	}
+	return { path: basePath, sel: selector };
 }
 
 /**
@@ -1314,6 +1481,7 @@ export interface ReadUrlToolDetails {
 
 interface ReadUrlCacheEntry {
 	artifactId?: string;
+	artifactFailureDiagnostic?: string;
 	details: ReadUrlToolDetails;
 	image?: FetchImagePayload;
 	/** Complete URL output, including its preamble and body. */
@@ -1330,7 +1498,17 @@ interface ReadUrlCacheEntry {
 // a miss simply refetches, so correctness never depends on a hit.
 export const READ_URL_CACHE_MAX_KEYS = 64;
 
-const readUrlCache = new Map<string, ReadUrlCacheEntry>();
+// A transcript path alone cannot identify an adopted store. Keep the owner
+// snapshot internal; callers receive only the page, never its authority token.
+const readUrlCache = new Map<
+	string,
+	{
+		entry: ReadUrlCacheEntry;
+		artifactOwnerToken?: symbol;
+		sessionId?: string | null;
+		identityGeneration?: number;
+	}
+>();
 
 function getReadUrlCacheKey(session: ToolSession, requestedUrl: string, raw: boolean): string {
 	const sessionFile = session.getSessionFile();
@@ -1346,7 +1524,7 @@ export const readUrlCacheTestHooks = {
 	},
 	get retainedOutputChars(): number {
 		let total = 0;
-		for (const entry of new Set(readUrlCache.values())) total += entry.output.length;
+		for (const { entry } of new Set(readUrlCache.values())) total += entry.output.length;
 		return total;
 	},
 	reset(): void {
@@ -1404,8 +1582,16 @@ async function unlinkOwnedStaging(staging: string, dev: bigint, ino: bigint): Pr
  * Publish text at an explicit artifact path the way `ArtifactManager.save` does:
  * a temp file opened with `O_NOFOLLOW` and mode 0600, then rename. A symlink is
  * not followed. A pre-existing regular file is replaced, so mode 0644 is not kept.
+ * When `assertOwner` is provided, every staging await is fenced and the final
+ * rename is synchronous after the last owner check so publication cannot land
+ * on a path retired by a concurrent session change.
  */
-export async function publishExplicitArtifactText(destination: string, text: string): Promise<void> {
+export async function publishExplicitArtifactText(
+	destination: string,
+	text: string,
+	assertOwner?: () => void,
+): Promise<void> {
+	assertOwner?.();
 	const bytes = Buffer.from(text, "utf8");
 	const parent = path.dirname(destination);
 	// Bun.write created a missing parent. Match that when the allocated path's
@@ -1414,8 +1600,10 @@ export async function publishExplicitArtifactText(destination: string, text: str
 		await fs.lstat(parent);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		assertOwner?.();
 		await fs.mkdir(parent, { recursive: true, mode: 0o700 });
 	}
+	assertOwner?.();
 	// Keep the staging component a fixed length. A destination basename near NAME_MAX
 	// plus a UUID would make the temp name longer than the filesystem allows.
 	const staging = path.join(parent, `.artifact-${randomUUID()}.staging`);
@@ -1432,15 +1620,21 @@ export async function publishExplicitArtifactText(destination: string, text: str
 		const opened = await handle.stat({ bigint: true });
 		stagedDev = opened.dev;
 		stagedIno = opened.ino;
+		assertOwner?.();
 		if (process.platform !== "win32") await handle.chmod(0o600);
+		assertOwner?.();
 		await handle.writeFile(bytes);
+		assertOwner?.();
 		await handle.sync();
+		assertOwner?.();
 		const staged = await handle.stat({ bigint: true });
+		assertOwner?.();
 		if (process.platform !== "win32" && (Number(staged.mode) & 0o777) !== 0o600) {
 			throw new Error("artifact_publish_mode");
 		}
 		await handle.close();
 		handle = undefined;
+		assertOwner?.();
 
 		let existing: nodeFs.Stats | undefined;
 		try {
@@ -1451,8 +1645,16 @@ export async function publishExplicitArtifactText(destination: string, text: str
 		if (existing?.isSymbolicLink()) throw new Error("artifact_destination_symlink");
 		if (existing && !existing.isFile()) throw new Error("artifact_destination_not_file");
 
-		await fs.rename(staging, destination);
+		// Final owner check and publication share one synchronous turn. A fork
+		// during staging or sync therefore cannot rename into the retired path.
+		if (assertOwner) {
+			assertOwner();
+			nodeFs.renameSync(staging, destination);
+		} else {
+			await fs.rename(staging, destination);
+		}
 		const named = await fs.lstat(destination, { bigint: true });
+		assertOwner?.();
 		if (
 			!named.isFile() ||
 			named.isSymbolicLink() ||
@@ -1471,22 +1673,59 @@ export async function publishExplicitArtifactText(destination: string, text: str
 	}
 }
 
-async function persistReadUrlArtifact(session: ToolSession, output: string): Promise<string | undefined> {
-	const { path: artifactPath, id } = (await session.allocateOutputArtifact?.("read")) ?? {};
-	if (!artifactPath) return undefined;
-	await publishExplicitArtifactText(artifactPath, wrapUntrustedContent(output));
-	return id;
+async function persistReadUrlArtifact(
+	session: ToolSession,
+	output: string,
+	assertOwner: () => void,
+): Promise<{ artifactId?: string; failure?: string }> {
+	try {
+		const outcome = await awaitBoundedArtifactOperation(async () => {
+			assertOwner();
+			const { path: artifactPath, id } = (await session.allocateOutputArtifact?.("read")) ?? {};
+			assertOwner();
+			if (!artifactPath) return undefined;
+			await publishExplicitArtifactText(artifactPath, wrapUntrustedContent(output), assertOwner);
+			assertOwner();
+			return id;
+		}, "publication");
+		const failure = artifactSaveFailureText(outcome);
+		if (failure) return { failure };
+		if (outcome.status !== "settled" || !outcome.value) return {};
+		return { artifactId: outcome.value };
+	} catch {
+		return { failure: "no artifact reference is available" };
+	}
 }
 
-async function ensureReadUrlCacheArtifact(session: ToolSession, entry: ReadUrlCacheEntry): Promise<ReadUrlCacheEntry> {
-	if (entry.artifactId) return entry;
-	const artifactId = await persistReadUrlArtifact(session, entry.output);
-	return artifactId ? { ...entry, artifactId } : entry;
+async function ensureReadUrlCacheArtifact(
+	session: ToolSession,
+	entry: ReadUrlCacheEntry,
+	assertOwner: () => void,
+): Promise<ReadUrlCacheEntry> {
+	if (entry.artifactId || entry.artifactFailureDiagnostic) return entry;
+	const persisted = await persistReadUrlArtifact(session, entry.output, assertOwner);
+	if (persisted.artifactId) return { ...entry, artifactId: persisted.artifactId };
+	if (persisted.failure) return { ...entry, artifactFailureDiagnostic: persisted.failure };
+	return entry;
 }
 
 function cacheReadUrlEntry(session: ToolSession, requestedUrl: string, raw: boolean, entry: ReadUrlCacheEntry): void {
-	readUrlCache.set(getReadUrlCacheKey(session, requestedUrl, raw), entry);
-	readUrlCache.set(getReadUrlCacheKey(session, entry.details.finalUrl, raw), entry);
+	// The failure applies only to the attempt that produced this result; a later tool call may retry the save,
+	// while the current call never retries or links a late artifact. Keep the original entry object when it has no
+	// failure so callers holding the cached entry observe the same cache identity.
+	let cacheable = entry;
+	if (entry.artifactFailureDiagnostic !== undefined) {
+		const { artifactFailureDiagnostic: _artifactFailureDiagnostic, ...withoutFailure } = entry;
+		cacheable = withoutFailure;
+	}
+	const cached = {
+		entry: cacheable,
+		artifactOwnerToken: session.getArtifactOwnerToken?.(),
+		sessionId: session.getSessionId?.(),
+		identityGeneration: session.getSessionIdentityGeneration?.(),
+	};
+	readUrlCache.set(getReadUrlCacheKey(session, requestedUrl, raw), cached);
+	readUrlCache.set(getReadUrlCacheKey(session, entry.details.finalUrl, raw), cached);
 	while (readUrlCache.size > READ_URL_CACHE_MAX_KEYS) {
 		const oldest = readUrlCache.keys().next().value;
 		if (oldest === undefined) break;
@@ -1497,8 +1736,8 @@ function cacheReadUrlEntry(session: ToolSession, requestedUrl: string, raw: bool
 async function buildReadUrlCacheEntry(
 	session: ToolSession,
 	params: { path: string; raw?: boolean },
-	signal?: AbortSignal,
-	options?: { ensureArtifact?: boolean },
+	signal: AbortSignal | undefined,
+	options: { ensureArtifact?: boolean; assertOwner: () => void },
 ): Promise<ReadUrlCacheEntry> {
 	const { path: url, raw = false } = params;
 
@@ -1510,11 +1749,15 @@ async function buildReadUrlCacheEntry(
 
 	const storage = session.settings.getStorage();
 	const result = await renderUrl(url, effectiveTimeout, raw, session.settings, signal, storage);
+	options.assertOwner();
 	const built = buildUrlReadOutput(result, result.content);
-	const artifactId = options?.ensureArtifact ? await persistReadUrlArtifact(session, built.output) : undefined;
+	const persisted = options.ensureArtifact
+		? await persistReadUrlArtifact(session, built.output, options.assertOwner)
+		: undefined;
 
 	return {
-		artifactId,
+		artifactId: persisted?.artifactId,
+		...(persisted?.failure ? { artifactFailureDiagnostic: persisted.failure } : {}),
 		details: {
 			kind: "url",
 			url: result.url,
@@ -1537,11 +1780,22 @@ export async function loadReadUrlCacheEntry(
 	signal?: AbortSignal,
 	options?: { ensureArtifact?: boolean; preferCached?: boolean },
 ): Promise<ReadUrlCacheEntry> {
+	const assertOwner = captureToolArtifactOwner(session);
 	const raw = params.raw ?? false;
 	const cached = readUrlCache.get(getReadUrlCacheKey(session, params.path, raw));
-	if (options?.preferCached && cached) {
-		const prepared = options.ensureArtifact ? await ensureReadUrlCacheArtifact(session, cached) : cached;
+	if (
+		options?.preferCached &&
+		cached &&
+		cached.artifactOwnerToken === session.getArtifactOwnerToken?.() &&
+		cached.sessionId === session.getSessionId?.() &&
+		cached.identityGeneration === session.getSessionIdentityGeneration?.()
+	) {
+		const prepared = options.ensureArtifact
+			? await ensureReadUrlCacheArtifact(session, cached.entry, assertOwner)
+			: cached.entry;
+		assertOwner();
 		const materialized = await materializeReadUrlCacheEntry(session, prepared);
+		assertOwner();
 		if (materialized) {
 			cacheReadUrlEntry(session, params.path, raw, materialized);
 			return materialized;
@@ -1550,7 +1804,9 @@ export async function loadReadUrlCacheEntry(
 
 	const fresh = await buildReadUrlCacheEntry(session, params, signal, {
 		ensureArtifact: options?.ensureArtifact,
+		assertOwner,
 	});
+	assertOwner();
 	cacheReadUrlEntry(session, params.path, raw, fresh);
 	return fresh;
 }
@@ -1613,13 +1869,35 @@ function buildUrlReadOutput(result: FetchRenderResult, content: string): BuiltUr
 	};
 }
 
+function partialTailOrigin(
+	content: string,
+	truncation: TruncationResult,
+	direction: TruncationDirection,
+): { line: number; bytes: number; sourceBytes: number } | undefined {
+	if (direction === "head" || !truncation.lastLinePartial) return undefined;
+	const trailingNewline = content.length > 0 && content.charCodeAt(content.length - 1) === 0x0a;
+	const line = Math.max(1, truncation.totalLines - (trailingNewline ? 1 : 0));
+	const lineEnd = trailingNewline ? content.length - 1 : content.length;
+	const lineStart = content.lastIndexOf("\n", Math.max(0, lineEnd - 1)) + 1;
+	const sourceBytes = Buffer.byteLength(content.slice(lineStart, lineEnd), "utf-8");
+	// The legacy middle result wraps head + marker + partial tail, so its total
+	// outputBytes cannot stand in for the retained tail line.
+	const bytes =
+		direction === "both"
+			? Buffer.byteLength(truncation.content.slice(truncation.content.lastIndexOf("\n") + 1), "utf-8")
+			: (truncation.outputBytes ?? truncation.totalBytes);
+	return { line, bytes, sourceBytes };
+}
+
 export async function executeReadUrl(
 	session: ToolSession,
 	params: { path: string; raw?: boolean },
 	signal?: AbortSignal,
 	direction: TruncationDirection = "head",
 ): Promise<AgentToolResult<ReadUrlToolDetails>> {
+	const assertOwner = captureToolArtifactOwner(session);
 	let cacheEntry = await loadReadUrlCacheEntry(session, params, signal, { preferCached: true });
+	assertOwner();
 	// `head` intentionally retains the historical whole-output accounting so the
 	// existing URL golden remains byte-identical. Non-head directions account for
 	// and truncate only the body; preamble bytes/chars are never part of that cap.
@@ -1645,9 +1923,11 @@ export async function executeReadUrl(
 		maxLines: FETCH_DEFAULT_MAX_LINES,
 		direction: effectiveDirection,
 	});
+	const partialTailLine = partialTailOrigin(truncationInput, truncation, effectiveDirection);
 	const needsArtifact = truncation.truncated;
-	if (needsArtifact && !cacheEntry.artifactId) {
-		cacheEntry = await ensureReadUrlCacheArtifact(session, cacheEntry);
+	if (needsArtifact && !cacheEntry.artifactId && !cacheEntry.artifactFailureDiagnostic) {
+		cacheEntry = await ensureReadUrlCacheArtifact(session, cacheEntry, assertOwner);
+		assertOwner();
 		cacheReadUrlEntry(session, params.path, params.raw ?? false, cacheEntry);
 	}
 	const output =
@@ -1673,7 +1953,11 @@ export async function executeReadUrl(
 		resultBuilder.truncation(truncation, {
 			direction: effectiveDirection === "both" ? "middle" : effectiveDirection === "last" ? "tail" : "head",
 			artifactId: cacheEntry.artifactId,
+			...(cacheEntry.artifactFailureDiagnostic && !cacheEntry.artifactId
+				? { artifactFailureDiagnostic: cacheEntry.artifactFailureDiagnostic }
+				: {}),
 			...(effectiveDirection !== "head" ? { maxBytes: DEFAULT_MAX_BYTES } : {}),
+			...(partialTailLine ? { startLine: partialTailLine.line, partialLine: partialTailLine } : {}),
 		});
 	} else if (cacheEntry.details.truncated) {
 		const reportedText = effectiveDirection === "head" ? cacheEntry.output : truncationInput;
@@ -1745,7 +2029,7 @@ export function renderReadUrlResult(
 	const hasRedirect = details.url !== details.finalUrl;
 	const hasNotes = details.notes.length > 0;
 	const truncation = details.meta?.truncation;
-	const truncated = Boolean(details.truncated || truncation);
+	const truncated = Boolean(details.truncated || hasTruncatedOutput(truncation));
 
 	const header = renderStatusLine(
 		{

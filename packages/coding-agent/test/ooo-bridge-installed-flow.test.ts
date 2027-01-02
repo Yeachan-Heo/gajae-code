@@ -24,6 +24,17 @@ function result(text: string, meta: Record<string, unknown>): MCPToolCallResult 
 	};
 }
 
+function createEditor(): InteractiveModeContext["editor"] {
+	let editorText = "";
+	return {
+		getText: () => editorText,
+		setText: (text: string) => {
+			editorText = text;
+		},
+		addToHistory: vi.fn(),
+	} as unknown as InteractiveModeContext["editor"];
+}
+
 describe("installed ooo bridge flow", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
@@ -59,11 +70,11 @@ describe("installed ooo bridge flow", () => {
 			loaded.extensions,
 			loaded.runtime,
 			"/tmp/ooo-installed-flow",
-			{} as never,
+			SessionManager.inMemory("/tmp/ooo-installed-flow"),
 			{} as never,
 		);
 		const visibleMessages: AgentMessage[] = [];
-		const editor = { getText: () => "" } as InteractiveModeContext["editor"];
+		const editor = createEditor();
 		const ctx = {
 			session: {
 				extensionRunner: runner,
@@ -133,10 +144,10 @@ describe("installed ooo bridge flow", () => {
 			loaded.extensions,
 			loaded.runtime,
 			"/tmp/ooo-startup-overlap",
-			{} as never,
+			SessionManager.inMemory("/tmp/ooo-startup-overlap"),
 			{} as never,
 		);
-		const editor = { getText: () => "" } as InteractiveModeContext["editor"];
+		const editor = createEditor();
 		const onInputCallback = vi.fn();
 		const ctx = {
 			session: { extensionRunner: runner, isStreaming: false, isCompacting: false, queuedMessageCount: 0 },
@@ -196,6 +207,8 @@ describe("installed ooo bridge flow", () => {
 		vi.spyOn(runtimeMcpModule, "connectToServer").mockResolvedValue(connection);
 		const pendingBeforeSwitch = Promise.withResolvers<MCPToolCallResult>();
 		const pendingBeforeClear = Promise.withResolvers<MCPToolCallResult>();
+		const answeringBeforeSwitch = Promise.withResolvers<void>();
+		const answeringBeforeClear = Promise.withResolvers<void>();
 		const callSpy = vi
 			.spyOn(runtimeMcpModule, "callTool")
 			.mockResolvedValueOnce(
@@ -204,29 +217,36 @@ describe("installed ooo bridge flow", () => {
 					phase: "start",
 				}),
 			)
-			.mockImplementationOnce(() => pendingBeforeSwitch.promise)
+			.mockImplementationOnce(() => {
+				answeringBeforeSwitch.resolve();
+				return pendingBeforeSwitch.promise;
+			})
 			.mockResolvedValueOnce(
 				result("Session interview_before_clear\n\nAnother question?", {
 					session_id: "interview_before_clear",
 					phase: "start",
 				}),
 			)
-			.mockImplementationOnce(() => pendingBeforeClear.promise);
+			.mockImplementationOnce(() => {
+				answeringBeforeClear.resolve();
+				return pendingBeforeClear.promise;
+			});
 		const disconnectSpy = vi.spyOn(runtimeMcpModule, "disconnectServer").mockResolvedValue();
 		const examplePath = path.resolve(import.meta.dirname, "../examples/extensions/ooo-bridge.ts");
 		const loaded = await loadExtensions([examplePath], "/tmp/ooo-session-controls");
-		const runner = new ExtensionRunner(
-			loaded.extensions,
-			loaded.runtime,
-			"/tmp/ooo-session-controls",
-			{} as never,
-			{} as never,
-		);
+		expect(loaded.errors).toEqual([]);
 		const authStorage = await AuthStorage.create(":memory:");
 		const modelRegistry = new ModelRegistry(authStorage);
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected bundled model");
 		const sessionManager = SessionManager.inMemory("/tmp/ooo-session-controls");
+		const runner = new ExtensionRunner(
+			loaded.extensions,
+			loaded.runtime,
+			sessionManager.getCwd(),
+			sessionManager,
+			modelRegistry,
+		);
 		const settings = Settings.isolated();
 		const session = new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
@@ -236,11 +256,7 @@ describe("installed ooo bridge flow", () => {
 			extensionRunner: runner,
 		});
 		try {
-			const editor = {
-				getText: () => "",
-				setText: vi.fn(),
-				addToHistory: vi.fn(),
-			} as unknown as InteractiveModeContext["editor"];
+			const editor = createEditor();
 			const onInputCallback = vi.fn();
 			const ctx = {
 				session,
@@ -263,11 +279,19 @@ describe("installed ooo bridge flow", () => {
 			const controller = new InputController(ctx);
 			const composer = { ownsComposer: false, editor };
 
+			async function waitForDispatch(submission: Promise<void>, dispatched: Promise<void>, stage: string) {
+				const reached = await Promise.race([dispatched.then(() => true), submission.then(() => false)]);
+				if (!reached) {
+					throw new Error(`Submission completed before ${stage} (${callSpy.mock.calls.length} MCP calls)`);
+				}
+			}
+
 			await controller.submitText("ooo interview Before new", composer);
 			const answerBeforeSwitch = controller.submitText("pending answer before new", composer);
-			await Bun.sleep(0);
+			await waitForDispatch(answerBeforeSwitch, answeringBeforeSwitch.promise, "switch answer dispatch");
+			// submitText synchronously queues ordinary input behind the pending answer. Waiting for
+			// bridge dispatch would deadlock: both resets should discard that input before dispatch.
 			const queuedExplicitBeforeSwitch = controller.submitText("ooo interview queued before new", composer);
-			await Bun.sleep(10);
 			expect(callSpy).toHaveBeenCalledTimes(2);
 			await session.newSession();
 			pendingBeforeSwitch.resolve(
@@ -283,9 +307,8 @@ describe("installed ooo bridge flow", () => {
 
 			await controller.submitText("ooo interview Before clear", composer);
 			const answerBeforeClear = controller.submitText("pending answer before clear", composer);
-			await Bun.sleep(0);
+			await waitForDispatch(answerBeforeClear, answeringBeforeClear.promise, "clear answer dispatch");
 			const queuedExplicitBeforeClear = controller.submitText("ooo interview queued before clear", composer);
-			await Bun.sleep(10);
 			expect(callSpy).toHaveBeenCalledTimes(4);
 			await controller.submitText("/clear", composer);
 			pendingBeforeClear.resolve(
@@ -345,11 +368,11 @@ describe("installed ooo bridge flow", () => {
 		const disconnectSpy = vi.spyOn(runtimeMcpModule, "disconnectServer").mockResolvedValue();
 		const loaded = await loadExtensions([bridgeFile], cwd);
 		expect(loaded.errors).toEqual([]);
-		const runner = new ExtensionRunner(loaded.extensions, loaded.runtime, cwd, {} as never, {} as never);
 		const authStorage = await AuthStorage.create(":memory:");
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected bundled model");
 		const sessionManager = SessionManager.inMemory(cwd);
+		const runner = new ExtensionRunner(loaded.extensions, loaded.runtime, cwd, sessionManager, {} as never);
 		const settings = Settings.isolated();
 		const session = new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
@@ -358,14 +381,7 @@ describe("installed ooo bridge flow", () => {
 			modelRegistry: new ModelRegistry(authStorage),
 			extensionRunner: runner,
 		});
-		let editorText = "";
-		const editor = {
-			getText: () => editorText,
-			setText: (text: string) => {
-				editorText = text;
-			},
-			addToHistory: vi.fn(),
-		} as unknown as InteractiveModeContext["editor"];
+		const editor = createEditor();
 		// Prompt delivery is observed, not run: the session under test only clears.
 		const prompt = vi.fn(async () => {});
 		const ctx = {
@@ -408,9 +424,7 @@ describe("installed ooo bridge flow", () => {
 			connection,
 			callSpy,
 			disconnectSpy,
-			setDraft: (text: string) => {
-				editorText = text;
-			},
+			setDraft: (text: string) => editor.setText(text),
 			dispose: async () => {
 				await session.dispose();
 				authStorage.close();

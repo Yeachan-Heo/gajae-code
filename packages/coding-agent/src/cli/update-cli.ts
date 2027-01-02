@@ -836,6 +836,7 @@ export async function verifyMigrationTargetAdapterForTest(options: {
 
 function printRestartGuidance(): void {
 	console.log(chalk.dim(`Restart ${APP_NAME} to use the new version`));
+	console.log(chalk.dim(`Other open ${APP_NAME} sessions also need a restart`));
 }
 
 function printVerifiedVersion(expectedVersion: string): void {

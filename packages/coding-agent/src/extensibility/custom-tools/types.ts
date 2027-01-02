@@ -17,6 +17,9 @@ import type { Theme } from "../../modes/theme/theme";
 import type { ReadonlySessionManager } from "../../session/session-manager";
 import type { TodoItem } from "../../tools/todo-write";
 
+/** Provenance symbol linking a wrapped tool definition back to its source CustomTool. */
+export const CUSTOM_TOOL_SOURCE = Symbol("gjc.customToolSource");
+
 /** Alias for clarity */
 export type CustomToolUIContext = HookUIContext;
 
@@ -72,6 +75,8 @@ export interface CustomToolContext {
 	modelRegistry: ModelRegistry;
 	/** Credential-selection identity for provider authentication. */
 	credentialSessionId?: string;
+	/** Canonical session identity for session-sticky model selection. */
+	canonicalSessionId?: string;
 	/** Current model (may be undefined if no model is selected yet) */
 	model: Model | undefined;
 	/** Whether the agent is idle (not streaming) */

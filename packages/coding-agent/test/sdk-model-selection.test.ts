@@ -3733,7 +3733,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			}
 		});
 
-		test("a saved-model rebind to a non-video endpoint removes video_read from the final tools and prompt", async () => {
+		test("a saved-model rebind to a sampled-frame endpoint keeps video_read in the final tools and prompt", async () => {
 			const proxy = "proxy.commit.example.test";
 			await seedProviders({ openai: "api.openai.com" });
 			await authStorage.set("openai", [
@@ -3761,8 +3761,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				expect(initialMentionsVideo).toBe(true);
 				expect(session.model).toMatchObject({ provider: "openai", id: "gpt-6.3-astra" });
 				expect(session.model?.baseUrl).toContain(proxy);
-				expect(session.getActiveToolNames()).not.toContain("video_read");
-				expect(session.systemPrompt.some(block => block.includes("video_read"))).toBe(false);
+				expect(session.getActiveToolNames()).toContain("video_read");
+				expect(session.systemPrompt.some(block => block.includes("video_read"))).toBe(true);
 			} finally {
 				await session.dispose();
 			}
@@ -5795,9 +5795,10 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			const getAvailable = modelRegistry.getAvailable.bind(modelRegistry);
 			using _available = vi.spyOn(modelRegistry, "getAvailable").mockImplementation((...args) => {
 				const models = getAvailable(...args);
-				// Profile recovery snapshots `availableModels` right before this point; the commit is
-				// queued while the initial recovery is still suspended on its async preflight.
-				if (profileReads >= 2 && !commit) {
+				// Profile reads: (1) persisted-profile discovery, (2) inherited-profile checks, and
+				// (3) provisional profile recovery, whose `availableModels` snapshot is this call.
+				// Queue the commit while that initial recovery is suspended on its async preflight.
+				if (profileReads >= 3 && !commit) {
 					commit = queueCommit({ "fixture-commit": NEW });
 					hosts.held = true;
 				}
@@ -5854,7 +5855,9 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					return oldModel ? [oldModel] : [];
 				}
 				const models = getAvailable(...args);
-				if (profileReads >= 2 && !commit) {
+				// Profile reads: (1) persisted-profile discovery, (2) inherited-profile checks, and
+				// (3) provisional profile recovery, whose `availableModels` snapshot is this call.
+				if (profileReads >= 3 && !commit) {
 					oldModel = models.find(model => model.provider === "fixture-commit" && model.id === commitModel);
 					commit = queueCommit({ "fixture-commit": NEW });
 					hosts.held = true;

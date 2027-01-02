@@ -60,7 +60,7 @@ async function writeCommand(cwd: string, relativePath: string, content: string):
 
 function commandReport(name: string, filePath: string, detail: string): CustomizeDoctorReport {
 	return {
-		schemaVersion: 1,
+		schemaVersion: 2,
 		command: "customize doctor",
 		cwd: "/work",
 		generatedAt: "2026-01-01T00:00:00.000Z",
@@ -90,6 +90,7 @@ function commandReport(name: string, filePath: string, detail: string): Customiz
 						scope: "project",
 						path: filePath,
 						status: "stored-only",
+						severity: "info",
 						reason: "managed",
 						detail,
 						remediation: [`rename ${name}`],
@@ -441,7 +442,7 @@ describe.serial("slash command display", () => {
 				expect(text.includes("\u001b")).toBe(false);
 				expect(text.includes("\u0007")).toBe(false);
 				expect(TERMINAL_CONTROLS.test(text)).toBe(false);
-				expect(text).toContain(`  ${name}  [stored-only]`);
+				expect(text).toContain(`  ${name}  [stored-only/info]`);
 				expect(text).not.toContain("injected");
 			}),
 			{ seed: 20261029, numRuns: 64 },
@@ -450,7 +451,7 @@ describe.serial("slash command display", () => {
 		fc.assert(
 			fc.property(fc.stringMatching(/^[A-Za-z0-9 .:_-]{1,24}$/), name => {
 				const text = renderCustomizeDoctorText(commandReport(name, `/work/${name}.md`, "Stored plainly."));
-				expect(text).toContain(`  ${name}  [stored-only]`);
+				expect(text).toContain(`  ${name}  [stored-only/info]`);
 				expect(text).toContain("Stored plainly.");
 				expect(text).toContain(`/work/${name}.md`);
 			}),
@@ -524,8 +525,8 @@ describe.serial("slash command display", () => {
 		expect(text.includes("\u001b")).toBe(false);
 		expect(text.includes("injected-title-7f3a")).toBe(false);
 		expect(TERMINAL_CONTROLS.test(text)).toBe(false);
-		expect(text).toContain("  reviewzz  [stored-only]");
-		expect(text).toContain("  reviewzz-plain  [loaded]");
+		expect(text).toContain("  reviewzz  [stored-only/info]");
+		expect(text).toContain("  reviewzz-plain  [loaded/info]");
 	});
 
 	it.skipIf(process.platform === "win32")(
@@ -548,8 +549,8 @@ describe.serial("slash command display", () => {
 			const text = renderCustomizeDoctorText(report);
 			expect(text.includes("\u001b")).toBe(false);
 			expect(text.includes("file-title-7f3a")).toBe(false);
-			expect(text).toContain("  status  [stored-only]");
-			expect(text).toContain("  status-ok  [loaded]");
+			expect(text).toContain("  status  [stored-only/info]");
+			expect(text).toContain("  status-ok  [loaded/info]");
 		},
 	);
 

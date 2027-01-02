@@ -2,7 +2,7 @@ import { expect, setDefaultTimeout, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { CancelNotification, PromptRequest, SessionNotification } from "@agentclientprotocol/sdk/unstable";
-import { TempDir } from "@gajae-code/utils";
+
 import { waitForCondition } from "../../utils/test/helpers/wait-for";
 import packageJson from "../package.json" with { type: "json" };
 import { AcpAgent } from "../src/modes/acp/acp-agent";
@@ -11,6 +11,12 @@ import { writeBrokerDiscovery } from "../src/sdk/broker/discovery";
 import { SessionIndex } from "../src/sdk/broker/session-index";
 import { SESSION_INDEX_EVENT_VERSION } from "../src/sdk/broker/state-version";
 import { ACP_PROMPT_INFERENCE_TIMEOUT_MS } from "../src/sdk/prompt-watchdog";
+import { trackTempDirs } from "./helpers/tracked-temp-dirs";
+
+// The fixture aborts the ACP connection and removes its directory at once, but the
+// agent tears its sessions down asynchronously and reopens the session index,
+// recreating agent/sdk/sessions; the tracked sweep removes it at the end of the file.
+const trackedTemp = trackTempDirs();
 
 setDefaultTimeout(20_000);
 
@@ -117,7 +123,7 @@ async function createFixture(
 	// the response ordering of overlapping cancels).
 	const resolveAbortResponse = (entry: unknown): unknown =>
 		typeof entry === "function" ? (entry as () => unknown | Promise<unknown>)() : entry;
-	const tempDir = TempDir.createSync("@acp-prompt-settle-");
+	const tempDir = trackedTemp.tempDirSync("@acp-prompt-settle-");
 	const agentDir = path.join(tempDir.path(), "agent");
 	const cwd = path.join(tempDir.path(), "workspace");
 	const token = "acp-prompt-settle-token";
@@ -280,6 +286,7 @@ async function createFixture(
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
 		exitReceipts: 1,
+		acpParentEnrollment: 1,
 		subsessions: 1,
 		ownerId: "test-owner",
 		pid: process.pid,

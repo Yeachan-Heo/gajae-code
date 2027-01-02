@@ -1312,10 +1312,18 @@ async function resolveMemoryModel(options: {
 	fallbackRole: string;
 }): Promise<Model | undefined> {
 	const { modelRegistry, session, fallbackRole } = options;
-	const requestedModel = session.settings.getModelRole(fallbackRole) || session.settings.getModelRole("default");
+	const getEffectiveRole = (role: string) =>
+		typeof session.getEffectiveModelRole === "function"
+			? session.getEffectiveModelRole(role)
+			: session.settings.getModelRole(role);
+	const roleSettings =
+		typeof session.getEffectiveModelRole === "function"
+			? { getModelRole: (role: string) => getEffectiveRole(role) }
+			: session.settings;
+	const requestedModel = getEffectiveRole(fallbackRole) ?? getEffectiveRole("default");
 	if (requestedModel) {
 		const resolved = resolveModelRoleValue(requestedModel, modelRegistry.getAll(session.credentialSessionId), {
-			settings: session.settings,
+			settings: roleSettings,
 			matchPreferences: { usageOrder: session.settings.getStorage()?.getModelUsageOrder() },
 			modelRegistry,
 			sessionId: session.sessionId,

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
-import { mkdir, mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdir, rm, stat } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { SessionNotification } from "@agentclientprotocol/sdk/unstable";
@@ -15,6 +15,13 @@ import { SessionIndex } from "../src/sdk/broker/session-index";
 import { SESSION_INDEX_EVENT_VERSION } from "../src/sdk/broker/state-version";
 import { createSdkSurfaceFactory } from "../src/sdk/host/session-runtime";
 import { AuthStorage } from "../src/session/auth-storage";
+import { trackTempDirs } from "./helpers/tracked-temp-dirs";
+
+// The fixture aborts the ACP connection and removes its directory in the same
+// cleanup pass, but the agent tears its sessions down asynchronously and reopens
+// the session index, recreating .gjc/agent/sdk/sessions; the tracked sweep
+// removes it at the end of the file.
+const trackedTemp = trackTempDirs();
 
 /**
  * The ACP agent below is the production class and the model profile list comes from the
@@ -95,7 +102,7 @@ function modelsYaml(options: {
 }
 
 async function createFixture(yaml: string, options: { primaryControlSurface?: "cli" | "sdk" } = {}) {
-	const directory = await mkdtemp(path.join(os.tmpdir(), "gjc-acp-preset-gate-"));
+	const directory = await trackedTemp.mkdtemp(path.join(os.tmpdir(), "gjc-acp-preset-gate-"));
 	cleanup.push(() => rm(directory, { recursive: true, force: true }));
 	const agentDir = path.join(directory, ".gjc", "agent");
 	const cwd = path.join(directory, "workspace");
@@ -295,6 +302,7 @@ async function createFixture(yaml: string, options: { primaryControlSurface?: "c
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
 		exitReceipts: 1,
+		acpParentEnrollment: 1,
 		subsessions: 1,
 		ownerId: "test-owner",
 		pid: process.pid,

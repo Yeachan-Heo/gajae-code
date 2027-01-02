@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { validateOrdinaryGoalOperateInput } from "../../goals/state";
 import { PROVIDER_HUMAN_REPLY_ATTESTATION_TYPE, providerHumanReplyProof } from "../provider-human-reply-proof";
 import {
 	EXECUTION_APPROVAL_PROOF_FIELD,
@@ -181,6 +182,10 @@ export interface SdkClientOptions {
 	deadline?: number;
 	/** Optional client capabilities sent in the protocol hello handshake. */
 	capabilities?: readonly string[];
+	/** Request the broker-issued ACP parent-enrollment capability for this connection. */
+	acpParentEnrollment?: boolean;
+	/** Private ACP bootstrap credential; required before the broker issues the capability. */
+	acpBootstrapToken?: string;
 	/** Notification-provider credential used to attest this connection for human-blocked replies. */
 	providerHumanReplyCredential?: string;
 
@@ -397,6 +402,9 @@ export class SdkClient {
 	readonly #closeGraceMs: number;
 	readonly #deadline?: number;
 	readonly #capabilities?: readonly string[];
+	readonly #acpParentEnrollment: boolean;
+	readonly #acpBootstrapToken?: string;
+	#acpParentCapability?: string;
 	readonly #providerHumanReplyCredential?: string;
 	#currentSocketRecord: Incarnation | null = null;
 	#opening: Cycle | null = null;
@@ -426,6 +434,8 @@ export class SdkClient {
 		this.#deadline =
 			typeof options.deadline === "number" && Number.isFinite(options.deadline) ? options.deadline : undefined;
 		this.#capabilities = options.capabilities;
+		this.#acpParentEnrollment = options.acpParentEnrollment === true;
+		this.#acpBootstrapToken = options.acpBootstrapToken;
 		this.#providerHumanReplyCredential =
 			typeof options.providerHumanReplyCredential === "string" && options.providerHumanReplyCredential.length > 0
 				? options.providerHumanReplyCredential
@@ -543,11 +553,19 @@ export class SdkClient {
 		return this.supportsCapability(capability);
 	}
 
+	/** Broker-issued capability for ACP parent enrollment on the active connection. */
+	get acpParentCapability(): string | undefined {
+		return this.#acpParentCapability;
+	}
 	async control(
 		operation: string,
 		input: Record<string, unknown> = {},
 		options: SdkRequestOptions = {},
 	): Promise<unknown> {
+		if (operation === "mode.goal.operate") {
+			const invalid = validateOrdinaryGoalOperateInput(input);
+			if (invalid) throw new SdkClientError(invalid.code, invalid.message);
+		}
 		return await this.#request(
 			{
 				type: "control_request",
@@ -1079,6 +1097,10 @@ export class SdkClient {
 		try {
 			const url = new URL(this.#url);
 			url.searchParams.set("token", this.#token);
+			if (this.#acpParentEnrollment && this.#acpBootstrapToken) {
+				url.searchParams.set("acpParentEnrollment", "1");
+				url.searchParams.set("acpBootstrap", this.#acpBootstrapToken);
+			}
 			const socket = new WebSocket(url);
 			const incarnation: Incarnation = {
 				generation: ++this.#incarnationGeneration,
@@ -1397,6 +1419,12 @@ export class SdkClient {
 		);
 		incarnation.capabilities = capabilities;
 		incarnation.idleReleaseV1 = capabilities.has("session.release_idle.v1");
+		this.#acpParentCapability =
+			this.#acpParentEnrollment &&
+			typeof frame.acpParentCapability === "string" &&
+			frame.acpParentCapability.length > 0
+				? frame.acpParentCapability
+				: undefined;
 		this.connectionId = connectionId;
 		incarnation.phase = "active";
 		this.#currentSocketRecord = incarnation;
@@ -1408,8 +1436,8 @@ export class SdkClient {
 		incarnation.rejectHello = undefined;
 		if (deferSettlement && resolveHello) this.#deferMessageSettlement(resolveHello);
 		else resolveHello?.();
-		// Replay consumers must hold live frames immediately, even when the hello
-		// promise settles on a later task to avoid re-entering Bun's receiver.
+		// Reconnect observers must arm their replay barriers before the next live
+		// frame arrives; only promise settlement needs to yield past the receiver.
 		if (reconnecting) this.#notifyReconnectHandlers();
 	}
 

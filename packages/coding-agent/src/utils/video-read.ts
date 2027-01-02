@@ -32,15 +32,13 @@ const REATTACH = "The attached video changed or is unavailable. Attach the file 
 const PROBE_FAILED = "The decoder could not inspect this video.";
 const READ_FAILED = "The decoder could not read this interval.";
 const JPEG_PREFIX = "data:image/jpeg;base64,";
-const CODEX_PREVIEW_MAX_FRAMES = 8;
-const CODEX_PREVIEW_MAX_SIDE = 640;
-const CODEX_PREVIEW_MAX_INLINE_BYTES = 4 * 1024 * 1024;
-const CODEX_FOLLOWUP_MAX_FRAMES = 12;
-const CODEX_FOLLOWUP_MAX_SIDE = 1280;
-const CODEX_FOLLOWUP_MAX_INLINE_BYTES = 8 * 1024 * 1024;
-const CODEX_PREVIEW_UNAVAILABLE = "The video preview is unavailable. Attach the video again.";
-const CODEX_FRAME_LIMIT =
-	"The Codex video reader supports at most 12 frames. Use a shorter interval or lower frame rate.";
+const VIDEO_PREVIEW_MAX_FRAMES = 8;
+const VIDEO_PREVIEW_MAX_SIDE = 640;
+const VIDEO_PREVIEW_MAX_INLINE_BYTES = 4 * 1024 * 1024;
+const VIDEO_FOLLOWUP_MAX_FRAMES = 12;
+const VIDEO_FOLLOWUP_MAX_SIDE = 1280;
+const VIDEO_FOLLOWUP_MAX_INLINE_BYTES = 8 * 1024 * 1024;
+const VIDEO_FRAME_LIMIT = "The video reader supports at most 12 frames. Use a shorter interval or lower frame rate.";
 const AUDIO_LIMIT = "The video reader supports at most 20 minutes of audio. Use a shorter interval.";
 const SELECTION_MAX_FRAMES = 8;
 // Never let a file masquerade as a playlist, concat script or network stream.
@@ -97,23 +95,22 @@ export interface VideoReadExecutionOptions {
 	readonly remainingAudioBytes?: number;
 }
 
-async function withVideo<T>(
+function withVideo<T>(
 	reference: VideoReferenceContent,
 	signal: AbortSignal | undefined,
 	run: (input: VideoInput, info: VideoInfo) => Promise<T>,
 ): Promise<T | string> {
+	return withVideoFile(reference, signal, async input => run(input, await probe(input)));
+}
+
+async function withVideoFile<T>(
+	reference: VideoReferenceContent,
+	signal: AbortSignal | undefined,
+	run: (input: VideoInput) => Promise<T>,
+): Promise<T | string> {
 	if (signal?.aborted) return CANCELLED;
 	try {
-		return await withVerifiedMediaFile(
-			reference,
-			signal,
-			VIDEO_MESSAGES,
-			async input => {
-				const info = await probe(input);
-				return await run(input, info);
-			},
-			{ allowEmpty: false },
-		);
+		return await withVerifiedMediaFile(reference, signal, VIDEO_MESSAGES, run, { allowEmpty: false });
 	} catch (error) {
 		if (signal?.aborted) return CANCELLED;
 		return error instanceof MediaDiagnostic ? error.message : PROBE_FAILED;
@@ -147,7 +144,10 @@ function validSize(width: number, height: number): boolean {
 	);
 }
 
-async function probe(input: VideoInput): Promise<VideoInfo> {
+async function probeVideoStreams(input: VideoInput): Promise<{
+	streams: ProbeStream[];
+	format: { duration?: string; start_time?: string };
+}> {
 	const chunks: Uint8Array[] = [];
 	let bytes = 0;
 	await decode(input, "ffprobe", ["-print_format", "json", "-show_format", "-show_streams", input.arg], chunk => {
@@ -155,8 +155,11 @@ async function probe(input: VideoInput): Promise<VideoInfo> {
 		if (bytes > 8 * 1024 * 1024) throw new MediaDiagnostic(PROBE_FAILED);
 		chunks.push(chunk);
 	});
-	const { streams, format }: { streams: ProbeStream[]; format: { duration?: string; start_time?: string } } =
-		JSON.parse(Buffer.concat(chunks).toString());
+	return JSON.parse(Buffer.concat(chunks).toString());
+}
+
+async function probe(input: VideoInput): Promise<VideoInfo> {
+	const { streams, format } = await probeVideoStreams(input);
 	const videos = streams.filter(s => s.codec_type === "video" && s.disposition?.attached_pic !== 1);
 	const video = videos.find(s => s.disposition?.default === 1) ?? videos[0];
 	if (!video) throw new MediaDiagnostic("The file has no video stream.");
@@ -203,7 +206,7 @@ async function readFrames(
 	end: number,
 	options: VideoReadFrameOptions,
 	remaining: number,
-	// Codex seeks individual samples instead of decoding a whole long recording.
+	// Sampled previews seek individual samples instead of decoding a whole long recording.
 	singleFrameMaxSide?: number,
 	// Exact decoded positions need ffmpeg's frame-index selector, never average-fps arithmetic.
 	exactFrameIndex?: number,
@@ -360,12 +363,12 @@ async function probeFrameTimestamp(
 	return found;
 }
 
-function codexPreviewTimestamps(duration: number, sourceFps: number): number[] {
+function videoPreviewTimestamps(duration: number, sourceFps: number): number[] {
 	const shortCount = Math.max(1, Math.ceil(duration));
-	if (shortCount <= CODEX_PREVIEW_MAX_FRAMES) {
+	if (shortCount <= VIDEO_PREVIEW_MAX_FRAMES) {
 		return Array.from({ length: shortCount }, (_, index) => index);
 	}
-	const count = CODEX_PREVIEW_MAX_FRAMES;
+	const count = VIDEO_PREVIEW_MAX_FRAMES;
 	const fps = Number.isFinite(sourceFps) && sourceFps > 0 ? sourceFps : 1;
 	const margin = Math.min(duration * 0.25, Math.max(1.5 / fps, duration * 0.001, 0.01));
 	const last = Math.max(0, duration - margin);
@@ -382,7 +385,7 @@ function fitWithin(width: number, height: number, maxSide: number): { width: num
 	};
 }
 
-async function sampleCodexFrames(
+async function samplePreviewFrames(
 	input: VideoInput,
 	info: VideoInfo,
 	timestamps: number[],
@@ -403,10 +406,10 @@ async function sampleCodexFrames(
 }
 
 /**
- * Build bounded, aspect-preserving preview frames for the official Codex Astra route,
- * which rejects native video_read but accepts ordinary image input.
+ * Build bounded, aspect-preserving preview frames for models that accept image
+ * input and call tools instead of the native video tool.
  */
-export async function prepareCodexVideo(
+export async function prepareVideoPreview(
 	reference: VideoReferenceContent,
 	signal?: AbortSignal,
 ): Promise<VideoReferenceContent> {
@@ -431,14 +434,13 @@ export function withVideoPreview(
 	};
 }
 
-/** Explicit Codex follow-up for sampled frames and/or audio. Never resolves model paths. */
-export function readCodexVideoFrames(
+/** Follow-up sampled frames and/or audio for any sampled-video route. Never resolves model paths. */
+export function readSampledVideoFrames(
 	reference: VideoReferenceContent,
 	request: VideoReadSegmentRequest,
 	options?: VideoReadExecutionOptions,
 ): Promise<VideoReadMediaWireOutput | string> {
 	if (options?.signal?.aborted) return Promise.resolve(CANCELLED);
-	if (reference.codexPreview === undefined) return Promise.resolve(CODEX_PREVIEW_UNAVAILABLE);
 	return withVideo(reference, options?.signal, async (input, info) => {
 		const { startSeconds: start, endSeconds: requestedEnd, modalities, frames } = request;
 		if (!Number.isFinite(start) || !Number.isFinite(requestedEnd))
@@ -459,18 +461,18 @@ export function readCodexVideoFrames(
 			const { fps } = frames;
 			if (!Number.isFinite(fps) || fps <= 0) throw new MediaDiagnostic("Choose a positive frame rate.");
 			const count = Math.ceil((end - start) * fps);
-			if (count > CODEX_FOLLOWUP_MAX_FRAMES) throw new MediaDiagnostic(CODEX_FRAME_LIMIT);
-			const frameBudget = Math.min(remainingInline, CODEX_FOLLOWUP_MAX_INLINE_BYTES);
+			if (count > VIDEO_FOLLOWUP_MAX_FRAMES) throw new MediaDiagnostic(VIDEO_FRAME_LIMIT);
+			const frameBudget = Math.min(remainingInline, VIDEO_FOLLOWUP_MAX_INLINE_BYTES);
 			if (frameBudget <= 0) throw new MediaDiagnostic(VIDEO_LIMIT_DIAGNOSTIC);
 			const timestamps = Array.from({ length: count }, (_, i) => start + i / fps);
-			const sampled = await sampleCodexFrames(
+			const sampled = await samplePreviewFrames(
 				input,
 				info,
 				timestamps,
 				end,
 				frames,
 				frameBudget,
-				CODEX_FOLLOWUP_MAX_SIDE,
+				VIDEO_FOLLOWUP_MAX_SIDE,
 			);
 			output.frames = sampled;
 			remainingInline -= sampled.reduce((sum, frame) => sum + frame.image_url.length, 0);
@@ -509,8 +511,51 @@ async function readAudio(
 	// Use a seekable, private output so ffmpeg can finalize WAV/M4A headers.
 	using tmp = TempDir.createSync("gjc-video-audio-");
 	const output = path.join(tmp.path(), m4a ? "slice.m4a" : "slice.wav");
-	const seek = Math.max(0, start - 0.5);
 	const codec = m4a ? ["-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart"] : ["-c:a", "pcm_s16le"];
+	await writeVideoAudio(input, start, end, output, AUDIO_RATE, codec, maxBytes);
+	return prefix + (await Bun.file(output).bytes()).toBase64();
+}
+
+/** Extract the requested speech source to a caller-owned private WAV file and return its duration in seconds. */
+export function extractVideoTranscriptAudio(
+	reference: VideoReferenceContent,
+	output: string,
+	range: { startSeconds: number; endSeconds: number } | undefined,
+	signal?: AbortSignal,
+): Promise<number | string> {
+	return withVideoFile(reference, signal, async input => {
+		const { streams, format } = await probeVideoStreams(input);
+		const video = streams.find(stream => stream.codec_type === "video" && stream.disposition?.attached_pic !== 1);
+		const audio = streams.find(stream => stream.codec_type === "audio");
+		if (!video) throw new MediaDiagnostic("The file has no video stream.");
+		if (!audio) throw new MediaDiagnostic("This video has no audio track.");
+		const duration = Number(format.duration) || Number(audio.duration) || Number(video.duration);
+		const start = range?.startSeconds ?? 0;
+		const end =
+			range && !Number.isFinite(duration) ? range.endSeconds : Math.min(range?.endSeconds ?? duration, duration);
+		if (!Number.isFinite(start) || start < 0 || !Number.isFinite(end) || end - start < 0.02) {
+			throw new MediaDiagnostic("Choose a nonempty audio interval inside the video.");
+		}
+		if (end - start > MAX_AUDIO_DURATION_SECONDS) throw new MediaDiagnostic(AUDIO_LIMIT);
+		const rate = 16_000;
+		const maxBytes = Math.ceil((end - start) * rate) * 2 + 1024;
+		await writeVideoAudio(input, start, end, output, rate, ["-map", "0:a:0", "-c:a", "pcm_s16le"], maxBytes);
+		return end - start;
+	});
+}
+
+async function writeVideoAudio(
+	input: VideoInput,
+	start: number,
+	end: number,
+	output: string,
+	rate: number,
+	codec: string[],
+	maxBytes: number,
+): Promise<void> {
+	const seek = Math.max(0, start - 0.5);
+	// Seeking to zero can make FFmpeg skip real samples at the start of MP4/AAC audio.
+	const inputSeek = seek > 0 ? ["-ss", seek.toFixed(6)] : [];
 	await decode(
 		input,
 		"ffmpeg",
@@ -518,19 +563,18 @@ async function readAudio(
 			"-nostdin",
 			"-abort_on",
 			"empty_output",
-			"-ss",
-			seek.toFixed(6),
+			...inputSeek,
 			"-i",
 			input.arg,
 			"-ss",
 			(start - seek).toFixed(6),
 			"-t",
-			duration.toFixed(6),
+			(end - start).toFixed(6),
 			"-vn",
 			"-ac",
 			"1",
 			"-ar",
-			String(AUDIO_RATE),
+			String(rate),
 			...codec,
 			...STRIP_METADATA_ARGS,
 			"-fs",
@@ -542,7 +586,6 @@ async function readAudio(
 	const audio = Bun.file(output);
 	if (audio.size > maxBytes) throw new MediaDiagnostic(VIDEO_LIMIT_DIAGNOSTIC);
 	if (audio.size < 600) throw new MediaDiagnostic("The decoder produced too little audio for this interval.");
-	return prefix + (await audio.bytes()).toBase64();
 }
 
 /** Approximate CFR placement only when ffprobe cannot report the decoded frame's real time. */
@@ -566,20 +609,20 @@ export function readVideoSelection(
 	options?: VideoReadExecutionOptions,
 ): Promise<{ metadata: VideoMetadataWireOutput; frames: NonNullable<VideoReadMediaWireOutput["frames"]> } | string> {
 	return withVideo(reference, options?.signal, async (input, info) => {
-		const limit = selection ? CODEX_FOLLOWUP_MAX_INLINE_BYTES : CODEX_PREVIEW_MAX_INLINE_BYTES;
+		const limit = selection ? VIDEO_FOLLOWUP_MAX_INLINE_BYTES : VIDEO_PREVIEW_MAX_INLINE_BYTES;
 		const remaining = Math.min(options?.remainingInlineBytes ?? limit, limit);
 		if (!Number.isFinite(remaining) || remaining <= 0) throw new MediaDiagnostic(VIDEO_LIMIT_DIAGNOSTIC);
 		if (!selection) {
 			const { metadata } = info;
-			const timestamps = codexPreviewTimestamps(metadata.duration_seconds, metadata.source_fps ?? 0);
-			const frames = await sampleCodexFrames(
+			const timestamps = videoPreviewTimestamps(metadata.duration_seconds, metadata.source_fps ?? 0);
+			const frames = await samplePreviewFrames(
 				input,
 				info,
 				timestamps,
 				metadata.duration_seconds,
 				{ fps: 1 },
 				remaining,
-				CODEX_PREVIEW_MAX_SIDE,
+				VIDEO_PREVIEW_MAX_SIDE,
 			);
 			return { metadata, frames };
 		}
@@ -597,7 +640,7 @@ export function readVideoSelection(
 					metadata.duration_seconds,
 					{ fps: 1 },
 					remaining,
-					CODEX_FOLLOWUP_MAX_SIDE,
+					VIDEO_FOLLOWUP_MAX_SIDE,
 					frameIndex,
 				);
 			} catch (error) {
@@ -618,14 +661,14 @@ export function readVideoSelection(
 			const { metadata } = info;
 			if (!Number.isFinite(timestamp) || timestamp < 0 || timestamp >= metadata.duration_seconds)
 				throw new MediaDiagnostic("Choose a timestamp inside the video.");
-			const frames = await sampleCodexFrames(
+			const frames = await samplePreviewFrames(
 				input,
 				info,
 				[timestamp],
 				metadata.duration_seconds,
 				{ fps: 1 },
 				remaining,
-				CODEX_FOLLOWUP_MAX_SIDE,
+				VIDEO_FOLLOWUP_MAX_SIDE,
 			);
 			return { metadata, frames };
 		}
@@ -637,14 +680,14 @@ export function readVideoSelection(
 			const { metadata } = info;
 			const end = Math.min(requestedEnd, metadata.duration_seconds);
 			if (start < 0 || start >= end) throw new MediaDiagnostic("Choose a nonempty interval inside the video.");
-			const frames = await sampleCodexFrames(
+			const frames = await samplePreviewFrames(
 				input,
 				info,
 				selectionRangeTimestamps(start, end, metadata.source_fps),
 				end,
 				{ fps: 1 },
 				remaining,
-				CODEX_FOLLOWUP_MAX_SIDE,
+				VIDEO_FOLLOWUP_MAX_SIDE,
 			);
 			return { metadata, frames };
 		}

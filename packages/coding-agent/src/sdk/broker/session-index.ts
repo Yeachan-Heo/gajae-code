@@ -177,6 +177,8 @@ export interface SessionIndexEvent {
 	closeCapability?: string;
 	hostUnregisteredReason?: HostUnregisteredReason;
 	terminalUncertain?: boolean;
+	/** Broker-private proof that an ordinary close recovery settled this row. */
+	terminalUncertainRecovered?: true;
 	/**
 	 * Distinguishes the terminal-uncertain claim written by a forced stop of a
 	 * stale-endpoint session from the one written by the fail-closed tail of an
@@ -186,6 +188,16 @@ export interface SessionIndexEvent {
 	forcedStaleRelease?: boolean;
 	/** OS process incarnation (C1); absent on legacy v1/v2 events. */
 	hostIncarnation?: string;
+	/**
+	 * Normalized host session-storage module bound to this host's transcripts.
+	 * Absent means the default file store or a registration predating provider binding.
+	 */
+	hostStorageModule?: string;
+	/**
+	 * Effective-store identity marker read from the host's configured store at registration.
+	 * Broker-private: never returned by session list or any SDK response.
+	 */
+	hostStorageIdentity?: string;
 	/** Present on host_heartbeat checkpoints (C2). */
 	activity?: SessionActivity;
 	masterRole?: MasterRoleAttestationV2;
@@ -217,9 +229,15 @@ export interface IndexedSession {
 	closeCapability?: string;
 	hostUnregisteredReason?: HostUnregisteredReason;
 	terminalUncertain?: boolean;
+	/** Broker-private proof that an ordinary close recovery settled this row. */
+	terminalUncertainRecovered?: true;
 	/** True only for a terminal-uncertain claim written by a forced stale-worktree release. */
 	forcedStaleRelease?: boolean;
 	hostIncarnation?: string;
+	/** Normalized host session-storage module bound to this host; absent for the default file store. */
+	hostStorageModule?: string;
+	/** Broker-private effective-store identity bound to this live host's transcripts. */
+	hostStorageIdentity?: string;
 	identityProvenance: SessionIdentityProvenance;
 	activity?: SessionActivity;
 	/** Wall-clock timestamp of the latest admitted heartbeat, when one exists. */
@@ -730,6 +748,12 @@ function projectIdentity(
 	const evidenceTs = Math.max(heartbeat?.ts ?? 0, latest.type === "host_registered" ? latest.ts : 0);
 	const heartbeatFresh = evidenceTs > 0 && now - evidenceTs < 2 * SESSION_HEARTBEAT_INTERVAL_MS;
 	const recordedIncarnation = effectiveIncarnation(latest);
+	const registrationHostStorageModule = state.registration
+		? state.registration.hostStorageModule
+		: latest.hostStorageModule;
+	const registrationHostStorageIdentity = state.registration
+		? state.registration.hostStorageIdentity
+		: latest.hostStorageIdentity;
 	// OS incarnation probes are never taken while the machine-global index lock is
 	// held (#4544): callers that already probed pass the observation in, and
 	// unlocked callers probe directly. On Windows a probe can spawn powershell.exe
@@ -758,10 +782,15 @@ function projectIdentity(
 		...(latest.closeCapability === undefined ? {} : { closeCapability: latest.closeCapability }),
 		...(hostUnregisteredReason === undefined ? {} : { hostUnregisteredReason }),
 		terminalUncertain,
+		...(latest.terminalUncertainRecovered === true ? { terminalUncertainRecovered: true as const } : {}),
 		...(latest.forcedStaleRelease === true ? { forcedStaleRelease: true } : {}),
 		indexSeq: latest.indexSeq,
 		hostIncarnation: latest.hostIncarnation,
 		masterRole: latest.masterRole,
+		...(registrationHostStorageModule === undefined ? {} : { hostStorageModule: registrationHostStorageModule }),
+		...(registrationHostStorageIdentity === undefined
+			? {}
+			: { hostStorageIdentity: registrationHostStorageIdentity }),
 		identityProvenance: recordedIncarnation === undefined ? "legacy" : "composite",
 		...(latest.filesystemScope === "cwd" || state.registration?.filesystemScope === "cwd"
 			? { filesystemScope: "cwd" as const }
@@ -2838,6 +2867,143 @@ export class SessionIndex {
 		});
 	}
 
+	/**
+	 * Record an ordinary terminal close for one exact terminal-uncertain identity.
+	 * The caller has already proved that this exact host process exited and its
+	 * endpoint is gone; this only settles the index fence under the index lock
+	 * when the row still names that same exact identity, has no newer generation,
+	 * and remains the sole unresolved identity for the session.
+	 */
+	async closeTerminalUncertainIfCurrent(expected: {
+		sessionId: string;
+		locator: SessionLocatorV2;
+		endpointGeneration: number;
+		pid: number;
+		indexSeq: number;
+		endpointMtimeMs?: number;
+		endpointFileId?: string;
+		lifecycleRequestId?: string;
+		processIncarnation?: string;
+		hostIncarnation?: string;
+	}): Promise<boolean> {
+		const indexPath = path.resolve(logFor(this.#agentDir));
+		return await SessionIndex.#enqueue(indexPath, async () => {
+			await fs.mkdir(dirFor(this.#agentDir), { recursive: true, mode: 0o700 });
+			return await withSessionIndexLock("terminal uncertain close", this.#agentDir, async () => {
+				await this.#replayUnderLock();
+				if (this.#corruptSuffix)
+					throw new Error("Cannot close a terminal-uncertain session from a corrupt session index");
+				const identities = this.listSessionIdentities(new Map(), new Set([expected.sessionId]));
+				const expectedRoot = resolveEquivalentPath(expected.locator.stateRoot);
+				const expectedCwd = resolveEquivalentPath(expected.locator.cwd);
+				const target = identities.find(
+					session =>
+						session.sessionId === expected.sessionId &&
+						session.endpointGeneration === expected.endpointGeneration &&
+						session.pid === expected.pid &&
+						session.endpointMtimeMs === expected.endpointMtimeMs &&
+						session.endpointFileId === expected.endpointFileId &&
+						session.lifecycleRequestId === expected.lifecycleRequestId &&
+						session.processIncarnation === expected.processIncarnation &&
+						session.hostIncarnation === expected.hostIncarnation &&
+						session.indexSeq === expected.indexSeq &&
+						resolveEquivalentPath(session.locator.cwd) === expectedCwd &&
+						resolveEquivalentPath(session.locator.stateRoot) === expectedRoot,
+				);
+				if (!target?.terminalUncertain || target.terminal || target.ambiguous || target.forcedStaleRelease === true)
+					return false;
+				if (
+					identities.some(
+						session =>
+							session.sessionId === expected.sessionId &&
+							session !== target &&
+							(!session.terminal || session.endpointGeneration > target.endpointGeneration),
+					)
+				)
+					return false;
+				const unsigned: Omit<SessionIndexEvent, "checksum"> = {
+					version: SESSION_INDEX_EVENT_VERSION,
+					indexSeq: this.indexSeq + 1,
+					ts: Date.now(),
+					type: "host_unregistered",
+					sessionId: target.sessionId,
+					locator: target.locator,
+					endpointGeneration: target.endpointGeneration,
+					pid: target.pid,
+					...(target.processIncarnation === undefined ? {} : { processIncarnation: target.processIncarnation }),
+					...(target.hostIncarnation === undefined ? {} : { hostIncarnation: target.hostIncarnation }),
+					...(target.endpointMtimeMs === undefined ? {} : { endpointMtimeMs: target.endpointMtimeMs }),
+					...(target.endpointFileId === undefined ? {} : { endpointFileId: target.endpointFileId }),
+					...(target.lifecycleRequestId === undefined ? {} : { lifecycleRequestId: target.lifecycleRequestId }),
+					hostUnregisteredReason: "process_exited",
+					terminalUncertainRecovered: true,
+				};
+				const event: SessionIndexEvent = { ...unsigned, checksum: sessionIndexChecksum(unsigned) };
+				await appendSync(logFor(this.#agentDir), JSON.stringify(event));
+				await this.#refreshUnderLock();
+				await this.#recordExitReceiptUnderLock(event);
+				if ((await fs.stat(logFor(this.#agentDir))).size >= ROTATE_BYTES) await this.#rotate();
+				return true;
+			});
+		});
+	}
+
+	/**
+	 * True when an exact close-recovered terminal identity already exists after a
+	 * concurrent recovery or a restart before ledger settlement. Other unresolved
+	 * identities or a newer generation keep the answer false.
+	 */
+	async isTerminalUncertainRecoveredMatch(expected: {
+		sessionId: string;
+		locator: SessionLocatorV2;
+		endpointGeneration: number;
+		pid: number;
+		indexSeq: number;
+		endpointMtimeMs?: number;
+		endpointFileId?: string;
+		lifecycleRequestId?: string;
+		processIncarnation?: string;
+		hostIncarnation?: string;
+	}): Promise<boolean> {
+		const indexPath = path.resolve(logFor(this.#agentDir));
+		return await SessionIndex.#enqueue(indexPath, async () => {
+			await fs.mkdir(dirFor(this.#agentDir), { recursive: true, mode: 0o700 });
+			return await withSessionIndexLock("recovered terminal uncertain match", this.#agentDir, async () => {
+				await this.#replayUnderLock();
+				if (this.#corruptSuffix)
+					throw new Error("Cannot inspect a recovered terminal-uncertain session from a corrupt session index");
+				const identities = this.listSessionIdentities(new Map(), new Set([expected.sessionId]));
+				const expectedRoot = resolveEquivalentPath(expected.locator.stateRoot);
+				const expectedCwd = resolveEquivalentPath(expected.locator.cwd);
+				const target = identities.find(
+					session =>
+						session.sessionId === expected.sessionId &&
+						session.endpointGeneration === expected.endpointGeneration &&
+						session.pid === expected.pid &&
+						session.endpointMtimeMs === expected.endpointMtimeMs &&
+						session.endpointFileId === expected.endpointFileId &&
+						session.lifecycleRequestId === expected.lifecycleRequestId &&
+						session.processIncarnation === expected.processIncarnation &&
+						session.hostIncarnation === expected.hostIncarnation &&
+						session.indexSeq > expected.indexSeq &&
+						resolveEquivalentPath(session.locator.cwd) === expectedCwd &&
+						resolveEquivalentPath(session.locator.stateRoot) === expectedRoot &&
+						session.terminal === true &&
+						session.terminalUncertain !== true &&
+						session.ambiguous !== true &&
+						session.terminalUncertainRecovered === true,
+				);
+				if (!target) return false;
+				return !identities.some(
+					session =>
+						session.sessionId === expected.sessionId &&
+						session !== target &&
+						(!session.terminal || session.endpointGeneration > target.endpointGeneration),
+				);
+			});
+		});
+	}
+
 	#exitReceiptIdentityContext(expected: SessionExitReceiptIdentity):
 		| {
 				target: IndexedSession;
@@ -3696,6 +3862,8 @@ export class SessionIndex {
 							...(row.hostIncarnation === undefined ? {} : { hostIncarnation: row.hostIncarnation }),
 							...(row.masterRole === undefined ? {} : { masterRole: row.masterRole }),
 							...(row.filesystemScope === undefined ? {} : { filesystemScope: row.filesystemScope }),
+							...(row.hostStorageModule === undefined ? {} : { hostStorageModule: row.hostStorageModule }),
+							...(row.hostStorageIdentity === undefined ? {} : { hostStorageIdentity: row.hostStorageIdentity }),
 							// Preserve the host's last observed activity state while this
 							// broker-owned heartbeat only renews liveness. A live idle host
 							// must not be rewritten as active merely because its pid is alive.
@@ -3812,6 +3980,8 @@ export class SessionIndex {
 					indexSeq: event.indexSeq,
 					hostIncarnation: event.hostIncarnation,
 					masterRole: event.masterRole,
+					...(event.hostStorageModule === undefined ? {} : { hostStorageModule: event.hostStorageModule }),
+					...(event.hostStorageIdentity === undefined ? {} : { hostStorageIdentity: event.hostStorageIdentity }),
 					...(event.ephemeral ? { ephemeral: true } : {}),
 					notificationsOptOut: event.notificationsOptOut,
 					...(event.filesystemScope === undefined ? {} : { filesystemScope: event.filesystemScope }),

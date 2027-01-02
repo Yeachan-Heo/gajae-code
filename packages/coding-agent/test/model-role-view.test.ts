@@ -166,6 +166,27 @@ describe("resolveDefaultModelRoleView", () => {
 		expect(view.displayThinkingLevel).toBe(ThinkingLevel.High);
 	});
 
+	test("distinguishes an explicitly cleared default from an unset default", () => {
+		const settings = Settings.isolated({ modelRoles: { default: headA } });
+		const cleared = resolveDefaultModelRoleView({
+			savedChain: [],
+			savedCleared: true,
+			settings,
+			modelRegistry: registry,
+			liveModel: modelB,
+			liveThinkingLevel: ThinkingLevel.High,
+		});
+		expect(cleared.relation).toBe("cleared");
+		expect(cleared.displayModel).toBe(modelB);
+		const unset = resolveDefaultModelRoleView({
+			savedChain: [],
+			settings,
+			modelRegistry: registry,
+			liveModel: modelB,
+		});
+		expect(unset.relation).toBe("none");
+	});
+
 	test("marks an unresolvable saved head as unavailable without hiding the live model", () => {
 		const settings = Settings.isolated({ modelRoles: { default: "missing-provider/missing:medium" } });
 		const live = resolveDefaultModelRoleView({

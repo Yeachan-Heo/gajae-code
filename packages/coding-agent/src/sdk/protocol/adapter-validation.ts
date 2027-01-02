@@ -1,3 +1,4 @@
+import { validateOrdinaryGoalOperateInput } from "../../goals/state";
 import { MAX_STAGED_PROMPT_IMAGES } from "../../utils/image-limits";
 
 const RELOAD_COMPONENTS = new Set(["config", "models", "skills", "extensions", "tools"]);
@@ -141,6 +142,10 @@ export function validateAdapterControl(
 				message: "runtime.reload components must be drawn from config, models, skills, extensions, or tools.",
 			};
 		}
+	}
+	if (operation === "mode.goal.operate") {
+		const goalError = validateOrdinaryGoalOperateInput(input);
+		if (goalError) return goalError;
 	}
 	if (
 		operation === "service_tier.set" &&

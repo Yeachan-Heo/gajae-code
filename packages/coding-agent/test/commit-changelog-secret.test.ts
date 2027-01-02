@@ -168,6 +168,16 @@ describe("runChangelogFlow changelog persistence", () => {
 		}
 	});
 
+	it("redacts echoed Olostep assignments before writing and staging CHANGELOG.md", async () => {
+		const key = "opaque-olostep-value-12345";
+		scriptCompleteSimple({ Added: [`document OLOSTEP_API_KEY=${key}`] });
+		const cwd = await initRepo();
+		for (const entry of [await runFlow(cwd), await stagedChangelog(cwd)]) {
+			expect(entry).not.toContain(key);
+			expect(entry).toContain("- document OLOSTEP_API_KEY=[REDACTED_SECRET]");
+		}
+	});
+
 	it("redacts echoed TinyFish assignments before writing and staging CHANGELOG.md", async () => {
 		const key = "opaque-tinyfish-value-12345";
 		scriptCompleteSimple({ Added: [`document TINYFISH_API_KEY=${key}`] });

@@ -4,8 +4,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
 import { getBundledModel, type Message } from "@gajae-code/ai";
-import { getAgentDir, Snowflake, setAgentDir } from "@gajae-code/utils";
+import { getAgentDir, Snowflake, setAgentDir, withTimeout } from "@gajae-code/utils";
 import { AsyncJobManager } from "../../src/async";
+import { prepareAsyncDeliveryText } from "../../src/async/result-formatting";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import type { ExtensionRunner } from "../../src/extensibility/extensions/runner";
@@ -16,11 +17,16 @@ import { CURRENT_SESSION_VERSION } from "../../src/sdk/session-readonly/format";
 import { AgentSession, type AgentSessionEvent } from "../../src/session/agent-session";
 import { ArtifactManager } from "../../src/session/artifacts";
 import { AuthStorage } from "../../src/session/auth-storage";
+import { createArtifactNamespace } from "../../src/session/internal/artifact-namespace";
+import {
+	ManagedSessionDescendantStore,
+	managedDirectoryRoot,
+} from "../../src/session/internal/managed-session-storage";
 import { SessionManager, SessionManagerTestHooks } from "../../src/session/session-manager";
 import { FileSessionStorage } from "../../src/session/session-storage";
-import { TaskTool } from "../../src/task";
+import { AgentOutputManager, TaskTool } from "../../src/task";
 import * as discoveryModule from "../../src/task/discovery";
-import type { AgentDefinition, TaskParams } from "../../src/task/types";
+import type { AgentDefinition, SingleResult, TaskParams } from "../../src/task/types";
 import type { ToolSession } from "../../src/tools";
 import { EventBus } from "../../src/utils/event-bus";
 
@@ -76,7 +82,7 @@ function createAssistantMessage(text: string): Message {
 	};
 }
 
-function createYieldingSession(output: string): AgentSession {
+function createYieldingSession(output: string, onPrompt?: () => void | Promise<void>): AgentSession {
 	const listeners: Array<(event: AgentSessionEvent) => void> = [];
 	const state = { messages: [] as Message[] };
 	const emit = (event: AgentSessionEvent) => {
@@ -103,6 +109,7 @@ function createYieldingSession(output: string): AgentSession {
 			};
 		},
 		prompt: async () => {
+			await onPrompt?.();
 			state.messages.push(assistantMessage);
 			emit({
 				type: "tool_execution_end",
@@ -447,6 +454,194 @@ describe("task no-session output refs", () => {
 		expect(await pathExists(root)).toBe(false);
 	});
 
+	it("rejects a delayed task before adopting a successor session's store", async () => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [TEST_AGENT], projectAgentsDir: null });
+		const successorRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-task-owner-change-store-"));
+		const successorManager = new ArtifactManager(successorRoot);
+		let ownerToken = Symbol("predecessor-owner");
+		const session = createSession(null, `owner-change-store-${Snowflake.next()}`);
+		session.getArtifactOwnerToken = () => ownerToken;
+		session.getSessionIdentityGeneration = () => 1;
+		session.ensureArtifactManager = async () => {
+			await Promise.resolve();
+			ownerToken = Symbol("successor-owner");
+			return successorManager;
+		};
+		session.isArtifactManagerAuthorized = candidate => candidate === successorManager;
+
+		const asyncManager = new AsyncJobManager({ onJobComplete: async () => {} });
+		AsyncJobManager.setInstance(asyncManager);
+		const register = vi.spyOn(asyncManager, "register");
+		try {
+			const tool = await TaskTool.create(session);
+			const pending = tool.execute("tool-call", {
+				agent: "executor",
+				tasks: [{ id: "NoSession", description: "produce output", assignment: "Return a result." }],
+			} as TaskParams);
+
+			await expect(pending).rejects.toThrow("Tool session owner changed");
+			expect(register).not.toHaveBeenCalled();
+			expect(session.getArtifactsDir?.()).toBeNull();
+			expect(await fs.readdir(successorRoot)).toEqual([]);
+		} finally {
+			await asyncManager.dispose({ timeoutMs: 100 });
+			await session.disposeSession();
+			await fs.rm(successorRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("rejects a task after an owner change while output IDs are being allocated", async () => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [TEST_AGENT], projectAgentsDir: null });
+		let ownerToken = Symbol("predecessor-owner");
+		const session = createSession(null, `owner-change-ids-${Snowflake.next()}`);
+		session.getArtifactOwnerToken = () => ownerToken;
+		session.getSessionIdentityGeneration = () => 1;
+		// Session-lifetime storage installs its own output manager during admission.
+		const allocateBatch = vi
+			.spyOn(AgentOutputManager.prototype, "allocateBatch")
+			.mockImplementationOnce(async ids => {
+				await Promise.resolve();
+				ownerToken = Symbol("successor-owner");
+				return ids.map(id => `0-${id}`);
+			});
+
+		const asyncManager = new AsyncJobManager({ onJobComplete: async () => {} });
+		AsyncJobManager.setInstance(asyncManager);
+		const register = vi.spyOn(asyncManager, "register");
+		try {
+			const tool = await TaskTool.create(session);
+			const pending = tool.execute("tool-call", {
+				agent: "executor",
+				tasks: [{ id: "NoSession", description: "produce output", assignment: "Return a result." }],
+			} as TaskParams);
+
+			await expect(pending).rejects.toThrow("Tool session owner changed");
+			expect(allocateBatch).toHaveBeenCalledTimes(1);
+			expect(register).not.toHaveBeenCalled();
+		} finally {
+			await asyncManager.dispose({ timeoutMs: 100 });
+			await session.disposeSession();
+		}
+	});
+
+	it.each([
+		"release-a",
+		"replace-b",
+	] as const)("does not write output body or metadata into an explicit path retired during child execution (%s)", async mode => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [TEST_AGENT], projectAgentsDir: null });
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-task-explicit-retired-"));
+		const sessionAFile = path.join(root, "session-a.jsonl");
+		const sessionBFile = path.join(root, "session-b.jsonl");
+		const sessionADir = sessionAFile.slice(0, -6);
+		const sessionBDir = sessionBFile.slice(0, -6);
+		await fs.mkdir(sessionADir, { recursive: true });
+		await fs.mkdir(sessionBDir, { recursive: true });
+		let currentFile = sessionAFile;
+		let ownerToken = Symbol("explicit-store-A");
+		const session = createSession(sessionAFile, `explicit-retired-${mode}-${Snowflake.next()}`);
+		session.getSessionFile = () => currentFile;
+		session.getArtifactsDir = () => currentFile.slice(0, -6);
+		session.getArtifactOwnerToken = () => ownerToken;
+		session.getSessionIdentityGeneration = () => 1;
+		session.captureTaskArtifactOwner = () => {
+			const capturedFile = currentFile;
+			const capturedToken = ownerToken;
+			return () => currentFile === capturedFile && ownerToken === capturedToken;
+		};
+		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(
+			createSessionResult(
+				createYieldingSession("retired explicit path output", () => {
+					if (mode === "release-a") {
+						ownerToken = Symbol("explicit-store-released");
+					} else {
+						currentFile = sessionBFile;
+						ownerToken = Symbol("explicit-store-B");
+					}
+				}),
+			),
+		);
+		try {
+			const resultText = await runDetachedTask(await TaskTool.create(session));
+			expect(resultText).not.toContain("agent://0-NoSession");
+			expect(await pathExists(path.join(sessionADir, "0-NoSession.md"))).toBe(false);
+			expect(await pathExists(path.join(sessionADir, "0-NoSession.md.meta.json"))).toBe(false);
+			expect(await pathExists(path.join(sessionBDir, "0-NoSession.md"))).toBe(false);
+			expect(await pathExists(path.join(sessionBDir, "0-NoSession.md.meta.json"))).toBe(false);
+		} finally {
+			await session.disposeSession();
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("stays unavailable without adopting a temporary root when SDK ensureArtifactManager initially returns null", async () => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [TEST_AGENT], projectAgentsDir: null });
+		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(
+			createSessionResult(createYieldingSession("must remain unavailable")),
+		);
+		const session = createSession(null, `sdk-null-manager-${Snowflake.next()}`);
+		const ensureArtifactManager = vi.fn(async () => null);
+		session.ensureArtifactManager = ensureArtifactManager;
+		session.getArtifactManager = () => null;
+		session.isArtifactManagerAuthorized = () => false;
+		const mkdtemp = vi.spyOn(fs, "mkdtemp");
+		try {
+			const resultText = await runDetachedTask(await TaskTool.create(session));
+			expect(ensureArtifactManager).toHaveBeenCalledTimes(1);
+			expect(resultText).toContain("Task completed; output artifact unavailable.");
+			expect(matchAgentOutputId(resultText, "NoSession")).toBeNull();
+			expect(session.getArtifactsDir?.()).toBeNull();
+			expect(session.getAuthorizedArtifactsDirs?.() ?? []).toEqual([]);
+			expect(mkdtemp).not.toHaveBeenCalled();
+		} finally {
+			await session.disposeSession();
+		}
+	});
+
+	it("rejects result delivery when the task session owner changes during execution", async () => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [TEST_AGENT], projectAgentsDir: null });
+		let ownerToken = Symbol("predecessor-owner");
+		const session = createSession(null, `owner-change-result-${Snowflake.next()}`);
+		session.getArtifactOwnerToken = () => ownerToken;
+		session.getSessionIdentityGeneration = () => 1;
+		const runSubprocess = async (): Promise<SingleResult> => {
+			await Promise.resolve();
+			ownerToken = Symbol("successor-owner");
+			return {
+				index: 0,
+				id: "0-NoSession",
+				agent: "executor",
+				agentSource: "bundled",
+				task: "Return a result.",
+				assignment: "Return a result.",
+				exitCode: 0,
+				output: "sensitive output that must not be delivered",
+				stderr: "",
+				truncated: false,
+				durationMs: 1,
+				tokens: 0,
+			};
+		};
+
+		const asyncManager = new AsyncJobManager({ onJobComplete: async () => {} });
+		AsyncJobManager.setInstance(asyncManager);
+		try {
+			const tool = await TaskTool.create(session, { runSubprocess });
+			const started = await tool.execute("tool-call", {
+				agent: "executor",
+				tasks: [{ id: "NoSession", description: "produce output", assignment: "Return a result." }],
+			} as TaskParams);
+			const jobId = started.details?.async?.jobId;
+			if (!jobId) throw new Error("Expected detached task job id");
+			await asyncManager.waitForAll();
+			const job = asyncManager.getJob(jobId);
+			expect(job?.status).toBe("failed");
+			expect(job?.resultText ?? "").not.toContain("sensitive output");
+		} finally {
+			await asyncManager.dispose({ timeoutMs: 100 });
+			await session.disposeSession();
+		}
+	});
+
 	it("linearizes parent first-save with first task artifact initialization", async () => {
 		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [TEST_AGENT], projectAgentsDir: null });
 		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(
@@ -561,6 +756,96 @@ describe("task no-session output refs", () => {
 		await owner.close();
 		expect(await pathExists(root)).toBe(false);
 		expect(owner.isArtifactManagerAuthorized(manager!)).toBe(false);
+	});
+
+	it("delegates dynamic session artifact getters from first-task store A to adopted store B and back on release", async () => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [TEST_AGENT], projectAgentsDir: null });
+		let createdSessions = 0;
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async () =>
+			createSessionResult(createYieldingSession(`dynamic artifact output ${++createdSessions}`)),
+		);
+		const owner = SessionManager.inMemory("/tmp");
+		const session = createSession(null, `dynamic-artifacts-${Snowflake.next()}`);
+		const sessionGetArtifactsDir = () => owner.getArtifactsDir();
+		const sessionGetAuthorizedArtifactsDirs = () => {
+			const manager = owner.getArtifactManager();
+			return manager ? [manager.dir] : [];
+		};
+		const sessionGetArtifactManager = () => owner.getArtifactManager();
+		const sessionIsArtifactManagerAuthorized = (candidate: ArtifactManager) =>
+			owner.isArtifactManagerAuthorized(candidate);
+		const sessionEnsureArtifactManager = () => owner.ensureArtifactManager();
+		const sessionAdoptArtifactManager = (manager: ArtifactManager) => owner.adoptArtifactManager(manager);
+		const sessionReleaseArtifactManager = (manager: ArtifactManager) => owner.releaseArtifactManager(manager);
+		session.getArtifactsDir = sessionGetArtifactsDir;
+		session.getAuthorizedArtifactsDirs = sessionGetAuthorizedArtifactsDirs;
+		session.getArtifactManager = sessionGetArtifactManager;
+		session.isArtifactManagerAuthorized = sessionIsArtifactManagerAuthorized;
+		session.ensureArtifactManager = sessionEnsureArtifactManager;
+		session.adoptArtifactManager = sessionAdoptArtifactManager;
+		session.releaseArtifactManager = sessionReleaseArtifactManager;
+
+		const adoptedRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-task-adopted-store-b-"));
+		const adoptedManager = new ArtifactManager(adoptedRoot);
+		let firstRoot: string | undefined;
+		try {
+			const tool = await TaskTool.create(session);
+			const firstText = await runDetachedTask(tool);
+			const firstId = matchAgentOutputId(firstText, "NoSession")?.[1];
+			expect(firstId).toBeTruthy();
+			const initialManager = owner.getArtifactManager();
+			expect(initialManager).toBeTruthy();
+			const rootA = initialManager!.dir;
+			firstRoot = rootA;
+			expect(session.getArtifactManager).toBe(sessionGetArtifactManager);
+			expect(session.isArtifactManagerAuthorized).toBe(sessionIsArtifactManagerAuthorized);
+			expect(session.getArtifactsDir).toBe(sessionGetArtifactsDir);
+			expect(session.getAuthorizedArtifactsDirs).toBe(sessionGetAuthorizedArtifactsDirs);
+			expect(session.getArtifactManager?.()).toBe(initialManager);
+			expect(session.isArtifactManagerAuthorized?.(initialManager!)).toBe(true);
+			expect(session.getArtifactsDir?.()).toBeNull();
+			expect((session.getAuthorizedArtifactsDirs?.() ?? []).map(dir => path.resolve(dir))).toEqual([
+				path.resolve(rootA),
+			]);
+			expect(await Bun.file(path.join(rootA, `${firstId}.md`)).exists()).toBe(true);
+
+			session.adoptArtifactManager?.(adoptedManager);
+			expect(owner.getArtifactManager()).toBe(adoptedManager);
+			expect(owner.isArtifactManagerAuthorized(initialManager!)).toBe(false);
+			expect(session.getArtifactManager?.()).toBe(adoptedManager);
+			expect(session.isArtifactManagerAuthorized?.(initialManager!)).toBe(false);
+			expect(session.isArtifactManagerAuthorized?.(adoptedManager)).toBe(true);
+			expect(session.getArtifactsDir?.()).toBeNull();
+			expect((session.getAuthorizedArtifactsDirs?.() ?? []).map(dir => path.resolve(dir))).toEqual([
+				path.resolve(adoptedRoot),
+			]);
+
+			const adoptedText = await runDetachedTask(tool);
+			const adoptedId = matchAgentOutputId(adoptedText, "NoSession")?.[1];
+			expect(adoptedId).toBeTruthy();
+			expect(adoptedId).not.toBe(firstId);
+			expect(await Bun.file(path.join(adoptedRoot, `${adoptedId}.md`)).exists()).toBe(true);
+			expect(await Bun.file(path.join(rootA, `${adoptedId}.md`)).exists()).toBe(false);
+
+			session.releaseArtifactManager?.(adoptedManager);
+			expect(owner.getArtifactManager()).toBe(initialManager);
+			expect(session.getArtifactManager?.()).toBe(initialManager);
+			expect(session.isArtifactManagerAuthorized?.(adoptedManager)).toBe(false);
+			expect(session.isArtifactManagerAuthorized?.(initialManager!)).toBe(true);
+			expect(session.getArtifactsDir?.()).toBeNull();
+			expect((session.getAuthorizedArtifactsDirs?.() ?? []).map(dir => path.resolve(dir))).toEqual([
+				path.resolve(rootA),
+			]);
+			expect(await Bun.file(path.join(rootA, `${firstId}.md`)).exists()).toBe(true);
+			expect(await Bun.file(path.join(rootA, `${adoptedId}.md`)).exists()).toBe(false);
+		} finally {
+			if (owner.getArtifactManager() === adoptedManager) owner.releaseArtifactManager(adoptedManager);
+			await session.disposeSession();
+			await owner.close();
+			await fs.rm(adoptedRoot, { recursive: true, force: true });
+		}
+		expect(firstRoot).toBeTruthy();
+		if (firstRoot) expect(await pathExists(firstRoot)).toBe(false);
 	});
 
 	it("keeps SessionManager ephemeral artifacts readable when resume rolls back after adoption", async () => {
@@ -1103,4 +1388,173 @@ describe("task no-session output refs", () => {
 		await session.disposeSession();
 		expect(await pathExists(artifactsDir!)).toBe(false);
 	});
+
+	it.each([
+		"commit",
+		"rollback",
+	] as const)("keeps Task output refs portable for queued %s deliveries across fresh and resumed runs", async mode => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [TEST_AGENT], projectAgentsDir: null });
+		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(
+			createSessionResult(createYieldingSession("resumed task output")),
+		);
+		const owner = SessionManager.inMemory("/tmp");
+		const session = createSession(null, `portable-ref-${mode}-${Snowflake.next()}`);
+		let current = true;
+		let activeGate: { prepared: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> } | undefined;
+		const deliveries: Array<{ result: string; preview?: string; original: string }> = [];
+		let manager: AsyncJobManager | undefined;
+		manager = new AsyncJobManager({
+			captureArtifactOwner: () => () => current,
+			onJobComplete: async (_jobId, text, job) => {
+				if (!job) throw new Error("Expected a completed Task job");
+				const jobManager = manager;
+				if (!jobManager) throw new Error("Expected the Task job manager");
+				const gate = activeGate;
+				if (!gate) throw new Error("Expected a queued delivery gate");
+				const delivery = await prepareAsyncDeliveryText(owner, jobManager, job, text, true);
+				gate.prepared.resolve();
+				await gate.release.promise;
+				deliveries.push({ ...delivery(), original: text });
+			},
+		});
+		const activeManager = manager;
+		AsyncJobManager.setInstance(activeManager);
+		try {
+			const tool = await TaskTool.create(session);
+			const runDelivery = async (start: () => Promise<string>): Promise<string> => {
+				const gate = { prepared: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+				activeGate = gate;
+				const jobId = await start();
+				await withTimeout(gate.prepared.promise, 5_000, "Task delivery was not prepared");
+				current = mode === "rollback";
+				gate.release.resolve();
+				await withTimeout(activeManager.waitForAll(), 5_000, "Task delivery did not drain");
+				return jobId;
+			};
+
+			const freshJobId = await runDelivery(async () => {
+				const started = await tool.execute("tool-call", {
+					agent: "executor",
+					tasks: [{ id: "NoSession", description: "produce output", assignment: "Return a result." }],
+				} as TaskParams);
+				const jobId = started.details?.async?.jobId;
+				if (!jobId) throw new Error("Expected detached task job id");
+				return jobId;
+			});
+			const record = activeManager.getSubagentRecords()[0];
+			if (!record) throw new Error("Expected a resumable Task record");
+			expect(record.resumable).toBe(true);
+			current = true;
+			const resumedJobId = await runDelivery(async () => {
+				const resumed = activeManager.resumeSubagent(record.subagentId, undefined, "continue");
+				if (!resumed.ok || !resumed.jobId) throw new Error("Expected resumed Task job");
+				return resumed.jobId;
+			});
+
+			const freshResult = activeManager.getJob(freshJobId)?.resultText ?? "";
+			const resumedResult = activeManager.getJob(resumedJobId)?.resultText ?? "";
+			const generatedUri = matchAgentOutputId(freshResult, "NoSession")?.[0];
+			if (!generatedUri) throw new Error("Expected generated agent:// output ref");
+			expect(resumedResult).toContain('<synopsis ref="agent://');
+			expect(deliveries).toHaveLength(2);
+			for (const delivery of deliveries) {
+				const deliveryUri = delivery.original.match(/<synopsis ref="(agent:\/\/[^"]+)">/)?.[1];
+				if (!deliveryUri) throw new Error("Expected generated Task output URI");
+				expect(delivery.original).toContain("Task completed; output stored in agent://");
+				if (mode === "commit") {
+					expect(delivery.result).not.toContain("agent://");
+					expect(delivery.result).not.toContain("<synopsis ref=");
+					expect(delivery.result).toContain("<synopsis>");
+					expect(delivery.result).toContain("<meta lines=");
+					expect(delivery.result).toContain("Task completed; output stored in the previous session");
+				} else {
+					expect(delivery.result).toContain(`<synopsis ref="${deliveryUri}">`);
+					expect(delivery.result).toContain(`Task completed; output stored in ${deliveryUri}`);
+				}
+				expect(delivery.preview ?? "").not.toContain("agent://");
+				expect(delivery.preview ?? "").toContain("Task completed; output stored in the previous session");
+			}
+
+			const printed = `${generatedUri} printed by model\nhttps://example.com/${generatedUri}`;
+			const denied = await prepareAsyncDeliveryText(
+				owner,
+				activeManager,
+				activeManager.getJob(freshJobId),
+				`${freshResult}\n${printed}`,
+				false,
+			);
+			const deniedResult = denied().result;
+			expect(deniedResult).not.toContain("<synopsis ref=");
+			expect(deniedResult).not.toContain(`output stored in ${generatedUri}`);
+			expect(deniedResult).toContain(printed);
+		} finally {
+			await activeManager.dispose({ timeoutMs: 100 });
+			await session.disposeSession();
+			await owner.close();
+		}
+	});
+});
+
+describe.skipIf(process.platform !== "linux")("task namespace artifact manager rejection", () => {
+	afterEach(() => {
+		AsyncJobManager.resetForTests();
+		InternalUrlRouter.resetForTests();
+		vi.restoreAllMocks();
+	});
+
+	for (const mode of ["shared", "ensure"] as const) {
+		it(`rejects a namespace manager (${mode}) before job registration or session changes`, async () => {
+			vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+				agents: [TEST_AGENT],
+				projectAgentsDir: null,
+			});
+			const createAgentSession = vi
+				.spyOn(sdkModule, "createAgentSession")
+				.mockResolvedValue(createSessionResult(createYieldingSession(`namespace ${mode} child must not run`)));
+			const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-task-namespace-manager-")));
+			const parent = new ManagedSessionDescendantStore(managedDirectoryRoot(root), root);
+			let manager: ArtifactManager | undefined;
+			const jobManager = new AsyncJobManager({ onJobComplete: async () => {} });
+			AsyncJobManager.setInstance(jobManager);
+			try {
+				const binding = await createArtifactNamespace(parent);
+				manager = ArtifactManager.openNamespaceManager(parent, binding);
+				expect(manager.getManagedStore()).toBeUndefined();
+				expect(manager.getManagedRootAuthority()).toBeDefined();
+				expect(manager.getManagedSubtreeRootAuthority()).toBeDefined();
+
+				const session = createSession(null, `namespace-${mode}-${Snowflake.next()}`);
+				const issued = manager;
+				const getManager = () => (mode === "shared" ? issued : null);
+				const ensureManager = vi.fn(async () => issued);
+				session.getArtifactManager = getManager;
+				session.ensureArtifactManager = ensureManager;
+				session.isArtifactManagerAuthorized = candidate => candidate === issued;
+				const register = vi.spyOn(session, "registerSessionCleanup");
+				const rootBefore = (await fs.readdir(root, { recursive: true })).sort();
+				const tool = await TaskTool.create(session);
+
+				await expect(
+					tool.execute("tool-call", {
+						agent: "executor",
+						tasks: [{ id: "NoSession", description: "produce output", assignment: "Return a result." }],
+					} as TaskParams),
+				).rejects.toThrow("Managed task persistence authority is unavailable");
+
+				expect(createAgentSession).not.toHaveBeenCalled();
+				expect(jobManager.getSubagentRecords()).toEqual([]);
+				expect(jobManager.getJobsSnapshot().jobs).toEqual([]);
+				expect((await fs.readdir(root, { recursive: true })).sort()).toEqual(rootBefore);
+				expect(register).not.toHaveBeenCalled();
+				expect(session.getArtifactManager).toBe(getManager);
+				expect(session.getArtifactsDir?.()).toBeNull();
+				expect(ensureManager).toHaveBeenCalledTimes(mode === "ensure" ? 1 : 0);
+			} finally {
+				await jobManager.dispose({ timeoutMs: 1000 });
+				manager?.close();
+				parent.close();
+				await fs.rm(root, { recursive: true, force: true });
+			}
+		});
+	}
 });

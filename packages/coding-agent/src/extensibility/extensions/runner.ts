@@ -22,6 +22,7 @@ import type { WorkflowGateEmitter } from "../../modes/shared/agent-wire/workflow
 import { type Theme, theme } from "../../modes/theme/theme";
 import type { AttemptRecordStore } from "../../session/attempt-record-store";
 import { createReadonlySessionManager, type SessionManager } from "../../session/session-manager";
+import { ToolError } from "../../tools/tool-errors";
 import {
 	attenuateFunctionHookGrant,
 	cloneFunctionHookDataStrict,
@@ -282,9 +283,11 @@ export class ExtensionRunner {
 	#functionHookAudit: FunctionHookAuditRecord[] = [];
 	#functionHookAuditSink: FunctionHookAuditSink | undefined;
 	#functionHookDepth = new AsyncLocalStorage<number>();
+	readonly #getSessionManager: () => SessionManager;
 
 	#getModel: () => Model | undefined = () => undefined;
 	#getCredentialSessionId: () => string = () => "";
+	#getCanonicalSessionId: () => string = () => "";
 	#isIdleFn: () => boolean = () => true;
 	#getActivePromptHandleFn: () => string | undefined = () => undefined;
 	#getSessionWorkLeaseFn: ExtensionContextActions["getSessionWorkLease"] = undefined;
@@ -364,14 +367,17 @@ export class ExtensionRunner {
 		private readonly extensions: Extension[],
 		private readonly runtime: ExtensionRuntime,
 		private readonly cwd: string,
-		private readonly sessionManager: SessionManager,
+		sessionManager: SessionManager | (() => SessionManager),
 		private readonly modelRegistry: ModelRegistry,
 		private readonly sessionMetadata?: ExtensionContext["sessionMetadata"],
 		private readonly settings?: Settings,
 		credentialSessionIdGetter?: () => string,
+		canonicalSessionIdGetter?: () => string,
 	) {
 		this.#uiContext = noOpUIContext;
+		this.#getSessionManager = typeof sessionManager === "function" ? sessionManager : () => sessionManager;
 		this.#getCredentialSessionId = credentialSessionIdGetter ?? (() => "");
+		this.#getCanonicalSessionId = canonicalSessionIdGetter ?? (() => this.#getSessionManager().getSessionId());
 		this.#handlersByEvent = ExtensionRunner.#indexHandlers(extensions);
 	}
 
@@ -445,6 +451,7 @@ export class ExtensionRunner {
 		// Context actions (required)
 		this.#getModel = contextActions.getModel;
 		this.#getCredentialSessionId = contextActions.getCredentialSessionId ?? (() => "");
+		this.#getCanonicalSessionId = contextActions.getCanonicalSessionId ?? this.#getCanonicalSessionId;
 		this.#isIdleFn = contextActions.isIdle;
 		this.#getActivePromptHandleFn = contextActions.getActivePromptHandle ?? (() => undefined);
 		this.#getSessionWorkLeaseFn = contextActions.getSessionWorkLease;
@@ -654,8 +661,50 @@ export class ExtensionRunner {
 
 	emitError(error: ExtensionError): void {
 		for (const listener of this.#errorListeners) {
-			listener(error);
+			try {
+				listener(error);
+			} catch (listenerError) {
+				logger.warn("Extension error listener failed", {
+					extensionPath: error.extensionPath,
+					event: error.event,
+					error: listenerError instanceof Error ? listenerError.message : String(listenerError),
+				});
+			}
 		}
+	}
+
+	/**
+	 * Capture the committed session owner for work that awaits around hooks.
+	 * Relocation preserves manager, id, generation, and artifact owner token while changing
+	 * the session file and cwd generation, so result mediation may opt into allowing it;
+	 * pre-dispatch checks keep the file and cwd generation. Adoption, release, and store
+	 * replacement rotate the artifact owner token and always invalidate the guard.
+	 * A bounded staged adoption is provisional, so neither capture nor reuse is permitted.
+	 */
+	captureSessionOwnerGuard(options: { allowRelocation?: boolean } = {}): () => void {
+		const manager = this.#getSessionManager();
+		if (manager.requiresMoveRecovery()) throw new ToolError("session_move_recovery_required");
+		if (manager.hasStagedTranscriptAdoption()) throw new ToolError("Tool session owner changed");
+		const generation = manager.getSessionIdentityGeneration();
+		const id = manager.getSessionId();
+		const file = manager.getSessionFile();
+		const cwdGeneration = manager.getCwdGeneration();
+		const artifactOwnerToken = manager.getArtifactOwnerToken();
+		const relocationAllowed = options.allowRelocation === true;
+		return () => {
+			const current = this.#getSessionManager();
+			if (
+				current !== manager ||
+				current.requiresMoveRecovery() ||
+				current.hasStagedTranscriptAdoption() ||
+				current.getArtifactOwnerToken() !== artifactOwnerToken ||
+				current.getSessionIdentityGeneration() !== generation ||
+				current.getSessionId() !== id ||
+				(!relocationAllowed && (current.getSessionFile() !== file || current.getCwdGeneration() !== cwdGeneration))
+			) {
+				throw new ToolError("Tool session owner changed");
+			}
+		};
 	}
 
 	hasHandlers(eventType: string): boolean {
@@ -810,18 +859,24 @@ export class ExtensionRunner {
 	createContext(): ExtensionContext {
 		const getModel = this.#getModel;
 		const getCredentialSessionId = this.#getCredentialSessionId;
+		const getCanonicalSessionId = this.#getCanonicalSessionId;
+		const sessionManager = this.#getSessionManager();
+		const cwd = sessionManager.getCwd();
 		return {
 			ui: this.#uiContext,
 			getContextUsage: () => this.#getContextUsageFn(),
 			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
 			hasUI: this.hasUI(),
-			cwd: this.cwd,
-			sessionManager: createReadonlySessionManager(this.sessionManager),
+			cwd,
+			sessionManager: createReadonlySessionManager(sessionManager),
 			sessionMetadata: this.sessionMetadata,
 			modelRegistry: this.modelRegistry,
 			settings: this.settings ? createExtensionSettings(this.settings) : undefined,
 			get credentialSessionId() {
 				return getCredentialSessionId();
+			},
+			get canonicalSessionId() {
+				return getCanonicalSessionId();
 			},
 			get model() {
 				return getModel();
@@ -1033,6 +1088,7 @@ export class ExtensionRunner {
 		parentSignal: AbortSignal,
 		ext: Extension,
 		controller: AbortController,
+		assertOwner?: () => void,
 		onHandlerStarted?: (settlement: Promise<void>) => void,
 	): Promise<
 		{ status: "ok"; value: unknown } | { status: "timeout" } | { status: "error"; error: string; stack?: string }
@@ -1052,7 +1108,10 @@ export class ExtensionRunner {
 		const resolveAbort = () => resolveAborted("aborted");
 		if (parentSignal.aborted) resolveAborted("aborted");
 		else parentSignal.addEventListener("abort", resolveAbort, { once: true });
-		const hookPromise = Promise.resolve().then(() => hook(childInvocation, capabilities, next));
+		const hookPromise = Promise.resolve().then(() => {
+			assertOwner?.();
+			return hook(childInvocation, capabilities, next);
+		});
 		onHandlerStarted?.(
 			hookPromise.then(
 				() => {},
@@ -1099,6 +1158,7 @@ export class ExtensionRunner {
 			signal?: AbortSignal;
 			correlationId?: string;
 			scope?: AttemptScopeRef;
+			assertOwner?: () => void;
 			onHandlerStarted?: (settlement: Promise<void>) => void;
 			legacyHandler?: (handler: IndexedHandler, event: TEvent) => Promise<FunctionHookDispatchResult<TEvent>>;
 		} = {},
@@ -1118,6 +1178,7 @@ export class ExtensionRunner {
 		const parentSignal = options.signal ?? new AbortController().signal;
 		const eventId = randomUUID();
 		const correlationId = options.correlationId ?? eventId;
+		const assertOwner = options.assertOwner;
 		return await this.#functionHookDepth.run(functionHookDepth + 1, async () => {
 			const invoke = async (
 				index: number,
@@ -1131,11 +1192,13 @@ export class ExtensionRunner {
 						currentEvent,
 						"Function hook chain aborted",
 					) as FunctionHookDispatchResult<TEvent>;
+				assertOwner?.();
 				const indexed = handlers[index];
 				if (!indexed) return { action: "continue", event: currentEvent, transformed: false };
 				const registration = getFunctionHookRegistration(indexed.handler);
 				if (!registration) {
 					const legacyDispatch = await options.legacyHandler!(indexed, currentEvent);
+					if (!chainSignal.aborted) assertOwner?.();
 					if (legacyDispatch.action !== "continue") return legacyDispatch;
 					const downstream = await invoke(index + 1, legacyDispatch.event, removedCapabilities, chainSignal);
 					return legacyDispatch.transformed === true && downstream.action === "continue"
@@ -1184,11 +1247,16 @@ export class ExtensionRunner {
 					signal: controller.signal,
 				}) as FunctionHookInvocation<TEvent>;
 				let active = true;
+				const hookCwd = this.#getSessionManager().getCwd();
 				const bindings: FunctionHookCapabilityBindings = {
-					cwd: this.cwd,
+					cwd: hookCwd,
 					ui: this.#uiContext,
 					sessionMetadata: this.sessionMetadata,
-					isActive: () => active && !chainSignal.aborted && !controller.signal.aborted,
+					isActive: () => {
+						if (!active || chainSignal.aborted || controller.signal.aborted) return false;
+						assertOwner?.();
+						return true;
+					},
 					emitMessage: (message, options) => {
 						const { triggerTurn: _triggerTurn, deliverAs: _deliverAs, ...payload } = message;
 						this.runtime.sendMessage(
@@ -1210,7 +1278,13 @@ export class ExtensionRunner {
 						);
 					},
 					fetch: (input, init) => fetch(input, init),
-					readFile: (filePath, roots) => readConstrainedFunctionHookFile(filePath, this.cwd, roots),
+					readFile: (filePath, roots) =>
+						readConstrainedFunctionHookFile(
+							filePath,
+							hookCwd,
+							// Relative roots are fixed to the initial cwd; a move must not expand the grant.
+							roots.map(root => path.resolve(this.cwd, root)),
+						),
 				};
 				const capabilities = createFunctionHookCapabilities(effectiveGrant, bindings);
 				const next: FunctionHookNext = async nextEvent => {
@@ -1273,8 +1347,17 @@ export class ExtensionRunner {
 					chainSignal,
 					indexed.ext,
 					controller,
+					assertOwner,
 					options.onHandlerStarted,
 				);
+				try {
+					if (!chainSignal.aborted) assertOwner?.();
+				} catch (error) {
+					active = false;
+					chainSignal.removeEventListener("abort", abortFromChain);
+					controller.abort(error);
+					throw error;
+				}
 				if (outcome.status === "timeout") {
 					controller.abort(new Error("Function hook invocation timed out"));
 					active = false;
@@ -1305,10 +1388,15 @@ export class ExtensionRunner {
 						this.#appendFunctionHookAudit(registration, invocation, "error", reason);
 						return failureResult(reason);
 					}
-					const nextResult = (await nextPromise) as FunctionHookDispatchResult<TEvent>;
-					controller.abort(new Error("Function hook invocation completed"));
-					active = false;
-					chainSignal.removeEventListener("abort", abortFromChain);
+					let nextResult: FunctionHookDispatchResult<TEvent>;
+					try {
+						nextResult = (await nextPromise) as FunctionHookDispatchResult<TEvent>;
+						if (!chainSignal.aborted) assertOwner?.();
+					} finally {
+						active = false;
+						chainSignal.removeEventListener("abort", abortFromChain);
+						controller.abort(new Error("Function hook invocation completed"));
+					}
 					this.#appendFunctionHookAudit(registration, invocation, "continue", undefined, effectiveGrant);
 					return nextResult;
 				}
@@ -1547,14 +1635,16 @@ export class ExtensionRunner {
 	async emitToolResult(
 		event: ToolResultEvent,
 		scope?: AttemptScopeRef,
-		options: { signal?: AbortSignal; correlationId?: string } = {},
+		options: { signal?: AbortSignal; correlationId?: string; assertOwner?: () => void } = {},
 	): Promise<ToolResultEventResult | undefined> {
 		let ctx: ExtensionContext | undefined;
 		const functionDispatch = await this.emitFunctionHooks(
 			{ ...event },
 			{
-				...options,
+				signal: options.signal,
+				correlationId: options.correlationId,
 				scope,
+				assertOwner: options.assertOwner,
 				legacyHandler: async (indexed, currentEvent) => {
 					ctx ??= this.createContext();
 					const result = (await this.#runHandlerWithTimeout(
@@ -1603,7 +1693,7 @@ export class ExtensionRunner {
 	async emitToolCall(
 		event: ToolCallEvent,
 		scope?: AttemptScopeRef,
-		options: { signal?: AbortSignal; correlationId?: string } = {},
+		options: { signal?: AbortSignal; correlationId?: string; assertOwner?: () => void } = {},
 	): Promise<ToolCallEventResult | undefined> {
 		const ctx = this.createContext();
 		let legacyResult: ToolCallEventResult | undefined;

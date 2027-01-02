@@ -4,7 +4,7 @@ import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { SessionNotification } from "@agentclientprotocol/sdk/unstable";
-import { TempDir } from "@gajae-code/utils";
+
 import { waitForCondition } from "../../utils/test/helpers/wait-for";
 import packageJson from "../package.json" with { type: "json" };
 import { AcpAgent } from "../src/modes/acp/acp-agent";
@@ -24,6 +24,12 @@ import type {
 	SlashCommandRuntime,
 	TuiSlashCommandRuntime,
 } from "../src/slash-commands/types";
+import { trackTempDirs } from "./helpers/tracked-temp-dirs";
+
+// The fixture aborts the ACP connection and removes its directory at once, but the
+// agent tears its sessions down asynchronously and reopens the session index,
+// recreating agent/sdk/sessions; the tracked sweep removes it at the end of the file.
+const trackedTemp = trackTempDirs();
 
 /**
  * Writes the SDK session endpoint file and the session-index registration event
@@ -73,7 +79,7 @@ const waitFor = (predicate: () => boolean, timeoutMs = 5_000): Promise<void> =>
 	waitForCondition(predicate, timeoutMs, { intervalMs: 10 });
 
 async function createAcpPromptFixture(): Promise<AcpPromptFixture> {
-	const tempDir = TempDir.createSync("@acp-import-policy-");
+	const tempDir = trackedTemp.tempDirSync("@acp-import-policy-");
 	const agentDir = path.join(tempDir.path(), "agent");
 	const cwd = path.join(tempDir.path(), "workspace");
 	const token = "acp-import-policy-token";
@@ -207,6 +213,7 @@ async function createAcpPromptFixture(): Promise<AcpPromptFixture> {
 		filtersEmbeddedLaunchEnv: 1,
 		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		exitReceipts: 1,
+		acpParentEnrollment: 1,
 		subsessions: 1,
 		ownerId: "test-owner",
 		pid: process.pid,

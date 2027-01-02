@@ -96,9 +96,13 @@ describe("native runtime installation", () => {
 			},
 			exactUnlinkRetained: () => undefined,
 			windowsPayloadAbsentExpected: () => false,
+			retireTranscript: () => undefined,
+			recoverTranscriptRetirements: () => undefined,
+			createPinnedLockFile: () => undefined,
 		};
 		const { exactUnlinkRetained: _exactUnlinkRetained, ...stale } = currentBindings;
 		const { windowsPayloadAbsentExpected: _windowsPayloadAbsentExpected, ...stalePayloadAbsence } = currentBindings;
+		const { createPinnedLockFile: _createPinnedLockFile, ...stalePinnedLock } = currentBindings;
 
 		expect(() =>
 			validateLoadedBindings(
@@ -114,6 +118,29 @@ describe("native runtime installation", () => {
 				"stale-payload-absence.node",
 			),
 		).toThrow("windowsPayloadAbsentExpected");
+		const { retireTranscript: _retireTranscript, ...staleRetirement } = currentBindings;
+		const { recoverTranscriptRetirements: _recoverTranscriptRetirements, ...staleRecovery } = currentBindings;
+		expect(() =>
+			validateLoadedBindings(
+				{ versionSentinelExport: "__piNativesVCurrent", packageVersion: "current" },
+				staleRetirement,
+				"stale-retire-transcript.node",
+			),
+		).toThrow("retireTranscript");
+		expect(() =>
+			validateLoadedBindings(
+				{ versionSentinelExport: "__piNativesVCurrent", packageVersion: "current" },
+				staleRecovery,
+				"stale-recover-transcript.node",
+			),
+		).toThrow("recoverTranscriptRetirements");
+		expect(() =>
+			validateLoadedBindings(
+				{ versionSentinelExport: "__piNativesVCurrent", packageVersion: "current" },
+				stalePinnedLock,
+				"stale-pinned-lock.node",
+			),
+		).toThrow("createPinnedLockFile");
 		expect(() =>
 			validateLoadedBindings(
 				{ versionSentinelExport: "__piNativesVCurrent", packageVersion: "current" },

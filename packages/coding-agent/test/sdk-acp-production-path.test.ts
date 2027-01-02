@@ -11,6 +11,13 @@ import { brokerProcessIncarnation, writeBrokerDiscovery } from "../src/sdk/broke
 import { SessionIndex } from "../src/sdk/broker/session-index";
 import { SESSION_INDEX_EVENT_VERSION } from "../src/sdk/broker/state-version";
 import { SdkClient } from "../src/sdk/client";
+import { trackTempDirs } from "./helpers/tracked-temp-dirs";
+
+// The fixture aborts the ACP connection and removes its directory in the same
+// cleanup pass, but the agent tears its sessions down asynchronously and reopens
+// the session index, recreating .gjc/agent/sdk/sessions; the tracked sweep
+// removes it at the end of the file.
+const trackedTemp = trackTempDirs();
 
 type TestServer = {
 	port: number | undefined;
@@ -101,6 +108,7 @@ async function createSessionListBroker(
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
 		exitReceipts: 1,
+		acpParentEnrollment: 1,
 		subsessions: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
@@ -128,7 +136,7 @@ async function createEphemeralRouterFixture(
 		turnResultStatus?: "accepted" | "in_flight";
 	} = {},
 ) {
-	const directory = await mkdtemp(path.join(tmpdir(), "gjc-sdk-acp-ephemeral-router-"));
+	const directory = await trackedTemp.mkdtemp(path.join(tmpdir(), "gjc-sdk-acp-ephemeral-router-"));
 	directories.push(directory);
 	const agentDir = path.join(directory, ".gjc", "agent");
 	const cwd = path.join(directory, "workspace");
@@ -315,6 +323,7 @@ async function createEphemeralRouterFixture(
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
 		exitReceipts: 1,
+		acpParentEnrollment: 1,
 		subsessions: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
@@ -807,6 +816,7 @@ test("production ACP routes zero-session SDK globals through the broker adapter"
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
 		exitReceipts: 1,
+		acpParentEnrollment: 1,
 		subsessions: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
@@ -1395,6 +1405,7 @@ test("production ACP preserves lifecycle, turn, replay, and connection ownership
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
 		exitReceipts: 1,
+		acpParentEnrollment: 1,
 		subsessions: 1,
 		ownerId: "test-owner",
 		pid: process.pid,

@@ -19,6 +19,7 @@ import path from "node:path";
 import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from "@gajae-code/agent-core";
 import type { Model, Usage } from "@gajae-code/ai/core";
 import {
+	type AsyncJob,
 	AsyncJobManager,
 	OwnerSubagentShutdownError,
 	type ResumeRunner,
@@ -26,6 +27,7 @@ import {
 } from "@gajae-code/coding-agent/async";
 import { $pickenv, prompt, Snowflake } from "@gajae-code/utils";
 import type { ToolSession } from "..";
+import { rememberAsyncOutputNotice } from "../async/result-formatting";
 import { normalizeTierSelector, type RoutingOutcome, resolveTaskRouting } from "../config/autorouting";
 import { AUTOROUTING_SELECTOR_MAX_LENGTH, type AutoroutingReasonCode } from "../config/autorouting-contract";
 import { type ResolvedProfileBinding, resolveProfileBindings } from "../config/model-profiles";
@@ -36,10 +38,12 @@ import type { PlanModeState } from "../plan-mode/state";
 import planModeSubagentPrompt from "../prompts/system/plan-mode-subagent.md" with { type: "text" };
 import taskSummaryTemplate from "../prompts/tools/task-summary.md" with { type: "text" };
 import type { ForkContextSeed } from "../session/agent-session";
+import { wrapUntrustedContent } from "../session/messages";
 import { splitSelectorThinkingSuffix } from "../thinking";
+import { captureToolArtifactOwner } from "../tools/artifact-owner";
 import { formatBytes, formatDuration } from "../tools/render-utils";
 import { renderTaskDescription } from "../tools/session-descriptions";
-import { ToolError } from "../tools/tool-errors";
+import { ToolError, throwIfAborted } from "../tools/tool-errors";
 import { escapeXmlAttribute } from "../utils/xml-escape";
 import {
 	type AgentDefinition,
@@ -76,6 +80,7 @@ import * as git from "../utils/git";
 import { loadBundledAgents } from "./agents";
 import { discoverAgents, filterVisibleAgents, getAgent } from "./discovery";
 import {
+	assertTaskArtifactAuthority,
 	buildBoundedRoutingSkips,
 	createManagedTaskPersistence,
 	renderSubagentUserPrompt,
@@ -87,7 +92,13 @@ import { FORK_CONTEXT_TOKEN_BUDGET_BY_MODE } from "./fork-context-budget";
 import { getTaskIdValidationError, validateAllocatedTaskId } from "./id";
 import { AgentOutputManager } from "./output-manager";
 import { mapWithConcurrencyLimit } from "./parallel";
-import { assertNoRawTaskFields, buildTaskReceipt, buildTaskRoiSummary, type TaskResultReceipt } from "./receipt";
+import {
+	assertNoRawTaskFields,
+	buildPortableTaskPreview,
+	buildTaskReceipt,
+	buildTaskRoiSummary,
+	type TaskResultReceipt,
+} from "./receipt";
 import { renderResult, renderCall as renderTaskCall } from "./render";
 import { reconcileSpawnRoi } from "./roi-reconciliation";
 import { getTaskSimpleModeCapabilities, type TaskSimpleMode } from "./simple-mode";
@@ -104,8 +115,10 @@ import {
 	getRepoRoot,
 	type IsolationHandle,
 	mergeTaskBranches,
+	NestedPatchApplyError,
 	parseIsolationMode,
 	serializeRecoveryPatchBundle,
+	type TaskBranchCleanupResult,
 	verifyNestedPatchesApplied,
 	verifyRootPatchesApplied,
 	type WorktreeBaseline,
@@ -187,9 +200,9 @@ function captureTaskExecutionScope(session: ToolSession): {
 	]);
 	for (const key of [
 		"getSessionFile",
+		"getHostSessionStorage",
 		"getSessionSpawns",
 		"getSessionId",
-		"getAsyncEndpointId",
 		"getAsyncJobManager",
 		"getCredentialSessionId",
 		"getAgentId",
@@ -218,6 +231,20 @@ function captureTaskExecutionScope(session: ToolSession): {
 			Object.entries(overrides).map(([role, value]) => [role, Array.isArray(value) ? [...value] : value]),
 		);
 		snapshot.set("getAgentModelOverrides", () => copy);
+	}
+	if (session.getEffectiveModelRole) {
+		const readEffectiveRole = session.getEffectiveModelRole.bind(session);
+		const roles = new Set([
+			"default",
+			"executor",
+			"planner",
+			"critic",
+			"architect",
+			"image",
+			...Object.keys(session.settings.getModelRoles()),
+		]);
+		const effectiveRoles = new Map([...roles].map(role => [role, readEffectiveRole(role)] as const));
+		snapshot.set("getEffectiveModelRole", (role: string) => effectiveRoles.get(role));
 	}
 	if (session.hasSessionAgentModelOverride) {
 		const ownedRoles = new Set(
@@ -325,6 +352,160 @@ export function subagentRunOutcomeFromSingleResult(
 	}
 	return finalText;
 }
+
+interface TaskSafeEffectReceipt {
+	appliedBranches: string[];
+	failedBranches: string[];
+	publishedBranches?: Array<{ branchName: string; commitSha?: string; reason?: string }>;
+	rootPatches?: {
+		outcome: "applied" | "not_applied" | "applied_unverified" | "apply_uncertain";
+		hadChanges?: boolean;
+	};
+	nestedPatches?: {
+		outcome: "applied" | "not_applied" | "applied_unverified" | "rollback_failed";
+		rollbackFailed?: string[];
+	};
+	stashRestore?: {
+		applied: boolean;
+		dropped: boolean;
+		failed: boolean;
+		cleanupUnconfirmed?: boolean;
+		preserved?: { oid: string; message: string };
+	};
+	stashUnverified?: { marker: string; oid?: string };
+}
+
+const SAFE_BRANCH_CLEANUP_REASONS: ReadonlySet<string> = new Set([
+	"commit ownership was not recorded",
+	"branch ref moved or is checked out",
+	"Operation aborted",
+	"Tool session owner changed",
+	"branch ref cleanup failed",
+]);
+
+function safeBranchCleanupReason(reason: string): string {
+	return SAFE_BRANCH_CLEANUP_REASONS.has(reason) ? reason : "branch ref cleanup failed";
+}
+
+function frameMergeDiagnostics(diagnostics: readonly string[]): string {
+	const combined = diagnostics
+		.map(entry => entry.trim())
+		.filter(Boolean)
+		.join("\n");
+	return combined ? `\n\n${wrapUntrustedContent(combined)}` : "";
+}
+
+function isOwnershipLossError(error: unknown): boolean {
+	const message = error instanceof Error ? error.message : String(error);
+	return message === "Tool session owner changed";
+}
+
+/**
+ * Build a bounded error receipt for ownership loss after side effects.
+ * It deliberately carries only apply/restore outcomes and recovery coordinates;
+ * task outputs and artifact URLs remain private.
+ */
+function formatOwnershipLossReceipt(error: unknown, receipt: TaskSafeEffectReceipt): string | undefined {
+	if (!isOwnershipLossError(error)) return undefined;
+	const lines: string[] = [];
+	if (receipt.appliedBranches.length > 0) {
+		lines.push(`Merged: ${receipt.appliedBranches.join(", ")}.`);
+	}
+	if (receipt.failedBranches.length > 0) {
+		lines.push(`Failed: ${receipt.failedBranches.join(", ")}.`);
+	}
+	if (receipt.rootPatches) {
+		switch (receipt.rootPatches.outcome) {
+			case "applied":
+				lines.push(
+					receipt.rootPatches.hadChanges === false ? "Applied patches: no changes." : "Applied patches: yes.",
+				);
+				break;
+			case "not_applied":
+				lines.push("Patches were not applied.");
+				break;
+			case "applied_unverified":
+				lines.push("Patches were applied but verification failed; changes may remain in the owner worktree.");
+				break;
+			case "apply_uncertain":
+				lines.push(
+					"Patch application did not finish cleanly; changes may remain in the owner worktree. Inspect the worktree before retrying.",
+				);
+				break;
+		}
+	}
+	if (receipt.nestedPatches) {
+		switch (receipt.nestedPatches.outcome) {
+			case "applied":
+				lines.push("Nested repository patches applied.");
+				break;
+			case "not_applied":
+				lines.push("Nested repository patches were not applied.");
+				break;
+			case "applied_unverified":
+				lines.push(
+					"Nested repository patches were applied but verification failed; changes may remain in the owner worktree.",
+				);
+				break;
+			case "rollback_failed": {
+				const paths = receipt.nestedPatches.rollbackFailed?.join(", ");
+				lines.push(
+					`Nested repository patch rollback failed${paths ? ` for: ${paths}` : ""}; changes may remain in the owner worktree.`,
+				);
+				break;
+			}
+		}
+	}
+	if (receipt.stashUnverified) {
+		const oid = receipt.stashUnverified.oid ? `; stash OID: ${receipt.stashUnverified.oid}` : "";
+		lines.push(
+			`Stash push unverified; no branches were cherry-picked. Recovery marker: ${receipt.stashUnverified.marker}${oid}.`,
+		);
+	}
+	if (receipt.publishedBranches && receipt.publishedBranches.length > 0) {
+		const branches = receipt.publishedBranches.map(entry => {
+			const ref = `refs/heads/${entry.branchName}`;
+			const detail = [entry.commitSha, entry.reason ? safeBranchCleanupReason(entry.reason) : undefined]
+				.filter(Boolean)
+				.join("; ");
+			return detail ? `${ref} (${detail})` : ref;
+		});
+		lines.push(`Remaining task branches: ${branches.join(", ")}.`);
+	}
+	if (receipt.stashRestore) {
+		if (receipt.stashRestore.failed) {
+			lines.push(
+				"Stash restore conflict: changes may be partially applied. Inspect the worktree and index before recovery. Do not blindly re-apply the stash.",
+			);
+		} else if (receipt.stashRestore.dropped) {
+			lines.push("Stash restore: applied and dropped.");
+		} else if (receipt.stashRestore.cleanupUnconfirmed) {
+			lines.push("Stash restore: applied; cleanup not confirmed. Do not re-apply the stash.");
+		} else {
+			lines.push("Stash restore: applied; entry preserved.");
+		}
+		if (receipt.stashRestore.preserved) {
+			lines.push(
+				`Stash entry preserved: ${receipt.stashRestore.preserved.oid} (${receipt.stashRestore.preserved.message}). Verify this exact OID in the stash list before removing it.`,
+			);
+		}
+	}
+	if (lines.length === 0) return undefined;
+	return `Tool session owner changed\nSafe error receipt: ${lines.join(" ")}`;
+}
+
+function rememberPortableTaskOutput(
+	job: AsyncJob | undefined,
+	receipts: readonly TaskResultReceipt[] | undefined,
+): void {
+	if (!job) return;
+	for (const receipt of receipts ?? []) {
+		rememberAsyncOutputNotice(job, receipt.preview, buildPortableTaskPreview(receipt));
+		if (!receipt.outputRef) continue;
+		rememberAsyncOutputNotice(job, `<synopsis ref="${receipt.outputRef.uri}">`, "<synopsis>");
+	}
+}
+
 function createUsageTotals(): Usage {
 	return {
 		input: 0,
@@ -680,6 +861,7 @@ export function projectRoutingForSummary(
 // Tool Class
 // ═══════════════════════════════════════════════════════════════════════════
 interface SessionLifetimeArtifactsState {
+	readonly ownerAssert: () => void;
 	dir?: string;
 	manager?: ArtifactManager;
 	ensurePromise?: Promise<string | null>;
@@ -700,10 +882,20 @@ interface SessionLifetimeArtifactsState {
 
 const sessionLifetimeArtifacts = new WeakMap<ToolSession, SessionLifetimeArtifactsState>();
 
-function sessionLifetimeArtifactsState(session: ToolSession): SessionLifetimeArtifactsState {
+function sessionLifetimeArtifactsState(session: ToolSession, ownerAssert: () => void): SessionLifetimeArtifactsState {
 	let state = sessionLifetimeArtifacts.get(session);
+	// Do not join a predecessor's in-flight temporary directory allocation.
+	if (state) {
+		try {
+			state.ownerAssert();
+		} catch {
+			sessionLifetimeArtifacts.delete(session);
+			state = undefined;
+		}
+	}
 	if (!state) {
 		state = {
+			ownerAssert,
 			authorized: false,
 			cleanupRegistered: false,
 			outputPrefix: `0-Session${randomUUID().replaceAll("-", "")}`,
@@ -749,6 +941,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	}
 	readonly #sessionRepositoryBinding: RepositoryBinding;
 	readonly #ownerSession: ToolSession;
+	readonly #assertOwner: () => void;
 	readonly #parentModelProfileOwnershipMarker: unknown;
 	readonly #parentProfileBindings: ResolvedProfileBinding | undefined;
 	#testRunSubprocess: typeof runSubprocess | undefined;
@@ -760,11 +953,13 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		ownerSession?: ToolSession,
 		parentModelProfileOwnershipMarker?: unknown,
 		parentProfileBindings?: ResolvedProfileBinding,
+		assertOwner?: () => void,
 	) {
 		this.#blockedAgent = $pickenv("GJC_BLOCKED_AGENT", "PI_BLOCKED_AGENT");
 		this.#discoveredAgents = discoveredAgents;
 		this.#sessionRepositoryBinding = sessionRepositoryBinding;
 		this.#ownerSession = ownerSession ?? session;
+		this.#assertOwner = assertOwner ?? captureToolArtifactOwner(this.#ownerSession, { allowRelocation: true });
 		this.#parentModelProfileOwnershipMarker = parentModelProfileOwnershipMarker;
 		this.#parentProfileBindings = parentProfileBindings;
 	}
@@ -773,7 +968,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		return (this.#testRunSubprocess ?? runSubprocess)(options);
 	}
 
-	#createExecutionFacade(): TaskTool {
+	#createExecutionFacade(assertOwner: () => void): TaskTool {
 		const parentModelProfileOwnershipMarker = (
 			this.#ownerSession as { sessionManager?: { getModelProfileOwnershipMarker?: () => unknown } }
 		).sessionManager?.getModelProfileOwnershipMarker?.();
@@ -785,6 +980,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			this.#ownerSession,
 			parentModelProfileOwnershipMarker,
 			captured.profileBindings,
+			assertOwner,
 		);
 		invocation.#testRunSubprocess = this.#testRunSubprocess;
 		return invocation;
@@ -800,8 +996,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	 * unrelated manager can choose a lexically nested root or session filename.
 	 */
 	#sharedArtifactStore(): { dir: string; manager: ArtifactManager } | null {
+		this.#assertOwner();
 		const manager = this.session.getArtifactManager?.() ?? null;
+		assertTaskArtifactAuthority(manager);
 		if (!manager || this.session.isArtifactManagerAuthorized?.(manager) !== true) return null;
+		this.#assertOwner();
 		return { dir: path.resolve(manager.dir), manager };
 	}
 
@@ -811,10 +1010,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	 * advertise agent:// URIs without a successful allocation.
 	 */
 	async #ensureSessionLifetimeArtifacts(): Promise<{ dir: string; manager: ArtifactManager } | null> {
-		const state = sessionLifetimeArtifactsState(this.#ownerSession);
-		if (state.authorized && state.dir && state.manager) return { dir: state.dir, manager: state.manager };
+		const state = sessionLifetimeArtifactsState(this.#ownerSession, this.#assertOwner);
+		if (state.authorized) return this.#sharedArtifactStore();
 		if (this.session.ensureArtifactManager) {
 			const manager = await this.session.ensureArtifactManager();
+			this.#assertOwner();
+			assertTaskArtifactAuthority(manager);
 			if (manager && this.session.isArtifactManagerAuthorized?.(manager) === true) {
 				const dir = path.resolve(manager.dir);
 				state.dir = dir;
@@ -822,6 +1023,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				if (!(await this.#authorizeSessionLifetimeArtifacts(state, dir, manager, false, false))) return null;
 				return { dir, manager };
 			}
+			// A session-owned allocation failure cannot authorize Task to replace
+			// the session's store or rotate the token of its own invocation.
+			return null;
 		}
 
 		const sessionArtifactsDir = this.session.getArtifactsDir?.() ?? null;
@@ -836,7 +1040,14 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		if (!this.session.registerSessionCleanup) return null;
 
 		state.ensurePromise ??= this.#allocateSessionLifetimeArtifacts(state);
-		const dir = await state.ensurePromise;
+		const pending = state.ensurePromise;
+		let dir: string | null;
+		try {
+			dir = await pending;
+		} catch (error) {
+			if (state.ensurePromise === pending) state.ensurePromise = undefined;
+			throw error;
+		}
 		if (!dir || !state.manager) {
 			state.ensurePromise = undefined;
 			return null;
@@ -852,6 +1063,14 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			state.dir = undefined;
 			state.manager = undefined;
 			return null;
+		}
+		try {
+			this.#assertOwner();
+		} catch (error) {
+			await fs.rmdir(dir);
+			state.dir = undefined;
+			state.manager = undefined;
+			throw error;
 		}
 		state.dir = dir;
 		state.manager = new ArtifactManager(dir);
@@ -871,35 +1090,60 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		owned: boolean,
 		adoptIntoSessionOwner: boolean,
 	): Promise<boolean> {
-		if (state.authorized) return true;
+		if (state.authorized) return this.#sharedArtifactStore()?.manager === manager;
 		state.originalGetArtifactsDir = this.#ownerSession.getArtifactsDir;
 		state.originalGetAuthorizedArtifactsDirs = this.#ownerSession.getAuthorizedArtifactsDirs;
 		state.originalGetArtifactManager = this.#ownerSession.getArtifactManager;
 		state.originalIsArtifactManagerAuthorized = this.#ownerSession.isArtifactManagerAuthorized;
 		state.originalAgentOutputManager = this.#ownerSession.agentOutputManager;
 
-		state.installedGetArtifactsDir = () => state.originalGetArtifactsDir?.call(this.#ownerSession) ?? dir;
-		state.installedGetAuthorizedArtifactsDirs = () => {
-			const dirs: string[] = [];
-			const add = (candidate: string | null | undefined) => {
-				if (!candidate) return;
-				const normalized = path.resolve(candidate);
-				if (!dirs.includes(normalized)) dirs.push(normalized);
+		// ensureArtifactManager supplies live SDK accessors. Never pin them to
+		// the first Task's store. Only install a facade for a Task-created root.
+		if (adoptIntoSessionOwner) {
+			let withdrawn = false;
+			const useFallback = () => {
+				if (withdrawn) return false;
+				try {
+					state.ownerAssert();
+				} catch {
+					withdrawn = true;
+					return false;
+				}
+				const current = state.originalGetArtifactManager?.call(this.#ownerSession);
+				if (
+					current &&
+					(current === manager ||
+						state.originalIsArtifactManagerAuthorized?.call(this.#ownerSession, current) === true)
+				)
+					withdrawn = true;
+				return !withdrawn;
 			};
-			for (const authorized of state.originalGetAuthorizedArtifactsDirs?.call(this.#ownerSession) ?? [])
-				add(authorized);
-			add(dir);
-			return dirs;
-		};
-		state.installedGetArtifactManager = () => manager;
-		state.installedIsArtifactManagerAuthorized = candidate =>
-			candidate === manager ||
-			state.originalIsArtifactManagerAuthorized?.call(this.#ownerSession, candidate) === true;
+			state.installedGetArtifactsDir = () =>
+				state.originalGetArtifactsDir?.call(this.#ownerSession) ?? (useFallback() ? dir : null);
+			state.installedGetAuthorizedArtifactsDirs = () => {
+				const dirs: string[] = [];
+				const add = (candidate: string | null | undefined) => {
+					if (!candidate) return;
+					const normalized = path.resolve(candidate);
+					if (!dirs.includes(normalized)) dirs.push(normalized);
+				};
+				for (const authorized of state.originalGetAuthorizedArtifactsDirs?.call(this.#ownerSession) ?? [])
+					add(authorized);
+				if (useFallback()) add(dir);
+				return dirs;
+			};
+			state.installedGetArtifactManager = () =>
+				useFallback() ? manager : (state.originalGetArtifactManager?.call(this.#ownerSession) ?? null);
+			state.installedIsArtifactManagerAuthorized = candidate =>
+				(candidate === manager && useFallback()) ||
+				state.originalIsArtifactManagerAuthorized?.call(this.#ownerSession, candidate) === true;
+		}
 		if (owned || !this.#ownerSession.agentOutputManager) {
 			state.installedAgentOutputManager = new AgentOutputManager(
 				() => this.#ownerSession.getArtifactsDir?.() ?? null,
 				{
 					parentPrefix: owned ? state.outputPrefix : undefined,
+					getArtifactOwnerToken: this.#ownerSession.getArtifactOwnerToken,
 					getAuthorizedArtifactsDirs: () => this.#ownerSession.getAuthorizedArtifactsDirs?.() ?? [],
 				},
 			);
@@ -908,7 +1152,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		let cleanupRan = false;
 		const cleanup = async () => {
 			cleanupRan = true;
-			this.#ownerSession.releaseArtifactManager?.(manager);
+			if (adoptIntoSessionOwner) this.#ownerSession.releaseArtifactManager?.(manager);
 			if (this.#ownerSession.getArtifactsDir === state.installedGetArtifactsDir)
 				this.#ownerSession.getArtifactsDir = state.originalGetArtifactsDir;
 			if (this.#ownerSession.getAuthorizedArtifactsDirs === state.installedGetAuthorizedArtifactsDirs)
@@ -919,7 +1163,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				this.#ownerSession.isArtifactManagerAuthorized = state.originalIsArtifactManagerAuthorized;
 			if (this.#ownerSession.agentOutputManager === state.installedAgentOutputManager)
 				this.#ownerSession.agentOutputManager = state.originalAgentOutputManager;
-			sessionLifetimeArtifacts.delete(this.#ownerSession);
+			if (sessionLifetimeArtifacts.get(this.#ownerSession) === state)
+				sessionLifetimeArtifacts.delete(this.#ownerSession);
 			if (owned) await fs.rm(dir, { recursive: true, force: true });
 		};
 		const registerCleanup = this.#ownerSession.registerSessionCleanup;
@@ -927,7 +1172,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			state.dir = undefined;
 			state.manager = undefined;
 			state.ensurePromise = undefined;
-			sessionLifetimeArtifacts.delete(this.#ownerSession);
+			if (sessionLifetimeArtifacts.get(this.#ownerSession) === state)
+				sessionLifetimeArtifacts.delete(this.#ownerSession);
 			if (owned) await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
 			return false;
 		}
@@ -937,7 +1183,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			state.dir = undefined;
 			state.manager = undefined;
 			state.ensurePromise = undefined;
-			sessionLifetimeArtifacts.delete(this.#ownerSession);
+			if (sessionLifetimeArtifacts.get(this.#ownerSession) === state)
+				sessionLifetimeArtifacts.delete(this.#ownerSession);
 			if (owned) await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
 			return false;
 		}
@@ -960,10 +1207,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		}
 
 		state.authorized = true;
-		this.#ownerSession.getArtifactsDir = state.installedGetArtifactsDir;
-		this.#ownerSession.getAuthorizedArtifactsDirs = state.installedGetAuthorizedArtifactsDirs;
-		this.#ownerSession.getArtifactManager = state.installedGetArtifactManager;
-		this.#ownerSession.isArtifactManagerAuthorized = state.installedIsArtifactManagerAuthorized;
+		if (adoptIntoSessionOwner) {
+			this.#ownerSession.getArtifactsDir = state.installedGetArtifactsDir;
+			this.#ownerSession.getAuthorizedArtifactsDirs = state.installedGetAuthorizedArtifactsDirs;
+			this.#ownerSession.getArtifactManager = state.installedGetArtifactManager;
+			this.#ownerSession.isArtifactManagerAuthorized = state.installedIsArtifactManagerAuthorized;
+		}
 		if (state.installedAgentOutputManager) this.#ownerSession.agentOutputManager = state.installedAgentOutputManager;
 		return true;
 	}
@@ -1012,6 +1261,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	}
 
 	#resolveAdmittedArtifactPersistence(admitted: TaskArtifactPersistence): TaskArtifactPersistence {
+		assertTaskArtifactAuthority(admitted.parentArtifactManager);
 		if (!admitted.parentArtifactManager?.getManagedStore()) return admitted;
 		const admittedOwnerId = this.session.getSessionId?.();
 		const currentOwnerId = this.#ownerSession.getSessionId?.();
@@ -1075,7 +1325,13 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>,
 	): Promise<AgentToolResult<TaskToolDetails>> {
-		return this.#createExecutionFacade().#executeCaptured(_toolCallId, rawParams, signal, onUpdate);
+		const isCurrent = this.#ownerSession.captureTaskArtifactOwner?.();
+		const assertOwner = isCurrent
+			? () => {
+					if (!isCurrent()) throw new ToolError("Tool session owner changed");
+				}
+			: captureToolArtifactOwner(this.#ownerSession, { allowRelocation: true });
+		return this.#createExecutionFacade(assertOwner).#executeCaptured(_toolCallId, rawParams, signal, onUpdate);
 	}
 
 	async #executeCaptured(
@@ -1105,6 +1361,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						: String(error);
 			return createTaskModeError(`Session repository binding rejected before task discovery: ${message}`);
 		}
+		this.#assertOwner();
 
 		const rawTaskItems = params.tasks ?? [];
 		const taskIdValidationError = validateTaskIdsForScheduling(rawTaskItems);
@@ -1112,6 +1369,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			return createTaskModeError(taskIdValidationError);
 		}
 		const bindingResolution = await resolveTaskItemsWithRepositoryBindings(session.cwd, rawTaskItems);
+		this.#assertOwner();
 		if (bindingResolution.error) {
 			return createTaskModeError(bindingResolution.error);
 		}
@@ -1190,24 +1448,31 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		// Resolve before ID allocation so agentOutputManager can scan the durable root.
 		const { effectiveArtifactsDir: batchArtifactsDir, parentArtifactManager: asyncParentArtifactManager } =
 			await this.#resolveEffectiveArtifactsDir();
+		this.#assertOwner();
 		let externalTaskSessionsDir: string | undefined;
 		if (!batchArtifactsDir) {
 			// Durable allocation failed: keep child session jsonl under local:// only.
 			// Do not advertise agent:// URIs without durable output backing.
 			const asyncLocalOptions: LocalProtocolOptions = {
 				getAgentDir: () => session.getSessionAgentDir?.() ?? session.settings.getAgentDir(),
-				getArtifactsDir: () => this.session.getArtifactsDir?.() ?? null,
+				getArtifactsDir: () => {
+					this.#assertOwner();
+					return this.session.getArtifactsDir?.() ?? null;
+				},
 				isManagedDestination: session.isManagedSessionDestination,
 				getSessionId: session.getSessionId ?? (() => null),
 			};
 			await initializeLocalRoot(asyncLocalOptions);
+			this.#assertOwner();
 			externalTaskSessionsDir = resolveLocalUrlToPath("local://subagents/sessions", asyncLocalOptions);
 			await fs.mkdir(externalTaskSessionsDir, { recursive: true, mode: 0o700 });
+			this.#assertOwner();
 		}
 
 		const outputManager =
 			this.session.agentOutputManager ?? new AgentOutputManager(() => this.session.getArtifactsDir?.() ?? null);
 		const uniqueIds = await outputManager.allocateBatch(taskItems.map(t => t.id));
+		this.#assertOwner();
 		const fallbackAgentSource =
 			this.#discoveredAgents.find(agent => agent.name === params.agent)?.source ?? "bundled";
 		const progressByTaskId = new Map<string, AgentProgress>();
@@ -1316,6 +1581,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			) => {
 				const descriptor = isTaskResumeDescriptor(resumeDescriptor?.data) ? resumeDescriptor.data : undefined;
 				if (!descriptor) return undefined;
+				this.#assertOwner();
 				const admission = (() => {
 					const identity = descriptor.duplicateIdentity;
 					const key = duplicateIdentityKey(identity);
@@ -1367,7 +1633,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				const resumeJobId = manager.register(
 					"task",
 					descriptor.task.id,
-					async ({ signal: runSignal }) => {
+					async ({ signal: runSignal, jobId }) => {
 						const slot = await taskPool.acquire(descriptor.taskDepth, runSignal);
 						if (runSignal.aborted) {
 							taskPool.release(slot);
@@ -1416,6 +1682,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 										})(),
 									}
 								: rawSingleResult;
+							rememberPortableTaskOutput(manager.getJob(jobId), result.details?.results);
 							return subagentRunOutcomeFromSingleResult(finalText, singleResult);
 						} finally {
 							taskPool.release(slot);
@@ -1425,6 +1692,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						id: `${descriptor.task.id}-resume-${Snowflake.next()}`,
 						ownerId: session.getAgentId?.() ?? undefined,
 						await: descriptor.task.await,
+						isProducerCurrent: session.captureInheritedArtifactOwner?.(),
+						...(resumeDescriptor?.taskPathStore ? { taskPathStore: resumeDescriptor.taskPathStore } : {}),
 						metadata: {
 							subagent: {
 								id: descriptor.task.id,
@@ -1502,6 +1771,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 
 			const uniqueId = validateAllocatedTaskId(uniqueIds[i] ?? "");
 			const frozenForkSeed = await buildForkContextSeedForTask(taskItem);
+			this.#assertOwner();
 			if (signal?.aborted) {
 				for (let skippedIndex = i; skippedIndex < taskItems.length; skippedIndex++) {
 					const skippedTask = taskItems[skippedIndex]!;
@@ -1534,6 +1804,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				const subtaskSessionFile = managedPersistence
 					? null
 					: path.join(batchArtifactsDir ?? externalTaskSessionsDir!, `${uniqueId}.jsonl`);
+				// Path-backed Task outputs/sessions cannot follow an explicit store's
+				// relocation; managed-store Tasks have no path store to invalidate.
+				const taskPathStore = subtaskSessionFile ? path.resolve(path.dirname(subtaskSessionFile)) : undefined;
 				const admission = admitDuplicateLaunch(uniqueId, taskItem, taskItem.duplicate_policy ?? "warn");
 				if (!admission.ok) {
 					failedSchedules.push({
@@ -1548,7 +1821,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				const jobId = manager.register(
 					"task",
 					label,
-					async ({ signal: runSignal, reportProgress }) => {
+					async ({ signal: runSignal, jobId, reportProgress }) => {
 						const startedAt = Date.now();
 						const progress = progressByTaskId.get(taskItem.id);
 						let slot: TaskPoolSlot | undefined;
@@ -1642,6 +1915,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 									`Background task batch complete: ${completedJobs}/${taskItems.length} finished.`,
 								);
 							}
+							rememberPortableTaskOutput(manager.getJob(jobId), result.details?.results);
 							return subagentRunOutcomeFromSingleResult(finalText, singleResult);
 						} catch (error) {
 							if (progress) {
@@ -1676,6 +1950,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						id: label,
 						ownerId: session.getAgentId?.() ?? undefined,
 						await: taskItem.await,
+						isProducerCurrent: session.captureInheritedArtifactOwner?.(),
+						...(taskPathStore ? { taskPathStore } : {}),
 						metadata: {
 							subagent: {
 								id: uniqueId,
@@ -1707,6 +1983,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						{
 							subagentId: uniqueId,
 							ownerId: session.getAgentId?.() ?? undefined,
+							...(taskPathStore ? { taskPathStore } : {}),
 							data: {
 								toolCallId: _toolCallId,
 								params,
@@ -1733,6 +2010,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					manager.registerSubagentRecord({
 						subagentId: uniqueId,
 						ownerId: session.getAgentId?.() ?? undefined,
+						...(taskPathStore ? { taskPathStore } : {}),
 						currentJobId: jobId,
 						currentJobGeneration: manager.getJob(jobId)?.generation,
 						historicalJobIds: [],
@@ -1891,12 +2169,14 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			return createTaskModeError(`Session repository binding rejected before task discovery: ${message}`);
 		}
 		const bindingResolution = await resolveTaskItemsWithRepositoryBindings(session.cwd, params.tasks ?? []);
+		this.#assertOwner();
 		if (bindingResolution.error) {
 			return createTaskModeError(bindingResolution.error);
 		}
 		const boundParams: TaskParams = { ...params, tasks: bindingResolution.tasks };
 
 		const { agents, projectAgentsDir } = await discoverAgents(session.cwd);
+		this.#assertOwner();
 		const { agent: agentName, context, schema: outputSchema } = boundParams;
 		const simpleMode = session.settings.get("task.simple");
 		const { contextEnabled, customSchemaEnabled } = getTaskSimpleModeCapabilities(simpleMode);
@@ -2019,12 +2299,15 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			effectiveChain.every((selector, index) => selector === profileChain[index])
 				? parentActiveModelProfile
 				: undefined;
+		const modelRoleSettings = session.getEffectiveModelRole
+			? { getModelRole: (role: string) => session.getEffectiveModelRole?.(role) }
+			: session.settings;
 		const modelOverride = resolveAgentModelPatterns({
 			// Standalone sessions may expose profile bindings only through their
 			// registry. A session reader, including an empty map, is authoritative.
 			settingsOverride: effectiveRoleBinding,
 			agentModel: effectiveAgent.model,
-			settings: session.settings,
+			settings: modelRoleSettings,
 			activeModelPattern: parentActiveModelPattern,
 			fallbackModelPattern: session.getModelString?.(),
 		});
@@ -2149,15 +2432,20 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		// File-backed session artifacts, or a session-lifetime durable temp root for
 		// in-memory parents. Never use a per-task temp dir that is deleted on return —
 		// advertised agent:// URIs must remain readable for the parent session lifetime.
+		this.#assertOwner();
 		const { effectiveArtifactsDir, parentArtifactManager } = executionOverrides?.persistence
 			? this.#resolveAdmittedArtifactPersistence(executionOverrides.persistence)
 			: await this.#resolveEffectiveArtifactsDir();
+		this.#assertOwner();
 		const hasDurableOutputBacking = Boolean(effectiveArtifactsDir);
 
 		// Share the parent session's local:// root with subagents so they read/write the same scratch space
 		const localProtocolOptions: LocalProtocolOptions = {
 			getAgentDir: () => session.getSessionAgentDir?.() ?? session.settings.getAgentDir(),
-			getArtifactsDir: () => this.session.getArtifactsDir?.() ?? null,
+			getArtifactsDir: () => {
+				this.#assertOwner();
+				return this.session.getArtifactsDir?.() ?? null;
+			},
 			isManagedDestination: session.isManagedSessionDestination,
 			getSessionId: session.getSessionId ?? (() => null),
 		};
@@ -2169,6 +2457,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		// Initialize progress tracking
 		const progressMap = new Map<number, AgentProgress>();
 		const isolatedPatchBytes = new Map<string, Buffer>();
+		const branchCommits = new Map<string, string>();
+		const branchWorktreeCleanupFailures: Array<{ taskId: string; cleanupFailure: string }> = [];
 
 		// Update callback
 		const emitProgress = () => {
@@ -2184,6 +2474,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			});
 		};
 
+		const safeEffectReceipt: TaskSafeEffectReceipt = { appliedBranches: [], failedBranches: [] };
+		let successResult: AgentToolResult<TaskToolDetails>;
 		try {
 			// Check self-recursion prevention
 			if (this.#blockedAgent && agentName === this.#blockedAgent) {
@@ -2237,9 +2529,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			let contextFilePath: string | undefined;
 			if (compactContext) {
 				await initializeLocalRoot(localProtocolOptions);
+				this.#assertOwner();
 				contextFilePath = resolveLocalUrlToPath("local://subagents/context.md", localProtocolOptions);
 				await fs.mkdir(path.dirname(contextFilePath), { recursive: true, mode: 0o700 });
+				this.#assertOwner();
 				await Bun.write(contextFilePath, compactContext);
+				this.#assertOwner();
 			}
 
 			// Build full prompts with context prepended
@@ -2252,6 +2547,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					this.session.agentOutputManager ??
 					new AgentOutputManager(() => this.session.getArtifactsDir?.() ?? null);
 				uniqueIds = await outputManager.allocateBatch(tasks.map(t => t.id));
+				this.#assertOwner();
 			}
 			const tasksWithUniqueIds = tasks.map((t, i) => ({ ...t, id: validateAllocatedTaskId(uniqueIds[i] ?? "") }));
 
@@ -2490,12 +2786,21 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				};
 				let retainedPersistence: TaskArtifactPersistence = { effectiveArtifactsDir, parentArtifactManager };
 				const managedPersistence = parentArtifactManager?.getManagedStore()
-					? createManagedTaskPersistence(parentArtifactManager, task.id, () => {
-							retainedPersistence = this.#resolveAdmittedArtifactPersistence(retainedPersistence);
-							if (!retainedPersistence.parentArtifactManager)
-								throw new Error("Managed Task storage authority is unavailable");
-							return retainedPersistence.parentArtifactManager;
-						})
+					? createManagedTaskPersistence(
+							parentArtifactManager,
+							task.id,
+							() => {
+								this.#assertOwner();
+								retainedPersistence = this.#resolveAdmittedArtifactPersistence(retainedPersistence);
+								if (!retainedPersistence.parentArtifactManager)
+									throw new Error("Managed Task storage authority is unavailable");
+								return retainedPersistence.parentArtifactManager;
+							},
+							() => {
+								this.#assertOwner();
+								return this.#ownerSession.captureArtifactPublication?.();
+							},
+						)
 					: undefined;
 
 				const routingOutcome = routingByIndex.get(index);
@@ -2564,6 +2869,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					if (session.filesystemRoot && (await directoryEscapesWorkspace(session.filesystemRoot, session.cwd))) {
 						throw new Error(`Task cwd escapes the confined session root (${session.filesystemRoot}).`);
 					}
+					this.#assertOwner();
 					const result = await this.#runSubprocess({
 						cwd: session.cwd,
 						parentFilesystemRoot: session.filesystemRoot,
@@ -2595,6 +2901,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						persistArtifacts: hasDurableOutputBacking,
 						artifactsDir: effectiveArtifactsDir,
 						managedPersistence,
+						assertOwner: this.#assertOwner,
+						hostSessionStorage: session.getHostSessionStorage?.(),
 						contextFile: contextFilePath,
 						ircAvailable: hasAvailableIrcTool(session),
 						enableLsp: subagentLspEnabled,
@@ -2662,6 +2970,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					if (session.filesystemRoot && (await directoryEscapesWorkspace(session.filesystemRoot, isolationDir))) {
 						throw new Error(`Task worktree escapes the confined session root (${session.filesystemRoot}).`);
 					}
+					this.#assertOwner();
 
 					const result = await this.#runSubprocess({
 						cwd: session.cwd,
@@ -2695,6 +3004,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						persistArtifacts: hasDurableOutputBacking,
 						artifactsDir: effectiveArtifactsDir,
 						managedPersistence,
+						assertOwner: this.#assertOwner,
+						hostSessionStorage: session.getHostSessionStorage?.(),
 						contextFile: contextFilePath,
 						ircAvailable: hasAvailableIrcTool(session),
 						enableLsp: subagentLspEnabled,
@@ -2738,6 +3049,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						parentTaskPool: session.getTaskPool?.(),
 						forkContextSeed,
 					});
+					this.#assertOwner();
 					let capturedResult = {
 						...result,
 						...(forkContext ? { forkContext } : {}),
@@ -2751,6 +3063,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						!capturedResult.paused;
 					if (mergeMode === "branch" && taskSucceeded) {
 						try {
+							this.#assertOwner();
+							throwIfAborted(signal);
 							const commitMsg =
 								commitStyle === "ai" && session.modelRegistry
 									? async (diff: string) => {
@@ -2768,7 +3082,26 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 								task.id,
 								task.description,
 								commitMsg,
+								this.#assertOwner,
+								signal,
 							);
+							if (commitResult?.cleanupFailure) {
+								branchWorktreeCleanupFailures.push({
+									taskId: task.id,
+									cleanupFailure: commitResult.cleanupFailure,
+								});
+							}
+							if (commitResult?.branchName) {
+								if (commitResult.commitSha) branchCommits.set(commitResult.branchName, commitResult.commitSha);
+								safeEffectReceipt.publishedBranches ??= [];
+								const published = safeEffectReceipt.publishedBranches;
+								if (!published.some(entry => entry.branchName === commitResult.branchName)) {
+									published.push({
+										branchName: commitResult.branchName,
+										...(commitResult.commitSha ? { commitSha: commitResult.commitSha } : {}),
+									});
+								}
+							}
 							const producedChanges = Boolean(commitResult?.branchName || commitResult?.nestedPatches.length);
 							capturedResult = {
 								...capturedResult,
@@ -2777,23 +3110,28 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 								producedChanges,
 							};
 						} catch (mergeErr) {
-							// Agent succeeded but branch commit failed — clean up stale branch
-							const branchName = `gjc/task/${task.id}`;
-							await git.branch.tryDelete(repoRoot, branchName);
+							this.#assertOwner();
+							// commitToBranch only removes the exact ref it created; never
+							// force-delete a pre-existing Task branch from this catch path.
 							const msg = mergeErr instanceof Error ? mergeErr.message : String(mergeErr);
 							capturedResult = { ...capturedResult, error: `Merge failed: ${msg}` };
 						}
 					}
+					this.#assertOwner();
 					try {
 						const delta = await captureDeltaPatch(isolationDir, taskBaseline);
+						this.#assertOwner();
 						await initializeLocalRoot(localProtocolOptions);
+						this.#assertOwner();
 						const artifactId = validateAllocatedTaskId(task.id);
 						const patchUri = `local://subagents/${artifactId}-${Snowflake.next()}.patch`;
 						const patchPath = resolveLocalUrlToPath(patchUri, localProtocolOptions);
 						const rootPatchBytes = Buffer.from(delta.rootPatch, "utf8");
 						const recoveryBytes = Buffer.from(serializeRecoveryPatchBundle(delta), "utf8");
 						await fs.mkdir(path.dirname(patchPath), { recursive: true, mode: 0o700 });
+						this.#assertOwner();
 						await Bun.write(patchPath, recoveryBytes);
+						this.#assertOwner();
 						isolatedPatchBytes.set(patchPath, rootPatchBytes);
 						const producedChanges = Boolean(
 							delta.rootPatch.trim() || delta.nestedPatches.length || delta.captureErrors?.length,
@@ -2928,8 +3266,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			let mergeSummary = "";
 			let changesApplied: boolean | null = null;
 			let hadAnyChanges = false;
+			let rootPatchPhysicalApplied = false;
+			let rootPatchApplyUncertain = false;
 			let rootPatchTexts: string[] = [];
 			let mergedBranchesForNestedPatches: Set<string> | null = null;
+			let mergedBranchesForPersistence: Set<string> | null = null;
 			let mergePhaseFailed = false;
 			const setRecoveryAvailable = (result: SingleResult): void => {
 				if (!result.recoveryRef) return;
@@ -2941,34 +3282,162 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			};
 			if (isIsolated && repoRoot) {
 				try {
+					this.#assertOwner();
+					throwIfAborted(signal);
 					if (mergeMode === "branch") {
 						// Branch mode: merge task branches sequentially
 						const branchEntries = results
 							.filter(r => r.branchName && r.exitCode === 0 && !r.error && !r.aborted && !r.paused)
-							.map(r => ({ branchName: r.branchName!, taskId: r.id, description: r.description }));
+							.map(r => ({
+								branchName: r.branchName!,
+								commitSha: branchCommits.get(r.branchName!),
+								taskId: r.id,
+								description: r.description,
+							}));
 
 						if (branchEntries.length === 0) {
 							changesApplied = true;
 							hadAnyChanges = false;
-							mergeSummary = "\n\nNo changes to apply.";
+							const branchErrors = results
+								.map(result => result.error)
+								.filter((error): error is string => Boolean(error));
+							mergeSummary =
+								branchErrors.length > 0
+									? `\n\n<system-notification>No branches were applied.</system-notification>${frameMergeDiagnostics([`Branch error diagnostics:\n${branchErrors.join("; ")}`])}`
+									: "\n\nNo changes to apply.";
 						} else {
-							const mergeResult = await mergeTaskBranches(repoRoot, branchEntries);
-							mergedBranchesForNestedPatches = new Set(
+							this.#assertOwner();
+							throwIfAborted(signal);
+							const mergeResult = await mergeTaskBranches(repoRoot, branchEntries, this.#assertOwner, signal);
+							const restoreConflict = mergeResult.restoreConflict;
+							safeEffectReceipt.appliedBranches = [...mergeResult.merged];
+							safeEffectReceipt.failedBranches = [...mergeResult.failed];
+							if (mergeResult.stashUnverified) {
+								safeEffectReceipt.stashUnverified = {
+									marker: mergeResult.stashUnverified.marker,
+									...(mergeResult.stashUnverified.oid ? { oid: mergeResult.stashUnverified.oid } : {}),
+								};
+							}
+							if (mergeResult.stashRestore) {
+								safeEffectReceipt.stashRestore = {
+									applied: mergeResult.stashRestore.applied,
+									dropped: mergeResult.stashRestore.dropped,
+									failed: Boolean(restoreConflict || !mergeResult.stashRestore.applied),
+									...(mergeResult.stashRestore.cleanupFailure ? { cleanupUnconfirmed: true } : {}),
+									...(mergeResult.stashRestore.preserved
+										? {
+												preserved: {
+													oid: mergeResult.stashRestore.preserved.oid,
+													message: mergeResult.stashRestore.preserved.message,
+												},
+											}
+										: {}),
+								};
+							} else if (restoreConflict || mergeResult.stashPreserved) {
+								safeEffectReceipt.stashRestore = {
+									applied: Boolean(!restoreConflict && mergeResult.stashPreserved),
+									dropped: false,
+									failed: Boolean(restoreConflict),
+									...(mergeResult.stashPreserved
+										? {
+												preserved: {
+													oid: mergeResult.stashPreserved.oid,
+													message: mergeResult.stashPreserved.message,
+												},
+											}
+										: {}),
+								};
+							}
+							const stashCleanupFailure = mergeResult.stashRestore?.cleanupFailure;
+							const preservedStash = mergeResult.stashPreserved;
+							const mergeDiagnostics: string[] = [];
+							const preservedPart =
+								preservedStash && !restoreConflict
+									? stashCleanupFailure
+										? `\n\nStash entry preserved: ${preservedStash.oid} (${preservedStash.message}). The stash was already applied, but cleanup was not confirmed. Do not re-apply this entry; verify this exact OID in the stash list and remove it manually only after verifying the restored changes.`
+										: `\n\nStash entry preserved: ${preservedStash.oid} (${preservedStash.message}). Verify this exact OID in the stash list; remove it manually only after verifying the restored changes.`
+									: "";
+							if (preservedStash && !restoreConflict && stashCleanupFailure) {
+								mergeDiagnostics.push(`Stash cleanup diagnostics:\n${stashCleanupFailure}`);
+							}
+							const mergedBranchNames = new Set(
 								mergeResult.merged.filter(branchName => !mergeResult.failed.includes(branchName)),
 							);
-							changesApplied = mergeResult.failed.length === 0;
+							// A cherry-picked commit stays applied even when stash restoration
+							// conflicts or ownership is lost afterward. Nested patches remain
+							// gated until their own apply and verification proof succeeds.
+							mergedBranchesForPersistence = mergedBranchNames;
+							mergedBranchesForNestedPatches = restoreConflict ? new Set() : mergedBranchNames;
+							changesApplied = mergeResult.failed.length === 0 && !restoreConflict;
 							hadAnyChanges = changesApplied && mergeResult.merged.length > 0;
 
 							if (changesApplied) {
-								mergeSummary = hadAnyChanges
-									? `\n\nMerged ${mergeResult.merged.length} branch${mergeResult.merged.length === 1 ? "" : "es"}: ${mergeResult.merged.join(", ")}`
-									: "\n\nNo changes to apply.";
+								mergeSummary =
+									(hadAnyChanges
+										? `\n\nMerged ${mergeResult.merged.length} branch${mergeResult.merged.length === 1 ? "" : "es"}: ${mergeResult.merged.join(", ")}`
+										: "\n\nNo changes to apply.") +
+									preservedPart +
+									frameMergeDiagnostics(mergeDiagnostics);
 							} else {
-								const mergedPart =
-									mergeResult.merged.length > 0 ? `Merged: ${mergeResult.merged.join(", ")}.\n` : "";
-								const failedPart = `Failed: ${mergeResult.failed.join(", ")}.`;
-								const conflictPart = mergeResult.conflict ? `\nConflict: ${mergeResult.conflict}` : "";
-								mergeSummary = `\n\n<system-notification>Branch merge failed. ${mergedPart}${failedPart}${conflictPart}\nUnmerged branches remain for manual resolution.</system-notification>`;
+								const summaryLines: string[] = [
+									mergeResult.failed.length === 0 && !mergeResult.conflict
+										? "Branch merge applied; stash restoration needs manual resolution."
+										: "Branch merge failed.",
+								];
+								if (mergeResult.merged.length > 0) {
+									summaryLines.push(`Merged: ${mergeResult.merged.join(", ")}.`);
+								}
+								if (mergeResult.failed.length > 0) {
+									summaryLines.push(`Failed: ${mergeResult.failed.join(", ")}.`);
+								}
+								if (mergeResult.conflict) {
+									if (mergeResult.stashUnverified) {
+										summaryLines.push(
+											"Conflict: stash push did not complete cleanly; no task branches were cherry-picked.",
+										);
+										const oid = mergeResult.stashUnverified.oid
+											? `; stash OID: ${mergeResult.stashUnverified.oid}`
+											: "";
+										summaryLines.push(`Recovery marker: ${mergeResult.stashUnverified.marker}${oid}.`);
+									} else {
+										summaryLines.push(
+											"Conflict: task branch application did not complete cleanly. Inspect the worktree and resolve conflicts before retrying.",
+										);
+									}
+									mergeDiagnostics.push(`Merge conflict diagnostics:\n${mergeResult.conflict}`);
+								}
+								if (restoreConflict) {
+									const preserved = mergeResult.stashPreserved ?? mergeResult.stashRestore?.preserved;
+									const stashRef = preserved
+										? `${preserved.oid} (${preserved.message})`
+										: "the preserved stash entry";
+									summaryLines.push(
+										`Stash restore conflict: restoration was not confirmed; changes may be partially applied. Your saved changes remain in stash ${stashRef}. Inspect \`git status\` and the index, verify this exact OID in the stash list, and resolve conflicts before retrying. Do not blindly re-apply the stash.`,
+									);
+									if (!mergeResult.conflict?.includes(restoreConflict)) {
+										mergeDiagnostics.push(`Stash restore diagnostics:\n${restoreConflict}`);
+									}
+								}
+								const skippedNestedTaskIds = restoreConflict
+									? results
+											.filter(result =>
+												Boolean(
+													result.branchName &&
+														mergedBranchNames.has(result.branchName) &&
+														result.nestedPatches?.length,
+												),
+											)
+											.map(result => result.id)
+									: [];
+								if (skippedNestedTaskIds.length > 0) {
+									summaryLines.push(
+										`Nested repository patches not applied (recovery-only): ${skippedNestedTaskIds.join(", ")}.`,
+									);
+								}
+								if (mergeResult.failed.length > 0) {
+									summaryLines.push("Unmerged branches remain for manual resolution.");
+								}
+								mergeSummary = `\n\n<system-notification>${summaryLines.join("\n")}${preservedPart}</system-notification>${frameMergeDiagnostics(mergeDiagnostics)}`;
 							}
 						}
 
@@ -2982,14 +3451,17 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 								}
 								continue;
 							}
-							if (
+							const branchApplied = Boolean(
 								result.branchName &&
-								mergedBranchesForNestedPatches?.has(result.branchName) &&
-								result.exitCode === 0 &&
-								!result.error &&
-								!result.aborted &&
-								!result.paused
-							) {
+									mergedBranchesForPersistence?.has(result.branchName) &&
+									result.exitCode === 0 &&
+									!result.error &&
+									!result.aborted &&
+									!result.paused,
+							);
+							// A branch with nested patches is only fully applied after the nested
+							// block below applies and verifies them. Until then it stays recovery-only.
+							if (branchApplied && !result.nestedPatches?.length) {
 								result.persistence = {
 									outcome: "applied",
 									ownerWorktreeApplied: true,
@@ -3000,10 +3472,59 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 							}
 						}
 
-						// Clean up merged branches (keep failed ones for manual resolution)
-						const allBranches = branchEntries.map(b => b.branchName);
-						if (changesApplied) {
-							await cleanupTaskBranches(repoRoot, allBranches);
+						// Separate temporary branch cleanup from confirmed application
+						// receipts: cleanup failure or cancellation must not downgrade
+						// branches that already applied, and only remaining refs are
+						// reported for manual removal.
+						if (changesApplied && branchEntries.length > 0) {
+							let cleanup: TaskBranchCleanupResult | undefined;
+							let cleanupError: string | undefined;
+							try {
+								cleanup = await cleanupTaskBranches(repoRoot, branchEntries, this.#assertOwner, signal);
+							} catch (err) {
+								cleanupError = err instanceof Error ? err.message : String(err);
+							}
+							const remaining = cleanup?.preserved ?? [];
+							const removed = new Set(cleanup?.removed ?? []);
+							if (removed.size > 0 && safeEffectReceipt.publishedBranches) {
+								safeEffectReceipt.publishedBranches = safeEffectReceipt.publishedBranches.filter(
+									entry => !removed.has(entry.branchName),
+								);
+							}
+							if (remaining.length > 0) {
+								const reasons = new Map(remaining.map(entry => [entry.branchName, entry.reason]));
+								const published = safeEffectReceipt.publishedBranches ?? [];
+								const tracked = new Set(published.map(entry => entry.branchName));
+								safeEffectReceipt.publishedBranches = [
+									...published.map(entry => {
+										const reason = reasons.get(entry.branchName);
+										return reason ? { ...entry, reason: safeBranchCleanupReason(reason) } : entry;
+									}),
+									...remaining
+										.filter(entry => !tracked.has(entry.branchName))
+										.map(entry => ({
+											branchName: entry.branchName,
+											reason: safeBranchCleanupReason(entry.reason),
+										})),
+								];
+								const refs = remaining
+									.map(entry => `${entry.branchName} (${safeBranchCleanupReason(entry.reason)})`)
+									.join(", ");
+								mergeSummary += `\n\n<system-notification>Applied task branches remain in the repository because cleanup did not remove them: ${refs}.</system-notification>`;
+							} else if (cleanupError) {
+								if (safeEffectReceipt.publishedBranches?.length) {
+									safeEffectReceipt.publishedBranches = safeEffectReceipt.publishedBranches.map(entry =>
+										entry.reason ? entry : { ...entry, reason: "branch ref cleanup failed" },
+									);
+								}
+								mergeSummary += `\n\n<system-notification>Applied task branches were persisted but temporary branch cleanup failed. Remaining temporary branch refs may require manual removal.</system-notification>${frameMergeDiagnostics([`Branch cleanup diagnostics:\n${cleanupError}`])}`;
+							}
+						}
+						if (branchWorktreeCleanupFailures.length > 0) {
+							const taskIds = branchWorktreeCleanupFailures.map(entry => entry.taskId).join(", ");
+							mergeSummary += `\n\n<system-notification>Temporary task branch worktree cleanup failed after branch publication for: ${taskIds}.</system-notification>${frameMergeDiagnostics(
+								branchWorktreeCleanupFailures.map(entry => `${entry.taskId}: ${entry.cleanupFailure}`),
+							)}`;
 						}
 					} else {
 						// Patch mode: combine and apply only successful task patches. Failed/interrupted patches remain recovery-only.
@@ -3040,15 +3561,39 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 									changesApplied = true;
 									hadAnyChanges = false;
 								} else {
+									throwIfAborted(signal);
 									changesApplied = await git.patch.canApplyText(repoRoot, combinedPatch);
 									if (changesApplied) {
+										this.#assertOwner();
+										throwIfAborted(signal);
+										let rootPatchEffectStarted = false;
 										try {
-											await git.patch.applyText(repoRoot, combinedPatch);
+											await git.patch.applyText(repoRoot, combinedPatch, {
+												assertOwner: this.#assertOwner,
+												signal,
+												onEffectStart: () => {
+													rootPatchEffectStarted = true;
+												},
+											});
+											rootPatchPhysicalApplied = true;
 											hadAnyChanges = true;
+											// Keep the physical effect visible even if post-apply proof throws or
+											// later ownership loss occurs before verification completes.
+											safeEffectReceipt.rootPatches = { outcome: "applied_unverified", hadChanges: true };
 										} catch {
 											changesApplied = false;
 											hadAnyChanges = false;
+											if (rootPatchEffectStarted) {
+												rootPatchApplyUncertain = true;
+												safeEffectReceipt.rootPatches = { outcome: "apply_uncertain" };
+											} else {
+												safeEffectReceipt.rootPatches = { outcome: "not_applied" };
+											}
+											this.#assertOwner();
+											throwIfAborted(signal);
 										}
+									} else {
+										safeEffectReceipt.rootPatches = { outcome: "not_applied" };
 									}
 								}
 							}
@@ -3057,6 +3602,15 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						if (changesApplied && rootPatchTexts.length > 0 && baseline) {
 							changesApplied = await verifyRootPatchesApplied(repoRoot, baseline, rootPatchTexts);
 						}
+						safeEffectReceipt.rootPatches = rootPatchPhysicalApplied
+							? changesApplied
+								? { outcome: "applied", hadChanges: hadAnyChanges }
+								: { outcome: "applied_unverified", hadChanges: hadAnyChanges }
+							: rootPatchApplyUncertain
+								? { outcome: "apply_uncertain" }
+								: changesApplied
+									? { outcome: "applied", hadChanges: hadAnyChanges }
+									: { outcome: "not_applied" };
 
 						for (const result of results) {
 							const patchBytes = result.patchPath ? isolatedPatchBytes.get(result.patchPath) : undefined;
@@ -3099,8 +3653,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						if (changesApplied) {
 							mergeSummary = hadAnyChanges ? "\n\nApplied patches: yes" : "\n\nNo changes to apply.";
 						} else {
-							const notification =
-								"<system-notification>Patches were not applied and must be handled manually.</system-notification>";
+							const notification = rootPatchPhysicalApplied
+								? "<system-notification>Patches were applied but verification failed; check the owner worktree before retrying. Affected tasks remain recovery-only.</system-notification>"
+								: rootPatchApplyUncertain
+									? "<system-notification>Patch application did not finish cleanly; changes may remain in the owner worktree. Inspect the worktree before retrying. Affected tasks remain recovery-only.</system-notification>"
+									: "<system-notification>Patches were not applied and must be handled manually.</system-notification>";
 							const patchList =
 								patchPaths.length > 0
 									? `\n\nPatch artifacts: ${patchPaths.length} preserved for internal merge recovery.`
@@ -3118,7 +3675,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 							setRecoveryAvailable(result);
 						}
 					}
-					mergeSummary = `\n\n<system-notification>Merge phase failed: ${msg}\nTask outputs are preserved but changes were not applied.</system-notification>`;
+					mergeSummary = `\n\n<system-notification>Merge phase failed. Task outputs are preserved. Check the worktree for partially applied changes before retrying.</system-notification>${frameMergeDiagnostics([`Merge phase diagnostics:\n${msg}`])}`;
 				}
 			}
 
@@ -3149,11 +3706,16 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					})
 					.flatMap(r => r.nestedPatches!);
 				if (allNestedPatches.length > 0) {
+					let nestedApplyCompleted = false;
 					try {
-						await applyNestedPatches(repoRoot, allNestedPatches);
+						this.#assertOwner();
+						throwIfAborted(signal);
+						await applyNestedPatches(repoRoot, allNestedPatches, this.#assertOwner, signal);
+						nestedApplyCompleted = true;
 						if (!baseline || !(await verifyNestedPatchesApplied(repoRoot, baseline, allNestedPatches))) {
 							throw new Error("Nested repository persistence proof failed");
 						}
+						safeEffectReceipt.nestedPatches = { outcome: "applied" };
 						for (const result of results) {
 							const rootApplied =
 								mergeMode !== "branch"
@@ -3174,13 +3736,32 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 								};
 							}
 						}
-					} catch {
+					} catch (nestedErr) {
 						changesApplied = false;
+						const rollbackFailed = nestedApplyCompleted
+							? undefined
+							: nestedErr instanceof NestedPatchApplyError && nestedErr.rollbackFailures.length > 0
+								? [...nestedErr.rollbackFailures]
+								: undefined;
+						const nestedReceipt: NonNullable<TaskSafeEffectReceipt["nestedPatches"]> = nestedApplyCompleted
+							? { outcome: "applied_unverified" }
+							: rollbackFailed
+								? { outcome: "rollback_failed", rollbackFailed }
+								: { outcome: "not_applied" };
+						safeEffectReceipt.nestedPatches = nestedReceipt;
+						const nestedOutcome = nestedReceipt.outcome;
 						for (const result of results) {
 							if (result.nestedPatches?.length) setRecoveryAvailable(result);
 						}
-						mergeSummary +=
-							"\n\n<system-notification>Some nested repository patches failed to apply; affected tasks remain recovery-only.</system-notification>";
+						const nestedNotification =
+							nestedOutcome === "rollback_failed"
+								? "Some nested repository patch rollback failed; changes may remain in the owner worktree and affected tasks remain recovery-only."
+								: nestedOutcome === "applied_unverified"
+									? "Some nested repository patches were applied but verification failed; check the owner worktree before retrying. Affected tasks remain recovery-only."
+									: "Some nested repository patches failed to apply; affected tasks remain recovery-only.";
+						mergeSummary += `\n\n<system-notification>${nestedNotification}</system-notification>`;
+						this.#assertOwner();
+						if (signal?.aborted) mergeSummary += "\nOperation aborted";
 					}
 				}
 			}
@@ -3238,13 +3819,17 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				roiReconciliation,
 			};
 			assertNoRawTaskFields(details, "task.return.details");
-			return {
+			successResult = {
 				content: [{ type: "text", text: summary }],
 				details,
 			};
 		} catch (err) {
+			const ownershipReceipt = formatOwnershipLossReceipt(err, safeEffectReceipt);
+			const failureText = ownershipReceipt
+				? `Task execution failed: ${ownershipReceipt}`
+				: `Task execution failed: ${err}`;
 			return {
-				content: [{ type: "text", text: `Task execution failed: ${err}` }],
+				content: [{ type: "text", text: failureText }],
 				details: {
 					projectAgentsDir,
 					results: [],
@@ -3252,5 +3837,13 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				},
 			};
 		}
+		try {
+			this.#assertOwner();
+		} catch (err) {
+			const ownershipReceipt = formatOwnershipLossReceipt(err, safeEffectReceipt);
+			if (ownershipReceipt) throw new ToolError(ownershipReceipt);
+			throw err;
+		}
+		return successResult;
 	}
 }

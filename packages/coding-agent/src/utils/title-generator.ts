@@ -10,7 +10,7 @@ import type { ModelRegistry } from "../config/model-registry";
 import { resolveRoleSelection } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import titleSystemPrompt from "../prompts/system/title-system.md" with { type: "text" };
-import { collectEnvSecrets, createSecretObfuscator, loadSecrets } from "../secrets";
+import { collectEnvSecrets, createSecretObfuscator, loadSecretsWithStatus } from "../secrets";
 import type { SessionManager } from "../session/session-manager";
 import { syncCmuxWorkspaceTitle } from "./cmux-workspace";
 import { syncHerdrPaneTitle } from "./herdr-pane";
@@ -214,19 +214,34 @@ export function prepareTitleOutboundText(firstMessage: string, obfuscateText?: (
 	return `<user-message>\n${truncated}\n</user-message>`;
 }
 
+export interface TitleInputObfuscatorResult {
+	obfuscate?: (text: string) => string;
+	/** True when configured secret loading failed, so provider input must be withheld. */
+	failed: boolean;
+}
+
+export async function titleInputObfuscatorWithStatus(
+	settings: Settings,
+	activeCwd?: string,
+): Promise<TitleInputObfuscatorResult> {
+	const reader = settings as Partial<Pick<Settings, "get" | "getCwd" | "getAgentDir">>;
+	if (typeof reader.get !== "function" || reader.get("secrets.enabled") !== true) return { failed: false };
+	const cwd = activeCwd ?? (typeof reader.getCwd === "function" ? reader.getCwd() : process.cwd());
+	const agentDir = typeof reader.getAgentDir === "function" ? reader.getAgentDir() : cwd;
+	const loaded = await loadSecretsWithStatus(cwd, agentDir);
+	if (loaded.failed) return { failed: true };
+	const entries = [...collectEnvSecrets(), ...loaded.entries];
+	if (entries.length === 0) return { failed: false };
+	const obfuscator = createSecretObfuscator(entries);
+	if (!obfuscator.hasSecrets()) return { failed: false };
+	return { obfuscate: text => obfuscator.obfuscate(text), failed: false };
+}
+
 export async function titleInputObfuscator(
 	settings: Settings,
 	activeCwd?: string,
 ): Promise<((text: string) => string) | undefined> {
-	const reader = settings as Partial<Pick<Settings, "get" | "getCwd" | "getAgentDir">>;
-	if (typeof reader.get !== "function" || reader.get("secrets.enabled") !== true) return undefined;
-	const cwd = activeCwd ?? (typeof reader.getCwd === "function" ? reader.getCwd() : process.cwd());
-	const agentDir = typeof reader.getAgentDir === "function" ? reader.getAgentDir() : cwd;
-	const entries = [...collectEnvSecrets(), ...(await loadSecrets(cwd, agentDir))];
-	if (entries.length === 0) return undefined;
-	const obfuscator = createSecretObfuscator(entries);
-	if (!obfuscator.hasSecrets()) return undefined;
-	return text => obfuscator.obfuscate(text);
+	return (await titleInputObfuscatorWithStatus(settings, activeCwd)).obfuscate;
 }
 
 /**
@@ -259,6 +274,13 @@ export async function generateSessionTitle(
 		logger.debug("title-generator: no title model found");
 		return null;
 	}
+	const titleObfuscator = await titleInputObfuscatorWithStatus(settings, activeCwd);
+	if (titleObfuscator.failed) {
+		logger.warn(
+			"title-generator: provider request withheld because configured secrets could not be loaded completely",
+		);
+		return null;
+	}
 
 	const apiKey = await registry.getApiKey(model, sessionId);
 	if (!apiKey) {
@@ -272,7 +294,7 @@ export async function generateSessionTitle(
 	// request is already recorded; metadataResolver can then return the correct
 	// account_uuid rather than the snapshot-at-call-site value.
 	const metadata = metadataResolver?.(model.provider);
-	const userMessage = prepareTitleOutboundText(firstMessage, await titleInputObfuscator(settings, activeCwd));
+	const userMessage = prepareTitleOutboundText(firstMessage, titleObfuscator.obfuscate);
 
 	// Title generation is a 3-6 word task, but some reasoning backends ignore
 	// disableReasoning. Keep the normal cheap budget for non-reasoning models

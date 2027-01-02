@@ -13,6 +13,7 @@ import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { TempDir, withTimeout } from "@gajae-code/utils";
+import { DEFAULT_ARTIFACT_MAX_BYTES, OutputSink } from "../src/session/streaming-output";
 
 const SPILL_URI = /artifact:\/\/(\d+)/;
 
@@ -80,13 +81,20 @@ describe("AgentSession pre-admission artifact spill", () => {
 		});
 		const sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
 		sessionManager.appendMessage({ role: "user", content: "seed", timestamp: Date.now() });
-		const saveArtifact = sessionManager.saveArtifact.bind(sessionManager);
-		(sessionManager as unknown as { saveArtifact: typeof sessionManager.saveArtifact }).saveArtifact = async (
-			content,
-			toolType,
-		) => {
-			await writeGate;
-			return await saveArtifact(content, toolType);
+		const captureArtifactPublication = sessionManager.captureArtifactPublication.bind(sessionManager);
+		(
+			sessionManager as unknown as {
+				captureArtifactPublication: typeof sessionManager.captureArtifactPublication;
+			}
+		).captureArtifactPublication = () => {
+			const publish = captureArtifactPublication();
+			const gated = (async (content, toolType) => {
+				await writeGate;
+				return await publish(content, toolType);
+			}) as typeof publish;
+			gated.awaitMoveSettlement = publish.awaitMoveSettlement;
+			gated.withPublication = publish.withPublication;
+			return gated;
 		};
 		session = new AgentSession({
 			agent,
@@ -209,7 +217,11 @@ describe("AgentSession pre-admission artifact spill", () => {
 			},
 		});
 		const sessionManager = SessionManager.inMemory(tempDir.path());
-		(sessionManager as unknown as { saveArtifact: typeof sessionManager.saveArtifact }).saveArtifact = async () => {
+		(
+			sessionManager as unknown as {
+				captureArtifactPublication: typeof sessionManager.captureArtifactPublication;
+			}
+		).captureArtifactPublication = () => async () => {
 			throw new Error("simulated artifact write failure");
 		};
 		session = new AgentSession({
@@ -251,7 +263,9 @@ describe("AgentSession pre-admission artifact spill", () => {
 			settings: Settings.isolated({ "tools.preAdmissionArtifactSpill": true }),
 			modelRegistry: { withConsumerLease: async <T>(body: () => Promise<T>) => await body() } as never,
 		});
-		const save = vi.spyOn(sessionManager, "saveArtifact").mockResolvedValue("100");
+		const capture = vi
+			.spyOn(sessionManager, "captureArtifactPublication")
+			.mockImplementation(() => async () => "100");
 		const excerpt = "x".repeat(12 * 1024);
 		const message: ToolResultMessage = {
 			role: "toolResult",
@@ -265,14 +279,14 @@ describe("AgentSession pre-admission artifact spill", () => {
 		try {
 			agent.emitExternalEvent({ type: "message_end", message });
 			await session.awaitPendingContextTransformations();
-			expect(save).not.toHaveBeenCalled();
+			expect(capture).not.toHaveBeenCalled();
 			expect(message.content).toEqual([{ type: "text", text: excerpt }]);
 			expect(message.details?.meta.truncation).toEqual({
 				artifactFailureDiagnostic: "storage full",
 				totalBytes: 100_000,
 			});
 		} finally {
-			save.mockRestore();
+			capture.mockRestore();
 		}
 	});
 
@@ -378,9 +392,13 @@ describe("AgentSession pre-admission artifact spill", () => {
 			},
 		});
 		const sessionManager = SessionManager.inMemory(tempDir.path());
-		(sessionManager as unknown as { saveArtifact: typeof sessionManager.saveArtifact }).saveArtifact = async () => {
+		(
+			sessionManager as unknown as {
+				captureArtifactPublication: typeof sessionManager.captureArtifactPublication;
+			}
+		).captureArtifactPublication = () => async () => {
 			await spillGate.promise;
-			return { uri: "artifact://1", bytes: 4, sha256: "0".repeat(64) } as never;
+			return "1";
 		};
 		session = new AgentSession({
 			agent,
@@ -434,4 +452,234 @@ describe("AgentSession pre-admission artifact spill", () => {
 			.flatMap(entry => (entry.type === "message" ? [entry.message.role] : []));
 		expect(rolesAfter).toEqual(["toolResult", "assistant"]);
 	});
+
+	function gatedSpill() {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled Anthropic model");
+		const agent = new Agent({
+			initialState: {
+				model: { ...model, contextWindow: 200_000, maxTokens: 128_000 },
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: [],
+			},
+		});
+		const sessionManager = SessionManager.inMemory();
+		const pendingSave = Promise.withResolvers<string | undefined>();
+		const publish = vi.fn((_content: string, _toolType: string) => pendingSave.promise);
+		const capture = vi
+			.spyOn(sessionManager, "captureArtifactPublication")
+			.mockImplementation(() => publish as unknown as ReturnType<SessionManager["captureArtifactPublication"]>);
+		const peer = new AgentSession({
+			agent,
+			sessionManager,
+			settings: Settings.isolated({ "tools.preAdmissionArtifactSpill": true }),
+			modelRegistry: {
+				withConsumerLease: async <T>(body: () => T | Promise<T>): Promise<T> => await body(),
+			} as never,
+		});
+		return { agent, sessionManager, pendingSave, publish, capture, peer };
+	}
+
+	it("admits both emissions of the same result without retrying a timed-out spill", async () => {
+		const { agent, peer, pendingSave, publish, capture, sessionManager } = gatedSpill();
+		session = peer;
+		publish.mockImplementationOnce(() => pendingSave.promise).mockResolvedValue("101");
+		const message: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "shared",
+			toolName: "read",
+			content: [{ type: "text", text: "x".repeat(40_000) }],
+			isError: false,
+			timestamp: Date.now(),
+		};
+		const distinct = structuredClone(message);
+		const original = JSON.stringify([message, message]);
+		const branch = () =>
+			sessionManager.getBranch().flatMap(entry => (entry.type === "message" ? [entry.message] : []));
+		try {
+			const event = { type: "message_end", message } as const;
+			agent.emitExternalEvent(event);
+			agent.emitExternalEvent(event);
+			await withTimeout(peer.awaitSessionSettlement(), 3_000, "Duplicate admission stalled");
+			expect(publish).toHaveBeenCalledTimes(1);
+			expect(JSON.stringify(agent.state.messages)).toBe(original);
+			expect(JSON.stringify(branch())).toBe(original);
+			pendingSave.resolve("100");
+			await Bun.sleep(0);
+			// A new object with the same tool call ID still gets its own decision.
+			agent.emitExternalEvent({ type: "message_end", message: distinct });
+			await withTimeout(peer.awaitSessionSettlement(), 3_000, "Distinct admission stalled");
+			expect(publish).toHaveBeenCalledTimes(2);
+			expect(distinct.details?.meta?.truncation?.artifactId).toBe("101");
+			expect(JSON.stringify(agent.state.messages.slice(0, 2))).toBe(original);
+			expect(JSON.stringify(branch().slice(0, 2))).toBe(original);
+		} finally {
+			pendingSave.resolve(undefined);
+			capture.mockRestore();
+		}
+	});
+
+	it("does not issue a full-output receipt for a byte-capped pre-admission save", async () => {
+		const { agent, peer, pendingSave, publish, capture } = gatedSpill();
+		session = peer;
+		pendingSave.resolve("100");
+		const text = `${"x".repeat(DEFAULT_ARTIFACT_MAX_BYTES - 2)}界`;
+		const message: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "over-cap",
+			toolName: "read",
+			content: [{ type: "text", text }],
+			isError: false,
+			timestamp: Date.now(),
+		};
+		try {
+			agent.emitExternalEvent({ type: "message_end", message });
+			await withTimeout(peer.awaitSessionSettlement(), 3_000, "Oversized result blocked admission");
+			expect(publish.mock.calls.length).toBe(0);
+			expect(message.details).toBeUndefined();
+			expect(message.content).toEqual([{ type: "text", text }]);
+		} finally {
+			capture.mockRestore();
+		}
+	});
+
+	for (const lateOutcome of ["resolve", "reject"] as const) {
+		it(`admits queued results before a stalled spill settles (late ${lateOutcome})`, async () => {
+			const { agent, sessionManager, pendingSave, publish, capture, peer } = gatedSpill();
+			session = peer;
+			try {
+				const toolResult: ToolResultMessage = {
+					role: "toolResult",
+					toolCallId: "bounded-spill-pending",
+					toolName: "read",
+					content: [{ type: "text", text: "x".repeat(40_000) }],
+					isError: lateOutcome === "reject",
+					timestamp: Date.now(),
+				};
+				const followUp: ToolResultMessage = {
+					...toolResult,
+					toolCallId: "short-follow-up",
+					content: [{ type: "text", text: "short follow-up" }],
+					isError: false,
+				};
+				const expected = JSON.stringify([toolResult, followUp]);
+				agent.emitExternalEvent({ type: "message_end", message: toolResult });
+				agent.emitExternalEvent({ type: "message_end", message: followUp });
+				await withTimeout(
+					session.awaitPendingContextTransformations(),
+					3_000,
+					`Pending ${lateOutcome} spill blocked context transformations`,
+				);
+
+				await withTimeout(
+					session.awaitSessionSettlement(),
+					3_000,
+					`Pending ${lateOutcome} spill blocked session settlement`,
+				);
+
+				const persistedMessages = sessionManager
+					.getBranch()
+					.flatMap(entry => (entry.type === "message" ? [entry.message] : []));
+				expect(JSON.stringify(persistedMessages)).toBe(expected);
+				expect(JSON.stringify(sessionManager.getBranch())).not.toContain("artifact://");
+				expect(publish).toHaveBeenCalledTimes(1);
+
+				const settledBranchBytes = Buffer.from(JSON.stringify(sessionManager.getBranch()));
+				if (lateOutcome === "resolve") pendingSave.resolve("100");
+				else pendingSave.reject(new Error("late artifact save rejection"));
+				await Bun.sleep(0);
+				await withTimeout(session.awaitSessionSettlement(), 3_000, `Late ${lateOutcome} did not settle session`);
+
+				expect(publish).toHaveBeenCalledTimes(1);
+				expect(Buffer.from(JSON.stringify(sessionManager.getBranch()))).toEqual(settledBranchBytes);
+				expect(JSON.stringify([toolResult, followUp])).toBe(expected);
+				expect(JSON.stringify(sessionManager.getBranch())).not.toContain("artifact://");
+			} finally {
+				pendingSave.resolve(undefined);
+				capture.mockRestore();
+			}
+		});
+	}
+
+	it.serial(
+		"keeps terminal capacity available until timed-out optional spills settle",
+		async () => {
+			const peers = Array.from({ length: 8 }, gatedSpill);
+			const emit = (agent: Agent, id: string): ToolResultMessage => {
+				const message: ToolResultMessage = {
+					role: "toolResult",
+					toolCallId: id,
+					toolName: "read",
+					content: [{ type: "text", text: `${id}-${"원문".repeat(20_000)}` }],
+					isError: false,
+					timestamp: Date.now(),
+				};
+				agent.emitExternalEvent({ type: "message_end", message });
+				return message;
+			};
+			const settled = () =>
+				withTimeout(
+					Promise.all(peers.map(({ peer }) => peer.awaitSessionSettlement())),
+					3_000,
+					"Gated admission stalled",
+				);
+			const transcripts = () =>
+				peers.map(({ sessionManager }) =>
+					sessionManager.getBranch().flatMap(entry => (entry.type === "message" ? [entry.message] : [])),
+				);
+			const calls = () => peers.reduce((sum, { publish }) => sum + publish.mock.calls.length, 0);
+			try {
+				const expected = peers.map(({ agent }, i) => [structuredClone(emit(agent, `spill-${i}`))]);
+				await settled();
+				expect(transcripts()).toEqual(expected);
+				const published: string[] = [];
+				// Admit all seven synchronously, before the first publisher can settle.
+				const outputs = Array.from({ length: 7 }, (_, i) => `HEAD-${i}-원문-TAIL`);
+				const dumps = outputs.map((text, i) => {
+					const sink = new OutputSink({
+						spillThreshold: 4,
+						artifactPublisher: async content => {
+							published.push(content);
+							return { status: "published", artifactId: String(i) };
+						},
+					});
+					sink.push(text);
+					return sink.dump();
+				});
+				const summaries = await Promise.all(dumps);
+				expect(summaries.map(result => result.artifactId)).toEqual(["0", "1", "2", "3", "4", "5", undefined]);
+				expect(summaries[6]?.artifactFailureDiagnostic).toContain("pending artifact operation limit");
+				expect(published).toEqual(outputs.slice(0, 6));
+				expect(calls()).toBe(2);
+				const first = peers[0]!;
+				expected[0]!.push(structuredClone(emit(first.agent, "still-busy")));
+				await settled();
+				expect(calls()).toBe(2);
+				expect(transcripts()).toEqual(expected);
+
+				const active = peers.filter(({ publish }) => publish.mock.calls.length > 0);
+				active[0]!.pendingSave.reject(new Error("late rejection"));
+				active[1]!.pendingSave.resolve("100");
+				await Bun.sleep(0);
+				expect(transcripts()).toEqual(expected);
+				first.capture.mockRestore();
+				const recovered = emit(first.agent, "recovered");
+				const text = recovered.content[0];
+				await settled();
+				const id = recovered.details?.meta?.truncation?.artifactId;
+				if (!id || text?.type !== "text") throw new Error("Missing recovered artifact");
+				const file = await first.sessionManager.getArtifactPath(id);
+				if (!file) throw new Error("Missing recovered path");
+				expect(await Bun.file(file).text()).toBe(text.text);
+			} finally {
+				for (const { pendingSave, capture, peer } of peers) {
+					pendingSave.resolve(undefined);
+					capture.mockRestore();
+					await peer.dispose();
+				}
+			}
+		},
+		10_000,
+	);
 });

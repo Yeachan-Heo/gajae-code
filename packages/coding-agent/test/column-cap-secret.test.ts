@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { AgentTool, AgentToolContext, AgentToolResult } from "@gajae-code/agent-core";
 import { Settings } from "../src/config/settings";
 import type { ToolSession } from "../src/sdk";
+import { MAX_PARTIAL_PREVIEW_SECRET_CONTEXT_BYTES } from "../src/secrets/plain-secrets";
 import { OutputSink, runWithOutputRedaction } from "../src/session/streaming-output";
 import { wrapToolWithMetaNotice } from "../src/tools/output-meta";
 import { ReadTool } from "../src/tools/read";
@@ -357,7 +358,7 @@ describe("column cap plain-secret cut", () => {
 		const multilineSecret = `line1\nmiddle\n${"2".repeat(900)}`;
 		const { settings, root } = await loadSettings(true, multilineSecret);
 		try {
-			const chunks = [`${FILLER.repeat(750)}line1\nmiddle\n`, `${"2".repeat(900)}${FILLER.repeat(2000)}`];
+			const chunks = [`${"q".repeat(750)}line1\nmiddle\n`, `${"2".repeat(900)}${"q".repeat(2000)}`];
 			for (const input of [chunks, [chunks.join("")]]) {
 				const output = await executeSink(settings, input);
 				expect(output).not.toContain("line1");
@@ -365,6 +366,30 @@ describe("column cap plain-secret cut", () => {
 				expect(output.endsWith("…")).toBe(true);
 			}
 		} finally {
+			await settings.close();
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	test("a long multiline environment secret beyond retained context withholds clipped output", async () => {
+		const envName = "GJC_COLUMN_CAP_LONG_SECRET_KEY";
+		const previousEnv = process.env[envName];
+		const longSecret = `env-line1\nenv-middle\n${"7".repeat(MAX_PARTIAL_PREVIEW_SECRET_CONTEXT_BYTES + 1000)}`;
+		process.env[envName] = longSecret;
+		const { settings, root } = await loadSettings(true, "configured-unrelated-secret");
+		try {
+			const chunks = [
+				`${"q".repeat(750)}env-line1\nenv-middle\n`,
+				`${"7".repeat(MAX_PARTIAL_PREVIEW_SECRET_CONTEXT_BYTES + 1000)}${"q".repeat(2000)}\nfooter`,
+			];
+			const output = await executeSink(settings, chunks);
+			expect(output).toContain("[output withheld:");
+			expect(output).not.toContain("env-line1");
+			expect(output).not.toContain("env-middle");
+			expect(output).not.toContain("7".repeat(8));
+		} finally {
+			if (previousEnv === undefined) delete process.env[envName];
+			else process.env[envName] = previousEnv;
 			await settings.close();
 			rmSync(root, { recursive: true, force: true });
 		}
@@ -386,6 +411,24 @@ describe("column cap plain-secret cut", () => {
 			await settings.close();
 			rmSync(root, { recursive: true, force: true });
 		}
+	});
+
+	test("processed output capture drops a retained secret prefix when a later chunk crosses the column cap", () => {
+		const chunks = [`${FILLER.repeat(720)}${CANARY.slice(0, 40)}`, `${CANARY.slice(40)}${FILLER.repeat(2000)}`];
+		runWithOutputRedaction([CANARY], () => {
+			const sink = new OutputSink({
+				maxColumns: COLUMN_CAP,
+				spillThreshold: 8000,
+				captureProcessedOutput: true,
+			});
+			sink.push(chunks[0]!);
+			expect(sink.peekProcessedOutput()).toEqual({ text: chunks[0], complete: true });
+			sink.push(chunks[1]!);
+			const captured = sink.peekProcessedOutput();
+			expect(captured?.complete).toBe(true);
+			expect(captured?.text).not.toContain(CANARY.slice(0, 8));
+			expect(captured?.text.endsWith("…")).toBe(true);
+		});
 	});
 
 	test("replace clears prior multiline secret context", async () => {

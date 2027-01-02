@@ -2,6 +2,49 @@
 
 ## [Unreleased]
 
+## [0.24.5] - 2027-01-02
+
+## [0.24.4] - 2027-01-01
+
+### Fixed
+
+- The native loader now installs the Tokio runtime only after a candidate addon passes version and capability validation. Rejecting a stale addon during fallback no longer leaves its runtime and Rayon pool alive alongside the accepted addon.
+
+## [0.24.3] - 2026-12-30
+
+### Fixed
+
+- Windows `astEdit` with `rejectHardLinks` no longer fails every write with `access_denied`; the staged replacement now uses a POSIX-semantics rename, which can replace the target while its retained handle is open.
+- Windows `astEdit` with `rejectHardLinks` keeps the file's integrity label, resource attributes, and central access policy scope when running elevated; previously only audit entries were copied.
+
+## [0.24.2] - 2026-12-30
+
+### Added
+
+- Added native macOS/POSIX process start-time (`Process.startTimeUtcMs`, `Process.startTimeUtcLstart`), fork-safe own-PID `Process.fromPid` cache, and `hostMachineUuid` (`gethostuuid(2)`) bindings in `pi-shell` / `pi-natives`.
+- Added native `putResidentCacheBlob`, `removeTreeNoFollow`, and `sweepResidentCacheRoot` resident-cache helpers in `pi-natives`.
+- Added zero-DOM streaming SHA-256 + Rayon parallel `verifyRegistryStateBytes` in `pi-natives` for model-preset registry verification.
+
+- Added a Linux retained-directory exchange for owner-only control records of up to 44 bytes. It requires a locked predecessor and atomic exchange, without changing ordinary transcript replacement or enabling a new artifact format.
+
+### Changed
+
+- Replace O(N^2) quarantined-tree entry lookups in `crates/pi-natives/src/path_identity.rs` with an O(N) `TreeExpectedIndex` while preserving pre- and post-scrub `validate_tree_fd` directory-tree security invariants.
+
+- Added macOS no-mutation fast path in `path_identity::apply_authority` to skip redundant `fchmod`/`acl_set_fd` syscalls when permissions and ACL state already satisfy policy.
+
+- Bounded the thread-local `SCOPE_COLOR_CACHE` in `pi-natives` syntax highlighting to 4,096 entries to prevent unbounded memory growth across long multi-language sessions.
+
+### Fixed
+
+- Windows `astEdit` with `rejectHardLinks` now publishes the staged replacement in one replace-if-exists rename, serializes process `SeSecurityPrivilege` changes across concurrent calls, preserves the source DACL and SACL inheritance protection state, preserves basic attributes such as `HIDDEN` and `SYSTEM`, binds each copied named data stream to the retained target identity, fails closed on EFS-encrypted files rather than staging a replacement that could drop recipient metadata, and macOS replacements preserve extended security attributes such as `com.apple.quarantine`.
+
+### Fixes
+
+- Require an atomic no-replace rename when creating the offline artifact counter on Linux through a retained root. Unsupported filesystems now reject creation rather than risking a second link if the process stops during publication.
+
+- Recheck the live Linux artifact counter after syncing the recovery entry. Offline reservation now reports a post-write error instead of returning a stale success if the counter changed during that step.
+
 ## [0.24.1] - 2026-12-26
 
 ## [0.24.0] - 2026-12-25

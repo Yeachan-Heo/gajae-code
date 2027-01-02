@@ -11,6 +11,8 @@ const inventoryPath = process.env.GJC_SDK_OPERATION_INVENTORY
 
 /** Reviewed seams deliberately excluded from the public SDK operation surface. */
 const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
+	"agent_session:isGoalRunCancelled":
+		"internal canonical cancellation admission check for goal creation and restoration; not an independent SDK operation",
 	"agent_session:refreshHostTools":
 		"internal SDK host-tool provider installation seam backed by host_tools reverse leases; not an independent public SDK control operation",
 	"agent_session:waitForModelSelection": "internal selection barrier, not an independent SDK operation",
@@ -53,6 +55,10 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"local workspace video capability check for the built-in video tool and prompt editor; not an SDK operation",
 	"agent_session:canReadAudio":
 		"model audio-input check used by local media tools and the prompt editor; not an SDK operation",
+	"agent_session:usesSampledVideoFrames":
+		"local session capability check for sampled video replay and media-budget accounting; not an SDK operation",
+	"agent_session:usesInlineVideo":
+		"local session capability check for sending a verified video file inline; not an SDK operation",
 	"agent_session:settleOwnedJobsForWorkspaceSnapshot":
 		"internal print-mode recoverable-patch cleanup barrier that settles owned jobs writing into captured workspace scopes; not a user-facing SDK control seam",
 	"slash_command:routing":
@@ -114,6 +120,26 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal terminal-abort steering snapshot cleanup, not a user-facing SDK control seam",
 	"agent_session:getConfiguredModelChainState":
 		"internal model-profile transaction snapshot, not a user-facing SDK control seam",
+	"agent_session:getEffectiveModelRole":
+		"internal session-effective model role lookup for selector and profile consumers, not a user-facing SDK control seam",
+	"agent_session:getSessionModelRoleOverrideState":
+		"internal profile-activation rollback snapshot for session-owned model-role overlays, not a user-facing SDK control seam",
+	"agent_session:restoreSessionModelRoleOverrideState":
+		"internal profile-activation rollback restoration for session-owned model-role overlays, not a user-facing SDK control seam",
+	"agent_session:getSessionModelProfileState":
+		"internal persisted session-profile snapshot for selector/restore gating, not a user-facing SDK control seam",
+	"agent_session:isSessionScopedModelProfileSelection":
+		"internal session-scoped profile selection predicate used to gate role materialization, not a user-facing SDK control seam",
+	"agent_session:wasSessionProfileRestored":
+		"internal startup flag indicating a persisted session profile restore ran, not a user-facing SDK control seam",
+	"agent_session:wasStaleSessionProfileActivationRetired":
+		"internal resume-recovery flag indicating a stale session-scoped profile activation was retired, not a user-facing SDK control seam",
+	"agent_session:recordActivatedModelProfile":
+		"internal profile activation persistence helper paired with the activation chain, not an independent SDK operation",
+	"agent_session:setSessionModelRoleAssignments":
+		"internal session-scoped profile role-assignment commit behind reviewed model.role.set and model.profile.set surfaces, not an independent SDK operation",
+	"agent_session:restorePersistedSessionModelProfile":
+		"internal resume-time session profile restoration helper, not a user-facing SDK control seam",
 	"agent_session:setUnavailableModelProfile":
 		"internal session-scoped startup-profile recovery marker, not a user-facing SDK control seam",
 	"agent_session:getUnavailableModelProfile":

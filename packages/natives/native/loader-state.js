@@ -883,6 +883,16 @@ export function validateLoadedBindings(ctx, bindings, candidate) {
 			`Loaded ${candidate} but it lacks required Windows payload absence capability \`windowsPayloadAbsentExpected\`.`,
 		);
 	}
+	for (const name of ["retireTranscript", "recoverTranscriptRetirements"]) {
+		if (typeof bindings[name] !== "function") {
+			throw new Error(`Loaded ${candidate} but it lacks required transcript retirement capability \`${name}\`.`);
+		}
+	}
+	if (typeof bindings.createPinnedLockFile !== "function") {
+		throw new Error(
+			`Loaded ${candidate} but it lacks required pinned lock creation capability \`createPinnedLockFile\`.`,
+		);
+	}
 }
 
 function buildHelpMessage(ctx) {

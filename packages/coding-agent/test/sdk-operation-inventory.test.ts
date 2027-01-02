@@ -432,6 +432,10 @@ describe("SDK operation inventory", () => {
 				"internal model-profile activation provenance used to gate role-only materialization, not a user-facing SDK control seam",
 			],
 			[
+				"agent_session:wasStaleSessionProfileActivationRetired",
+				"internal resume-recovery flag indicating a stale session-scoped profile activation was retired, not a user-facing SDK control seam",
+			],
+			[
 				"agent_session:refreshEffectiveActiveWorkflowSkillState",
 				"internal durable workflow identity refresh before session safety checks, not an independent public SDK operation",
 			],

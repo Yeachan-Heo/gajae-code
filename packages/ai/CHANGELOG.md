@@ -2,6 +2,103 @@
 
 ## [Unreleased]
 
+## [0.24.5] - 2027-01-02
+
+## [0.24.4] - 2027-01-01
+
+### Added
+
+- Add OpenGateway as a `DecisionClient` backend using System One requests on `/v1/decisions` and reusing the existing `opengateway` provider id, default base URL (plus captured `OPENGATEWAY_BASE_URL` routing) and `OPENGATEWAY_API_KEY`/`AuthStorage` resolution.
+- Accept JSON object or array evidence in `DecisionClient` requests, with recursive redaction of every string value and object key before sending, and `--model` plus OpenGateway support in the decision-client live-check script.
+
+- Add an opt-in typed decision-model client in `packages/ai` with OpenAI Decisions (`POST /v1/decisions`) and TypeSafe System One (`POST /v1/systemone`) backends. It returns validated predicate, choice, score or refusal answers in question order, reuses provider credential and base-URL resolution, batches OpenAI requests above 400 questions, and enforces redaction, timeout/abort, response-size limits, redirect refusal and strict response validation without exposing raw response bodies or keys, by [@snowykr](https://github.com/snowykr).
+
+- Gemini models on the official Google Generative AI and Google AI Ultra Interactions routes now send verified local videos inline as base64 instead of only sampled frames. The accepted MIME types and complete-request 20 MB budget follow the official Gemini video-understanding guide; oversized, unsupported-MIME, changed, deleted, or unverified-route videos fall back to sampled frames or a short note. Inline bytes are re-read with source-identity checks and redacted from HTTP request dumps.
+- Model input modality accepts `video` in the generated catalog and model configuration/preset schemas.
+
+### Changed
+
+- Apply per-endpoint question limits: 400 for OpenAI's default endpoint, 64 for OpenGateway, no count limit for TypeSafe, and a conservative 64 for unknown custom endpoints; callers can lower the limit with `maxQuestionsPerRequest`, and HTTP 400 responses are never retried blindly.
+- Fail cross-batch decision calls explicitly with `model_mismatch` when batches report different model names, and strengthen tests for service-specific choice/score criteria, score legends, confidence, usage fields, extra response fields, error envelopes and refusal support.
+
+- Sampled video frames now work for image-capable, tool-calling models (excluding Kiro and Devin ACP), not only GPT-6.3 Astra on Codex. Eligible providers that accept images carry timestamped preview and follow-up `video_read` frames through their regular image path, including tool-result images where supported; providers whose API cannot place images in tool results keep their existing image handling. Kiro's wire messages cannot reliably deliver sampled frames, and Devin ACP runs its own tools so it cannot call the local `video_read` tool.
+- Native OpenAI Responses video references and audio support are unchanged for GPT-6.3 Astra. Other models and proxies use local `video_read` and sampled frames, and models without verified audio support are told that sound was not included.
+
+### Fixed
+
+- An auth-broker client no longer drops an account's access-denied state because of a report from an older broker, which can carry a later time than the provider's answer. The state ends on this client's own successful check, a new login, or a report from an updated broker.
+- Access-denied records kept in memory while their file could not be written are now saved once the file is usable again, instead of being lost on restart.
+
+- A Chat Completions error with the code `invalid_tool_call` now sets that code as `errorCode` on the assistant message, so the session can recognize it.
+
+## [0.24.3] - 2026-12-30
+
+### Fixed
+
+- When a Claude usage request ends on a `429` or `5xx` with `Retry-After`, automatic polls and account selection wait that long (counting at most 60 seconds of it) before asking for the account again. With older quota still on display they could ask again after about 10 seconds before.
+
+## [0.24.2] - 2026-12-30
+
+### Added
+
+- Support standalone audio and requested video soundtracks on official GPT-6.3 Astra Responses routes, with endpoint checks and shared replay limits based on both file size and playback duration.
+
+- Support client-side `video_read` on first-party OpenAI GPT-6.3 Astra Responses, with a separate sampled-image function on Codex Astra, bounded replay and text summaries for other models (#8825).
+
+- Project private video results from ordinary file reads on supported Astra transports while keeping tool results paired and other models text-only.
+
+### Changed
+
+- Skip doomed `JSON.parse` exceptions on incomplete payloads in `parseStreamingJson` and geometrically throttle intermediate `toolcall_delta` partial JSON reparsing across Anthropic, Amazon Bedrock, OpenAI Completions, and OpenAI Responses providers while always finalizing exact arguments on block completion, abort, error, or incomplete/EOF termination.
+
+- Restored `@gajae-code/ai/core` lightweight boundary by fixing internal root-barrel self-imports and extracting lightweight compaction/session helpers from provider SDK modules.
+- Freed raw `bundledCatalog` provider slices after extraction in `models.ts`, replaced per-model `Object.defineProperty` cache tags in `enrichModelThinking` with a `WeakMap`, and skipped no-op clones in `applyFinalCodexGpt56ContextCap`.
+
+- Removed unreferenced internal exports across `providers/{cursor,google-shared}`, `utils/oauth/{cursor,kiro}`, `utils/loopback-transport`, and `utils/tool-choice`.
+
+- Extract zero-dependency `@gajae-code/ai/thinking-efforts` leaf so CLI flag parsing avoids pulling `bun:sqlite` and provider compatibility modules.
+- Filter `dynamic_model_provenance` in SQL and prior to `JSON.parse` inside `readModelCacheFromDatabase` with a bounded per-database parsed-row cache, and wrap `SqliteAuthCredentialStore.#initializeSchema` DDL in a single immediate transaction with an idempotent schema-current fast path.
+
+### Fixed
+
+- Stored API keys now remain available to other models when one model hits a usage limit. Credential-wide limits still apply to all models (#7605).
+
+- Bind legacy unbound stored credentials to their pre-move origin during provider replacements so a stored key is never sent to a new endpoint, and keep broker-restricted local-inference rows excluded from broker origin binding.
+
+- Wire the neutral per-send provider dispatch hook through OpenAI Responses, Azure Responses, OpenAI Completions, OpenAI Codex (WebSocket and HTTP), pi-native, and Cursor transports, including retries, forced-tool resends, and hookless adapters, so rejected dispatches abort before network I/O and surface as terminal local refusals (#8599).
+
+- A hosted child's OAuth credential inspection now answers "no credential" for a provider outside the single persisted row its parent bound, instead of aborting the child while provider registration, model discovery or usage attribution probe that provider.
+
+- Recorded credential backoffs now keep their cause, so compaction can say `usage limit` only when that is what was recorded; successful requests and fresh usage reports clear stale usage-limit blocks while preserving model-scoped blocks and other backoff causes (#8931).
+
+- Venice model discovery now enables image input when the provider advertises vision support (#8995).
+
+- Restore Anthropic OAuth tool calls that were rejected with `was not admitted by the submitted tool list` when the provider prefixed tool names.
+
+- A Claude account whose usage request is refused with HTTP 403, for example after its organization's plan lapsed, no longer keeps showing and ranking on its last known quota. The refusal is remembered for up to 24 hours, until a usage check succeeds or the account gets a new token, and automatic account selection tries that account after the others. The credential stays enabled. Auth-broker clients receive the refusal too, once both sides run this version.
+
+- Claude usage checks give up at once when the next retry cannot start before the request timeout, for example on a 429 with a long `Retry-After`. Interactive startup and account selection no longer stall for the full 10s; they continue with the last known usage, or without usage data when there is none.
+
+- Automatic Codex selection now prefers GPT-6.2 Sol over GPT-5.5, which ChatGPT accounts can reject on startup or after `/new` leaves a temporary profile.
+
+- Use GitHub Copilot's advertised endpoints and reasoning levels for model selection and requests, preserving sparse live levels across discovery/cache and sending explicit Off only where the model advertises `none`.
+
+- Stop inheriting reasoning levels for GitHub Copilot models that omit effort support, and return subscription IDs from a fresh, credential-bound offline cache.
+
+- Unresolved `intent` / legacy `_i` pseudo-tool calls keep their original non-empty name instead of being persisted with an empty `function.name`, and OpenAI Completions requests drop any empty or whitespace-only tool call together with its paired tool result, so strict backends no longer reject the replayed session with HTTP 400 (#8936).
+
+- Prevent older in-flight model-cache refreshes and interleaved unconditional writes from overwriting newer rows, preserve ordering across late v6 replacements, keep static-cache repairs from fencing active refreshes, and retain failed-refresh retry backoff across late v6 cache rows.
+
+- A late model discovery that loses publication to a newer refresh no longer returns its obsolete response as current. Only compatible cached results can be reused as stale data.
+- The first online cache lookup rechecks ambiguous withdrawals left by older failed refreshes. Offline lookups honor withdrawals while the same-account cache row is fresh. As before, a failed refresh can carry still-fresh withdrawals into a new retry interval; transport repairs do not renew them. Older clients may refetch a demoted catalog with overlapping withdrawals.
+
+- Venice model discovery now reads advertised reasoning levels and completion limits, sends `none` for explicit Off when supported, and honors an advertised `none` default.
+- Venice discovery caches are refreshed once after upgrade so cached rows pick up the new reasoning and completion-limit metadata; when that refresh fails, a same-context prior cache row remains available only as stale fallback without being rewritten under the new identity.
+
+### Breaking Changes
+
+- `writeModelCacheIfNewer` now returns `boolean | null` instead of `boolean`. Check `=== false` for a superseded refresh, `=== null` for a cache failure (previously `false`), and `=== true` for successful publication.
+
 ## [0.24.1] - 2026-12-26
 
 ### Changed

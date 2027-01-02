@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -12,6 +12,7 @@ import {
 	type PublicFailureKind,
 } from "../../cli/public-command-errors";
 import type { EvidenceReference } from "../../cli/public-command-evidence";
+import { loadHostSessionStorage } from "../../session/host-session-storage";
 import { repo as resolveGitRepository } from "../../utils/git";
 import { ensureBroker } from "../broker/ensure";
 import { normalizeBrokerLockRefusalError } from "../broker/lock-refusal";
@@ -51,6 +52,7 @@ import { adapterDispositionError, findOperation, type OperationKind } from "../p
 import { normalizeSdkRevisionInput } from "../protocol/revision-contracts";
 import { type SessionAttachment, SessionRouter, SessionRouterError, type SessionRouterFrame } from "../router";
 import { SessionListTraversalError, sessionListPageFromResponse, traverseSessionList } from "../session-list";
+import type { SessionStorageRangeSnapshot, SessionStorageStat } from "../session-readonly/storage";
 import { SESSION_REQUEST_TIMEOUT_MS } from "../session-reconnect";
 import {
 	type SdkCheckpointRecordV1,
@@ -137,6 +139,7 @@ const TAIL_OFFLINE_SCAN_CHUNK_BYTES = 64 * 1024;
 const TAIL_OFFLINE_MAX_SCAN_BYTES = 4 * 1024 * 1024;
 const TAIL_OFFLINE_MAX_SCANNED_LINES = 4_096;
 const TAIL_OFFLINE_MAX_LINE_BYTES = 256 * 1024;
+const HOST_TAIL_HASH_CHUNK_BYTES = 1024 * 1024;
 const transcriptDecoder = new TextDecoder("utf-8", { fatal: true });
 const SEARCH_PROBE_TIMEOUT_MS = 2_000;
 const SEARCH_PROBE_MAX_ROWS = 100;
@@ -1119,6 +1122,8 @@ export function operatorAbortBrokerRequest(
 	input: JsonRecord,
 	args: Pick<SdkSessionCliArgs, "confirm" | "idempotencyKey">,
 ): JsonRecord | undefined {
+	if (operation === "mode.goal.operate" && Object.hasOwn(input, "force"))
+		throw new SdkSessionCliError("invalid_input", "Confirm /goal drop --force in the owning terminal instead.", 2);
 	if (!Object.hasOwn(input, "operator")) return undefined;
 	if (operation !== "turn.abort")
 		throw new SdkSessionCliError("invalid_input", "operator is only available for terminal turn.abort.", 2);
@@ -1628,6 +1633,26 @@ function matchesRetainedTranscriptIdentity(
 	}
 }
 
+function matchesRetainedTranscriptStorageIdentity(
+	identity: SessionLifecycleSavedSessionIdentity,
+	stat: SessionStorageStat,
+): boolean {
+	try {
+		return (
+			stat.isFile &&
+			stat.dev === BigInt(identity.dev) &&
+			stat.ino === BigInt(identity.ino) &&
+			(stat.nlink ?? 1n) === BigInt(identity.nlink) &&
+			stat.size === identity.size &&
+			stat.mtimeMs === identity.mtimeMs &&
+			stat.mtimeNs === BigInt(identity.mtimeNs) &&
+			stat.ctimeNs === BigInt(identity.ctimeNs)
+		);
+	} catch {
+		return false;
+	}
+}
+
 function retainedTranscriptCorrupt(): RetainedTranscriptTailError {
 	return new RetainedTranscriptTailError(
 		"corrupt",
@@ -1748,6 +1773,77 @@ async function readRetainedTranscriptTail(
 	savedSession: SessionLifecycleSavedSession,
 	afterTranscriptId?: string,
 ): Promise<unknown[]> {
+	const hostStorage = loadHostSessionStorage(undefined, { failOnRejected: true });
+	if (hostStorage) {
+		try {
+			const storage = await hostStorage;
+			if (savedSession.identity.size < 0 || !Number.isSafeInteger(savedSession.identity.size))
+				throw retainedTranscriptUnavailable();
+			let readRangeSnapshot: ((start: number, length: number) => Promise<SessionStorageRangeSnapshot>) | undefined;
+			if (storage.readRangeSync) {
+				readRangeSnapshot = async (start, length) => storage.readRangeSync!(savedSession.path, start, length);
+			} else if (storage.readRange) {
+				readRangeSnapshot = (start, length) => storage.readRange!(savedSession.path, start, length);
+			} else {
+				// Host stores are required to provide readSnapshotSync. Serve bounded tail ranges
+				// from that exact descriptor snapshot when both optional range reads are omitted.
+				const snapshot = storage.readSnapshotSync(savedSession.path);
+				if (!matchesRetainedTranscriptStorageIdentity(savedSession.identity, snapshot.stat))
+					throw retainedTranscriptIdentityMismatch();
+				if (snapshot.bytes.byteLength !== savedSession.identity.size) throw retainedTranscriptUnavailable();
+				readRangeSnapshot = (start, length) => {
+					if (
+						!Number.isSafeInteger(start) ||
+						!Number.isSafeInteger(length) ||
+						start < 0 ||
+						length < 0 ||
+						start > snapshot.bytes.byteLength - length
+					)
+						return Promise.reject(retainedTranscriptUnavailable());
+					return Promise.resolve({ bytes: snapshot.bytes.subarray(start, start + length), stat: snapshot.stat });
+				};
+			}
+			const before = storage.statSync(savedSession.path);
+			if (!matchesRetainedTranscriptStorageIdentity(savedSession.identity, before))
+				throw retainedTranscriptIdentityMismatch();
+			if (before.size !== savedSession.identity.size) throw retainedTranscriptUnavailable();
+			const hasher = createHash("sha256");
+			for (let offset = 0; offset < before.size; offset += HOST_TAIL_HASH_CHUNK_BYTES) {
+				const length = Math.min(HOST_TAIL_HASH_CHUNK_BYTES, before.size - offset);
+				const range = await readRangeSnapshot(offset, length);
+				if (range.bytes.byteLength !== length) throw retainedTranscriptUnavailable();
+				if (!matchesRetainedTranscriptStorageIdentity(savedSession.identity, range.stat))
+					throw retainedTranscriptIdentityMismatch();
+				hasher.update(range.bytes);
+			}
+			if (hasher.digest("hex") !== savedSession.identity.sha256) throw retainedTranscriptIdentityMismatch();
+			const entries = await scanRetainedTranscriptTail(
+				{
+					size: before.size,
+					readRange: async (start, end) => {
+						const range = await readRangeSnapshot(start, end - start);
+						if (!matchesRetainedTranscriptStorageIdentity(savedSession.identity, range.stat))
+							throw new RetainedTranscriptTailError(
+								"changed",
+								"Retained transcript history changed while reading; refusing to replay it.",
+							);
+						return range.bytes;
+					},
+				},
+				{ boundaryId: afterTranscriptId },
+			);
+			const after = storage.statSync(savedSession.path);
+			if (!matchesRetainedTranscriptStorageIdentity(savedSession.identity, after))
+				throw new RetainedTranscriptTailError(
+					"changed",
+					"Retained transcript history changed while reading; refusing to replay it.",
+				);
+			return entries;
+		} catch (error) {
+			if (error instanceof RetainedTranscriptTailError) throw error;
+			throw retainedTranscriptUnavailable();
+		}
+	}
 	let descriptor: fs.FileHandle | undefined;
 	try {
 		descriptor = await fs.open(savedSession.path, retainedTranscriptOpenFlags());
@@ -2305,8 +2401,8 @@ async function runRawControl(
 ): Promise<unknown> {
 	const invalid = validateAdapterControl(operation, input, { allowUltrafastTier: true });
 	if (invalid) throw new SdkSessionCliError(invalid.code, invalid.message, 2);
-	await ensureBroker({ agentDir });
 	const operatorRequest = operatorAbortBrokerRequest(sessionId, operation, input, args);
+	await ensureBroker({ agentDir });
 	if (operatorRequest) return await requestBrokerOperatorAbort(agentDir, operatorRequest, args);
 	return await withRouter(
 		agentDir,
@@ -2378,7 +2474,10 @@ function lifecycleMutationRequest(
 async function resolveCloseAuthority(
 	lifecycle: SessionLifecycleService,
 	sessionId: string,
-): Promise<{ endpointGeneration: number; endpointIncarnation: string }> {
+): Promise<{
+	authority: { endpointGeneration: number; endpointIncarnation: string };
+	retryStoredUncertain: boolean;
+}> {
 	const listed = await lifecycle.list({
 		actor: SDK_SESSION_CLI_LIFECYCLE_ACTOR,
 		capability: "session.list",
@@ -2398,7 +2497,10 @@ async function resolveCloseAuthority(
 	)
 		// Refused while resolving authority: no close request was sent and no key was bound.
 		throw sdkPublicFailure("session_unavailable", { sessionId }, "pre-send");
-	return { endpointGeneration: row.endpointGeneration, endpointIncarnation: row.endpointIncarnation };
+	return {
+		authority: { endpointGeneration: row.endpointGeneration, endpointIncarnation: row.endpointIncarnation },
+		retryStoredUncertain: row.terminal === true || row.terminalUncertain === true,
+	};
 }
 
 function sessionCloseRequestKey(
@@ -2430,6 +2532,7 @@ async function runRawGlobal(
 	input: JsonRecord,
 	args: SdkSessionCliArgs,
 	lifecycleOverride?: SessionLifecycleService,
+	derivedCloseRequestKey?: string,
 ): Promise<unknown> {
 	if (args.page && operation !== "session.list")
 		throw new SdkSessionCliError("usage", "--page is only available for raw global session.list.", 2);
@@ -2491,7 +2594,19 @@ async function runRawGlobal(
 		throw new SdkSessionCliError("invalid_input", "--idempotency-key is required for lifecycle operations.", 2);
 	const lifecycle = lifecycleOverride ?? createBrokerSessionLifecycleService(agentDir);
 	const timeoutMs = lifecycleRequestTimeoutMs(operation, input);
-	const response = await lifecycle.execute(lifecycleMutationRequest(operation, input, args.idempotencyKey, timeoutMs));
+	let response = await lifecycle.execute(lifecycleMutationRequest(operation, input, args.idempotencyKey, timeoutMs));
+	if (
+		derivedCloseRequestKey !== undefined &&
+		operation === "session.close" &&
+		!response.ok &&
+		response.error.code === "terminal_uncertain" &&
+		input.ifIdle !== true &&
+		input.forceRetireStale !== true &&
+		input.forceReleaseStaleWorktree !== true
+	) {
+		const recoveryKey = `${derivedCloseRequestKey}:recovery`;
+		response = await lifecycle.execute(lifecycleMutationRequest(operation, input, recoveryKey, timeoutMs));
+	}
 	try {
 		if (!response.ok) {
 			const failure = lifecyclePublicFailure(response);
@@ -2622,15 +2737,22 @@ export async function runSdkSessionCli(
 			const lifecycle = deps.lifecycleService ?? createBrokerSessionLifecycleService(agentDir);
 			const hasExplicitAuthority =
 				Object.hasOwn(input, "endpointGeneration") || Object.hasOwn(input, "endpointIncarnation");
-			const authority = hasExplicitAuthority
-				? typeof input.endpointGeneration === "number" &&
+			let authority: { endpointGeneration: number; endpointIncarnation: string } | undefined;
+			let retryStoredUncertain = false;
+			if (hasExplicitAuthority) {
+				authority =
+					typeof input.endpointGeneration === "number" &&
 					Number.isSafeInteger(input.endpointGeneration) &&
 					input.endpointGeneration > 0 &&
 					typeof input.endpointIncarnation === "string" &&
 					/^[a-f0-9]{64}$/u.test(input.endpointIncarnation)
-					? { endpointGeneration: input.endpointGeneration, endpointIncarnation: input.endpointIncarnation }
-					: undefined
-				: await resolveCloseAuthority(lifecycle, sessionId);
+						? { endpointGeneration: input.endpointGeneration, endpointIncarnation: input.endpointIncarnation }
+						: undefined;
+			} else {
+				const resolved = await resolveCloseAuthority(lifecycle, sessionId);
+				authority = resolved.authority;
+				retryStoredUncertain = resolved.retryStoredUncertain;
+			}
 			if (hasExplicitAuthority && authority === undefined)
 				throw new SdkSessionCliError(
 					"invalid_input",
@@ -2638,6 +2760,7 @@ export async function runSdkSessionCli(
 					2,
 				);
 			const target = { ...input, sessionId, ...(authority ?? {}), ...(args.ifIdle ? { ifIdle: true } : {}) };
+			const derivedRequestKey = args.idempotencyKey === undefined;
 			const requestKey =
 				args.idempotencyKey ??
 				`${sessionCloseRequestKey(sessionId, authority!)}${target.ifIdle === true ? ":if-idle" : ""}`;
@@ -2660,6 +2783,7 @@ export async function runSdkSessionCli(
 							idempotencyKey: requestKey,
 						},
 						lifecycle,
+						derivedRequestKey && retryStoredUncertain ? requestKey : undefined,
 					),
 				),
 			);

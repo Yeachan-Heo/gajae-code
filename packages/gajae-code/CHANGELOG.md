@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.24.5] - 2027-01-02
+
+## [0.24.4] - 2027-01-01
+
+## [0.24.3] - 2026-12-30
+
+## [0.24.2] - 2026-12-30
+
+### Fixed
+
+- The `gjc` and `gajaessi` launchers scrub `BUN_OPTIONS` and `BUN_INSPECT_PRELOAD` before starting Bun so an inherited preload cannot execute before the source entrypoint runs.
+
 ## [0.24.1] - 2026-12-26
 
 ## [0.24.0] - 2026-12-25

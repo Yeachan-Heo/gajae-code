@@ -8,6 +8,7 @@ import {
 	clearRenderCache,
 	getRenderCacheRetainedBytes,
 	isUnderTerminalMultiplexer,
+	isUnderTmux,
 	Loader,
 	onImageProtocolChanged,
 	ProcessTerminal,
@@ -137,6 +138,7 @@ import {
 	onThemeChange,
 	theme,
 } from "./theme/theme";
+import { createTmuxResizeStateQuery, queryTmuxPaneGeometry } from "./tmux-resize-state";
 import { type RegisterTranscriptItem, TranscriptItemRegistry, transcriptItemId } from "./transcript-item-registry";
 import {
 	type ActivityIndicatorStopOptions,
@@ -750,9 +752,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			);
 		}
 
-		this.ui = new TUI(new ProcessTerminal(), settings.get("showHardwareCursor"), {
+		const terminal = new ProcessTerminal();
+		this.ui = new TUI(terminal, settings.get("showHardwareCursor"), {
 			enableMouse: settings.get("mouse.enabled"),
 			scrollHistory: isUnderTerminalMultiplexer() ? undefined : createHerdrHistoryScroller(),
+			queryHostResize: isUnderTmux() ? createTmuxResizeStateQuery(terminal) : undefined,
+			queryHostResizeGeometry: isUnderTmux() ? () => queryTmuxPaneGeometry() : undefined,
 			copySelection: async text => {
 				try {
 					await copyToClipboard(text);

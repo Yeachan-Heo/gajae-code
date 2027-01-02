@@ -25,12 +25,31 @@ import {
 
 export { resolveModelProfileName } from "./model-profile-contract";
 
-import { modelProfileMaterializationTranscriptIdentity } from "./model-profile-materialization-evidence";
+/** A profile applied as the effective default from the project layer is project-sourced. */
+export function isProjectSourcedModelProfileDefault(
+	settings: Pick<Settings, "get" | "getGlobal"> & Partial<Pick<Settings, "getResolutionSnapshot">>,
+	profileName: string | undefined,
+	profiles: ReadonlyMap<string, unknown> = new Map(),
+): boolean {
+	if (profileName === undefined) return false;
+	const effectiveDefault = settings.get("modelProfile.default");
+	if (effectiveDefault === undefined) return false;
+	const resolvedProfile = resolveModelProfileName(profileName, profiles);
+	const matches = (candidate: string | undefined) =>
+		candidate !== undefined && resolveModelProfileName(candidate, profiles) === resolvedProfile;
+	if (!matches(effectiveDefault)) return false;
+	const resolution = settings.getResolutionSnapshot?.()["modelProfile.default"];
+	if (resolution) return resolution.origin === "project" && resolution.layers.includes("project");
+	return !matches(settings.getGlobal("modelProfile.default"));
+}
 
+import { modelProfileMaterializationTranscriptIdentity } from "./model-profile-materialization-evidence";
 import {
+	attachModelProfileActivationReceipt,
 	buildDurableModelProfileRoleWritePatch,
 	type ConfiguredModelChainEntryLike,
 	commitDurableModelProfileOwnershipWithResult,
+	createModelProfileActivationReceiptDigest,
 	createModelProfileMaterializationReceiptDigest,
 	type DurableModelProfileOwnership,
 	ModelProfileApplyCommittedError,
@@ -47,6 +66,11 @@ import {
 	readSettingsDurableWriteEpoch,
 	withModelProfileMaterializationReceiptDigest,
 } from "./model-profile-ownership";
+import {
+	canonicalizeSessionModelProfileState,
+	type ModelProfileSessionStatePatch,
+	type SessionModelProfileState,
+} from "./model-profile-session-state";
 import {
 	createRegistrySelectorIndex,
 	GJC_MODEL_ASSIGNMENT_TARGETS,
@@ -87,6 +111,7 @@ type ModelProfileActivationSession = Pick<
 		getModelProfileMaterializationTranscriptIdentity?: () => string | undefined;
 	};
 	setModelTemporary?: AgentSession["setModelTemporary"];
+	getSessionModelProfileState?: () => SessionModelProfileState | undefined;
 	setActiveModelProfile?: (
 		name: string | undefined,
 		activatedByThisProcess?: boolean,
@@ -117,12 +142,19 @@ type ModelProfileActivationSession = Pick<
 	clearProfileInstalledOverrides?: () => void;
 	/** Current profile-installed override keys, for deriving the activation base. */
 	getProfileInstalledOverrideKeys?: () => { modelRoles: readonly string[]; agentModelOverrides: readonly string[] };
+	recordActivatedModelProfile?: (profileName: string, sessionScoped?: boolean) => void;
+	isSessionScopedModelProfileSelection?: () => boolean;
+	setSessionModelRoleAssignments?: (
+		assignments: ReadonlyMap<GjcModelAssignmentTargetId, ModelSelectorValue | null>,
+	) => boolean;
 	/** Profile-installed baselines, preserved when a refreshed profile drops an assignment. */
 	getProfileInstalledOverrideState?: () => AgentSessionProfileInstalledOverrideState;
 	restoreProfileInstalledOverrideState?: (state: AgentSessionProfileInstalledOverrideState) => void;
 	getSessionAgentModelOverrideState?: AgentSession["getSessionAgentModelOverrideState"];
 	retireSessionAgentModelOverrides?: AgentSession["retireSessionAgentModelOverrides"];
 	restoreSessionAgentModelOverrides?: AgentSession["restoreSessionAgentModelOverrides"];
+	getSessionModelRoleOverrideState?: () => ReadonlyMap<string, ModelSelectorValue | null>;
+	restoreSessionModelRoleOverrideState?: (state: ReadonlyMap<string, ModelSelectorValue | null>) => void;
 	/** Re-apply vendor-separated delegation (task tool + prompt) after the role layer changed. */
 	syncEagerDelegation?: () => Promise<void>;
 	getSessionDefaultModelSelector?: () => string | undefined;
@@ -243,6 +275,8 @@ export interface ProfileInstalledOverrideOwnership {
 
 export interface ApplyModelProfileActivationOptions {
 	persistDefault?: boolean;
+	/** Record this non-durable activation as an explicit session choice, even when it matches the global default. */
+	recordSessionScoped?: boolean;
 	thinkingLevelOverride?: ThinkingLevel;
 	preserveDefaultModelSelection?: boolean;
 	preserveLiveModelSelection?: boolean;
@@ -309,8 +343,10 @@ export interface PreparedModelProfileActivation {
 	baseModelRoles: Record<string, ModelSelectorValue>;
 	previousDefaultChain: readonly string[] | undefined;
 	previousDefaultChainState: ConfiguredModelChainState | undefined;
+	previousSessionModelProfileState: SessionModelProfileState | undefined;
 	previousProfileInstalledOverrideState: AgentSessionProfileInstalledOverrideState | undefined;
 	previousSessionAgentModelOverrides: SessionAgentModelOverrideState | undefined;
+	previousSessionModelRoleOverrides: ReadonlyMap<string, ModelSelectorValue | null> | undefined;
 	preserveSessionAgentModelOverrides: boolean;
 	retiredSessionAgentModelRevision?: number;
 	preparedDefaultModelSelection: PreparedProfileModelSelection | undefined;
@@ -425,6 +461,9 @@ export interface MaterializeModelProfileAssignmentsOptions {
 		| "dispose"
 		| "sessionLifecycle"
 		| "getUserModelSelectionRevision"
+		| "isSessionScopedModelProfileSelection"
+		| "setSessionModelRoleAssignments"
+		| "syncEagerDelegation"
 	>;
 	settings: Pick<
 		Settings,
@@ -1301,6 +1340,24 @@ export async function materializeActiveModelProfileAssignment(
 export async function materializeActiveModelProfileAssignments(
 	options: MaterializeModelProfileAssignmentsOptions,
 ): Promise<boolean> {
+	if (options.session.isSessionScopedModelProfileSelection?.()) {
+		const assignments = new Map<GjcModelAssignmentTargetId, ModelSelectorValue | null>();
+		for (const [role, value] of getMaterializedAssignments(options.assignments)) assignments.set(role, value ?? null);
+		for (const role of options.clearRoles ?? []) assignments.set(role, null);
+		const applied = options.session.setSessionModelRoleAssignments?.(assignments) === true;
+		if (!applied) return false;
+		// Publishing session-owned role overlays bypasses the settings reload that
+		// otherwise recomputes eager delegation, so refresh the live tool policy and
+		// base prompt here. A failed refresh leaves delegation dirty for prompt admission.
+		try {
+			await options.session.syncEagerDelegation?.();
+		} catch (error) {
+			logger.warn("Failed to sync eager delegation after session model-role assignment", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+		return true;
+	}
 	const materializedAssignments = getMaterializedAssignments(options.assignments);
 	const clearRoles = options.clearRoles ?? [];
 	const includesDefault =
@@ -2291,6 +2348,7 @@ export async function prepareModelProfileActivation(
 	const previousModel = options.session.model;
 	const previousThinkingLevel = options.session.thinkingLevel;
 	const previousSessionAgentModelOverrides = options.session.getSessionAgentModelOverrideState?.();
+	const previousSessionModelRoleOverrides = options.session.getSessionModelRoleOverrideState?.();
 	const applySettings = options.settingsForApply ?? (options.settings as Settings);
 	const binding = {
 		sessionId: options.session.sessionId,
@@ -2696,8 +2754,10 @@ export async function prepareModelProfileActivation(
 			previousPersistedDefaultProfile: applySettings.getGlobal("modelProfile.default"),
 			previousDefaultChain: options.session.getConfiguredModelChain("default"),
 			previousDefaultChainState: options.session.getConfiguredModelChainState?.("default"),
+			previousSessionModelProfileState: options.session.getSessionModelProfileState?.(),
 			previousProfileInstalledOverrideState: installedState,
 			previousSessionAgentModelOverrides,
+			previousSessionModelRoleOverrides,
 			preserveSessionAgentModelOverrides: options.preserveManualOverrides === true,
 			preparedDefaultModelSelection,
 			defaultChainPublished: false,
@@ -3093,7 +3153,7 @@ function retireSessionAgentModelsForActivation(prepared: PreparedModelProfileAct
 	) {
 		throw new Error("Session agent role intent changed while preparing profile activation");
 	}
-	prepared.session.retireSessionAgentModelOverrides?.();
+	prepared.session.retireSessionAgentModelOverrides?.({ includeRestored: true });
 	prepared.retiredSessionAgentModelRevision = prepared.session.getSessionAgentModelOverrideState?.().revision;
 }
 
@@ -3113,6 +3173,7 @@ export function publishPreparedModelProfileActivation(
 		ApplyModelProfileActivationOptions,
 		"preserveDefaultModelSelection" | "preserveLiveModelSelection" | "thinkingLevelOverride"
 	> = {},
+	sessionProfileState?: ModelProfileSessionStatePatch,
 ): void {
 	retireSessionAgentModelsForActivation(prepared);
 	if (!options.preserveDefaultModelSelection && (prepared.preparedDefaultModelSelection || !prepared.defaultModel)) {
@@ -3129,6 +3190,8 @@ export function publishPreparedModelProfileActivation(
 				"profile-activation",
 				prepared.profileName,
 				true,
+				undefined,
+				sessionProfileState,
 			);
 			if (prepared.defaultActiveIndex !== undefined) {
 				prepared.session.seedDefaultFallbackResolution?.(
@@ -3327,6 +3390,25 @@ async function persistPreparedModelProfileActivation(
 			extraPatches,
 			assertPreparationCurrent,
 			options.observedOwnership ?? prepared.observedOwnership,
+			(current, ownership) => {
+				const previousState = prepared.previousSessionModelProfileState;
+				if (previousState?.sessionScoped !== true) return [];
+				const digest = createModelProfileActivationReceiptDigest({
+					sessionId: session.sessionManager?.getSessionId?.() ?? session.sessionId,
+					transcriptIdentity: modelProfileMaterializationTranscriptIdentity(
+						session.sessionManager?.getSessionFile?.(),
+					),
+					previousChainEntryId:
+						session.sessionManager?.getModelProfileMaterializationKey?.() ??
+						(session.sessionManager?.getBranch
+							? readConfiguredModelChainEntryId(session.sessionManager.getBranch())
+							: undefined),
+					ownershipVersion: ownership.version,
+					marker: ownership.marker,
+					stateFingerprint: canonicalizeSessionModelProfileState(previousState),
+				});
+				return attachModelProfileActivationReceipt(current, extraPatches, digest);
+			},
 		);
 		prepared.committedOwnership = commit.ownership;
 		// Settings win first; the transcript is a separate commit, never a global transaction.
@@ -3344,7 +3426,11 @@ async function persistPreparedModelProfileActivation(
 			options.validateCurrent?.(true);
 		};
 		assertCommittedCurrent();
-		publishPreparedModelProfileActivation(prepared, options);
+		publishPreparedModelProfileActivation(prepared, options, {
+			kind: "record",
+			profileName: prepared.profileName,
+			sessionScoped: false,
+		});
 		assertCurrent();
 		recordPublishedModelProfileActivationUsage(prepared);
 		options.onRuntimePublished?.();
@@ -3383,8 +3469,10 @@ export async function applyPreparedModelProfileActivation(
 ): Promise<void> {
 	if (options.persistDefault) {
 		await persistPreparedModelProfileActivation(prepared, options);
+		prepared.session.recordActivatedModelProfile?.(prepared.profileName, false);
 		return;
 	}
+	const recordSessionScoped = options.recordSessionScoped ?? true;
 	let activationStage = "model preparation";
 	let runtimePublicationStarted = false;
 	let modelMutationStarted = false;
@@ -3439,6 +3527,8 @@ export async function applyPreparedModelProfileActivation(
 					"profile-activation",
 					prepared.profileName,
 					true,
+					undefined,
+					{ kind: "record", profileName: prepared.profileName, sessionScoped: recordSessionScoped },
 				);
 				if (prepared.defaultActiveIndex !== undefined) {
 					prepared.session.seedDefaultFallbackResolution?.(
@@ -3548,6 +3638,7 @@ export async function applyPreparedModelProfileActivation(
 			assertProfileSessionIdentity(prepared);
 			options.signal?.throwIfAborted();
 			if (options.isCurrent?.() === false) throw new ModelProfileActivationSupersededError();
+			prepared.session.recordActivatedModelProfile?.(prepared.profileName, recordSessionScoped);
 		}
 	} catch (error) {
 		const activationWasCancelled =
@@ -3723,6 +3814,7 @@ export async function applyPreparedModelProfileActivation(
 					previousChain?.identity,
 					previousChain?.explicitHead ?? true,
 					previousChain?.preserveGlobalProfile,
+					{ kind: "restore", state: prepared.previousSessionModelProfileState ?? null },
 				),
 			);
 		}
@@ -3834,6 +3926,7 @@ export async function rollbackPreparedModelProfileActivation(
 					prepared.session.getActivatedModelProfile?.(),
 					publishedState.activatedModelProfile,
 				));
+	const shouldRestoreSessionModelRoleOverrides = selectionIsCurrent() && canRollbackPublishedProfile();
 
 	// Role ownership follows publication tokens, not the displayed profile: a different
 	// profile may already be visible while both activations are still cancellable.
@@ -4008,6 +4101,7 @@ export async function rollbackPreparedModelProfileActivation(
 					previousChain?.identity,
 					previousChain?.explicitHead ?? true,
 					previousChain?.preserveGlobalProfile,
+					{ kind: "restore", state: prepared.previousSessionModelProfileState ?? null },
 				),
 			);
 		}
@@ -4053,6 +4147,11 @@ export async function rollbackPreparedModelProfileActivation(
 	if (restoredInstallation) {
 		restore("restore installed role tracking", () =>
 			prepared.session.restoreProfileInstalledOverrideState?.(restoredInstallation),
+		);
+	}
+	if (shouldRestoreSessionModelRoleOverrides && prepared.previousSessionModelRoleOverrides !== undefined) {
+		restore("restore session model-role overrides", () =>
+			prepared.session.restoreSessionModelRoleOverrideState?.(prepared.previousSessionModelRoleOverrides!),
 		);
 	}
 	restore("restore canonical model variant", () =>

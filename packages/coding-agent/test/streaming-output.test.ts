@@ -3,21 +3,26 @@ import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { MAX_PARTIAL_PREVIEW_SECRET_CONTEXT_BYTES } from "../src/secrets/plain-secrets";
 import {
+	activePlainSecretContextBytes,
 	formatHeadTruncationNotice,
 	formatMiddleElisionMarker,
 	formatTailTruncationNotice,
 	MAX_PENDING_ARTIFACT_OPERATIONS,
 	OutputSink,
+	runWithOutputRedaction,
 	TailBuffer,
 	truncateContent,
 	truncateHead,
 	truncateHeadBytes,
+	truncateHeadBytesWithSecretAwareness,
 	truncateLine,
 	truncateMiddle,
 	truncateMiddleWindows,
 	truncateTail,
 	truncateTailBytes,
+	truncateTailBytesWithSecretAwareness,
 } from "../src/session/streaming-output";
 import { formatOutputNotice, outputMeta } from "../src/tools/output-meta";
 
@@ -555,6 +560,17 @@ describe("OutputSink", () => {
 		expect(notice).not.toContain("full output");
 	});
 
+	test("a capped artifact stays a prefix when a later chunk fits the UTF-8 remainder", async () => {
+		const artifactPath = path.join(await createTempDir(), "prefix.log");
+		const sink = new OutputSink({ artifactPath, artifactMaxBytes: 4, spillThreshold: 2 });
+		sink.push("界界");
+		sink.push("A");
+		expect((await sink.dump()).artifactTruncatedBytes).toBe(4);
+		expect(await Bun.file(artifactPath).text()).toBe(
+			"界\n[artifact truncated after 3 bytes; omitted at least 4 bytes]\n",
+		);
+	});
+
 	test("artifact mirror keeps raw ANSI controls and sixel bytes while metadata stays stable", async () => {
 		const dir = await createTempDir();
 		const artifactPath = path.join(dir, "raw-output.log");
@@ -737,7 +753,7 @@ describe("OutputSink", () => {
 		}
 	});
 
-	test("slow terminal publisher rejection is bounded and repeated dump publishes nothing", async () => {
+	test("only a capacity refusal before dispatch permits a later terminal publication", async () => {
 		const deferred = Promise.withResolvers<{ status: "published"; artifactId: string }>();
 		let publishes = 0;
 		let settled = false;
@@ -776,24 +792,42 @@ describe("OutputSink", () => {
 			expect(second.artifactId).toBeUndefined();
 			expect(second.artifactFailureDiagnostic).toBe(first.artifactFailureDiagnostic);
 
-			let accepted = 0;
-			const attempt = () => {
-				const next = new OutputSink({
+			const accepted: { content: string; totalBytes: number; omittedBytes: number }[] = [];
+			const createSink = (artifactId: string, artifactMaxBytes?: number) =>
+				new OutputSink({
 					spillThreshold: 4,
-					artifactPublisher: async () => {
-						accepted++;
-						return { status: "published", artifactId: "42" };
+					artifactMaxBytes,
+					artifactPublisher: async (content, info) => {
+						accepted.push({ content, ...info });
+						return { status: "published", artifactId };
 					},
 				});
-				next.push("HEAD-TAIL");
-				return next.dump();
-			};
-			expect((await attempt()).artifactFailureDiagnostic).toContain("pending artifact operation limit");
-			expect(accepted).toBe(0);
+			const next = createSink("42");
+			const capped = createSink("43", 4);
+			capped.push("界界");
+			expect((await capped.dump()).artifactFailureDiagnostic).toContain("pending artifact operation limit");
+			capped.push("A");
+			next.push("HEAD-원문-TAIL");
+			const busy = await next.dump();
+			expect(busy.artifactFailureDiagnostic).toContain("pending artifact operation limit");
+			expect(busy.artifactId).toBeUndefined();
+			expect(busy.output).toBe("TAIL");
+			next.push("-MORE");
+			expect((await next.dump()).artifactFailureDiagnostic).toBe(busy.artifactFailureDiagnostic);
+			expect(accepted).toHaveLength(0);
 			settleWithRejection(new Error("late publication rejected"));
 			await Bun.sleep(0);
-			expect((await attempt()).artifactId).toBe("42");
-			expect(accepted).toBe(1);
+			const retried = await next.dump();
+			expect(retried.artifactId).toBe("42");
+			expect(retried.artifactFailureDiagnostic).toBeUndefined();
+			expect((await next.dump()).artifactId).toBe("42");
+			const prefix = await capped.dump();
+			expect(prefix.artifactId).toBe("43");
+			expect(prefix.artifactTruncatedBytes).toBe(4);
+			expect(accepted).toEqual([
+				{ content: "HEAD-원문-TAIL-MORE", totalBytes: 21, omittedBytes: 0 },
+				{ content: "界", totalBytes: 7, omittedBytes: 4 },
+			]);
 
 			const third = await sink.dump();
 			expect(publishes).toBe(1);
@@ -1345,6 +1379,39 @@ describe("truncateMiddleWindows", () => {
 		expect(overlap.overlap).toBe("adjacent");
 	});
 
+	test("preserves a zero total line budget while a one-line budget keeps a partial tail", () => {
+		const source = "x".repeat(200);
+		const zeroBudget = truncateMiddleWindows(source, { maxLines: 0, maxBytes: 40 });
+		expect(zeroBudget.kind).toBe("head-only");
+		expect(zeroBudget.head).toBeUndefined();
+		expect(zeroBudget.tail).toBeUndefined();
+
+		const oneLineBudget = truncateMiddleWindows(source, { maxLines: 1, maxBytes: 40 });
+		expect(oneLineBudget.kind).toBe("tail-only");
+		expect(oneLineBudget.tail).toMatchObject({
+			kind: "partial-line",
+			bytes: 20,
+			sourceLineBytes: 200,
+			lastLinePartial: true,
+		});
+	});
+
+	test("reports line 1 for an oversized LF-terminated tail-only partial line", () => {
+		const source = `${"x".repeat(200)}\n`;
+		const windows = truncateMiddleWindows(source, {
+			maxLines: 1,
+			maxBytes: 40,
+			maxHeadBytes: 0,
+			maxHeadLines: 0,
+		});
+		expect(windows.kind).toBe("tail-only");
+		expect(windows.tail).toMatchObject({
+			kind: "partial-line",
+			origin: { startLine: 1, endLine: 1 },
+			lastLinePartial: true,
+		});
+	});
+
 	test("classifies disjoint and overlapping retained candidates", () => {
 		const disjoint = truncateMiddleWindows("a\nb\nc\nd\ne\nf", { maxLines: 4, maxBytes: 100 });
 		expect(disjoint.kind).toBe("middle");
@@ -1626,5 +1693,26 @@ describe("OutputSink maxColumns (per-line cap)", () => {
 		expect(dumped.columnTruncatedLines).toBe(1);
 		expect(dumped.elidedBytes).toBeUndefined();
 		expect(dumped.totalBytes).toBe(byteLength(input));
+	});
+});
+
+describe("secret-aware byte preview bounds", () => {
+	test("clamps malformed UTF-8 preview output to its allocated byte budget", () => {
+		const malformed = new Uint8Array(5_120).fill(0xff);
+		for (const preview of [truncateTailBytes(malformed, 5_120), truncateHeadBytes(malformed, 5_120)]) {
+			expect(preview.bytes).toBeGreaterThan(0);
+			expect(preview.bytes).toBeLessThanOrEqual(5_120);
+			expect(byteLength(preview.text)).toBe(preview.bytes);
+			expect(Buffer.from(preview.text, "utf8").toString("utf8")).toBe(preview.text);
+		}
+	});
+
+	test("suppresses partial previews when plain-secret lookbehind exceeds the finite cap", () => {
+		const longSecret = "s".repeat(MAX_PARTIAL_PREVIEW_SECRET_CONTEXT_BYTES + 1);
+		runWithOutputRedaction([longSecret], () => {
+			expect(activePlainSecretContextBytes()).toBe(MAX_PARTIAL_PREVIEW_SECRET_CONTEXT_BYTES);
+			expect(truncateHeadBytesWithSecretAwareness("x".repeat(20_000), 1_024)).toEqual({ text: "", bytes: 0 });
+			expect(truncateTailBytesWithSecretAwareness("x".repeat(20_000), 1_024)).toEqual({ text: "", bytes: 0 });
+		});
 	});
 });

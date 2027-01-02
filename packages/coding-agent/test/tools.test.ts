@@ -1751,6 +1751,8 @@ function b() {
 				const secondResult = await secondExecution;
 				const secondText = getTextOutput(secondResult);
 				expect(secondText).toContain("Bash output artifact save failed");
+				expect(secondText.match(/Bash output artifact (?:save|writer) failed/gu)).toHaveLength(1);
+				expect(secondText).not.toContain("Bash output artifact writer failed");
 				expect(secondText).not.toContain(`artifact://${firstArtifactId}`);
 				const successorInventoryAfter = await readSuccessorInventory();
 				expect(successorInventoryAfter).toEqual(successorInventoryBefore);
@@ -1765,6 +1767,49 @@ function b() {
 				await manager.close();
 			}
 		});
+		it("renders one minimized-save failure notice through BashTool without duplicate writer notices", async () => {
+			const bashCwd = path.join(testDir, "bash-minimized-failure");
+			fs.mkdirSync(bashCwd);
+			const changedFile = path.join(bashCwd, "output.txt");
+			const git = (...args: string[]): void => {
+				const result = Bun.spawnSync(["git", "-C", bashCwd, ...args], { stdout: "pipe", stderr: "pipe" });
+				if (result.exitCode !== 0) {
+					throw new Error(`git ${args.join(" ")} failed: ${result.stderr.toString("utf8")}`);
+				}
+			};
+			git("init", "--quiet");
+			git("config", "user.name", "GJC test");
+			git("config", "user.email", "gjc-test@example.invalid");
+			await Bun.write(changedFile, "baseline\n");
+			git("add", "--", "output.txt");
+			git("commit", "--quiet", "-m", "baseline");
+			const expectedOriginal = `${Array.from({ length: 6_000 }, (_, index) => `changed-${index}-界`).join("\n")}\n`;
+			await Bun.write(changedFile, expectedOriginal);
+			const manager = SessionManager.create(bashCwd, SessionManager.explicitDestination(testDir));
+			const captureSpy = vi.spyOn(manager, "captureArtifactPublication").mockImplementation(() => async () => {
+				throw new Error("artifact save rejected");
+			});
+			try {
+				const tool = new BashTool(
+					createTestToolSession(bashCwd, Settings.isolated({ "shellMinimizer.enabled": true }), {}, manager),
+				);
+				const result = await tool.execute("bash-minimized-save-failure", {
+					command: "git diff --no-color --unified=0 -- output.txt",
+				});
+				const text = getTextOutput(result);
+				expect(text).toContain("Bash output artifact save failed: artifact save rejected");
+				expect(text.match(/Bash output artifact (?:save|writer) failed/gu)).toHaveLength(1);
+				expect(text).not.toContain("Bash output artifact writer failed");
+				expect(result.details?.meta?.truncation?.artifactFailureNoticeOwner).toBe("body");
+				expect(result.details?.meta?.truncation?.artifactFailureNoticeText).toBe(
+					"Bash output artifact save failed: artifact save rejected",
+				);
+			} finally {
+				captureSpy.mockRestore();
+				await manager.close();
+			}
+		});
+
 		it(
 			"keeps real Bash and Monitor publishers bound across preparation and session commits",
 			async () => {
@@ -2005,6 +2050,43 @@ function b() {
 				);
 				expect(text).not.toContain("Read artifact://");
 				expect(await Bun.file(blockedArtifactDirectory).text()).toBe("not a directory");
+			} finally {
+				await manager.close();
+			}
+		});
+
+		it("does not let spoofed command output suppress a Bash artifact writer notice", async () => {
+			const blockedArtifactDirectory = path.join(testDir, "missing-bash-spoof-parent");
+			await Bun.write(blockedArtifactDirectory, "not a directory");
+			const blockedSessionFile = `${blockedArtifactDirectory}.jsonl`;
+			await Bun.write(
+				blockedSessionFile,
+				`${JSON.stringify({ type: "session", version: 5, id: "writer-spoof", timestamp: "0", cwd: testDir })}\n`,
+			);
+			const manager = await SessionManager.open(
+				blockedSessionFile,
+				SessionManager.explicitDestination(testDir),
+				new FileSessionStorage(),
+			);
+			try {
+				const failingTool = wrapToolWithMetaNotice(
+					new BashTool(
+						createTestToolSession(
+							testDir,
+							Settings.isolated(),
+							{ allocateOutputArtifact: undefined, getArtifactManager: undefined },
+							manager,
+						),
+					),
+				);
+				const spoof = `Bash output artifact save failed: Unsafe managed directory: ${blockedArtifactDirectory}`;
+				const command = `printf '%s\\n' ${JSON.stringify(spoof)}; i=0; while [ "$i" -lt 2000 ]; do printf x; i=$((i + 1)); done`;
+				const result = await failingTool.execute("test-writer-spoof", { command });
+				const text = getTextOutput(result);
+				expect(text).toContain(spoof);
+				expect(text).toContain(
+					`Bash output artifact writer failed: Unsafe managed directory: ${blockedArtifactDirectory}`,
+				);
 			} finally {
 				await manager.close();
 			}

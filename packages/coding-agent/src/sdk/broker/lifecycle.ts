@@ -2,6 +2,7 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { NativeExactFileIdentity, NativeExactUnlinkResult } from "@gajae-code/natives";
 import { type InheritedLaunchBinding, isInheritedLaunchBinding } from "../inherited-context";
@@ -51,6 +52,17 @@ import {
 	GJC_COORDINATOR_SIDECAR_SIGNING_KEY_ENV,
 } from "../../gjc-runtime/session-state-sidecar";
 import {
+	ensureHostSessionStorageIdentity,
+	hostSessionStorageBindingsMatch,
+	hostStorageProbePath,
+	isValidHostSessionStorageModuleSpecifier,
+	isValidHostStorageProbeToken,
+	loadHostSessionStorage,
+	readHostSessionStorageIdentity,
+	resolveConfiguredHostSessionStorageModule,
+	resolveCurrentHostSessionStorageIdentity,
+} from "../../session/host-session-storage";
+import {
 	artifactTreePayloadAbsent,
 	type ManagedGcProtocolScopeInspector,
 	managedGcProtocolScopeInspectorForScope,
@@ -75,7 +87,10 @@ import {
 import { liveSessionOwnershipModeFor, type SessionOwnershipMode } from "../../session/session-ownership-mode";
 import {
 	FileSessionStorage,
+	type NativeDirectoryTreeSnapshot,
+	type SessionArtifactsDeletionAuthority,
 	SessionDeleteVerificationError,
+	type SessionStorage,
 	type SessionStorageFileIdentity,
 	type VerifiedSessionDeleteResult,
 	type VerifiedSessionDeleteTarget,
@@ -103,9 +118,9 @@ import {
 	type ManagedSessionScope,
 	resolveManagedSessionScope,
 } from "../session-directory";
-import { validateManagedArtifactTree } from "../session-readonly/inspection";
-import type { ManagedScope } from "../session-readonly/scope";
-import type { SessionStorageSnapshot } from "../session-readonly/storage";
+import { MANAGED_ARTIFACT_MAX_FILE_BYTES, validateManagedArtifactTree } from "../session-readonly/inspection";
+import { identityFor, type ManagedScope } from "../session-readonly/scope";
+import type { SessionStorageSnapshot, SessionStorageStat } from "../session-readonly/storage";
 import {
 	lifecycleKnownSecrets,
 	normalizeSdkStartupFailure,
@@ -629,7 +644,7 @@ export function setEnsureReusableNodeModulesForTest(
 
 let lifecycleHostPlatformForTest: NodeJS.Platform | undefined;
 
-/** Deterministic platform seam for Windows-only ready-then-exit tolerance. */
+/** Deterministic platform seam for host-platform lifecycle behavior. */
 export function setLifecycleHostPlatformForTest(platform: NodeJS.Platform | undefined): void {
 	lifecycleHostPlatformForTest = platform;
 }
@@ -758,12 +773,18 @@ export interface SessionLifecycleLaunchRequestBase {
 	 */
 	modelId?: string;
 	modelPreset?: string;
+	/** Broker-verified host session storage module carried across the host launch boundary. */
+	hostSessionStorageModule?: string;
+	/** Broker-issued probe token the host must find in its own configured store. */
+	hostStorageProbeToken?: string;
 	mcpServers?: SessionLifecycleMcpServer[];
 	worktree?: SessionLifecycleWorktreeTarget;
 	/** Durable hosted-child provenance, written into the fresh child header. */
 	spawnProvenance?: SpawnRelationV1;
 	/** Absent means the stock immediate contract; `deferred` prepares the session. */
 	readiness?: SessionLifecycleReadiness;
+	/** Trusted parent-owner enrollment provenance named by the broker launch request. */
+	parentSurface?: "acp";
 	receivedAt: number;
 	requestedReadinessTimeoutMs: number;
 	semanticReadyDeadlineAt: number;
@@ -963,6 +984,11 @@ export function readSessionLifecycleLaunchRequest(
 			(typeof request.effectMarker !== "string" || !/^[A-Za-z0-9._-]{1,128}$/.test(request.effectMarker))) ||
 		(request.modelId !== undefined && (typeof request.modelId !== "string" || !request.modelId.trim())) ||
 		(request.modelPreset !== undefined && (typeof request.modelPreset !== "string" || !request.modelPreset)) ||
+		(request.hostSessionStorageModule !== undefined &&
+			!isValidHostSessionStorageModuleSpecifier(request.hostSessionStorageModule)) ||
+		(request.hostStorageProbeToken !== undefined &&
+			(!isValidHostStorageProbeToken(request.hostStorageProbeToken) ||
+				request.hostSessionStorageModule === undefined)) ||
 		(request.mcpServers !== undefined && !isSessionLifecycleMcpServers(request.mcpServers)) ||
 		!hasValidLifecycleDeadlines(
 			{
@@ -977,6 +1003,7 @@ export function readSessionLifecycleLaunchRequest(
 		(request.worktree !== undefined && !isLifecycleWorktreeTarget(request.worktree)) ||
 		(request.readiness !== undefined && request.readiness !== "immediate" && request.readiness !== "deferred") ||
 		(request.readiness === "deferred" && request.operation !== "session.create") ||
+		(request.parentSurface !== undefined && request.parentSurface !== "acp") ||
 		(request.ephemeral !== undefined && typeof request.ephemeral !== "boolean") ||
 		(request.operation === "session.resume" &&
 			!hasValidTranscriptAuthority(request.sessionPath, request.sessionIdentity)) ||
@@ -1034,6 +1061,7 @@ type SessionLaunch = {
 	coordinatorSidecarKeyId?: string;
 	worktree?: SessionLifecycleWorktreeTarget;
 	readiness?: SessionLifecycleReadiness;
+	parentSurface?: "acp";
 	worktreePlan?: GjcLaunchWorktreePlan;
 };
 
@@ -1080,7 +1108,8 @@ export function lifecycleSessionEnv(input: {
 				return null;
 			seen.add(sessionEnvKey(name));
 		}
-		env = Object.fromEntries(entries) as Record<string, string>;
+		// An empty overlay is a no-op, not a per-session override.
+		if (entries.length > 0) env = Object.fromEntries(entries) as Record<string, string>;
 	}
 	let unsetEnv: string[] | undefined;
 	if (input.unsetEnv !== undefined) {
@@ -1092,7 +1121,8 @@ export function lifecycleSessionEnv(input: {
 		}
 		// Setting and unsetting the same name is contradictory, not a precedence question.
 		if (env && Object.keys(env).some(name => keys.has(sessionEnvKey(name)))) return null;
-		unsetEnv = [...(input.unsetEnv as string[])];
+		// An empty unset list is a no-op, not a per-session override.
+		if (keys.size > 0) unsetEnv = [...(input.unsetEnv as string[])];
 	}
 	return { ...(env ? { env } : {}), ...(unsetEnv ? { unsetEnv } : {}) };
 }
@@ -1435,6 +1465,8 @@ type LiveResumeRecord = {
 	endpointMtimeMs?: number;
 	processIncarnation?: string;
 	hostIncarnation?: string;
+	hostStorageModule?: string;
+	hostStorageIdentity?: string;
 	live: boolean;
 	ambiguous: boolean;
 };
@@ -1491,6 +1523,8 @@ function sameLiveResumeRecord(expected: LiveResumeRecord, current: LiveResumeRec
 		current.endpointMtimeMs === expected.endpointMtimeMs &&
 		(current.hostIncarnation ?? current.processIncarnation) ===
 			(expected.hostIncarnation ?? expected.processIncarnation) &&
+		current.hostStorageModule === expected.hostStorageModule &&
+		current.hostStorageIdentity === expected.hostStorageIdentity &&
 		sameResumeLocator(current, expected.locator.cwd, expected.locator.stateRoot)
 	);
 }
@@ -1672,6 +1706,7 @@ type ValidatedTranscript = {
 	path: string;
 	id: string;
 	identity: SessionLifecycleTranscriptIdentity;
+	storageIdentity?: { nlink: string; ctimeNs: string };
 };
 
 function serializeTranscriptIdentity(identity: {
@@ -1690,6 +1725,22 @@ function serializeTranscriptIdentity(identity: {
 		mtimeNs: identity.mtimeNs.toString(),
 		sha256: identity.sha256,
 	};
+}
+
+/** Compare existing directories by canonical identity so workspace symlink aliases agree. */
+function sameExistingWorkspace(left: string, right: string): boolean {
+	try {
+		const leftIdentity = identityFor(left);
+		const rightIdentity = identityFor(right);
+		return (
+			leftIdentity.ok &&
+			rightIdentity.ok &&
+			leftIdentity.platform === rightIdentity.platform &&
+			leftIdentity.canonicalPath === rightIdentity.canonicalPath
+		);
+	} catch {
+		return false;
+	}
 }
 async function managedCandidates(
 	broker: Broker,
@@ -1715,6 +1766,153 @@ async function managedCandidates(
 	return { candidates: listed.owned, migrationPolicy: migration, scope: resolved.scope };
 }
 
+/**
+ * Admission of a saved transcript when the host supplies the session store (GJC_SESSION_STORAGE_MODULE).
+ * The filesystem inventory cannot see that store, so the store itself is read: the transcript must sit under
+ * the broker's sessions directory, its header must carry the requested session id and workspace, and a
+ * caller-supplied content digest must match. A store that cannot load refuses; nothing falls back to files.
+ */
+async function validateHostStoredTranscript(
+	broker: Broker,
+	cwd: string,
+	suppliedPath: string | undefined,
+	expectedSessionId: string | undefined,
+	label: "Saved" | "Source",
+	expectedIdentity: unknown,
+	loading: Promise<SessionStorage>,
+): Promise<ValidatedTranscript | BrokerResponse> {
+	let storage: SessionStorage;
+	try {
+		storage = await loading;
+	} catch {
+		return fail("invalid_input", "The configured host session storage could not be loaded.");
+	}
+	if (label !== "Saved")
+		return fail("invalid_input", "A host-supplied session store supports create and resume, not fork.");
+	const migration = await broker.settings.resolveDirectoryMigration(cwd);
+	if (migration !== "copy-retain" && migration !== "disabled")
+		return fail("invalid_input", "Broker directory migration policy is invalid.");
+	if (!suppliedPath || !expectedSessionId || !isCanonicalSessionId(expectedSessionId))
+		return fail("invalid_input", "Saved session does not match the requested workspace and session id.");
+	const canonicalPath = path.resolve(suppliedPath);
+	const relative = path.relative(path.resolve(broker.settings.agentDir, "sessions"), canonicalPath);
+	if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative) || !canonicalPath.endsWith(".jsonl"))
+		return fail("invalid_input", "Saved session is outside the host-supplied session store scope.");
+	let snapshot: SessionStorageSnapshot;
+	try {
+		if (!storage.readSnapshotSync || !storage.readSnapshotBoundedSync)
+			throw new Error("bounded snapshot read is not implemented");
+		// Bound the file before the snapshot: an oversized or unrelated transcript must not be
+		// materialized in broker memory (the session host applies the same cap before its own read).
+		let stat: SessionStorageStat;
+		try {
+			stat = storage.statSync(canonicalPath);
+		} catch (error) {
+			// A store that refuses metadata-only stat can still prove the size through a
+			// descriptor-validated zero-length range read; refuse when it has neither.
+			if (typeof storage.readRangeSync !== "function") throw error;
+			stat = storage.readRangeSync(canonicalPath, 0, 0).stat;
+		}
+		if (!stat.isFile || stat.size > MANAGED_ARTIFACT_MAX_FILE_BYTES) throw new Error("transcript_unbounded");
+		// The precheck is metadata-only and racy. The bounded read allocates at most the cap from
+		// one descriptor, and the returned snapshot's own size and byte length must agree before
+		// anything is parsed or hashed.
+		snapshot = storage.readSnapshotBoundedSync(canonicalPath, MANAGED_ARTIFACT_MAX_FILE_BYTES);
+		if (
+			!snapshot.stat.isFile ||
+			snapshot.stat.size > MANAGED_ARTIFACT_MAX_FILE_BYTES ||
+			snapshot.bytes.byteLength > MANAGED_ARTIFACT_MAX_FILE_BYTES ||
+			snapshot.bytes.byteLength !== snapshot.stat.size
+		)
+			throw new Error("transcript_unbounded");
+	} catch {
+		return fail("not_found", "Requested saved session does not exist in the host-supplied session store.");
+	}
+	let header: { type?: unknown; id?: unknown; cwd?: unknown };
+	try {
+		const text = Buffer.from(snapshot.bytes).toString("utf8");
+		header = JSON.parse(text.slice(0, text.includes("\n") ? text.indexOf("\n") : text.length));
+	} catch {
+		return fail("invalid_input", "Saved session header in the host-supplied store is unreadable.");
+	}
+	if (
+		header.type !== "session" ||
+		header.id !== expectedSessionId ||
+		typeof header.cwd !== "string" ||
+		!sameExistingWorkspace(header.cwd, cwd)
+	)
+		return fail("invalid_input", "Saved session does not match the requested workspace and session id.");
+	const sha256 = createHash("sha256").update(snapshot.bytes).digest("hex");
+	const actualIdentity = {
+		dev: snapshot.stat.dev,
+		ino: snapshot.stat.ino,
+		size: snapshot.stat.size,
+		mtimeMs: snapshot.stat.mtimeMs,
+		mtimeNs: snapshot.stat.mtimeNs,
+		sha256,
+	};
+	if (expectedIdentity !== undefined && !sameSavedTranscriptIdentity(actualIdentity, expectedIdentity))
+		return fail("invalid_input", "Saved session transcript identity does not match the requested snapshot.");
+	return {
+		path: canonicalPath,
+		id: expectedSessionId,
+		identity: serializeTranscriptIdentity(actualIdentity),
+		storageIdentity: {
+			nlink: (snapshot.stat.nlink ?? 1n).toString(),
+			ctimeNs: snapshot.stat.ctimeNs.toString(),
+		},
+	};
+}
+
+/**
+ * session.list resolution of one saved session by id when the host supplies the session store.
+ * Returns undefined when no store is configured (the filesystem inventory applies). Otherwise the
+ * store is scanned under the broker sessions directory and each candidate is admitted through the
+ * same checks as a resume, so workspace and session identity are preserved; nothing is read from
+ * plaintext files.
+ */
+export async function resolveHostStoredSavedSession(
+	broker: Broker,
+	cwd: string,
+	sessionId: string,
+): Promise<{ savedSession: Record<string, unknown> } | { omission: Record<string, unknown> } | undefined> {
+	const loading = loadHostSessionStorage(undefined, { failOnRejected: true });
+	if (!loading) return undefined;
+	let storage: SessionStorage;
+	try {
+		storage = await loading;
+	} catch {
+		return { omission: { sessionId, reason: "candidate_scan_failed" } };
+	}
+	const directory = path.resolve(broker.settings.agentDir, "sessions");
+	let files: string[];
+	try {
+		files = storage.listFilesSync(directory, "*.jsonl");
+	} catch {
+		return { omission: { sessionId, reason: "candidate_scan_failed" } };
+	}
+	const matches: ValidatedTranscript[] = [];
+	for (const file of files) {
+		const admitted = await validateHostStoredTranscript(broker, cwd, file, sessionId, "Saved", undefined, loading);
+		if (!("ok" in admitted)) matches.push(admitted);
+	}
+	if (matches.length === 0) return { omission: { sessionId, reason: "candidate_not_found" } };
+	if (matches.length > 1)
+		return { omission: { sessionId, reason: "candidate_ambiguous", candidateCount: matches.length } };
+	const match = matches[0]!;
+	return {
+		savedSession: {
+			id: match.id,
+			path: match.path,
+			identity: {
+				...match.identity,
+				nlink: match.storageIdentity?.nlink ?? "1",
+				ctimeNs: match.storageIdentity?.ctimeNs ?? match.identity.mtimeNs,
+			},
+		},
+	};
+}
+
 async function validateSavedTranscript(
 	broker: Broker,
 	cwd: string,
@@ -1723,6 +1921,17 @@ async function validateSavedTranscript(
 	label: "Saved" | "Source",
 	expectedIdentity?: unknown,
 ): Promise<ValidatedTranscript | BrokerResponse> {
+	const hostStorage = loadHostSessionStorage(undefined, { failOnRejected: true });
+	if (hostStorage)
+		return validateHostStoredTranscript(
+			broker,
+			cwd,
+			suppliedPath,
+			expectedSessionId,
+			label,
+			expectedIdentity,
+			hostStorage,
+		);
 	const inventory = await managedCandidates(broker, cwd, label);
 	if ("ok" in inventory) return inventory;
 	const canonicalPath = suppliedPath ? path.resolve(suppliedPath) : undefined;
@@ -1786,6 +1995,35 @@ async function validateLiveResumeScope(
 		return fail("endpoint_stale", "Live session does not match the requested resume scope.");
 	const sessionPath = text(input.sessionPath);
 	if (!sessionPath) return fail("invalid_input", "sessionPath is required to resume a saved session.");
+	const hostStorage = loadHostSessionStorage(undefined, { failOnRejected: true });
+	if (hostStorage) {
+		const validated = await validateHostStoredTranscript(
+			broker,
+			cwd,
+			sessionPath,
+			requestedSessionId,
+			"Saved",
+			undefined,
+			hostStorage,
+		);
+		if ("ok" in validated) return validated;
+		const sessionIdentity = {
+			dev: BigInt(validated.identity.dev),
+			ino: BigInt(validated.identity.ino),
+			size: validated.identity.size,
+			mtimeMs: validated.identity.mtimeMs,
+			mtimeNs: BigInt(validated.identity.mtimeNs),
+			sha256: validated.identity.sha256,
+		};
+		if (input.sessionIdentity !== undefined && !sameSavedTranscriptIdentity(sessionIdentity, input.sessionIdentity))
+			return fail("invalid_input", "Saved session transcript identity does not match the requested snapshot.");
+		return {
+			cwd,
+			stateRoot: root,
+			sessionPath: validated.path,
+			sessionIdentity,
+		};
+	}
 	const inventory = await managedCandidates(broker, cwd, "Saved");
 	if ("ok" in inventory)
 		return fail("endpoint_stale", "Requested saved session could not be verified for the requested workspace.");
@@ -1877,6 +2115,27 @@ class EphemeralHostUnsupportedError extends Error {
 	readonly code = "ephemeral_unsupported";
 }
 
+class HostStorageOverrideUnsupportedError extends Error {
+	readonly code = "invalid_input";
+}
+
+const HOST_STORAGE_HOST_OVERRIDE_REFUSAL =
+	"A session-host command override is unsupported while a host session storage module is configured; the built-in session host is required to prove the configured store.";
+
+/**
+ * A permanent session-host override cannot attest that it consumes the broker's store probe,
+ * so configuring both leaves transcript storage outside the configured store's guarantees.
+ */
+function hostStorageCommandOverrideRefusal(hasOverride: boolean): string | undefined {
+	if (!hasOverride) return undefined;
+	try {
+		if (brokerHostSessionStorageModule() === undefined) return undefined;
+	} catch (error) {
+		return error instanceof Error ? error.message : String(error);
+	}
+	return HOST_STORAGE_HOST_OVERRIDE_REFUSAL;
+}
+
 function command(broker: Broker, ephemeral = false): LifecycleCommand {
 	const configured = sdkSessionCommandOverride();
 	const override = lifecycleCommandResolversForTest.get(broker);
@@ -1886,7 +2145,11 @@ function command(broker: Broker, ephemeral = false): LifecycleCommand {
 		throw new EphemeralHostUnsupportedError(
 			"Temporary sessions require the built-in session host; launch overrides are unsupported.",
 		);
-	if (configured) return configured;
+	if (configured) {
+		const refusal = hostStorageCommandOverrideRefusal(true);
+		if (refusal !== undefined) throw new HostStorageOverrideUnsupportedError(refusal);
+		return configured;
+	}
 	return override?.() ?? resolveSdkInternalSpawnCommand("session-host-internal");
 }
 
@@ -1941,6 +2204,84 @@ export type SpawnChildHostLaunch = {
 	terminationStartDeadlineAt: number;
 };
 
+/**
+ * The host-session storage module this broker verified and must hand to the session hosts it
+ * launches. A configured but rejected or ambiguous module fails the launch instead of letting
+ * the host fall back to plaintext file storage; an unset module preserves ordinary file storage.
+ */
+export function brokerHostSessionStorageModule(): string | undefined {
+	const resolution = resolveConfiguredHostSessionStorageModule();
+	if (resolution.kind === "unset") return undefined;
+	if (resolution.kind === "trusted") return resolution.specifier;
+	if (resolution.kind === "untrusted") {
+		throw new Error(
+			"Host session storage module provenance is not trusted; refusing to launch a session host without it.",
+		);
+	}
+	if (resolution.kind === "rejected") {
+		throw new Error(
+			"Host session storage module configuration was rejected during project dotenv sanitization; refusing to launch a session host without it.",
+		);
+	}
+	throw new Error(
+		"Host session storage module provenance is incomplete; refusing to launch a session host without it.",
+	);
+}
+
+/**
+ * Refuses a session operation when an indexed session holds a host-store binding that the
+ * currently configured provider or effective store cannot match. Keeps a managed filesystem
+ * duplicate from substituting for a host-store-bound transcript.
+ */
+async function retainedHostStorageBindingRefusal(
+	broker: Broker,
+	sessionId: string,
+	action: "resume" | "fork",
+): Promise<BrokerResponse | undefined> {
+	let configuredHostStorageModule: string | undefined;
+	try {
+		configuredHostStorageModule = brokerHostSessionStorageModule();
+	} catch (error) {
+		return fail("invalid_input", error instanceof Error ? error.message : String(error));
+	}
+	const configuredHostStorageIdentity =
+		configuredHostStorageModule === undefined
+			? undefined
+			: await resolveCurrentHostSessionStorageIdentity(broker.settings.agentDir);
+	const retained = broker.index.listSessions().sessions.filter(session => session.sessionId === sessionId);
+	if (
+		retained.some(
+			session =>
+				!hostSessionStorageBindingsMatch(
+					{ module: session.hostStorageModule, identity: session.hostStorageIdentity },
+					{ module: configuredHostStorageModule, identity: configuredHostStorageIdentity },
+				),
+		)
+	)
+		return fail(
+			"unavailable",
+			`Saved session is bound to a host session storage provider that does not match the configured provider or effective store; restore the bound provider to ${action}.`,
+		);
+	return undefined;
+}
+
+/**
+ * Fork refusal follows the broker's resolved or rejected trusted provider state. A project
+ * dotenv declaration alone is sanitized away by the child host and leaves the provider unset,
+ * so it must not veto an otherwise ordinary file-backed fork. Configured but untrusted,
+ * rejected or unprovable provider state still fails closed here.
+ */
+function hostStorageForkRefusal(): BrokerResponse | undefined {
+	let configuredHostStorageModule: string | undefined;
+	try {
+		configuredHostStorageModule = brokerHostSessionStorageModule();
+	} catch (error) {
+		return fail("invalid_input", error instanceof Error ? error.message : String(error));
+	}
+	if (configuredHostStorageModule === undefined) return undefined;
+	return fail("invalid_input", "A host-supplied session store supports create and resume, not fork.");
+}
+
 const hostedChildEnvironment = new Set([
 	"PATH",
 	"PATHEXT",
@@ -1985,7 +2326,9 @@ export function prepareSpawnChildHostLaunch(
 		childId?: string;
 		receivedAt?: number;
 		ephemeral?: boolean;
+		hostStorageProbeToken?: string;
 		spawnProvenance?: SpawnRelationV1;
+		parentSurface?: "acp";
 	},
 ): SpawnChildHostLaunch {
 	const cwd = path.resolve(input.cwd);
@@ -1993,6 +2336,7 @@ export function prepareSpawnChildHostLaunch(
 	const stateRoot = defaultStateRoot(cwd);
 	const effectMarker = randomUUID();
 	const deadlines = deriveLifecycleDeadlines(input.receivedAt ?? Date.now(), DEFAULT_READINESS_TIMEOUT_MS);
+	const hostSessionStorageModule = input.ephemeral === true ? undefined : brokerHostSessionStorageModule();
 	const request: SessionLifecycleLaunchRequest = {
 		operation: "session.create",
 		...(input.inheritedContext ? { inheritedContext: { ...input.inheritedContext, childId } } : {}),
@@ -2004,7 +2348,10 @@ export function prepareSpawnChildHostLaunch(
 		...(input.ephemeral === true ? { ephemeral: true } : {}),
 		...(input.modelId === undefined ? {} : { modelId: input.modelId }),
 		...(input.modelPreset === undefined ? {} : { modelPreset: input.modelPreset }),
+		...(hostSessionStorageModule ? { hostSessionStorageModule } : {}),
+		...(input.hostStorageProbeToken ? { hostStorageProbeToken: input.hostStorageProbeToken } : {}),
 		...(input.spawnProvenance === undefined ? {} : { spawnProvenance: input.spawnProvenance }),
+		...(input.parentSurface === undefined ? {} : { parentSurface: input.parentSurface }),
 	};
 	const cmd = command(broker, input.ephemeral === true);
 	const inherited = sessionHostInheritedEnv(broker, cmd);
@@ -2023,7 +2370,8 @@ export function prepareSpawnChildHostLaunch(
 		argv: [cmd.file, ...cmd.args],
 		inheritedEnv,
 		env: {
-			// Forward only restrictions from the filtered broker environment, never ambient opt-ins.
+			// Apply the parent's plugin restriction before child discovery, without changing
+			// a shared broker's environment or relaxing its own restrictions.
 			...(input.inheritedContext
 				? {
 						GJC_NOTIFY: "off",
@@ -2031,6 +2379,9 @@ export function prepareSpawnChildHostLaunch(
 						...(hasRestriction(inherited, "GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN")
 							? { GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN: "1" }
 							: {}),
+						// Broker recovery strips GJC_SESSION_*; do not turn a parent's policy into
+						// an operator default for every other session the replacement broker starts.
+						...(input.inheritedContext.disableProjectPlugins ? { GJC_SESSION_DISABLE_PROJECT_PLUGINS: "1" } : {}),
 						...(hasRestriction(inherited, "GJC_DISABLE_PROJECT_PLUGINS")
 							? { GJC_DISABLE_PROJECT_PLUGINS: "1" }
 							: {}),
@@ -2047,6 +2398,65 @@ export function prepareSpawnChildHostLaunch(
 		semanticReadyDeadlineAt: deadlines.semanticReadyDeadlineAt,
 		terminationStartDeadlineAt: deadlines.terminationStartDeadlineAt,
 	};
+}
+
+/**
+ * Prepares a broker-owned host launch and, when a trusted host store is configured,
+ * writes the provider probe the host must read before it can write a transcript.
+ */
+export async function prepareSpawnChildHostLaunchWithHostStorageProbe(
+	broker: Broker,
+	input: {
+		cwd: string;
+		inheritedContext?: Omit<InheritedLaunchBinding, "childId">;
+		modelId?: string;
+		modelPreset?: string;
+		childId?: string;
+		receivedAt?: number;
+		ephemeral?: boolean;
+		spawnProvenance?: SpawnRelationV1;
+	},
+): Promise<{ launch: SpawnChildHostLaunch; hostStorageProbeCleanup?: () => void }> {
+	const childId = input.childId ?? randomUUID();
+	let hostStorageProbeToken: string | undefined;
+	let hostStorageProbeCleanup: (() => void) | undefined;
+	if (input.ephemeral !== true) {
+		const refusal = hostStorageCommandOverrideRefusal(sdkSessionCommandOverride() !== undefined);
+		if (refusal !== undefined) throw new HostStorageOverrideUnsupportedError(refusal);
+	}
+	if (input.ephemeral !== true && brokerHostSessionStorageModule() !== undefined) {
+		const token = randomUUID();
+		hostStorageProbeToken = token;
+		const loading = loadHostSessionStorage(undefined, { failOnRejected: true });
+		if (loading) {
+			try {
+				const storage = await loading;
+				ensureHostSessionStorageIdentity(storage, broker.settings.agentDir);
+				const probePath = hostStorageProbePath(broker.settings.agentDir, childId, token);
+				storage.writeTextSync(probePath, token);
+				hostStorageProbeCleanup = () => {
+					try {
+						storage.unlinkSync(probePath);
+					} catch {
+						// Best-effort cleanup; the probe is outside transcript paths.
+					}
+				};
+			} catch {
+				// Keep the unproven token; a real host fails closed during provider verification.
+			}
+		}
+	}
+	try {
+		const launch = prepareSpawnChildHostLaunch(broker, {
+			...input,
+			childId,
+			...(hostStorageProbeToken ? { hostStorageProbeToken } : {}),
+		});
+		return { launch, ...(hostStorageProbeCleanup ? { hostStorageProbeCleanup } : {}) };
+	} catch (error) {
+		hostStorageProbeCleanup?.();
+		throw error;
+	}
 }
 
 const lifecycleMarkerPath = (root: string, id: string) => path.join(root, "sdk", `${id}.lifecycle.json`);
@@ -2109,15 +2519,22 @@ type StableProcessExitObserver = {
  * an unreaped zombie as present, which otherwise makes a timely SIGTERM exit
  * look unverifiable and incorrectly escalates the close to terminal uncertainty.
  */
-function stableProcessExitObserver(record: CloseRecord): StableProcessExitObserver | undefined {
-	if (!record.processIncarnation) return undefined;
+function stableProcessExitObserverForIncarnation(
+	pid: number,
+	incarnation: string | undefined,
+): StableProcessExitObserver | undefined {
+	if (!incarnation) return undefined;
 	try {
-		const reference = nativeLifecycle().Process.fromPid(record.pid);
-		if (!reference || reference.incarnation !== record.processIncarnation) return undefined;
+		const reference = nativeLifecycle().Process.fromPid(pid);
+		if (!reference || reference.incarnation !== incarnation) return undefined;
 		return { hasExited: () => reference.status() === "exited" };
 	} catch {
 		return undefined;
 	}
+}
+
+function stableProcessExitObserver(record: CloseRecord): StableProcessExitObserver | undefined {
+	return stableProcessExitObserverForIncarnation(record.pid, record.processIncarnation);
 }
 
 function observedProcessExited(
@@ -5101,9 +5518,14 @@ export async function readSessionLifecycleFailureForTest(
 type SignalTarget = {
 	locator: { stateRoot: string };
 	pid: number;
+	endpointGeneration?: number;
 	lifecycleRequestId?: string;
 	processIncarnation?: string;
+	hostIncarnation?: string;
+	terminal?: boolean;
 };
+
+type DurableSignalProof = { pid: number; incarnation: string };
 
 /**
  * The spawn-time marker is the strongest evidence — the broker itself wrote it for
@@ -5113,19 +5535,71 @@ type SignalTarget = {
  * source it started with. The registration its host published into the broker-owned
  * index carries the same pid-to-incarnation binding, outlives the workspace, and is
  * therefore consulted when the marker is absent. A marker naming a different process
- * is contradiction rather than absence and still refuses the signal, and either
- * source is only accepted while the pid's current OS incarnation still matches it.
+ * is contradiction rather than absence and still refuses the signal. A marker is only
+ * accepted while its pid and incarnation name the current OS process; when the row
+ * carries a lifecycle request or a pinned effective incarnation, the marker must
+ * match that authority too. Legacy unretired rows without either require a live
+ * matching broker registration, and marker-less rows require an explicit process
+ * incarnation on the row (owner-routed rows omit it on purpose).
  */
-async function hasDurableProcessIdentity(target: SignalTarget, id: string, expected?: EffectMarker): Promise<boolean> {
+async function hasDurableProcessIdentity(
+	broker: BrokerIndex,
+	target: SignalTarget,
+	id: string,
+	expected?: EffectMarker,
+): Promise<DurableSignalProof | undefined> {
+	if (expected && target.pid !== expected.pid) return undefined;
+	const targetIncarnation = effectiveCloseIncarnation(target);
+	if (expected) {
+		if (target.lifecycleRequestId !== undefined && target.lifecycleRequestId !== expected.effectMarker)
+			return undefined;
+		if (targetIncarnation !== undefined && targetIncarnation !== expected.incarnation) return undefined;
+	}
+	// Read the marker before any awaited work that can race a PID reuse. The OS
+	// incarnation is sampled last, after every filesystem and index check.
 	const marker = await readEffectMarker(lifecycleMarkerPath(target.locator.stateRoot, id));
-	if (marker)
-		return (
-			marker.pid === target.pid &&
-			(!expected || sameEffectMarker(marker, expected)) &&
-			marker.incarnation === processIncarnation(target.pid)
-		);
-	if (expected && (expected.pid !== target.pid || target.lifecycleRequestId !== expected.effectMarker)) return false;
-	return target.processIncarnation !== undefined && target.processIncarnation === processIncarnation(target.pid);
+	let legacyLiveRegistration = false;
+	if (marker) {
+		if (marker.pid !== target.pid) return undefined;
+		if (expected) {
+			if (!sameEffectMarker(marker, expected)) return undefined;
+		} else if (targetIncarnation !== undefined) {
+			if (marker.incarnation !== targetIncarnation) return undefined;
+		} else {
+			if (target.terminal === true || typeof target.endpointGeneration !== "number") return undefined;
+			legacyLiveRegistration = broker.index
+				.listSessionIdentities(undefined, new Set([id]))
+				.some(
+					candidate =>
+						candidate.sessionId === id &&
+						candidate.pid === target.pid &&
+						candidate.endpointGeneration === target.endpointGeneration &&
+						candidate.terminal === false &&
+						candidate.terminalUncertain !== true,
+				);
+			if (!legacyLiveRegistration) return undefined;
+		}
+	} else if (expected) {
+		if (target.lifecycleRequestId !== expected.effectMarker) return undefined;
+		if (targetIncarnation === undefined || targetIncarnation !== expected.incarnation) return undefined;
+	} else if (target.processIncarnation === undefined) {
+		// Without a lifecycle request or marker, dev's contract requires an explicit
+		// process incarnation on the row. Owner-routed rows omit it on purpose so
+		// hostIncarnation alone can never authorize signalling a shared owner.
+		return undefined;
+	}
+	const currentIncarnation = processIncarnation(target.pid);
+	if (currentIncarnation === undefined) return undefined;
+	if (marker) {
+		if (marker.incarnation !== currentIncarnation) return undefined;
+		return { pid: target.pid, incarnation: currentIncarnation };
+	}
+	if (expected) {
+		if (targetIncarnation !== currentIncarnation) return undefined;
+		return { pid: target.pid, incarnation: currentIncarnation };
+	}
+	if (target.processIncarnation !== currentIncarnation) return undefined;
+	return { pid: target.pid, incarnation: currentIncarnation };
 }
 
 async function hasOwnedReadinessEvidence(
@@ -5435,7 +5909,7 @@ async function removeOwnedLifecycleArtifacts(
 		} catch {
 			return false;
 		}
-		if (parsed.pid !== expected.pid || observeProcess(expected.pid, expected.incarnation) !== "exited") return false;
+		if (parsed.pid !== expected.pid) return false;
 		if (createHash("sha256").update(endpoint.bytes).digest("hex") !== endpoint.digest) return false;
 		// Bind the deletion to the expected process incarnation and endpoint
 		// identity, rechecking immediately before unlink: a successor launch for
@@ -5447,6 +5921,7 @@ async function removeOwnedLifecycleArtifacts(
 		const preUnlinkMarker = await readEffectMarker(lifecycleMarkerPath(root, id));
 		if (!lifecycleProofWithinDeadline(proofBudget)) return false;
 		if (!preUnlinkMarker || !sameEffectMarker(preUnlinkMarker, expected)) return false;
+		if (observeProcess(expected.pid, expected.incarnation) !== "exited") return false;
 		const endpointRemoval = exactUnlinkLifecycleFile(
 			endpointSource,
 			endpoint.identity,
@@ -5744,7 +6219,10 @@ async function terminateSpawnedChild(
 		observation = observe();
 	}
 	if (observation === "alive") {
-		if (!(await signalVerifiedSession({ locator: { stateRoot: root }, pid }, id, "SIGTERM", expected))) {
+		if (
+			(await signalVerifiedSession(broker, { locator: { stateRoot: root }, pid }, id, "SIGTERM", expected)) ===
+			"refused"
+		) {
 			observation = observe();
 			await recheckOwnedExitObservation();
 			if (observation !== "exited") {
@@ -5758,7 +6236,10 @@ async function terminateSpawnedChild(
 		}
 	}
 	if (observation === "alive") {
-		if (!(await signalVerifiedSession({ locator: { stateRoot: root }, pid }, id, "SIGKILL", expected))) {
+		if (
+			(await signalVerifiedSession(broker, { locator: { stateRoot: root }, pid }, id, "SIGKILL", expected)) ===
+			"refused"
+		) {
 			observation = observe();
 			await recheckOwnedExitObservation();
 			if (observation !== "exited") {
@@ -5931,26 +6412,58 @@ async function terminateSpawnedChild(
 	return endpointGone && lifecycleProofWithinDeadline(proofBudget) ? true : failClosed();
 }
 
+type VerifiedSignalDelivery = "sent" | "already_exited" | "refused";
+
 async function signalVerifiedSession(
+	broker: BrokerIndex,
 	record: SignalTarget,
 	id: string,
 	signal: NodeJS.Signals,
 	expected?: EffectMarker,
-): Promise<boolean> {
+): Promise<VerifiedSignalDelivery> {
+	const absentOutcome = (): VerifiedSignalDelivery =>
+		observeProcessIncarnation(record.pid).status === "absent" ? "already_exited" : "refused";
 	// An exited process may remain a zombie until its parent reaps it. Its
 	// incarnation is intentionally unavailable at that point, but native
 	// observation positively classifies the pid as absent. Treat that as a
 	// successful no-op so close can continue with endpoint/index cleanup rather
 	// than escalating to an unverifiable signal and reporting terminal uncertainty.
-	if (!(await hasDurableProcessIdentity(record, id, expected)))
-		return observeProcessIncarnation(record.pid).status === "absent";
+	if (!(await hasDurableProcessIdentity(broker, record, id, expected))) return absentOutcome();
 	try {
-		if (!(await hasDurableProcessIdentity(record, id, expected)))
-			return observeProcessIncarnation(record.pid).status === "absent";
-		process.kill(record.pid, signal);
-		return true;
+		const proof = await hasDurableProcessIdentity(broker, record, id, expected);
+		if (!proof) return absentOutcome();
+		if (processIncarnation(record.pid) !== proof.incarnation) return absentOutcome();
+		const signalNumber = os.constants.signals[signal];
+		if (signalNumber === undefined) return "refused";
+		const hostPlatform = lifecycleHostPlatform();
+		if (hostPlatform === "linux" || hostPlatform === "win32") {
+			// Bind delivery to the verified OS incarnation where the platform supports
+			// it (pidfd on Linux, process handle on Windows) so a later pid reuse cannot
+			// redirect the signal to another process.
+			const reference = nativeLifecycle().Process.fromPid(record.pid);
+			if (!reference) return absentOutcome();
+			if (reference.incarnation !== proof.incarnation) return "refused";
+			if (reference.signalRoot(signalNumber)) return "sent";
+			return absentOutcome();
+		}
+		if (hostPlatform === "darwin") {
+			// Darwin has no pidfd or owned process handle, so delivery is a numeric
+			// kill(2). Recheck the incarnation immediately before the kill and send
+			// nothing unless it still matches the durable proof. The recheck and kill
+			// are not atomic: a PID that exits and is reused between them can still be
+			// signalled. That residual check-to-kill window remains open. Failing closed
+			// when retiring a broker only spares the broker; here it would leave an owned
+			// session host running and block its deletion, so this caller makes the same
+			// exception as signalOwnedProcessAlone in exec/bash-shell-release.ts.
+			if (processIncarnationForBroker(broker, record.pid) !== proof.incarnation) return absentOutcome();
+			process.kill(record.pid, signal);
+			return "sent";
+		}
+		// Other platforms without an identity-bound signal primitive fail closed;
+		// close callers record terminal uncertainty after the bounded wait.
+		return "refused";
 	} catch {
-		return observeProcessIncarnation(record.pid).status === "absent";
+		return absentOutcome();
 	}
 }
 
@@ -5970,6 +6483,7 @@ async function removeExactDeadSessionEndpoint(
 	attempt = 0,
 	authorizedSource?: string,
 	durablePlaceholders?: Set<string>,
+	processExitObserver?: StableProcessExitObserver,
 ): Promise<boolean> {
 	if (record.endpointMtimeMs === undefined) return await endpointRemoved(record.locator.stateRoot, id);
 	await broker.index.refresh();
@@ -6068,6 +6582,7 @@ async function removeExactDeadSessionEndpoint(
 			return false;
 		await handle.close();
 		handle = undefined;
+		if (!observedProcessExited(record.pid, record.processIncarnation, processExitObserver)) return false;
 		const removed = exactUnlinkLifecycleFile(
 			endpointSource,
 			{
@@ -6105,6 +6620,7 @@ async function removeExactDeadSessionEndpoint(
 				attempt + 1,
 				removed.detachedPath,
 				durablePlaceholders,
+				processExitObserver,
 			);
 		return false;
 	} catch {
@@ -6177,11 +6693,12 @@ async function waitForClose(
 	record: CloseRecord,
 	timeoutMs: number,
 	processExitObserver?: StableProcessExitObserver,
-	mode: "observe_only" | "retire_dead" = "retire_dead",
+	mode: "observe_only" | "retire_dead" | "recover_uncertain" = "retire_dead",
 ): Promise<boolean> {
 	const timing = lifecycleTiming(broker);
 	const deadline = timing.now() + timeoutMs;
 	const durablePlaceholders = new Set<string>();
+	const exitIncarnation = mode === "recover_uncertain" ? effectiveCloseIncarnation(record) : record.processIncarnation;
 	while (timing.now() < deadline) {
 		await broker.index.refresh();
 		const registration = broker.index.findHostRegistration(
@@ -6191,11 +6708,11 @@ async function waitForClose(
 			record.lifecycleRequestId,
 		);
 		if (
+			mode !== "recover_uncertain" &&
 			registration &&
 			broker.index.hostUnregisteredAfter(registration) &&
 			(await endpointRemoved(record.locator.stateRoot, id)) &&
-			(ownerClosesInPlace(record) ||
-				observedProcessExited(record.pid, record.processIncarnation, processExitObserver)) &&
+			(ownerClosesInPlace(record) || observedProcessExited(record.pid, exitIncarnation, processExitObserver)) &&
 			(!record.lifecycleRequestId ||
 				!(await hasOwnedEndpointPayload(
 					record.locator.stateRoot,
@@ -6212,16 +6729,16 @@ async function waitForClose(
 		// on, so retire it here too instead of escalating signals at a pid that no
 		// longer exists and then reporting the teardown as unfinished.
 		if (
-			mode === "retire_dead" &&
+			(mode === "retire_dead" || mode === "recover_uncertain") &&
 			registration &&
-			observedProcessExited(record.pid, record.processIncarnation, processExitObserver)
+			observedProcessExited(record.pid, exitIncarnation, processExitObserver)
 		) {
 			const expected =
-				typeof record.lifecycleRequestId === "string" && typeof record.processIncarnation === "string"
+				typeof record.lifecycleRequestId === "string" && typeof exitIncarnation === "string"
 					? {
 							pid: record.pid,
 							effectMarker: record.lifecycleRequestId,
-							incarnation: record.processIncarnation,
+							incarnation: exitIncarnation,
 						}
 					: undefined;
 			let retainedUnknown = false;
@@ -6236,14 +6753,44 @@ async function waitForClose(
 					file => durablePlaceholders.add(path.resolve(file)),
 				);
 			if (retainedUnknown) return false;
-			if (!(await removeExactDeadSessionEndpoint(broker, id, record, 0, undefined, durablePlaceholders)))
+			if (
+				!(await removeExactDeadSessionEndpoint(
+					broker,
+					id,
+					record,
+					0,
+					undefined,
+					durablePlaceholders,
+					processExitObserver,
+				))
+			)
 				return false;
 			if (
 				expected &&
 				(await hasOwnedEndpointPayload(record.locator.stateRoot, id, expected.effectMarker, durablePlaceholders))
 			)
 				return false;
-			if (!(await broker.index.unregisterIfCurrent(registration))) return false;
+			if (!(await endpointRemoved(record.locator.stateRoot, id))) return false;
+			let released: boolean;
+			if (mode === "recover_uncertain") {
+				if (record.indexSeq === undefined) return false;
+				const recoveredCloseIdentity = {
+					sessionId: id,
+					locator: record.locator,
+					endpointGeneration: record.endpointGeneration,
+					pid: record.pid,
+					indexSeq: record.indexSeq,
+					...(record.endpointMtimeMs === undefined ? {} : { endpointMtimeMs: record.endpointMtimeMs }),
+					...(record.endpointFileId === undefined ? {} : { endpointFileId: record.endpointFileId }),
+					...(record.lifecycleRequestId === undefined ? {} : { lifecycleRequestId: record.lifecycleRequestId }),
+					...(record.processIncarnation === undefined ? {} : { processIncarnation: record.processIncarnation }),
+					...(record.hostIncarnation === undefined ? {} : { hostIncarnation: record.hostIncarnation }),
+				};
+				released =
+					(await broker.index.closeTerminalUncertainIfCurrent(recoveredCloseIdentity)) ||
+					(await broker.index.isTerminalUncertainRecoveredMatch(recoveredCloseIdentity));
+			} else released = await broker.index.unregisterIfCurrent(registration);
+			if (!released) return false;
 			return await endpointRemoved(record.locator.stateRoot, id);
 		}
 		await timing.sleep(POLL_MS);
@@ -6685,6 +7232,18 @@ async function launchInput(
 			"invalid_input",
 			"env must map valid non-GJC_ variable names to strings, and unsetEnv must list distinct valid names not also set in env.",
 		);
+	// A host storage module's factory reads its configuration from the process environment, so
+	// a per-session overlay can make the host write to a different backend than the broker's own
+	// instance of the same module. Refuse those overrides instead of persisting a binding whose
+	// stores disagree.
+	if (
+		(sessionEnv.env !== undefined || sessionEnv.unsetEnv !== undefined) &&
+		resolveConfiguredHostSessionStorageModule().kind === "trusted"
+	)
+		return fail(
+			"invalid_input",
+			"Per-session env and unsetEnv are unavailable while a host session storage module is configured; the broker and session host must instantiate the store from the same environment.",
+		);
 
 	/**
 	 * Prepared readiness is an explicit creation-only intent. Only the two exact
@@ -6696,6 +7255,9 @@ async function launchInput(
 	const readiness = input.readiness as SessionLifecycleReadiness | undefined;
 	if (readiness === "deferred" && operation !== "session.create")
 		return fail("invalid_input", "readiness deferred is only supported for session.create.");
+	if (input.parentSurface !== undefined && input.parentSurface !== "acp")
+		return fail("invalid_input", "parentSurface must be acp when present.");
+	const parentSurface = input.parentSurface as "acp" | undefined;
 
 	// Coordinator-correlation env scoped to this designated launch only (#2549).
 	// The coordinator passes these so the broker-spawned runtime writes terminal
@@ -6739,6 +7301,7 @@ async function launchInput(
 			worktree,
 			worktreePlan,
 			...(readiness ? { readiness } : {}),
+			...(parentSurface ? { parentSurface } : {}),
 			...(coordinatorStateDir ? { coordinatorStateDir } : {}),
 			...(coordinatorSessionId ? { coordinatorSessionId } : {}),
 			...(coordinatorSessionBranch ? { coordinatorSessionBranch } : {}),
@@ -6752,9 +7315,13 @@ async function launchInput(
 		if ("ok" in saved) return saved;
 		// Read-only, bounded header peek: refuses a confined target before a host is spawned
 		// with its cwd in the confined root, so the root's project settings and `.env` are
-		// never read by an unsandboxed process for it.
-		if (await SessionManager.isConfinedTranscriptHeader(saved.path))
-			return fail("confined_host_refused", CONFINE_LIFECYCLE_HOST_ERROR);
+		// never read by an unsandboxed process for it. With a host-supplied store, that store
+		// is the authority: a stale filesystem file at the same path must not veto resume.
+		const hostStorageLoading = loadHostSessionStorage(undefined, { failOnRejected: true });
+		const transcriptStorage = hostStorageLoading ? await hostStorageLoading : undefined;
+		// A header read failure fails closed before a host can be spawned for a confined root.
+		const confined = await SessionManager.isConfinedTranscriptHeader(saved.path, transcriptStorage).catch(() => true);
+		if (confined) return fail("confined_host_refused", CONFINE_LIFECYCLE_HOST_ERROR);
 		return {
 			id: requested,
 			cwd,
@@ -6767,6 +7334,7 @@ async function launchInput(
 			...sessionEnv,
 			worktree,
 			worktreePlan,
+			...(parentSurface ? { parentSurface } : {}),
 			...(coordinatorStateDir ? { coordinatorStateDir } : {}),
 			...(coordinatorSessionId ? { coordinatorSessionId } : {}),
 			...(coordinatorSessionBranch ? { coordinatorSessionBranch } : {}),
@@ -6788,10 +7356,14 @@ async function launchInput(
 		input.sourceSessionIdentity,
 	);
 	if ("ok" in source) return source;
+	const retainedSourceRefusal = await retainedHostStorageBindingRefusal(broker, source.id, "fork");
+	if (retainedSourceRefusal) return retainedSourceRefusal;
 	// Same read-only, bounded peek as the resume path above: refuses a confined fork source
 	// before a host is spawned with its cwd in the confined root.
-	if (await SessionManager.isConfinedTranscriptHeader(source.path))
-		return fail("confined_host_refused", CONFINE_LIFECYCLE_HOST_ERROR);
+	const sourceConfined = await SessionManager.isConfinedTranscriptHeader(source.path).catch(() => true);
+	if (sourceConfined) return fail("confined_host_refused", CONFINE_LIFECYCLE_HOST_ERROR);
+	const hostStorageRefusal = hostStorageForkRefusal();
+	if (hostStorageRefusal) return hostStorageRefusal;
 	return {
 		id: randomUUID(),
 		cwd,
@@ -6807,6 +7379,7 @@ async function launchInput(
 		...sessionEnv,
 		worktree,
 		worktreePlan,
+		...(parentSurface ? { parentSurface } : {}),
 		...(coordinatorStateDir ? { coordinatorStateDir } : {}),
 		...(coordinatorSessionId ? { coordinatorSessionId } : {}),
 		...(coordinatorSessionBranch ? { coordinatorSessionBranch } : {}),
@@ -6821,6 +7394,12 @@ type ValidatedDelete = {
 	transcriptParentIdentity: { dev: string; ino: string };
 	taskArtifactOwnerCaptureError?: string;
 	inspectProtocol?: ManagedGcProtocolScopeInspector;
+};
+type ValidatedHostDelete = {
+	storage: SessionStorage;
+	target: VerifiedSessionDeleteTarget;
+	metadataRoot: string;
+	hostStorageIdentity: string;
 };
 function cleanupIdentity(
 	identity: BrokerCleanupEvidence["transcriptIdentity"],
@@ -7060,6 +7639,658 @@ export function canonicalDeleteLocatorPath(pathname: string): string {
 			current = parent;
 		}
 	}
+}
+
+function hostStoreProviderIdentity(): string | undefined {
+	const resolution = resolveConfiguredHostSessionStorageModule();
+	return resolution.kind === "trusted" ? resolution.specifier : undefined;
+}
+
+function hostStoreDeleteReceipt(input: {
+	target: VerifiedSessionDeleteTarget;
+	transcriptIdentity?: SessionStorageFileIdentity;
+	metadataRoot: string;
+	hostStorageIdentity: string;
+	phase: "artifacts" | "transcript";
+	artifactsRemoved?: boolean;
+	artifactsAbsentAtAuthorization?: true;
+	artifactsIdentity?: SessionStorageFileIdentity;
+	artifactTree?: NativeDirectoryTreeSnapshot;
+	detachedArtifactsPath?: string;
+	retainedArtifactsSuccessorPath?: string;
+	retainedArtifactsPlaceholderPath?: string;
+	retainedArtifactsUnknownPath?: string;
+	detachedTranscriptPath?: string;
+	retainedTranscriptSuccessorPath?: string;
+	retainedTranscriptPlaceholderPath?: string;
+	retainedTranscriptUnknownPath?: string;
+}): CleanupEvidence {
+	const { target } = input;
+	const provider = hostStoreProviderIdentity();
+	const transcriptIdentity = input.transcriptIdentity ?? target.transcriptIdentity;
+	const retainedArtifactsSide = [
+		input.retainedArtifactsSuccessorPath,
+		input.retainedArtifactsPlaceholderPath,
+		input.retainedArtifactsUnknownPath,
+	].some(candidate => candidate !== undefined);
+	return {
+		cleanupReceiptVersion: 1,
+		hostStorage: true,
+		...(provider !== undefined ? { hostStorageModule: provider } : {}),
+		hostStorageIdentity: input.hostStorageIdentity,
+		phase: input.phase,
+		sessionId: target.sessionId,
+		sessionsRoot: target.sessionsRoot,
+		transcriptPath: target.transcriptPath,
+		cwd: target.cwd,
+		metadataRoot: input.metadataRoot,
+		transcriptIdentity: serializeCleanupIdentity(transcriptIdentity),
+		...(input.artifactsRemoved === true ? { artifactsRemoved: true } : {}),
+		...(input.artifactsAbsentAtAuthorization === true && input.artifactsRemoved !== true
+			? { artifactsAbsentAtAuthorization: true as const }
+			: {}),
+		...(input.artifactsIdentity ? { artifactsIdentity: serializeCleanupIdentity(input.artifactsIdentity) } : {}),
+		...(input.artifactTree && input.artifactsIdentity && target.plannedArtifactsPath
+			? {
+					artifactTree: {
+						identity: serializeCleanupIdentity(input.artifactsIdentity),
+						snapshot: input.artifactTree,
+						plannedPath: target.plannedArtifactsPath,
+						...(input.artifactsRemoved === true ? { completed: true as const } : {}),
+					},
+				}
+			: {}),
+		...(input.detachedArtifactsPath ? { detachedArtifactsPath: input.detachedArtifactsPath } : {}),
+		...(input.retainedArtifactsSuccessorPath
+			? { retainedArtifactsSuccessorPath: input.retainedArtifactsSuccessorPath }
+			: {}),
+		...(input.retainedArtifactsPlaceholderPath
+			? { retainedArtifactsPlaceholderPath: input.retainedArtifactsPlaceholderPath }
+			: {}),
+		...(input.retainedArtifactsUnknownPath
+			? { retainedArtifactsUnknownPath: input.retainedArtifactsUnknownPath }
+			: {}),
+		...(input.artifactsRemoved !== true
+			? { retainedArtifactsSideAuthority: retainedArtifactsSide ? "retained" : "none" }
+			: {}),
+		...(input.detachedTranscriptPath ? { detachedTranscriptPath: input.detachedTranscriptPath } : {}),
+		...(input.retainedTranscriptSuccessorPath
+			? { retainedTranscriptSuccessorPath: input.retainedTranscriptSuccessorPath }
+			: {}),
+		...(input.retainedTranscriptPlaceholderPath
+			? { retainedTranscriptPlaceholderPath: input.retainedTranscriptPlaceholderPath }
+			: {}),
+		...(input.retainedTranscriptUnknownPath
+			? { retainedTranscriptUnknownPath: input.retainedTranscriptUnknownPath }
+			: {}),
+		...(target.plannedArtifactsPath ? { plannedArtifactsPath: target.plannedArtifactsPath } : {}),
+		...(target.plannedTranscriptPath ? { plannedTranscriptPath: target.plannedTranscriptPath } : {}),
+	};
+}
+
+function replayHostStoreDeleteTarget(
+	cleanup: CleanupEvidence,
+): { target: VerifiedSessionDeleteTarget; metadataRoot: string } | BrokerResponse {
+	if (
+		cleanup.hostStorage !== true ||
+		cleanup.cleanupReceiptVersion !== 1 ||
+		(cleanup.phase !== "artifacts" && cleanup.phase !== "transcript") ||
+		!cleanup.sessionId ||
+		!isCanonicalSessionId(cleanup.sessionId) ||
+		!cleanup.sessionsRoot ||
+		!cleanup.transcriptPath ||
+		!cleanup.cwd ||
+		!cleanup.metadataRoot
+	)
+		return fail("terminal_uncertain", "Host-store cleanup replay lacks a complete ledger-bound deletion target.");
+	if (!cleanup.hostStorageIdentity || !isValidHostStorageProbeToken(cleanup.hostStorageIdentity))
+		return fail("terminal_uncertain", "Host-store cleanup replay lacks a proven effective-store identity.");
+	const parsed = cleanupIdentity(cleanup.transcriptIdentity);
+	const transcriptIdentity: SessionStorageFileIdentity | undefined =
+		parsed?.nlink !== undefined ? { ...parsed, nlink: parsed.nlink } : undefined;
+	if (!transcriptIdentity)
+		return fail("terminal_uncertain", "Host-store cleanup replay lacks exact transcript identity authority.");
+	const plannedArtifactsPath = cleanup.plannedArtifactsPath;
+	const plannedTranscriptPath = cleanup.plannedTranscriptPath;
+	const validPlannedPath = (candidate: string | undefined): candidate is string =>
+		candidate !== undefined &&
+		path.dirname(candidate) === path.dirname(cleanup.transcriptPath!) &&
+		path.basename(candidate).startsWith(".gjc-delete-");
+	if (!validPlannedPath(plannedArtifactsPath) || !validPlannedPath(plannedTranscriptPath))
+		return fail("terminal_uncertain", "Host-store cleanup replay lacks preauthorized quarantine paths.");
+	if (cleanup.phase === "transcript" && cleanup.artifactsRemoved !== true)
+		return fail("terminal_uncertain", "Host-store transcript cleanup lacks artifact completion proof.");
+	const artifactsIdentity = cleanupIdentity(cleanup.artifactsIdentity, true, false);
+	const artifactTreeIdentity = cleanup.artifactTree
+		? cleanupIdentity(cleanup.artifactTree.identity, true, false)
+		: undefined;
+	if (cleanup.artifactsRemoved === true) {
+		if (cleanup.detachedArtifactsPath)
+			return fail("terminal_uncertain", "Host-store artifacts-removed receipt retains artifact authority.");
+		if (cleanup.artifactsIdentity || cleanup.artifactTree) {
+			if (
+				!artifactsIdentity ||
+				!artifactTreeIdentity ||
+				!cleanup.artifactTree ||
+				cleanup.artifactTree.completed !== true ||
+				artifactsIdentity.dev !== artifactTreeIdentity.dev ||
+				artifactsIdentity.ino !== artifactTreeIdentity.ino
+			)
+				return fail(
+					"terminal_uncertain",
+					"Host-store artifacts-removed receipt has invalid completed artifact-tree authority.",
+				);
+		}
+	}
+	if (cleanup.artifactsRemoved === true && cleanup.artifactsAbsentAtAuthorization !== undefined)
+		return fail("terminal_uncertain", "Host-store artifacts-removed receipt retains absence authority.");
+	if (cleanup.artifactsAbsentAtAuthorization !== undefined && cleanup.artifactsAbsentAtAuthorization !== true)
+		return fail("terminal_uncertain", "Host-store artifact absence receipt is invalid.");
+	if (cleanup.artifactsRemoved !== true && cleanup.artifactsAbsentAtAuthorization === true) {
+		if (artifactsIdentity || cleanup.artifactTree || cleanup.detachedArtifactsPath)
+			return fail("terminal_uncertain", "Host-store artifact absence receipt retains artifact authority.");
+	} else if (cleanup.artifactsRemoved !== true && (!artifactsIdentity || !artifactTreeIdentity)) {
+		return fail(
+			"terminal_uncertain",
+			"Host-store artifact cleanup receipt lacks persisted artifact-tree identity authority.",
+		);
+	}
+	if (cleanup.artifactsRemoved !== true && (artifactsIdentity !== undefined) !== (artifactTreeIdentity !== undefined))
+		return fail("terminal_uncertain", "Host-store artifact cleanup receipt lacks its immutable tree snapshot.");
+	if (
+		artifactsIdentity &&
+		artifactTreeIdentity &&
+		(artifactsIdentity.dev !== artifactTreeIdentity.dev || artifactsIdentity.ino !== artifactTreeIdentity.ino)
+	)
+		return fail("terminal_uncertain", "Host-store artifact cleanup tree does not match its root identity.");
+	return {
+		metadataRoot: cleanup.metadataRoot,
+		target: {
+			sessionsRoot: cleanup.sessionsRoot,
+			transcriptPath: cleanup.transcriptPath,
+			sessionId: cleanup.sessionId,
+			cwd: cleanup.cwd,
+			transcriptIdentity,
+			plannedArtifactsPath,
+			plannedTranscriptPath,
+			...(cleanup.artifactsRemoved === true ? { artifactsRemoved: true } : {}),
+			...(cleanup.artifactsRemoved !== true && cleanup.artifactsAbsentAtAuthorization === true
+				? { artifactsAbsentAtAuthorization: true as const }
+				: {}),
+			...(artifactsIdentity ? { expectedArtifactsIdentity: artifactsIdentity } : {}),
+			...(cleanup.artifactTree ? { expectedArtifactsTree: cleanup.artifactTree.snapshot } : {}),
+			...(cleanup.detachedArtifactsPath ? { detachedArtifactsPath: cleanup.detachedArtifactsPath } : {}),
+			...(cleanup.retainedArtifactsSuccessorPath
+				? { retainedArtifactsSuccessorPath: cleanup.retainedArtifactsSuccessorPath }
+				: {}),
+			...(cleanup.retainedArtifactsPlaceholderPath
+				? { retainedArtifactsPlaceholderPath: cleanup.retainedArtifactsPlaceholderPath }
+				: {}),
+			...(cleanup.retainedArtifactsUnknownPath
+				? { retainedArtifactsUnknownPath: cleanup.retainedArtifactsUnknownPath }
+				: {}),
+			...(cleanup.detachedTranscriptPath ? { detachedTranscriptPath: cleanup.detachedTranscriptPath } : {}),
+			...(cleanup.retainedTranscriptSuccessorPath
+				? { retainedTranscriptSuccessorPath: cleanup.retainedTranscriptSuccessorPath }
+				: {}),
+			...(cleanup.retainedTranscriptPlaceholderPath
+				? { retainedTranscriptPlaceholderPath: cleanup.retainedTranscriptPlaceholderPath }
+				: {}),
+			...(cleanup.retainedTranscriptUnknownPath
+				? { retainedTranscriptUnknownPath: cleanup.retainedTranscriptUnknownPath }
+				: {}),
+		},
+	};
+}
+
+function hostStoreDeleteReceiptFromResult(
+	target: VerifiedSessionDeleteTarget,
+	metadataRoot: string,
+	hostStorageIdentity: string,
+	result: Extract<VerifiedSessionDeleteResult, { kind: "cleanup_pending" }>,
+): CleanupEvidence | BrokerResponse {
+	if (
+		result.taskArtifactOwnerDeletionEvidence !== undefined ||
+		result.taskArtifactOwnerRetirementOutcome !== undefined ||
+		result.taskArtifactOwnerTranscriptDeleted === true ||
+		result.taskArtifactOwnerRetired === true ||
+		result.taskArtifactOwnerRetirementContinuation !== undefined ||
+		result.taskArtifactOwnerPayloadRetired === true ||
+		result.taskArtifactOwnerNamespaceRetained === true
+	)
+		return fail("unavailable", "Host session store deletion returned unsupported task-artifact-owner cleanup state.");
+	const resultTarget = { ...target, transcriptIdentity: result.transcriptIdentity };
+	if (result.phase === "transcript") {
+		return hostStoreDeleteReceipt({
+			target: resultTarget,
+			metadataRoot,
+			hostStorageIdentity,
+			phase: "transcript",
+			artifactsRemoved: true,
+			...(target.expectedArtifactsIdentity ? { artifactsIdentity: target.expectedArtifactsIdentity } : {}),
+			...(target.expectedArtifactsTree ? { artifactTree: target.expectedArtifactsTree } : {}),
+			detachedTranscriptPath: result.detachedTranscriptPath,
+			retainedTranscriptSuccessorPath: result.retainedSuccessorPath,
+			retainedTranscriptPlaceholderPath: result.retainedPlaceholderPath,
+			retainedTranscriptUnknownPath: result.retainedUnknownPath,
+		});
+	}
+	if (result.phase === "artifacts") {
+		return hostStoreDeleteReceipt({
+			target: resultTarget,
+			metadataRoot,
+			hostStorageIdentity,
+			phase: "artifacts",
+			artifactsRemoved: target.artifactsRemoved === true ? true : undefined,
+			artifactsIdentity: result.artifactsIdentity,
+			artifactTree: result.artifactsTree,
+			detachedArtifactsPath: result.detachedArtifactsPath,
+			retainedArtifactsSuccessorPath: result.retainedSuccessorPath,
+			retainedArtifactsPlaceholderPath: result.retainedPlaceholderPath,
+			retainedArtifactsUnknownPath: result.retainedUnknownPath,
+		});
+	}
+	return fail("unavailable", "Host session store deletion returned unsupported task-artifact-owner cleanup state.");
+}
+
+async function validateHostStoreDelete(
+	broker: Broker,
+	input: Input,
+	id: string,
+	record: { locator: SessionLocatorV2 } | undefined,
+	cleanup: CleanupEvidence | undefined,
+	loading: Promise<SessionStorage>,
+): Promise<ValidatedHostDelete | BrokerResponse> {
+	const sessionPath = text(input.sessionPath);
+	const lexicalCwd = lifecycleCwd(input);
+	if (!sessionPath || !lexicalCwd)
+		return fail("invalid_input", "session.delete requires sessionPath and its configured cwd.");
+	const requestedRoot = stateRoot(input, lexicalCwd);
+	if (!requestedRoot || !hasDefaultStateRoot(lexicalCwd, requestedRoot))
+		return fail("invalid_input", "stateRoot must be the default .gjc/state for cwd.");
+	const cwd = canonicalExistingPath(lexicalCwd);
+	const canonicalRequestedRoot = canonicalExistingPath(requestedRoot);
+	if (
+		record &&
+		(canonicalExistingPath(record.locator.cwd) !== cwd ||
+			canonicalExistingPath(record.locator.stateRoot) !== canonicalRequestedRoot)
+	)
+		return fail("invalid_input", "session.delete locator does not match the indexed session.");
+	const candidatePath = canonicalDeleteLocatorPath(sessionPath);
+	let storage: SessionStorage;
+	try {
+		storage = await loading;
+	} catch {
+		return fail("invalid_input", "The configured host session storage could not be loaded.");
+	}
+	if (typeof storage.deleteSessionVerified !== "function")
+		return fail("invalid_input", "The configured host session store does not support verified deletion.");
+	if (cleanup) {
+		if (cleanup.hostStorageIdentity === undefined || !isValidHostStorageProbeToken(cleanup.hostStorageIdentity))
+			return fail("terminal_uncertain", "Host-store cleanup replay lacks a proven effective-store identity.");
+		const provider = hostStoreProviderIdentity();
+		const hostStorageIdentity = readHostSessionStorageIdentity(storage, broker.settings.agentDir);
+		if (
+			provider === undefined ||
+			hostStorageIdentity === undefined ||
+			!hostSessionStorageBindingsMatch(
+				{ module: cleanup.hostStorageModule, identity: cleanup.hostStorageIdentity },
+				{ module: provider, identity: hostStorageIdentity },
+			)
+		)
+			return fail(
+				"cleanup_pending",
+				"Host-store cleanup receipt belongs to a different host session store provider or effective store; restore that provider to finish the deletion.",
+				cleanup,
+			);
+		const replay = replayHostStoreDeleteTarget(cleanup);
+		if ("ok" in replay) return replay;
+		if (
+			replay.target.sessionId !== id ||
+			canonicalDeleteLocatorPath(replay.target.transcriptPath) !== candidatePath ||
+			canonicalExistingPath(replay.target.cwd) !== cwd ||
+			canonicalExistingPath(replay.metadataRoot) !== canonicalRequestedRoot
+		)
+			return fail("invalid_input", "Cleanup receipt does not match the requested saved-session locator.");
+		if (replay.target.detachedArtifactsPath === replay.target.plannedArtifactsPath)
+			replay.target.plannedArtifactsPath = path.join(
+				path.dirname(replay.target.transcriptPath),
+				`.gjc-delete-${randomUUID()}-artifacts`,
+			);
+		return { storage, target: replay.target, metadataRoot: canonicalRequestedRoot, hostStorageIdentity };
+	}
+	const validated = await validateHostStoredTranscript(
+		broker,
+		cwd,
+		candidatePath,
+		id,
+		"Saved",
+		input.sessionIdentity,
+		loading,
+	);
+	if ("ok" in validated) return validated;
+	const nlink = validated.storageIdentity?.nlink ?? "1";
+	if (!/^[0-9]+$/.test(nlink)) return fail("invalid_input", "Saved session transcript link identity is invalid.");
+	if (typeof storage.captureVerifiedDeleteArtifactsSync !== "function")
+		return fail(
+			"invalid_input",
+			"The configured host session store does not support verified artifact deletion authority.",
+		);
+	let artifactsAuthority: SessionArtifactsDeletionAuthority;
+	try {
+		artifactsAuthority = storage.captureVerifiedDeleteArtifactsSync(validated.path);
+	} catch (error) {
+		if (error instanceof SessionDeleteVerificationError)
+			return fail("invalid_input", `Saved session deletion verification failed (${error.kind}): ${error.message}`);
+		return fail(
+			"unavailable",
+			`Unable to inspect saved session artifacts: ${error instanceof Error ? error.message : String(error)}`,
+		);
+	}
+	const target: VerifiedSessionDeleteTarget = {
+		sessionsRoot: path.resolve(broker.settings.agentDir, "sessions"),
+		transcriptPath: validated.path,
+		sessionId: id,
+		cwd,
+		transcriptIdentity: {
+			dev: BigInt(validated.identity.dev),
+			ino: BigInt(validated.identity.ino),
+			nlink: BigInt(nlink),
+			size: validated.identity.size,
+			mtimeNs: BigInt(validated.identity.mtimeNs),
+			sha256: validated.identity.sha256,
+		},
+		...(artifactsAuthority.kind === "present"
+			? { expectedArtifactsIdentity: artifactsAuthority.identity, expectedArtifactsTree: artifactsAuthority.tree }
+			: { artifactsAbsentAtAuthorization: true as const }),
+		plannedArtifactsPath: path.join(path.dirname(validated.path), `.gjc-delete-${randomUUID()}-artifacts`),
+		plannedTranscriptPath: path.join(path.dirname(validated.path), `.gjc-delete-${randomUUID()}-transcript`),
+	};
+	const hostStorageIdentity = ensureHostSessionStorageIdentity(storage, broker.settings.agentDir);
+	if (hostStorageIdentity === undefined)
+		return fail(
+			"unavailable",
+			"The effective host session storage identity could not be proven for deletion; retry once the store is readable.",
+		);
+	return {
+		storage,
+		target,
+		metadataRoot: canonicalRequestedRoot,
+		hostStorageIdentity,
+	};
+}
+
+async function hostStoreTranscriptAbsent(
+	storage: SessionStorage,
+	target: VerifiedSessionDeleteTarget,
+): Promise<boolean> {
+	const candidates = [
+		target.transcriptPath,
+		target.detachedTranscriptPath,
+		target.plannedTranscriptPath,
+		target.plannedTranscriptPath ? `${target.plannedTranscriptPath}.removing` : undefined,
+		target.retainedTranscriptSuccessorPath,
+		target.retainedTranscriptPlaceholderPath,
+		target.retainedTranscriptUnknownPath,
+	].filter((candidate): candidate is string => candidate !== undefined);
+	try {
+		for (const candidate of candidates) if (await storage.exists(candidate)) return false;
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+async function hostStoreArtifactsAbsent(
+	storage: SessionStorage,
+	target: VerifiedSessionDeleteTarget,
+): Promise<boolean> {
+	const artifactRoot = target.transcriptPath.endsWith(".jsonl")
+		? target.transcriptPath.slice(0, -6)
+		: target.transcriptPath;
+	const scrubbedRetainedPath = target.plannedArtifactsPath ? `${target.plannedArtifactsPath}.removing` : undefined;
+	const candidates = [
+		artifactRoot,
+		target.detachedArtifactsPath,
+		target.plannedArtifactsPath,
+		scrubbedRetainedPath,
+		target.retainedArtifactsSuccessorPath,
+		target.retainedArtifactsPlaceholderPath,
+		target.retainedArtifactsUnknownPath,
+	].filter((candidate): candidate is string => candidate !== undefined);
+	try {
+		for (const candidate of candidates) {
+			if (!(await storage.exists(candidate))) continue;
+			// Historical receipt flags do not prove payload absence now: a recreated artifact
+			// must remain cleanup_pending. The only absent-namespace case is a provider-proven
+			// scrubbed `.removing` root, whose payload has already been durably removed.
+			if (
+				candidate === scrubbedRetainedPath &&
+				target.plannedArtifactsPath !== undefined &&
+				target.expectedArtifactsIdentity !== undefined &&
+				storage.verifyVerifiedDeleteArtifactsNamespaceScrubbedSync?.(
+					target.plannedArtifactsPath,
+					target.expectedArtifactsIdentity,
+				) === true
+			)
+				continue;
+			return false;
+		}
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+async function executeHostStoreDelete(
+	broker: Broker,
+	identity: string,
+	id: string,
+	record: IndexedSession | undefined,
+	validated: ValidatedHostDelete,
+): Promise<BrokerResponse> {
+	const metadataPreflight = preflightLifecycleDeleteMetadata(validated.metadataRoot, id, record, value =>
+		processIncarnationForBroker(broker, value),
+	);
+	if ("ok" in metadataPreflight) return metadataPreflight;
+	const metadataCleanup = metadataPreflight.cleanup;
+	let target = { ...validated.target };
+	const preauthorized = hostStoreDeleteReceipt({
+		target,
+		metadataRoot: validated.metadataRoot,
+		hostStorageIdentity: validated.hostStorageIdentity,
+		phase: target.artifactsRemoved === true ? "transcript" : "artifacts",
+		artifactsRemoved: target.artifactsRemoved === true ? true : undefined,
+		artifactsAbsentAtAuthorization: target.artifactsAbsentAtAuthorization,
+		artifactsIdentity: target.expectedArtifactsIdentity,
+		artifactTree: target.expectedArtifactsTree,
+		detachedArtifactsPath: target.detachedArtifactsPath,
+		retainedArtifactsSuccessorPath: target.retainedArtifactsSuccessorPath,
+		retainedArtifactsPlaceholderPath: target.retainedArtifactsPlaceholderPath,
+		retainedArtifactsUnknownPath: target.retainedArtifactsUnknownPath,
+	});
+	await broker.ledger.transition(identity, "effect_started", {
+		intendedSessionId: id,
+		response: fail(
+			"cleanup_pending",
+			"Saved session host-store cleanup is preauthorized for durable reconciliation.",
+			preauthorized,
+		),
+	});
+	for (let attempt = 0; attempt < 4; attempt++) {
+		let result: VerifiedSessionDeleteResult;
+		try {
+			let storageTarget = target;
+			if (
+				target.artifactsRemoved === true &&
+				target.plannedArtifactsPath &&
+				target.expectedArtifactsIdentity &&
+				validated.storage.verifyVerifiedDeleteArtifactsNamespaceScrubbedSync?.(
+					target.plannedArtifactsPath,
+					target.expectedArtifactsIdentity,
+				) === true
+			) {
+				// The host store retained only its deterministic scrubbed `.removing` namespace
+				// after the artifact phase. Bind that exact retained root to the storage retry so
+				// transcript cleanup verifies its receipt authority instead of refusing it.
+				storageTarget = { ...target, detachedArtifactsPath: `${target.plannedArtifactsPath}.removing` };
+			}
+			result = await validated.storage.deleteSessionVerified!(storageTarget);
+		} catch (error) {
+			if (error instanceof SessionDeleteVerificationError) {
+				// A provider may remove artifacts and transcript in one call without a durable
+				// artifacts-removed handoff. After a crash before the terminal ledger transition,
+				// a replay from the pre-call receipt proves completion when both are already absent,
+				// even though `artifactsRemoved` is unset and the provider reports the missing
+				// transcript as a stat verification error.
+				const transcriptGone =
+					error.kind === "stat" && (await hostStoreTranscriptAbsent(validated.storage, target));
+				if (transcriptGone && (await hostStoreArtifactsAbsent(validated.storage, target))) {
+					result = { kind: "deleted" };
+				} else if (target.artifactsRemoved !== true) {
+					const receipt = hostStoreDeleteReceipt({
+						target,
+						metadataRoot: validated.metadataRoot,
+						hostStorageIdentity: validated.hostStorageIdentity,
+						phase: "artifacts",
+						artifactsAbsentAtAuthorization: target.artifactsAbsentAtAuthorization,
+						artifactsIdentity: target.expectedArtifactsIdentity,
+						artifactTree: target.expectedArtifactsTree,
+						detachedArtifactsPath: target.detachedArtifactsPath,
+						retainedArtifactsSuccessorPath: target.retainedArtifactsSuccessorPath,
+						retainedArtifactsPlaceholderPath: target.retainedArtifactsPlaceholderPath,
+						retainedArtifactsUnknownPath: target.retainedArtifactsUnknownPath,
+					});
+					const pending = fail(
+						"cleanup_pending",
+						`Saved session host-store cleanup remains pending in artifacts: ${error.message}`,
+						receipt,
+					);
+					await broker.ledger.transition(identity, "effect_started", {
+						intendedSessionId: id,
+						response: pending,
+					});
+					return pending;
+				} else {
+					// Artifacts are already removed, so the transcript unlink may have landed before its
+					// completion was recorded. Absence in the host store is completion evidence; any other
+					// verification failure stays replayable instead of becoming an immutable terminal error.
+					const receipt = hostStoreDeleteReceipt({
+						target,
+						metadataRoot: validated.metadataRoot,
+						hostStorageIdentity: validated.hostStorageIdentity,
+						phase: "transcript",
+						artifactsRemoved: true,
+						...(target.expectedArtifactsIdentity ? { artifactsIdentity: target.expectedArtifactsIdentity } : {}),
+						...(target.expectedArtifactsTree ? { artifactTree: target.expectedArtifactsTree } : {}),
+						detachedTranscriptPath: target.detachedTranscriptPath,
+						retainedTranscriptSuccessorPath: target.retainedTranscriptSuccessorPath,
+						retainedTranscriptPlaceholderPath: target.retainedTranscriptPlaceholderPath,
+						retainedTranscriptUnknownPath: target.retainedTranscriptUnknownPath,
+					});
+					const pending = fail(
+						"cleanup_pending",
+						`Saved session host-store cleanup remains pending in transcript: ${error.message}`,
+						receipt,
+					);
+					await broker.ledger.transition(identity, "effect_started", {
+						intendedSessionId: id,
+						response: pending,
+					});
+					return pending;
+				}
+			} else {
+				return fail(
+					"unavailable",
+					`Unable to delete saved session transcript: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+		}
+		if (
+			result.kind === "cleanup_pending" &&
+			result.phase === "artifacts" &&
+			result.artifactsPayloadDurable === true &&
+			result.retainedSuccessorPath === undefined &&
+			result.retainedPlaceholderPath === undefined &&
+			result.retainedUnknownPath === undefined &&
+			target.plannedArtifactsPath !== undefined &&
+			target.expectedArtifactsIdentity !== undefined &&
+			validated.storage.verifyVerifiedDeleteArtifactsNamespaceScrubbedSync?.(
+				target.plannedArtifactsPath,
+				target.expectedArtifactsIdentity,
+			) === true
+		) {
+			// The host store durably removed the artifact payload and retained only its
+			// deterministic payload-free `.removing` namespace; continue to transcript cleanup.
+			result = {
+				kind: "artifacts_removed",
+				phase: "artifacts",
+				transcriptIdentity: result.transcriptIdentity,
+			};
+		}
+		if (result.kind === "deleted") {
+			const completion = { ok: true, result: { sessionId: id } } as const;
+			if (metadataCleanup.lifecycleFiles?.length) {
+				await broker.ledger.transition(identity, "effect_started", {
+					intendedSessionId: id,
+					response: fail(
+						"cleanup_pending",
+						"Lifecycle metadata cleanup is preauthorized for durable reconciliation.",
+						metadataCleanup,
+					),
+				});
+				const reconciled = await reconcileLifecycleCleanup(broker, identity, metadataCleanup, completion);
+				if (!reconciled.ok) return reconciled;
+			}
+			if (record) await appendSessionDeletedEvidence(broker, record);
+			return completion;
+		}
+		if (result.kind === "artifacts_removed") {
+			const receipt = hostStoreDeleteReceipt({
+				target: { ...target, transcriptIdentity: result.transcriptIdentity },
+				metadataRoot: validated.metadataRoot,
+				hostStorageIdentity: validated.hostStorageIdentity,
+				phase: "transcript",
+				artifactsRemoved: true,
+				...(target.expectedArtifactsIdentity ? { artifactsIdentity: target.expectedArtifactsIdentity } : {}),
+				...(target.expectedArtifactsTree ? { artifactTree: target.expectedArtifactsTree } : {}),
+			});
+			await broker.ledger.transition(identity, "effect_started", {
+				intendedSessionId: id,
+				response: fail(
+					"cleanup_pending",
+					"Saved session artifacts are removed; transcript cleanup is preauthorized.",
+					receipt,
+				),
+			});
+			target = {
+				...target,
+				transcriptIdentity: result.transcriptIdentity,
+				artifactsRemoved: true,
+				artifactsAbsentAtAuthorization: undefined,
+				detachedArtifactsPath: undefined,
+				retainedArtifactsSuccessorPath: undefined,
+				retainedArtifactsPlaceholderPath: undefined,
+				retainedArtifactsUnknownPath: undefined,
+			};
+			continue;
+		}
+		const receipt = hostStoreDeleteReceiptFromResult(
+			target,
+			validated.metadataRoot,
+			validated.hostStorageIdentity,
+			result,
+		);
+		if ("ok" in receipt) return receipt;
+		const pending = fail(
+			"cleanup_pending",
+			`Saved session cleanup is pending in ${result.phase}: ${result.error.message}`,
+			receipt,
+		);
+		await broker.ledger.transition(identity, "effect_started", { intendedSessionId: id, response: pending });
+		return pending;
+	}
+	return fail("unavailable", "Saved session host-store deletion did not converge.");
 }
 
 async function validateDeletePath(
@@ -7320,10 +8551,20 @@ type CloseRecord = {
 	endpointGeneration: number;
 	pid: number;
 	endpointMtimeMs?: number;
+	endpointFileId?: string;
+	indexSeq?: number;
 	lifecycleRequestId?: string;
 	closeCapability?: string;
 	processIncarnation?: string;
+	hostIncarnation?: string;
 };
+
+function effectiveCloseIncarnation(
+	record: Pick<CloseRecord, "hostIncarnation" | "processIncarnation">,
+): string | undefined {
+	const incarnation = record.hostIncarnation ?? record.processIncarnation;
+	return typeof incarnation === "string" && incarnation.length > 0 ? incarnation : undefined;
+}
 
 function requestedCloseAuthority(input: Input): { authority: CloseAuthority | undefined } | { error: BrokerResponse } {
 	const endpointGeneration = input.endpointGeneration;
@@ -7403,6 +8644,7 @@ async function revalidateCloseGeneration(
 	id: string,
 	expected: CloseRecord,
 	authority: CloseAuthority | undefined,
+	signalAuthority: EffectMarker | undefined,
 ): Promise<BrokerResponse | undefined> {
 	await broker.index.refresh();
 	const current = broker.index.listSessions().sessions.find(session => session.sessionId === id);
@@ -7414,9 +8656,227 @@ async function revalidateCloseGeneration(
 		expected.endpointMtimeMs = current.endpointMtimeMs;
 		return undefined;
 	}
-	return authority && current && sameCloseGeneration(expected, current) && sameCloseAuthority(authority, current, id)
-		? undefined
-		: fail("endpoint_stale", "session endpoint is stale");
+	const sameLiveGeneration =
+		authority !== undefined &&
+		current !== undefined &&
+		sameCloseGeneration(expected, current) &&
+		sameCloseAuthority(authority, current, id);
+	if (sameLiveGeneration) return undefined;
+	// Once a host unregisters, the public authority may switch to a generation-0
+	// handover fence row while that same host finishes disposing. That is the
+	// target generation retiring, not a successor: escalation after the bounded
+	// graceful wait must still be able to signal the identified process.
+	const identities = broker.index.listSessionIdentities(undefined, new Set([id]));
+	const hasLiveSuccessor = identities.some(
+		candidate =>
+			candidate.live &&
+			candidate.endpointGeneration > 0 &&
+			!(candidate.endpointGeneration === expected.endpointGeneration && candidate.pid === expected.pid),
+	);
+	if (!hasLiveSuccessor && signalAuthority !== undefined) {
+		const expectedIncarnation = effectiveCloseIncarnation(expected);
+		const retired = identities.some(candidate => {
+			if (!candidate.terminal || candidate.terminalUncertain) return false;
+			if (
+				expectedIncarnation === undefined ||
+				effectiveCloseIncarnation(candidate) !== expectedIncarnation ||
+				candidate.lifecycleRequestId !== signalAuthority.effectMarker
+			)
+				return false;
+			if (authority) {
+				return sameCloseEndpointIdentity(expected, candidate) && sameCloseAuthority(authority, candidate, id);
+			}
+			return sameCloseEndpointIdentity(expected, candidate) || sameCloseStoredProcessIdentity(expected, candidate);
+		});
+		if (retired) return undefined;
+	}
+	return fail("endpoint_stale", "session endpoint is stale");
+}
+
+type RecoverableUncertainClose = EffectMarker;
+
+/**
+ * A terminal-uncertain row left by a failed close of a host whose launch ledger
+ * row proves creation succeeded. Its exact indexed identity, recorded
+ * incarnation, and a unique source-root generation make it recoverable through
+ * the ordinary close path; uncertain creates, forced stale releases, and
+ * idle-fenced requests keep the existing refusal. A spawn-launched child's
+ * ordinary close routes through spawn authority before this path and leaves
+ * neither this index row nor a lifecycle close record, even when close fails or
+ * the broker dies mid-close. Idle-fenced or release_idle requests bypass that
+ * pre-route and can leave saved uncertainty, which keeps the existing refusal.
+ */
+function recoverableUncertainCloseAuthority(
+	broker: Broker,
+	id: string,
+	record: IndexedSession,
+	input: Input,
+): RecoverableUncertainClose | undefined {
+	if (record.forcedStaleRelease === true) return undefined;
+	if (input.ifIdle === true || input.forceReleaseStaleWorktree === true) return undefined;
+	if (!record.terminalUncertain || record.terminal || !isSessionAuthorityEligible(record)) return undefined;
+	if (
+		!Number.isSafeInteger(record.endpointGeneration) ||
+		record.endpointGeneration <= 0 ||
+		!Number.isSafeInteger(record.pid) ||
+		record.pid <= 0 ||
+		record.pid > 0x7fffffff
+	)
+		return undefined;
+	const incarnation = effectiveCloseIncarnation(record);
+	if (incarnation === undefined) return undefined;
+	const lifecycleRequestId = record.lifecycleRequestId;
+	if (typeof lifecycleRequestId !== "string" || lifecycleRequestId.length === 0) return undefined;
+	const root = record.locator.stateRoot;
+	const expectedRoot = path.resolve(root);
+	const launches = broker.ledger.findLaunchEntriesForSessionLifecycle(id, root, lifecycleRequestId);
+	if (launches.length !== 1) return undefined;
+	const launch = launches[0]!;
+	if (launch.state !== "terminal_ok" || launch.intendedSessionId !== id) return undefined;
+	const intent = launch.effectIntent;
+	if (intent?.sessionId !== id || intent.childOwnershipEstablished !== true) return undefined;
+	if (typeof intent.stateRoot !== "string" || path.resolve(intent.stateRoot) !== expectedRoot) return undefined;
+	const identities = broker.index.listSessionIdentities(new Map(), new Set([id]));
+	const exactMatches = identities.filter(
+		session =>
+			session.sessionId === id &&
+			session.endpointGeneration === record.endpointGeneration &&
+			session.pid === record.pid &&
+			path.resolve(session.locator.stateRoot) === expectedRoot &&
+			resolveEquivalentPath(session.locator.cwd) === resolveEquivalentPath(record.locator.cwd) &&
+			effectiveCloseIncarnation(session) === incarnation &&
+			session.lifecycleRequestId === lifecycleRequestId &&
+			session.terminalUncertain === true &&
+			!session.terminal &&
+			!session.ambiguous,
+	);
+	if (exactMatches.length !== 1) return undefined;
+	const exact = exactMatches[0]!;
+	if (exact.indexSeq !== record.indexSeq) return undefined;
+	if (identities.some(session => session.sessionId === id && session.endpointGeneration > record.endpointGeneration))
+		return undefined;
+	if (identities.some(session => session.sessionId === id && session !== exact && !session.terminal)) return undefined;
+	return { pid: record.pid, effectMarker: lifecycleRequestId, incarnation };
+}
+
+function classifyRecoverableUncertainCloseHost(
+	broker: Broker,
+	record: CloseRecord,
+	authority: EffectMarker,
+	observer: StableProcessExitObserver | undefined,
+): "alive" | "exited" | "mismatch" {
+	if (observedProcessExited(record.pid, authority.incarnation, observer)) return "exited";
+	const currentIncarnation = processIncarnationForBroker(broker, record.pid);
+	if (currentIncarnation === undefined) return "mismatch";
+	return currentIncarnation === authority.incarnation ? "alive" : "mismatch";
+}
+
+async function settleRecoveredUncertainCloseLedger(broker: Broker, id: string, identity: string): Promise<void> {
+	const identities = new Set([
+		...broker.ledger.uncertainCloseIdentitiesForSession(id, identity),
+		...broker.ledger.uncertainPreEffectDeleteIdentitiesForSession(id, identity),
+	]);
+	for (const uncertainIdentity of identities) {
+		const entry = broker.ledger.get(uncertainIdentity);
+		if (entry?.state !== "terminal_uncertain") continue;
+		const response = entry.response ?? {
+			ok: false as const,
+			error: {
+				code: "terminal_uncertain" as const,
+				message: "Session close was settled by a later exact-identity close recovery.",
+			},
+		};
+		await broker.ledger.transition(uncertainIdentity, "terminal_error", { response });
+	}
+}
+
+/**
+ * Retry ledger settlement when a previous close recovery already recorded the
+ * exact terminal index identity but crashed or failed before settling ledger
+ * fences. Delete and repeated close use this path so the settlement cannot
+ * become unreachable once the uncertain index row is gone.
+ */
+async function settleAlreadyRecoveredTerminalSession(
+	broker: Broker,
+	id: string,
+	excludingIdentity: string,
+): Promise<boolean> {
+	await broker.index.refresh();
+	const record = broker.index.listSessions().sessions.find(session => session.sessionId === id);
+	if (
+		!record?.terminal ||
+		record.terminalUncertain === true ||
+		record.ambiguous ||
+		record.terminalUncertainRecovered !== true
+	)
+		return false;
+	const identities = broker.index.listSessionIdentities(new Map(), new Set([id]));
+	if (
+		identities.some(
+			session =>
+				session.sessionId === id && (!session.terminal || session.endpointGeneration > record.endpointGeneration),
+		)
+	)
+		return false;
+	await settleRecoveredUncertainCloseLedger(broker, id, excludingIdentity);
+	return true;
+}
+
+async function closeRecoverableUncertainSession(
+	broker: Broker,
+	id: string,
+	record: IndexedSession,
+	input: Input,
+	identity: string,
+): Promise<BrokerResponse | undefined> {
+	const authority = recoverableUncertainCloseAuthority(broker, id, record, input);
+	if (!authority) return undefined;
+	const observer = stableProcessExitObserverForIncarnation(record.pid, authority.incarnation);
+	const hostState = classifyRecoverableUncertainCloseHost(broker, record, authority, observer);
+	if (hostState === "mismatch") return undefined;
+	const requestedAuthority = requestedCloseAuthority(input);
+	if ("error" in requestedAuthority) return requestedAuthority.error;
+	if (requestedAuthority.authority && !sameCloseAuthority(requestedAuthority.authority, record, id))
+		return fail("endpoint_stale", "session endpoint is stale");
+	await broker.ledger.transition(identity, "effect_started", { intendedSessionId: id, effectMarker: randomUUID() });
+	if (hostState === "exited") {
+		const closed = await waitForClose(broker, id, record, CLOSE_TIMEOUT_MS, observer, "recover_uncertain");
+		if (!closed)
+			return fail(
+				"terminal_uncertain",
+				"The session host had already exited, but its endpoint could not be removed and its terminal close could not be recorded.",
+			);
+		await settleRecoveredUncertainCloseLedger(broker, id, identity);
+		return { ok: true, result: { sessionId: id } };
+	}
+	let note: string | undefined;
+	const sigterm = await signalVerifiedSession(broker, record, id, "SIGTERM", authority);
+	if (sigterm === "refused")
+		return fail(
+			"terminal_uncertain",
+			"Session ownership is uncertain and its durable process identity could not be verified for shutdown escalation.",
+		);
+	if (sigterm === "sent")
+		note = "Session ownership was uncertain; sent SIGTERM to the durably identified session process.";
+	let closed = await waitForClose(broker, id, record, CLOSE_TIMEOUT_MS, observer, "recover_uncertain");
+	if (!closed) {
+		const sigkill = await signalVerifiedSession(broker, record, id, "SIGKILL", authority);
+		if (sigkill === "refused")
+			return fail(
+				"terminal_uncertain",
+				"Session did not close after SIGTERM and its durable process identity could not be verified for SIGKILL.",
+			);
+		if (sigkill === "sent")
+			note = "Session ownership was uncertain; sent SIGKILL to the durably identified session process.";
+		closed = await waitForClose(broker, id, record, CLOSE_TIMEOUT_MS, observer, "recover_uncertain");
+	}
+	if (!closed)
+		return fail(
+			"terminal_uncertain",
+			"Session did not unregister, remove its endpoint, and exit after bounded shutdown escalation.",
+		);
+	await settleRecoveredUncertainCloseLedger(broker, id, identity);
+	return { ok: true, result: { sessionId: id, ...(note ? { note } : {}) } };
 }
 
 function isTransportFailure(error: unknown): error is SdkClientError {
@@ -7562,8 +9022,12 @@ async function executeLifecycleResponse(
 		operation === "session.delete" &&
 		requestedSessionId &&
 		broker.ledger.hasUncertainCleanupForSession(requestedSessionId, identity)
-	)
-		return fail("terminal_uncertain", "Prior cleanup authority for this session is corrupt or incomplete.");
+	) {
+		if (!(await settleAlreadyRecoveredTerminalSession(broker, requestedSessionId, identity)))
+			return fail("terminal_uncertain", "Prior cleanup authority for this session is corrupt or incomplete.");
+		if (broker.ledger.hasUncertainCleanupForSession(requestedSessionId, identity))
+			return fail("terminal_uncertain", "Prior cleanup authority for this session is corrupt or incomplete.");
+	}
 	const requestedSourceSessionId = text(input.sourceSessionId) ?? text(input.sourceId);
 	if (requestedSourceSessionId !== undefined && !isCanonicalSessionId(requestedSourceSessionId))
 		return fail("invalid_input", "sourceSessionId must be a canonical safe identifier.");
@@ -7638,6 +9102,26 @@ async function executeLifecycleResponse(
 				return fail("endpoint_stale", "Session authority is ambiguous and cannot be resumed safely.");
 			const existing = authority.kind === "live" ? authority.record : undefined;
 			if (existing?.live) {
+				let configuredHostStorageModule: string | undefined;
+				try {
+					configuredHostStorageModule = brokerHostSessionStorageModule();
+				} catch (error) {
+					return fail("invalid_input", error instanceof Error ? error.message : String(error));
+				}
+				const configuredHostStorageIdentity =
+					configuredHostStorageModule === undefined
+						? undefined
+						: await resolveCurrentHostSessionStorageIdentity(broker.settings.agentDir);
+				if (
+					!hostSessionStorageBindingsMatch(
+						{ module: existing.hostStorageModule, identity: existing.hostStorageIdentity },
+						{ module: configuredHostStorageModule, identity: configuredHostStorageIdentity },
+					)
+				)
+					return fail(
+						"live_session",
+						"Live session host is bound to a different host session storage provider; close or relaunch it before resuming.",
+					);
 				const initialScope = await validateLiveResumeScope(broker, input, requestedSessionId!, existing);
 				if ("ok" in initialScope) return initialScope;
 				const initialIncarnation = endpointIncarnation(existing, requestedSessionId!);
@@ -7681,6 +9165,10 @@ async function executeLifecycleResponse(
 						reused: true,
 					},
 				};
+			}
+			if (requestedSessionId) {
+				const retainedRefusal = await retainedHostStorageBindingRefusal(broker, requestedSessionId, "resume");
+				if (retainedRefusal) return retainedRefusal;
 			}
 		}
 		const timing = lifecycleTiming(broker);
@@ -7734,6 +9222,16 @@ async function executeLifecycleResponse(
 
 		const launch = startupLaunchInputs.get(input) ?? (await launchInput(broker, operation, input));
 		if ("ok" in launch) return launch;
+		let hostSessionStorageModule: string | undefined;
+		if (launch.ephemeral !== true) {
+			try {
+				hostSessionStorageModule = brokerHostSessionStorageModule();
+			} catch (error) {
+				return fail("invalid_input", error instanceof Error ? error.message : String(error));
+			}
+			if (hostSessionStorageModule !== undefined && sdkSessionCommandOverride() !== undefined)
+				return fail("invalid_input", HOST_STORAGE_HOST_OVERRIDE_REFUSAL);
+		}
 		if (launch.worktreePlan && deadlineFieldsPresent(input) && input.admittedAt === undefined) {
 			return fail(
 				"invalid_input",
@@ -7812,6 +9310,7 @@ async function executeLifecycleResponse(
 					"The requested worktree is already held by another launch. Choose another worktree name or stop that session.",
 				);
 		}
+		let hostStorageProbeCleanup: (() => void) | undefined;
 		try {
 			const effectMarker = randomUUID();
 			const plannedWorktreeIntent = worktreeIntent(launch.worktreePlan);
@@ -7960,6 +9459,36 @@ async function executeLifecycleResponse(
 				);
 			const deadlines = childDeadlines as LifecycleDeadlines;
 
+			// Prove the host's configured store resolves to the broker's store before the host
+			// can write a transcript anywhere. A host-storage factory reads its backend from the
+			// process environment, and the host's project `.env` can differ from the broker's
+			// environment; a same-path module replacement can split generations the same way.
+			let hostStorageProbeToken: string | undefined;
+			if (hostSessionStorageModule !== undefined && operation !== "session.fork") {
+				const token = randomUUID();
+				hostStorageProbeToken = token;
+				const loading = loadHostSessionStorage(undefined, { failOnRejected: true });
+				if (loading) {
+					try {
+						const storage = await loading;
+						ensureHostSessionStorageIdentity(storage, broker.settings.agentDir);
+						const probePath = hostStorageProbePath(broker.settings.agentDir, launch.id, token);
+						storage.writeTextSync(probePath, token);
+						hostStorageProbeCleanup = () => {
+							try {
+								storage.unlinkSync(probePath);
+							} catch {
+								// Best-effort cleanup; the probe is outside transcript paths.
+							}
+						};
+					} catch {
+						// The broker cannot use its store either. Keep the unproven token so a real
+						// host refuses to open any session while a test stand-in still receives the
+						// launch environment it observes.
+					}
+				}
+			}
+
 			const coordinatorSidecarTarget =
 				typeof launch.coordinatorStateDir === "string" && typeof launch.coordinatorSidecarKeyId === "string"
 					? {
@@ -7987,10 +9516,13 @@ async function executeLifecycleResponse(
 				...(launch.sessionPath ? { sessionPath: launch.sessionPath } : {}),
 				...(launch.sessionIdentity ? { sessionIdentity: launch.sessionIdentity } : {}),
 				...(launch.modelPreset ? { modelPreset: launch.modelPreset } : {}),
+				...(hostSessionStorageModule ? { hostSessionStorageModule } : {}),
+				...(hostStorageProbeToken ? { hostStorageProbeToken } : {}),
 				...(launch.modelId ? { modelId: launch.modelId } : {}),
 				...(launch.mcpServers ? { mcpServers: launch.mcpServers } : {}),
 				...(launch.worktree ? { worktree: launch.worktree } : {}),
 				...(launch.readiness ? { readiness: launch.readiness } : {}),
+				...(launch.parentSurface ? { parentSurface: launch.parentSurface } : {}),
 				...coordinatorSidecarTarget,
 				...(launch.coordinatorSessionId ? { coordinatorSessionId: launch.coordinatorSessionId } : {}),
 				...(launch.coordinatorSessionBranch ? { coordinatorSessionBranch: launch.coordinatorSessionBranch } : {}),
@@ -8201,6 +9733,16 @@ async function executeLifecycleResponse(
 									"terminal_uncertain",
 									`Session ${launch.id} did not become ready and its spawned process could not be verified dead. ${diagnostic ?? "stage=readiness waiting_for=session_ready child=uncertain exit=not_observed signal=not_observed stderr=none"}`,
 								);
+					if (
+						readiness.kind === "startup_failed" &&
+						launch.worktreePlan &&
+						worktreeReceipt?.created &&
+						!worktreeReceipt.reused &&
+						!removeOwnedLaunchWorktree(launch.worktreePlan, worktreeReceipt)
+					)
+						logger.warn(
+							`sdk broker: failed to roll back lifecycle worktree after child startup refusal: ${launch.worktreePlan.worktreePath}`,
+						);
 					if (readiness.kind === "startup_failed" && readiness.failure.code === SDK_STARTUP_SESSION_HELD_CODE)
 						return { ok: false, error: hostHeldRefusalError(launch.id, readiness.failure) };
 					return readiness.kind === "startup_failed"
@@ -8337,6 +9879,7 @@ async function executeLifecycleResponse(
 					logger.warn(`sdk broker: failed to release lifecycle worktree reservation: ${String(error)}`);
 				}
 			}
+			hostStorageProbeCleanup?.();
 		}
 	}
 
@@ -8357,6 +9900,15 @@ async function executeLifecycleResponse(
 		if (input.ifIdle === true && (input.forceRetireStale === true || input.forceReleaseStaleWorktree === true))
 			return fail("invalid_input", "Idle-fenced close cannot force stale retirement.");
 		if (!record) return fail("not_found", "session is not indexed");
+		if (record.terminal && record.terminalUncertainRecovered === true) {
+			const requestedAuthority = requestedCloseAuthority(input);
+			if ("error" in requestedAuthority) return requestedAuthority.error;
+			if (requestedAuthority.authority && !sameCloseAuthority(requestedAuthority.authority, record, id))
+				return fail("endpoint_stale", "session endpoint is stale");
+			if (await settleAlreadyRecoveredTerminalSession(broker, id, identity))
+				return { ok: true, result: { sessionId: id } };
+			return fail("endpoint_stale", "session endpoint is stale");
+		}
 		// A forced stop of a session whose endpoint is already stale (its coordinator
 		// service went away mid-run) cannot reach the runtime to prove teardown. The
 		// caller has explicitly requested force, so when the endpoint proves stale
@@ -8365,8 +9917,11 @@ async function executeLifecycleResponse(
 		// row keeps holding its worktree forever, since an OS probe of a reused pid
 		// returns `uncertain` and never `exited` (#5581).
 		const forceReleaseStaleWorktree = input.forceReleaseStaleWorktree === true;
-		if (record.terminalUncertain)
+		if (record.terminalUncertain) {
+			const recovered = await closeRecoverableUncertainSession(broker, id, record, input, identity);
+			if (recovered) return recovered;
 			return fail("terminal_uncertain", "Session ownership is uncertain and cannot be closed safely.");
+		}
 		if (!isSessionAuthorityEligible(record))
 			return fail("endpoint_stale", "Session authority is ambiguous and cannot be closed safely.");
 		if (!record.live && !record.terminal) {
@@ -8374,8 +9929,11 @@ async function executeLifecycleResponse(
 			await broker.index.refresh();
 			record = broker.index.listSessions().sessions.find(session => session.sessionId === id);
 			if (!record) return fail("not_found", "session is not indexed");
-			if (record.terminalUncertain)
+			if (record.terminalUncertain) {
+				const recovered = await closeRecoverableUncertainSession(broker, id, record, input, identity);
+				if (recovered) return recovered;
 				return fail("terminal_uncertain", "Session ownership is uncertain and cannot be closed safely.");
+			}
 			if (!isSessionAuthorityEligible(record))
 				return fail("endpoint_stale", "Session authority is ambiguous and cannot be closed safely.");
 		}
@@ -8384,9 +9942,12 @@ async function executeLifecycleResponse(
 		if (requestedAuthority.authority && !sameCloseAuthority(requestedAuthority.authority, record, id))
 			return fail("endpoint_stale", "session endpoint is stale");
 		await broker.ledger.transition(identity, "effect_started", { intendedSessionId: id, effectMarker: randomUUID() });
+		const signalIncarnation = effectiveCloseIncarnation(record);
 		const signalAuthority: EffectMarker | undefined =
-			typeof record.lifecycleRequestId === "string" && typeof record.processIncarnation === "string"
-				? { pid: record.pid, effectMarker: record.lifecycleRequestId, incarnation: record.processIncarnation }
+			typeof record.lifecycleRequestId === "string" &&
+			record.lifecycleRequestId.length > 0 &&
+			signalIncarnation !== undefined
+				? { pid: record.pid, effectMarker: record.lifecycleRequestId, incarnation: signalIncarnation }
 				: undefined;
 		let processExitObserver = stableProcessExitObserver(record);
 
@@ -8480,7 +10041,13 @@ async function executeLifecycleResponse(
 					refreshedEndpoint.token !== endpoint.token
 				)
 					return fail("endpoint_stale", "session endpoint is stale");
-				const stale = await revalidateCloseGeneration(broker, id, record, requestedAuthority.authority);
+				const stale = await revalidateCloseGeneration(
+					broker,
+					id,
+					record,
+					requestedAuthority.authority,
+					signalAuthority,
+				);
 				if (stale) return stale;
 				// A launched host proves the close with its lifecycle request; a host whose owner
 				// closes the session in place, with the close marker it published.
@@ -8543,7 +10110,13 @@ async function executeLifecycleResponse(
 				return fail("close_refused", "Session endpoint could not accept an idle-fenced close.", undefined, {
 					closeDispatched,
 				});
-			const stale = await revalidateCloseGeneration(broker, id, record, requestedAuthority.authority);
+			const stale = await revalidateCloseGeneration(
+				broker,
+				id,
+				record,
+				requestedAuthority.authority,
+				signalAuthority,
+			);
 			if (stale) return stale;
 			processExitObserver ??= stableProcessExitObserver(record);
 			const exited =
@@ -8552,14 +10125,16 @@ async function executeLifecycleResponse(
 					processIncarnationForBroker(broker, value),
 				) === "exited";
 			if (!exited) {
-				if (!(await signalVerifiedSession(record, id, "SIGTERM", signalAuthority)))
+				const delivery = await signalVerifiedSession(broker, record, id, "SIGTERM", signalAuthority);
+				if (delivery === "refused")
 					return fail(
 						"close_refused",
 						"Session endpoint is unavailable and its durable process identity could not be verified.",
 						undefined,
 						{ closeDispatched },
 					);
-				note = "Endpoint close was unreachable; sent SIGTERM to the durably identified session process.";
+				if (delivery === "sent")
+					note = "Endpoint close was unreachable; sent SIGTERM to the durably identified session process.";
 			}
 		}
 
@@ -8576,31 +10151,47 @@ async function executeLifecycleResponse(
 				"The session's owner accepted the close but did not let go of the session in time; its process is never signalled.",
 			);
 		if (!closed && !usedSignalFallback) {
-			const stale = await revalidateCloseGeneration(broker, id, record, requestedAuthority.authority);
+			const stale = await revalidateCloseGeneration(
+				broker,
+				id,
+				record,
+				requestedAuthority.authority,
+				signalAuthority,
+			);
 			if (stale) return stale;
-			if (!(await signalVerifiedSession(record, id, "SIGTERM", signalAuthority))) {
+			const delivery = await signalVerifiedSession(broker, record, id, "SIGTERM", signalAuthority);
+			if (delivery === "refused") {
 				await recordTerminalUncertain(broker, id, record.locator.stateRoot, record.pid);
 				return fail(
 					"terminal_uncertain",
 					"Session acknowledged session.close but its durable process identity could not be verified for shutdown escalation.",
 				);
 			}
-			note =
-				"Session acknowledged session.close but graceful teardown did not complete within the bounded deadline; sent SIGTERM to the durably identified session process.";
+			if (delivery === "sent")
+				note =
+					"Session acknowledged session.close but graceful teardown did not complete within the bounded deadline; sent SIGTERM to the durably identified session process.";
 			closed = await waitForClose(broker, id, record, CLOSE_TIMEOUT_MS, processExitObserver);
 		}
 		if (!closed) {
-			const stale = await revalidateCloseGeneration(broker, id, record, requestedAuthority.authority);
+			const stale = await revalidateCloseGeneration(
+				broker,
+				id,
+				record,
+				requestedAuthority.authority,
+				signalAuthority,
+			);
 			if (stale) return stale;
-			if (!(await signalVerifiedSession(record, id, "SIGKILL", signalAuthority))) {
+			const delivery = await signalVerifiedSession(broker, record, id, "SIGKILL", signalAuthority);
+			if (delivery === "refused") {
 				await recordTerminalUncertain(broker, id, record.locator.stateRoot, record.pid);
 				return fail(
 					"terminal_uncertain",
 					"Session did not close after SIGTERM and its durable process identity could not be verified for SIGKILL.",
 				);
 			}
-			note =
-				"Session teardown did not complete after SIGTERM within the bounded deadline; sent SIGKILL to the durably identified session process.";
+			if (delivery === "sent")
+				note =
+					"Session teardown did not complete after SIGTERM within the bounded deadline; sent SIGKILL to the durably identified session process.";
 			closed = await waitForClose(broker, id, record, CLOSE_TIMEOUT_MS, processExitObserver);
 		}
 		if (!closed) {
@@ -8669,6 +10260,47 @@ async function executeLifecycleResponse(
 					return response;
 				}
 			}
+		}
+		// A fresh delete must not select a backend that disagrees with the provider binding
+		// retained in the session index: an unset or different configured provider could
+		// otherwise match a duplicate transcript while leaving the session's own host-store
+		// transcript behind. Replay backends instead come from durable receipt provenance:
+		// hostStore-tagged receipts replay through the configured host store, and historical
+		// untagged file receipts replay through the legacy file-backed path even when a host
+		// store is now configured.
+		if (cleanup === undefined && record !== undefined) {
+			let configuredHostStorageModule: string | undefined;
+			try {
+				configuredHostStorageModule = brokerHostSessionStorageModule();
+			} catch (error) {
+				return fail("invalid_input", error instanceof Error ? error.message : String(error));
+			}
+			const configuredHostStorageIdentity =
+				configuredHostStorageModule === undefined
+					? undefined
+					: await resolveCurrentHostSessionStorageIdentity(broker.settings.agentDir);
+			if (
+				!hostSessionStorageBindingsMatch(
+					{ module: record.hostStorageModule, identity: record.hostStorageIdentity },
+					{ module: configuredHostStorageModule, identity: configuredHostStorageIdentity },
+				)
+			)
+				return fail(
+					"unavailable",
+					"Saved session is bound to a host session storage provider that does not match the configured provider or effective store; restore the bound provider to finish the deletion.",
+				);
+		}
+		const hostReceiptReplay = cleanup?.hostStorage === true;
+		const hostStorageLoading =
+			cleanup !== undefined && !hostReceiptReplay
+				? undefined
+				: loadHostSessionStorage(undefined, { failOnRejected: true });
+		if (hostReceiptReplay || (cleanup === undefined && hostStorageLoading)) {
+			if (!hostStorageLoading)
+				return fail("terminal_uncertain", "The configured host session store is unavailable for cleanup replay.");
+			const hostValidated = await validateHostStoreDelete(broker, input, id, record, cleanup, hostStorageLoading);
+			if ("ok" in hostValidated) return hostValidated;
+			return await executeHostStoreDelete(broker, identity, id, record, hostValidated);
 		}
 		const validated = await validateDeletePath(broker, input, id, record, cleanup);
 		if ("ok" in validated) return validated;

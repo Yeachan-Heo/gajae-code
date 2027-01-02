@@ -29,6 +29,8 @@ function toolSessionFor(sessionManager: SessionManager, cwd: string): ToolSessio
 		hasUI: false,
 		hasEditTool: false,
 		getSessionFile: () => sessionManager.getSessionFile() ?? null,
+		getSessionId: () => sessionManager.getSessionId(),
+		getSessionIdentityGeneration: () => sessionManager.getSessionIdentityGeneration(),
 		getSessionSpawns: () => "*",
 		getArtifactsDir: () => sessionManager.getArtifactsDir(),
 		getArtifactManager: () => sessionManager.getArtifactManager(),
@@ -189,12 +191,14 @@ describe("ReadTool managed artifact authority", () => {
 		expect(read).toHaveBeenCalledTimes(1);
 	});
 
-	for (const revoked of ["manager", "root", "root accessor", "permission"]) {
+	for (const revoked of ["manager", "root", "root accessor", "permission", "generation", "session ID"]) {
 		it(`rejects a revoked ${revoked} between protocol resolution and delivery`, async () => {
 			const manager = owner.getArtifactManager()!;
 			const id = await manager.save("secret", "note");
 			const store = manager.getManagedStore()!;
 			const read = store.readRangeExpectedSync.bind(store);
+			const sessionId = owner.getSessionId();
+			const generation = owner.getSessionIdentityGeneration();
 			let expired = false;
 			spyOn(store, "readRangeExpectedSync").mockImplementation((...args) => {
 				const bytes = read(...args);
@@ -210,6 +214,11 @@ describe("ReadTool managed artifact authority", () => {
 				isArtifactManagerAuthorized: () => !expired || revoked !== "permission",
 				getArtifactsDir: () => (expired && revoked === "root" ? tempDir : manager.dir),
 				getAuthorizedArtifactsDirs: () => [],
+				getSessionId: () => (expired && revoked === "session ID" ? "successor" : sessionId),
+				getSessionIdentityGeneration:
+					revoked === "session ID"
+						? undefined
+						: () => (expired && revoked === "generation" ? generation + 1 : generation),
 			};
 			await expect(readInternalUrl(expiring, `artifact://${id}`)).rejects.toThrow("not authorized");
 			expect(expired).toBe(true);
@@ -261,6 +270,22 @@ describe("ReadTool managed artifact authority", () => {
 });
 
 describe("ReadTool artifact:// / agent:// tree authorization (tool boundary)", () => {
+	it("rejects a delayed agent output when only the SDK manager token changes", async () => {
+		const manager = SessionManager.create(tempDir, SessionManager.explicitDestination(tempDir));
+		try {
+			await writeAgentOutput(manager.getArtifactManager()!.dir, "0-Parent", "prior output");
+			const session = toolSessionFor(manager, tempDir);
+			let token = Symbol();
+			session.getArtifactOwnerToken = () => token;
+			const pending = readInternalUrl(session, "agent://0-Parent");
+			token = Symbol();
+			await expect(pending).rejects.toThrow("not authorized");
+			expect(textOf(await readInternalUrl(session, "agent://0-Parent"))).toContain("prior output");
+		} finally {
+			await manager.close();
+		}
+	});
+
 	it("wraps selected SSH artifact text as untrusted without changing other artifact types", async () => {
 		const manager = SessionManager.create(tempDir, SessionManager.explicitDestination(tempDir));
 		const artifactsDir = manager.getArtifactManager()!.dir;

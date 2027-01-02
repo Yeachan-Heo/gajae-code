@@ -17,6 +17,7 @@ import {
 	getAgentDir,
 	getConfigRootDir,
 	getEffectiveLogsDir,
+	getEscapingLegacyAgentDir,
 	getNativesDir,
 	getPluginsDir,
 	getProjectDir,
@@ -51,6 +52,7 @@ import { ConfigDirectoryError } from "./config/machine-identity";
 import {
 	activateModelProfile,
 	applyModelProfileRuntimeBindings,
+	isProjectSourcedModelProfileDefault,
 	ModelProfileCredentialError,
 } from "./config/model-profile-activation";
 import { UnknownModelProfileError } from "./config/model-profile-contract";
@@ -111,6 +113,7 @@ import {
 	type SessionLocatorV2,
 } from "./sdk/broker/session-index";
 import { daemonPaths } from "./sdk/bus/daemon-paths";
+import { hasPendingDaemonRetirement } from "./sdk/bus/daemon-recovery-fence";
 import {
 	type CreateAgentSessionOptions,
 	type CreateAgentSessionResult,
@@ -129,7 +132,7 @@ import { isUnsentTurnRefusal } from "./session/internal/prompt-ingress-refusal";
 import { probeHeldSessions, resolveSessionOwnership } from "./session/internal/session-claim-set";
 import { SessionMigrationBusyError } from "./session/internal/session-open-errors";
 import { composeOperatorMessage, operatorErrorMessage } from "./session/operator-error-message";
-import { markInteractiveParent, setPrimaryControlSurface } from "./session/primary-control-surface";
+import { markInteractiveParent, markPrintParent, setPrimaryControlSurface } from "./session/primary-control-surface";
 import { excludeMetadataOnlySessions } from "./session/resume-picker-filter";
 import {
 	isConfinementSupported,
@@ -139,6 +142,8 @@ import {
 } from "./session/session-confinement";
 import { checkSessionHandover, handOverSession, type SessionHandoverWaitOptions } from "./session/session-handover";
 import {
+	establishHostStorageIdentityForSessionManager,
+	hostStorageModuleForSessionManager,
 	resolveResumableSession,
 	SESSION_OVERSIZED_RECOVERY_MESSAGE,
 	SessionArtifactCapacityError,
@@ -206,6 +211,17 @@ async function recoverPendingNotificationDaemonRetirement(settingsInstance: Sett
 			error: error instanceof Error ? error.message : String(error),
 		});
 	}
+}
+
+/**
+ * Older versions resolved some rooted config directory names outside the home
+ * directory. An update started by one of them leaves its recovery marker there,
+ * where this version's startup recovery does not look.
+ */
+async function strandedNotificationRecoveryWarning(): Promise<string | undefined> {
+	const agentDir = getEscapingLegacyAgentDir();
+	if (agentDir === undefined || !(await hasPendingDaemonRetirement(agentDir))) return undefined;
+	return `An earlier update stopped notification daemons under ${agentDir} and did not finish. GJC_CONFIG_DIR or PI_CONFIG_DIR points outside the home directory, which is no longer supported. Set GJC_CODING_AGENT_DIR to ${agentDir} and start gjc again to restore them.`;
 }
 
 async function checkForNewVersion(
@@ -628,6 +644,8 @@ async function applyStartupModelProfilesWithPolicy(
 			runtimeBindingsOnly?: boolean;
 			userSelectionRevision?: number;
 			projectSourcedDefault?: boolean;
+			/** A startup default profile is inherited global state, not an explicit session choice. */
+			inheritedGlobalDefault?: boolean;
 		} = {},
 	): Promise<boolean> => {
 		const isCurrent =
@@ -659,6 +677,7 @@ async function applyStartupModelProfilesWithPolicy(
 					},
 					{
 						persistDefault,
+						...(options.inheritedGlobalDefault ? { recordSessionScoped: false } : {}),
 						thinkingLevelOverride: options.thinkingLevelOverride,
 						isCurrent,
 					},
@@ -710,11 +729,45 @@ async function applyStartupModelProfilesWithPolicy(
 	// deferred `--model <pattern>` path resolved inside createAgentSession.
 	const explicitModel = args.parsedArgs.model ? (args.startupModel ?? args.session.model) : undefined;
 	const defaultProfile = args.settings.get("modelProfile.default");
-	const defaultProfileResolution = args.settings.getResolutionSnapshot()["modelProfile.default"];
-	const defaultProfileProjectSourced =
-		defaultProfile !== undefined &&
-		defaultProfileResolution.origin === "project" &&
-		defaultProfileResolution.layers.includes("project");
+	const restoredChain = args.session.getConfiguredModelChainState?.("default");
+	const restoredProfileState = args.session.getSessionModelProfileState?.();
+	const usesCurrentDefault = args.settings.get("session.resumeModelBehavior") === "useCurrentDefault";
+	// A session-owned preset wins over the global default. A session model choice
+	// or explicit startup --model keeps its model while the global profile still
+	// supplies the remaining roles.
+	const restoredProfileExplicitlyCleared =
+		restoredChain?.origin === "model_selection" && restoredProfileState?.preset === null;
+	const skipDefaultProfile =
+		args.parsedArgs.mpreset === undefined &&
+		!usesCurrentDefault &&
+		(args.session.wasSessionProfileRestored?.() === true ||
+			(restoredChain !== undefined &&
+				!restoredChain.preserveGlobalProfile &&
+				!["legacy_session", "profile-activation", "startup-override"].includes(restoredChain.origin) &&
+				(restoredChain.origin !== "model_selection" || restoredProfileExplicitlyCleared)));
+	const preserveSessionModel =
+		!usesCurrentDefault &&
+		((explicitModel !== undefined && restoredProfileState?.sessionScoped === true) ||
+			(restoredChain !== undefined && ["startup-override", "model_selection"].includes(restoredChain.origin)));
+	// A resumed session that keeps its own usable saved model (resolved from its saved
+	// chain) must still start when the inherited global preset is missing credentials:
+	// report the unapplied roles, do not replace or fail the saved model.
+	const sessionModel = args.session.model;
+	const sessionKeepsOwnModel =
+		!usesCurrentDefault &&
+		sessionModel !== undefined &&
+		restoredChain !== undefined &&
+		((preserveSessionModel && ["startup-override", "model_selection"].includes(restoredChain.origin)) ||
+			(restoredChain.origin === "legacy_session" && restoredChain.entries.length === 1)) &&
+		restoredChain.entries.some(entry => {
+			const parsed = parseModelString(entry);
+			return parsed?.provider === sessionModel.provider && parsed.id === sessionModel.id;
+		});
+	const defaultProfileProjectSourced = isProjectSourcedModelProfileDefault(
+		args.settings,
+		defaultProfile,
+		args.modelRegistry.getModelProfiles?.() ?? new Map(),
+	);
 	const preferCachedProfiles =
 		(args.preferCachedModels === true && args.parsedArgs.mpreset !== undefined) ||
 		(args.preferCachedDefaultProfile === true && defaultProfile !== undefined);
@@ -727,18 +780,19 @@ async function applyStartupModelProfilesWithPolicy(
 		profilePassFailures = [];
 		unhandledProfileName = undefined;
 		let applied = true;
-		if (defaultProfile && (!profileNames || profileNames.has(defaultProfile))) {
+		if (defaultProfile && !skipDefaultProfile && (!profileNames || profileNames.has(defaultProfile))) {
 			applied =
 				(await applyProfile(defaultProfile, false, {
 					thinkingLevelOverride: args.settings.has("defaultThinkingLevel")
 						? args.settings.get("defaultThinkingLevel")
 						: undefined,
-					tolerateCredentialError: tolerateDefaultProfileFailure,
+					tolerateCredentialError: tolerateDefaultProfileFailure || sessionKeepsOwnModel,
 					tolerateUnknownDefault:
 						onUnknownDefault !== undefined || (allowMissingDefault && tolerateDefaultProfileFailure),
-					runtimeBindingsOnly: args.session.hasRecoveredDefaultFallbackChain(),
+					runtimeBindingsOnly: args.session.hasRecoveredDefaultFallbackChain() || preserveSessionModel,
 					userSelectionRevision,
 					projectSourcedDefault: defaultProfileProjectSourced,
+					inheritedGlobalDefault: true,
 				})) && applied;
 		}
 		if (args.parsedArgs.mpreset && (!profileNames || profileNames.has(args.parsedArgs.mpreset))) {
@@ -2453,6 +2507,8 @@ export async function registerDirectSession(
 
 	const register = async (sessionId: string): Promise<void> => {
 		const locator = await resolveSessionLocator(activeManager.getCwd(), agentDir);
+		const hostStorageModule = hostStorageModuleForSessionManager(activeManager);
+		const hostStorageIdentity = establishHostStorageIdentityForSessionManager(activeManager);
 		try {
 			await sessionIndex.append({
 				type: "host_registered",
@@ -2461,6 +2517,8 @@ export async function registerDirectSession(
 				endpointGeneration: 0,
 				pid: process.pid,
 				...(activeManager.isFilesystemConfined?.() === true ? { filesystemScope: "cwd" as const } : {}),
+				...(hostStorageModule === undefined ? {} : { hostStorageModule }),
+				...(hostStorageIdentity === undefined ? {} : { hostStorageIdentity }),
 				...(directSessionIncarnation ? { processIncarnation: directSessionIncarnation } : {}),
 				...(dependencies.masterRole && directSessionIncarnation
 					? {
@@ -3177,6 +3235,11 @@ export async function runRootCommand(
 	// A prior updater may have been interrupted after retiring notification
 	// daemons but before recovering them from the installed runtime.
 	await recoverPendingNotificationDaemonRetirement(settingsInstance);
+	const strandedRecoveryWarning = await strandedNotificationRecoveryWarning();
+	if (strandedRecoveryWarning) {
+		if (isInteractive) notifs.push({ kind: "warn", message: strandedRecoveryWarning });
+		else process.stderr.write(`${chalk.yellow(`Warning: ${strandedRecoveryWarning}`)}\n`);
+	}
 
 	// Plan mode switches to the `plan` model role; --plan / GJC_PLAN_MODEL override it
 	// for this run only (ephemeral, not persisted).
@@ -3481,7 +3544,9 @@ export async function runRootCommand(
 	};
 	sessionOptions.hasUI = isInteractive;
 	sessionOptions.notificationHostModeSupported = isInteractive;
-	sessionOptions.sdkHostModeSupported = isInteractive;
+	// Print parents also need a private SDK host endpoint for authenticated
+	// parent-owner enrollment; ACP itself is broker-backed and builds no local session.
+	sessionOptions.sdkHostModeSupported = isInteractive || mode !== "acp";
 	setPrimaryControlSurface(sessionOptions, "cli");
 	sessionOptions.settings = settingsInstance;
 	sessionOptions.masterModeContext = masterModeContext;
@@ -3585,10 +3650,8 @@ export async function runRootCommand(
 	// /new, /resume and forks replace the manager's session id in this same process.
 	// Follow it, or the broker index keeps listing the predecessor as live forever.
 	//
-	// The extension context is not a usable source here: `ExtensionRunner` is
-	// constructed with the startup manager and `createContext()` keeps handing that
-	// facade back, while a bounded cold-sidecar fork replaces only the session's own
-	// manager. Read the live session at dispatch time instead.
+	// Extension contexts capture a read-only facade per invocation. Registration
+	// needs the live manager itself, including after a bounded cold-sidecar fork.
 	let liveSession: AgentSession | undefined;
 	sessionOptions.extensions = [
 		...(sessionOptions.extensions ?? []),
@@ -3609,8 +3672,12 @@ export async function runRootCommand(
 			pi.on("agent_end", sync);
 		},
 	];
-	if (isInteractive && !parsedArgs.apiKey && !parsedArgs.noTools && sessionOptions.extensions.length === 1) {
-		markInteractiveParent(sessionOptions, authStorage, modelRegistry, sessionOptions.extensions[0]);
+	if (!parsedArgs.noTools && sessionOptions.extensions.length === 1) {
+		if (isInteractive) {
+			markInteractiveParent(sessionOptions, authStorage, modelRegistry, sessionOptions.extensions[0]);
+		} else if (mode !== "acp") {
+			markPrintParent(sessionOptions, authStorage, modelRegistry, sessionOptions.extensions[0]);
+		}
 	}
 	const createAgentSessionImpl = deps.createAgentSession ?? createAgentSession;
 	const createSession: CreateSessionForMain = async (options, context): Promise<CreateAgentSessionResult> => {
@@ -3668,10 +3735,12 @@ export async function runRootCommand(
 		applyCliRuntimeApiKeyOverride(authStorage, parsedArgs.apiKey, session.model);
 		// Herdr integration: report gjc lifecycle state when running in a herdr TUI
 		// pane (`herdr pane report-agent`) or an herdr-core terminal (OSC 7501).
-		installHerdrReporter(listener => session.subscribe(listener), {
-			background: session.getBackgroundActivity(),
+		const background = session.getBackgroundActivity();
+		installHerdrReporter(listener => session.subscribe(listener), { background });
+		installHerdrCoreStatusReporter(listener => session.subscribe(listener), {
+			interactive: isInteractive,
+			background,
 		});
-		installHerdrCoreStatusReporter(listener => session.subscribe(listener), { interactive: isInteractive });
 
 		// Exact MCP capability attaches at the root interactive entry point.
 		// Granted by creation path, not by call order:

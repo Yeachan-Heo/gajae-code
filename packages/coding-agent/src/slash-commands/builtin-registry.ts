@@ -309,7 +309,7 @@ function providerSetupUsage(): string {
 	return [
 		"Provider onboarding",
 		"Presets: /provider add --preset <id> [--force]",
-		"Preset IDs and aliases include minimax, zai, alibaba, cline, command-code, goat, ionet, runcrate, cheaper-inference, standardcompute, uberllm, martllm, requesty, llmtr, worldrouter, teamorouter, atlara, aigrow, airub, straitly, impact-relay, hopscotch, morse, kunavo, bf16, xindu, droprouter, flatkey, gmicloud, haryai, voight, nodecode, oaklm, and trustedrouter.",
+		"Preset IDs and aliases include minimax, zai, alibaba, cline, command-code, goat, ionet, runcrate, cheaper-inference, standardcompute, uberllm, martllm, requesty, llmtr, worldrouter, teamorouter, atlara, aigrow, airub, straitly, impact-relay, hopscotch, morse, kunavo, bf16, xindu, droprouter, flatkey, gmicloud, haryai, voight, nodecode, oaklm, trustedrouter, infron, aiapi-network, quicksilverpro, and wafer.",
 		`API providers: ${MODEL_ONBOARDING_API_PROVIDER_COMMAND} [--force]`,
 		`Available presets:\n${formatProviderPresetList()}`,
 		"Credential status: /provider status",
@@ -473,7 +473,7 @@ function reportMcpControlFailure(runtime: BuiltinSlashCommandRuntime, subcommand
 
 /** One status row. Arrays keep the historical comma join; controls never reach the terminal. */
 function formatModelSelectorForStatus(value: ModelSelectorValue | undefined): string {
-	if (value == null) return "(unset)";
+	if (value == null || (Array.isArray(value) && value.length === 0)) return "(unset)";
 	const raw = typeof value === "string" ? value : value.join(",");
 	return sanitizeDisplayLine(raw);
 }
@@ -488,7 +488,11 @@ function formatModelAssignmentSummary(runtime: SlashCommandRuntime): string {
 	for (const targetId of GJC_MODEL_ASSIGNMENT_TARGET_IDS) {
 		const target = GJC_MODEL_ASSIGNMENT_TARGETS[targetId];
 		const modelSelector =
-			target.settingsPath === "modelRoles" ? runtime.settings.getModelRole(targetId) : agentModelOverrides[targetId];
+			target.settingsPath === "modelRoles"
+				? typeof runtime.session.getEffectiveModelRole === "function"
+					? runtime.session.getEffectiveModelRole(targetId)
+					: runtime.settings.getModelRole(targetId)
+				: agentModelOverrides[targetId];
 		lines.push(
 			`  ${target.tag ?? target.id.toUpperCase()} (${target.name}): ${formatModelSelectorForStatus(modelSelector)}`,
 		);
@@ -1198,9 +1202,17 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		subcommands: [
 			{ name: "set", description: "Set or replace the goal", usage: "<objective>" },
 			{ name: "show", description: "Show current goal details" },
-			{ name: "pause", description: "Pause the current goal" },
+			{ name: "pause", description: "Human pause: park the inline goal; does not interrupt the running turn" },
 			{ name: "resume", description: "Resume a paused goal" },
-			{ name: "drop", description: "Drop the current goal" },
+			{
+				name: "drop",
+				description: "Human drop: remove the inline goal after confirmation; does not abandon Ultragoal",
+				usage: "[--force]",
+			},
+			{
+				name: "drop --force",
+				description: "Human-only force drop: stop and abandon Ultragoal; preserve audit history",
+			},
 		],
 		inlineHint: "[objective]",
 		allowArgs: true,

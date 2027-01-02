@@ -2,20 +2,26 @@ import { expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getBundledModel } from "@gajae-code/ai";
-import { TempDir } from "@gajae-code/utils";
+import * as native from "@gajae-code/natives";
+import { getAgentDir, setAgentDir, TempDir } from "@gajae-code/utils";
+import { AsyncJobManager } from "../src/async";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import type { BashResult } from "../src/exec/bash-executor";
+import { sessionRuntimeDir } from "../src/gjc-runtime/session-layout";
 import { AgentRegistry } from "../src/registry/agent-registry";
 import { createAgentSession } from "../src/sdk/session";
 import { getSessionClientControls } from "../src/sdk/session-client-controls";
+import { ArtifactManager } from "../src/session/artifacts";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
+import type { ToolSession } from "../src/tools";
 
 async function fixture(
 	managed: boolean | "explicit" = false,
 	beforeFactory?: (manager: SessionManager) => void,
 	providerSessionId?: string,
+	options?: { settings?: Settings; toolNames?: string[] },
 ) {
 	const root = TempDir.createSync("@sdk-control-move-");
 	const auth = await AuthStorage.create(":memory:");
@@ -36,11 +42,11 @@ async function fixture(
 		modelRegistry: new ModelRegistry(auth, path.join(cwd, "models.yml")),
 		agentId: `move-owner-${crypto.randomUUID()}`,
 		agentRegistry: new AgentRegistry(),
-		settings: Settings.isolated({ "compaction.enabled": false }),
+		settings: options?.settings ?? Settings.isolated({ "compaction.enabled": false }),
 		sessionManager: manager,
 		disableExtensionDiscovery: true,
 		sdkHostModeSupported: false,
-		toolNames: [],
+		toolNames: options?.toolNames ?? [],
 		skills: [],
 		rules: [],
 		contextFiles: [],
@@ -1341,3 +1347,483 @@ test("move listeners outlive views but unregister at session cleanup", async () 
 		await env.dispose();
 	}
 });
+
+test.each([
+	"managed",
+	"explicit",
+	"memory",
+	"memory round trip",
+])("async Bash keeps original output across a same-session moveTo (%s)", async storage => {
+	const settings = Settings.isolated({
+		"compaction.enabled": false,
+		"async.enabled": true,
+		"bash.autoBackground.enabled": false,
+		"tools.bashOutputHeadBytes": 0,
+		"tools.bashOutputTailBytes": 1,
+	});
+	const env = await fixture(storage === "explicit" ? "explicit" : storage === "managed", undefined, undefined, {
+		settings,
+		toolNames: ["bash"],
+	});
+	using destination = TempDir.createSync("@sdk-bash-move-");
+	const { session } = env;
+	const manager = session.sessionManager;
+	const quote = (value: string): string => `'${value.replace(/'/g, "'\\''")}'`;
+	const counter = path.join(env.cwd, "runs.log");
+	const ready = path.join(env.cwd, "ready");
+	const release = path.join(destination.path(), "release");
+	const expectedOutput = `${"0".repeat(59999)}1\nEND\n`;
+	const command = `printf 'run\\n' >> ${quote(counter)}; printf '%060000d' 1; touch ${quote(ready)}; while [ ! -f ${quote(release)} ]; do sleep 0.02; done; printf '\\nEND\\n'`;
+	const jobs = session.getAsyncJobManager();
+	let jobId: string | undefined;
+	const previousDir = getAgentDir();
+	try {
+		// Explicit transcripts move into the default profile via atomic rename.
+		setAgentDir(env.cwd);
+		if (!storage.startsWith("memory")) await manager.ensureOnDisk();
+		const identity = manager.getSessionIdentityGeneration();
+		const generation = manager.getCwdGeneration();
+		const bash = session.getToolByName("bash");
+		if (!bash) throw new Error("Expected Bash tool");
+		const started = await bash.execute("sdk-bash-move", { command, async: true });
+		jobId = (started.details as { async?: { jobId: string } } | undefined)?.async?.jobId;
+		if (!jobId) throw new Error("Expected async Bash job");
+		const job = jobs?.getJob(jobId);
+		if (!job) throw new Error("Expected owned async Bash job");
+		let startedOutput = false;
+		for (let attempt = 0; attempt < 500; attempt += 1) {
+			if (await Bun.file(ready).exists()) {
+				startedOutput = true;
+				break;
+			}
+			await Bun.sleep(10);
+		}
+		expect(startedOutput).toBe(true);
+		await manager.moveTo(destination.path());
+		expect(manager.getCwd()).toBe(path.resolve(destination.path()));
+		if (storage === "memory round trip") {
+			await manager.moveTo(env.cwd);
+			expect(manager.getCwd()).toBe(env.cwd);
+			expect(manager.getSessionFile()).toBeUndefined();
+		}
+		expect(manager.getCwdGeneration()).toBeGreaterThan(generation);
+		expect(manager.getSessionIdentityGeneration()).toBe(identity);
+		await Bun.write(release, "release");
+		await job.promise;
+		const artifactIds = Array.from(
+			(job.resultText ?? "").matchAll(/artifact:\/\/([A-Za-z0-9_-]+)/g),
+			match => match[1],
+		);
+		const artifactManager = manager.getArtifactManager();
+		const originals: Array<string | undefined> = [];
+		for (const artifactId of artifactIds) {
+			if (artifactId) originals.push(await artifactManager?.readRange(artifactId));
+		}
+		expect(originals).toContain(expectedOutput);
+		expect((await Bun.file(counter).text()).split("\n").filter(Boolean)).toEqual(["run"]);
+	} finally {
+		setAgentDir(previousDir);
+		await Bun.write(release, "release");
+		const running = jobId ? jobs?.getJob(jobId) : undefined;
+		if (running?.status === "running") {
+			jobs?.cancel(running.id);
+			await running.promise.catch(() => undefined);
+		}
+		await env.dispose();
+	}
+}, 20_000);
+
+test("explicit transcript roundtrip rescans Task output allocation", async () => {
+	const env = await fixture("explicit", undefined, undefined, { toolNames: ["job"] });
+	const { session } = env;
+	const manager = session.sessionManager;
+	let target: SessionManager | undefined;
+	try {
+		await env.auth.set("openai", { type: "api_key", key: "transcript-roundtrip-credential" });
+		manager.appendModelChange("openai/gpt-4o-mini", "default");
+		manager.appendMessage({ role: "user", content: "transcript A", timestamp: 1 });
+		await manager.ensureOnDisk();
+		const sourceId = manager.getSessionId();
+		const sourceFile = manager.getSessionFile();
+		const sourceDir = manager.getArtifactsDir();
+		if (!sourceFile || !sourceDir) throw new Error("Expected persisted explicit transcript A");
+
+		const job = session.getToolByName("job") as unknown as
+			| { materialize?: () => Promise<{ session?: ToolSession }> }
+			| undefined;
+		if (!job?.materialize) throw new Error("Expected materialized SDK job tool");
+		const toolSession = (await job.materialize()).session;
+		const outputManager = toolSession?.agentOutputManager;
+		if (!outputManager) throw new Error("Expected SDK agent output manager");
+		expect(await outputManager.allocateBatch(["Prime"])).toEqual(["0-Prime"]);
+		await fs.mkdir(sourceDir, { recursive: true });
+		await fs.writeFile(path.join(sourceDir, "0-Prime.md"), "prime output");
+
+		target = SessionManager.create(env.cwd, SessionManager.explicitDestination(path.join(env.cwd, "sessions")));
+		target.appendModelChange("openai/gpt-4o-mini", "default");
+		target.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "switch target" }],
+			api: "openai-completions",
+			provider: "openai",
+			model: "gpt-4o-mini",
+			stopReason: "stop",
+			timestamp: 1,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+		});
+		await target.flush();
+		const targetFile = target.getSessionFile();
+		if (!targetFile) throw new Error("Expected persisted explicit transcript B");
+		await target.close();
+		expect(await session.switchSession(targetFile)).toBe(true);
+		expect(manager.getSessionId()).not.toBe(sourceId);
+
+		// Another session writes into transcript A's artifact directory while this
+		// session is on B. No Task runs on B, so only the transcript generation
+		// proves that returning to A must rescan instead of reusing the cached key.
+		await fs.writeFile(path.join(sourceDir, "1-Review.md"), "existing review result");
+		expect(await session.switchSession(sourceFile)).toBe(true);
+		expect(manager.getSessionId()).toBe(sourceId);
+		expect(manager.getSessionFile()).toBe(sourceFile);
+		expect(await outputManager.allocateBatch(["Review"])).toEqual(["2-Review"]);
+		expect(await fs.readFile(path.join(sourceDir, "0-Prime.md"), "utf8")).toBe("prime output");
+		expect(await fs.readFile(path.join(sourceDir, "1-Review.md"), "utf8")).toBe("existing review result");
+	} finally {
+		await target?.close();
+		await env.dispose();
+	}
+});
+
+test("nested admission refusal cannot release the outer move's job endpoint and Task reservations", async () => {
+	using destination = TempDir.createSync("@sdk-nested-admission-destination-");
+	using nestedDestination = TempDir.createSync("@sdk-nested-admission-nested-");
+	let nestedError: unknown;
+	let nestedAttempted = false;
+	const env = await fixture(
+		"explicit",
+		manager => {
+			manager.registerAfterMoveListener(async move => {
+				if (move.newCwd !== path.resolve(destination.path())) return;
+				nestedAttempted = true;
+				try {
+					await manager.moveTo(nestedDestination.path());
+				} catch (error) {
+					nestedError = error;
+				}
+			});
+		},
+		"sdk-control-move-nested-admission",
+	);
+	const previousDir = getAgentDir();
+	try {
+		setAgentDir(env.cwd);
+		const { session } = env;
+		const manager = session.sessionManager;
+		manager.appendMessage({ role: "user", content: "nested admission fixture", timestamp: 1 });
+		await manager.ensureOnDisk();
+		const previousFile = manager.getSessionFile();
+		if (!previousFile) throw new Error("Expected persisted explicit session fixture");
+		const oldTaskPathStore = path.resolve(previousFile.slice(0, -6));
+		const jobs = session.getAsyncJobManager();
+		if (!jobs) throw new Error("Expected owned async job manager");
+		const endpointBefore = AsyncJobManager.endpointIdOf(jobs);
+		expect(endpointBefore).toBeDefined();
+
+		await manager.moveTo(destination.path());
+
+		expect(nestedAttempted).toBe(true);
+		expect(String(nestedError)).toContain("Coordinator rescope barrier is already active");
+		expect(manager.getCwd()).toBe(path.resolve(destination.path()));
+		const endpointAfter = AsyncJobManager.endpointIdOf(jobs);
+		expect(endpointAfter).toBeDefined();
+		expect(endpointAfter).not.toBe(endpointBefore);
+		expect(AsyncJobManager.forEndpoint(endpointBefore!)).toBeUndefined();
+		expect(AsyncJobManager.forEndpoint(endpointAfter!)).toBe(jobs);
+
+		let probeError: unknown;
+		try {
+			const probeId = jobs.register("task", "nested-admission-probe", async () => "unexpected", {
+				taskPathStore: oldTaskPathStore,
+			});
+			jobs.cancel(probeId);
+		} catch (error) {
+			probeError = error;
+		}
+		expect(probeError).toBeInstanceOf(Error);
+		expect(String(probeError)).toContain("Session Task output path has moved.");
+	} finally {
+		setAgentDir(previousDir);
+		await env.dispose();
+	}
+});
+
+test("move recovery blocks common dispatch admission and rechecks after the cwd lease", async () => {
+	const env = await fixture(false, undefined, undefined, { toolNames: ["read"] });
+	try {
+		const manager = env.session.sessionManager;
+		const tool = env.session.getToolForExecution("read");
+		if (!tool) throw new Error("Expected guarded read tool");
+		const recovery = spyOn(manager, "requiresMoveRecovery");
+		try {
+			recovery.mockReturnValue(true);
+			await expect(
+				tool.execute("sdk-move-recovery-entry", { path: path.join(env.cwd, "missing.txt") }),
+			).rejects.toThrow("session_move_recovery_required");
+			let calls = 0;
+			recovery.mockImplementation(() => {
+				calls += 1;
+				return calls >= 2;
+			});
+			await expect(
+				tool.execute("sdk-move-recovery-recheck", { path: path.join(env.cwd, "missing.txt") }),
+			).rejects.toThrow("session_move_recovery_required");
+			expect(calls).toBe(2);
+		} finally {
+			recovery.mockRestore();
+		}
+	} finally {
+		await env.dispose();
+	}
+});
+
+test("existing SDK control owner renewal rejects move recovery state", async () => {
+	const env = await fixture();
+	const { session } = env;
+	const manager = session.sessionManager;
+	try {
+		const old = getSessionClientControls(session);
+		expect(old.retired).toBe(false);
+		const recovery = spyOn(manager, "requiresMoveRecovery").mockReturnValue(true);
+		try {
+			unavailable(session);
+			unavailable(session);
+			expect(old.retired).toBe(true);
+		} finally {
+			recovery.mockRestore();
+		}
+		// The rejected binding stays retired even after the predicate clears.
+		unavailable(session);
+	} finally {
+		await env.dispose();
+	}
+});
+
+test("managed move effect capture fences relocated path-backed Task authority and keeps managed and external grants", async () => {
+	using destination = TempDir.createSync("@sdk-managed-path-task-move-");
+	using recovery = TempDir.createSync("@sdk-managed-path-task-recovery-");
+	using externalDir = TempDir.createSync("@sdk-managed-external-store-");
+	const previousDir = getAgentDir();
+	const env = await fixture(true);
+	const { session } = env;
+	const manager = session.sessionManager;
+	const jobs = session.getAsyncJobManager();
+	if (!jobs) throw new Error("Expected owned async job manager");
+	let adopted: ArtifactManager | undefined;
+	let external: ArtifactManager | undefined;
+	const startActive = (label: string, taskPathStore?: string) =>
+		jobs.register(
+			"task",
+			label,
+			async ({ signal }) => {
+				const cancelled = Promise.withResolvers<void>();
+				if (!signal.aborted) {
+					signal.addEventListener("abort", () => cancelled.resolve(), { once: true });
+					await cancelled.promise;
+				}
+				return "cancelled";
+			},
+			{ ...(taskPathStore ? { taskPathStore } : {}) },
+		);
+	try {
+		setAgentDir(env.cwd);
+		manager.appendMessage({ role: "user", content: "managed path task move fixture", timestamp: 1 });
+		await manager.ensureOnDisk();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Expected persisted managed transcript");
+		const oldArtifactDir = path.resolve(file.slice(0, -6));
+		const storeDir = path.join(oldArtifactDir, "nested");
+		await fs.mkdir(storeDir, { recursive: true, mode: 0o700 });
+		adopted = new ArtifactManager(storeDir);
+		manager.adoptArtifactManager(adopted);
+		expect(manager.getArtifactsDir()).toBeNull();
+
+		const activeId = startActive("managed-path-active", storeDir);
+		await expect(manager.moveTo(destination.path())).rejects.toThrow("Task output is active");
+		expect(manager.getCwd()).toBe(env.cwd);
+		jobs.cancel(activeId);
+		await jobs.getJob(activeId)?.promise.catch(() => undefined);
+
+		const externalStore = path.resolve(externalDir.path());
+		const movingRecord = {
+			subagentId: "moved-resumable",
+			currentJobId: null,
+			historicalJobIds: [],
+			status: "completed" as const,
+			sessionFile: path.join(storeDir, "moved-resumable.jsonl"),
+			resumable: true,
+			taskPathStore: storeDir,
+		};
+		const managedRecord = {
+			subagentId: "managed-resumable",
+			currentJobId: null,
+			historicalJobIds: [],
+			status: "completed" as const,
+			sessionFile: path.join(storeDir, "managed-resumable.jsonl"),
+			resumable: true,
+		};
+		const externalRecord = {
+			subagentId: "external-resumable",
+			currentJobId: null,
+			historicalJobIds: [],
+			status: "completed" as const,
+			sessionFile: path.join(externalStore, "external-resumable.jsonl"),
+			resumable: true,
+			taskPathStore: externalStore,
+		};
+		for (const record of [movingRecord, managedRecord, externalRecord]) jobs.registerSubagentRecord(record);
+		jobs.registerResumeDescriptor({ subagentId: movingRecord.subagentId, taskPathStore: storeDir, data: {} });
+		jobs.registerResumeDescriptor({ subagentId: managedRecord.subagentId, data: {} });
+		jobs.registerResumeDescriptor({
+			subagentId: externalRecord.subagentId,
+			taskPathStore: externalStore,
+			data: {},
+		});
+
+		await manager.moveTo(destination.path());
+		expect(manager.getCwd()).toBe(path.resolve(destination.path()));
+		expect(movingRecord.resumable).toBe(false);
+		expect(jobs.getResumeDescriptor(movingRecord.subagentId)).toBeUndefined();
+		expect(managedRecord.resumable).toBe(true);
+		expect(jobs.getResumeDescriptor(managedRecord.subagentId)).toBeDefined();
+		expect(externalRecord.resumable).toBe(true);
+		expect(jobs.getResumeDescriptor(externalRecord.subagentId)).toBeDefined();
+		expect(() => jobs.register("task", "late-old-store", async () => "no", { taskPathStore: storeDir })).toThrow(
+			"Session Task output path has moved.",
+		);
+
+		manager.releaseArtifactManager(adopted);
+		adopted = undefined;
+		external = new ArtifactManager(externalStore);
+		manager.adoptArtifactManager(external);
+		const externalActive = startActive("managed-external-active", externalStore);
+		const managedActive = startActive("managed-store-active");
+		await manager.moveTo(recovery.path());
+		expect(manager.getCwd()).toBe(path.resolve(recovery.path()));
+		expect(externalRecord.resumable).toBe(true);
+		expect(jobs.getResumeDescriptor(externalRecord.subagentId)).toBeDefined();
+		expect(managedRecord.resumable).toBe(true);
+		expect(jobs.getResumeDescriptor(managedRecord.subagentId)).toBeDefined();
+		jobs.cancel(externalActive);
+		jobs.cancel(managedActive);
+		await jobs.getJob(externalActive)?.promise.catch(() => undefined);
+		await jobs.getJob(managedActive)?.promise.catch(() => undefined);
+	} finally {
+		if (adopted) manager.releaseArtifactManager(adopted);
+		if (external) manager.releaseArtifactManager(external);
+		setAgentDir(previousDir);
+		await env.dispose();
+	}
+}, 30_000);
+
+test("first SDK owner renewal lookup rejects move recovery without caching a binding", async () => {
+	const env = await fixture();
+	const { session } = env;
+	try {
+		expect(await session.newSession()).toBe(true);
+		for (let i = 0; i < 4; i++) await Promise.resolve();
+		const manager = session.sessionManager;
+		const recovery = spyOn(manager, "requiresMoveRecovery").mockReturnValue(true);
+		try {
+			unavailable(session);
+			unavailable(session);
+		} finally {
+			recovery.mockRestore();
+		}
+		const fresh = getSessionClientControls(session);
+		expect(fresh.retired).toBe(false);
+	} finally {
+		await env.dispose();
+	}
+});
+
+test("native committed rename failure retains the move effect receipt and recovery journal", async () => {
+	using destination = TempDir.createSync("@sdk-move-native-committed-");
+	const previousDir = getAgentDir();
+	const env = await fixture("explicit");
+	const { session } = env;
+	const manager = session.sessionManager;
+	const aborts: Array<{ preserveRecoveryJournal?: boolean }> = [];
+	const afterMoves: unknown[] = [];
+	const removeAbort = manager.registerMoveAbortListener(move => {
+		aborts.push(move);
+	});
+	const removeAfter = manager.registerAfterMoveListener(move => {
+		afterMoves.push(move);
+	});
+	let renamedSource: string | undefined;
+	let renamedDestination: string | undefined;
+	try {
+		setAgentDir(env.cwd);
+		manager.appendMessage({ role: "user", content: "native committed rename fixture", timestamp: 1 });
+		await manager.ensureOnDisk();
+		const oldFile = manager.getSessionFile();
+		if (!oldFile) throw new Error("Expected an explicit session transcript");
+		const realRename = native.renameNoReplacePath;
+		const rename = spyOn(native, "renameNoReplacePath").mockImplementation((source, target) => {
+			const sourcePath = String(source);
+			if (!renamedSource && sourcePath === oldFile) {
+				const actual = realRename(source, target);
+				if (!actual.ok) throw new Error(`Expected the real rename to succeed: ${actual.code ?? actual.reason}`);
+				renamedSource = sourcePath;
+				renamedDestination = String(target);
+				return {
+					ok: false,
+					code: "destination_identity_changed",
+					mutationState: "committed",
+					durabilityState: "not_provable",
+					reason: "identity_violation",
+					primitive: actual.primitive,
+					phase: "terminal_identity",
+					diagnostic: { schemaVersion: 1, collectionState: "unavailable" },
+				};
+			}
+			return realRename(source, target);
+		});
+		try {
+			await expect(manager.moveTo(destination.path())).rejects.toThrow(
+				"Atomic session rename effect receipt is unconfirmed",
+			);
+		} finally {
+			rename.mockRestore();
+		}
+		if (!renamedSource || !renamedDestination) throw new Error("Expected the injected native rename");
+		await expect(fs.access(renamedSource)).rejects.toThrow();
+		expect((await fs.stat(renamedDestination)).isFile()).toBe(true);
+		expect(manager.getCwd()).toBe(env.cwd);
+		expect(manager.getSessionFile()).toBe(oldFile);
+		expect(manager.requiresMoveRecovery()).toBe(true);
+		expect(aborts).toHaveLength(1);
+		expect(aborts[0]?.preserveRecoveryJournal).toBe(true);
+		expect(afterMoves).toHaveLength(0);
+		const resolvedDestination = await fs.realpath(destination.path());
+		const journal = path.join(
+			sessionRuntimeDir(resolvedDestination, manager.getSessionId()),
+			"runtime-state-rescope.json",
+		);
+		expect((await fs.stat(journal)).isFile()).toBe(true);
+		await expect(manager.moveTo(destination.path())).rejects.toThrow("session_move_recovery_required");
+		expect(manager.getCwd()).toBe(env.cwd);
+	} finally {
+		removeAbort();
+		removeAfter();
+		setAgentDir(previousDir);
+		await env.dispose();
+	}
+}, 30_000);

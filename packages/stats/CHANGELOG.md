@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [0.24.5] - 2027-01-02
+
+## [0.24.4] - 2027-01-01
+
+## [0.24.3] - 2026-12-30
+
+## [0.24.2] - 2026-12-30
+
+### Changed
+
+- Replace root `@gajae-code/ai` barrel imports with direct subpath imports in database and parser modules so stats loading avoids pulling provider SDKs into startup graphs.
+
+- Removed unreferenced database helper exports from `stats/src/db.ts`.
+
 ## [0.24.1] - 2026-12-26
 
 ## [0.24.0] - 2026-12-25

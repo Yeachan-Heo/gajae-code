@@ -32,7 +32,9 @@ import {
 import { IsolatedShell } from "@gajae-code/coding-agent/exec/isolated-shell";
 import {
 	DEFAULT_MAX_BYTES,
+	MatchSourceBudget,
 	ORIGINAL_ARTIFACT_UNAVAILABLE,
+	OutputSink,
 	runWithOutputRedaction,
 } from "@gajae-code/coding-agent/session/streaming-output";
 import * as confineSandbox from "@gajae-code/coding-agent/tools/confine-sandbox";
@@ -320,6 +322,7 @@ describe("executeBash", () => {
 		expect(result.output).toContain("minimized\n");
 		expect(result.output).toContain("Bash output artifact save failed: artifact save rejected");
 		expect(result.output).not.toContain("artifact://");
+		expect(result.artifactFailureNoticeText).toBe("Bash output artifact save failed: artifact save rejected");
 	});
 
 	it("does not leak a long sensitive rejection message while preserving exit and failure diagnostic", async () => {
@@ -2796,6 +2799,49 @@ describe("executeBash", () => {
 		expect(sandboxSpy).toHaveBeenCalledWith("printf original", tempDir, expect.any(Object), undefined);
 		expect(snapshotSpy).not.toHaveBeenCalled();
 		expect(snapshotPaths).toEqual([undefined]);
+	});
+
+	it("releases the match-source budget when shell startup or a run rejects", async () => {
+		if (process.platform === "win32") return;
+		vi.spyOn(Settings.prototype, "getShellConfig").mockReturnValue({
+			shell: "/bin/bash",
+			args: ["-c"],
+			env: { PATH: Bun.env.PATH ?? "", HOME: tempDir },
+			prefix: undefined,
+		});
+		const budget = new MatchSourceBudget(8 * 1024);
+		const outputView = { match: "EARLY|END", maxBytes: 1024 };
+		const options = {
+			cwd: tempDir,
+			timeout: 5000,
+			disableShellSnapshot: true,
+			outputView,
+			matchSourceBudget: budget,
+		};
+
+		setShellFactoryForTests(async () => {
+			throw new Error("shell startup failed");
+		});
+		for (let attempt = 0; attempt < 3; attempt++) {
+			await expect(executeBash("echo hi", options)).rejects.toThrow("shell startup failed");
+		}
+
+		setShellFactoryForTests(() => ({
+			run: async () => {
+				throw new Error("shell run failed");
+			},
+			abort: async () => undefined,
+			close: async () => undefined,
+		}));
+		for (let attempt = 0; attempt < 3; attempt++) {
+			await expect(executeBash("echo hi", options)).rejects.toThrow("shell run failed");
+		}
+
+		const sink = new OutputSink({ view: outputView, matchSourceBudget: budget });
+		sink.push(`EARLY\nnext:${"x".repeat(9000)}\nEND\n`);
+		const summary = await sink.dump();
+		expect(summary.output).toContain("1 matching line in the last 8.0KB of output");
+		expect(summary.output).not.toContain("EARLY");
 	});
 
 	it("forwards confineNetworkMode to the sandbox command builder", async () => {

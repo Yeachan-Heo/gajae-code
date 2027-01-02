@@ -14,8 +14,10 @@ import {
 	captureOwnerTreeIfPresent,
 	captureTaskArtifactOwnerDeletionEvidence,
 	newSessionRootReaderStore,
+	TaskArtifactOwnerAccessTestHooks,
 } from "../src/session/internal/task-artifact-owner-access";
 import {
+	immutableDeletionEvidence,
 	OWNER_DIRECTORY,
 	OWNER_MANIFEST,
 	OWNER_RETIREMENT_SCHEMA_VERSION,
@@ -24,6 +26,7 @@ import {
 	ownerIdForSession,
 	ownerRelativePath,
 	parseTaskArtifactOwnerRetirementOutcome,
+	rebindTaskArtifactOwnerDeletionEvidence,
 	type TaskArtifactOwnerDeletionEvidence,
 	type TaskArtifactOwnerLocator,
 	type TaskArtifactOwnerRetirementContinuation,
@@ -202,6 +205,84 @@ describe("task artifact owner native retirement", () => {
 			);
 		}
 		expect(spy).toHaveBeenCalledTimes(2);
+	});
+
+	it("reconciles quarantined descendants with naming provenance after a Windows serial rebind", async () => {
+		const fixture = await makeOwnerFixture();
+		fs.mkdirSync(path.join(fixture.ownerPath, "outer", "inner"), { recursive: true, mode: 0o700 });
+		await Bun.write(path.join(fixture.ownerPath, "outer", "inner", "nested.bin"), "nested payload");
+		fs.chmodSync(path.join(fixture.ownerPath, "outer", "inner", "nested.bin"), 0o600);
+		const currentEvidence = captureTaskArtifactOwnerDeletionEvidence(
+			fixture.context,
+			fixture.sessionId,
+			fixture.locator,
+		);
+		if (!currentEvidence) throw new Error("fixture_evidence_missing");
+		const namingDev = "111111";
+		const volumeGuid = "\\\\?\\volume{11111111-2222-3333-4444-555555555555}";
+		const oldLocator = { ...fixture.locator, directoryDev: namingDev };
+		const oldTree: NativeDirectoryTreeSnapshot = {
+			rootDev: namingDev,
+			rootIno: currentEvidence.treeSnapshot.rootIno,
+			entries: currentEvidence.treeSnapshot.entries.map(entry => ({ ...entry, dev: namingDev })),
+		};
+		const oldEvidence = immutableDeletionEvidence(
+			fixture.sessionId,
+			oldLocator,
+			{ dev: namingDev, ino: currentEvidence.parentIdentity.ino },
+			oldTree,
+			volumeGuid,
+		);
+		const evidence = rebindTaskArtifactOwnerDeletionEvidence(
+			oldEvidence,
+			BigInt(namingDev),
+			BigInt(fixture.locator.directoryDev),
+			"win32",
+			volumeGuid,
+		);
+		const nameFor = (relativePath: string): string => {
+			const entry = oldEvidence.treeSnapshot.entries.find(entry => entry.relativePath === relativePath);
+			if (!entry) throw new Error("fixture_entry_missing");
+			return `.pi-tree-detached-${crypto.createHash("sha256").update(`${entry.relativePath}\0${entry.dev}\0${entry.ino}`).digest("hex")}`;
+		};
+		const removingPath = `${fixture.ownerPath}.removing`;
+		fs.renameSync(fixture.ownerPath, removingPath);
+		const outerName = nameFor("outer");
+		const payloadName = nameFor("outer/inner/nested.bin");
+		fs.renameSync(path.join(removingPath, "outer"), path.join(removingPath, outerName));
+		fs.renameSync(
+			path.join(removingPath, outerName, "inner", "nested.bin"),
+			path.join(removingPath, outerName, "inner", payloadName),
+		);
+		const store = newSessionRootReaderStore(fixture.context);
+		let physical: NativeDirectoryTreeSnapshot;
+		try {
+			const captured = captureOwnerTreeIfPresent(fixture.context, store, fixture.locator.ownerId, removingPath);
+			if (!captured) throw new Error("fixture_physical_tree_missing");
+			physical = captured;
+		} finally {
+			store.close();
+		}
+		const continuation: TaskArtifactOwnerRetirementContinuation = {
+			schemaVersion: OWNER_RETIREMENT_SCHEMA_VERSION,
+			parentIdentity: evidence.parentIdentity,
+			retainedRootPath: removingPath,
+			retainedTreeSnapshot: physical,
+		};
+		verifyTaskArtifactOwnerRetirementContinuation(fixture.context, evidence, continuation);
+		let snapshot: NativeDirectoryTreeSnapshot | undefined;
+		const spy = vi.spyOn(native, "exactRemoveDirectoryTree").mockImplementation((_pathname, expected) => {
+			snapshot = expected;
+			return { ok: false, code: "cleanup_pending", detachedPath: removingPath };
+		});
+		const outcome = retireTaskArtifactOwner(fixture.context, evidence, continuation);
+		expect(spy).toHaveBeenCalledTimes(1);
+		expect(outcome.kind).toBe("cleanup_pending");
+		expect(snapshot?.entries.map(entry => entry.relativePath).sort()).toEqual(
+			evidence.treeSnapshot.entries.map(entry => entry.relativePath).sort(),
+		);
+		const projected = snapshot?.entries.find(entry => entry.relativePath === "outer/inner/nested.bin");
+		expect(projected).toMatchObject({ dev: fixture.locator.directoryDev, quarantineDev: namingDev });
 	});
 
 	it("refuses resurrection of an original child omitted from the prior shrinking ceiling", async () => {
@@ -431,6 +512,39 @@ describe("task artifact owner native retirement", () => {
 		expect(() => verifyTaskArtifactOwnerPhysicalRetirement(fixture.context, fixture.evidence, uncertain)).toThrow(
 			"task_artifact_owner_physical_retirement_unverified",
 		);
+	});
+
+	it("refuses native retirement when persisted evidence volume provenance differs from the live volume", async () => {
+		const fixture = await makeOwnerFixture();
+		const evidence = immutableDeletionEvidence(
+			fixture.evidence.sessionId,
+			fixture.evidence.locator,
+			fixture.evidence.parentIdentity,
+			fixture.evidence.treeSnapshot,
+			"\\\\?\\volume{11111111-2222-3333-4444-555555555555}",
+		);
+		const liveVolume = "\\\\?\\volume{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}";
+		TaskArtifactOwnerAccessTestHooks.platform = "win32";
+		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = pathname => {
+			const stat = fs.lstatSync(pathname, { bigint: true });
+			return {
+				ok: true,
+				platform: "win32",
+				canonicalPath: `${liveVolume}\\owner`,
+				dev: stat.dev.toString(),
+				ino: stat.ino.toString(),
+			};
+		};
+		try {
+			const outcome = retireTaskArtifactOwner(fixture.context, evidence);
+			expect(outcome.kind).toBe("uncertain");
+			if (outcome.kind !== "uncertain") return;
+			expect(outcome.reason).toBe("task_artifact_owner_volume_identity_changed");
+			expect(fs.existsSync(fixture.ownerPath)).toBe(true);
+		} finally {
+			TaskArtifactOwnerAccessTestHooks.platform = undefined;
+			TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = undefined;
+		}
 	});
 
 	it("does not treat canonical absence or historical payloadDurable as physical or fresh payload proof", async () => {

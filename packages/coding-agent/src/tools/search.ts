@@ -5,13 +5,27 @@ import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallb
 import type { GrepMatch, GrepResult, grep as grepFn } from "@gajae-code/natives";
 import type { Component } from "@gajae-code/tui";
 import { Text } from "@gajae-code/tui";
+import { sanitizeDisplayLine } from "@gajae-code/utils";
 import * as z from "zod/v4";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import { ArtifactProtocolHandler } from "../internal-urls/artifact-protocol";
 import { parseInternalUrl } from "../internal-urls/parse";
 import { InternalUrlRouter } from "../internal-urls/router";
 import type { Theme } from "../modes/theme/theme";
-import { DEFAULT_MAX_COLUMN, type TruncationResult, truncateHead } from "../session/streaming-output";
+import { searchAcceptedArtifacts } from "../session/internal/accepted-artifact-search";
+import { retainDiscoverySecretPolicy, revokeArtifactDiscovery } from "../session/internal/artifact-discovery";
+import {
+	artifactDiscoveryFor,
+	guardDiscoveryDelivery,
+	takeDiscoveryDeliveryCheck,
+} from "../session/internal/artifact-discovery-grants";
+import {
+	activeOutputRedactor,
+	DEFAULT_MAX_COLUMN,
+	type TruncationResult,
+	truncateHead,
+} from "../session/streaming-output";
+import { loadOutboundSecretSnapshot } from "../spotlight/config";
 import { Ellipsis, renderStatusLine, renderTreeList, truncateToWidth } from "../tui";
 import type { ToolSession } from ".";
 import {
@@ -21,6 +35,7 @@ import {
 	parseArchivePathCandidates,
 } from "./archive-reader";
 import { grepArtifactContent } from "./artifact-grep";
+import { captureArtifactUrlOwner, guardArtifactDirectories } from "./artifact-owner";
 import { artifactReadContext } from "./artifact-read-context";
 import { confinedGrep } from "./confine-walk";
 import { wrapUntrustedContent } from "./fetch";
@@ -28,7 +43,7 @@ import { createFileRecorder, formatResultPath } from "./file-recorder";
 import { formatGroupedFiles } from "./grouped-file-output";
 import { renderGroupedFileTree } from "./grouped-file-tree";
 import { formatMatchLine } from "./match-line-format";
-import { formatFullOutputReference, type OutputMeta } from "./output-meta";
+import { formatFullOutputReference, hasTruncatedOutput, type OutputMeta } from "./output-meta";
 import {
 	assertLocalOnlyReadPaths,
 	assertLocalOnlyReadPathsResolved,
@@ -96,6 +111,50 @@ const searchSchema = z
 		timeout: z.number().min(0.5).max(60).default(5).describe("timeout in seconds (0.5–60)").optional(),
 	})
 	.strict();
+
+/**
+ * Search formats every match/context line with a line-number gutter, which splits
+ * a multiline secret before outbound redaction can match it. Redact each contiguous
+ * run of undecorated lines before formatting so the secret stays contiguous.
+ */
+function redactContiguousSearchLines(
+	lines: Array<{ lineNumber: number; line: string }>,
+	redact: ((text: string) => string) | undefined,
+): void {
+	if (!redact || lines.length === 0) return;
+	const byNumber = new Map<number, { lineNumber: number; line: string }>();
+	for (const line of lines) {
+		if (!byNumber.has(line.lineNumber)) byNumber.set(line.lineNumber, line);
+	}
+	const unique = [...byNumber.values()].sort((a, b) => a.lineNumber - b.lineNumber);
+	const redactedByNumber = new Map<number, string>();
+	const apply = (start: number, end: number): void => {
+		const text = unique
+			.slice(start, end)
+			.map(line => line.line)
+			.join("\n");
+		const redacted = redact(text);
+		if (redacted === text) return;
+		const parts = redacted.split("\n");
+		if (parts.length !== end - start) {
+			for (let i = start; i < end; i++) redactedByNumber.set(unique[i]!.lineNumber, "[REDACTED]");
+			return;
+		}
+		for (let i = start; i < end; i++) redactedByNumber.set(unique[i]!.lineNumber, parts[i - start]!);
+	};
+	let start = 0;
+	for (let i = 1; i < unique.length; i++) {
+		if (unique[i]!.lineNumber !== unique[i - 1]!.lineNumber + 1) {
+			apply(start, i);
+			start = i;
+		}
+	}
+	apply(start, unique.length);
+	for (const line of lines) {
+		const redacted = redactedByNumber.get(line.lineNumber);
+		if (redacted !== undefined) line.line = redacted;
+	}
+}
 
 export type SearchToolInput = z.infer<typeof searchSchema>;
 
@@ -320,6 +379,29 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 		// Recurring real-world failure mode: models omit `paths` for repo-wide
 		// searches. Default to the working directory instead of failing the call.
 		const paths = params.paths ?? ["."];
+		const discovery = paths.includes("artifact://approved");
+		const grant = discovery ? artifactDiscoveryFor(this.session) : undefined;
+		if (
+			discovery &&
+			(!grant ||
+				_toolContext !== undefined ||
+				paths.length !== 1 ||
+				i != null ||
+				gitignore != null ||
+				skip != null ||
+				getActiveWorkspaceConfinement() ||
+				getActiveCredentialBoundary())
+		) {
+			throw new ToolError(
+				"Use artifact discovery only in an approved session with a single selector, pattern and optional timeout",
+			);
+		}
+		const artifactOwner = discovery
+			? undefined
+			: captureArtifactUrlOwner(this.session, paths, {
+					denial: "Session artifact read is not authorized",
+				});
+		const assertArtifactOwner = artifactOwner?.assert;
 		const fetchEnabled = this.session.settings.get("fetch.enabled");
 		assertLocalOnlyReadPaths(paths, fetchEnabled);
 		await assertLocalOnlyReadPathsResolved(paths, this.session.cwd, fetchEnabled);
@@ -340,6 +422,42 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 			const normalizedPattern = pattern.trim();
 			if (!normalizedPattern) {
 				throw new ToolError("Pattern must not be empty");
+			}
+
+			if (grant) {
+				// This is a search selector, never an artifact URL or filesystem path.
+				let policyLoaded = false;
+				try {
+					const secretSnapshot = await loadOutboundSecretSnapshot(this.session.settings);
+					policyLoaded = true;
+					const secretEntries = secretSnapshot?.entries ?? [];
+					throwIfSearchCancelled();
+					retainDiscoverySecretPolicy(this.session, secretEntries);
+					const result = await searchAcceptedArtifacts(
+						grant.scope,
+						pattern,
+						AbortSignal.any([combinedSignal, grant.signal]),
+						secretEntries,
+					);
+					const lines = result.hits.map(({ id, snippet }) => {
+						const line = sanitizeDisplayLine(snippet.replace(/[\t\u2028\u2029]+/gu, " "));
+						return `ID ${id}: ${line}`;
+					});
+					const text = lines.join("\n") || "No approved artifact matches";
+					// Both the model-facing and display text come from this redacted text.
+					const output = toolResult<SearchToolDetails>({ displayContent: text })
+						.text(wrapUntrustedContent(text))
+						.done();
+					const check = "owner" in grant.scope.target ? takeDiscoveryDeliveryCheck(result) : grant.scope.isCurrent;
+					if (!check?.()) throw new Error("artifact_search_scope_revoked");
+					throwIfSearchCancelled();
+					guardDiscoveryDelivery(output, check);
+					return output;
+				} catch {
+					if (!policyLoaded) revokeArtifactDiscovery(this.session);
+					throwIfSearchCancelled();
+					throw new ToolError("Approved artifact discovery is unavailable for this query");
+				}
 			}
 
 			const normalizedSkip = skip === undefined ? 0 : Number.isFinite(skip) ? Math.floor(skip) : Number.NaN;
@@ -386,26 +504,35 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 					rawPaths: resolvedPaths,
 					cwd: this.session.cwd,
 					settings: this.session.settings,
-					getArtifactsDir: this.session.getArtifactsDir,
+					getArtifactsDir: artifactOwner?.getArtifactsDir ?? this.session.getArtifactsDir,
 					mcpManager: this.session.getMcpManager?.(),
-					getAuthorizedArtifactsDirs: this.session.getAuthorizedArtifactsDirs,
+					getAuthorizedArtifactsDirs:
+						artifactOwner?.getAuthorizedArtifactsDirs ?? this.session.getAuthorizedArtifactsDirs,
 					internalUrlAction: "search",
 					captureArtifactPath: async url => {
+						if (!assertArtifactOwner) throw new ToolError("Session artifact read is not authorized");
+						assertArtifactOwner();
 						const handler = InternalUrlRouter.instance().getHandler("artifact");
 						if (!(handler instanceof ArtifactProtocolHandler))
 							throw new ToolError("Artifact capture unavailable");
 						const authority = artifactReadContext(this.session);
-						const artifact = await handler.capture(parseInternalUrl(url), authority.context);
+						const artifact = await handler.capture(parseInternalUrl(url), {
+							...authority.context,
+							...guardArtifactDirectories(authority.context, assertArtifactOwner),
+						});
+						assertArtifactOwner();
 						const file = path.resolve(artifact.sourcePath);
 						authority.validate(file);
 						// Retain proofs, not all input bodies, across a multi-target search.
 						if (!artifacts.has(file))
 							artifacts.set(file, {
 								read() {
+									assertArtifactOwner();
 									authority.validate(file);
 									return artifact.readBytes(0, Math.min(ARTIFACT_GREP_BYTES, artifact.size));
 								},
 								validate() {
+									assertArtifactOwner();
 									authority.validate(file);
 									artifact.validate();
 								},
@@ -711,6 +838,16 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 						}
 						return nextWidth;
 					}, 0);
+					const redactor = activeOutputRedactor();
+					if (redactor) {
+						const emittedLines: Array<{ lineNumber: number; line: string }> = [];
+						for (const match of fileMatches) {
+							if (match.contextBefore) emittedLines.push(...match.contextBefore);
+							emittedLines.push(match);
+							if (match.contextAfter) emittedLines.push(...match.contextAfter);
+						}
+						redactContiguousSearchLines(emittedLines, redactor);
+					}
 					let lastEmittedLine: number | undefined;
 					const gutterPad = " ".repeat(lineNumberWidth + 1);
 					for (const match of fileMatches) {
@@ -808,6 +945,7 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 				if (completedResult) {
 					throwIfSearchCancelled();
 					for (const artifact of artifacts.values()) artifact.validate();
+					assertArtifactOwner?.();
 					throwIfSearchCancelled();
 				}
 			}
@@ -904,7 +1042,8 @@ export const searchToolRenderer = {
 
 		const matchCount = details?.matchCount ?? 0;
 		const fileCount = details?.fileCount ?? 0;
-		const truncation = details?.meta?.truncation;
+		const metaTruncation = details?.meta?.truncation;
+		const truncation = hasTruncatedOutput(metaTruncation) ? metaTruncation : undefined;
 		const limits = details?.meta?.limits;
 		const truncated = Boolean(details?.truncated || truncation || limits?.columnTruncated);
 

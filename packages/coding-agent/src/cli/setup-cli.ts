@@ -46,6 +46,8 @@ import {
 	parseProviderCompatibility,
 	resolveAnthropicCredentialBaseUrlForSetup,
 } from "../setup/provider-onboarding";
+import { installPythonWhisper } from "../stt/downloader";
+import { resolvePython } from "../stt/transcriber";
 
 export type SetupComponent =
 	| "claude"
@@ -752,10 +754,11 @@ async function handleSttSetup(flags: { json?: boolean; check?: boolean }): Promi
 
 	if (!status.whisper.available) {
 		console.log(chalk.dim(`\nInstalling openai-whisper...`));
-		const { resolvePython } = await import("../stt/transcriber");
-		const pythonCmd = resolvePython()!;
-		const result = await $`${pythonCmd} -m pip install -q openai-whisper`.env(projectSafeSpawnEnv()).nothrow();
-		if (result.exitCode !== 0) {
+		try {
+			const pythonCmd = resolvePython();
+			if (!pythonCmd) throw new Error("Python not found");
+			await installPythonWhisper(pythonCmd);
+		} catch {
 			console.error(chalk.red(`\n${theme.status.error} Failed to install openai-whisper`));
 			console.error(chalk.dim("Try manually: pip install openai-whisper"));
 			process.exit(1);
@@ -990,7 +993,11 @@ ${chalk.bold("Provider example:")}
   ${APP_NAME} setup provider --preset voight
   ${APP_NAME} setup provider --preset nodecode
   ${APP_NAME} setup provider --preset oaklm
+  ${APP_NAME} setup provider --preset infron
   ${APP_NAME} setup provider --preset trustedrouter
+  ${APP_NAME} setup provider --preset aiapi-network
+  ${APP_NAME} setup provider --preset quicksilverpro
+  ${APP_NAME} setup provider --preset wafer
   ${APP_NAME} setup provider --preset litellm --base-url https://litellm.example.com/v1
   ${APP_NAME} setup provider --preset openai-compatible-proxy --base-url https://gateway.example.com/v1
   MY_PROVIDER_KEY=sk-... ${APP_NAME} setup provider --compat openai --provider my-oai --base-url https://api.example.com/v1 --api-key-env MY_PROVIDER_KEY --model gpt-example

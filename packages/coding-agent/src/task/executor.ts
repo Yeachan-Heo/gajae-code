@@ -64,9 +64,10 @@ import type { AgentSession, AgentSessionEvent, ForkContextSeed } from "../sessio
 import type { ArtifactManager } from "../session/artifacts";
 import type { AuthStorage } from "../session/auth-storage";
 import type { ClientBridge } from "../session/client-bridge";
+import { type HostSessionStorage, resolveConfiguredHostSessionStorageModule } from "../session/host-session-storage";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "../session/messages";
-import { SessionManager, type SessionMemoryMode } from "../session/session-manager";
-import { FileSessionStorage } from "../session/session-storage";
+import { type SessionArtifactPublication, SessionManager, type SessionMemoryMode } from "../session/session-manager";
+import { FileSessionStorage, type SessionStorage } from "../session/session-storage";
 import { truncateTail } from "../session/streaming-output";
 import { isCanonicalGjcWorkflowSkillFilesystemAlias } from "../skill-state/canonical-skills";
 // Ensure mandatory subagent result extraction is available even when a session is mocked.
@@ -378,6 +379,12 @@ export interface ExecutorOptions {
 	sessionFile?: string | null;
 	persistArtifacts?: boolean;
 	artifactsDir?: string;
+	/**
+	 * Re-proves the launching owner before publishing direct output files.
+	 * Explicit paths bypass managed binding, so a path retired during execution
+	 * must fail before its body or metadata sidecar is written.
+	 */
+	assertOwner?: () => void;
 	/** Path to parent conversation context file */
 	contextFile?: string;
 	/** Whether the parent runtime actually exposes IRC coordination. */
@@ -433,6 +440,8 @@ export interface ExecutorOptions {
 	 */
 	parentArtifactManager?: ArtifactManager;
 	managedPersistence?: ManagedTaskPersistence;
+	/** Host-supplied transcript storage propagated from the parent session, when configured. */
+	hostSessionStorage?: HostSessionStorage;
 	/**
 	 * The parent session's ENDPOINT-owned AsyncJobManager (resolved by the
 	 * TaskTool via its opaque async endpoint accessor, then the process-global
@@ -483,17 +492,33 @@ export interface ExecutorOptions {
 	parentTaskPool?: SessionTaskPool;
 }
 
+function requireManagedTaskStore(manager: ArtifactManager) {
+	const store = manager.getManagedStore();
+	if (!store) throw new Error("Managed task persistence authority is unavailable");
+	return store;
+}
+
+// A namespace manager hides its writable store. Its directory is not an
+// alternative destination for legacy child transcripts or output sidecars.
+export function assertTaskArtifactAuthority(manager: ArtifactManager | null | undefined): void {
+	if (manager?.getManagedRootAuthority()) requireManagedTaskStore(manager);
+}
+
 export class ManagedTaskPersistence {
-	readonly #artifacts: ArtifactManager;
 	readonly #taskId: string;
 	readonly #getArtifacts: () => ArtifactManager;
+	readonly #publication?: () => SessionArtifactPublication | undefined;
 
-	constructor(artifacts: ArtifactManager, taskId: string, getArtifacts: () => ArtifactManager = () => artifacts) {
-		this.#artifacts = artifacts;
+	constructor(
+		artifacts: ArtifactManager,
+		taskId: string,
+		getArtifacts: () => ArtifactManager = () => artifacts,
+		publication?: () => SessionArtifactPublication | undefined,
+	) {
 		this.#taskId = validateAllocatedTaskId(taskId);
 		this.#getArtifacts = getArtifacts;
-		if (!artifacts.getManagedSubtreeRootAuthority())
-			throw new Error("Managed task persistence authority is unavailable");
+		this.#publication = publication;
+		requireManagedTaskStore(artifacts);
 	}
 
 	async openSession(
@@ -502,8 +527,7 @@ export class ManagedTaskPersistence {
 		filesystemScope?: "cwd",
 	): Promise<SessionManager> {
 		const artifacts = this.#getArtifacts();
-		const store = artifacts.getManagedStore();
-		if (!store) throw new Error("Managed task persistence authority is unavailable");
+		const store = requireManagedTaskStore(artifacts);
 		artifacts.assertManagedBinding();
 		const sessionFile = path.join(artifacts.dir, `${this.#taskId}.jsonl`);
 		const session = await SessionManager.openNestedManaged(
@@ -520,35 +544,72 @@ export class ManagedTaskPersistence {
 		return session;
 	}
 	async openStagedSession(cwd: string, attemptId?: string, filesystemScope?: "cwd"): Promise<SessionManager> {
-		const store = this.#artifacts.getManagedStore();
-		if (!store) throw new Error("Managed task persistence authority is unavailable");
-		this.#artifacts.assertManagedBinding();
-		const sessionFile = path.join(this.#artifacts.dir, `${this.#taskId}.jsonl`);
-		const session = await SessionManager.stagedNestedManaged(
-			sessionFile,
-			SessionManager.nestedManagedDestination(store, this.#artifacts.dir),
-			store,
-			undefined,
-			attemptId,
-			filesystemScope,
-			cwd,
-			this.#artifacts,
-		);
-		this.#artifacts.assertManagedBinding();
-		return session;
+		const open = async (parentPublicationHeld: boolean) => {
+			const artifacts = this.#getArtifacts();
+			const store = requireManagedTaskStore(artifacts);
+			artifacts.assertManagedBinding();
+			const sessionFile = path.join(artifacts.dir, `${this.#taskId}.jsonl`);
+			const session = await SessionManager.stagedNestedManaged(
+				sessionFile,
+				SessionManager.nestedManagedDestination(store, artifacts.dir),
+				store,
+				undefined,
+				attemptId,
+				filesystemScope,
+				cwd,
+				artifacts,
+				this.#getArtifacts,
+				parentPublicationHeld,
+			);
+			artifacts.assertManagedBinding();
+			return session;
+		};
+		const publication = this.#publication?.();
+		if (!publication?.withPublication) return open(false);
+		return publication.withPublication(() => open(true));
 	}
 
 	async publishOutput(rawOutput: string, metadata: Uint8Array): Promise<void> {
-		const artifacts = this.#getArtifacts();
-		artifacts.assertManagedBinding();
-		await withArtifactManagerFinalizationTurn(artifacts, () =>
-			artifacts.publishManagedOutputGeneration(
-				`${this.#taskId}.md.selector.json`,
-				`${this.#taskId}.md`,
-				Buffer.from(rawOutput, "utf8"),
-				metadata,
-			),
-		);
+		const publish = async () => {
+			const artifacts = this.#getArtifacts();
+			requireManagedTaskStore(artifacts);
+			artifacts.assertManagedBinding();
+			const assertPublicationOwner = () => {
+				const current = this.#getArtifacts();
+				if (current !== artifacts) throw new Error("Managed Task publication owner changed");
+				current.assertManagedBinding();
+			};
+			await withArtifactManagerFinalizationTurn(artifacts, () => {
+				assertPublicationOwner();
+				return artifacts.publishManagedOutputGeneration(
+					`${this.#taskId}.md.selector.json`,
+					`${this.#taskId}.md`,
+					Buffer.from(rawOutput, "utf8"),
+					metadata,
+					{ assertPublicationOwner },
+				);
+			});
+		};
+		const publication = this.#publication?.();
+		if (!publication?.withPublication) return publish();
+		return publication.withPublication(publish);
+	}
+
+	async publishReviewFindings(findings: ReportFindingDetails[]): Promise<ReviewFindingsArtifactRef> {
+		const publish = async () => {
+			const artifacts = this.#getArtifacts();
+			requireManagedTaskStore(artifacts);
+			artifacts.assertManagedBinding();
+			const assertPublicationOwner = () => {
+				const current = this.#getArtifacts();
+				if (current !== artifacts) throw new Error("Managed Task publication owner changed");
+				current.assertManagedBinding();
+			};
+			return publishReviewFindingsArtifact(artifacts, this.#taskId, findings, assertPublicationOwner);
+		};
+		const publication = this.#publication?.();
+		if (!publication?.withPublication) return publish();
+		return publication.withPublication(publish);
 	}
 }
 
@@ -556,8 +617,9 @@ export function createManagedTaskPersistence(
 	artifacts: ArtifactManager,
 	taskId: string,
 	getArtifacts?: () => ArtifactManager,
+	publication?: () => SessionArtifactPublication | undefined,
 ): ManagedTaskPersistence {
-	return new ManagedTaskPersistence(artifacts, taskId, getArtifacts);
+	return new ManagedTaskPersistence(artifacts, taskId, getArtifacts, publication);
 }
 
 const MAX_REVIEW_FINDINGS_ARTIFACT_BYTES = 16 * 1024 * 1024;
@@ -595,6 +657,7 @@ async function publishReviewFindingsArtifact(
 	manager: ArtifactManager,
 	taskId: string,
 	findings: ReportFindingDetails[],
+	assertOwner?: () => void,
 ): Promise<ReviewFindingsArtifactRef> {
 	const payload: ReviewFindingsArtifactPayload = {
 		version: 1,
@@ -607,9 +670,10 @@ async function publishReviewFindingsArtifact(
 	const sizeBytes = Buffer.byteLength(serialized, "utf8");
 	if (sizeBytes > MAX_REVIEW_FINDINGS_ARTIFACT_BYTES) throw new Error("review findings artifact exceeds limit");
 	const sha256 = createHash("sha256").update(serialized).digest("hex");
-	const artifactId = await withArtifactManagerFinalizationTurn(manager, () =>
-		manager.save(serialized, "review-findings", { maxBytes: sizeBytes }),
-	);
+	const artifactId = await withArtifactManagerFinalizationTurn(manager, () => {
+		assertOwner?.();
+		return manager.save(serialized, "review-findings", { maxBytes: sizeBytes, assertOwner });
+	});
 	return { uri: `artifact://${artifactId}`, sizeBytes, sha256, findingCount: findings.length };
 }
 
@@ -1238,6 +1302,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 		};
 	}
 
+	assertTaskArtifactAuthority(options.parentArtifactManager);
 	// Set up artifact paths and write input file upfront if artifacts dir provided
 	let subtaskSessionFile: string | undefined = options.sessionFile ?? undefined;
 	if (!subtaskSessionFile && options.artifactsDir) {
@@ -2158,58 +2223,88 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 				throw new Error(`Task worktree escapes the confined session root (${options.parentFilesystemRoot}).`);
 			}
 			const persistence = options.managedPersistence;
-			const sessionManager = options.preflightProbe
-				? SessionManager.inMemory(worktree ?? cwd)
-				: options.preflightDurable
-					? persistence
-						? await awaitIssuance(
-								() =>
-									persistence.openStagedSession(
-										childCwd,
-										options.autoroutingAttemptId,
-										options.parentFilesystemRoot ? "cwd" : undefined,
-									),
-								retireSession,
-							)
-						: sessionFile
-							? await awaitIssuance(
-									() =>
-										SessionManager.openStaged(
-											sessionFile,
-											undefined,
-											options.autoroutingAttemptId,
-											options.parentFilesystemRoot ? "cwd" : undefined,
-											childCwd,
-											options.parentArtifactManager,
-										),
-									retireSession,
-								)
-							: SessionManager.inMemory(worktree ?? cwd)
-					: options.managedPersistence
-						? await awaitAbortable(
-								options.managedPersistence.openSession(
-									worktree ?? cwd,
-									subagentSettings.get("sessionMemory.mode"),
-									options.parentFilesystemRoot ? "cwd" : undefined,
-								),
-							)
-						: sessionFile
-							? await awaitAbortable(
-									SessionManager.open(
-										sessionFile,
-										SessionManager.explicitDestination(path.dirname(sessionFile)),
-										new FileSessionStorage(),
-										subagentSettings.get("session.directoryMigration") === "disabled"
-											? "disabled"
-											: "copy-retain",
-										subagentSettings.get("sessionMemory.mode"),
-										// Subagent children claim nothing yet (single-owner design §13 L2).
-										"exempt",
-										options.parentFilesystemRoot ? "create" : "none",
-										options.parentFilesystemRoot ? childCwd : undefined,
-									),
-								)
-							: SessionManager.inMemory(worktree ?? cwd);
+			const hostSessionStorage = options.hostSessionStorage;
+			let configuredHostStorage = false;
+			if (!hostSessionStorage) {
+				try {
+					configuredHostStorage = resolveConfiguredHostSessionStorageModule().kind !== "unset";
+				} catch {
+					configuredHostStorage = true;
+				}
+			}
+			const providerStorageMode = hostSessionStorage !== undefined || configuredHostStorage;
+			const requireFileAlternative = (operation: string): void => {
+				if (providerStorageMode)
+					throw new Error(
+						`Host-provided session storage cannot use FileSessionStorage for ${operation}; refusing to fall back.`,
+					);
+			};
+			const subagentStorage = (): SessionStorage => {
+				if (hostSessionStorage) return hostSessionStorage;
+				if (configuredHostStorage)
+					throw new Error(
+						"Host session storage is configured but was not propagated to the subagent; refusing to open its transcript with FileSessionStorage.",
+					);
+				return new FileSessionStorage();
+			};
+			let sessionManager: SessionManager;
+			if (options.preflightProbe) {
+				sessionManager = SessionManager.inMemory(worktree ?? cwd);
+			} else if (options.preflightDurable) {
+				if (persistence) {
+					requireFileAlternative("staged managed publication");
+					sessionManager = await awaitIssuance(
+						() =>
+							persistence.openStagedSession(
+								childCwd,
+								options.autoroutingAttemptId,
+								options.parentFilesystemRoot ? "cwd" : undefined,
+							),
+						retireSession,
+					);
+				} else if (sessionFile) {
+					requireFileAlternative("staged preflight publication");
+					sessionManager = await awaitIssuance(
+						() =>
+							SessionManager.openStaged(
+								sessionFile,
+								undefined,
+								options.autoroutingAttemptId,
+								options.parentFilesystemRoot ? "cwd" : undefined,
+								childCwd,
+								options.parentArtifactManager,
+							),
+						retireSession,
+					);
+				} else {
+					sessionManager = SessionManager.inMemory(worktree ?? cwd);
+				}
+			} else if (options.managedPersistence) {
+				requireFileAlternative("managed persistence");
+				sessionManager = await awaitAbortable(
+					options.managedPersistence.openSession(
+						worktree ?? cwd,
+						subagentSettings.get("sessionMemory.mode"),
+						options.parentFilesystemRoot ? "cwd" : undefined,
+					),
+				);
+			} else if (sessionFile) {
+				sessionManager = await awaitAbortable(
+					SessionManager.open(
+						sessionFile,
+						SessionManager.explicitDestination(path.dirname(sessionFile)),
+						subagentStorage(),
+						subagentSettings.get("session.directoryMigration") === "disabled" ? "disabled" : "copy-retain",
+						subagentSettings.get("sessionMemory.mode"),
+						// Subagent children claim nothing yet (single-owner design §13 L2).
+						"exempt",
+						options.parentFilesystemRoot ? "create" : "none",
+						options.parentFilesystemRoot ? childCwd : undefined,
+					),
+				);
+			} else {
+				sessionManager = SessionManager.inMemory(worktree ?? cwd);
+			}
 			openedSessionManager = sessionManager;
 			if (options.parentFilesystemRoot) {
 				const sessionCwd = sessionManager.getCwd();
@@ -2620,6 +2715,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					{
 						getModel: () => session.model,
 						getCredentialSessionId: () => session.credentialSessionId,
+						getCanonicalSessionId: () => session.sessionId,
 						isIdle: () => !session.isStreaming,
 						getActivePromptHandle: () => session.activePromptHandle,
 						abort: () => session.abort(),
@@ -2778,11 +2874,14 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 						});
 						await openedSessionManager.refreshStagedCommitSnapshot();
 						checkAbort();
+						openedSessionManager.assertStagedCommitAuthority();
+						openedSessionManager.finalizeStagedCommit();
+						// Visibility is irreversible after promotion authority and finalization, including when a lifecycle listener cancels synchronously.
+						preflightFenceCrossed = true;
+						// Both callbacks are synchronous external surfaces: registration invokes change listeners and start emission invokes lifecycle listeners.
+						// Publish only after finalization and the fence, so listener authority changes or registration failures cannot roll back a visible start.
 						registerLiveHandle();
 						emitLifecycleStart();
-						// Visibility is irreversible, including when a lifecycle listener cancels synchronously.
-						preflightFenceCrossed = true;
-						openedSessionManager.finalizeStagedCommit();
 						finishPublicationCleanup?.();
 						finishPublicationCleanup = undefined;
 					} catch (error) {
@@ -2948,15 +3047,20 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 				error = undefined;
 			} else if (!abortSignal.aborted) {
 				error = formatExecutionError(err);
+				const postFenceBeforeRequest = options.preflightDurable && preflightFenceCrossed && !llmRequestStarted;
 				if (options.preflightDurable && preflightFenceCrossed) {
-					const facts = transportFactsFromError(err) ?? transportFailureFacts(err);
-					preflightFailure = facts
-						? { kind: "transport", class: classifyFallbackTrigger(facts).class }
-						: { kind: "transport", class: "other" };
+					// A callback failure after finalized publication does not describe a
+					// transport failure; the transcript and artifacts are already visible.
+					if (!postFenceBeforeRequest) {
+						const facts = transportFactsFromError(err) ?? transportFailureFacts(err);
+						preflightFailure = facts
+							? { kind: "transport", class: classifyFallbackTrigger(facts).class }
+							: { kind: "transport", class: "other" };
+					}
 				} else if (options.preflightProbe || options.preflightDurable) {
 					preflightFailure = classifyAutoroutingPreflightFailure(err, preflightOperation);
 				}
-				if (!llmRequestStarted)
+				if (!llmRequestStarted && !postFenceBeforeRequest)
 					setupFailure = createSetupFailureSummary(err instanceof AggregateError ? error : err);
 			}
 		} finally {
@@ -3094,9 +3198,18 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 	let reviewFindingsPublicationFailed = false;
 	if (reportFindingDetails && reportFindingDetails.length > 0) {
 		try {
-			const manager = options.parentArtifactManager;
-			if (!manager) throw new Error("review findings artifact authority unavailable");
-			reviewFindingsRef = await publishReviewFindingsArtifact(manager, id, reportFindingDetails);
+			if (options.managedPersistence) {
+				reviewFindingsRef = await options.managedPersistence.publishReviewFindings(reportFindingDetails);
+			} else {
+				const manager = options.parentArtifactManager;
+				if (!manager) throw new Error("review findings artifact authority unavailable");
+				reviewFindingsRef = await publishReviewFindingsArtifact(
+					manager,
+					id,
+					reportFindingDetails,
+					options.assertOwner,
+				);
+			}
 		} catch {
 			reviewFindingsPublicationFailed = true;
 			exitCode = 1;
@@ -3124,13 +3237,17 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 			const lineCount = rawOutput.split("\n").length;
 			const sha256 = createHash("sha256").update(rawOutput).digest("hex");
 			const createdAt = new Date().toISOString();
-			if (!managedPersistence) await Bun.write(path.join(options.artifactsDir, `${id}.md`), rawOutput);
 			const metadataBytes = Buffer.from(
 				JSON.stringify({ id, kind: "agent-output", sizeBytes: byteSize, lineCount, sha256, createdAt }, null, 2),
 				"utf8",
 			);
 			if (managedPersistence) await managedPersistence.publishOutput(rawOutput, metadataBytes);
-			else await Bun.write(path.join(options.artifactsDir, `${id}.md.meta.json`), metadataBytes);
+			else {
+				options.assertOwner?.();
+				await Bun.write(path.join(options.artifactsDir, `${id}.md`), rawOutput);
+				options.assertOwner?.();
+				await Bun.write(path.join(options.artifactsDir, `${id}.md.meta.json`), metadataBytes);
+			}
 			outputMeta = {
 				lineCount,
 				charCount: rawOutput.length,
@@ -3367,6 +3484,8 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 	) {
 		return runSubprocessOnce(options);
 	}
+	// Probe options deliberately strip persistence, so check the parent before spawning one.
+	assertTaskArtifactAuthority(options.parentArtifactManager);
 	const attempts: AutoroutingAttempt[] = [];
 	const consumed = new Set<string>();
 	const skips = buildBoundedRoutingSkips(options.autoroutingSkips);
