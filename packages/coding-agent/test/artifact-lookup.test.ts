@@ -1827,9 +1827,55 @@ describe("named-claim artifact lookup", () => {
 		await manager.save("one", "read");
 		fsSync.writeFileSync(path.join(dir, ".artifact-id-0"), "");
 		expect(await manager.exists("0")).toBe(true);
-		await manager.publishManagedOutputGeneration("selector.json", "0", Buffer.from("out"), Buffer.from("meta"));
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const realPublish = store.publishNoReplace.bind(store);
+		const publish = vi
+			.spyOn(store, "publishNoReplace")
+			.mockImplementation(async (relativePath, bytes, onPublished) => {
+				if (relativePath.startsWith("0.") && relativePath.endsWith(".output")) {
+					started.resolve();
+					await release.promise;
+				}
+				return realPublish(relativePath, bytes, onPublished);
+			});
+		try {
+			const generation = manager.publishManagedOutputGeneration(
+				"selector.json",
+				"0",
+				Buffer.from("out"),
+				Buffer.from("meta"),
+			);
+			await started.promise;
+			expect(await manager.exists("0")).toBe(true);
+			release.resolve();
+			await generation;
+		} finally {
+			publish.mockRestore();
+		}
 		await expect(manager.exists("0")).rejects.toThrow("artifact://0 ambiguous id");
 	});
+
+	it.skipIf(process.platform !== "linux")(
+		"leaves an oversized malformed claim untouched when a path-backed store adds a duplicate",
+		async () => {
+			const previous = ManagedSessionStorageTestHooks.forcePathBacked;
+			ManagedSessionStorageTestHooks.forcePathBacked = true;
+			try {
+				const { store, dir } = await openRoot(0);
+				const oversized = Buffer.alloc(10_000, 0x61);
+				fsSync.writeFileSync(path.join(dir, ".artifact-id-0"), oversized, { flag: "wx", mode: 0o600 });
+				fsSync.writeFileSync(path.join(dir, "0.read.log"), "one", { flag: "wx", mode: 0o600 });
+				const manager = new ArtifactManager(store);
+				await manager.replaceNamed("0.other.log", "two");
+				expect(fsSync.readFileSync(path.join(dir, ".artifact-id-0"))).toEqual(oversized);
+				await expect(manager.exists("0")).rejects.toThrow("artifact://0 ambiguous id");
+			} finally {
+				if (previous === undefined) delete ManagedSessionStorageTestHooks.forcePathBacked;
+				else ManagedSessionStorageTestHooks.forcePathBacked = previous;
+			}
+		},
+	);
 
 	it.skipIf(process.platform !== "linux")("leaves a retained-store claim empty when its path cannot fit", async () => {
 		const { root } = await openRoot(0);

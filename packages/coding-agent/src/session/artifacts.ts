@@ -543,15 +543,22 @@ export class ArtifactManager {
 		let directoryFd: number | undefined;
 		try {
 			if (this.#store) {
-				const current = this.#store.readExpected(claimName);
-				if (!current || current.bytes.byteLength === 0) return;
-				if (!matches(parseArtifactClaimBytes(current.bytes, id))) return;
+				let current: { bytes: Uint8Array } | null | undefined;
 				try {
-					this.#store.replaceSync(claimName, new Uint8Array());
-					this.#noteClaimChange(id);
-					return;
+					current = this.#store.readExpectedBounded(claimName, MAX_ARTIFACT_CLAIM_BYTES);
 				} catch (error) {
-					if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENAMETOOLONG") throw error;
+					if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENAMETOOLONG") return;
+				}
+				if (current !== undefined) {
+					if (!current || current.bytes.byteLength === 0) return;
+					if (!matches(parseArtifactClaimBytes(current.bytes, id))) return;
+					try {
+						this.#store.replaceSync(claimName, new Uint8Array());
+						this.#noteClaimChange(id);
+						return;
+					} catch (error) {
+						if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENAMETOOLONG") throw error;
+					}
 				}
 			}
 			let claimPath = path.join(this.#dir, claimName);
@@ -920,8 +927,6 @@ export class ArtifactManager {
 		this.#assertNamespace();
 		this.#demoteClaimForNamedArtifact(outputFilename);
 		this.#demoteClaimForNamedArtifact(selectorFilename);
-		this.#noteOwnRawPayload(outputFilename);
-		this.#noteOwnRawPayload(selectorFilename);
 		await this.#store.publishNoReplace(outputFilename, outputBytes);
 		assertPublicationOwner?.();
 		this.#assertNamespace();
@@ -981,6 +986,8 @@ export class ArtifactManager {
 				}
 			}
 		}
+		this.#noteOwnRawPayload(outputFilename);
+		this.#noteOwnRawPayload(selectorFilename);
 		this.#noteOwnMutation();
 	}
 	async publishNamedNoReplace(filename: string, input: Uint8Array): Promise<void> {
