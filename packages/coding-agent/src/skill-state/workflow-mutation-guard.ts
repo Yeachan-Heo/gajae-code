@@ -1994,6 +1994,238 @@ function commandListSegments(dequotedView: string): string[] {
 	return dequotedView.split(/[;|&(`\n]/);
 }
 
+const BASH_PIPE_INTERPRETER_BINARY_RE =
+	/^(?:python(?:\d+(?:\.\d+)*)?|pypy(?:\d+(?:\.\d+)*)?|node(?:js)?|bun|deno|ruby|jruby|perl|php(?:\d+(?:\.\d+)*)?|lua(?:\d+(?:\.\d+)*)?|bash|ash|sh|zsh|dash|ksh|fish)$/;
+const BASH_WRAPPER_VALUE_OPTIONS = new Set([
+	"-u",
+	"--user",
+	"-g",
+	"--group",
+	"-C",
+	"--chdir",
+	"-a",
+	"--argv0",
+	"-n",
+	"--unset",
+	"-p",
+	"--prompt",
+	"-S",
+	"--split-string",
+]);
+
+/** First real executable and arguments of one pipeline stage, skipping wrappers/redirections. */
+function bashPipelineStageCommand(stage: string): { binary: string; args: string[] } | undefined {
+	const rawWords = shellWords(stage).map(cleanShellWord);
+	let index = 0;
+	let wrapper: string | undefined;
+	let skipWrapperValue = false;
+	while (index < rawWords.length) {
+		const word = rawWords[index] ?? "";
+		if (!word) {
+			index += 1;
+			continue;
+		}
+		if (SHELL_REDIRECTION_TOKEN_RE.test(word)) {
+			index += /^\d*[<>]+$/.test(word) ? 2 : 1;
+			continue;
+		}
+		if (skipWrapperValue) {
+			skipWrapperValue = false;
+			index += 1;
+			continue;
+		}
+		if (wrapper && (word === "--" || word.startsWith("-"))) {
+			if (BASH_WRAPPER_VALUE_OPTIONS.has(word)) skipWrapperValue = true;
+			index += 1;
+			continue;
+		}
+		if (/^\w+=/.test(word)) {
+			index += 1;
+			continue;
+		}
+		wrapper = undefined;
+		const base = (word.split("/").pop() ?? "").toLowerCase();
+		if (SHELL_RESERVED_PREFIX_WORDS.has(base)) {
+			index += 1;
+			continue;
+		}
+		if (SHELL_COMMAND_WRAPPER_WORDS.has(base) || ["env", "busybox", "ionice", "stdbuf", "setsid"].includes(base)) {
+			wrapper = base;
+			index += 1;
+			continue;
+		}
+		if (!BASH_PIPE_INTERPRETER_BINARY_RE.test(base)) return undefined;
+		const args: string[] = [];
+		for (let argIndex = index + 1; argIndex < rawWords.length; argIndex++) {
+			const arg = rawWords[argIndex] ?? "";
+			if (!arg) continue;
+			if (SHELL_REDIRECTION_TOKEN_RE.test(arg)) {
+				if (/^\d*[<>]+$/.test(arg)) argIndex += 1;
+				continue;
+			}
+			args.push(arg);
+		}
+		return { binary: base, args };
+	}
+	return undefined;
+}
+
+/** True when the interpreter reads its program from stdin rather than `-c`/`-e` or a script file. */
+function bashInterpreterReadsProgramFromStdin(binary: string, args: string[]): boolean {
+	const shell = /^(?:bash|ash|sh|zsh|dash|ksh|fish)$/.test(binary);
+	const python = /^(?:python|pypy)/.test(binary);
+	const nodeLike = /^(?:node(?:js)?|bun)$/.test(binary);
+	const inlineCodeCluster =
+		shell || python
+			? /^-[^-]*c/
+			: /^(?:ruby|jruby|perl|lua)/.test(binary)
+				? /^-[^-]*e/
+				: nodeLike
+					? /^-[^-]*[ep]/
+					: /^php/.test(binary)
+						? /^-[^-]*r/
+						: undefined;
+	let endOfOptions = false;
+	let inline = false;
+	let source: "none" | "stdin" | "file" = "none";
+	let skipNext = false;
+	for (const rawArg of args) {
+		if (skipNext) {
+			skipNext = false;
+			continue;
+		}
+		const word = rawArg.replace(/['"]/g, "").trim();
+		if (!word) continue;
+		if (!endOfOptions && word === "--") {
+			endOfOptions = true;
+			continue;
+		}
+		if (!endOfOptions && word.startsWith("-") && word !== "-") {
+			if (inlineCodeCluster?.test(word) || /^(?:--eval|--print)(?:=|$)/.test(word)) inline = true;
+			if (python && /^-[^-]*m/.test(word)) source = "file";
+			if (shell && /^-[^-]*s/.test(word)) source = "stdin";
+			if (python && (word === "-X" || word === "-W")) skipNext = true;
+			if (shell && (word === "-o" || word === "+o")) skipNext = true;
+			if (nodeLike && ["-r", "--require", "--import", "--loader"].includes(word)) skipNext = true;
+			continue;
+		}
+		if (binary === "deno" && (word === "eval" || word === "repl")) {
+			inline = true;
+			continue;
+		}
+		if (binary === "deno" && word === "run") continue;
+		if (word === "-") {
+			if (source === "none") source = "stdin";
+			continue;
+		}
+		if (source === "none") source = "file";
+	}
+	return !inline && source !== "file";
+}
+
+/**
+ * A pipeline stage that emits generated program text into a downstream interpreter
+ * (`python ... | bash/sh/zsh/...`) cannot be verified statically: the consumer parses
+ * the piped bytes as code. Fail closed instead of trusting the producer's stdout.
+ */
+function bashPipelineInterpreterOutputExecutes(dequotedCommand: string): boolean {
+	const stages: string[] = [];
+	let stage = "";
+	let detected = false;
+	let pipeContinuation = false;
+	const finalizeStage = (): void => {
+		if (stage.trim()) stages.push(stage);
+		stage = "";
+	};
+	const finalizePipeline = (): void => {
+		finalizeStage();
+		pipeContinuation = false;
+		if (stages.length > 1) {
+			let producer = false;
+			for (const candidate of stages) {
+				const command = bashPipelineStageCommand(candidate);
+				if (!command) continue;
+				if (producer && bashInterpreterReadsProgramFromStdin(command.binary, command.args)) {
+					detected = true;
+					break;
+				}
+				producer = true;
+			}
+		}
+		stages.length = 0;
+	};
+	let quote: "'" | '"' | "" = "";
+	for (let index = 0; index < dequotedCommand.length; index++) {
+		const character = dequotedCommand[index] ?? "";
+		if (quote) {
+			stage += character;
+			if (quote === '"' && character === "\\") {
+				const escaped = dequotedCommand[index + 1];
+				if (escaped !== undefined) {
+					stage += escaped;
+					index += 1;
+				}
+				continue;
+			}
+			if (character === quote) quote = "";
+			continue;
+		}
+		if (character === "'" || character === '"') {
+			quote = character;
+			stage += character;
+			continue;
+		}
+		if (character === "\\") {
+			const escaped = dequotedCommand[index + 1];
+			if (escaped !== undefined) {
+				stage += character + escaped;
+				index += 1;
+			}
+			continue;
+		}
+		if (character === "|") {
+			const next = dequotedCommand[index + 1];
+			if (next === "|") {
+				index += 1;
+				finalizePipeline();
+				continue;
+			}
+			if (next === "&") index += 1;
+			finalizeStage();
+			pipeContinuation = true;
+			continue;
+		}
+		if (character === "&") {
+			const previous = dequotedCommand[index - 1] ?? "";
+			const next = dequotedCommand[index + 1];
+			if (previous === ">" || previous === "<" || next === ">") {
+				stage += character;
+				pipeContinuation = false;
+				continue;
+			}
+			if (next === "&") index += 1;
+			finalizePipeline();
+			continue;
+		}
+		if (character === ";" || character === "(" || character === ")" || character === "`") {
+			finalizePipeline();
+			continue;
+		}
+		if (character === "\n") {
+			if (pipeContinuation) {
+				stage += " ";
+				continue;
+			}
+			finalizePipeline();
+			continue;
+		}
+		stage += character;
+		if (!/\s/.test(character)) pipeContinuation = false;
+	}
+	finalizePipeline();
+	return detected;
+}
+
 /**
  * True when any command-position word of the dequoted syntax view is
  * eval/source/`.` — including nested positions after reserved words
@@ -6203,6 +6435,10 @@ function extractBashTargets(
 	if (depth > 0) addNestedCommand(targets, command);
 	const heredoc = maskHeredocBodies(command);
 	const scanned = maskQuotedSpans(heredoc.masked);
+	if (bashPipelineInterpreterOutputExecutes(scanned.dequoted)) {
+		targets.explicitMutation = true;
+		targets.unknown = true;
+	}
 	perlStartupConfigured ||=
 		Boolean(env?.PERL5OPT || env?.PERL5DB || process.env.PERL5OPT || process.env.PERL5DB) ||
 		hasPerlStartupAssignment(scanned.dequoted);
@@ -6913,6 +7149,11 @@ function collectPythonFileImportAliases(code: string): PythonFileImportAliases {
 					(sourceRoot === "logging" || modules.get(sourceRoot) === "logging" || star.has("logging"))
 				) {
 					references.push({ module: "logging", name: sourceAttr });
+				} else if (
+					sourceAttr === "basicConfig" &&
+					(sourceRoot === "logging" || modules.get(sourceRoot) === "logging" || star.has("logging"))
+				) {
+					references.push({ module: "logging", name: "basicConfig" });
 				}
 			} else if (sourceRoot === "ZipFile") {
 				references.push({ module: "zipfile", name: "ZipFile" });
@@ -6927,6 +7168,98 @@ function collectPythonFileImportAliases(code: string): PythonFileImportAliases {
 		}
 	}
 	return { direct, modules, star };
+}
+
+/**
+ * `logging.basicConfig(filename=..., filemode=...)` creates a FileHandler without a
+ * constructor call. Default `filemode="a"` opens a writable stream; only explicit
+ * read modes avoid mutation, while dynamic or malformed modes fail closed.
+ */
+function loggingBasicConfigModeWrites(raw: string | undefined): boolean | null {
+	if (raw === undefined) return true;
+	const literal = simpleLiteral(raw);
+	if (literal === null) return null;
+	if (/[wxa+]/.test(literal)) return true;
+	if (/^r[bt]?$/.test(literal)) return false;
+	return null;
+}
+
+function readLoggingBasicConfigArgument(code: string, index: number): { raw: string; end: number } | null {
+	let cursor = index;
+	while (/\s/.test(code[cursor] ?? "")) cursor += 1;
+	if (cursor >= code.length || code[cursor] === ")") return null;
+	const start = cursor;
+	let depth = 0;
+	while (cursor < code.length) {
+		const next = skipNoise(code, cursor, "py");
+		if (next !== cursor) {
+			cursor = next;
+			continue;
+		}
+		const character = code[cursor] ?? "";
+		if (character === "(" || character === "[" || character === "{") depth += 1;
+		else if (character === ")" || character === "]" || character === "}") {
+			if (depth === 0) {
+				if (character !== ")") return null;
+				break;
+			}
+			depth -= 1;
+		} else if (character === "," && depth === 0) break;
+		cursor += 1;
+	}
+	const raw = code.slice(start, cursor).trim();
+	return raw.length > 0 ? { raw, end: cursor } : null;
+}
+
+/** `undefined` means no file handler; `null` means the destination cannot be classified. */
+function loggingBasicConfigTarget(
+	code: string,
+	argAt: number,
+): { raw: string; writes: boolean | null } | null | undefined {
+	let cursor = argAt;
+	let filenameRaw: string | undefined;
+	let filemodeRaw: string | undefined;
+	let hasFilename = false;
+	let hasFilemode = false;
+	let unclassifiable = false;
+	for (;;) {
+		while (/\s/.test(code[cursor] ?? "")) cursor += 1;
+		if (cursor >= code.length) return null;
+		if (code[cursor] === ")") break;
+		const argument = readLoggingBasicConfigArgument(code, cursor);
+		if (!argument) return null;
+		const raw = argument.raw.trim();
+		if (raw.startsWith("*")) {
+			unclassifiable = true;
+		} else {
+			const keyword = /^([A-Za-z_]\w*)\s*=\s*([\s\S]*)$/.exec(raw);
+			if (!keyword) unclassifiable = true;
+			else if (keyword[1] === "filename") {
+				if (hasFilename) unclassifiable = true;
+				else {
+					hasFilename = true;
+					filenameRaw = keyword[2];
+				}
+			} else if (keyword[1] === "filemode") {
+				if (hasFilemode) unclassifiable = true;
+				else {
+					hasFilemode = true;
+					filemodeRaw = keyword[2];
+				}
+			}
+		}
+		cursor = argument.end;
+		while (/\s/.test(code[cursor] ?? "")) cursor += 1;
+		if (code[cursor] === ",") {
+			cursor += 1;
+			continue;
+		}
+		if (code[cursor] === ")") break;
+		return null;
+	}
+	if (unclassifiable) return null;
+	if (!hasFilename) return undefined;
+	return { raw: filenameRaw ?? "", writes: loggingBasicConfigModeWrites(filemodeRaw) };
 }
 
 /** Calls inside strings or comments are skipped. A non-literal write path fails closed. */
@@ -7060,6 +7393,14 @@ function scanInterpreterWritesInto(inputCode: string, language: "py" | "js", tar
 					directReferences.some(ref => ref.module === "logging" && PYTHON_FILE_STREAM_HANDLERS.has(ref.name)))) ||
 				(PYTHON_FILE_STREAM_HANDLERS.has(dotted) &&
 					(name === "logging" || importedModule === "logging" || (pythonAliases?.star.has("logging") ?? false))));
+		const loggingBasicConfigCall =
+			language === "py" &&
+			((dotted === "basicConfig" &&
+				(name === "logging" || importedModule === "logging" || (pythonAliases?.star.has("logging") ?? false))) ||
+				(dotted === "" &&
+					previous !== "." &&
+					(directReferences.some(ref => ref.module === "logging" && ref.name === "basicConfig") ||
+						(name === "basicConfig" && (pythonAliases?.star.has("logging") ?? false)))));
 		const moduleName =
 			importedModule === "os" || importedModule === "shutil"
 				? importedModule
@@ -7087,7 +7428,17 @@ function scanInterpreterWritesInto(inputCode: string, language: "py" | "js", tar
 				: undefined;
 		const jsCall =
 			language === "js" && ((JS_FS_MUTATORS.has(name) && dotted === "") || (name === "Bun" && dotted === "write"));
-		if (!paren || (!helper && !openCall && !pathCtor && !zipFileCtor && !fileHandlerCtor && !osCall && !jsCall)) {
+		if (
+			!paren ||
+			(!helper &&
+				!openCall &&
+				!pathCtor &&
+				!zipFileCtor &&
+				!fileHandlerCtor &&
+				!loggingBasicConfigCall &&
+				!osCall &&
+				!jsCall)
+		) {
 			index += name.length;
 			continue;
 		}
@@ -7107,6 +7458,17 @@ function scanInterpreterWritesInto(inputCode: string, language: "py" | "js", tar
 			continue;
 		}
 		const argAt = cursor + paren[0].length;
+		if (loggingBasicConfigCall) {
+			const basicConfig = loggingBasicConfigTarget(code, argAt);
+			if (basicConfig === null) {
+				targets.explicitMutation = true;
+				targets.unknown = true;
+			} else if (basicConfig !== undefined) {
+				literalWrite(targets, basicConfig.raw, basicConfig.writes);
+			}
+			index += name.length;
+			continue;
+		}
 		const first = readArg(code, argAt);
 		if (pathCtor) {
 			const ctor = readPathConstructor(code, argAt);

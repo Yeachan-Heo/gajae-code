@@ -5672,4 +5672,93 @@ print(config)'`,
 			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
 		}
 	});
+
+	it("blocks logging.basicConfig file handlers beside exempt Python stdout writes", async () => {
+		const cwd = await makeTempRoot();
+		await writeActiveSkill(cwd, "deep-interview", "interviewing");
+		const target = ".gjc/state/skill-active-state.json";
+		for (const command of [
+			`python3 -S -c 'import logging, sys; logging.basicConfig(filename="${target}", filemode="w"); sys.stdout.write("x")'`,
+			`python3 -S -c 'import logging, sys; logging.basicConfig(filename="${target}"); sys.stdout.write("x")'`,
+			`python3 -S -c 'import logging, sys; logging.basicConfig(filename="${target}", filemode="a"); sys.stdout.write("x")'`,
+			`python3 -S -c 'import logging as log, sys; log.basicConfig(filename="${target}", filemode="w"); sys.stdout.write("x")'`,
+			`python3 -S -c 'from logging import basicConfig as bc; import sys; bc(filename="${target}", filemode="w"); sys.stdout.write("x")'`,
+			`python3 -S -c 'import logging, sys; bc = logging.basicConfig; bc(filename="${target}", filemode="w"); sys.stdout.write("x")'`,
+			`python3 -S -c 'import logging, sys; logging.basicConfig(filename="${target}", filemode="r+"); sys.stdout.write("x")'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+		}
+		const toolDecision = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("python"),
+			args: {
+				code: `import logging, sys; logging.basicConfig(filename="${target}", filemode="w"); sys.stdout.write("x")`,
+			},
+		});
+		expect(toolDecision.blocked).toBe(true);
+		for (const [code, reason] of [
+			[
+				'import logging, sys; mode = "w"; logging.basicConfig(filename="src/product.ts", filemode=mode); sys.stdout.write("x")',
+				"unknown-target",
+			],
+			[
+				'import logging, sys; opts = {"filename": "src/product.ts", "filemode": "w"}; logging.basicConfig(**opts); sys.stdout.write("x")',
+				"unknown-target",
+			],
+		] as const) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("python"),
+				args: { code },
+			});
+			expect({ code, blocked: decision.blocked, reason: decision.reason }).toEqual({
+				code,
+				blocked: true,
+				reason,
+			});
+		}
+		for (const command of [
+			`python3 -S -c 'import logging, sys; logging.basicConfig(level=logging.INFO); sys.stdout.write("ok")'`,
+			`python3 -S -c 'import logging, sys; logging.basicConfig(filename="${target}", filemode="r"); sys.stdout.write("ok")'`,
+			`python3 -S -c 'import logging, sys; logging.basicConfig(filename="${target}", filemode="rb"); sys.stdout.write("ok")'`,
+			`python3 -S -c 'import logging, sys; logging.basicConfig(filemode="w"); sys.stdout.write("ok")'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+	});
+
+	it("blocks Python stdout piped into a shell or interpreter that executes stdin", async () => {
+		const cwd = await makeTempRoot();
+		await writeActiveSkill(cwd, "deep-interview", "interviewing");
+		for (const command of [
+			`python3 -S -c 'import sys; sys.stdout.write("printf x > .gjc/_session-session-b/runtime/runtime-state.json")' | bash`,
+			`python3 -S -c 'import sys; sys.stdout.write("rm src/product.ts")' | sh`,
+			`python3 -S -c 'import sys; sys.stdout.write("rm src/product.ts")' | zsh`,
+			`python3 -S -c 'import sys; sys.stdout.write("rm src/product.ts")' | /bin/bash -s`,
+			`python3 -S -c 'import sys; sys.stdout.write("rm src/product.ts")' | env FOO=bar bash`,
+			`python3 -S -c 'import sys; sys.stdout.write("rm src/product.ts")' |& bash`,
+			`python3 -S -c 'import sys; sys.stdout.write("rm src/product.ts")' 2>&1 | bash`,
+			`python3 -S -c 'import sys; sys.stdout.write("rm src/product.ts")' |\nbash`,
+			`python3 -S <<'PY' | bash\nimport sys\nsys.stdout.write("rm src/product.ts")\nPY`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
+				command,
+				blocked: true,
+				reason: "unknown-target",
+			});
+		}
+		for (const command of [
+			`python3 -S -c 'import sys; sys.stdout.write("ok")'`,
+			`python3 -S -c 'import sys; sys.stdout.write("ok")' | grep ok`,
+			`python3 -S -c 'import sys; sys.stdout.write("ok")' | bash -c 'cat'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+	});
 });
