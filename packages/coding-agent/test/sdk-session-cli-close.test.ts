@@ -161,6 +161,62 @@ test("an explicit idempotency key wins over the derived one", async () => {
 	expect(captured.requests[0]).toMatchObject({ requestKey: "attempt-7" });
 });
 
+test("a nonterminal out-of-date row does not trigger a recovery retry", async () => {
+	listSessionsOverride = [
+		{
+			sessionId: "sess-1",
+			endpointGeneration: 3,
+			endpointIncarnation: "a".repeat(64),
+			live: false,
+			terminal: false,
+			terminalUncertain: false,
+		},
+	];
+	executeQueue = [
+		{
+			ok: false,
+			operation: "session.close",
+			certainty: "uncertain",
+			error: { code: "terminal_uncertain", message: "Private broker details" },
+		},
+		{ ok: true, operation: "session.close", result: { sessionId: "sess-1" } },
+	];
+	const { exitCode } = await run({ action: "close", sessionId: "sess-1" });
+	expect(exitCode).toBe(1);
+	expect(captured.requests).toHaveLength(1);
+	expect(captured.requests[0]).toMatchObject({
+		requestKey: `sdk:session-cli:session.close:sess-1:3:${"a".repeat(64)}`,
+	});
+});
+
+test("a terminal row retries exactly once with the derived recovery key", async () => {
+	listSessionsOverride = [
+		{
+			sessionId: "sess-1",
+			endpointGeneration: 3,
+			endpointIncarnation: "a".repeat(64),
+			terminal: true,
+		},
+	];
+	executeQueue = [
+		{
+			ok: false,
+			operation: "session.close",
+			certainty: "uncertain",
+			error: { code: "terminal_uncertain", message: "Private broker details" },
+		},
+		{ ok: true, operation: "session.close", result: { sessionId: "sess-1" } },
+	];
+	const { outputs, exitCode } = await run({ action: "close", sessionId: "sess-1" });
+	expect(exitCode).toBeUndefined();
+	expect(outputs[0]).toMatchObject({ ok: true, operation: "session.close" });
+	const keys = captured.requests.map(request => (request as { requestKey: string }).requestKey);
+	expect(keys).toEqual([
+		`sdk:session-cli:session.close:sess-1:3:${"a".repeat(64)}`,
+		`sdk:session-cli:session.close:sess-1:3:${"a".repeat(64)}:recovery`,
+	]);
+});
+
 test("a stored terminal_uncertain close response retries with a derived recovery key", async () => {
 	listSessionsOverride = [
 		{
