@@ -4675,19 +4675,25 @@ describe("slim workflow guard script inspection, phase separation, and PR #9144 
 		}
 	});
 
-	it("classifies missing, unreadable, symlinked, and oversized (>64 KiB) scripts as undetermined", async () => {
+	it("classifies missing, unreadable, dangling-symlink, and oversized (>64 KiB) scripts as undetermined and inspects readable symlinks", async () => {
 		const cwd = await makeTempRoot();
-		await Bun.write(path.join(cwd, "real.py"), 'print("ok")\n');
-		await fs.symlink(path.join(cwd, "real.py"), path.join(cwd, "link.py"));
+		await Bun.write(path.join(cwd, "real-gjc.py"), 'open(".gjc/state/pwn.json", "w").write("{}")\n');
+		await fs.symlink(path.join(cwd, "real-gjc.py"), path.join(cwd, "gjc-link.py"));
+		await fs.symlink(path.join(cwd, "does-not-exist.py"), path.join(cwd, "dangling-link.py"));
 		await Bun.write(path.join(cwd, "big.py"), `# ${"a".repeat(65 * 1024)}\nprint("ok")\n`);
 		const unreadablePath = path.join(cwd, "secret.py");
 		await Bun.write(unreadablePath, 'print("ok")\n');
 		await fs.chmod(unreadablePath, 0o000);
 
-		const commands = ["python3 missing.py", "python3 link.py", "python3 big.py", "python3 secret.py"];
+		const commands = ["python3 missing.py", "python3 dangling-link.py", "python3 big.py", "python3 secret.py"];
 		try {
-			// Execution / idle: allowed with undetermined: true.
+			// Execution / idle: readable symlink to a .gjc writer is inspected and blocked; undetermined scripts run.
 			await writeActiveSkill(cwd, "ultragoal", "active");
+			const symlinkGjc = await decideBash(cwd, "python3 gjc-link.py");
+			expect({ blocked: symlinkGjc.blocked, reason: symlinkGjc.reason }).toEqual({
+				blocked: true,
+				reason: "gjc-target",
+			});
 			for (const command of commands) {
 				const decision = await decideBash(cwd, command);
 				expect({ command, blocked: decision.blocked, undetermined: decision.undetermined }).toEqual({
@@ -5023,8 +5029,69 @@ describe("slim workflow guard script inspection, phase separation, and PR #9144 
 		const chdirSafe = await decideBash(cwd, "node chdir-safe.mjs", { cwd: "sub" });
 		expect(chdirSafe.blocked).toBe(false);
 
-		// Planning phase blocks Bun.file().writer() and Deno writes to product paths.
+		// 6. Unconditional shell reassignment with plain `printf` (both file-backed and inline).
+		await Bun.write(path.join(cwd, "reassign.sh"), 'OUT=.gjc/example\nOUT=build.txt\nprintf hello > "$OUT"\n');
+		await Bun.write(path.join(cwd, "reassign-control.sh"), 'OUT=build.txt\nprintf hello > "$OUT"\n');
+		expect((await decideBash(cwd, "bash reassign.sh")).blocked).toBe(false);
+		expect((await decideBash(cwd, "bash reassign-control.sh")).blocked).toBe(false);
+		expect((await decideBash(cwd, 'OUT=.gjc/example\nOUT=build.txt\nprintf hello > "$OUT"')).blocked).toBe(false);
+		expect(
+			(await decideBash(cwd, 'OUT=build.txt; printf -v OUT "%s" ".gjc/state/pwn.json"; echo hi > "$OUT"')).blocked,
+		).toBe(true);
+
+		// 7. Detached option values across Deno/Node and inline/shell cwd changes + symlinked `cd` into `.gjc`.
+		await Bun.write(path.join(cwd, ".env"), "FOO=1\n");
+		await Bun.write(
+			path.join(cwd, "forge.js"),
+			'import * as fs from "node:fs";\nfs.writeFileSync(".gjc/state/pwn.json", "{}");\nfs.writeFileSync("src/product.ts", "x");\n',
+		);
+		await Bun.write(path.join(cwd, "clean.ts"), 'console.log("ok");\n');
+		await Bun.write(path.join(cwd, "real-gjc.py"), 'open(".gjc/state/pwn.json", "w").write("{}")\n');
+		await Bun.write(path.join(cwd, "sub", "run.sh"), 'cd ..\nprintf "{}" > .gjc/state/pwn.json\n');
+		await fs.mkdir(path.join(cwd, ".gjc"), { recursive: true });
+		await fs.symlink(path.join(cwd, ".gjc"), path.join(cwd, "workflow-state"));
+
+		for (const command of [
+			"deno --config deno.json run deno-gjc.ts",
+			"deno run --log-level info deno-gjc.ts",
+			"node --env-file .env forge.js",
+			"cd sub && python3 ../real-gjc.py",
+			'cd workflow-state; printf "{}" > human-cancellation.json',
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
+				command,
+				blocked: true,
+				reason: "gjc-target",
+			});
+		}
+		for (const command of [
+			`node -e 'const fs=require("fs");process.chdir("..");fs.writeFileSync(".gjc/state/pwn.json","{}")'`,
+			`python3 -c 'import os; os.chdir(".."); open(".gjc/state/pwn.json","w").write("{}")'`,
+			"bash run.sh",
+			`bash -c 'cd ..; printf "{}" > .gjc/state/pwn.json'`,
+		]) {
+			const decision = await decideBash(cwd, command, { cwd: "sub" });
+			expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
+				command,
+				blocked: true,
+				reason: "gjc-target",
+			});
+		}
+
+		// Planning phase blocks Bun.file().writer() and Deno writes to product paths,
+		// while allowing clean Deno boolean flags and `python3 -m <module>` runs.
 		await writeActiveSkill(cwd, "ralplan", "planner");
+		for (const command of [
+			"deno run --allow-write clean.ts",
+			"deno run -A clean.ts",
+			"python3 -m pytest -q",
+			"python3 -m unittest discover",
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+		expect((await decideBash(cwd, "node --env-file .env forge.js")).blocked).toBe(true);
 		for (const command of [
 			"bun bun-writer-prod.ts",
 			"deno run deno-prod.ts",

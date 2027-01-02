@@ -1093,7 +1093,7 @@ function resolveSimpleUnconditionalShellVars(command: string): string {
 	segments.push(command.slice(start));
 
 	const controlFlowRe =
-		/^(?:if|then|else|elif|fi|for|while|until|do|done|case|esac|function|eval|source|\.|export|declare|local|typeset|readonly|read|printf|let)(?:\s|$)/;
+		/^(?:if|then|else|elif|fi|for|while|until|do|done|case|esac|function|eval|source|\.|export|declare|local|typeset|readonly|read|let)(?:\s|$)|^printf\b[^\n;|&]*\s-v\b/;
 	const simpleAssignRe = /^([A-Za-z_]\w*)=(?:'([^']*)'|"([^"$`\\]*)"|([A-Za-z0-9_./:-]*))$/;
 	const safeLiteralRe = /^[A-Za-z0-9_./:-]+$/;
 	const vars = new Map<string, string>();
@@ -3537,6 +3537,27 @@ function collectInterpreterOneLinerWrites(
 				(!rawScript.startsWith("$'") && shellWordHasExpansion(rawScript)) ||
 				containsOpaqueInterpreterSource(script, binary)
 			) {
+				if (script !== undefined) {
+					const opaqueLang = /^(?:python|pypy)/.test(binary)
+						? "py"
+						: /^(?:node|bun|deno)$/.test(binary)
+							? "js"
+							: /^(?:bash|ash|sh|zsh|dash|ksh|fish)$/.test(binary)
+								? "shell"
+								: undefined;
+					if (opaqueLang === "py" || opaqueLang === "js") {
+						collectGjcPathReferences(stripInterpreterNoiseForReferences(script, opaqueLang), targets);
+					} else if (opaqueLang === "shell") {
+						collectGjcPathReferences(stripShellCommentNoise(script), targets);
+					}
+					if (
+						(opaqueLang === "js" && /\b(?:process|Deno)\s*\.\s*chdir\s*\(/.test(script)) ||
+						(opaqueLang === "py" && /\b(?:os\s*\.\s*)?(?:chdir|fchdir)\s*\(/.test(script)) ||
+						(opaqueLang === "shell" && BASH_CWD_CHANGE_COMMAND_RE.test(script))
+					) {
+						targets.changesCwd = true;
+					}
+				}
 				targets.explicitMutation = true;
 				targets.unknown = true;
 				return;
@@ -3548,6 +3569,7 @@ function collectInterpreterOneLinerWrites(
 					return;
 				}
 				const nested = extractBashTargets({ command: script }, depth + 1, perlStartupConfigured);
+				if (BASH_CWD_CHANGE_COMMAND_RE.test(script)) nested.changesCwd = true;
 				mergeExtractedTargets(targets, nested);
 				continue;
 			}
@@ -3560,6 +3582,10 @@ function collectInterpreterOneLinerWrites(
 						: "perl";
 			if (/^(?:python|pypy)/.test(binary)) {
 				scanInterpreterWrites(script, "py", targets);
+				if (/\b(?:os\s*\.\s*)?(?:chdir|fchdir)\s*\(/.test(script)) {
+					targets.changesCwd = true;
+					targets.unresolved = true;
+				}
 				if (
 					interpreterCodeContainsWriteApi(script, "py", new RegExp(BASH_INTERPRETER_WRITE_API_EXCLUDING_OPEN, "i"))
 				) {
@@ -3572,6 +3598,10 @@ function collectInterpreterOneLinerWrites(
 			if (language === "js") {
 				collectGjcPathReferences(stripInterpreterNoiseForReferences(script, "js"), targets);
 				scanInterpreterWrites(script, "js", targets);
+				if (/\b(?:process|Deno)\s*\.\s*chdir\s*\(/.test(script)) {
+					targets.changesCwd = true;
+					targets.unresolved = true;
+				}
 			}
 			if (interpreterCodeContainsWriteApi(script, language, api)) {
 				targets.explicitMutation = true;
@@ -3600,10 +3630,6 @@ function collectInterpreterOneLinerWrites(
 			continue;
 		}
 		if (binary === "deno") {
-			if (DENO_NON_SCRIPT_SUBCOMMANDS.has(first)) continue;
-			const runIndex = first === "run" ? parts.findIndex(part => cleanShellWord(part) === "run") : -1;
-			const denoTokens = runIndex >= 0 ? parts.slice(runIndex + 1) : parts;
-			const denoRawWords = runIndex >= 0 ? words.slice(runIndex + 1) : words;
 			const DENO_VALUE_FLAGS = new Set([
 				"-c",
 				"--config",
@@ -3622,28 +3648,67 @@ function collectInterpreterOneLinerWrites(
 				"--ext",
 				"--conditions",
 				"--node-modules-dir",
+				"--log-level",
+				"-L",
 			]);
+			const isKnownDenoBooleanFlag = (token: string): boolean =>
+				token === "-A" ||
+				token === "-q" ||
+				token === "--quiet" ||
+				token === "-r" ||
+				token === "--reload" ||
+				token === "--cached-only" ||
+				token === "--check" ||
+				token === "--watch" ||
+				token === "--frozen" ||
+				token === "-h" ||
+				token === "--help" ||
+				token === "-V" ||
+				token === "--version" ||
+				token.startsWith("--allow-") ||
+				token.startsWith("--deny-") ||
+				token.startsWith("--no-") ||
+				token.startsWith("--unstable");
+			let idx = 0;
+			let subcommand: string | undefined;
 			let operand: string | undefined;
 			let sawUnknownDetachedFlag = false;
-			for (let idx = 0; idx < denoTokens.length; idx++) {
-				const token = (denoTokens[idx] ?? "").replace(/['"]/g, "");
-				const rawWord = denoRawWords[idx] ?? denoTokens[idx] ?? "";
+			while (idx < parts.length) {
+				const token = (parts[idx] ?? "").replace(/['"]/g, "");
+				const rawWord = words[idx] ?? parts[idx] ?? "";
 				if (token === "--") {
-					operand = denoRawWords[idx + 1];
+					operand = words[idx + 1];
 					break;
 				}
 				if (token.startsWith("-")) {
-					if (token.includes("=")) continue;
-					if (DENO_VALUE_FLAGS.has(token)) {
+					if (token.includes("=")) {
 						idx++;
 						continue;
 					}
-					sawUnknownDetachedFlag = true;
+					if (DENO_VALUE_FLAGS.has(token)) {
+						idx += 2;
+						continue;
+					}
+					if (!isKnownDenoBooleanFlag(token)) sawUnknownDetachedFlag = true;
+					idx++;
 					continue;
+				}
+				if (!subcommand) {
+					const cleaned = cleanShellWord(rawWord);
+					if (DENO_NON_SCRIPT_SUBCOMMANDS.has(cleaned)) {
+						subcommand = cleaned;
+						break;
+					}
+					if (cleaned === "run") {
+						subcommand = "run";
+						idx++;
+						continue;
+					}
 				}
 				operand = rawWord;
 				break;
 			}
+			if (subcommand && subcommand !== "run") continue;
 			if (sawUnknownDetachedFlag) {
 				targets.scriptUndetermined = true;
 				addUndeterminedDetail(
@@ -3661,7 +3726,53 @@ function collectInterpreterOneLinerWrites(
 				: /^(?:bash|ash|sh|zsh|dash|ksh|fish)$/.test(binary)
 					? "shell"
 					: "unknown";
-		const scriptOperand = positionals[0];
+		const VALUE_FLAGS_BY_LANG: Partial<Record<FileBackedInterpreterLanguage, ReadonlySet<string>>> = {
+			py: new Set(["-m", "-W", "-X", "--check-hash-based-pycs"]),
+			js: new Set([
+				"--env-file",
+				"--env-file-if-exists",
+				"--conditions",
+				"-C",
+				"--cpu-prof-dir",
+				"--diagnostic-dir",
+				"--redirect-warnings",
+				"--title",
+				"--watch-path",
+				"--test-name-pattern",
+				"--max-old-space-size",
+				"--heapsnapshot-near-heap-limit",
+			]),
+			shell: new Set(["-o", "+o"]),
+		};
+		const valueFlags = VALUE_FLAGS_BY_LANG[language];
+		let scriptOperand: string | undefined;
+		let isPythonModuleRun = false;
+		if (valueFlags) {
+			for (let idx = 0; idx < parts.length; idx++) {
+				const token = (parts[idx] ?? "").replace(/['"]/g, "");
+				const rawWord = words[idx] ?? parts[idx] ?? "";
+				if (token === "--") {
+					scriptOperand = words[idx + 1];
+					break;
+				}
+				if (language === "py" && (token === "-m" || (token.startsWith("-m") && token.length > 2))) {
+					isPythonModuleRun = true;
+					break;
+				}
+				if (token.startsWith("-") || (language === "shell" && token.startsWith("+"))) {
+					if (token.includes("=")) continue;
+					if (valueFlags.has(token)) {
+						idx++;
+					}
+					continue;
+				}
+				scriptOperand = rawWord;
+				break;
+			}
+		} else {
+			scriptOperand = positionals[0];
+		}
+		if (isPythonModuleRun) continue;
 		if (scriptOperand) addFileBackedInterpreter(targets, scriptOperand, language);
 	}
 }
@@ -6529,9 +6640,14 @@ async function readFileBackedScript(cwd: string, operand: string): Promise<FileB
 	if (!cleaned || cleaned === "-") return { ok: false, reason: "operand does not name a script file" };
 	const { absolutePath, unknown } = resolveRawPath(cwd, cleaned);
 	if (unknown || !absolutePath) return { ok: false, reason: "path could not be resolved" };
+	let readPath = absolutePath;
 	let before: fsSync.Stats;
 	try {
-		before = await fs.lstat(absolutePath);
+		before = await fs.lstat(readPath);
+		if (before.isSymbolicLink()) {
+			readPath = await fs.realpath(readPath);
+			before = await fs.lstat(readPath);
+		}
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException).code;
 		return { ok: false, reason: code === "ENOENT" || code === "ENOTDIR" ? "missing" : "unreadable" };
@@ -6542,7 +6658,7 @@ async function readFileBackedScript(cwd: string, operand: string): Promise<FileB
 	let handle: fs.FileHandle | undefined;
 	try {
 		handle = await fs.open(
-			absolutePath,
+			readPath,
 			fsSync.constants.O_RDONLY | (fsSync.constants.O_NOFOLLOW ?? 0) | (fsSync.constants.O_NONBLOCK ?? 0),
 		);
 		const stat = await handle.stat();
@@ -6571,7 +6687,11 @@ async function readFileBackedScript(cwd: string, operand: string): Promise<FileB
 
 /** Apply the existing literal-write scanner for one file-backed script language. */
 function scanFileBackedScriptTargets(script: string, language: "py" | "js" | "shell"): ExtractedTargets {
-	if (language === "shell") return extractBashTargets({ command: script });
+	if (language === "shell") {
+		const nested = extractBashTargets({ command: script });
+		if (BASH_CWD_CHANGE_COMMAND_RE.test(script)) nested.changesCwd = true;
+		return nested;
+	}
 	const scanned: ExtractedTargets = { paths: [], unknown: false };
 	collectGjcPathReferences(stripInterpreterNoiseForReferences(script, language), scanned);
 	scanInterpreterWrites(script, language, scanned);
@@ -7205,12 +7325,42 @@ export async function getWorkflowMutationDecision(
 				);
 			}
 		}
+		let scriptBaseCwd = effectiveCwd;
+		const leadingCdMatch = /^\s*cd\s+(?:--\s+)?([^\s;&|]+)\s*(?:&&|;)/.exec(command);
+		if (leadingCdMatch?.[1]) {
+			const cdTarget = cleanShellWord(leadingCdMatch[1]);
+			if (cdTarget && !shellWordHasExpansion(leadingCdMatch[1])) {
+				const resolved = resolveRawPath(effectiveCwd, cdTarget);
+				if (!resolved.unknown && resolved.absolutePath) {
+					const stat = await fs.stat(resolved.absolutePath).catch(() => undefined);
+					if (stat?.isDirectory()) scriptBaseCwd = resolved.absolutePath;
+				}
+			}
+		}
 		if (targets.fileBackedInterpreters?.length) {
 			const scriptTargets = await collectFileBackedInterpreterScriptTargets(
-				effectiveCwd,
+				scriptBaseCwd,
 				targets.fileBackedInterpreters,
 			);
 			mergeExtractedTargets(targets, scriptTargets);
+		}
+		// If a mutating bash command `cd`s into a directory whose canonical target is
+		// inside protected `.gjc/**` (including via a symlink), surface that directory
+		// as a protected `.gjc` target so relative writes inside it cannot bypass the guard.
+		if (targets.explicitMutation && BASH_CWD_CHANGE_COMMAND_RE.test(command)) {
+			for (const match of command.matchAll(/(?:^|[;&|\n])\s*(?:cd|pushd)\s+(?:--\s+)?([^\s;&|\n]+)/g)) {
+				const rawCd = match[1] ?? "";
+				const cleanedCd = cleanShellWord(rawCd);
+				if (!cleanedCd || shellWordHasExpansion(rawCd)) continue;
+				const resolved = resolveRawPath(effectiveCwd, cleanedCd);
+				if (
+					!resolved.unknown &&
+					resolved.absolutePath &&
+					(await isBlockedGjcPath(input.cwd, resolved.absolutePath))
+				) {
+					addPath(targets, resolved.absolutePath);
+				}
+			}
 		}
 		if (shellCwd !== undefined) {
 			const changesCwd = BASH_CWD_CHANGE_COMMAND_RE.test(command) || targets.changesCwd === true;
