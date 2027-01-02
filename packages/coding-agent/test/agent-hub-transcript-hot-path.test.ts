@@ -355,6 +355,84 @@ describe("Agent Hub transcript hot path counters", () => {
 		}
 	});
 
+	test("IRC observation presence is retained across incremental prefix extensions", async () => {
+		const { file, lastId, cleanup } = await tempSession();
+		const session = observedSession(file);
+		const sendRecords =
+			rawRecord({
+				type: "message",
+				id: "split-irc-call",
+				parentId: lastId,
+				timestamp: "2025-01-01T00:00:02.000Z",
+				message: {
+					role: "assistant",
+					content: [
+						{
+							type: "toolCall",
+							id: "split-irc",
+							name: "irc",
+							arguments: { op: "send", to: "peer", message: "hi" },
+						},
+					],
+					timestamp: 2,
+				},
+			}) +
+			rawRecord({
+				type: "message",
+				id: "split-irc-result",
+				parentId: "split-irc-call",
+				timestamp: "2025-01-01T00:00:03.000Z",
+				message: {
+					role: "toolResult",
+					toolCallId: "split-irc",
+					toolName: "irc",
+					content: [{ type: "text", text: "sent" }],
+					isError: false,
+					timestamp: 3,
+				},
+			});
+		await fs.appendFile(file, sendRecords);
+		const overlay = makeOverlay(session);
+		let fresh: SessionObserverOverlayComponent | undefined;
+		try {
+			await waitFor(() => overlay.selectedEntryId !== undefined);
+			enableCounters();
+			const incomingRecords =
+				rawRecord({
+					type: "custom_message",
+					id: "split-irc-incoming",
+					parentId: "split-irc-result",
+					timestamp: "2025-01-01T00:00:04.000Z",
+					customType: "irc:incoming",
+					content: "hello",
+					display: true,
+					attribution: "agent",
+					details: { observationId: "obs-split", from: "peer", message: "hello", toolCallId: "split-irc" },
+				}) +
+				rawRecord({
+					type: "message",
+					id: "split-irc-end",
+					parentId: "split-irc-incoming",
+					timestamp: "2025-01-01T00:00:05.000Z",
+					message: { role: "user", content: "PARITY-IRC-SPLIT-END", timestamp: 5 },
+				});
+			await fs.appendFile(file, incomingRecords);
+			overlay.refreshFromRegistry();
+			await waitFor(() => overlay.renderHubDetail(120, 40).join("\n").includes("PARITY-IRC-SPLIT-END"));
+			expect(__sessionObserverPathCounters.snapshot().richPrefixExtensions).toBe(1);
+			const incrementalLines = overlay.renderEmbedded(120, 10_000, 0).lines;
+			fresh = makeOverlay(session);
+			await waitFor(() => fresh!.renderHubDetail(120, 40).join("\n").includes("PARITY-IRC-SPLIT-END"));
+			const freshLines = fresh.renderEmbedded(120, 10_000, 0).lines;
+			expect(incrementalLines).toEqual(freshLines);
+		} finally {
+			disableCounters();
+			fresh?.dispose();
+			overlay.dispose();
+			await cleanup();
+		}
+	});
+
 	test("repaint requested during an incremental prefix extension is deferred and not lost", async () => {
 		const { file, lastId, cleanup } = await tempSession();
 		const session = observedSession(file);

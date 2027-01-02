@@ -36,6 +36,7 @@ import {
 	summarizeHubStates,
 	taskHubState,
 } from "../hub-model";
+import { IrcObservationPresence } from "../irc-observation-presence";
 import type { ObservableSession, SessionObserverRegistry } from "../session-observer-registry";
 import { theme } from "../theme/theme";
 import { AssistantMessageComponent } from "./assistant-message";
@@ -296,6 +297,7 @@ type RichPrefixCache = {
 	source: readonly SessionMessageEntry[];
 	sourceLength: number;
 	hostKey: string;
+	ircObservationPresence: IrcObservationPresence;
 	nonSummary: RichSourceMessage[];
 	summaries: RichSourceMessage[];
 	knownCalls: Set<string>;
@@ -1968,9 +1970,10 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		}
 		const cut = richClosedPrefixCut(nonSummary);
 		const prefixMessages = nonSummary.slice(0, cut);
+		const ircObservationPresence = new IrcObservationPresence();
 		const prefixResult = buildTranscriptComponents(
 			prefixMessages.map(entry => entry.message),
-			host,
+			{ ...host, ircObservationPresence },
 			{ entryIds: prefixMessages.map(entry => entry.entryId), history: true },
 		);
 		const summaryResult = buildTranscriptComponents(
@@ -1982,6 +1985,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			source: sourceEntries,
 			sourceLength: sourceEntries.length,
 			hostKey,
+			ircObservationPresence,
 			nonSummary,
 			summaries,
 			knownCalls,
@@ -2027,7 +2031,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		if (extensionMessages.length > 0) {
 			const extensionResult = buildTranscriptComponents(
 				extensionMessages.map(entry => entry.message),
-				host,
+				{ ...host, ircObservationPresence: prefix.ircObservationPresence },
 				{ entryIds: extensionMessages.map(entry => entry.entryId), history: true },
 			);
 			const blockOffset = prefix.blockCount;
