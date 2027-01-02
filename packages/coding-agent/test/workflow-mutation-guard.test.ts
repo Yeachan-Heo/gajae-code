@@ -7355,6 +7355,37 @@ describe("third review file-backed interpreter closure", () => {
 		}
 	});
 
+	it("treats bun test non-file operands as name filters while scanning named test files", async () => {
+		const pair = await setupPair();
+		const files: Array<[string, string]> = [
+			["tt/bad.test.ts", "import * as fs from 'node:fs';\nfs.writeFileSync('.gjc/state/bad', 'x');\n"],
+			["tt/a.test.ts", "import * as fs from 'node:fs';\nfs.writeFileSync('.gjc/state/a', 'x');\n"],
+			["tt2/a.test.ts", "import * as fs from 'node:fs';\nfs.writeFileSync('../.gjc/state/a', 'x');\n"],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) {
+				await fs.mkdir(path.dirname(path.join(cwd, file)), { recursive: true });
+				await Bun.write(path.join(cwd, file), body);
+			}
+		}
+		for (const command of ["bun test", "bun test tt", "bun test nosuchfilter"]) {
+			await expectClearBoth(pair, command);
+		}
+		await expectBlockedBoth(pair, "bun test tt/a.test.ts");
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("bash"),
+				args: { command: "bun test ./a.test.ts", cwd: "tt2" },
+			});
+			expect({ blocked: decision.blocked, reason: decision.reason }).toEqual({
+				blocked: true,
+				reason: "gjc-target",
+			});
+		}
+	});
+
 	it("marks node:vm imports as opaque file-backed JavaScript", async () => {
 		const pair = await setupPair();
 		const files: Array<[string, string]> = [

@@ -451,6 +451,8 @@ interface FileBackedInterpreterFact {
 	pythonModuleMode?: boolean;
 	/** Python startup site hooks are disabled (`-S`, `-I`, `-E`). */
 	pythonNoSite?: boolean;
+	/** `bun test` operand: a non-file operand is a name filter, not a script to inspect. */
+	bunTestOperand?: boolean;
 }
 
 interface ModeState {
@@ -888,6 +890,7 @@ function addFileBackedInterpreter(
 			: {}),
 		...(details?.pythonModuleMode ? { pythonModuleMode: true } : {}),
 		...(details?.pythonNoSite ? { pythonNoSite: true } : {}),
+		...(details?.bunTestOperand ? { bunTestOperand: true } : {}),
 	};
 	const signature = (value: FileBackedInterpreterFact): string => JSON.stringify(value);
 	if (!targets.fileBackedInterpreters.some(existing => signature(existing) === signature(entry))) {
@@ -3766,12 +3769,16 @@ function collectInterpreterOneLinerWrites(
 					: sawUnmodeledOption
 						? positionals
 						: [positionals[0]].filter((value): value is string => value !== undefined);
+			const testFilterOperands = binary === "bun" && isTestSubcommand;
 			for (const rawOperand of operands) {
 				const operand = cleanShellWord(rawOperand);
 				if (!operand || operand === "run" || operand === "exec" || operand.startsWith("-")) continue;
 				if (isRunSubcommand && !/[./]/.test(operand)) continue;
 				if (sawUnmodeledOption && !scriptSeen && !isTestSubcommand && nonScriptSubcommands.has(operand)) continue;
-				addFileBackedInterpreter(targets, rawOperand, "js", matchCwd, earlierForMatch());
+				addFileBackedInterpreter(targets, rawOperand, "js", matchCwd, {
+					...earlierForMatch(),
+					...(testFilterOperands ? { bunTestOperand: true } : {}),
+				});
 			}
 			continue;
 		}
@@ -12901,6 +12908,25 @@ async function collectFileBackedInterpreterScriptTargets(
 				`The file-backed script \`${fact.operand}\` exceeds the ${MAX_FILE_BACKED_INTERPRETER_INSPECTED_FILES}-file interpreter import scan limit; its writes could not be verified statically.`,
 			);
 			return;
+		}
+		if (fact.bunTestOperand === true) {
+			// `bun test <arg>` treats a non-file operand as a name filter. Only an
+			// existing regular file is a test script that must be inspected.
+			const cleanedFilterOperand = cleanShellWord(fact.operand);
+			const inspectablePath =
+				!shellWordHasExpansion(fact.operand) && !hasUnquotedGlobCharacters(fact.operand)
+					? resolved.absolutePath
+					: undefined;
+			if (inspectablePath) {
+				const candidate = await inspectScriptCandidate(inspectablePath);
+				if (candidate.kind === "missing" || candidate.kind === "directory") return;
+				if (candidate.kind === "unreadable") {
+					markUndetermined(
+						`The bun test operand \`${cleanedFilterOperand}\` exists but could not be read; its writes could not be verified statically.`,
+					);
+					return;
+				}
+			}
 		}
 		const scriptDir = resolved.absolutePath ? path.dirname(resolved.absolutePath) : effectiveCwd;
 		const operandMatchesPath = (rawPath: string): boolean => {
