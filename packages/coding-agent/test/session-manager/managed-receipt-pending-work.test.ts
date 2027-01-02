@@ -1809,6 +1809,37 @@ describe("pending-work delayed remnant reaping", () => {
 		}
 	});
 
+	it("reaps a cold-discovered fresh nested remnant after the minimum age without listing the root", async () => {
+		vi.useFakeTimers();
+		const scope = createScope(root);
+		const nestedRelative = ".gjc-task-artifact-owners/owner-cold/manifest.json";
+		const nestedParent = path.join(scope, ".gjc-task-artifact-owners", "owner-cold");
+		fs.mkdirSync(nestedParent, { recursive: true, mode: 0o700 });
+		const destination = path.join(scope, nestedRelative);
+		await writePrivateFile(destination, "predecessor\n");
+		const remnant = path.join(nestedParent, ".gjc-exact-unlink-placeholder-nested-cold");
+		await writePrivateFile(remnant, "");
+		const store = openStore(root, scope);
+		const counter = installRootEntryCounter(scope);
+		try {
+			store.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
+			await yieldRealIo();
+			counter.reset();
+			store.replaceSync(nestedRelative, Buffer.from("cold nested\n"));
+			await yieldRealIo();
+			expect(fs.existsSync(remnant)).toBe(true);
+			expect(counter.entries).toBe(0);
+
+			vi.advanceTimersByTime(SCRUBBED_REMNANT_MIN_AGE_MS + 2_000);
+			await waitForRealIo(() => !fs.existsSync(remnant));
+			expect(counter.entries).toBe(0);
+		} finally {
+			counter.restore();
+			store.close();
+			vi.useRealTimers();
+		}
+	});
+
 	it("cancels the delayed remnant pass when the store closes first", async () => {
 		vi.useFakeTimers();
 		const scope = createScope(root);

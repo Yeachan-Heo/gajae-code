@@ -116,6 +116,7 @@ const PREPARED_RECEIPT_PREFIX = ".gjc-replace-receipt-prepared-";
 const REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT = MANAGED_ARTIFACT_MAX_FILES;
 const KNOWN_REMNANT_LIMIT = REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT * 2;
 const KNOWN_REMNANT_SLOT_LIMIT = REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT;
+const KNOWN_REMNANT_DEFERRED_PARENT_LIMIT = 64;
 const UNINDEXED_HARD_LINK_ATTEMPT_LIMIT = 128;
 export const MANAGED_ARTIFACT_COPY_BATCH_SIZE = 256;
 const LOCK_LEASE_MS = 60_000;
@@ -3036,11 +3037,11 @@ export class ManagedSessionDescendantStore {
 	#remnantReapTimer: NodeJS.Timeout | undefined;
 	#knownRemnants = new Map<string, { dueAt: number; parentPath: string; parentIdentity: ReaperParentIdentity }>();
 	#knownRemnantPendingSlots = new Map<string, { parentPath: string; parentIdentity: ReaperParentIdentity }>();
-	#deferredRemnantBatches: Array<{
-		parentPath: string;
-		parentIdentity: ReaperParentIdentity;
-		names: string[];
-	}> = [];
+	#deferredRemnantBatches = new Map<
+		string,
+		{ parentPath: string; parentIdentity: ReaperParentIdentity; names: Set<string> }
+	>();
+	#deferredRemnantNameCount = 0;
 	#unindexedHardLinkAttempts = new Map<string, string>();
 	#deadPublisherColdPassMarkers = new Set<string>();
 	#deadPublisherColdPassRetry = false;
@@ -3390,7 +3391,8 @@ export class ManagedSessionDescendantStore {
 		}
 		this.#knownRemnants.clear();
 		this.#knownRemnantPendingSlots.clear();
-		this.#deferredRemnantBatches.length = 0;
+		this.#deferredRemnantBatches.clear();
+		this.#deferredRemnantNameCount = 0;
 		this.#unindexedHardLinkAttempts.clear();
 		this.#deadPublisherColdPassMarkers.clear();
 		this.#deadPublisherColdPassRetry = false;
@@ -4909,20 +4911,10 @@ export class ManagedSessionDescendantStore {
 		// asynchronous and never fails the triggering mutation.
 		if (reapCandidates.length > 0) {
 			const names = [...reapCandidates, ...pendingSlotNames];
-			if (parentPath === this.#baseDir) {
-				this.#noteColdRemnantNames(reapCandidates, pendingSlotNames);
-				this.#scheduleRemnantReap(this.#baseDir, this.#subtreeRoot, names);
-			} else {
-				const parentIdentity = this.#replacementParentIdentity(parentPath);
-				void reapScrubbedProtocolRemnants(
-					parentPath,
-					SCRUBBED_REMNANT_MIN_AGE_MS,
-					parentIdentity,
-					undefined,
-					names,
-				).catch((error: unknown) => {
-					logger.warn("Managed nested session remnant reaping failed", { parentPath, error: String(error) });
-				});
+			const trackingParent = this.#remnantTrackingParent(parentPath);
+			if (trackingParent) {
+				this.#noteColdRemnantNames(reapCandidates, pendingSlotNames, parentPath);
+				this.#scheduleRemnantReap(parentPath, trackingParent.parentIdentity, names);
 			}
 		}
 		if (examined > REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT)
@@ -5305,9 +5297,14 @@ export class ManagedSessionDescendantStore {
 		this.#armRemnantReapTimer();
 	}
 
-	#noteColdRemnantNames(candidates: readonly string[], pendingSlotNames: readonly string[]): void {
+	#noteColdRemnantNames(
+		candidates: readonly string[],
+		pendingSlotNames: readonly string[],
+		parentPath: string = this.#baseDir,
+	): void {
 		if (this.#closed || candidates.length === 0) return;
-		const parent = { parentPath: this.#baseDir, parentIdentity: this.#subtreeRoot };
+		const parent = this.#remnantTrackingParent(parentPath);
+		if (!parent) return;
 		const dueAt = Date.now() + SCRUBBED_REMNANT_MIN_AGE_MS + 1_000;
 		const newSlots = new Set<string>();
 		for (const name of pendingSlotNames) {
@@ -5328,10 +5325,41 @@ export class ManagedSessionDescendantStore {
 		this.#armRemnantReapTimer();
 	}
 
+	#enqueueDeferredRemnantBatch(
+		parentPath: string,
+		parentIdentity: ReaperParentIdentity,
+		names: readonly string[],
+	): void {
+		const key = `${parentPath}\u0000${parentIdentity.dev}\u0000${parentIdentity.ino}`;
+		let batch = this.#deferredRemnantBatches.get(key);
+		if (!batch) {
+			if (this.#deferredRemnantBatches.size >= KNOWN_REMNANT_DEFERRED_PARENT_LIMIT) return;
+			batch = { parentPath, parentIdentity, names: new Set<string>() };
+			this.#deferredRemnantBatches.set(key, batch);
+		}
+		for (const name of names) {
+			if (batch.names.has(name)) continue;
+			if (this.#deferredRemnantNameCount >= KNOWN_REMNANT_LIMIT) return;
+			batch.names.add(name);
+			this.#deferredRemnantNameCount++;
+		}
+	}
+
+	#takeDeferredRemnantBatch():
+		| { parentPath: string; parentIdentity: ReaperParentIdentity; names: string[] }
+		| undefined {
+		const first = this.#deferredRemnantBatches.entries().next().value;
+		if (!first) return undefined;
+		const [key, batch] = first;
+		this.#deferredRemnantBatches.delete(key);
+		this.#deferredRemnantNameCount -= batch.names.size;
+		return { parentPath: batch.parentPath, parentIdentity: batch.parentIdentity, names: [...batch.names] };
+	}
+
 	#scheduleRemnantReap(parentPath: string, parentIdentity: ReaperParentIdentity, names: readonly string[]): void {
 		if (this.#closed || names.length === 0) return;
 		if (this.#remnantReapInFlight) {
-			this.#deferredRemnantBatches.push({ parentPath, parentIdentity, names: [...names] });
+			this.#enqueueDeferredRemnantBatch(parentPath, parentIdentity, names);
 			return;
 		}
 		this.#remnantReapInFlight = true;
@@ -5342,7 +5370,7 @@ export class ManagedSessionDescendantStore {
 			.finally(() => {
 				this.#remnantReapInFlight = false;
 				if (this.#closed) return;
-				const deferred = this.#deferredRemnantBatches.shift();
+				const deferred = this.#takeDeferredRemnantBatch();
 				if (deferred) {
 					this.#scheduleRemnantReap(deferred.parentPath, deferred.parentIdentity, deferred.names);
 				} else {
