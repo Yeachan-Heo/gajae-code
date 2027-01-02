@@ -3,7 +3,7 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as piNatives from "@gajae-code/natives";
-import { isEnoent } from "@gajae-code/utils/fs-error";
+import { isEexist, isEnoent } from "@gajae-code/utils/fs-error";
 import { FileLockAcquireError, withFileLock } from "../config/file-lock";
 
 /** Persisted handoff receipt schema version. */
@@ -49,9 +49,10 @@ export interface HandoffJournalReceipt extends HandoffJournalBindings {
 
 export interface HandoffJournalOptions {
 	/**
-	 * Absolute directory holding receipt files and per-transfer locks. The
-	 * directory is created (0700) on the first write and not inspected during
-	 * construction, so this API stays strictly opt-in.
+	 * Absolute directory holding receipt files and per-transfer locks. Its parent
+	 * must already exist as a real directory; this journal directory is created
+	 * (0700) on the first write and not inspected during construction, so this
+	 * API stays strictly opt-in.
 	 */
 	readonly directory: string;
 }
@@ -348,13 +349,16 @@ async function syncDirectory(directory: string): Promise<void> {
  * receipt is `unknown`, every forward transition and rollback is refused with
  * `outcome_unknown` so ambiguous handoff effects are never retried silently.
  *
- * Mutations acquire a cross-process lock per transfer, validate the current
- * receipt, fsync a private temporary file, atomically rename it into place, and
- * flush the directory entry (POSIX directory fsync or the native Windows
- * directory-entry barrier). Reads are lock-free and observe only complete receipt
- * files; malformed, foreign, or oversized files fail closed as corrupt rather
- * than being treated as absent. No credentials or payloads are accepted or
- * stored, and no network, content, or worktree operation is performed here.
+ * Mutations require the pre-existing real parent directory, create only the
+ * final journal directory, and flush the parent directory entry on every
+ * mutation before acquiring a cross-process lock per transfer. After validating
+ * the current receipt, each mutation fsyncs a private temporary file, atomically
+ * renames it into place, and flushes the journal directory entry (POSIX
+ * directory fsync or the native Windows directory-entry barrier). Reads are
+ * lock-free and observe only complete receipt files; malformed, foreign, or
+ * oversized files fail closed as corrupt rather than being treated as absent. No
+ * credentials or payloads are accepted or stored, and no network, content, or
+ * worktree operation is performed here.
  */
 export class HandoffJournal {
 	readonly #directory: string;
@@ -369,7 +373,11 @@ export class HandoffJournal {
 			!path.isAbsolute(options.directory)
 		)
 			throw new HandoffJournalError("invalid_input");
-		this.#directory = options.directory;
+		const directory = path.resolve(options.directory);
+		const parent = path.dirname(directory);
+		// Do not flush a filesystem root entry, such as a Windows drive root.
+		if (path.dirname(parent) === parent) throw new HandoffJournalError("invalid_input");
+		this.#directory = directory;
 	}
 
 	/** Read the authoritative receipt without creating the journal directory. */
@@ -502,16 +510,19 @@ export class HandoffJournal {
 
 	async #withTransferLock<T>(file: string, run: () => Promise<T>): Promise<T> {
 		try {
-			const created = await fs.mkdir(this.#directory, { recursive: true, mode: 0o700 });
-			if (!(await fs.lstat(this.#directory)).isDirectory()) throw new HandoffJournalError("io_failed");
-			if (created) {
-				// Bun on Windows returns a namespaced path even for a normal drive path.
-				const firstCreated = path.toNamespacedPath(path.resolve(created));
-				for (let dir = path.resolve(this.#directory); ; dir = path.dirname(dir)) {
-					await syncDirectory(path.dirname(dir));
-					if (path.toNamespacedPath(dir) === firstCreated || path.dirname(dir) === dir) break;
-				}
+			const parent = path.dirname(this.#directory);
+			const parentStat = await fs.lstat(parent);
+			if (!parentStat.isDirectory() || parentStat.isSymbolicLink()) throw new HandoffJournalError("io_failed");
+			try {
+				await fs.mkdir(this.#directory, { mode: 0o700 });
+			} catch (error) {
+				if (!isEexist(error)) throw error;
 			}
+			const directoryStat = await fs.lstat(this.#directory);
+			if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink()) throw new HandoffJournalError("io_failed");
+			// Re-flush the parent on every mutation, including retries and concurrent
+			// instances, so a failed initial directory-entry barrier is never skipped.
+			await syncDirectory(parent);
 		} catch (error) {
 			throw new HandoffJournalError("io_failed", error);
 		}

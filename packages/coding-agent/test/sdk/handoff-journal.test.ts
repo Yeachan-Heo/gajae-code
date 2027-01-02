@@ -78,6 +78,9 @@ describe("HandoffJournal", () => {
 		const input = makeBindings();
 
 		expect(() => new HandoffJournal({ directory: "relative/journal" })).toThrow(HandoffJournalError);
+		expect(() => new HandoffJournal({ directory: path.join(path.parse(directory).root, "journal") })).toThrow(
+			HandoffJournalError,
+		);
 		await expectCode(() => journal.prepare(makeBindings({ reviewedDigest: "A".repeat(64) })), "invalid_input");
 		await expectCode(() => journal.prepare(makeBindings({ reviewedDigest: "a".repeat(63) })), "invalid_input");
 		await expectCode(
@@ -386,13 +389,14 @@ describe("HandoffJournal", () => {
 		expect((await journal.read(input.transferId))?.revision).toBe(2);
 	});
 
-	it("uses the native Windows directory-entry barrier for durable receipt mutations", async () => {
+	it("uses the native Windows directory-entry barrier on every mutation", async () => {
 		const { directory, journal } = await makeJournal();
+		const parent = path.dirname(directory);
 		const input = makeBindings({ transferId: "transfer-windows-barrier" });
 		const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
 		const events: string[] = [];
 		const barrierSpy = spyOn(native, "flushDirectoryEntryPath").mockImplementation(target => {
-			events.push(target === directory ? "barrier:receipt" : "barrier:parent");
+			events.push(target === directory ? "barrier:receipt" : target === parent ? "barrier:parent" : "barrier:other");
 			return { ok: true };
 		});
 		const realRename = fs.rename.bind(fs);
@@ -405,7 +409,13 @@ describe("HandoffJournal", () => {
 			const prepared = await journal.prepare(input);
 			expect(prepared.kind).toBe("created");
 			expect(events).toEqual(["barrier:parent", "rename", "barrier:receipt"]);
+			expect(barrierSpy).toHaveBeenCalledWith(parent);
 			expect(barrierSpy).toHaveBeenCalledWith(directory);
+
+			events.length = 0;
+			const applying = await journal.beginApplying(input.transferId);
+			expect(applying.kind).toBe("transitioned");
+			expect(events).toEqual(["barrier:parent", "rename", "barrier:receipt"]);
 		} finally {
 			if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
 			renameSpy.mockRestore();
@@ -415,21 +425,99 @@ describe("HandoffJournal", () => {
 
 	it("reports a failed native Windows directory-entry barrier as write_uncertain", async () => {
 		const { directory, journal } = await makeJournal();
+		const parent = path.dirname(directory);
 		const input = makeBindings({ transferId: "transfer-windows-barrier-fail" });
 		await journal.prepare(input);
 		const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
-		const barrierSpy = spyOn(native, "flushDirectoryEntryPath").mockReturnValue({
-			ok: false,
-			code: "injected_barrier_failure",
+		const calls: string[] = [];
+		const barrierSpy = spyOn(native, "flushDirectoryEntryPath").mockImplementation(target => {
+			calls.push(target);
+			return target === directory ? { ok: false, code: "injected_barrier_failure" } : { ok: true };
 		});
 		try {
 			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
 			await expectCode(() => journal.beginApplying(input.transferId), "write_uncertain");
-			expect(barrierSpy).toHaveBeenCalledWith(directory);
+			expect(calls).toEqual([parent, directory]);
 		} finally {
 			if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
 			barrierSpy.mockRestore();
 		}
+	});
+
+	it("re-establishes parent durability after a failed initial barrier on retry and restart", async () => {
+		const { directory, journal } = await makeJournal();
+		const parent = path.dirname(directory);
+		const input = makeBindings({ transferId: "transfer-windows-parent-barrier-retry" });
+		let failParentBarrier = true;
+		const parentBarrierCalls: string[] = [];
+		const open = fs.open.bind(fs);
+		const flush = native.flushDirectoryEntryPath;
+		const barrierSpy =
+			process.platform === "win32"
+				? spyOn(native, "flushDirectoryEntryPath").mockImplementation(target => {
+						if (target === parent) {
+							parentBarrierCalls.push(target);
+							if (failParentBarrier) return { ok: false, code: "injected_parent_barrier_failure" };
+						}
+						return flush(target);
+					})
+				: spyOn(fs, "open").mockImplementation(async (target, flags, mode) => {
+						if (target === parent) {
+							parentBarrierCalls.push(parent);
+							if (failParentBarrier) throw new Error("injected_parent_barrier_failure");
+						}
+						return open(target, flags, mode);
+					});
+		try {
+			await expectCode(() => journal.prepare(input), "io_failed");
+			expect((await fs.lstat(directory)).isDirectory()).toBe(true);
+			expect(await journal.read(input.transferId)).toBeUndefined();
+
+			failParentBarrier = false;
+			parentBarrierCalls.length = 0;
+			const restarted = new HandoffJournal({ directory });
+			const concurrent = new HandoffJournal({ directory });
+			const retried = await Promise.all([restarted.prepare(input), concurrent.prepare(input)]);
+			expect(retried.filter(result => result.kind === "created")).toHaveLength(1);
+			expect(retried.filter(result => result.kind === "duplicate")).toHaveLength(1);
+			expect(parentBarrierCalls).toEqual([parent, parent]);
+			expect((await restarted.read(input.transferId))?.state).toBe("prepared");
+
+			failParentBarrier = true;
+			parentBarrierCalls.length = 0;
+			await expectCode(() => restarted.beginApplying(input.transferId), "io_failed");
+			expect(parentBarrierCalls).toEqual([parent]);
+			expect((await restarted.read(input.transferId))?.state).toBe("prepared");
+
+			failParentBarrier = false;
+			parentBarrierCalls.length = 0;
+			const applying = await restarted.beginApplying(input.transferId);
+			expect(applying.kind).toBe("transitioned");
+			expect(parentBarrierCalls).toEqual([parent]);
+			expect((await restarted.read(input.transferId))?.state).toBe("applying");
+		} finally {
+			barrierSpy.mockRestore();
+		}
+	});
+
+	it("requires a pre-existing real parent and does not create missing ancestors", async () => {
+		const { directory } = await makeJournal();
+		const root = path.dirname(directory);
+		const missingParent = path.join(root, "missing-parent");
+		const journal = new HandoffJournal({ directory: path.join(missingParent, "journal") });
+
+		await expectCode(() => journal.prepare(makeBindings()), "io_failed");
+		expect(await fs.stat(missingParent).catch(() => undefined)).toBeUndefined();
+		expect(await fs.stat(path.join(missingParent, "journal")).catch(() => undefined)).toBeUndefined();
+
+		if (process.platform === "win32") return;
+		const realParent = path.join(root, "real-parent");
+		const linkedParent = path.join(root, "linked-parent");
+		await fs.mkdir(realParent);
+		await fs.symlink(realParent, linkedParent, "dir");
+		const linkedJournal = new HandoffJournal({ directory: path.join(linkedParent, "journal") });
+		await expectCode(() => linkedJournal.prepare(makeBindings()), "io_failed");
+		expect(await fs.stat(path.join(realParent, "journal")).catch(() => undefined)).toBeUndefined();
 	});
 
 	const moduleUrl = url.pathToFileURL(path.join(import.meta.dir, "../../src/sdk/handoff-journal.ts")).href;
