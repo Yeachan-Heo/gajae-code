@@ -26,7 +26,7 @@ import {
 	parseSessionEntries,
 } from "../../session/session-manager";
 import { formatAttachCommand, formatAttachCommandAffordance, isAttachAvailable } from "../attach-command";
-import { type FocusService, HostedFocus } from "../hosted-focus";
+import { abandonPendingSteerFor, type FocusService, HostedFocus, pendingSteerFor } from "../hosted-focus";
 import {
 	type HubSessionKind,
 	type HubSessionState,
@@ -818,10 +818,11 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		if (this.#selectedKey === key) {
 			if (
 				!options.preview &&
-				this.#deferTranscriptLoad &&
-				(this.#desiredDeferredLoad?.preview === true ||
-					this.#inFlightDeferredLoad?.preview === true ||
-					(this.#cache?.windowStartOffset ?? 0) > 0)
+				(key.startsWith("GJC:") ||
+					(this.#deferTranscriptLoad &&
+						(this.#desiredDeferredLoad?.preview === true ||
+							this.#inFlightDeferredLoad?.preview === true ||
+							(this.#cache?.windowStartOffset ?? 0) > 0)))
 			) {
 				this.#refreshCurrentSource();
 			}
@@ -916,6 +917,42 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				return this.#intervene ? "" : "Missing owned live handle; draft retained.";
 		}
 	}
+	#pendingSteerNotice(pending: { turn: { clientRef: string } }, currentTurnRef?: string): string {
+		const previousTurn = currentTurnRef !== undefined && pending.turn.clientRef !== currentTurnRef;
+		return previousTurn
+			? "Delivery unconfirmed; retry the same draft. Press Ctrl+X to abandon the previous-turn request."
+			: "Delivery unconfirmed; retry the same draft. Press Ctrl+X to abandon.";
+	}
+	#unconfirmedNotice(detail?: HostedFocus): string {
+		if (!detail) return "";
+		if (detail.pendingPrompt()) return "Delivery unconfirmed; retry the same draft.";
+		const pending = detail.pendingSteer();
+		return pending ? this.#pendingSteerNotice(pending, detail.target.turn.clientRef) : "";
+	}
+	#hasPendingSteer(): boolean {
+		const handle = this.#detail?.target.handle ?? this.#hostedHandle();
+		const service = this.#service;
+		if (!service || !handle) return false;
+		return this.#detail?.pendingSteer() !== undefined || pendingSteerFor(service, handle) !== undefined;
+	}
+	#hostedHandle(): string | undefined {
+		const child = this.#child();
+		if (child && "handle" in child) return child.handle;
+		return this.#selectedKey?.startsWith("GJC:") ? this.#selectedKey.slice("GJC:".length) : undefined;
+	}
+	#abandonPendingSteer(composing: boolean): boolean {
+		const detail = this.#detail;
+		const handle = detail?.target.handle ?? this.#hostedHandle();
+		const service = this.#service;
+		if (!service || !handle) return false;
+		const abandoned = detail ? detail.abandonPendingSteer() : abandonPendingSteerFor(service, handle);
+		if (!abandoned) return false;
+		this.#notice = composing
+			? "Unconfirmed steer abandoned; submit a new draft."
+			: "Unconfirmed steer abandoned; draft retained for a new request.";
+		this.#requestRender();
+		return true;
+	}
 	async #send(text: string): Promise<void> {
 		const task = this.#task();
 		const recipient = this.#recipient;
@@ -929,18 +966,26 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.#sending = true;
 		this.#notice = "Sending… Navigation locked";
 		this.#requestRender();
-		let refreshAfter = false;
 		try {
 			if (recipient) {
 				const { target } = recipient;
 				const pendingPrompt = recipient.pendingPrompt();
-				if (recipient.running && pendingPrompt) {
+				const pendingSteer = recipient.pendingSteer();
+				if (pendingSteer) {
+					if (pendingSteer.text !== text) throw new Error("Delivery unconfirmed; retry the original draft first.");
+					if (recipient.running) this.#assertRecipient(recipient);
+					else this.#assertPromptable(recipient);
+					const status = await recipient.steer(text);
+					this.#notice =
+						status === "queued"
+							? `Steer queued for ${target.sessionId}; takes effect at its next steering boundary.`
+							: `Steer acknowledged for ${target.sessionId}.`;
+				} else if (recipient.running && pendingPrompt) {
 					if (pendingPrompt.text !== text)
 						throw new Error("Delivery unconfirmed; retry the original draft first.");
 					this.#assertRecipient(recipient);
 					const turn = await recipient.prompt(text);
 					this.#notice = `Prompt accepted for ${target.sessionId} · turn ${turn.clientRef}.`;
-					refreshAfter = true;
 				} else if (recipient.running) {
 					this.#assertRecipient(recipient);
 					const status = await recipient.steer(text);
@@ -948,12 +993,10 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 						status === "queued"
 							? `Steer queued for ${target.sessionId}; takes effect at its next steering boundary.`
 							: `Steer acknowledged for ${target.sessionId}.`;
-					refreshAfter = true;
 				} else {
 					this.#assertPromptable(recipient);
 					const turn = await recipient.prompt(text, null);
 					this.#notice = `Prompt accepted for ${target.sessionId} · turn ${turn.clientRef}.`;
-					refreshAfter = true;
 				}
 			} else {
 				if (!this.#intervene || task?.status !== "active")
@@ -970,8 +1013,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			if (this.#selectedKey) this.#drafts.set(this.#selectedKey, this.#composer.getValue());
 		} finally {
 			this.#sending = false;
-			if (refreshAfter && this.#selectedKey?.startsWith("GJC:"))
-				this.#refreshCurrentSource({ preserveNotice: true });
+			if (this.#selectedKey?.startsWith("GJC:")) this.#refreshCurrentSource({ preserveNotice: true });
 			this.#requestRender();
 		}
 	}
@@ -1025,11 +1067,13 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				: this.composerMode === "steer"
 					? "i:steer  "
 					: "i:unavailable  ";
-		return `Tab/Shift+Tab:tabs  j/k:select  Enter:expand  PgUp/PgDn:page  g/G:top/bottom  y:copy  r:raw  ${action}${this.attachActionHint()}[/]:cycle  s:roster  Esc:roster  ?:close`;
+		const abandon = this.#hasPendingSteer() ? "  x:abandon  " : "";
+		return `Tab/Shift+Tab:tabs  j/k:select  Enter:expand  PgUp/PgDn:page  g/G:top/bottom  y:copy  r:raw  ${action}${this.attachActionHint()}[/]:cycle  s:roster${abandon}  Esc:roster  ?:close`;
 	}
 	hubHint(width = 120): string {
+		const abandon = this.#hasPendingSteer() ? "  Ctrl+X:abandon" : "";
 		if (this.#composing)
-			return `Enter:${this.#recipient && !this.#recipient.running ? "send prompt" : "queue steer"}  Esc:leave composer`;
+			return `Enter:${this.#recipient && !this.#recipient.running ? "send prompt" : "queue steer"}  Esc:leave composer${abandon}`;
 		if (this.onRoster) return `j/k:select  Enter:focus  Esc:${this.#backLabel}`;
 		if (!this.#attachHintEnabled) {
 			if (width < 76) return "j/k:sel Enter:open G:follow Esc:roster";
@@ -1304,6 +1348,12 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#refreshCurrentSource(options: { preserveNotice?: boolean } = {}): void {
 		if (this.#sending) return;
 		const child = this.#child();
+		const pendingHandle = child && "handle" in child ? child.handle : this.#hostedHandle();
+		const pendingSteer = this.#service && pendingHandle ? pendingSteerFor(this.#service, pendingHandle) : undefined;
+		if (pendingSteer && (!options.preserveNotice || !this.#notice)) {
+			const currentTurnRef = child && "turn" in child ? child.turn.clientRef : undefined;
+			this.#notice = this.#pendingSteerNotice(pendingSteer, currentTurnRef);
+		}
 		if (this.#detail) {
 			const sameTarget = Boolean(
 				child &&
@@ -1321,8 +1371,12 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				this.#detail.running = false;
 				this.#detail.turnState = closedOutcome;
 				this.#detail.status = "Child or run unavailable";
-				if (!options.preserveNotice && (this.#composing || this.#composer.getValue().length > 0))
-					this.#notice = this.#unavailableReason() || "Child or run unavailable; draft retained.";
+				if (!options.preserveNotice && (this.#composing || this.#composer.getValue().length > 0)) {
+					const currentTurnRef = child && "turn" in child ? child.turn.clientRef : undefined;
+					this.#notice = pendingSteer
+						? this.#pendingSteerNotice(pendingSteer, currentTurnRef)
+						: this.#unavailableReason() || "Child or run unavailable; draft retained.";
+				}
 				if (!this.#sending) {
 					this.#composing = false;
 					this.#recipient = undefined;
@@ -1380,8 +1434,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			const pendingPrompt = detail.pendingPrompt();
 			const pending = pendingPrompt?.text ?? detail.pendingSteerDraft();
 			if (pending !== undefined && this.#composer.getValue() === "") this.#composer.setValue(pending);
-			if (pendingPrompt && this.#composer.getValue() === pendingPrompt.text)
-				this.#notice = "Delivery unconfirmed; retry the same draft.";
+			const unconfirmed = this.#unconfirmedNotice(detail);
+			if (unconfirmed && (!options.preserveNotice || !this.#notice)) this.#notice = unconfirmed;
 			detail.start();
 			return;
 		}
@@ -1430,7 +1484,12 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	}
 	override handleInput(keyData: string): void {
 		if (this.#composing) {
-			if (!this.#sending) this.#composer.handleInput(keyData);
+			if (this.#sending) return;
+			if (matchesKey(keyData, "ctrl+x") && this.#recipient?.pendingSteer()) {
+				this.#abandonPendingSteer(true);
+				return;
+			}
+			this.#composer.handleInput(keyData);
 			return;
 		}
 		if (keyData === "G") this.#newOutput = false;
@@ -1470,7 +1529,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			}
 			const reason = this.#unavailableReason();
 			if (reason) {
-				this.#notice = reason;
+				const unconfirmed = this.#unconfirmedNotice(this.#detail);
+				this.#notice = unconfirmed ? `${unconfirmed} ${reason}` : reason;
 				if (this.#selectedKey) this.#drafts.set(this.#selectedKey, this.#composer.getValue());
 				return;
 			}
@@ -1488,9 +1548,15 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				return;
 			}
 			this.#composing = true;
-			this.#notice = this.#recipient?.pendingPrompt() ? "Delivery unconfirmed; retry the same draft." : "";
+			this.#notice = this.#unconfirmedNotice(this.#recipient);
 			return;
 		}
+		if (
+			(keyData === "x" || matchesKey(keyData, "ctrl+x")) &&
+			this.#selectedKey?.startsWith("GJC:") &&
+			this.#abandonPendingSteer(false)
+		)
+			return;
 		if (this.#observeKeys.some(key => matchesKey(keyData, key))) {
 			this.#onDone();
 			return;

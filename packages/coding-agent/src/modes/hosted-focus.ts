@@ -8,13 +8,34 @@ export type FocusService = Pick<
 	"subscribeFocus" | "assertFocus" | "read" | "result" | "steer" | "prompt"
 >;
 
-type PendingRequest = { text: string; key: string; expectedTurn?: SubsessionTurn | null };
+type PendingRequest = {
+	text: string;
+	key: string;
+	expectedTurn?: SubsessionTurn | null;
+	turn?: SubsessionTurn;
+};
 
 // Keep an uncertain request's identity across closing and reopening the overlay.
 const unconfirmed = new WeakMap<FocusService, Map<string, PendingRequest>>();
 
-function pendingKey(target: HostedFocusTarget): string {
-	return JSON.stringify([target.handle, target.turn.clientRef]);
+function promptKey(handle: string): string {
+	return JSON.stringify(["prompt", handle]);
+}
+
+function steerKey(handle: string): string {
+	return JSON.stringify(["steer", handle]);
+}
+
+export function pendingSteerFor(
+	service: FocusService,
+	handle: string,
+): { text: string; turn: SubsessionTurn } | undefined {
+	const request = unconfirmed.get(service)?.get(steerKey(handle));
+	return request?.turn ? { text: request.text, turn: request.turn } : undefined;
+}
+
+export function abandonPendingSteerFor(service: FocusService, handle: string): boolean {
+	return unconfirmed.get(service)?.delete(steerKey(handle)) ?? false;
 }
 
 const DEFINITE_REJECTION_CODES = new Set([
@@ -101,13 +122,15 @@ export class HostedFocus {
 		return this.#continuation !== undefined;
 	}
 	pendingPrompt() {
-		return unconfirmed.get(this.service)?.get(JSON.stringify(["prompt", this.target.handle]));
+		return unconfirmed.get(this.service)?.get(promptKey(this.target.handle));
 	}
 	async prompt(text: string, expectedTurn?: SubsessionTurn | null) {
 		const { service, target } = this;
 		const pending = unconfirmed.get(service) ?? new Map<string, PendingRequest>();
 		unconfirmed.set(service, pending);
-		const run = JSON.stringify(["prompt", target.handle]);
+		if (pending.has(steerKey(target.handle)))
+			throw new Error("Delivery unconfirmed; retry the original draft first.");
+		const run = promptKey(target.handle);
 		const prior = pending.get(run);
 		if (prior && prior.text !== text) throw new Error("Delivery unconfirmed; retry the original draft first.");
 		if (prior && expectedTurn !== undefined && prior.expectedTurn !== expectedTurn)
@@ -141,25 +164,33 @@ export class HostedFocus {
 			clearTimeout(timer);
 		}
 	}
+	pendingSteer(): { text: string; turn: SubsessionTurn } | undefined {
+		return pendingSteerFor(this.service, this.target.handle);
+	}
 	pendingSteerDraft(): string | undefined {
-		return unconfirmed.get(this.service)?.get(pendingKey(this.target))?.text;
+		return this.pendingSteer()?.text;
+	}
+	abandonPendingSteer(): boolean {
+		const pending = unconfirmed.get(this.service);
+		return pending?.delete(steerKey(this.target.handle)) ?? false;
 	}
 	async steer(text: string) {
 		const { service, target } = this;
 		const pending = unconfirmed.get(service) ?? new Map<string, PendingRequest>();
 		unconfirmed.set(service, pending);
-		if (pending.has(JSON.stringify(["prompt", target.handle])))
+		if (pending.has(promptKey(target.handle)))
 			throw new Error("Delivery unconfirmed; retry the original draft first.");
-		const run = pendingKey(target);
+		const run = steerKey(target.handle);
 		const prior = pending.get(run);
 		if (prior && prior.text !== text) throw new Error("Delivery unconfirmed; retry the original draft first.");
-		const request: PendingRequest = prior ?? { text, key: crypto.randomUUID() };
+		const request: PendingRequest = prior ?? { text, key: crypto.randomUUID(), turn: target.turn };
 		pending.set(run, request);
 		const timeout = Promise.withResolvers<never>();
 		const timer = setTimeout(() => timeout.reject(new Error("Delivery unconfirmed; retry the same draft.")), 10000);
 		try {
+			const expectedTurn = request.turn ?? target.turn;
 			const status = await Promise.race([
-				service.steer(target.handle, target.turn, text, request.key),
+				service.steer(target.handle, expectedTurn, text, request.key),
 				timeout.promise,
 			]);
 			pending.delete(run);
