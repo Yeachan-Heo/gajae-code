@@ -81,6 +81,7 @@ export interface UpdateCommandOptions {
 	force: boolean;
 	check: boolean;
 	channel?: UpdateChannel;
+	verbose?: boolean;
 }
 
 interface ReleaseInfo {
@@ -213,6 +214,7 @@ export function parseUpdateArgs(args: string[]): UpdateCommandOptions | undefine
 		force: args.includes("--force") || args.includes("-f"),
 		check: args.includes("--check") || args.includes("-c"),
 		...(channel ? { channel } : {}),
+		...(args.includes("--verbose") || args.includes("-v") ? { verbose: true } : {}),
 	};
 }
 
@@ -2027,10 +2029,24 @@ async function spawnPreReplaceRetirementCommand(argv: string[]): Promise<PostUpd
 	return { exitCode, stdout, stderr };
 }
 
+async function readUpdateHelp(runtimePath: string): Promise<string | undefined> {
+	try {
+		const child = Bun.spawn([runtimePath, "update", "--help"], { stdout: "pipe", stderr: "pipe" });
+		const [exitCode, stdout] = await Promise.all([child.exited, new Response(child.stdout).text()]);
+		return exitCode === 0 ? stdout : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 async function supportsUpdateRecovery(runtimePath: string): Promise<boolean> {
-	const child = Bun.spawn([runtimePath, "update", "--help"], { stdout: "pipe", stderr: "pipe" });
-	const [exitCode, stdout] = await Promise.all([child.exited, new Response(child.stdout).text()]);
-	return exitCode === 0 && stdout.includes("update-recovery");
+	const stdout = await readUpdateHelp(runtimePath);
+	return stdout?.includes("update-recovery") === true;
+}
+
+async function supportsUpdateVerbose(runtimePath: string): Promise<boolean> {
+	const stdout = await readUpdateHelp(runtimePath);
+	return stdout?.includes("--verbose") === true;
 }
 
 async function runLegacyPostUpdateRecovery(
@@ -2069,18 +2085,23 @@ export async function runPostUpdateRecoveryForTest(
 	supportsRecovery: PostUpdateRecoverySupportCheck = supportsUpdateRecovery,
 	managedKinds: LegacyRecoveryDaemonKinds = async () => managedNotifyDaemonKinds(await Settings.init()),
 	hasUnsafeLiveHosts: LegacyRecoveryUnsafeHostCheck = async () => false,
+	verbose = false,
+	supportsVerbose: PostUpdateRecoverySupportCheck = supportsUpdateVerbose,
 ): Promise<void> {
 	if (!(await supportsRecovery(runtimePath))) {
 		await runLegacyPostUpdateRecovery(runtimePath, spawn, managedKinds, hasUnsafeLiveHosts);
 		return;
 	}
-	const exitCode = await spawn([runtimePath, "update", "update-recovery"]);
+	const argv = [runtimePath, "update", "update-recovery"];
+	if (verbose && (await supportsVerbose(runtimePath))) argv.push("--verbose");
+	const exitCode = await spawn(argv);
 	if (exitCode !== 0) throw new Error(`the verified installed runtime exited ${exitCode}`);
 }
 
 async function runPostUpdateRecovery(
 	runtimePath: string,
 	loadSettings: () => Promise<Settings> = () => Settings.init(),
+	verbose = false,
 ): Promise<void> {
 	const hasUnsafeLiveHosts = async (): Promise<boolean> => {
 		try {
@@ -2100,13 +2121,14 @@ async function runPostUpdateRecovery(
 		supportsUpdateRecovery,
 		async () => managedNotifyDaemonKinds(await loadSettings()),
 		hasUnsafeLiveHosts,
+		verbose,
 	);
 }
 
 async function supportsUpdateRetireOnly(runtimePath: string): Promise<boolean> {
-	const child = Bun.spawn([runtimePath, "update", "--help"], { stdout: "pipe", stderr: "pipe" });
-	const [exitCode, stdout] = await Promise.all([child.exited, new Response(child.stdout).text()]);
-	return exitCode === 0 && stdout.includes("update-recovery") && stdout.includes("retire-only");
+	const stdout = await readUpdateHelp(runtimePath);
+	if (stdout === undefined) return false;
+	return stdout.includes("update-recovery") && stdout.includes("retire-only");
 }
 
 /** Retire daemons only; never restart one from a staged candidate before replacement. */
@@ -2115,13 +2137,17 @@ export async function runPreReplaceRetirementForTest(
 	spawn: PreReplaceRetirementSpawn = spawnPreReplaceRetirementCommand,
 	supportsRetirement: PostUpdateRecoverySupportCheck = supportsUpdateRetireOnly,
 	recoveryIntentSettings?: Pick<Settings, "getAgentDir">,
+	verbose = false,
+	supportsVerbose: PostUpdateRecoverySupportCheck = supportsUpdateVerbose,
 ): Promise<void> {
 	const normalize = async (argv: string[]): Promise<PostUpdateRecoveryCommandResult> => {
 		const result = await spawn(argv);
 		return typeof result === "number" ? { exitCode: result, stdout: "", stderr: "" } : result;
 	};
 	if (await supportsRetirement(runtimePath)) {
-		const result = await normalize([runtimePath, "update", "update-recovery", "--retire-only"]);
+		const argv = [runtimePath, "update", "update-recovery", "--retire-only"];
+		if (verbose && (await supportsVerbose(runtimePath))) argv.push("--verbose");
+		const result = await normalize(argv);
 		if (result.stdout) process.stdout.write(result.stdout);
 		if (result.stderr) process.stderr.write(result.stderr);
 		if (result.exitCode !== 0) throw new Error(`pre-update daemon retirement exited ${result.exitCode}`);
@@ -2137,9 +2163,13 @@ export async function runPreReplaceRetirementForTest(
 		const result = await normalize([runtimePath, "daemon", "stop", "--all", "--force", "--json"]);
 		if (result.exitCode === 0) {
 			if (isVerifiedLegacyStopRetirement(result.stdout, "success")) return;
+			if (result.stdout) process.stdout.write(result.stdout);
+			if (result.stderr) process.stderr.write(result.stderr);
 			throw new Error("pre-update daemon stop exited 0 without verified stopped final state");
 		}
 		if (isVerifiedLegacyStopRetirement(result.stdout, "failure")) return;
+		if (result.stdout) process.stdout.write(result.stdout);
+		if (result.stderr) process.stderr.write(result.stderr);
 		throw new Error(`pre-update daemon stop exited ${result.exitCode}`);
 	};
 	if (!recoveryIntentSettings) {
@@ -2223,13 +2253,18 @@ function isVerifiedLegacyStopRetirement(stdout: string, expected: "success" | "f
 	return seen.size === LEGACY_DAEMON_KINDS.length;
 }
 
-async function runPreReplaceRetirement(runtimePath: string, settings?: Pick<Settings, "getAgentDir">): Promise<void> {
+async function runPreReplaceRetirement(
+	runtimePath: string,
+	settings?: Pick<Settings, "getAgentDir">,
+	verbose = false,
+): Promise<void> {
 	const resolvedSettings = settings ?? (await Settings.init());
 	await runPreReplaceRetirementForTest(
 		runtimePath,
 		spawnPreReplaceRetirementCommand,
 		supportsUpdateRetireOnly,
 		resolvedSettings,
+		verbose,
 	);
 }
 
@@ -2366,7 +2401,8 @@ export async function runUpdateCommand(
 	const verifyTarget = deps.verifyMigrationTarget ?? verifyMigrationTarget;
 	const loadUpdateSettings = deps.settings ?? (() => Settings.init());
 	const baseRecoverPostUpdate =
-		deps.runPostUpdateRecovery ?? ((runtimePath: string) => runPostUpdateRecovery(runtimePath, loadUpdateSettings));
+		deps.runPostUpdateRecovery ??
+		((runtimePath: string) => runPostUpdateRecovery(runtimePath, loadUpdateSettings, opts.verbose === true));
 	const recoverPostUpdate = async (runtimePath: string): Promise<void> => {
 		const settings = await loadUpdateSettings();
 		const observedIntent = await readDaemonRecoveryIntent(settings);
@@ -2382,13 +2418,14 @@ export async function runUpdateCommand(
 			});
 			return;
 		}
-		await runPreReplaceRetirement(runtimePath, settings);
+		await runPreReplaceRetirement(runtimePath, settings, opts.verbose === true);
 	};
 	const update =
 		deps.performUpdate ??
 		((target: UpdateTarget, expectedVersion: string, registry?: string) =>
 			performUpdate(target, expectedVersion, registry, retireBeforeReplace, recoverPostUpdate));
-	const refreshDefaults = deps.refreshInstalledDefaultSkills ?? refreshInstalledDefaultSkills;
+	const refreshDefaults =
+		deps.refreshInstalledDefaultSkills ?? (() => refreshInstalledDefaultSkills(opts.verbose === true));
 	const exit = deps.exit ?? process.exit;
 	const writeStdout = deps.writeStdout ?? (text => process.stdout.write(text));
 	const recordEvent = deps.recordTelemetryEvent ?? ((event, details) => recordTelemetryEvent(event, details));
@@ -2552,10 +2589,10 @@ export async function runUpdateCommand(
  * go stale after an update. Only rewrite files that already exist and differ —
  * never materialize new copies for users who never opted in.
  */
-async function refreshInstalledDefaultSkills(): Promise<void> {
+async function refreshInstalledDefaultSkills(verbose = false): Promise<void> {
 	try {
 		const result = await installDefaultGjcDefinitions({ refreshOnly: true });
-		if (result.written > 0) {
+		if (verbose && result.written > 0) {
 			console.log(
 				chalk.dim(`Refreshed ${result.written} local default workflow skill file(s) at ${result.targetRoot}`),
 			);

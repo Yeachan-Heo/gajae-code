@@ -70,7 +70,10 @@ import { distTagForChannel, isUpdateChannel } from "../src/config/update-channel
 import { initTheme } from "../src/modes/theme/theme";
 import { resolveSessionLocator, SessionIndex } from "../src/sdk/broker/session-index";
 import { DAEMON_RECOVERY_RESTART_ENV } from "../src/sdk/bus/daemon-recovery-fence";
+import * as notificationService from "../src/sdk/bus/notification-service";
 import { DEFAULT_NPM_REGISTRY } from "../src/utils/npm-registry";
+
+type NotificationRecoveryReport = notificationService.NotificationRecoveryReport;
 
 const tempDirs: string[] = [];
 const repoRoot = path.resolve(import.meta.dir, "../../..");
@@ -132,6 +135,7 @@ describe("update-cli recovery command surface", () => {
 		expect(result.stdout.toString()).toContain("retire-only");
 		expect(result.stdout.toString()).toContain("persist-intent-only");
 		expect(result.stdout.toString()).toContain("clear-intent-only");
+		expect(result.stdout.toString()).toContain("--verbose");
 	});
 });
 
@@ -1041,11 +1045,17 @@ describe("update-cli managed notification recovery", () => {
 	});
 
 	it("forwards update-recovery intent-only modes to the managed recovery runner", async () => {
-		const received: Array<{ retireOnly?: boolean; persistIntentOnly?: boolean; clearIntentOnly?: boolean }> = [];
+		const received: Array<{
+			retireOnly?: boolean;
+			persistIntentOnly?: boolean;
+			clearIntentOnly?: boolean;
+			verbose?: boolean;
+		}> = [];
 		const record = async (options: {
 			retireOnly?: boolean;
 			persistIntentOnly?: boolean;
 			clearIntentOnly?: boolean;
+			verbose?: boolean;
 		}): Promise<void> => {
 			received.push(options);
 		};
@@ -1053,9 +1063,9 @@ describe("update-cli managed notification recovery", () => {
 		await runUpdateRecoveryCommand(record, { clearIntentOnly: true });
 		await runUpdateRecoveryCommand(record);
 		expect(received).toEqual([
-			{ retireOnly: false, persistIntentOnly: true, clearIntentOnly: false },
-			{ retireOnly: false, persistIntentOnly: false, clearIntentOnly: true },
-			{ retireOnly: false, persistIntentOnly: false, clearIntentOnly: false },
+			{ retireOnly: false, persistIntentOnly: true, clearIntentOnly: false, verbose: false },
+			{ retireOnly: false, persistIntentOnly: false, clearIntentOnly: true, verbose: false },
+			{ retireOnly: false, persistIntentOnly: false, clearIntentOnly: false, verbose: false },
 		]);
 	});
 
@@ -2817,6 +2827,386 @@ describe("update-cli managed notification recovery", () => {
 		}
 		expect(await Bun.file(targetPath).exists()).toBe(false);
 		expect(await fs.readFile(previousPath, "utf8")).toBe(oldBinary);
+	});
+
+	function recoveryReport(overrides: Partial<NotificationRecoveryReport> = {}): NotificationRecoveryReport {
+		return {
+			endpointsScanned: 0,
+			endpointsRemoved: [],
+			endpointsKept: 0,
+			endpointsUnreadable: 0,
+			debrisRemoved: [],
+			debrisKept: 0,
+			debrisFailures: 0,
+			daemon: { action: "none", detail: "no daemon ownership record", ownerId: undefined, pid: undefined },
+			...overrides,
+		};
+	}
+
+	function noRunningStopResults() {
+		return (["telegram", "discord", "slack"] as const).map(kind => ({
+			kind,
+			action: "stop" as const,
+			ok: true,
+			message: `no running ${kind} daemon`,
+			warnings: [],
+		}));
+	}
+
+	it("keeps a successful no-op recovery quiet by default and shows full detail with verbose", async () => {
+		const stdout: string[] = [];
+		const writeSpy = vi.spyOn(process.stdout, "write").mockImplementation((chunk: string | Uint8Array) => {
+			stdout.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString());
+			return true;
+		});
+		const stopSpy = vi.spyOn(daemonCli, "runDaemonCommand").mockImplementation(async (_cmd, deps) => {
+			const results = noRunningStopResults();
+			deps?.onResults?.(results);
+			deps?.writeStdout?.(`${results.map(r => `${r.kind} stop: ok — ${r.message}`).join("\n")}\n`);
+		});
+		const reportSpy = vi.spyOn(notificationService, "recoverNotifications").mockResolvedValue(recoveryReport());
+		const root = await makeTempDir();
+		const settings = settingsWithAgentDir(root);
+		try {
+			await runManagedNotifyRecovery({ settings: async () => settings });
+			expect(stdout.join("")).toBe("");
+			await runManagedNotifyRecovery({ settings: async () => settings }, { verbose: true });
+			const verbose = stdout.join("");
+			expect(verbose).toContain("telegram stop: ok — no running telegram daemon");
+			expect(verbose).toContain("Notification recovery");
+		} finally {
+			writeSpy.mockRestore();
+			stopSpy.mockRestore();
+			reportSpy.mockRestore();
+		}
+	});
+
+	it("prints one short line for a stopped daemon and never duplicates it across phases", async () => {
+		const stdout: string[] = [];
+		const writeSpy = vi.spyOn(process.stdout, "write").mockImplementation((chunk: string | Uint8Array) => {
+			stdout.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString());
+			return true;
+		});
+		let call = 0;
+		const stopSpy = vi.spyOn(daemonCli, "runDaemonCommand").mockImplementation(async (cmd, deps) => {
+			call += 1;
+			const results =
+				cmd.action === "stop" && call === 1
+					? [
+							{
+								kind: "telegram" as const,
+								action: "stop" as const,
+								ok: true,
+								message: "stopped telegram daemon",
+								warnings: [],
+							},
+							...noRunningStopResults().slice(1),
+						]
+					: cmd.action === "restart"
+						? [
+								{
+									kind: "telegram" as const,
+									action: "reload" as const,
+									ok: true,
+									message: "spawned fresh telegram daemon (owner_spawned)",
+									warnings: [],
+								},
+							]
+						: noRunningStopResults();
+			deps?.onResults?.(results);
+			deps?.writeStdout?.(`${results.map(r => `${r.kind} ${r.action}: ok — ${r.message}`).join("\n")}\n`);
+		});
+		const reportSpy = vi.spyOn(notificationService, "recoverNotifications").mockResolvedValue(recoveryReport());
+		const root = await makeTempDir();
+		const settings = settingsWithAgentDir(root);
+		try {
+			await runManagedNotifyRecovery({ settings: async () => settings }, { retireOnly: true });
+			await runManagedNotifyRecovery({ settings: async () => settings });
+			expect(stdout.join("")).toBe("Stopped telegram daemon.\n");
+		} finally {
+			writeSpy.mockRestore();
+			stopSpy.mockRestore();
+			reportSpy.mockRestore();
+		}
+	});
+
+	it("prints one short line when a running daemon is really reloaded", async () => {
+		const stdout: string[] = [];
+		const writeSpy = vi.spyOn(process.stdout, "write").mockImplementation((chunk: string | Uint8Array) => {
+			stdout.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString());
+			return true;
+		});
+		const stopSpy = vi.spyOn(daemonCli, "runDaemonCommand").mockImplementation(async (cmd, deps) => {
+			const results =
+				cmd.action === "restart"
+					? [
+							{
+								kind: "telegram" as const,
+								action: "reload" as const,
+								ok: true,
+								message: "reloaded telegram daemon (owner_spawned)",
+								warnings: [],
+							},
+						]
+					: noRunningStopResults();
+			deps?.onResults?.(results);
+			deps?.writeStdout?.(`${results.map(r => `${r.kind} ${r.action}: ok — ${r.message}`).join("\n")}\n`);
+		});
+		const reportSpy = vi.spyOn(notificationService, "recoverNotifications").mockResolvedValue(recoveryReport());
+		const root = await makeTempDir();
+		const settings = settingsWithAgentDir(root);
+		try {
+			await runManagedNotifyRecovery({ settings: async () => settings });
+			expect(stdout.join("")).toBe("Restarted telegram daemon.\n");
+		} finally {
+			writeSpy.mockRestore();
+			stopSpy.mockRestore();
+			reportSpy.mockRestore();
+		}
+	});
+
+	it.each([
+		"stop",
+		"restart",
+	] as const)("keeps %s failure output, stderr, and exit code visible by default", async failure => {
+		const stdout: string[] = [];
+		const stderr: string[] = [];
+		const writeSpy = vi.spyOn(process.stdout, "write").mockImplementation((chunk: string | Uint8Array) => {
+			stdout.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString());
+			return true;
+		});
+		const errSpy = vi.spyOn(process.stderr, "write").mockImplementation((chunk: string | Uint8Array) => {
+			stderr.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString());
+			return true;
+		});
+		const stopSpy = vi.spyOn(daemonCli, "runDaemonCommand").mockImplementation(async (cmd, deps) => {
+			if (cmd.action === "restart" && failure === "restart") {
+				const results = [
+					{
+						kind: "telegram" as const,
+						action: "reload" as const,
+						ok: false,
+						message: "old daemon did not exit",
+						warnings: [],
+					},
+				];
+				deps?.onResults?.(results);
+				deps?.writeStdout?.("telegram reload: failed — old daemon did not exit\n");
+				deps?.setExitCode?.(1);
+				return;
+			}
+			if (cmd.action === "stop" && failure === "stop") {
+				const results = [
+					{
+						kind: "telegram" as const,
+						action: "stop" as const,
+						ok: false,
+						message: "old daemon did not exit",
+						warnings: [],
+					},
+				];
+				deps?.onResults?.(results);
+				deps?.writeStdout?.("telegram stop: failed — old daemon did not exit\n");
+				deps?.setExitCode?.(1);
+				return;
+			}
+			const results = noRunningStopResults();
+			deps?.onResults?.(results);
+			deps?.writeStdout?.("");
+		});
+		const reportSpy = vi.spyOn(notificationService, "recoverNotifications").mockResolvedValue(recoveryReport());
+		const root = await makeTempDir();
+		const settings = settingsWithAgentDir(root);
+		const priorExitCode = process.exitCode;
+		process.exitCode = 0;
+		try {
+			await runUpdateRecoveryCommand(async options =>
+				runManagedNotifyRecovery({ settings: async () => settings }, options),
+			);
+			expect(process.exitCode).toBe(1);
+			expect(stdout.join("")).toContain(`telegram ${failure === "stop" ? "stop" : "reload"}: failed`);
+			expect(stderr.join("")).toContain("Post-update recovery failed");
+		} finally {
+			process.exitCode = priorExitCode ?? 0;
+			writeSpy.mockRestore();
+			errSpy.mockRestore();
+			stopSpy.mockRestore();
+			reportSpy.mockRestore();
+		}
+	});
+
+	it("keeps unreadable endpoints verbose-only but shows a contended daemon lock without a flag", async () => {
+		const stdout: string[] = [];
+		const writeSpy = vi.spyOn(process.stdout, "write").mockImplementation((chunk: string | Uint8Array) => {
+			stdout.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString());
+			return true;
+		});
+		const stopSpy = vi.spyOn(daemonCli, "runDaemonCommand").mockImplementation(async () => {});
+		const reportSpy = vi
+			.spyOn(notificationService, "recoverNotifications")
+			.mockResolvedValue(recoveryReport({ endpointsUnreadable: 40 }));
+		const root = await makeTempDir();
+		const settings = settingsWithAgentDir(root);
+		try {
+			await runManagedNotifyRecovery({ settings: async () => settings, stopDaemon: async () => {} });
+			expect(stdout.join("")).toBe("");
+			await runManagedNotifyRecovery(
+				{ settings: async () => settings, stopDaemon: async () => {} },
+				{ verbose: true },
+			);
+			expect(stdout.join("")).toContain("unreadable 40");
+
+			stdout.length = 0;
+			reportSpy.mockResolvedValue(
+				recoveryReport({
+					daemon: {
+						action: "left-contended",
+						detail: "recovery blocked by transition marker; lock left untouched",
+						ownerId: undefined,
+						pid: 555,
+						blockingReason: "transition-marker-unavailable-or-contended",
+						forceCommand: "gjc notify recovery --force-daemon-lock",
+					},
+				}),
+			);
+			await runManagedNotifyRecovery({ settings: async () => settings, stopDaemon: async () => {} });
+			expect(stdout.join("")).toContain("safe escape: gjc notify recovery --force-daemon-lock");
+			expect(stdout.join("")).toContain("blocking reason: transition-marker-unavailable-or-contended");
+		} finally {
+			writeSpy.mockRestore();
+			stopSpy.mockRestore();
+			reportSpy.mockRestore();
+		}
+	});
+
+	it("keeps child probes working and forwards old-child output while avoiding unsupported verbose flags", async () => {
+		const stdout: string[] = [];
+		const writeSpy = vi.spyOn(process.stdout, "write").mockImplementation((chunk: string | Uint8Array) => {
+			stdout.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString());
+			return true;
+		});
+		try {
+			const retiredArgv: string[][] = [];
+			await runPreReplaceRetirementForTest(
+				"/new/gjc",
+				async args => {
+					retiredArgv.push(args);
+					return { exitCode: 0, stdout: "Stopped telegram daemon.\n", stderr: "" };
+				},
+				async () => true,
+			);
+			expect(retiredArgv).toEqual([["/new/gjc", "update", "update-recovery", "--retire-only"]]);
+			expect(stdout.join("")).toContain("Stopped telegram daemon.");
+
+			stdout.length = 0;
+			retiredArgv.length = 0;
+			await runPreReplaceRetirementForTest(
+				"/old/gjc",
+				async args => {
+					retiredArgv.push(args);
+					return { exitCode: 0, stdout: "telegram stop: ok — no running telegram daemon\n", stderr: "" };
+				},
+				async () => true,
+				undefined,
+				true,
+				async () => false,
+			);
+			expect(retiredArgv).toEqual([["/old/gjc", "update", "update-recovery", "--retire-only"]]);
+			expect(stdout.join("")).toContain("telegram stop: ok");
+
+			stdout.length = 0;
+			retiredArgv.length = 0;
+			await runPreReplaceRetirementForTest(
+				"/new/gjc",
+				async args => {
+					retiredArgv.push(args);
+					return { exitCode: 0, stdout: "", stderr: "" };
+				},
+				async () => true,
+				undefined,
+				true,
+				async () => true,
+			);
+			expect(retiredArgv).toEqual([["/new/gjc", "update", "update-recovery", "--retire-only", "--verbose"]]);
+
+			const postArgv: string[][] = [];
+			await runPostUpdateRecoveryForTest(
+				"/old/gjc",
+				async args => {
+					postArgv.push(args);
+					return 0;
+				},
+				async () => true,
+				async () => [],
+				async () => false,
+				true,
+				async () => false,
+			);
+			expect(postArgv).toEqual([["/old/gjc", "update", "update-recovery"]]);
+
+			postArgv.length = 0;
+			await runPostUpdateRecoveryForTest(
+				"/new/gjc",
+				async args => {
+					postArgv.push(args);
+					return 0;
+				},
+				async () => true,
+				async () => [],
+				async () => false,
+				true,
+				async () => true,
+			);
+			expect(postArgv).toEqual([["/new/gjc", "update", "update-recovery", "--verbose"]]);
+		} finally {
+			writeSpy.mockRestore();
+		}
+	});
+
+	it("shows pre-replacement child output and exit code when retirement fails", async () => {
+		const stdout: string[] = [];
+		const stderr: string[] = [];
+		const writeSpy = vi.spyOn(process.stdout, "write").mockImplementation((chunk: string | Uint8Array) => {
+			stdout.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString());
+			return true;
+		});
+		const errSpy = vi.spyOn(process.stderr, "write").mockImplementation((chunk: string | Uint8Array) => {
+			stderr.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString());
+			return true;
+		});
+		try {
+			await expect(
+				runPreReplaceRetirementForTest(
+					"/new/gjc",
+					async () => ({ exitCode: 29, stdout: "child stdout failure\n", stderr: "child stderr failure\n" }),
+					async () => true,
+				),
+			).rejects.toThrow("pre-update daemon retirement exited 29");
+			expect(stdout.join("")).toContain("child stdout failure");
+			expect(stderr.join("")).toContain("child stderr failure");
+		} finally {
+			writeSpy.mockRestore();
+			errSpy.mockRestore();
+		}
+	});
+
+	it("keeps legacy old-runtime recovery on supported commands and preserves nonzero exits", async () => {
+		const argv: string[][] = [];
+		await expect(
+			runPostUpdateRecoveryForTest(
+				"/older/gjc",
+				async args => {
+					argv.push(args);
+					return args[2] === "reload" ? 17 : 0;
+				},
+				async () => false,
+				async () => ["slack"],
+			),
+		).rejects.toThrow("legacy post-update daemon reload exited 17");
+		expect(argv).toEqual([
+			["/older/gjc", "daemon", "stop", "--all", "--force"],
+			["/older/gjc", "daemon", "reload", "slack"],
+		]);
 	});
 });
 

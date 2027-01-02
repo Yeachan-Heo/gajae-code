@@ -713,7 +713,7 @@ export class ChatDaemonController implements BuiltInDaemonController {
 
 	private async operate(action: ChatDaemonAction, opts: DaemonOperationOptions): Promise<DaemonOperationResult> {
 		const before = await this.status();
-		const warnings = before.runtime.warning ? [before.runtime.warning] : [];
+		const warnings = action !== "stop" && before.runtime.warning ? [before.runtime.warning] : [];
 		if (action === "reload" && (await isDaemonStartupFenced(this.settings.getAgentDir())))
 			return this.result(
 				action,

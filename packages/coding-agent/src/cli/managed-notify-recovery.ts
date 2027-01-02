@@ -4,14 +4,19 @@ import * as path from "node:path";
 import { getEscapingLegacyAgentDir, logger, VERSION } from "@gajae-code/utils";
 import { withFileLock } from "../config/file-lock";
 import { Settings } from "../config/settings";
+import type { DaemonOperationResult } from "../daemon/control-types";
 import { SessionIndex } from "../sdk/broker/session-index";
 import { verifyChatDaemonOwnerAbsent } from "../sdk/bus/chat-daemon-control";
 import { getNotificationConfig, type NotificationProvider, resolveNotificationProvider } from "../sdk/bus/config";
 import { daemonPaths } from "../sdk/bus/daemon-paths";
 import { withDaemonRecoveryRestartAuthorization } from "../sdk/bus/daemon-recovery-fence";
+import {
+	formatNotificationRecoveryReport,
+	type NotificationRecoveryReport,
+	recoverNotifications,
+} from "../sdk/bus/notification-service";
 import { verifyTelegramDaemonOwnerAbsent } from "../sdk/bus/telegram-daemon";
 import { runDaemonCommand } from "./daemon-cli";
-import { runNotifyCommand } from "./notify-cli";
 
 export interface LegacyNotificationHost {
 	sessionId: string;
@@ -45,11 +50,48 @@ export function managedNotifyDaemonKinds(settings: Settings): NotificationProvid
 	});
 }
 
-async function stopManagedDaemon(settings: Settings): Promise<void> {
+function writeOutput(text: string): void {
+	if (text.length > 0) process.stdout.write(text);
+}
+
+function summarizeStoppedDaemons(results: readonly DaemonOperationResult[]): string[] {
+	return results
+		.filter(result => result.action === "stop" && result.ok && /^stopped\s+\S+\s+daemon$/u.test(result.message))
+		.map(result => result.kind);
+}
+
+function summarizeRestartedDaemons(results: readonly DaemonOperationResult[]): string[] {
+	return results
+		.filter(
+			result =>
+				result.action === "reload" &&
+				result.ok &&
+				/^reloaded\s+\S+\s+daemon(?:\s+\(owner_spawned\))?$/u.test(result.message),
+		)
+		.map(result => result.kind);
+}
+
+function notificationRecoveryFailed(report: NotificationRecoveryReport): boolean {
+	return (
+		report.daemon.blockingReason !== undefined ||
+		report.daemon.forceCommand !== undefined ||
+		report.daemon.action === "left-contended" ||
+		report.daemon.action === "orphan-lock-left" ||
+		(report.endpointsRetainedSuccessors?.length ?? 0) > 0 ||
+		(report.endpointsRetainedPlaceholders?.length ?? 0) > 0 ||
+		(report.endpointsRetainedUnknown?.length ?? 0) > 0 ||
+		((report.endpointsDetached?.length ?? 0) > 0 && report.endpointsRemoved.length === 0) ||
+		(report.debrisFailures ?? 0) > 0
+	);
+}
+
+async function stopManagedDaemon(settings: Settings, verbose: boolean): Promise<void> {
 	// Retire every daemon using its persisted owner identity, independent of the
 	// current provider configuration: a live owner started before credentials
 	// were removed must still exit before the binary is replaced.
 	let failed = false;
+	let captured = "";
+	let results: readonly DaemonOperationResult[] = [];
 	await runDaemonCommand(
 		{ action: "stop", kinds: [], all: true, json: false, force: true },
 		{
@@ -57,9 +99,23 @@ async function stopManagedDaemon(settings: Settings): Promise<void> {
 			setExitCode: code => {
 				if (code !== 0) failed = true;
 			},
+			writeStdout: text => {
+				captured += text;
+			},
+			onResults: value => {
+				results = value;
+			},
 		},
 	);
-	if (failed) throw new Error("daemon stop reported failure");
+	if (failed) {
+		writeOutput(captured);
+		throw new Error("daemon stop reported failure");
+	}
+	if (verbose) {
+		writeOutput(captured);
+		return;
+	}
+	for (const kind of summarizeStoppedDaemons(results)) process.stdout.write(`Stopped ${kind} daemon.\n`);
 }
 
 async function verifyRetiredDaemonOwners(settings: Settings): Promise<void> {
@@ -71,10 +127,12 @@ async function verifyRetiredDaemonOwners(settings: Settings): Promise<void> {
 	}
 }
 
-async function restartManagedDaemon(settings: Settings): Promise<void> {
+async function restartManagedDaemon(settings: Settings, verbose: boolean): Promise<void> {
 	const kinds = managedNotifyDaemonKinds(settings);
 	if (kinds.length === 0) return;
 	let failed = false;
+	let captured = "";
+	let results: readonly DaemonOperationResult[] = [];
 	await runDaemonCommand(
 		{ action: "restart", kinds, all: false, json: false, force: false, allowDisabledNoop: true },
 		{
@@ -82,13 +140,30 @@ async function restartManagedDaemon(settings: Settings): Promise<void> {
 			setExitCode: code => {
 				if (code !== 0) failed = true;
 			},
+			writeStdout: text => {
+				captured += text;
+			},
+			onResults: value => {
+				results = value;
+			},
 		},
 	);
-	if (failed) throw new Error("daemon restart reported failure");
+	if (failed) {
+		writeOutput(captured);
+		throw new Error("daemon restart reported failure");
+	}
+	if (verbose) {
+		writeOutput(captured);
+		return;
+	}
+	for (const kind of summarizeRestartedDaemons(results)) process.stdout.write(`Restarted ${kind} daemon.\n`);
 }
 
-async function recoverManagedNotifications(settings: Settings): Promise<void> {
-	await runNotifyCommand({ action: "recovery", rawArgs: [], forceDaemonLock: false }, { settings });
+async function recoverManagedNotifications(settings: Settings, verbose: boolean): Promise<void> {
+	const report = await recoverNotifications({ settings, forceDaemonLock: false });
+	if (verbose || notificationRecoveryFailed(report)) {
+		process.stdout.write(`${formatNotificationRecoveryReport(report)}\n`);
+	}
 }
 
 /**
@@ -275,6 +350,7 @@ export interface ManagedNotifyRecoveryOptions {
 	retireOnly?: boolean;
 	persistIntentOnly?: boolean;
 	clearIntentOnly?: boolean;
+	verbose?: boolean;
 }
 
 /**
@@ -326,20 +402,25 @@ async function executeManagedNotifyRecovery(
 	}
 	// Always retire stale daemons and recover dead locks; only restart daemons
 	// that still have a complete, unquarantined managed setup.
+	const verbose = options.verbose === true;
 	const restartManaged = !options.retireOnly && hasManagedNotifySetup(settings);
 	const stages: [string, (settings: Settings) => Promise<void>][] = [
-		["daemon stop --force", deps.stopDaemon ?? stopManagedDaemon],
+		["daemon stop --force", deps.stopDaemon ?? (settings => stopManagedDaemon(settings, verbose))],
 	];
 	if (restartManaged)
 		stages.push([
 			"daemon restart",
 			async settings => {
 				await withDaemonRecoveryRestartAuthorization(async () => {
-					await (deps.restartDaemon ?? restartManagedDaemon)(settings);
+					await (deps.restartDaemon ?? (settings => restartManagedDaemon(settings, verbose)))(settings);
 				});
 			},
 		]);
-	if (!options.retireOnly) stages.push(["notify recovery", deps.recoverNotifications ?? recoverManagedNotifications]);
+	if (!options.retireOnly)
+		stages.push([
+			"notify recovery",
+			deps.recoverNotifications ?? (settings => recoverManagedNotifications(settings, verbose)),
+		]);
 	for (const [name, run] of stages) {
 		try {
 			await run(settings);

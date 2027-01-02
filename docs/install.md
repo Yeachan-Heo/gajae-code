@@ -147,6 +147,8 @@ Run `gjc config set startup.checkUpdate false` to disable the launch-time check.
 
 `gjc update` resolves `stable` from GitHub `/releases/latest` and `nightly` from the newest published GitHub prerelease. Optional `GITHUB_TOKEN` / `GH_TOKEN` raises API rate limits. `--check`, `--force`, and channel switch-back semantics are unchanged.
 
+By default, `gjc update` keeps its normal output concise: internal daemon stop and notification-recovery cleanup detail stays quiet unless a running daemon was actually stopped or restarted (one short line naming it), or a cleanup step failed. Add `--verbose` to print the full daemon and recovery detail.
+
 ### After a package-manager migration
 
 “Installed and verified” confirms the standalone binary, not which executable your current shell will run. A same-version migration changes the installation type, not the version. Use the explicit verified binary path printed by the updater to launch it directly; for the default POSIX location:

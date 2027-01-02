@@ -350,6 +350,30 @@ describe("daemon operator contract", () => {
 		expect(renderedStatus).toContain("detail next");
 	});
 
+	test("shows the compiled-binary warning for reload and status but not stop", async () => {
+		const s = Settings.isolated();
+		const execPath = "/opt/gjc";
+		const telegram = new TelegramDaemonController(s, { execPath });
+		const discord = new ChatDaemonController(s, "discord", { execPath });
+
+		const telegramStop = await telegram.stop();
+		expect(telegramStop.ok).toBe(true);
+		expect(telegramStop.warnings).toEqual([]);
+		expect(formatDaemonResult(telegramStop)).not.toContain("Compiled binary:");
+		const discordStop = await discord.stop();
+		expect(discordStop.ok).toBe(true);
+		expect(discordStop.warnings).toEqual([]);
+		expect(formatDaemonResult(discordStop)).not.toContain("Compiled binary:");
+
+		const telegramReload = await telegram.reload();
+		expect(formatDaemonResult(telegramReload)).toContain("Compiled binary: reload respawns the same binary.");
+		const discordReload = await discord.reload();
+		expect(formatDaemonResult(discordReload)).toContain("Compiled binary: reload respawns the same binary.");
+
+		const telegramStatus = await telegram.status();
+		expect(formatDaemonStatus(telegramStatus)).toContain("Compiled binary: reload respawns the same binary.");
+	});
+
 	test("formatDaemonResult renders the ownership-mismatch recovery steps", () => {
 		const recovery = ownershipMismatchRecovery();
 		expect(recovery.reason).toBe("ownership_mismatch");

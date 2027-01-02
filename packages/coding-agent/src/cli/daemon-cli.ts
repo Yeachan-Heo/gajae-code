@@ -65,6 +65,10 @@ export interface DaemonCommandDeps {
 	controllers?: BuiltInDaemonController[];
 	/** Internal update orchestration retains result rendering and failure aggregation. */
 	setExitCode?: (code: number) => void;
+	/** Internal callers may capture human output instead of writing it immediately. */
+	writeStdout?: (text: string) => void;
+	/** Internal callers may inspect structured results before rendering is flushed. */
+	onResults?: (results: readonly DaemonOperationResult[]) => void;
 }
 
 const INTERNAL_ACTIONS: DaemonInternalCliAction[] = ["discord-internal", "slack-internal"];
@@ -164,9 +168,9 @@ export async function runDaemonCommand(cmd: DaemonCommandArgs, deps: DaemonComma
 			});
 		}
 		if (statuses.length > 0) {
-			if (cmd.json) process.stdout.write(`${JSON.stringify(statuses, null, 2)}\n`);
-			else
-				process.stdout.write(`${statuses.map(s => formatDaemonStatus(s, { verbose: cmd.verbose })).join("\n")}\n`);
+			const writeStdout = deps.writeStdout ?? ((text: string) => void process.stdout.write(text));
+			if (cmd.json) writeStdout(`${JSON.stringify(statuses, null, 2)}\n`);
+			else writeStdout(`${statuses.map(s => formatDaemonStatus(s, { verbose: cmd.verbose })).join("\n")}\n`);
 		}
 		return;
 	}
@@ -199,10 +203,12 @@ export async function runDaemonCommand(cmd: DaemonCommandArgs, deps: DaemonComma
 	const failed = results.some(result => !result.ok);
 	if (failed && !deps.setExitCode)
 		throw new PublicCommandFailure({ kind: "daemon_mixed", targets, partialResults: results });
+	deps.onResults?.(results);
+	const writeStdout = deps.writeStdout ?? ((text: string) => void process.stdout.write(text));
 	if (cmd.json) {
-		process.stdout.write(`${JSON.stringify(results, null, 2)}\n`);
+		writeStdout(`${JSON.stringify(results, null, 2)}\n`);
 	} else {
-		process.stdout.write(`${results.map(formatDaemonResult).join("\n")}\n`);
+		writeStdout(`${results.map(formatDaemonResult).join("\n")}\n`);
 	}
 	if (failed) deps.setExitCode?.(1);
 }

@@ -539,7 +539,7 @@ export class TelegramDaemonController implements BuiltInDaemonController {
 	): Promise<TelegramStopOrReloadResult> {
 		const before = await this.status();
 		const warnings: string[] = [];
-		if (before.runtime.warning) warnings.push(before.runtime.warning);
+		if (action !== "stop" && before.runtime.warning) warnings.push(before.runtime.warning);
 		const cfg = getNotificationConfig(this.settings);
 		const configured = isTelegramComplete(cfg);
 		const configlessStop = !configured && action === "stop";
