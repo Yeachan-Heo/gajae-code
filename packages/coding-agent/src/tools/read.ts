@@ -28,6 +28,7 @@ import readDescription from "../prompts/tools/read.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
 import type { ReadSegment, ReadWindow, TruncationDirection, TruncationResult } from "../session/streaming-output";
 import {
+	activePlainSecretContextBytes,
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
 	formatMiddleElisionMarker,
@@ -35,7 +36,7 @@ import {
 	truncateHeadBytes,
 	truncateHeadBytesWithSecretAwareness,
 	truncateMiddleWindows,
-	truncateTailBytes,
+	truncateTailBytesWithSecretAwareness,
 	truncateTextWithSecretAwareness,
 } from "../session/streaming-output";
 import { TranscriptionError, transcribe } from "../stt/transcriber";
@@ -394,7 +395,7 @@ function selectReceiptWindow(
 		const lineIndex = candidateLines.length - 1;
 		const line = candidateLines[lineIndex] ?? "";
 		const lineBytes = Buffer.byteLength(line, "utf-8");
-		const preview = truncateTailBytes(line, budgetBytes);
+		const preview = truncateTailBytesWithSecretAwareness(line, budgetBytes);
 		if (preview.text.length > 0) {
 			const segment: ReadSegment = {
 				kind: "partial-line",
@@ -832,6 +833,12 @@ export async function streamLinesFromFile(
 	// budget must not lose bytes merely because the eventual mode is "both".
 	const headBudgetBytes = collect === "both" ? Math.floor(maxBytes / 2) : 0;
 	const ringBudgetBytes = collect === "both" ? Math.max(0, maxBytes - headBudgetBytes) : maxBytes;
+	// Retain bounded prefix bytes beyond the retained tail window so a secret
+	// that crosses the tail cutoff is still fully visible to the secret-aware
+	// preview trimmer. Head-only collection uses its own head preview path.
+	const tailPreviewContextBytes = collect === "head" ? 0 : activePlainSecretContextBytes();
+	const ringCaptureBytes = ringBudgetBytes > 0 ? ringBudgetBytes + tailPreviewContextBytes : ringBudgetBytes;
+	const fullFitCaptureBytes = maxBytes > 0 ? maxBytes + tailPreviewContextBytes : maxBytes;
 	const headBudgetLines = collect === "both" ? Math.max(1, Math.floor(maxLinesToCollect / 2)) : 0;
 	const nominalRingBudgetLines =
 		collect === "both" ? Math.max(0, maxLinesToCollect - headBudgetLines) : maxLinesToCollect;
@@ -938,15 +945,14 @@ export async function streamLinesFromFile(
 		if (!inWindow() || segment.length === 0) return;
 		currentLineChunks.push(Buffer.from(segment));
 		currentLineKept += segment.length;
-		trimCurrentLineBuffer(collect === "both" && state === "full-fit" ? maxBytes : ringBudgetBytes);
+		trimCurrentLineBuffer(collect === "both" && state === "full-fit" ? fullFitCaptureBytes : ringCaptureBytes);
 	};
 
 	const capturePartialPreview = (): { text: string; bytes: number } => {
 		const raw = Buffer.concat(currentLineChunks, currentLineKept);
 		let start = 0;
 		while (start < raw.length && (raw[start]! & 0xc0) === 0x80) start++;
-		const aligned = raw.subarray(start);
-		return { text: aligned.toString("utf-8"), bytes: aligned.length };
+		return truncateTailBytesWithSecretAwareness(raw.subarray(start), ringBudgetBytes);
 	};
 
 	const pushSplit = (
@@ -980,7 +986,7 @@ export async function streamLinesFromFile(
 		}
 
 		if (dropped || bytes > ringBudgetBytes) {
-			const preview = previewOverride ?? truncateTailBytes(text, ringBudgetBytes);
+			const preview = previewOverride ?? truncateTailBytesWithSecretAwareness(text, ringBudgetBytes);
 			oversizedPending = { index, byteLength: bytes, preview };
 			ring.length = 0;
 			ringHead = 0;
@@ -1028,7 +1034,7 @@ export async function streamLinesFromFile(
 		fitByteLens = [];
 		fitBytes = 0;
 		fitStartIndex = -1;
-		trimCurrentLineBuffer(ringBudgetBytes);
+		trimCurrentLineBuffer(ringCaptureBytes);
 	};
 
 	const finalizeLine = (isSyntheticEof = false) => {

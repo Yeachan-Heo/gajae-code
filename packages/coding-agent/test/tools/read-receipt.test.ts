@@ -521,6 +521,49 @@ describe("read receipt by default", () => {
 		}
 	});
 
+	it("does not leak a configured plain-secret suffix through an oversized tail receipt preview", async () => {
+		const file = path.join(testDir, "secret-tail.pdf");
+		await Bun.write(file, "not a real pdf");
+		const secret = "SECRET-CANARY-BETA-0123456789-OVERSIZED-TAIL-PREVIEW";
+		const split = 12;
+		const leakedFragment = secret.slice(split);
+
+		const agentDir = path.join(testDir, "agent");
+		await fsPromises.mkdir(agentDir, { recursive: true });
+		await fsPromises.mkdir(path.join(testDir, ".gjc"), { recursive: true });
+		await Bun.write(path.join(agentDir, "config.yml"), "secrets:\n  enabled: true\n");
+		await Bun.write(path.join(testDir, ".gjc", "secrets.yml"), JSON.stringify([{ type: "plain", content: secret }]));
+		const localFile = path.join(testDir, "secret-tail.txt");
+		const settings = await Settings.loadForScope({ cwd: testDir, agentDir });
+		try {
+			for (const direction of ["last", "both"] as const) {
+				const tailBudget = direction === "last" ? 10 * 1024 : 5 * 1024;
+				const before = "a".repeat(direction === "last" ? 100 : 6 * 1024);
+				const after = "b".repeat(tailBudget - secret.length + split);
+				const payload = `${before}${secret}${after}`;
+				markitContent = payload;
+				await Bun.write(localFile, payload);
+
+				for (const target of [file, localFile]) {
+					const result = await read(target, settings, { truncation: direction });
+					const body = bodyOf(result);
+					const text = textOf(result);
+
+					expect(body.length).toBeGreaterThan(0);
+					expect(body).not.toContain(secret);
+					expect(body).not.toContain(leakedFragment);
+					expect(text).not.toContain(leakedFragment);
+					if (direction === "last") {
+						expect(body).not.toContain("a");
+						expect(Buffer.byteLength(body, "utf8")).toBeLessThanOrEqual(10 * 1024);
+					}
+				}
+			}
+		} finally {
+			await settings.close();
+		}
+	});
+
 	it("does not apply the oversized head fallback when the receipt line budget is zero", async () => {
 		const file = path.join(testDir, "zero-line-budget.pdf");
 		await Bun.write(file, "not a real pdf");

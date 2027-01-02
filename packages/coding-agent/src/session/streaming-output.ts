@@ -213,7 +213,7 @@ export function maskActiveSecretsForArtifact(content: string): MaskedArtifactCon
 	);
 }
 
-function activePlainSecretContextBytes(): number {
+export function activePlainSecretContextBytes(): number {
 	return (
 		activePlainSecrets()?.reduce((max, secret) => {
 			for (const value of [secret, sanitizeText(secret)]) {
@@ -590,6 +590,64 @@ export function truncateTailBytes(data: string | Uint8Array, maxBytes: number): 
 }
 
 /**
+ * Advance a tail-window start past any configured plain secret that crosses it.
+ * A retained suffix that begins inside a secret cannot be recognized by the
+ * downstream whole-secret obfuscator, so keep only bytes after the secret.
+ */
+function columnTailStartOutsideSecrets(text: string, start: number, secrets: readonly string[]): number {
+	let cut = start;
+	while (cut < text.length) {
+		let next = cut;
+		for (const secret of secrets) {
+			const secretChars = secret.length;
+			if (secretChars < 2) continue;
+			let occurrence = text.indexOf(secret, Math.max(0, cut - secretChars + 1));
+			while (occurrence !== -1 && occurrence < cut) {
+				if (occurrence + secretChars > cut) next = Math.max(next, occurrence + secretChars);
+				occurrence = text.indexOf(secret, occurrence + 1);
+			}
+		}
+		if (next === cut) break;
+		cut = next;
+	}
+	return cut;
+}
+
+/**
+ * Truncate a string/buffer to fit within a byte limit while keeping the tail,
+ * advancing the cut past any configured plain secret that the tail cutoff
+ * would partially expose. The returned byte count matches the adjusted text so
+ * truncation metadata stays accurate after secret-aware trimming.
+ */
+export function truncateTailBytesWithSecretAwareness(
+	data: string | Uint8Array,
+	maxBytes: number,
+	secrets?: readonly string[],
+): ByteTruncationResult {
+	const tail = truncateTailBytes(data, maxBytes);
+	const activeSecrets = secrets ?? activePlainSecrets();
+	if (tail.bytes === 0 || !activeSecrets?.some(secret => secret.length > 0)) return tail;
+	const sourceBytes = typeof data === "string" ? Buffer.byteLength(data, "utf-8") : asBuffer(data).length;
+	if (sourceBytes <= maxBytes) return tail;
+	const source = typeof data === "string" ? data : asBuffer(data).toString("utf-8");
+	let start: number;
+	if (typeof data === "string") {
+		const windowStart = Math.max(0, source.length - maxBytes);
+		const window = source.substring(windowStart);
+		const buf = Buffer.from(window, "utf-8");
+		const startAt = Math.max(0, buf.length - maxBytes);
+		const startByte = findUtf8BoundaryForward(buf, startAt);
+		start = windowStart + buf.subarray(0, startByte).toString("utf-8").length;
+	} else {
+		start = source.length - tail.text.length;
+	}
+	const adjusted = columnTailStartOutsideSecrets(source, start, activeSecrets);
+	if (adjusted <= start) return tail;
+	const text = source.slice(adjusted);
+	return { text, bytes: Buffer.byteLength(text, "utf-8") };
+}
+
+/**
  * Truncate a string/buffer to fit within a byte limit, keeping the head.
  * Handles multi-byte UTF-8 boundaries correctly.
  */
@@ -886,10 +944,13 @@ export function truncateTail(content: string, options: TruncationOptions = {}): 
 		if (lineCodeUnits > remaining) {
 			truncatedBy = "bytes";
 			if (includedLines === 0) {
-				// Window the line substring to avoid materializing a giant string.
+				// Window the line substring to avoid materializing a giant string,
+				// keeping a bounded prefix as context for secret-crossing detection.
 				const windowStart = Math.max(lineStart, end - maxBytes);
-				const window = content.substring(windowStart, end);
-				const tail = truncateTailBytes(window, maxBytes);
+				const secretContextChars =
+					activePlainSecrets()?.reduce((max, secret) => Math.max(max, secret.length), 0) ?? 0;
+				const window = content.substring(Math.max(lineStart, windowStart - secretContextChars), end);
+				const tail = truncateTailBytesWithSecretAwareness(window, maxBytes);
 				return {
 					content: tail.text,
 					truncated: true,
@@ -912,7 +973,7 @@ export function truncateTail(content: string, options: TruncationOptions = {}): 
 		if (lineBytes > remaining) {
 			truncatedBy = "bytes";
 			if (includedLines === 0) {
-				const tail = truncateTailBytes(lineText, maxBytes);
+				const tail = truncateTailBytesWithSecretAwareness(lineText, maxBytes);
 				return {
 					content: tail.text,
 					truncated: true,
