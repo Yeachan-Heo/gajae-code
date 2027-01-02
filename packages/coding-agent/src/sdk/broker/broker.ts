@@ -7478,6 +7478,7 @@ export class Broker {
 				hostStorageModule: _hostStorageModule,
 				hostStorageIdentity: _hostStorageIdentity,
 				notificationsOptOut: _notificationsOptOut,
+				terminalUncertainRecovered: _terminalUncertainRecovered,
 				...publicSession
 			} = session;
 			const incarnation = endpointIncarnation(session, session.sessionId);

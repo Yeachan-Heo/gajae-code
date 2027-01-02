@@ -168,6 +168,7 @@ export interface TruncationOptions {
 	startLine?: number;
 	totalFileLines?: number;
 	artifactId?: string;
+	artifactFailureDiagnostic?: string;
 	maxBytes?: number;
 	noticeOwner?: "body";
 }
@@ -221,7 +222,15 @@ export class OutputMetaBuilder {
 	truncation(result: TruncationResult, options: TruncationOptions): this {
 		if (!result.truncated) return this;
 
-		const { direction, startLine = 1, totalFileLines, artifactId, noticeOwner, maxBytes } = options;
+		const {
+			direction,
+			startLine = 1,
+			totalFileLines,
+			artifactId,
+			artifactFailureDiagnostic,
+			noticeOwner,
+			maxBytes,
+		} = options;
 		const outputLines = result.outputLines ?? result.totalLines;
 		const outputBytes = result.outputBytes ?? result.totalBytes;
 		const isMiddle = direction === "middle" || result.truncatedBy === "middle";
@@ -258,6 +267,7 @@ export class OutputMetaBuilder {
 				elidedLines,
 				elidedBytes,
 				artifactId,
+				artifactFailureDiagnostic,
 			};
 			return this;
 		}
@@ -284,6 +294,7 @@ export class OutputMetaBuilder {
 			...(maxBytes !== undefined ? { maxBytes } : {}),
 			shownRange: { start: shownStart, end: shownEnd },
 			artifactId,
+			artifactFailureDiagnostic,
 			nextOffset: direction === "head" ? shownEnd + 1 : undefined,
 		};
 
@@ -818,6 +829,26 @@ export function formatStyledTruncationWarning(meta: OutputMeta | undefined, them
 	return message ? theme.fg("warning", wrapBrackets(message, theme)) : null;
 }
 
+/** True when truncation metadata reflects actual elided output, not a body-owned save-failure record. */
+export function hasTruncatedOutput(truncation: unknown): boolean {
+	if (!truncation || typeof truncation !== "object") return false;
+	const meta = truncation as Partial<TruncationMeta>;
+	if (meta.noticeOwner !== "body" || meta.multiRange) return true;
+	const totalLines = typeof meta.totalLines === "number" ? meta.totalLines : 0;
+	const outputLines = typeof meta.outputLines === "number" ? meta.outputLines : 0;
+	const totalBytes = typeof meta.totalBytes === "number" ? meta.totalBytes : 0;
+	const outputBytes = typeof meta.outputBytes === "number" ? meta.outputBytes : 0;
+	return (
+		totalLines > outputLines ||
+		totalBytes > outputBytes ||
+		(meta.elidedLines ?? 0) > 0 ||
+		(meta.elidedBytes ?? 0) > 0 ||
+		(meta.artifactTruncatedBytes ?? 0) > 0 ||
+		meta.nextOffset !== undefined ||
+		meta.partialLine !== undefined
+	);
+}
+
 /** Show real truncation in the terminal without repeating body-owned notices. */
 export function formatTruncationFooter(truncation: TruncationMeta): string | null {
 	if (
@@ -1299,7 +1330,7 @@ function getSpillConfig(s: Settings | undefined) {
 		| "tools.readArtifactSpillThreshold";
 	const get = <P extends Path>(path: P) => s?.get(path) ?? getDefault(path);
 	return {
-		threshold: Math.floor(get("tools.artifactSpillThreshold") * 1024),
+		threshold: resolveArtifactSpillThreshold(s),
 		readThreshold: Math.floor(get("tools.readArtifactSpillThreshold") * 1024),
 		tailBytes: Math.floor(get("tools.artifactTailBytes") * 1024),
 		tailLines: get("tools.artifactTailLines"),
@@ -1315,6 +1346,11 @@ function getSpillConfig(s: Settings | undefined) {
  */
 export function resolveOutputSinkHeadBytes(s: Settings | undefined): number {
 	return getSpillConfig(s).headBytes;
+}
+
+/** Resolve the wrapper's threshold-based artifact spill size from settings. */
+export function resolveArtifactSpillThreshold(s: Settings | undefined): number {
+	return Math.floor((s?.get("tools.artifactSpillThreshold") ?? getDefault("tools.artifactSpillThreshold")) * 1024);
 }
 
 /**

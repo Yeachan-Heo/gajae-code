@@ -2,7 +2,11 @@ import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallb
 import { type MermaidRenderOptions, prompt, renderMermaidAscii } from "@gajae-code/utils";
 import * as z from "zod/v4";
 import renderMermaidDescription from "../prompts/tools/render-mermaid.md" with { type: "text" };
+import { artifactSaveFailureText, awaitBoundedArtifactOperation } from "../session/streaming-output";
+import { captureToolArtifactOwner } from "./artifact-owner";
+import { publishExplicitArtifactText } from "./fetch";
 import type { ToolSession } from "./index";
+import type { OutputMeta } from "./output-meta";
 
 const renderMermaidSchema = z.object({
 	mermaid: z.string().describe("mermaid source"),
@@ -30,6 +34,38 @@ function sanitizeRenderConfig(config: MermaidRenderOptions | undefined): Mermaid
 }
 export interface RenderMermaidToolDetails {
 	artifactId?: string;
+	meta?: OutputMeta;
+}
+
+interface SavedMermaidArtifact {
+	artifactId?: string;
+	failure?: string;
+}
+
+async function saveMermaidArtifact(
+	session: ToolSession,
+	ascii: string,
+	assertOwner: () => void,
+): Promise<SavedMermaidArtifact> {
+	const allocateOutputArtifact = session.allocateOutputArtifact;
+	if (!allocateOutputArtifact) return {};
+	try {
+		const outcome = await awaitBoundedArtifactOperation(async () => {
+			assertOwner();
+			const { path: artifactPath, id } = (await allocateOutputArtifact("render_mermaid")) ?? {};
+			assertOwner();
+			if (!artifactPath || !id) return undefined;
+			await publishExplicitArtifactText(artifactPath, ascii, assertOwner);
+			assertOwner();
+			return id;
+		}, "publication");
+		const failure = artifactSaveFailureText(outcome);
+		if (failure) return { failure };
+		if (outcome.status !== "settled" || !outcome.value) return {};
+		return { artifactId: outcome.value };
+	} catch {
+		return { failure: "no artifact reference is available" };
+	}
 }
 
 export class RenderMermaidTool implements AgentTool<typeof renderMermaidSchema, RenderMermaidToolDetails> {
@@ -53,18 +89,34 @@ export class RenderMermaidTool implements AgentTool<typeof renderMermaidSchema, 
 		_context?: AgentToolContext,
 	): Promise<AgentToolResult<RenderMermaidToolDetails>> {
 		const ascii = renderMermaidAscii(params.mermaid, sanitizeRenderConfig(params.config));
-		const { path: artifactPath, id } = (await this.session.allocateOutputArtifact?.("render_mermaid")) ?? {};
-		// Cite only an artifact this call wrote.
-		let artifactId: string | undefined;
-		if (artifactPath && id) {
-			await Bun.write(artifactPath, ascii);
-			artifactId = id;
+		const assertOwner = captureToolArtifactOwner(this.session);
+		const saved = await saveMermaidArtifact(this.session, ascii, assertOwner);
+		assertOwner();
+		const artifactLine = saved.artifactId ? `\n\nSaved artifact: artifact://${saved.artifactId}` : "";
+		const failureNotice = saved.failure ? `Artifact storage failed: ${saved.failure}` : undefined;
+		const text = `${ascii}${artifactLine}${failureNotice ? `\n\n${failureNotice}` : ""}`;
+		const details: RenderMermaidToolDetails = { artifactId: saved.artifactId };
+		if (failureNotice && saved.failure) {
+			const totalBytes = Buffer.byteLength(text, "utf-8");
+			const totalLines = text.split("\n").length;
+			details.meta = {
+				truncation: {
+					direction: "tail",
+					truncatedBy: "lines",
+					totalLines,
+					totalBytes,
+					outputLines: totalLines,
+					outputBytes: totalBytes,
+					artifactFailureDiagnostic: saved.failure,
+					artifactFailureNoticeOwner: "body",
+					artifactFailureNoticeText: failureNotice,
+					noticeOwner: "body",
+				},
+			};
 		}
-
-		const artifactLine = artifactId ? `\n\nSaved artifact: artifact://${artifactId}` : "";
 		return {
-			content: [{ type: "text", text: `${ascii}${artifactLine}` }],
-			details: { artifactId },
+			content: [{ type: "text", text }],
+			details,
 		};
 	}
 }

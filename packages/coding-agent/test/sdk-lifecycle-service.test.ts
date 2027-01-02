@@ -627,6 +627,30 @@ describe("SessionLifecycleService", () => {
 			result: { indexSeq: 7, sessions: [], warnings: [] },
 		});
 	});
+	it("preserves terminal rows in session.list results without exposing broker recovery markers", async () => {
+		const { service } = serviceWith({
+			ok: true,
+			result: {
+				indexSeq: 7,
+				sessions: [
+					{
+						sessionId: "saved",
+						live: false,
+						terminal: true,
+						terminalUncertainRecovered: true,
+					},
+				],
+				warnings: [],
+			},
+		});
+		const outcome = await service.list({ actor, capability: "session.list" });
+		expect(outcome).toMatchObject({
+			ok: true,
+			result: { sessions: [{ sessionId: "saved", live: false, terminal: true }] },
+		});
+		if (!outcome.ok || !("sessions" in outcome.result)) throw new Error("Expected a session list result");
+		expect(outcome.result.sessions[0]).not.toHaveProperty("terminalUncertainRecovered");
+	});
 	it("preserves safe correlated savedSession omission diagnostics and rejects malformed details", async () => {
 		const omission = {
 			sessionId: "saved",

@@ -10,7 +10,10 @@ import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import { truncateToVisualLines } from "../modes/components/visual-truncate";
 import { getMarkdownTheme, type Theme } from "../modes/theme/theme";
 import {
+	artifactSaveFailureText,
+	awaitBoundedArtifactOperation,
 	DEFAULT_MAX_BYTES,
+	formatArtifactTruncationNotice,
 	OutputSink,
 	type OutputSummary,
 	TailBuffer,
@@ -19,6 +22,7 @@ import {
 import { getTreeBranch, getTreeContinuePrefix, renderCodeCell } from "../tui";
 import { type NestedToolScope, resolveEvalBackends, type ToolSession } from ".";
 import { captureToolArtifactOwner } from "./artifact-owner";
+import { publishExplicitArtifactText } from "./fetch";
 import {
 	formatStyledTruncationWarning,
 	resolveOutputMaxColumns,
@@ -322,6 +326,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		else signal?.addEventListener("abort", abortFromCaller, { once: true });
 		let outputSink: OutputSink | undefined;
 		let outputSummary: OutputSummary | undefined;
+		let reservationFailure: string | undefined;
 		let outputDumped = false;
 		const finalizeOutput = async (): Promise<OutputSummary | undefined> => {
 			if (outputDumped || !outputSink) return outputSummary;
@@ -330,6 +335,61 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			return outputSummary;
 		};
 
+		const summarizeFinalResult = async (combinedOutput: string): Promise<OutputSummary> => {
+			const rawSummary = (await finalizeOutput()) ?? {
+				output: "",
+				truncated: false,
+				totalLines: 0,
+				totalBytes: 0,
+				outputLines: 0,
+				outputBytes: 0,
+			};
+			const outputLines = combinedOutput.length > 0 ? combinedOutput.split("\n").length : 0;
+			const outputBytes = Buffer.byteLength(combinedOutput, "utf-8");
+			const missingLines = Math.max(0, rawSummary.totalLines - rawSummary.outputLines);
+			const missingBytes = Math.max(0, rawSummary.totalBytes - rawSummary.outputBytes);
+			const failureDiagnostic =
+				reservationFailure && !rawSummary.artifactId && !rawSummary.artifactFailureDiagnostic
+					? reservationFailure
+					: rawSummary.artifactFailureDiagnostic;
+			return {
+				output: combinedOutput,
+				truncated: rawSummary.truncated,
+				totalLines: outputLines + missingLines,
+				totalBytes: outputBytes + missingBytes,
+				outputLines,
+				outputBytes,
+				artifactId: rawSummary.artifactId,
+				artifactTruncatedBytes: rawSummary.artifactTruncatedBytes,
+				artifactFailureDiagnostic: failureDiagnostic,
+			};
+		};
+
+		const buildEvalResult = (
+			outputText: string,
+			images: ImageContent[],
+			summaryForMeta: OutputSummary,
+			details: EvalToolDetails,
+		): AgentToolResult<EvalToolDetails | undefined> => {
+			const failureNotice =
+				summaryForMeta.artifactFailureDiagnostic && !summaryForMeta.truncated
+					? `Artifact storage failed: ${summaryForMeta.artifactFailureDiagnostic}`
+					: undefined;
+			const text = failureNotice ? `${outputText}\n\n${failureNotice}` : outputText;
+			return toolResult(details)
+				.content([{ type: "text", text }, ...images])
+				.truncationFromSummary(summaryForMeta, {
+					direction: "tail",
+					...(failureNotice
+						? {
+								artifactFailureNoticeOwner: "body" as const,
+								artifactFailureNoticeText: failureNotice,
+								noticeOwner: "body" as const,
+							}
+						: {}),
+				})
+				.done();
+		};
 		const assertActive = (): void => {
 			throwIfAborted(sessionAbortController.signal);
 			session.assertEvalExecutionAllowed?.();
@@ -409,12 +469,31 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				};
 
 				assertActive();
-				const { path: artifactPath, id: artifactId } = (await session.allocateOutputArtifact?.("eval")) ?? {};
-				assertActive();
+				const allocateOutputArtifact = session.allocateOutputArtifact;
+				let artifactPath: string | undefined;
+				let artifactId: string | undefined;
+				if (allocateOutputArtifact) {
+					const outcome = await awaitBoundedArtifactOperation(async () => {
+						assertActive();
+						const allocated = (await allocateOutputArtifact("eval")) ?? {};
+						assertActive();
+						return allocated;
+					}, "publication");
+					assertActive();
+					// Allocation refusal is an execution authorization decision, not a late save:
+					// callers must still observe the original refusal instead of a successful result.
+					if (outcome.status === "failed") throw outcome.error;
+					if (outcome.status === "settled") {
+						artifactPath = outcome.value.path;
+						artifactId = outcome.value.id;
+					} else {
+						reservationFailure = artifactSaveFailureText(outcome) ?? "no artifact reference is available";
+					}
+				}
 				// Only the aggregate sink owns publication. A cell can move the session
 				// after its first chunk, so never open a staging file across SDK calls.
 				const reservedBy = artifactId ? session.getArtifactManager?.() : undefined;
-				const initialPublication = session.captureArtifactPublication?.();
+				const initialPublication = reservationFailure ? undefined : session.captureArtifactPublication?.();
 				const publish: TerminalArtifactPublisher | undefined = initialPublication
 					? async content => {
 							assertSessionOwnerUnchanged("result");
@@ -430,7 +509,24 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 							const id = await publication?.(content, "eval");
 							return id ? { status: "published", artifactId: id } : { status: "unavailable" };
 						}
-					: undefined;
+					: artifactId && artifactPath
+						? async (content, info) => {
+								try {
+									assertSessionOwnerUnchanged("result");
+									const stored =
+										info.omittedBytes > 0
+											? `${content}${formatArtifactTruncationNotice(Buffer.byteLength(content, "utf-8"), info.omittedBytes)}`
+											: content;
+									await publishExplicitArtifactText(artifactPath, stored, () =>
+										assertSessionOwnerUnchanged("result"),
+									);
+									assertSessionOwnerUnchanged("result");
+									return { status: "published", artifactId };
+								} catch {
+									return { status: "failed", diagnostic: "artifact save rejected" };
+								}
+							}
+						: undefined;
 				outputSink = new OutputSink({
 					...(publish ? { artifactPublisher: publish } : { artifactPath, artifactId }),
 					headBytes: resolveOutputSinkHeadBytes(settings),
@@ -535,7 +631,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 								? `${combinedOutput}\n\nCell ${i + 1} aborted: ${errorMsg}`
 								: combinedOutput || errorMsg;
 
-						const summaryForMeta = await summarizeFinal(combinedOutput, finalizeOutput);
+						const summaryForMeta = await summarizeFinalResult(combinedOutput);
 						const details: EvalToolDetails = {
 							language: languages[0],
 							languages,
@@ -546,10 +642,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 						};
 						if (notice) details.notice = notice;
 
-						return toolResult(details)
-							.content([{ type: "text", text: outputText }, ...images])
-							.truncationFromSummary(summaryForMeta, { direction: "tail" })
-							.done();
+						return buildEvalResult(outputText, images, summaryForMeta, details);
 					}
 
 					if (result.exitCode !== 0 && result.exitCode !== undefined) {
@@ -563,7 +656,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 									? `${combinedOutput}\n\nCommand exited with code ${result.exitCode}`
 									: `Command exited with code ${result.exitCode}`;
 
-						const summaryForMeta = await summarizeFinal(combinedOutput, finalizeOutput);
+						const summaryForMeta = await summarizeFinalResult(combinedOutput);
 						const details: EvalToolDetails = {
 							language: languages[0],
 							languages,
@@ -574,10 +667,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 						};
 						if (notice) details.notice = notice;
 
-						return toolResult(details)
-							.content([{ type: "text", text: outputText }, ...images])
-							.truncationFromSummary(summaryForMeta, { direction: "tail" })
-							.done();
+						return buildEvalResult(outputText, images, summaryForMeta, details);
 					}
 
 					cellResult.status = "complete";
@@ -591,7 +681,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					(hasImages
 						? `(displayed ${images.length} image${images.length === 1 ? "" : "s"}; no text output)`
 						: "(no output)");
-				const summaryForMeta = await summarizeFinal(combinedOutput, finalizeOutput);
+				const summaryForMeta = await summarizeFinalResult(combinedOutput);
 
 				const details: EvalToolDetails = {
 					language: languages[0],
@@ -602,10 +692,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				};
 				if (notice) details.notice = notice;
 
-				return toolResult(details)
-					.content([{ type: "text", text: outputText }, ...images])
-					.truncationFromSummary(summaryForMeta, { direction: "tail" })
-					.done();
+				return buildEvalResult(outputText, images, summaryForMeta, details);
 			} finally {
 				if (!outputDumped) {
 					try {
@@ -623,35 +710,6 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			signal?.removeEventListener("abort", abortFromCaller);
 		}
 	}
-}
-
-async function summarizeFinal(
-	combinedOutput: string,
-	finalizeOutput: () => Promise<OutputSummary | undefined>,
-): Promise<OutputSummary> {
-	const rawSummary = (await finalizeOutput()) ?? {
-		output: "",
-		truncated: false,
-		totalLines: 0,
-		totalBytes: 0,
-		outputLines: 0,
-		outputBytes: 0,
-	};
-	const outputLines = combinedOutput.length > 0 ? combinedOutput.split("\n").length : 0;
-	const outputBytes = Buffer.byteLength(combinedOutput, "utf-8");
-	const missingLines = Math.max(0, rawSummary.totalLines - rawSummary.outputLines);
-	const missingBytes = Math.max(0, rawSummary.totalBytes - rawSummary.outputBytes);
-	return {
-		output: combinedOutput,
-		truncated: rawSummary.truncated,
-		totalLines: outputLines + missingLines,
-		totalBytes: outputBytes + missingBytes,
-		outputLines,
-		outputBytes,
-		artifactId: rawSummary.artifactId,
-		artifactTruncatedBytes: rawSummary.artifactTruncatedBytes,
-		artifactFailureDiagnostic: rawSummary.artifactFailureDiagnostic,
-	};
 }
 
 interface EvalRenderCellArg {

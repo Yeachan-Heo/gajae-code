@@ -62,6 +62,21 @@ export function awaitBoundedArtifactOperation<T>(
 	return tryStartArtifactOperation(factory, purpose) ?? Promise.resolve({ status: "busy" });
 }
 
+export function artifactSaveFailureText(outcome: {
+	status: "settled" | "timed-out" | "busy" | "failed";
+}): string | undefined {
+	if (outcome.status === "timed-out") {
+		return `save timed out after ${DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS}ms; no artifact reference is available`;
+	}
+	if (outcome.status === "busy") return "save capacity exhausted; no artifact reference is available";
+	if (outcome.status === "failed") return "no artifact reference is available";
+	return undefined;
+}
+
+export function formatArtifactTruncationNotice(retainedBytes: number, omittedBytes: number): string {
+	return `\n[artifact truncated after ${retainedBytes} bytes; omitted at least ${omittedBytes} bytes]\n`;
+}
+
 // Admission is synchronous. A refused caller still owns its unconsumed input.
 function tryStartArtifactOperation<T>(
 	factory: () => Promise<T>,
@@ -2660,7 +2675,7 @@ export class OutputSink {
 	}
 
 	#artifactTruncationNotice(droppedBytes: number): string {
-		return `\n[artifact truncated after ${this.#artifactBytes} bytes; omitted at least ${droppedBytes} bytes]\n`;
+		return formatArtifactTruncationNotice(this.#artifactBytes, droppedBytes);
 	}
 
 	#recordArtifactFailure(phase: "create" | "write" | "end", error: unknown): void {
