@@ -19,6 +19,7 @@ import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { canonicalJson } from "../sdk/broker/canonical-json";
 import { SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "../session/messages";
 import type { CustomMessageEntry, SessionEntry } from "../session/session-manager";
+import { hasTruncatedOutput } from "../tools/output-meta";
 import { expandTilde } from "../tools/path-utils";
 import * as git from "../utils/git";
 import { imageReferenceNumbers } from "../utils/pasted-image-path";
@@ -858,7 +859,7 @@ function toolOutputTruncated({ details, prunedAt }: ToolResultMessage<unknown>):
 		[details.subagents, details.output].some(
 			items => Array.isArray(items) && items.some(item => isRecord(item) && item.truncated === true),
 		) ||
-		isRecord(meta?.truncation) ||
+		(isRecord(meta?.truncation) && hasTruncatedOutput(meta?.truncation)) ||
 		isRecord(meta?.eviction) ||
 		isRecord(limits?.columnTruncated) ||
 		isRecord(limits?.matchLimit) ||
