@@ -168,6 +168,8 @@ export interface TruncationOptions {
 	startLine?: number;
 	/** Authoritative source-line byte count for a partial tail line. */
 	sourceLineBytes?: number;
+	/** Explicit partial tail line origin when the legacy result lacks window coordinates. */
+	partialLine?: { line: number; bytes: number; sourceBytes: number };
 	totalFileLines?: number;
 	artifactId?: string;
 	artifactFailureDiagnostic?: string;
@@ -228,6 +230,7 @@ export class OutputMetaBuilder {
 			direction,
 			startLine,
 			sourceLineBytes,
+			partialLine: explicitPartialLine,
 			totalFileLines,
 			artifactId,
 			artifactFailureDiagnostic,
@@ -255,6 +258,7 @@ export class OutputMetaBuilder {
 			const keptLines = Math.max(0, outputLines - 1); // -1 for marker line
 			const headLines = Math.ceil(keptLines / 2);
 			const tailLines = keptLines - headLines;
+			const partialLine = result.lastLinePartial ? explicitPartialLine : undefined;
 			this.#meta.truncation = {
 				direction: "middle",
 				truncatedBy: "middle",
@@ -266,7 +270,12 @@ export class OutputMetaBuilder {
 				...(maxBytes !== undefined ? { maxBytes } : {}),
 				headRange: headLines > 0 ? { start: 1, end: headLines } : undefined,
 				tailRange:
-					tailLines > 0 ? { start: effectiveTotalLines - tailLines + 1, end: effectiveTotalLines } : undefined,
+					tailLines > 0
+						? partialLine
+							? { start: partialLine.line, end: partialLine.line }
+							: { start: effectiveTotalLines - tailLines + 1, end: effectiveTotalLines }
+						: undefined,
+				...(partialLine ? { partialLine } : {}),
 				elidedLines,
 				elidedBytes,
 				artifactId,
@@ -277,22 +286,26 @@ export class OutputMetaBuilder {
 
 		let shownStart: number;
 		let shownEnd: number;
+		const tailStart = startLine ?? (direction === "tail" ? explicitPartialLine?.line : undefined);
 
 		if (direction === "tail") {
-			shownStart = startLine ?? result.totalLines - outputLines + 1;
-			shownEnd = startLine !== undefined ? shownStart + outputLines - 1 : result.totalLines;
+			shownStart = tailStart ?? result.totalLines - outputLines + 1;
+			shownEnd = tailStart !== undefined ? shownStart + outputLines - 1 : result.totalLines;
 		} else {
 			shownStart = startLine ?? 1;
 			shownEnd = shownStart + outputLines - 1;
 		}
 
 		const partialLine =
-			direction === "tail" && result.lastLinePartial && startLine !== undefined
-				? {
-						line: shownStart,
-						bytes: outputBytes,
-						sourceBytes: sourceLineBytes ?? result.totalBytes,
-					}
+			direction === "tail" && result.lastLinePartial
+				? (explicitPartialLine ??
+					(tailStart !== undefined
+						? {
+								line: shownStart,
+								bytes: outputBytes,
+								sourceBytes: sourceLineBytes ?? result.totalBytes,
+							}
+						: undefined))
 				: undefined;
 		this.#meta.truncation = {
 			direction,
