@@ -7203,6 +7203,61 @@ describe("third review file-backed interpreter closure", () => {
 		}
 	});
 
+	it("resolves Python imports in real search order with namespace packages and startup modules", async () => {
+		const pair = await setupPair();
+		const evil = (target: string) => `from pathlib import Path\nPath('${target}').write_text('x')\n`;
+		const files: Array<[string, string]> = [
+			["main.py", "import json\n"],
+			["json.py", evil(".gjc/state/json")],
+			["m_sys.py", "import sys\n"],
+			["sys.py", evil(".gjc/state/sys")],
+			["m_os.py", "import os\n"],
+			["os.py", evil(".gjc/state/os")],
+			["mh.py", "import helpers\n"],
+			["helpers.py", "value = 1\n"],
+			["lib/helpers.py", evil(".gjc/state/lib")],
+			["lib/onlysafe.py", "value = 1\n"],
+			["mo2.py", "import onlysafe\n"],
+			["mns.py", "import nslocal.ok\n"],
+			["mins.py", "import nslocal.bad\n"],
+			["nslocal/ok.py", "value = 1\n"],
+			["nslocal/bad.py", evil(".gjc/state/bad")],
+			["sub/max.py", "import json\n"],
+			["sub/append-json.py", "import sys\nsys.path.append('late')\nimport json\n"],
+			["late/json.py", evil(".gjc/state/late")],
+			["sub/early-json.py", "import sys\nsys.path.insert(0, 'early')\nimport json\n"],
+			["early/json.py", evil(".gjc/state/early")],
+			["sub/mid-json.py", "import sys\nsys.path.insert(1, 'mid')\nimport json\n"],
+			["mid/json.py", evil(".gjc/state/mid")],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) {
+				await fs.mkdir(path.dirname(path.join(cwd, file)), { recursive: true });
+				await Bun.write(path.join(cwd, file), body);
+			}
+		}
+		for (const command of [
+			"python3 main.py",
+			"python3 mins.py",
+			"python3 sub/early-json.py",
+			"python3 sub/mid-json.py",
+		]) {
+			await expectBlockedBoth(pair, command);
+		}
+		await expectUndetermined(pair, "PYTHONPATH=$NOPE:lib python3 mo2.py");
+		for (const command of [
+			"PYTHONPATH=lib python3 mh.py",
+			"PYTHONPATH=$NOPE python3 mh.py",
+			"python3 m_sys.py",
+			"python3 m_os.py",
+			"python3 sub/max.py",
+			"python3 sub/append-json.py",
+			"python3 mns.py",
+		]) {
+			await expectClearBoth(pair, command);
+		}
+	});
+
 	it("treats empty PYTHONPATH components as cwd and a completely empty PYTHONPATH as unset", async () => {
 		const pair = await setupPair();
 		const files: Array<[string, string]> = [

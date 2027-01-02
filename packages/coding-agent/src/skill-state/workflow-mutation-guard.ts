@@ -441,6 +441,8 @@ interface FileBackedInterpreterFact {
 	xargsCommand?: { interpreter: string; fixedArgs: string[] };
 	/** Effective PYTHONPATH entries, split into known paths and unresolved entries. */
 	pythonPath?: PythonPathSpec;
+	/** `python -m` runs put the command cwd first on sys.path, not the module file's directory. */
+	pythonModuleMode?: boolean;
 }
 
 interface ModeState {
@@ -876,6 +878,7 @@ function addFileBackedInterpreter(
 					},
 				}
 			: {}),
+		...(details?.pythonModuleMode ? { pythonModuleMode: true } : {}),
 	};
 	const signature = (value: FileBackedInterpreterFact): string => JSON.stringify(value);
 	if (!targets.fileBackedInterpreters.some(existing => signature(existing) === signature(entry))) {
@@ -3685,13 +3688,33 @@ function collectInterpreterOneLinerWrites(
 				continue;
 			}
 			const pythonPath = pythonPathForMatch();
-			const moduleRoots = [...new Set([matchCwd, ...pythonPathRoots(matchCwd, pythonPath)])];
+			const moduleRootEntries: Array<string | null> = [matchCwd, ...pythonPathResolvedEntries(matchCwd, pythonPath)];
 			let foundModule = false;
-			for (const root of moduleRoots) {
-				for (const file of localPythonModuleFiles(root, module)) {
-					foundModule = true;
-					addFileBackedInterpreter(targets, file, "py", matchCwd, { ...earlierForMatch(), pythonPath });
+			let unresolvedBeforeModule = false;
+			for (const root of moduleRootEntries) {
+				if (root === null) {
+					unresolvedBeforeModule = true;
+					continue;
 				}
+				const files = localPythonModuleFiles(root, module);
+				if (files.length === 0) continue;
+				foundModule = true;
+				if (unresolvedBeforeModule) {
+					targets.explicitMutation = true;
+					targets.unknown = true;
+					addUndeterminedDetail(
+						targets,
+						`The python -m module \`${module}\` may be resolved through an unresolved PYTHONPATH; its writes could not be verified statically.`,
+					);
+				}
+				for (const file of files) {
+					addFileBackedInterpreter(targets, file, "py", matchCwd, {
+						...earlierForMatch(),
+						pythonPath,
+						pythonModuleMode: true,
+					});
+				}
+				break;
 			}
 			if (!foundModule && pythonPath.unresolved) {
 				targets.explicitMutation = true;
@@ -7947,7 +7970,12 @@ function interpreterReceiverExpression(code: string, masked: string, dotIndex: n
 }
 
 interface PythonSysPathAnalysis {
-	dirs: string[];
+	/** Literal `sys.path.insert(0, ...)` entries, in effective front-insertion order. */
+	front: Array<string | null>;
+	/** Literal `sys.path.append/extend` entries and non-front insert candidates. */
+	append: Array<string | null>;
+	/** A non-literal insert position cannot be ordered; scan every candidate root. */
+	nonFrontInsert: boolean;
 	unresolved: boolean;
 }
 
@@ -7987,7 +8015,9 @@ function parsePythonLiteralStringSequence(raw: string): string[] | null {
 function analyzePythonSysPath(code: string, scriptDir?: string): PythonSysPathAnalysis {
 	const masked = maskInterpreterExecutableCode(code, "py");
 	const assignments = collectSimpleInterpreterAssignments(code, "py");
-	const dirs: string[] = [];
+	const front: Array<string | null> = [];
+	const append: Array<string | null> = [];
+	let nonFrontInsert = false;
 	let unresolved = false;
 	const evaluate = (raw: string, position: number): string | null => {
 		if (!raw.trim()) return null;
@@ -8003,10 +8033,12 @@ function analyzePythonSysPath(code: string, scriptDir?: string): PythonSysPathAn
 		const value = evaluated.value.trim();
 		return value.length > 0 ? value : null;
 	};
-	const addEvaluated = (raw: string, position: number): void => {
+	const appendEvaluated = (raw: string, position: number): void => {
 		const value = evaluate(raw, position);
-		if (value === null) unresolved = true;
-		else dirs.push(value);
+		if (value === null) {
+			unresolved = true;
+			append.push(null);
+		} else append.push(value);
 	};
 	const mutators = new Set([
 		"pop",
@@ -8040,25 +8072,42 @@ function analyzePythonSysPath(code: string, scriptDir?: string): PythonSysPathAn
 				}
 				if (method === "append") {
 					const arg = readArg(code, afterMethod + 1);
-					if (!arg) unresolved = true;
-					else addEvaluated(arg.raw, afterMethod);
+					if (!arg) {
+						unresolved = true;
+						append.push(null);
+					} else appendEvaluated(arg.raw, afterMethod);
 				} else if (method === "insert") {
 					const first = readArg(code, afterMethod + 1);
 					const second = first ? nextCallArg(code, first.end) : null;
-					if (!first || !second) unresolved = true;
-					else addEvaluated(second.raw, afterMethod);
+					if (!first || !second) {
+						unresolved = true;
+						append.push(null);
+						continue;
+					}
+					const frontInsert = first.raw.trim() === "0";
+					if (!frontInsert) nonFrontInsert = true;
+					const value = evaluate(second.raw, afterMethod);
+					if (value === null) {
+						unresolved = true;
+						if (frontInsert) front.unshift(null);
+						else append.push(null);
+					} else if (frontInsert) {
+						front.unshift(value);
+					} else append.push(value);
 				} else {
 					const arg = readArg(code, afterMethod + 1);
 					if (!arg) {
 						unresolved = true;
+						append.push(null);
 						continue;
 					}
 					const items = parsePythonLiteralStringSequence(arg.raw);
 					if (items === null) {
 						unresolved = true;
+						append.push(null);
 						continue;
 					}
-					dirs.push(...items);
+					append.push(...items);
 				}
 				continue;
 			}
@@ -8083,7 +8132,7 @@ function analyzePythonSysPath(code: string, scriptDir?: string): PythonSysPathAn
 		if (code[cursor] === "=" && code[cursor + 1] !== "=") unresolved = true;
 		else if ((code[cursor] === "+" || code[cursor] === "*") && code[cursor + 1] === "=") unresolved = true;
 	}
-	return { dirs: [...new Set(dirs)], unresolved };
+	return { front, append, nonFrontInsert, unresolved };
 }
 
 interface PythonGlobCallFact {
@@ -9767,6 +9816,40 @@ const PYTHON_BUILTIN_MODULES = new Set([
 	"weakref",
 	"xml",
 	"zlib",
+]);
+
+const PYTHON_STARTUP_MODULES = new Set([
+	"__main__",
+	"_abc",
+	"_codecs",
+	"_collections_abc",
+	"_frozen_importlib",
+	"_frozen_importlib_external",
+	"_imp",
+	"_io",
+	"_signal",
+	"_sitebuiltins",
+	"_stat",
+	"_thread",
+	"_warnings",
+	"_weakref",
+	"abc",
+	"builtins",
+	"codecs",
+	"encodings",
+	"errno",
+	"genericpath",
+	"io",
+	"linecache",
+	"marshal",
+	"os",
+	"posix",
+	"posixpath",
+	"site",
+	"stat",
+	"sys",
+	"time",
+	"zipimport",
 ]);
 
 function fileBackedJavaScriptIsOpaque(script: string): boolean {
@@ -12766,7 +12849,7 @@ async function collectFileBackedInterpreterScriptTargets(
 			sourceText = read.text;
 			scriptRealDir = path.dirname(read.resolvedPath);
 		}
-		const pythonSearchRoot = pythonRootHint ?? scriptRealDir;
+		const pythonSearchRoot = pythonRootHint ?? (fact.pythonModuleMode === true ? effectiveCwd : scriptRealDir);
 		// Bun/Node resolve relative imports and expose __dirname/import.meta.dir from
 		// the resolved real directory; Python __file__ and bash BASH_SOURCE/$0 keep
 		// the path spelling given on the command line.
@@ -12947,12 +13030,13 @@ async function collectFileBackedInterpreterScriptTargets(
 				}
 			}
 		} else if (fact.language === "py") {
-			const tryVisitPythonFile = async (
+			const visitPythonCandidate = async (
 				candidatePath: string,
 				moduleLabel: string,
-			): Promise<"found" | "missing" | "unreadable"> => {
+			): Promise<"found" | "missing" | "unreadable" | "directory"> => {
 				const inspection = await inspectScriptCandidate(candidatePath);
 				if (inspection.kind === "missing") return "missing";
+				if (inspection.kind === "directory") return "directory";
 				if (inspection.kind !== "file") {
 					markUndetermined(
 						`The file-backed script \`${fact.operand}\` imports \`${moduleLabel}\`, which exists but could not be read; its writes could not be verified statically.`,
@@ -12966,67 +13050,220 @@ async function collectFileBackedInterpreterScriptTargets(
 				);
 				return "found";
 			};
-			const resolvePythonModule = async (searchRoot: string, parts: readonly string[]): Promise<boolean> => {
-				if (parts.length === 0) return false;
-				let found = false;
-				for (let index = 1; index <= parts.length; index++) {
-					const prefix = parts.slice(0, index);
-					const packageDir = path.join(searchRoot, ...prefix);
-					const packageInit = path.join(packageDir, "__init__.py");
-					const initStatus = await tryVisitPythonFile(packageInit, prefix.join("."));
-					if (initStatus === "unreadable") return found;
-					if (initStatus === "found") found = true;
-					if (index < parts.length) {
-						if (initStatus === "found") continue;
-						const directory = await inspectScriptCandidate(packageDir);
-						if (directory.kind === "unreadable") {
-							markUndetermined(
-								`The file-backed script \`${fact.operand}\` imports \`${prefix.join(".")}\`, which exists but could not be read; its writes could not be verified statically.`,
-							);
-							return found;
-						}
-						if (directory.kind !== "directory") return found;
-						continue;
-					}
-					if (initStatus === "found") return true;
-					const moduleStatus = await tryVisitPythonFile(`${packageDir}.py`, parts.join("."));
-					if (moduleStatus === "found") found = true;
-					return found;
-				}
-				return found;
-			};
-			const sysPathDirs = (sysPathAnalysis?.dirs ?? []).map(entry => {
+			const resolvePythonSearchValue = (entry: string | null): string | null => {
+				if (entry === null) return null;
+				if (entry === "") return effectiveCwd;
 				const resolvedEntry = resolveRawPath(effectiveCwd, entry);
 				return resolvedEntry.unknown || !resolvedEntry.absolutePath ? entry : resolvedEntry.absolutePath;
-			});
-			const pythonExtraDirs = [...new Set([...(activePythonEnv?.dirs ?? []), ...sysPathDirs])];
-			const pythonSearchUnresolved = (activePythonEnv?.unresolved ?? false) || sysPathAnalysis?.unresolved === true;
-			const pythonAbsoluteRoots = [
-				...new Set([...(pythonRootHint ? [pythonRootHint] : []), scriptRealDir, ...pythonExtraDirs]),
-			];
-			for (const directive of collectPythonImportDirectives(sourceText)) {
-				if (directive.level === 0 && PYTHON_BUILTIN_MODULES.has(directive.moduleParts[0] ?? "")) continue;
-				let anchor = scriptRealDir;
-				for (let up = 1; up < directive.level; up++) {
-					const parent = path.dirname(anchor);
-					if (parent === anchor) break;
-					anchor = parent;
+			};
+			type PythonSearchEntry = { kind: "root"; path: string } | { kind: "unknown" } | { kind: "stdlib" };
+			const buildPythonSearchEntries = (includeStdlib: boolean): PythonSearchEntry[] => {
+				const entries: PythonSearchEntry[] = [];
+				const push = (value: string | null): void => {
+					entries.push(value === null ? { kind: "unknown" } : { kind: "root", path: value });
+				};
+				for (const entry of sysPathAnalysis?.front ?? []) push(resolvePythonSearchValue(entry));
+				push(pythonSearchRoot);
+				for (const entry of activePythonEnv?.spec.entries ?? []) push(resolvePythonSearchValue(entry));
+				if (includeStdlib) entries.push({ kind: "stdlib" });
+				for (const entry of sysPathAnalysis?.append ?? []) push(resolvePythonSearchValue(entry));
+				return entries;
+			};
+			const unresolvedAfterEntryDetail = (moduleLabel: string): string =>
+				`The file-backed script \`${fact.operand}\` imports \`${moduleLabel}\`, which was resolved after an unresolved PYTHONPATH or sys.path entry; its writes could not be verified statically.`;
+			const unresolvedNotFoundDetail = (moduleLabel: string): string =>
+				`The file-backed script \`${fact.operand}\` imports \`${moduleLabel}\`, which was not found locally, and PYTHONPATH or sys.path could not be resolved statically; its writes could not be verified statically.`;
+			const resolvePythonParts = async (
+				initialEntries: PythonSearchEntry[],
+				parts: readonly string[],
+				moduleLabel: string,
+				allowStdlib: boolean,
+				topLevelStart: boolean,
+			): Promise<void> => {
+				if (parts.length === 0) return;
+				let unknownSeen = false;
+				let entries = initialEntries;
+				let topLevel = topLevelStart;
+				for (let partIndex = 0; partIndex < parts.length; partIndex++) {
+					const name = parts[partIndex]!;
+					const last = partIndex === parts.length - 1;
+					const prefixLabel = parts.slice(0, partIndex + 1).join(".");
+					const namespaceDirs: string[] = [];
+					let regularFile: string | undefined;
+					let regularPackageDir: string | undefined;
+					let foundStdlib = false;
+					for (const entry of entries) {
+						if (entry.kind === "unknown") {
+							unknownSeen = true;
+							continue;
+						}
+						if (entry.kind === "stdlib") {
+							if (allowStdlib && topLevel && PYTHON_BUILTIN_MODULES.has(parts[0] ?? "")) {
+								foundStdlib = true;
+								break;
+							}
+							continue;
+						}
+						const dir = entry.path;
+						const moduleFile = path.join(dir, `${name}.py`);
+						const moduleStatus = await visitPythonCandidate(moduleFile, prefixLabel);
+						if (moduleStatus === "unreadable") return;
+						if (moduleStatus === "found") {
+							regularFile = moduleFile;
+							break;
+						}
+						const packageDir = path.join(dir, name);
+						const initStatus = await visitPythonCandidate(path.join(packageDir, "__init__.py"), prefixLabel);
+						if (initStatus === "unreadable") return;
+						if (initStatus === "found") {
+							regularPackageDir = packageDir;
+							break;
+						}
+						const directoryStatus = await inspectScriptCandidate(packageDir);
+						if (directoryStatus.kind === "directory") {
+							namespaceDirs.push(packageDir);
+							continue;
+						}
+						if (directoryStatus.kind === "unreadable") {
+							markUndetermined(
+								`The file-backed script \`${fact.operand}\` imports \`${prefixLabel}\`, which exists but could not be read; its writes could not be verified statically.`,
+							);
+							return;
+						}
+					}
+					if (foundStdlib) {
+						if (unknownSeen) markUndetermined(unresolvedAfterEntryDetail(moduleLabel));
+						return;
+					}
+					if (regularFile !== undefined) {
+						if (unknownSeen) markUndetermined(unresolvedAfterEntryDetail(moduleLabel));
+						return;
+					}
+					if (regularPackageDir !== undefined) {
+						if (unknownSeen) markUndetermined(unresolvedAfterEntryDetail(moduleLabel));
+						if (last) return;
+						entries = [{ kind: "root", path: regularPackageDir }];
+						topLevel = false;
+						continue;
+					}
+					if (namespaceDirs.length > 0) {
+						if (unknownSeen) markUndetermined(unresolvedAfterEntryDetail(moduleLabel));
+						if (last) return;
+						entries = namespaceDirs.map(directory => ({ kind: "root", path: directory }) as PythonSearchEntry);
+						topLevel = false;
+						continue;
+					}
+					if (unknownSeen) markUndetermined(unresolvedNotFoundDetail(moduleLabel));
+					return;
 				}
-				const roots = directive.level === 0 ? pythonAbsoluteRoots : [anchor];
-				let foundDirective = false;
-				for (const root of roots) {
+			};
+			const resolvePythonPartsAcrossAllCandidates = async (
+				parts: readonly string[],
+				moduleLabel: string,
+			): Promise<void> => {
+				if (parts.length === 0) return;
+				const entries = buildPythonSearchEntries(false);
+				let anyUnknown = false;
+				let unknownBeforeFirstFound = false;
+				let anyFound = false;
+				for (const entry of entries) {
+					if (entry.kind === "unknown") {
+						anyUnknown = true;
+						if (!anyFound) unknownBeforeFirstFound = true;
+						continue;
+					}
+					if (entry.kind !== "root") continue;
+					let dir = entry.path;
+					let rootFound = false;
+					for (let partIndex = 0; partIndex < parts.length; partIndex++) {
+						const name = parts[partIndex]!;
+						const last = partIndex === parts.length - 1;
+						const prefixLabel = parts.slice(0, partIndex + 1).join(".");
+						const moduleStatus = await visitPythonCandidate(path.join(dir, `${name}.py`), prefixLabel);
+						if (moduleStatus === "unreadable") {
+							rootFound = true;
+							break;
+						}
+						if (moduleStatus === "found") {
+							rootFound = true;
+							break;
+						}
+						const packageDir = path.join(dir, name);
+						const initStatus = await visitPythonCandidate(path.join(packageDir, "__init__.py"), prefixLabel);
+						if (initStatus === "unreadable") {
+							rootFound = true;
+							break;
+						}
+						if (initStatus === "found") {
+							rootFound = true;
+							if (last) break;
+							dir = packageDir;
+							continue;
+						}
+						const directoryStatus = await inspectScriptCandidate(packageDir);
+						if (directoryStatus.kind === "directory") {
+							rootFound = true;
+							if (last) break;
+							dir = packageDir;
+							continue;
+						}
+						if (directoryStatus.kind === "unreadable") {
+							markUndetermined(
+								`The file-backed script \`${fact.operand}\` imports \`${prefixLabel}\`, which exists but could not be read; its writes could not be verified statically.`,
+							);
+							rootFound = true;
+							break;
+						}
+						break;
+					}
+					if (rootFound) {
+						anyFound = true;
+						if (unknownBeforeFirstFound) markUndetermined(unresolvedAfterEntryDetail(moduleLabel));
+					}
+				}
+				if (!anyFound && anyUnknown) markUndetermined(unresolvedNotFoundDetail(moduleLabel));
+			};
+			for (const directive of collectPythonImportDirectives(sourceText)) {
+				if (directive.level === 0 && PYTHON_STARTUP_MODULES.has(directive.moduleParts[0] ?? "")) continue;
+				if (directive.level > 0) {
+					let anchor = scriptRealDir;
+					for (let up = 1; up < directive.level; up++) {
+						const parent = path.dirname(anchor);
+						if (parent === anchor) break;
+						anchor = parent;
+					}
+					const relativeEntries: PythonSearchEntry[] = [{ kind: "root", path: anchor }];
 					if (directive.moduleParts.length > 0) {
-						if (await resolvePythonModule(root, directive.moduleParts)) foundDirective = true;
+						await resolvePythonParts(
+							relativeEntries,
+							directive.moduleParts,
+							directive.moduleParts.join("."),
+							false,
+							false,
+						);
 					}
 					for (const importedName of directive.importedNames) {
 						if (importedName === "*") continue;
-						if (await resolvePythonModule(root, [...directive.moduleParts, importedName])) foundDirective = true;
+						const parts = [...directive.moduleParts, importedName];
+						await resolvePythonParts(relativeEntries, parts, parts.join("."), false, false);
 					}
+					continue;
 				}
-				if (!foundDirective && directive.level === 0 && pythonSearchUnresolved) {
-					markUndetermined(
-						`The file-backed script \`${fact.operand}\` imports \`${directive.moduleParts.join(".")}\`, which was not found locally, and PYTHONPATH or sys.path could not be resolved statically; its writes could not be verified statically.`,
-					);
+				const partsList: string[][] = [];
+				if (directive.moduleParts.length > 0) partsList.push(directive.moduleParts);
+				for (const importedName of directive.importedNames) {
+					if (importedName === "*") continue;
+					partsList.push([...directive.moduleParts, importedName]);
+				}
+				if (sysPathAnalysis?.nonFrontInsert === true) {
+					for (const parts of partsList) {
+						await resolvePythonPartsAcrossAllCandidates(parts, parts.join("."));
+					}
+				} else {
+					const entries = buildPythonSearchEntries(true);
+					for (const parts of partsList) {
+						await resolvePythonParts(entries, parts, parts.join("."), true, true);
+					}
 				}
 			}
 		}
