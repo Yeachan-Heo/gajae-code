@@ -288,8 +288,8 @@ Both integrations derive the same states from the session lifecycle:
 
 | State | When |
 | --- | --- |
-| `idle` | At startup, and whenever a turn ends and GJC waits at the input prompt |
-| `working` | While an agent turn is running |
+| `idle` | At startup, and whenever GJC waits at the input prompt with no background jobs running |
+| `working` | While an agent turn is running, or after it ends while background jobs still run (`monitor` jobs do not count) |
 | `blocked` | While the `ask` tool waits for your answer (nested `ask` calls stay `blocked` until the last one returns) |
 
 On a normal exit GJC retracts the report, so the pane does not keep a stale state after it returns to
@@ -378,9 +378,9 @@ GJC writes `ESC ] 7501 ; state=<state>:app=gjc ESC \` to its own terminal.
 
 | State | When |
 | --- | --- |
-| `working` | While an agent turn is running, and again after you answer an `ask` prompt |
+| `working` | While an agent turn is running, again after you answer an `ask` prompt, and after a turn ends while background jobs still run (`monitor` jobs do not count) |
 | `blocked` | While the `ask` tool waits for your answer |
-| `done` | When a turn ends and the result is ready for you |
+| `done` | When a turn and its background jobs have ended and the result is ready for you |
 
 Tern's `done` is deliberately not `idle`: Tern keeps a finished turn visible until you look at it, so
 the state you see after completion is `done`, not the resting `idle` herdr-core uses. On exit GJC
