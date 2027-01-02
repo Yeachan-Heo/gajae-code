@@ -10,7 +10,7 @@
  *   bun run packages/coding-agent/bench/agent-hub-transcript-path.bench.ts --sizes 1,20,100
  */
 
-import * as fs from "node:fs";
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "../src/config/settings";
@@ -61,7 +61,7 @@ function line(payload: Record<string, unknown>): string {
 }
 
 function generateSession(filePath: string, targetBytes: number): { entries: number; lastId: string; endMarker: string } {
-	const fd = fs.openSync(filePath, "w");
+	const writer = Bun.file(filePath).writer();
 	let written = 0;
 	let parentId: string | null = null;
 	let entryIndex = 0;
@@ -73,7 +73,8 @@ function generateSession(filePath: string, targetBytes: number): { entries: numb
 	};
 	const flush = (): void => {
 		if (!pending.length) return;
-		fs.writeSync(fd, pending.join(""));
+		writer.write(pending.join(""));
+		writer.flush();
 		pending.length = 0;
 	};
 	const nextId = (prefix: string): string => {
@@ -107,22 +108,19 @@ function generateSession(filePath: string, targetBytes: number): { entries: numb
 	});
 	const keptMarkerId = lastId;
 	const compactionId = entryIndex + 1;
-	written += 0;
-	fs.writeSync(
-		fd,
-		pending.join("") +
-			line({
-				type: "compaction",
-				id: "compact-1",
-				parentId,
-				timestamp: "2025-01-01T00:00:03.000Z",
-				summary: "Summary of the earlier conversation history",
-				shortSummary: "COMPACTION_SUMMARY_MARKER",
-				firstKeptEntryId: keptMarkerId,
-				tokensBefore: 500,
-			}),
+	write(
+		line({
+			type: "compaction",
+			id: "compact-1",
+			parentId,
+			timestamp: "2025-01-01T00:00:03.000Z",
+			summary: "Summary of the earlier conversation history",
+			shortSummary: "COMPACTION_SUMMARY_MARKER",
+			firstKeptEntryId: keptMarkerId,
+			tokensBefore: 500,
+		}),
 	);
-	pending.length = 0;
+	flush();
 	parentId = "compact-1";
 	entryIndex = compactionId;
 	lastId = "compact-1";
@@ -197,8 +195,7 @@ function generateSession(filePath: string, targetBytes: number): { entries: numb
 		message: { role: "user", content: `${CYCLES_MARKER_END} end of transcript`, timestamp: 999_999 },
 	});
 	flush();
-	const size = fs.fstatSync(fd).size;
-	fs.closeSync(fd);
+	writer.end();
 	return { entries: entryIndex, lastId: endId, endMarker: CYCLES_MARKER_END };
 }
 
@@ -282,17 +279,13 @@ function makeOverlay(
 }
 
 
-function lastEntryId(filePath: string, fallback: string): string {
-	const size = fs.statSync(filePath).size;
+async function lastEntryId(filePath: string, fallback: string): Promise<string> {
+	const size = (await fs.stat(filePath)).size;
 	const length = Math.min(size, 16 * 1024);
-	const buffer = Buffer.allocUnsafe(length);
-	const fd = fs.openSync(filePath, "r");
-	try {
-		fs.readSync(fd, buffer, 0, length, size - length);
-	} finally {
-		fs.closeSync(fd);
-	}
-	const lines = buffer.toString("utf8").trimEnd().split("\n");
+	const text = await Bun.file(filePath)
+		.slice(size - length, size)
+		.text();
+	const lines = text.trimEnd().split("\n");
 	for (let index = lines.length - 1; index >= 0; index--) {
 		try {
 			const parsed = JSON.parse(lines[index]!) as { id?: unknown };
@@ -316,6 +309,7 @@ async function waitFor(predicate: () => boolean, timeoutMs: number): Promise<voi
 async function measure(fn: () => Promise<void> | void, label: string): Promise<ScenarioResult> {
 	const cpuBefore = process.cpuUsage();
 	const rssBefore = process.memoryUsage().rss;
+	let peakRssBytes = rssBefore;
 	const countersProjection = __sessionObserverProjectionCounters;
 	const countersViewer = __transcriptViewerPerfCounters;
 	__sessionObserverProjectionCounters.reset();
@@ -328,6 +322,8 @@ async function measure(fn: () => Promise<void> | void, label: string): Promise<S
 		const gap = now - last;
 		if (gap > peakBlockMs) peakBlockMs = gap;
 		last = now;
+		const rss = process.memoryUsage().rss;
+		if (rss > peakRssBytes) peakRssBytes = rss;
 	}, 2);
 	const started = performance.now();
 	try {
@@ -341,7 +337,7 @@ async function measure(fn: () => Promise<void> | void, label: string): Promise<S
 	const cpu = process.cpuUsage(cpuBefore);
 	const cpuMs = (cpu.user + cpu.system) / 1000;
 	const rssBytes = process.memoryUsage().rss;
-	const peakRssBytes = Math.max(rssBefore, rssBytes);
+	if (rssBytes > peakRssBytes) peakRssBytes = rssBytes;
 	void label;
 	const projection = countersProjection.snapshot();
 	const viewer = countersViewer.snapshot();
@@ -357,12 +353,12 @@ async function measure(fn: () => Promise<void> | void, label: string): Promise<S
 }
 
 async function runSize(sizeMb: number, scenariosToRun: Set<string>): Promise<SizeResult> {
-	const directory = fs.mkdtempSync(path.join(os.tmpdir(), `gjc-hub-bench-${sizeMb}mb-`));
+	const directory = await fs.mkdtemp(path.join(os.tmpdir(), `gjc-hub-bench-${sizeMb}mb-`));
 	try {
 		const file = path.join(directory, "session.jsonl");
 		const targetBytes = Math.round(sizeMb * 1024 * 1024);
 		const built = generateSession(file, targetBytes);
-		const fileBytes = fs.statSync(file).size;
+		const fileBytes = (await fs.stat(file)).size;
 		const results: Record<string, ScenarioResult> = {};
 		const log = (name: string) => process.stderr.write(`[bench ${sizeMb}MB] ${name}\n`);
 		__sessionObserverProjectionCounters.enable();
@@ -410,12 +406,12 @@ async function runSize(sizeMb: number, scenariosToRun: Set<string>): Promise<Siz
 				try {
 					await waitFor(() => overlay.renderHubDetail(120, 40).join("\n").includes(built.endMarker), 120_000);
 					results["append-open"] = await measure(async () => {
-						await fs.promises.appendFile(
+						await fs.appendFile(
 							file,
 							line({
 								type: "message",
 								id: "bench-appended",
-								parentId: lastEntryId(file, built.lastId),
+								parentId: await lastEntryId(file, built.lastId),
 								timestamp: "2025-01-01T00:00:05.000Z",
 								message: { role: "user", content: "BENCH-APPENDED-MARKER", timestamp: 1_000_001 },
 							}),
@@ -434,10 +430,10 @@ async function runSize(sizeMb: number, scenariosToRun: Set<string>): Promise<Siz
 				try {
 					await waitFor(() => overlay.renderHubDetail(120, 40).join("\n").includes(built.endMarker), 120_000);
 					results["append-repeated"] = await measure(async () => {
-						let parent = lastEntryId(file, built.lastId);
+						let parent = await lastEntryId(file, built.lastId);
 						for (let index = 0; index < 5; index++) {
 							const id = `bench-append-${index}`;
-							await fs.promises.appendFile(
+							await fs.appendFile(
 								file,
 								line({
 									type: "message",
@@ -550,7 +546,7 @@ async function runSize(sizeMb: number, scenariosToRun: Set<string>): Promise<Siz
 		}
 		return { sizeMb, fileBytes, entries: built.entries, scenarios: results };
 	} finally {
-		fs.rmSync(directory, { recursive: true, force: true });
+		await fs.rm(directory, { recursive: true, force: true });
 	}
 }
 
