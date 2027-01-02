@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as dns from "node:dns/promises";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -28,6 +29,16 @@ const withMissingSystemPython = () => {
 		},
 	};
 };
+
+beforeEach(() => {
+	vi.spyOn(dns, "lookup").mockImplementation((async () => [
+		{ address: "93.184.216.34", family: 4 },
+	]) as unknown as typeof dns.lookup);
+});
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
 
 describe("read tool URL selector shorthands", () => {
 	let testDir: string;
