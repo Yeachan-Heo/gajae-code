@@ -622,9 +622,16 @@ describe("read raw line ranges", () => {
 			offset: 5,
 		});
 		expect(parseReadUrlTarget("https://example.com:8080")).toEqual({
-			path: "https://example.com",
+			path: "https://example.com:8080",
 			raw: false,
-			offset: 8080,
+		});
+		expect(parseReadUrlTarget("https://example.com:10")).toEqual({
+			path: "https://example.com:10",
+			raw: false,
+		});
+		expect(parseReadUrlTarget("www.example.com:8080")).toEqual({
+			path: "www.example.com:8080",
+			raw: false,
 		});
 		expect(parseReadUrlTarget("www.example.com:8080:raw")).toEqual({
 			path: "www.example.com:8080",
@@ -637,14 +644,12 @@ describe("read raw line ranges", () => {
 			limit: 2,
 		});
 		expect(parseReadUrlTarget("https://[2606:4700:4700::1111]:8443")).toEqual({
-			path: "https://[2606:4700:4700::1111]",
+			path: "https://[2606:4700:4700::1111]:8443",
 			raw: false,
-			offset: 8443,
 		});
 		expect(parseReadUrlTarget("https://user:pass@localhost:3000")).toEqual({
-			path: "https://user:pass@localhost",
+			path: "https://user:pass@localhost:3000",
 			raw: false,
-			offset: 3000,
 		});
 		expect(parseReadUrlTarget("https://example.com/page?x=1:5-8")).toEqual({
 			path: "https://example.com/page?x=1",

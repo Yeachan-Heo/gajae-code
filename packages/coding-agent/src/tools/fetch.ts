@@ -169,21 +169,12 @@ export function isReadableUrlPath(value: string): boolean {
 }
 
 // URL line selectors mirror the single/multi file forms: `:50`, `:50-100`, `:50+150`,
-// `:2-4,10-12`, `:raw`, and compound `:range:raw` / `:raw:range`.
-// If a URL would otherwise look like `host:port`, add a trailing slash before the selector
-// (e.g. `https://example.com/:80` to read line 80 of the document at `https://example.com/`).
-// A trailing `:range:raw` / `:raw:range` wins over a literal colon in the URL path, query, or
-// fragment; encode literal colon tails (for example `%3A1`) when they would otherwise parse.
-// A trailing `:raw` may follow a query or fragment, and range/compound selectors are peeled
-// after query/fragment trailing data too. Bare numeric suffixes follow the historical selector
-// precedence: keep a URL port with a trailing slash (`https://example.com:80/`) and add `/:N`
-// after it for a line selector; a literal `:<digits>` path tail before `:raw` is preserved.
-const URL_LINE_RANGE_CHUNK_RE = /^(\d+)(?:([-+])(\d+))?$/;
-
-export interface UrlLineRange {
-	startLine: number;
-	endLine: number | undefined;
-}
+// comma-separated ranges, `:raw`, and compound `:range:raw` / `:raw:range`.
+// A colon inside the URL authority is always a port (or userinfo separator), never a
+// selector: `https://example.com:8080` and `www.example.com:8080` fetch that host:port
+// with no line selector. To select a line on a bare host URL, add a trailing slash
+// before the selector (e.g. `https://example.com/:80` reads line 80 of `https://example.com/`).
+const URL_LINE_RANGE_RE = /^(\d+)(?:([-+])(\d+))?$/;
 
 export interface ParsedReadUrlTarget {
 	path: string;
@@ -193,13 +184,18 @@ export interface ParsedReadUrlTarget {
 	ranges?: UrlLineRange[];
 }
 
+export interface UrlLineRange {
+	startLine: number;
+	endLine: number | undefined;
+}
+
 function isUrlLineRangeSelector(selector: string): boolean {
 	if (selector.length === 0) return false;
-	return selector.split(",").every(chunk => URL_LINE_RANGE_CHUNK_RE.test(chunk));
+	return selector.split(",").every(chunk => URL_LINE_RANGE_RE.test(chunk));
 }
 
 function parseUrlLineRangeChunk(chunk: string): UrlLineRange | null {
-	const lineMatch = URL_LINE_RANGE_CHUNK_RE.exec(chunk);
+	const lineMatch = URL_LINE_RANGE_RE.exec(chunk);
 	if (!lineMatch) return null;
 	const startLine = Number.parseInt(lineMatch[1]!, 10);
 	if (startLine < 1) {
@@ -256,7 +252,7 @@ export function parseReadUrlTarget(readPath: string): ParsedReadUrlTarget | null
 
 	const selector = embedded?.sel;
 	let raw = selector === "raw";
-	let rangeSelector = selector !== undefined && selector !== "raw" ? selector : undefined;
+	let rangeSelector = selector !== undefined && selector !== "raw" && !selector.includes(":") ? selector : undefined;
 	if (selector?.includes(":")) {
 		const [first, second, ...rest] = selector.split(":");
 		rangeSelector = undefined;
@@ -289,52 +285,63 @@ export function parseReadUrlTarget(readPath: string): ParsedReadUrlTarget | null
 	return { path: urlPath, raw };
 }
 
-function urlSelectorChunkKind(chunk: string): "raw" | "range" | null {
-	if (chunk === "raw") return "raw";
-	if (isUrlLineRangeSelector(chunk)) return "range";
-	return null;
-}
-
-function isReadableUrl(value: string): boolean {
-	if (!isReadableUrlPath(value)) return false;
+function isParsableReadableUrl(value: string): boolean {
 	try {
-		new URL(/^https?:\/\//i.test(value) ? value : `https://${value}`);
+		new URL(normalizeUrl(value));
 		return true;
 	} catch {
 		return false;
 	}
 }
 
-const URL_SCHEME_PREFIX_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
+function urlAuthorityEndIndex(readPath: string): number | null {
+	const schemeMatch = /^https?:\/\//i.exec(readPath);
+	let authorityStart: number;
+	if (schemeMatch) {
+		authorityStart = schemeMatch[0].length;
+	} else if (/^www\./i.test(readPath)) {
+		authorityStart = 0;
+	} else {
+		return null;
+	}
 
-function urlAuthorityStart(readPath: string): number {
-	return URL_SCHEME_PREFIX_RE.exec(readPath)?.[0].length ?? 0;
+	// HTTP(S) URL parsing (including scheme-less www. targets, normalized to https)
+	// treats a backslash as a path separator too.
+	for (let index = authorityStart; index < readPath.length; index++) {
+		const char = readPath[index];
+		if (char === "/" || char === "\\" || char === "?" || char === "#") {
+			return index;
+		}
+	}
+	return readPath.length;
 }
 
-/** True when a numeric range suffix lies after the URL query or fragment boundary. */
-function isAfterUrlQueryOrFragment(readPath: string, colonIndex: number): boolean {
-	const authorityStart = urlAuthorityStart(readPath);
-	const queryIndex = readPath.indexOf("?", authorityStart);
-	const fragmentIndex = readPath.indexOf("#", authorityStart);
-	const boundary =
-		queryIndex === -1 ? fragmentIndex : fragmentIndex === -1 ? queryIndex : Math.min(queryIndex, fragmentIndex);
-	return boundary !== -1 && colonIndex > boundary;
+function urlSelectorChunkKind(chunk: string): "raw" | "range" | null {
+	if (chunk === "raw") return "raw";
+	if (isUrlLineRangeSelector(chunk)) return "range";
+	return null;
 }
 
 function isBareNumericLineSelector(selector: string): boolean {
 	return /^\d+$/.test(selector);
 }
 
-/** Only colons inside the URL pathname are eligible for inner compound-selector peeling. */
+/** Only colons inside the URL pathname are eligible for literal `:<digits>:raw` preservation. */
 function isInUrlPathname(readPath: string, colonIndex: number): boolean {
-	const authorityStart = urlAuthorityStart(readPath);
-	const pathStart = readPath.slice(authorityStart).search(/[/?#]/);
-	if (pathStart === -1) return false;
-	const authorityEnd = authorityStart + pathStart;
-	if (readPath[authorityEnd] !== "/") return false;
-	const pathnameEndOffset = readPath.slice(authorityEnd).search(/[?#]/);
-	const pathnameEnd = pathnameEndOffset === -1 ? readPath.length : authorityEnd + pathnameEndOffset;
-	return colonIndex > authorityEnd && colonIndex < pathnameEnd;
+	const authorityEnd = urlAuthorityEndIndex(readPath);
+	if (authorityEnd === null || colonIndex <= authorityEnd) return false;
+	const pathnameEnd = readPath.slice(authorityEnd).search(/[?#]/);
+	return pathnameEnd === -1 || colonIndex < authorityEnd + pathnameEnd;
+}
+
+function isAfterUrlQueryOrFragment(readPath: string, colonIndex: number): boolean {
+	const authorityEnd = urlAuthorityEndIndex(readPath);
+	if (authorityEnd === null) return false;
+	const queryIndex = readPath.indexOf("?", authorityEnd);
+	const fragmentIndex = readPath.indexOf("#", authorityEnd);
+	const boundary =
+		queryIndex === -1 ? fragmentIndex : fragmentIndex === -1 ? queryIndex : Math.min(queryIndex, fragmentIndex);
+	return boundary !== -1 && colonIndex > boundary;
 }
 
 function tryExtractEmbeddedUrlSelector(readPath: string): { path: string; sel?: string } | null {
@@ -343,14 +350,32 @@ function tryExtractEmbeddedUrlSelector(readPath: string): { path: string; sel?: 
 		return null;
 	}
 
+	// Colons in userinfo (`user:pass@host`) and host:port (`host:8080`, `[::1]:8080`)
+	// belong to the authority. Treating them as selectors drops the port from the fetch URL.
+	const authorityEnd = urlAuthorityEndIndex(readPath);
+	if (authorityEnd === null) {
+		return null;
+	}
+	if (lastColonIndex < authorityEnd) {
+		// With no path/query/fragment delimiter, a trailing selector can still follow a
+		// complete authority (`host:raw`, `host:8080:10-20`). A valid URL means the final
+		// colon is an actual numeric port, not a selector.
+		if (authorityEnd < readPath.length || isParsableReadableUrl(readPath)) {
+			return null;
+		}
+	}
+
 	const candidateSelector = readPath.slice(lastColonIndex + 1);
 	const candidateKind = urlSelectorChunkKind(candidateSelector);
 	if (candidateKind === null) {
 		return null;
 	}
 	let basePath = readPath.slice(0, lastColonIndex);
+	if (!isReadableUrlPath(basePath)) {
+		return null;
+	}
 	let selector = candidateSelector;
-	const baseValid = isReadableUrl(basePath);
+	const baseValid = isParsableReadableUrl(basePath);
 	const innerColonIndex = basePath.lastIndexOf(":");
 	if (innerColonIndex > 0) {
 		const innerSelector = basePath.slice(innerColonIndex + 1);
@@ -365,17 +390,17 @@ function tryExtractEmbeddedUrlSelector(readPath: string): { path: string; sel?: 
 			const inQueryOrFragment = isAfterUrlQueryOrFragment(readPath, innerColonIndex);
 			if (
 				(!baseValid || isInUrlPathname(readPath, innerColonIndex) || inQueryOrFragment) &&
-				isReadableUrl(peeledBase)
+				isReadableUrlPath(peeledBase) &&
+				isParsableReadableUrl(peeledBase)
 			) {
 				basePath = peeledBase;
 				selector = `${innerSelector}:${candidateSelector}`;
 			}
 		}
 	}
-	if (!isReadableUrl(basePath)) {
+	if (!isParsableReadableUrl(basePath)) {
 		return null;
 	}
-
 	return { path: basePath, sel: selector };
 }
 

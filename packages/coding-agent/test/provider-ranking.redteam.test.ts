@@ -348,6 +348,7 @@ describe("/provider preset CLI surface", () => {
 			"teamorouter",
 			"trustedrouter",
 			"voight",
+			"wafer",
 			"worldrouter",
 			"xindu",
 		]);
