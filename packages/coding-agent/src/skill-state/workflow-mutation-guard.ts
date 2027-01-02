@@ -5432,7 +5432,6 @@ function pythonExplicitPresiteHook(parts: string[], codeIndex: number): boolean 
 
 function pythonOutputExemptionStartupSafe(risk: PythonStartupRisk, parts: string[], codeIndex: number): boolean {
 	if (pythonExplicitPresiteHook(parts, codeIndex)) return false;
-	if (risk === "none") return true;
 	let noSite = false;
 	let ignoreEnv = false;
 	for (const part of parts.slice(0, codeIndex + 1)) {
@@ -5445,7 +5444,11 @@ function pythonOutputExemptionStartupSafe(risk: PythonStartupRisk, parts: string
 			else if (!PYTHON_NO_ARG_SHORT_FLAGS.includes(character)) break;
 		}
 	}
-	return risk === "env" ? ignoreEnv : noSite || ignoreEnv;
+	// Default Python site initialization can execute sitecustomize, usercustomize,
+	// or `.pth` files that replace stdout before the scanned body runs. Only `-S`
+	// suppresses site startup; `-E`/`-I` ignore PYTHON* variables but still import site.
+	if (!noSite) return false;
+	return risk === "env" ? ignoreEnv : true;
 }
 
 const BASH_GIT_COMMAND_RE = new RegExp(
@@ -6187,7 +6190,7 @@ function extractBashTargets(
 	args: unknown,
 	depth = 0,
 	perlStartupConfigured = false,
-	pythonStartupRisk: PythonStartupRisk = "none",
+	pythonStartupRisk: PythonStartupRisk = "site",
 ): ExtractedTargets {
 	const record = getRecord(args);
 	const command = safeString(record?.command);
@@ -6203,11 +6206,16 @@ function extractBashTargets(
 	perlStartupConfigured ||=
 		Boolean(env?.PERL5OPT || env?.PERL5DB || process.env.PERL5OPT || process.env.PERL5DB) ||
 		hasPerlStartupAssignment(scanned.dequoted);
+	// Default site initialization always runs unless the command opts out with `-S`,
+	// so Python calls begin at site risk even when no PYTHON* variable is set.
 	pythonStartupRisk = mergePythonStartupRisk(
-		pythonStartupRisk,
+		"site",
 		mergePythonStartupRisk(
-			pythonStartupRiskFromEnv(env),
-			pythonStartupRiskFromEnv(process.env as Record<string, unknown>),
+			pythonStartupRisk,
+			mergePythonStartupRisk(
+				pythonStartupRiskFromEnv(env),
+				pythonStartupRiskFromEnv(process.env as Record<string, unknown>),
+			),
 		),
 	);
 	pythonStartupRisk = mergePythonStartupRisk(pythonStartupRisk, pythonStartupRiskFromAssignment(scanned.dequoted));
@@ -7797,6 +7805,14 @@ export async function getWorkflowMutationDecision(
 		};
 	}
 	const message = planningPhaseBlockMessage(planning.skill);
+	if (targets.explicitMutation && targets.unresolved) {
+		return {
+			blocked: true,
+			message,
+			targets: targets.paths,
+			reason: "unresolved-target",
+		};
+	}
 	// Bash during a planning phase blocks only when a filesystem mutation was
 	// actually recognized. Inspection, reads, and CLI invocations the scanner does
 	// not model stay usable; other tools keep failing closed on unknown targets.

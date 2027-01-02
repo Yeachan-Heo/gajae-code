@@ -638,6 +638,39 @@ describe("workflow mutation guard", () => {
 		});
 	});
 
+	it("blocks unresolved bash redirects before the planning .gjc/specs allowlist can admit them", async () => {
+		const cwd = await makeTempRoot();
+		await writeActiveDeepInterview(cwd, "session-a");
+		const siblingRuntimeState = sessionRuntimeStatePath(cwd, "session-b");
+		await fs.mkdir(path.dirname(siblingRuntimeState), { recursive: true });
+		const persisted = '{"version":1,"status":"idle"}\n';
+		await Bun.write(siblingRuntimeState, persisted);
+		for (const command of [
+			`dest=../_session-session-b/runtime/runtime-state.json; python3 -c 'import sys; sys.stdout.write("{}")' > .gjc/specs/$dest`,
+			`dest=../_session-session-b/runtime/runtime-state.json; python3 -S -c 'import sys; sys.stdout.write("{}")' > .gjc/specs/$dest`,
+		]) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("bash"),
+				args: { command },
+			});
+			expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
+				command,
+				blocked: true,
+				reason: "unresolved-target",
+			});
+		}
+		const resolved = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("bash"),
+			args: { command: `python3 -S -c 'import sys; sys.stdout.write("{}")' > .gjc/specs/deep-interview-x.md` },
+		});
+		expect(resolved.blocked).toBe(false);
+		expect(await Bun.file(siblingRuntimeState).text()).toBe(persisted);
+	});
+
 	it("allows the /dev/null sink during active deep-interview", async () => {
 		const cwd = await makeTempRoot();
 		await writeActiveDeepInterview(cwd);
@@ -4610,16 +4643,19 @@ describe("unresolved bash mutation guard", () => {
 		}
 	});
 
-	it("allows read-only Python stdout writes while keeping redirected writes blocked", async () => {
+	it("allows read-only Python stdout writes with inert site startup while keeping redirected writes blocked", async () => {
 		const cwd = await makeTempRoot();
 		for (const command of [
-			`python3 -c 'import sys; sys.stdout.write("x"*8+"\\n")'`,
-			`python3 -c 'import sys; sys.stderr.write("status")'`,
+			`python3 -S -c 'import sys; sys.stdout.write("x"*8+"\\n")'`,
+			`python3 -S -c 'import sys; sys.stderr.write("status")'`,
 		]) {
 			const decision = await decideBash(cwd, command);
 			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
 		}
-		const redirected = await decideBash(cwd, `python3 -c 'import sys; sys.stdout.write("x")' > .gjc/state/test.json`);
+		const redirected = await decideBash(
+			cwd,
+			`python3 -S -c 'import sys; sys.stdout.write("x")' > .gjc/state/test.json`,
+		);
 		expect(redirected.blocked).toBe(true);
 	});
 
@@ -4720,7 +4756,7 @@ describe("unresolved bash mutation guard", () => {
 		for (const command of [
 			`python3 -c 'd={"write":1}; d["write"]=2; print(d)'`,
 			`python3 -c 'd={"stdout":1}; d["stdout"]="captured"; d["stderr"]=d["stdout"]; print(d)'`,
-			`python3 -c 'import sys; d={}; d["write"]=2; sys.stdout.write("status")'`,
+			`python3 -S -c 'import sys; d={}; d["write"]=2; sys.stdout.write("status")'`,
 		]) {
 			const decision = await decideBash(cwd, command);
 			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
@@ -4983,19 +5019,48 @@ describe("unresolved bash mutation guard", () => {
 		expect(suppressedCluster.blocked).toBe(false);
 	});
 
+	it("fails closed on default Python site startup unless -S suppresses site import", async () => {
+		const cwd = await makeTempRoot();
+		for (const command of [
+			`python3 -c 'import sys; sys.stdout.write("x")'`,
+			`python3 -E -c 'import sys; sys.stdout.write("x")'`,
+			`python3 -I -c 'import sys; sys.stdout.write("x")'`,
+			`python3 -s -c 'import sys; sys.stdout.write("x")'`,
+			`python3 -X dev -c 'import sys; sys.stdout.write("x")'`,
+			`python3 <<'PY'\nimport sys\nsys.stdout.write("ok")\nPY`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
+				command,
+				blocked: true,
+				reason: "unknown-target",
+			});
+		}
+		for (const command of [
+			`python3 -S -c 'import sys; sys.stdout.write("x")'`,
+			`python3 -Sc 'import sys; sys.stdout.write("x")'`,
+			`python3 -S -I -c 'import sys; sys.stdout.write("x")'`,
+			`python3 -S -E -c 'import sys; sys.stdout.write("x")'`,
+			`python3 -S <<'PY'\nimport sys\nsys.stdout.write("ok")\nPY`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+	});
+
 	it("does not disable Python stdout exemption for unused contextlib redirect imports", async () => {
 		const cwd = await makeTempRoot();
 		for (const command of [
-			`python3 -c 'import sys; from contextlib import redirect_stdout; sys.stdout.write("x")'`,
-			`python3 -c 'import sys; from contextlib import redirect_stderr as redirect; sys.stdout.write("x")'`,
-			`python3 -c 'import contextlib, sys; sys.stdout.write("x")'`,
+			`python3 -S -c 'import sys; from contextlib import redirect_stdout; sys.stdout.write("x")'`,
+			`python3 -S -c 'import sys; from contextlib import redirect_stderr as redirect; sys.stdout.write("x")'`,
+			`python3 -S -c 'import contextlib, sys; sys.stdout.write("x")'`,
 		]) {
 			const decision = await decideBash(cwd, command);
 			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
 		}
 		for (const command of [
-			`python3 -c 'import sys; from contextlib import redirect_stdout; redirect_stdout(sys.stderr); sys.stdout.write("x")'`,
-			`python3 -c 'import contextlib as c, sys; r = c.redirect_stdout; r(sys.stderr); sys.stdout.write("x")'`,
+			`python3 -S -c 'import sys; from contextlib import redirect_stdout; redirect_stdout(sys.stderr); sys.stdout.write("x")'`,
+			`python3 -S -c 'import contextlib as c, sys; r = c.redirect_stdout; r(sys.stderr); sys.stdout.write("x")'`,
 		]) {
 			const decision = await decideBash(cwd, command);
 			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
@@ -5074,12 +5139,12 @@ print(config)'`,
 		const cwd = await makeTempRoot();
 		const allowed = await decideBash(
 			cwd,
-			`python3 -c 'import sys; from types import SimpleNamespace; ns=SimpleNamespace(x=1); delattr(ns, "x"); sys.stdout.write("ok")'`,
+			`python3 -S -c 'import sys; from types import SimpleNamespace; ns=SimpleNamespace(x=1); delattr(ns, "x"); sys.stdout.write("ok")'`,
 		);
 		expect(allowed.blocked).toBe(false);
 		for (const command of [
-			`python3 -c 'import sys; delattr(sys, "stdout"); sys.stdout.write("x")'`,
-			`python3 -c 'import sys; delattr(sys.stdout, "write"); sys.stdout.write("x")'`,
+			`python3 -S -c 'import sys; delattr(sys, "stdout"); sys.stdout.write("x")'`,
+			`python3 -S -c 'import sys; delattr(sys.stdout, "write"); sys.stdout.write("x")'`,
 		]) {
 			const decision = await decideBash(cwd, command);
 			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
@@ -5192,7 +5257,7 @@ print(config)'`,
 		].join("\n");
 		for (const command of [
 			`python3 -c '${readOnlyCode}'`,
-			`python3 -c 'import sys; from types import SimpleNamespace; result = SimpleNamespace(stdout="captured"); del result.stdout; print(result); sys.stdout.write("ok")'`,
+			`python3 -S -c 'import sys; from types import SimpleNamespace; result = SimpleNamespace(stdout="captured"); del result.stdout; print(result); sys.stdout.write("ok")'`,
 			`python3 -c 'from sys import stdout; from types import SimpleNamespace; result = SimpleNamespace(); result.stdout = "captured"; del result.stdout; print(result)'`,
 			`python3 -c '${indexedReadOnlyCode}'`,
 		]) {
@@ -5210,11 +5275,11 @@ print(config)'`,
 		}
 
 		for (const command of [
-			`python3 -c 'import sys; del sys.stdout; sys.stdout.write("x")'`,
-			`python3 -c 'import sys as s; del s.stdout; s.stdout.write("x")'`,
-			`python3 -c 'import sys; alias = sys; del alias.stdout; sys.stdout.write("x")'`,
-			`python3 -c 'from sys import stdout; del stdout; print(stdout)'`,
-			`python3 -c 'import sys; data = {sys.platform: 1}; del data[sys.platform], sys.stdout; print(data)'`,
+			`python3 -S -c 'import sys; del sys.stdout; sys.stdout.write("x")'`,
+			`python3 -S -c 'import sys as s; del s.stdout; s.stdout.write("x")'`,
+			`python3 -S -c 'import sys; alias = sys; del alias.stdout; sys.stdout.write("x")'`,
+			`python3 -S -c 'from sys import stdout; del stdout; print(stdout)'`,
+			`python3 -S -c 'import sys; data = {sys.platform: 1}; del data[sys.platform], sys.stdout; print(data)'`,
 		]) {
 			const decision = await decideBash(cwd, command);
 			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
@@ -5226,7 +5291,7 @@ print(config)'`,
 		const argvDeletionCode = "import sys\ndel sys.argv[0]\nprint(sys.argv)";
 		for (const command of [
 			`python3 -c 'import sys; del sys.argv[0]; print(sys.argv)'`,
-			`python3 -c 'import sys; del sys.argv[0]; sys.stdout.write("ok")'`,
+			`python3 -S -c 'import sys; del sys.argv[0]; sys.stdout.write("ok")'`,
 			`python3 -c 'import sys as s; del s.argv[0]; print(s.argv)'`,
 			`python3 -c 'import sys; del sys.path[0]; print(sys.path)'`,
 			`python3 -c '${argvDeletionCode}'`,
@@ -5487,10 +5552,10 @@ print(config)'`,
 		});
 		expect(envDecision.blocked).toBe(true);
 		for (const command of [
-			`PYTHON_PRESITE=${hook} python3 -E -c 'import sys; sys.stdout.write("x")'`,
-			`PYTHON_PRESITE=${hook} python3 -I -c 'import sys; sys.stdout.write("x")'`,
-			`env PYTHON_PRESITE=${hook} python3 -E -c 'import sys; sys.stdout.write("x")'`,
-			`python3 -X dev -c 'import sys; sys.stdout.write("x")'`,
+			`PYTHON_PRESITE=${hook} python3 -S -E -c 'import sys; sys.stdout.write("x")'`,
+			`PYTHON_PRESITE=${hook} python3 -S -I -c 'import sys; sys.stdout.write("x")'`,
+			`env PYTHON_PRESITE=${hook} python3 -S -E -c 'import sys; sys.stdout.write("x")'`,
+			`python3 -S -X dev -c 'import sys; sys.stdout.write("x")'`,
 		]) {
 			const decision = await decideBash(cwd, command);
 			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
@@ -5501,16 +5566,16 @@ print(config)'`,
 		const cwd = await makeTempRoot();
 		await writeActiveSkill(cwd, "deep-interview", "interviewing");
 		for (const command of [
-			`python3 <<'PY'\nimport sys\nsys.stdout.write("ok")\nPY`,
-			`python3 - <<'PY'\nimport sys; sys.stdout.write("ok")\nPY`,
-			`python3 -S <<'PY'\nimport sys; sys.stdout.write("ok")\nPY`,
-			`python3 -X dev <<'PY'\nimport sys; sys.stdout.write("ok")\nPY`,
-			`env FOO=bar python3 <<'PY'\nimport sys; sys.stdout.write("ok")\nPY`,
+			`python3 -S <<'PY'\nimport sys\nsys.stdout.write("ok")\nPY`,
+			`python3 -S - <<'PY'\nimport sys; sys.stdout.write("ok")\nPY`,
+			`python3 -S -X dev <<'PY'\nimport sys; sys.stdout.write("ok")\nPY`,
+			`env FOO=bar python3 -S <<'PY'\nimport sys; sys.stdout.write("ok")\nPY`,
 		]) {
 			const decision = await decideBash(cwd, command);
 			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
 		}
 		for (const command of [
+			`python3 <<'PY'\nimport sys\nsys.stdout.write("ok")\nPY`,
 			`python3 <<'PY' > src/product.ts\nimport sys; sys.stdout.write("ok")\nPY`,
 			`python3 -X presite=hook.py <<'PY'\nimport sys; sys.stdout.write("ok")\nPY`,
 			`PYTHON_PRESITE=hook.py python3 -S <<'PY'\nimport sys; sys.stdout.write("ok")\nPY`,
