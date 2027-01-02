@@ -338,8 +338,8 @@ describe("remote desktop server", () => {
 		}
 	});
 
-	test("retains accepted request IDs and refuses new IDs at the bound instead of forgetting old ones", async () => {
-		const harness = await startServer({ maxAcceptedIds: 2 });
+	test("continues past 65536 requests without forgetting old IDs across reconnect", async () => {
+		const harness = await startServer({});
 		try {
 			harness.fake.respond = (request, send) => {
 				send({ type: "response", id: request.id, ok: true, result: request.method });
@@ -360,27 +360,28 @@ describe("remote desktop server", () => {
 				error: "Request ID already accepted",
 			});
 
-			client.send({ id: "refused-c", method: "bootstrap", params: {} });
-			expect(await client.nextFrame()).toEqual({
-				type: "response",
-				id: "refused-c",
-				ok: false,
-				error: "Request ID ledger is full",
-			});
-			expect(harness.fake.handled.map(request => request.id)).toEqual(["accepted-a", "accepted-b"]);
-
-			client.send({ id: "accepted-b", method: "bootstrap", params: {} });
-			expect(await client.nextFrame()).toEqual({
+			for (let batch = 0; batch < 256; batch++) {
+				for (let i = 0; i < 256; i++)
+					client.send({ id: crypto.randomUUID(), method: "session.info", params: { sessionId: "chat" } });
+				for (let i = 0; i < 256; i++)
+					if (!(await client.nextFrame()).ok) throw new Error(`Refusal in batch ${batch}`);
+			}
+			const next = await harness.connect();
+			await next.nextFrame();
+			next.send({ id: "fresh", method: "bootstrap", params: {} });
+			expect(await next.nextFrame()).toMatchObject({ id: "fresh", ok: true });
+			next.send({ id: "accepted-b", method: "bootstrap", params: {} });
+			expect(await next.nextFrame()).toEqual({
 				type: "response",
 				id: "accepted-b",
 				ok: false,
 				error: "Request ID already accepted",
 			});
-			expect(harness.fake.handled.map(request => request.id)).toEqual(["accepted-a", "accepted-b"]);
+			expect(harness.fake.handled).toHaveLength(65_539);
 		} finally {
 			await harness.close();
 		}
-	});
+	}, 30_000);
 
 	test("replays active gates and unacknowledged retirements only after bootstrap, excluding resolved and expired entries", async () => {
 		let now = 10_000;

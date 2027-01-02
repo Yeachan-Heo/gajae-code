@@ -6,6 +6,7 @@
  * plain DesktopFrame. Requests accepted in one daemon epoch stay remembered so
  * a reconnect or duplicate line can never execute them twice.
  */
+import { Database } from "bun:sqlite";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import type * as net from "node:net";
@@ -20,7 +21,6 @@ import { MAX_FRAME_BYTES, PROTOCOL_VERSION, parseRequest } from "../protocol";
 import type { ProtocolHost } from "../transport";
 
 export const REMOTE_PROTOCOL_VERSION = PROTOCOL_VERSION;
-const DEFAULT_MAX_ACCEPTED_IDS = 65_536;
 const DEFAULT_IDLE_SHUTDOWN_MS = 10 * 60_000;
 const DEFAULT_GATE_RETIREMENT_TIMEOUT_MS = DESKTOP_GATE_PRESENTATION_LIMITS.retirementTimeoutMs;
 
@@ -47,8 +47,6 @@ export interface RemoteServerOptions {
 	version?: string;
 	home?: string;
 	now?: () => number;
-	/** Requests accepted over the daemon lifecycle; at this bound new IDs are refused, never forgotten. */
-	maxAcceptedIds?: number;
 	/** Per-link queued outbound frame bytes before the link is dropped as unreadable. */
 	maxLinkBacklogBytes?: number;
 	/** Host gate retirement deadline used to exclude expired retire replay entries. */
@@ -171,12 +169,13 @@ export class RemoteServer {
 	readonly #version: string;
 	readonly #home: string;
 	readonly #now: () => number;
-	readonly #maxAcceptedIds: number;
 	readonly #maxLinkBacklogBytes: number | undefined;
 	readonly #gateRetirementTimeoutMs: number;
 	readonly #idleShutdownMs: number;
 	readonly #onIdleShutdown: (() => void) | undefined;
-	readonly #accepted = new Set<string>();
+	// One temporary B-tree per daemon epoch. Spill beyond the page cache instead
+	// of expiring replay protection or locking out the entire live workspace.
+	readonly #accepted = new Database(":memory:");
 	readonly #inFlight = new Map<string, InFlightRequest>();
 	readonly #gates = new Map<string, GateReplayRecord>();
 	#busySessions = new Set<string>();
@@ -192,7 +191,9 @@ export class RemoteServer {
 		this.#version = options.version ?? VERSION;
 		this.#home = options.home ?? os.homedir();
 		this.#now = options.now ?? Date.now;
-		this.#maxAcceptedIds = options.maxAcceptedIds ?? DEFAULT_MAX_ACCEPTED_IDS;
+		this.#accepted.exec(`PRAGMA temp_store=FILE;
+			CREATE TEMP TABLE accepted(id BLOB PRIMARY KEY) WITHOUT ROWID;
+			PRAGMA temp.cache_size=-2048;`);
 		this.#maxLinkBacklogBytes = options.maxLinkBacklogBytes;
 		this.#gateRetirementTimeoutMs = options.gateRetirementTimeoutMs ?? DEFAULT_GATE_RETIREMENT_TIMEOUT_MS;
 		this.#idleShutdownMs = options.idleShutdownMs ?? DEFAULT_IDLE_SHUTDOWN_MS;
@@ -257,6 +258,7 @@ export class RemoteServer {
 			try {
 				await this.#host.close();
 			} finally {
+				this.#accepted.close();
 				this.#inFlight.clear();
 				this.#gates.clear();
 				this.#busySessions.clear();
@@ -391,26 +393,27 @@ export class RemoteServer {
 	}
 
 	#acceptRequestId(link: RemoteLink, id: string): boolean {
-		if (this.#accepted.has(id)) {
+		try {
+			const insert = this.#accepted.query("INSERT INTO accepted VALUES (?) ON CONFLICT DO NOTHING");
+			if (insert.run(Buffer.from(id, "utf16le")).changes === 1) return true;
+		} catch {
 			this.#deliver(link, {
 				type: "response",
 				id,
 				ok: false,
-				error: "Request ID already accepted",
+				error: "Request ledger unavailable",
+				deliveryDisposition: "refused",
 			});
 			return false;
 		}
-		if (this.#accepted.size >= this.#maxAcceptedIds) {
-			this.#deliver(link, {
-				type: "response",
-				id,
-				ok: false,
-				error: "Request ID ledger is full",
-			});
-			return false;
-		}
-		this.#accepted.add(id);
-		return true;
+
+		this.#deliver(link, {
+			type: "response",
+			id,
+			ok: false,
+			error: "Request ID already accepted",
+		});
+		return false;
 	}
 
 	#dispatchHostRequest(link: RemoteLink, request: DesktopRequest): void {
