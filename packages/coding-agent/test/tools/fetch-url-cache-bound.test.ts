@@ -452,4 +452,40 @@ describe("read-URL cache bound", () => {
 		expect(result.details?.meta?.truncation?.artifactFailureDiagnostic).toBe("no artifact reference is available");
 		expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
 	});
+
+	it("bounds a read-URL save for a port-bearing URL with a line selector", async () => {
+		const session = createSession({ id: "port-selector-stalled" });
+		const artifactPath = path.join(testDir, "port-selector.log");
+		const stalled = Promise.withResolvers<{ id?: string; path?: string }>();
+		const allocateOutputArtifact = vi.fn(() => stalled.promise);
+		session.allocateOutputArtifact = allocateOutputArtifact;
+		const pageUrl = "https://example.com:8080/page";
+		stubLongPage(pageUrl);
+		const tool = wrapToolWithMetaNotice(new ReadTool(session));
+		try {
+			const begin = Date.now();
+			const result = await withTimeout(
+				tool.execute("call", { path: `${pageUrl}:1-20` }, undefined, undefined, {
+					settings: session.settings,
+				} as AgentToolContext),
+				3_000,
+				"read-URL port selector artifact save blocked",
+			);
+			expect(Date.now() - begin).toBeGreaterThanOrEqual(900);
+			expect(scrapers.loadPage).toHaveBeenCalledWith(pageUrl, expect.anything());
+			expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+			expect(text).toContain(
+				"Artifact storage failed: save timed out after 1000ms; no artifact reference is available",
+			);
+			expect(text).not.toContain("artifact://");
+			expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
+			expect(result.details?.meta?.truncation?.artifactFailureDiagnostic).toBe(
+				"save timed out after 1000ms; no artifact reference is available",
+			);
+		} finally {
+			stalled.resolve({ id: "late", path: artifactPath });
+			await Bun.sleep(1);
+		}
+	});
 });
