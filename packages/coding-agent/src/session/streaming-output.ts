@@ -61,6 +61,21 @@ export function awaitBoundedArtifactOperation<T>(
 	return tryStartArtifactOperation(factory, purpose) ?? Promise.resolve({ status: "busy" });
 }
 
+export function artifactSaveFailureText(outcome: {
+	status: "settled" | "timed-out" | "busy" | "failed";
+}): string | undefined {
+	if (outcome.status === "timed-out") {
+		return `save timed out after ${DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS}ms; no artifact reference is available`;
+	}
+	if (outcome.status === "busy") return "save capacity exhausted; no artifact reference is available";
+	if (outcome.status === "failed") return "no artifact reference is available";
+	return undefined;
+}
+
+export function formatArtifactTruncationNotice(retainedBytes: number, omittedBytes: number): string {
+	return `\n[artifact truncated after ${retainedBytes} bytes; omitted at least ${omittedBytes} bytes]\n`;
+}
+
 // Admission is synchronous. A refused caller still owns its unconsumed input.
 function tryStartArtifactOperation<T>(
 	factory: () => Promise<T>,
@@ -617,6 +632,44 @@ export function truncateLine(
  * prefix in the retained text. Prior uncapped lines remain in scope because a
  * later line's cut can split a multiline secret.
  */
+export function truncateTextTailWithSecretAwareness(
+	text: string,
+	maxChars: number = DEFAULT_MAX_COLUMN,
+	secrets?: readonly string[],
+): { text: string; wasTruncated: boolean } {
+	const lines = text.split(NL);
+	const activeSecrets = secrets ?? activePlainSecrets();
+	let wasTruncated = false;
+	const truncated = lines.map(line => {
+		if (line.length <= maxChars) return line;
+		wasTruncated = true;
+		let start = line.length - maxChars;
+		if (activeSecrets?.some(secret => secret.length > 0)) {
+			let moved = true;
+			while (moved && start < line.length) {
+				moved = false;
+				for (const secret of activeSecrets) {
+					if (secret.length === 0) continue;
+					const from = Math.max(0, start - secret.length + 1);
+					let found = line.indexOf(secret, from);
+					while (found !== -1 && found < start) {
+						const end = found + secret.length;
+						if (end > start) {
+							start = end;
+							moved = true;
+							break;
+						}
+						found = line.indexOf(secret, found + 1);
+					}
+					if (moved) break;
+				}
+			}
+		}
+		return line.slice(start);
+	});
+	return { text: truncated.join(NL), wasTruncated };
+}
+
 export function truncateTextWithSecretAwareness(
 	text: string,
 	maxChars: number = DEFAULT_MAX_COLUMN,
@@ -2469,7 +2522,7 @@ export class OutputSink {
 	}
 
 	#artifactTruncationNotice(droppedBytes: number): string {
-		return `\n[artifact truncated after ${this.#artifactBytes} bytes; omitted at least ${droppedBytes} bytes]\n`;
+		return formatArtifactTruncationNotice(this.#artifactBytes, droppedBytes);
 	}
 
 	#recordArtifactFailure(phase: "create" | "write" | "end", error: unknown): void {

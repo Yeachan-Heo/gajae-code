@@ -108,30 +108,6 @@ describe("read raw line ranges", () => {
 		vi.restoreAllMocks();
 	});
 
-	it("returns exactly the requested lines for bounded raw ranges on local files", async () => {
-		const file = path.join(tmpDir, "numbered.txt");
-		const lines = numbered(20);
-		await fsp.writeFile(file, lines.join("\n"));
-		const tool = new ReadTool(createSession(tmpDir));
-
-		for (const [suffix, slice] of [
-			[":3-5:raw", lines.slice(2, 5)],
-			[":raw:3-5", lines.slice(2, 5)],
-			[":3+3:raw", lines.slice(2, 5)],
-		] as const) {
-			const expected = slice.join("\n");
-			for (const truncation of ["head", "last", "both"] as const) {
-				const result = await tool.execute("local-range-raw", { path: `${file}${suffix}`, truncation });
-				expect(textOf(result)).toBe(expected);
-				expect(result.details?.displayContent).toEqual({
-					text: expected,
-					startLine: slice[0] === "line 3" ? 3 : 1,
-				});
-				expect(result.details?.truncation).toBeUndefined();
-			}
-		}
-	});
-
 	it("keeps plain :raw and open-ended :A-:raw behavior unchanged", async () => {
 		const file = path.join(tmpDir, "numbered.txt");
 		const lines = numbered(20);
@@ -142,67 +118,67 @@ describe("read raw line ranges", () => {
 		expect(textOf(await tool.execute("open-ended-raw", { path: `${file}:5-:raw` }))).toBe(lines.slice(3).join("\n"));
 	});
 
-	it("keeps raw multi-range formatting exact on local and ACP reads", async () => {
+	it("returns exact bounded raw lines and multi-range formatting across local, ACP, and archive reads", async () => {
 		const lines = numbered(20);
-		const file = path.join(tmpDir, "multi.txt");
+		const file = path.join(tmpDir, "numbered.txt");
 		await fsp.writeFile(file, lines.join("\n"));
-		const expected = "line 2\nline 3\nline 4\n\n…\n\nline 10\nline 11\nline 12";
-
-		expect(
-			textOf(
-				await new ReadTool(createSession(tmpDir)).execute("local-multi-raw", {
-					path: `${file}:2-4,10-12:raw`,
-				}),
-			),
-		).toBe(expected);
-
+		const bridgeFile = path.join(tmpDir, "bridge.txt");
+		await fsp.writeFile(bridgeFile, "disk only\n");
+		const archive = path.join(tmpDir, "bundle.tar.gz");
+		await Bun.write(
+			archive,
+			await new Bun.Archive({ "docs/poem.txt": lines.join("\n") }, { compress: "gzip" }).bytes(),
+		);
 		const bridgeSession = createSession(tmpDir);
 		bridgeSession.getClientBridge = () => ({
 			capabilities: { readTextFile: true },
 			readTextFile: async () => lines.join("\n"),
 		});
-		expect(
-			textOf(
-				await new ReadTool(bridgeSession).execute("bridge-multi-raw", {
-					path: `${file}:2-4,10-12:raw`,
-				}),
-			),
-		).toBe(expected);
-	});
-
-	it("returns exact bounded raw lines from the ACP bridge", async () => {
-		const lines = numbered(20);
-		const file = path.join(tmpDir, "bridge.txt");
-		await fsp.writeFile(file, "disk only\n");
-		const session = createSession(tmpDir);
-		session.getClientBridge = () => ({
-			capabilities: { readTextFile: true },
-			readTextFile: async () => lines.join("\n"),
-		});
+		const multiExpected = "line 2\nline 3\nline 4\n\n…\n\nline 10\nline 11\nline 12";
 		const expected = lines.slice(2, 5).join("\n");
-		for (const suffix of [":3-5:raw", ":raw:3-5"]) {
-			const result = await new ReadTool(session).execute("bridge-raw", { path: `${file}${suffix}` });
-			expect(textOf(result)).toBe(expected);
-			expect(result.details?.displayContent).toEqual({ text: expected, startLine: 3 });
-		}
-	});
+		const routes = [
+			{
+				name: "local",
+				path: file,
+				session: createSession(tmpDir),
+				suffixes: [":3-5:raw", ":raw:3-5", ":3+3:raw"],
+				assertDisplay: true,
+			},
+			{
+				name: "acp",
+				path: bridgeFile,
+				session: bridgeSession,
+				suffixes: [":3-5:raw", ":raw:3-5"],
+				assertDisplay: true,
+			},
+			{
+				name: "archive",
+				path: `${archive}:docs/poem.txt`,
+				session: createSession(tmpDir),
+				suffixes: [":3-5:raw", ":raw:3-5"],
+				assertDisplay: false,
+			},
+		] as const;
 
-	it("returns exact bounded raw lines for archive members", async () => {
-		const archive = path.join(tmpDir, "bundle.tar.gz");
-		const lines = numbered(20);
-		await Bun.write(
-			archive,
-			await new Bun.Archive({ "docs/poem.txt": lines.join("\n") }, { compress: "gzip" }).bytes(),
-		);
-		const tool = new ReadTool(createSession(tmpDir));
-		const expected = lines.slice(2, 5).join("\n");
-		for (const suffix of [":3-5:raw", ":raw:3-5"]) {
-			const result = await tool.execute("archive-raw", { path: `${archive}:docs/poem.txt${suffix}` });
-			expect(textOf(result)).toBe(expected);
+		for (const route of routes) {
+			const tool = new ReadTool(route.session);
+			for (const suffix of route.suffixes) {
+				for (const truncation of ["head", "last", "both"] as const) {
+					const result = await tool.execute(`${route.name}-range-raw`, {
+						path: `${route.path}${suffix}`,
+						truncation,
+					});
+					expect(textOf(result)).toBe(expected);
+					if (route.assertDisplay) {
+						expect(result.details?.displayContent).toEqual({ text: expected, startLine: 3 });
+					}
+					expect(result.details?.truncation).toBeUndefined();
+				}
+			}
+			expect(textOf(await tool.execute(`${route.name}-multi-raw`, { path: `${route.path}:2-4,10-12:raw` }))).toBe(
+				multiExpected,
+			);
 		}
-		expect(textOf(await tool.execute("archive-multi-raw", { path: `${archive}:docs/poem.txt:2-4,10-12:raw` }))).toBe(
-			"line 2\nline 3\nline 4\n\n…\n\nline 10\nline 11\nline 12",
-		);
 	});
 
 	it("keeps in-memory bounded raw head metadata aligned with full source totals", async () => {
@@ -401,7 +377,7 @@ describe("read raw line ranges", () => {
 		}
 	});
 
-	it("returns exact bounded raw lines for converted documents and notebooks", async () => {
+	it("returns exact bounded raw lines and multi-range formatting for converted documents, notebooks, and internal URLs", async () => {
 		const lines = numbered(20);
 		const pdf = path.join(tmpDir, "doc.pdf");
 		await fsp.writeFile(pdf, "placeholder");
@@ -411,21 +387,59 @@ describe("read raw line ranges", () => {
 		const convertBufferSpy = vi
 			.spyOn(markit, "convertBufferWithMarkit")
 			.mockResolvedValue({ ok: true, content: lines.join("\n") });
+		const notebook = path.join(tmpDir, "note.ipynb");
+		const notebookLines = ["{", '  "cells": [],', '  "metadata": {},', '  "nbformat": 4', "}"];
+		await fsp.writeFile(notebook, notebookLines.join("\n"));
+		const router = InternalUrlRouter.instance();
+		const previousSkillHandler = router.getHandler("skill");
+		router.register({
+			scheme: "skill",
+			immutable: true,
+			resolve: async () => ({ url: "skill://raw-range", content: lines.join("\n"), contentType: "text/plain" }),
+		});
 		try {
 			const tool = new ReadTool(createSession(tmpDir));
-			for (const suffix of [":3-5:raw", ":raw:3-5"]) {
-				expect(textOf(await tool.execute("document-raw", { path: `${pdf}${suffix}` }))).toBe(
-					lines.slice(2, 5).join("\n"),
-				);
+			const multiExpected = "line 2\nline 3\nline 4\n\n…\n\nline 10\nline 11\nline 12";
+			const routes = [
+				{
+					name: "converted",
+					path: pdf,
+					suffixes: [":3-5:raw", ":raw:3-5"],
+					expected: lines.slice(2, 5).join("\n"),
+					multiPaths: [`${pdf}:1-2,5-6:raw`, `${pdf}:raw:1-2,5-6`],
+					multiExpected: "line 1\nline 2\n\n…\n\nline 5\nline 6",
+				},
+				{
+					name: "notebook",
+					path: notebook,
+					suffixes: [":2-3:raw", ":raw:2-3"],
+					expected: notebookLines.slice(1, 3).join("\n"),
+					multiPaths: [],
+					multiExpected: "",
+				},
+				{
+					name: "internal",
+					path: "skill://raw-range",
+					suffixes: [":3-5:raw", ":raw:3-5"],
+					expected: lines.slice(2, 5).join("\n"),
+					multiPaths: ["skill://raw-range:2-4,10-12:raw"],
+					multiExpected,
+				},
+			] as const;
+
+			for (const route of routes) {
+				for (const suffix of route.suffixes) {
+					expect(textOf(await tool.execute(`${route.name}-raw`, { path: `${route.path}${suffix}` }))).toBe(
+						route.expected,
+					);
+				}
+				for (const pathValue of route.multiPaths) {
+					expect(textOf(await tool.execute(`${route.name}-multi-raw`, { path: pathValue }))).toBe(
+						route.multiExpected,
+					);
+				}
 			}
-			const expectedMultiRaw = "line 1\nline 2\n\n…\n\nline 5\nline 6";
-			for (const suffix of [":1-2,5-6:raw", ":raw:1-2,5-6"]) {
-				expect(textOf(await tool.execute("document-multi-raw", { path: `${pdf}${suffix}` }))).toBe(
-					expectedMultiRaw,
-				);
-			}
-			const nonRaw = await tool.execute("document-multi", { path: `${pdf}:1-2,5-6` });
-			const nonRawText = textOf(nonRaw);
+			const nonRawText = textOf(await tool.execute("document-multi", { path: `${pdf}:1-2,5-6` }));
 			expect(nonRawText).toContain("line 1");
 			expect(nonRawText).toContain("line 2");
 			expect(nonRawText).toContain("line 5");
@@ -436,19 +450,8 @@ describe("read raw line ranges", () => {
 		} finally {
 			convertFileSpy.mockRestore();
 			convertBufferSpy.mockRestore();
-		}
-
-		const notebook = path.join(tmpDir, "note.ipynb");
-		const notebookLines = ["{", '  "cells": [],', '  "metadata": {},', '  "nbformat": 4', "}"];
-		await fsp.writeFile(notebook, notebookLines.join("\n"));
-		for (const suffix of [":2-3:raw", ":raw:2-3"]) {
-			expect(
-				textOf(
-					await new ReadTool(createSession(tmpDir)).execute("notebook-raw", {
-						path: `${notebook}${suffix}`,
-					}),
-				),
-			).toBe(notebookLines.slice(1, 3).join("\n"));
+			if (previousSkillHandler) router.register(previousSkillHandler);
+			else router.unregister("skill");
 		}
 	});
 
@@ -469,35 +472,6 @@ describe("read raw line ranges", () => {
 			expect(text).not.toContain("partial line remains byte-capped");
 		} finally {
 			convertFileSpy.mockRestore();
-		}
-	});
-
-	it("returns exact bounded raw lines for internal URLs", async () => {
-		const lines = numbered(20);
-		const router = InternalUrlRouter.instance();
-		const previousSkillHandler = router.getHandler("skill");
-		router.register({
-			scheme: "skill",
-			immutable: true,
-			resolve: async () => ({ url: "skill://raw-range", content: lines.join("\n"), contentType: "text/plain" }),
-		});
-		try {
-			const tool = new ReadTool(createSession(tmpDir));
-			const expected = lines.slice(2, 5).join("\n");
-			for (const suffix of [":3-5:raw", ":raw:3-5"]) {
-				const result = await tool.execute("internal-raw", { path: `skill://raw-range${suffix}` });
-				expect(textOf(result)).toBe(expected);
-			}
-			expect(
-				textOf(
-					await tool.execute("internal-multi-raw", {
-						path: "skill://raw-range:2-4,10-12:raw",
-					}),
-				),
-			).toBe("line 2\nline 3\nline 4\n\n…\n\nline 10\nline 11\nline 12");
-		} finally {
-			if (previousSkillHandler) router.register(previousSkillHandler);
-			else router.unregister("skill");
 		}
 	});
 
@@ -876,6 +850,49 @@ describe("read raw line ranges", () => {
 		}
 	});
 
+	it("reports failed artifact saves on web URL multi-range reads for raw and non-raw selectors", async () => {
+		const pageBody = numbered(10).join("\n");
+		const pageSpy = vi.spyOn(scrapers, "loadPage").mockImplementation(async requestedUrl => ({
+			ok: true,
+			status: 200,
+			contentType: "text/plain",
+			finalUrl: requestedUrl,
+			content: pageBody,
+		}));
+		try {
+			for (const raw of [false, true]) {
+				const session = createSession(tmpDir);
+				const allocateOutputArtifact = vi.fn(async () => {
+					throw new Error("/private/session artifact://bogus");
+				});
+				session.allocateOutputArtifact = allocateOutputArtifact;
+				const tool = wrapToolWithMetaNotice(new ReadTool(session));
+				const url = `https://8.8.8.8/read-raw-url-multi-fail-${raw ? "raw" : "plain"}`;
+				const selector = raw ? ":raw:7-8,10-11" : ":7-8,10-11";
+				const result = await tool.execute(
+					`url-multi-fail-${raw}`,
+					{ path: `${url}${selector}` },
+					undefined,
+					undefined,
+					createContext(session.settings, tmpDir),
+				);
+				const text = textOf(result);
+				expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+				expect(text).toContain("Artifact storage failed: no artifact reference is available");
+				expect(text).not.toContain("/private/session");
+				expect(text).not.toContain("artifact://");
+				for (const line of [1, 2, 4, 5]) expect(text).toContain(`line ${line}`);
+				for (const line of [3, 6, 7, 8, 9, 10]) expect(text).not.toContain(`line ${line}\n`);
+				expect(result.details?.meta?.truncation?.artifactFailureDiagnostic).toBe(
+					"no artifact reference is available",
+				);
+				expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
+			}
+		} finally {
+			pageSpy.mockRestore();
+		}
+	});
+
 	it("keeps embedded URL multi-range continuation selectors trailing after a query", async () => {
 		const source = Array.from({ length: 102 }, (_, index) => `line ${index + 1} ${"x".repeat(1000)}`).join("\n");
 		const router = InternalUrlRouter.instance();
@@ -907,78 +924,63 @@ describe("read raw line ranges", () => {
 		}
 	});
 
-	it("keeps URL multi-range continuation selectors replayable when the final URL has a query", async () => {
-		const baseUrl = "https://8.8.8.8/read-raw-range-redirect-cap";
-		const finalUrl = `${baseUrl}?page=2`;
-		const body = numbered(3004)
-			.map(line => `body ${line}`)
-			.join("\n");
-		let fetches = 0;
-		const pageSpy = vi.spyOn(scrapers, "loadPage").mockImplementation(async requestedUrl => {
-			fetches += 1;
-			return {
-				ok: true,
-				status: 200,
-				contentType: "text/plain",
-				finalUrl,
-				content: fetches === 1 ? body : `${requestedUrl}\nrendered line 1\nrendered line 2`,
-			};
-		});
-		try {
-			const tool = new ReadTool(createSession(tmpDir));
-			const result = await tool.execute("redirect-cap", {
-				path: `${baseUrl}:1-3001,3003-3004:raw`,
-				truncation: "head",
-			});
-			const text = textOf(result);
-			expect(text).toContain(`${baseUrl}:raw:3001-3001 to continue`);
-			const continuation = /re-read (\S+) to continue/.exec(text)?.[1];
-			expect(continuation).toBeDefined();
-			const follow = await tool.execute("redirect-cap-follow", {
-				path: continuation!,
-				truncation: "head",
-			});
-			expect(textOf(follow)).toContain("body line 2995");
-			expect(textOf(follow)).not.toContain("failed");
-			expect(fetches).toBe(1);
-		} finally {
-			pageSpy.mockRestore();
-		}
-	});
-
-	it("keeps URL multi-range continuation selectors replayable when the requested URL normalizes differently", async () => {
-		const baseUrl = "https://8.8.8.8";
-		const body = Array.from({ length: 400 }, (_, index) => `body ${index + 1} ${"X".repeat(600)}`).join("\n");
-		let fetches = 0;
-		const pageSpy = vi.spyOn(scrapers, "loadPage").mockImplementation(async () => {
-			fetches += 1;
-			return {
-				ok: true,
-				status: 200,
-				contentType: "text/plain",
+	it("keeps URL multi-range continuation selectors replayable across query and redirect URLs", async () => {
+		const queryBase = "https://8.8.8.8/read-raw-range-redirect-cap";
+		const cases = [
+			{
+				name: "query",
+				baseUrl: queryBase,
+				finalUrl: `${queryBase}?page=2`,
+				body: numbered(3004)
+					.map(line => `body ${line}`)
+					.join("\n"),
+				selector: ":1-3001,3003-3004:raw",
+				expectContinuation: `${queryBase}:raw:3001-3001 to continue`,
+				followContains: "body line 2995",
+			},
+			{
+				name: "normalized-redirect",
+				baseUrl: "https://8.8.8.8",
 				finalUrl: "https://8.8.8.8/redirected",
-				content: body,
-			};
-		});
-		try {
-			const tool = new ReadTool(createSession(tmpDir));
-			const result = await tool.execute("normalized-redirect-cap", {
-				path: `${baseUrl}:1-300,350-351:raw`,
-				truncation: "head",
+				body: Array.from({ length: 400 }, (_, index) => `body ${index + 1} ${"X".repeat(600)}`).join("\n"),
+				selector: ":1-300,350-351:raw",
+				expectContinuation: "https://8.8.8.8:raw:",
+				followContains: "body ",
+			},
+		] as const;
+
+		for (const testCase of cases) {
+			let fetches = 0;
+			const pageSpy = vi.spyOn(scrapers, "loadPage").mockImplementation(async () => {
+				fetches += 1;
+				return {
+					ok: true,
+					status: 200,
+					contentType: "text/plain",
+					finalUrl: testCase.finalUrl,
+					content: testCase.body,
+				};
 			});
-			const text = textOf(result);
-			expect(text).toContain(`${baseUrl}:raw:`);
-			const continuation = /re-read (\S+) to continue/.exec(text)?.[1];
-			expect(continuation).toBeDefined();
-			const follow = await tool.execute("normalized-redirect-cap-follow", {
-				path: continuation!,
-				truncation: "head",
-			});
-			expect(textOf(follow)).toContain("body ");
-			expect(textOf(follow)).not.toContain("failed");
-			expect(fetches).toBe(1);
-		} finally {
-			pageSpy.mockRestore();
+			try {
+				const tool = new ReadTool(createSession(tmpDir));
+				const result = await tool.execute(`${testCase.name}-cap`, {
+					path: `${testCase.baseUrl}${testCase.selector}`,
+					truncation: "head",
+				});
+				const text = textOf(result);
+				expect(text).toContain(testCase.expectContinuation);
+				const continuation = /re-read (\S+) to continue/.exec(text)?.[1];
+				expect(continuation).toBeDefined();
+				const follow = await tool.execute(`${testCase.name}-cap-follow`, {
+					path: continuation!,
+					truncation: "head",
+				});
+				expect(textOf(follow)).toContain(testCase.followContains);
+				expect(textOf(follow)).not.toContain("failed");
+				expect(fetches).toBe(1);
+			} finally {
+				pageSpy.mockRestore();
+			}
 		}
 	});
 
@@ -1240,29 +1242,59 @@ describe("read raw line ranges", () => {
 		}
 	});
 
-	it("column-clips non-raw multi-range partial previews without losing partial metadata", async () => {
+	it("column-clips non-raw multi-range partial previews to the retained side and truthful metadata", async () => {
 		const file = path.join(tmpDir, "column-multi.txt");
 		await fsp.writeFile(file, ["header", `A${"A".repeat(59_999)}END`, "y", "z"].join("\n"));
 		const settings = Settings.isolated({ "read.summarize.enabled": false, "tools.outputMaxColumns": 128 });
+		const cases = [
+			{
+				direction: "head" as const,
+				firstLine: `${"A".repeat(128)}…`,
+				notice: "[Showing first 128B of line 2",
+				metaDirection: "head" as const,
+				outputBytes: 129,
+			},
+			{
+				direction: "last" as const,
+				firstLine: `${"A".repeat(125)}END`,
+				notice: "[Showing last 128B of line 2",
+				metaDirection: "tail" as const,
+				outputBytes: 129,
+			},
+			{
+				direction: "both" as const,
+				firstLine: `${"A".repeat(125)}END`,
+				notice: "[Showing last 128B of line 2",
+				metaDirection: "tail" as const,
+				outputBytes: 129,
+			},
+		] as const;
 		try {
-			const result = await new ReadTool(createSession(tmpDir, settings)).execute("column-multi", {
-				path: `${file}:2-2,4-4`,
-				truncation: "head",
-			});
-			const text = textOf(result);
-			const meta = result.details?.meta?.truncation;
-			expect(text).toContain("A".repeat(64));
-			expect(text).toContain("…");
-			expect(text).toContain("z");
-			expect(text).toContain("[Showing first ");
-			expect(meta).toMatchObject({
-				direction: "head",
-				truncatedBy: "bytes",
-				noticeOwner: "body",
-				outputLines: 2,
-				partialLine: { line: 2, bytes: 51_200, sourceBytes: 60_003 },
-			});
-			expect(result.details?.meta?.limits?.columnTruncated).toMatchObject({ maxColumn: 128 });
+			for (const testCase of cases) {
+				const result = await new ReadTool(createSession(tmpDir, settings)).execute(
+					`column-multi-${testCase.direction}`,
+					{
+						path: `${file}:2-2,4-4`,
+						truncation: testCase.direction,
+					},
+				);
+				const text = textOf(result);
+				const meta = result.details?.meta?.truncation;
+				expect(text.split("\n")[0]).toBe(testCase.firstLine);
+				expect(text).toContain(testCase.notice);
+				expect(text).not.toContain("50.0KB");
+				expect(text).not.toContain("25.0KB");
+				expect(text).toContain("z");
+				expect(meta).toMatchObject({
+					direction: testCase.metaDirection,
+					truncatedBy: "bytes",
+					noticeOwner: "body",
+					outputLines: 2,
+					outputBytes: testCase.outputBytes,
+					partialLine: { line: 2, bytes: 128, sourceBytes: 60_003 },
+				});
+				expect(result.details?.meta?.limits?.columnTruncated).toMatchObject({ maxColumn: 128 });
+			}
 		} finally {
 			await settings.close();
 		}
@@ -1299,6 +1331,22 @@ describe("read raw line ranges", () => {
 			const text = textOf(result);
 			expect(text).not.toContain(canary);
 			expect(text).toContain("[REDACTED]");
+
+			const tailFile = path.join(cwd, "secret-tail.txt");
+			const longLine = `${"A".repeat(52_000)}${canary}${"B".repeat(750)}`;
+			await fsp.writeFile(tailFile, ["header", longLine, "tail", "extra"].join("\n"));
+			const tailResult = await tool.execute(
+				"secret-tail",
+				{ path: `${tailFile}:2-2,4-4`, truncation: "last" },
+				undefined,
+				undefined,
+				createContext(settings, cwd),
+			);
+			const tailText = textOf(tailResult);
+			expect(tailText).not.toContain(canary);
+			expect(tailText).not.toContain(canary.slice(4));
+			expect(tailText).toContain("[Showing last 750B of line 2");
+			expect(tailResult.details?.meta?.truncation?.partialLine).toMatchObject({ line: 2, bytes: 750 });
 		} finally {
 			await settings.close();
 			await fsp.rm(root, { recursive: true, force: true });

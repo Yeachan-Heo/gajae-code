@@ -7,6 +7,7 @@ import fc from "fast-check";
 import type { SSHHost } from "../../src/capability/ssh";
 import { Settings } from "../../src/config/settings";
 import type { ToolSession } from "../../src/sdk";
+import { ArtifactManager } from "../../src/session/artifacts";
 import {
 	createReadonlySessionManager,
 	type SessionArtifactPublication,
@@ -14,6 +15,7 @@ import {
 } from "../../src/session/session-manager";
 import {
 	awaitBoundedArtifactOperation,
+	DEFAULT_ARTIFACT_MAX_BYTES,
 	MAX_PENDING_ARTIFACT_OPERATIONS,
 	OutputSink,
 } from "../../src/session/streaming-output";
@@ -572,7 +574,7 @@ describe("ssh remote output trust boundary", () => {
 			);
 			const failure = "save capacity exhausted; no artifact reference is available";
 			const text = textOf(result);
-			expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+			expect(allocateOutputArtifact).toHaveBeenCalledTimes(0);
 			expect(write).not.toHaveBeenCalled();
 			expect(text).toBe(`${referenceFrame(remote)}\n\nSSH output artifact storage failed: ${failure}`);
 			expect(text).not.toContain("artifact://");
@@ -720,6 +722,235 @@ describe("ssh remote output trust boundary", () => {
 			expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
 			expect(await fs.readFile(artifactPath, "utf-8")).toBe(remote);
 			expect(result.details?.meta?.truncation?.artifactId).toBe("ssh-stream-path");
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("bounds a pre-command path reservation that never settles and runs the command once", async () => {
+		const remote = overlongRemote("HEADMARKER", "TAILMARKER");
+		const artifactPath = path.join(os.tmpdir(), "ssh-late-reservation.log");
+		const stalled = Promise.withResolvers<{ id?: string; path?: string }>();
+		const allocateOutputArtifact = vi.fn(() => stalled.promise);
+		const session = {
+			settings: Settings.isolated({ "tools.artifactHeadBytes": 0 }),
+			allocateOutputArtifact,
+		} as unknown as ToolSession;
+		let runs = 0;
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async () => {
+			runs += 1;
+			return sshResult(remote, 0);
+		};
+		const write = vi.spyOn(Bun, "write").mockImplementation(async () => 0);
+		const run = tool(session).execute("ssh-reserve-stall", { host: "box", command: "cat", timeout: 1 });
+		try {
+			const begin = Date.now();
+			const result = await settle(run);
+			expect(Date.now() - begin).toBeGreaterThanOrEqual(900);
+			expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+			expect(runs).toBe(1);
+			const text = textOf(result);
+			expect(text).toContain(
+				"SSH output artifact storage failed: save timed out after 1000ms; no artifact reference is available",
+			);
+			expect(text).not.toContain("artifact://");
+			expect(result.details?.meta?.truncation?.artifactFailureDiagnostic).toBe(
+				"save timed out after 1000ms; no artifact reference is available",
+			);
+			const snapshot = JSON.stringify(result);
+			stalled.resolve({ id: "late", path: artifactPath });
+			await Bun.sleep(1);
+			expect(JSON.stringify(result)).toBe(snapshot);
+			expect(write).not.toHaveBeenCalled();
+		} finally {
+			stalled.resolve({ id: "late", path: artifactPath });
+			await run.catch(() => undefined);
+			await Bun.sleep(1);
+			write.mockRestore();
+			await fs.rm(artifactPath, { force: true });
+		}
+	});
+
+	it("reports a failed pre-command path reservation without retrying or private details", async () => {
+		const remote = overlongRemote("HEADMARKER", "TAILMARKER");
+		const allocateOutputArtifact = vi.fn(async () => {
+			throw new Error("/private/session artifact://bogus");
+		});
+		const session = {
+			settings: Settings.isolated({ "tools.artifactHeadBytes": 0 }),
+			allocateOutputArtifact,
+		} as unknown as ToolSession;
+		let runs = 0;
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async () => {
+			runs += 1;
+			return sshResult(remote, 0);
+		};
+		const result = await settle(
+			tool(session).execute("ssh-reserve-fail", { host: "box", command: "cat", timeout: 1 }),
+		);
+		expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+		expect(runs).toBe(1);
+		const text = textOf(result);
+		expect(text).toContain("SSH output artifact storage failed: no artifact reference is available");
+		expect(text).not.toContain("artifact://");
+		expect(text).not.toContain("/private/session");
+		expect(JSON.stringify(result)).not.toContain("/private/session");
+		expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
+	});
+
+	it("does not retry a failed path-only SSH reservation through wrapper or pre-admission spill", async () => {
+		const cases = [
+			{
+				overrides: { "tools.artifactHeadBytes": 0, "tools.artifactSpillThreshold": 10 },
+				targetBytes: 11 * 1024,
+			},
+			{
+				overrides: {
+					"tools.artifactHeadBytes": 0,
+					"tools.artifactSpillThreshold": 10,
+					"tools.maxInlineResultBytes": 0,
+				},
+				targetBytes: 11 * 1024,
+			},
+			{
+				overrides: {
+					"tools.artifactHeadBytes": 0,
+					"tools.artifactSpillThreshold": 50,
+					"tools.maxInlineResultBytes": 0,
+				},
+				targetBytes: 40 * 1024,
+			},
+		];
+		for (const entry of cases) {
+			const remote = exactWrappedRemote(entry.targetBytes);
+			const settings = Settings.isolated(entry.overrides);
+			const manager = SessionManager.inMemory();
+			const saved: Array<{ content: string; toolType: string }> = [];
+			vi.spyOn(manager, "captureArtifactPublication").mockImplementation(() => async (content, toolType) => {
+				saved.push({ content, toolType });
+				return `wrapper-${saved.length}`;
+			});
+			const allocateOutputArtifact = vi.fn(async () => {
+				throw new Error("/private/session artifact://bogus");
+			});
+			const session = {
+				settings,
+				allocateOutputArtifact,
+			} as unknown as ToolSession;
+			let runs = 0;
+			ensureHostInfoImpl = async () => linuxHostInfo();
+			executeSSHImpl = async () => {
+				runs += 1;
+				return sshResult(remote, 0);
+			};
+			const wrapped = wrapToolWithMetaNotice(tool(session));
+			const result = await settle(
+				wrapped.execute("ssh-wrapper-spill", { host: "box", command: "cat", timeout: 1 }, undefined, undefined, {
+					settings,
+					sessionManager: createReadonlySessionManager(manager),
+				} as AgentToolContext),
+			);
+			const text = textOf(result);
+			expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+			expect(runs).toBe(1);
+			expect(saved).toHaveLength(0);
+			expect(text).toContain("SSH output artifact storage failed: no artifact reference is available");
+			expect(text).not.toContain("Showing");
+			expect(text).not.toContain("artifact://");
+			expect(text).not.toContain("/private/session");
+			expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
+			expect(result.details?.meta?.truncation?.artifactFailureDiagnostic).toBe("no artifact reference is available");
+		}
+	});
+
+	it("does not link a path reservation that finishes late after the session was switched", async () => {
+		const remote = overlongRemote("HEADMARKER", "TAILMARKER");
+		let ownerToken = Symbol("ssh-reserve-owner-a");
+		let sessionFile = "/tmp/ssh-reserve-a.session";
+		let sessionId = "ssh-reserve-a";
+		let generation = 1;
+		const stalled = Promise.withResolvers<{ id?: string; path?: string }>();
+		const allocateOutputArtifact = vi.fn(() => stalled.promise);
+		const session = {
+			settings: Settings.isolated({ "tools.artifactHeadBytes": 0 }),
+			getArtifactOwnerToken: () => ownerToken,
+			getSessionFile: () => sessionFile,
+			getSessionId: () => sessionId,
+			getSessionIdentityGeneration: () => generation,
+			allocateOutputArtifact,
+		} as unknown as ToolSession;
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async () => sshResult(remote, 0);
+		const run = tool(session).execute("ssh-reserve-late", { host: "box", command: "cat", timeout: 1 });
+		try {
+			const result = await settle(run);
+			const snapshot = JSON.stringify(result);
+			expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+			expect(textOf(result)).toContain("save timed out after 1000ms; no artifact reference is available");
+
+			ownerToken = Symbol("ssh-reserve-owner-b");
+			sessionFile = "/tmp/ssh-reserve-b.session";
+			sessionId = "ssh-reserve-b";
+			generation += 1;
+			stalled.resolve({ id: "late", path: "/tmp/ssh-reserve-late.log" });
+			await Bun.sleep(1);
+			expect(JSON.stringify(result)).toBe(snapshot);
+			expect(JSON.stringify(result)).not.toContain("artifact://");
+		} finally {
+			stalled.resolve({ id: "late", path: "/tmp/ssh-reserve-late.log" });
+			await run.catch(() => undefined);
+			await Bun.sleep(1);
+		}
+	});
+
+	it("saves a path-only SSH artifact that remains readable by artifact ID", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-ssh-lookup-"));
+		const manager = new ArtifactManager(path.join(root, "artifacts"));
+		const remote = overlongRemote("HEADMARKER", "TAILMARKER");
+		const session = {
+			settings: Settings.isolated({ "tools.artifactHeadBytes": 0 }),
+			allocateOutputArtifact: (toolType: string) => manager.allocatePath(toolType),
+		} as unknown as ToolSession;
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async () => sshResult(remote, 0);
+		try {
+			const result = await settle(tool(session).execute("ssh-lookup", { host: "box", command: "cat", timeout: 1 }));
+			const artifactId = result.details?.meta?.truncation?.artifactId;
+			expect(artifactId).toBeDefined();
+			expect(await manager.readRange(artifactId!)).toBe(remote);
+			expect(await manager.getPath(artifactId!)).toBe(path.join(manager.dir, `${artifactId}.ssh.log`));
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("writes the truncation marker when a path-only SSH artifact exceeds the size cap", async () => {
+		const huge = "a".repeat(DEFAULT_ARTIFACT_MAX_BYTES + 16);
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-ssh-path-marker-"));
+		const artifactPath = path.join(dir, "ssh-stream-big.log");
+		const allocateOutputArtifact = vi.fn(async () => ({ id: "ssh-stream-big", path: artifactPath }));
+		const session = {
+			settings: Settings.isolated({ "tools.artifactHeadBytes": 0 }),
+			allocateOutputArtifact,
+		} as unknown as ToolSession;
+		ensureHostInfoImpl = async () => linuxHostInfo();
+		executeSSHImpl = async (_host, _command, options) => {
+			const sink = new OutputSink({ artifactPublisher: options?.artifactPublisher, spillThreshold: 128 });
+			sink.push(huge);
+			return { exitCode: 0, cancelled: false, ...(await sink.dump()) };
+		};
+		try {
+			const result = await settle(
+				tool(session).execute("ssh-path-marker", { host: "box", command: "cat", timeout: 1 }),
+			);
+			expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+			expect(result.details?.meta?.truncation?.artifactId).toBe("ssh-stream-big");
+			const artifactText = await fs.readFile(artifactPath, "utf-8");
+			expect(artifactText).toBe(
+				`${"a".repeat(DEFAULT_ARTIFACT_MAX_BYTES)}\n[artifact truncated after ${DEFAULT_ARTIFACT_MAX_BYTES} bytes; omitted at least 16 bytes]\n`,
+			);
 		} finally {
 			await fs.rm(dir, { recursive: true, force: true });
 		}
@@ -1443,7 +1674,7 @@ describe("ssh remote output trust boundary", () => {
 					expect(message).not.toContain("/private/session");
 					if (scenario === "timed-out") expect(allocations).toBe(2);
 					if (scenario === "busy") {
-						expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+						expect(allocateOutputArtifact).toHaveBeenCalledTimes(0);
 						expect(write).not.toHaveBeenCalled();
 					}
 					if (scenario === "rejected") expect(write).toHaveBeenCalledTimes(1);

@@ -13,7 +13,13 @@ import { type Theme, theme } from "../modes/theme/theme";
 import type { ToolSession } from "../sdk";
 import type { AgentStorage } from "../session/agent-storage";
 import { escapeUntrustedContent, wrapUntrustedContent } from "../session/messages";
-import { DEFAULT_MAX_BYTES, type TruncationDirection, truncateContent } from "../session/streaming-output";
+import {
+	artifactSaveFailureText,
+	awaitBoundedArtifactOperation,
+	DEFAULT_MAX_BYTES,
+	type TruncationDirection,
+	truncateContent,
+} from "../session/streaming-output";
 import { CachedOutputBlock } from "../tui/output-block";
 import { renderStatusLine } from "../tui/status-line";
 import { rasterizeSvgInputBytes } from "../utils/image-loading";
@@ -32,7 +38,7 @@ import {
 import { convertWithMarkit, fetchBinary } from "../web/scrapers/utils";
 import { captureToolArtifactOwner } from "./artifact-owner";
 import { applyListLimit } from "./list-limit";
-import { formatStyledArtifactReference, type OutputMeta } from "./output-meta";
+import { formatStyledArtifactReference, hasTruncatedOutput, type OutputMeta } from "./output-meta";
 import { formatExpandHint, getDomain, replaceTabs } from "./render-utils";
 import { ToolAbortError, ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
@@ -1474,6 +1480,7 @@ export interface ReadUrlToolDetails {
 
 interface ReadUrlCacheEntry {
 	artifactId?: string;
+	artifactFailureDiagnostic?: string;
 	details: ReadUrlToolDetails;
 	image?: FetchImagePayload;
 	/** Complete URL output, including its preamble and body. */
@@ -1669,14 +1676,24 @@ async function persistReadUrlArtifact(
 	session: ToolSession,
 	output: string,
 	assertOwner: () => void,
-): Promise<string | undefined> {
-	assertOwner();
-	const { path: artifactPath, id } = (await session.allocateOutputArtifact?.("read")) ?? {};
-	assertOwner();
-	if (!artifactPath) return undefined;
-	await publishExplicitArtifactText(artifactPath, wrapUntrustedContent(output), assertOwner);
-	assertOwner();
-	return id;
+): Promise<{ artifactId?: string; failure?: string }> {
+	try {
+		const outcome = await awaitBoundedArtifactOperation(async () => {
+			assertOwner();
+			const { path: artifactPath, id } = (await session.allocateOutputArtifact?.("read")) ?? {};
+			assertOwner();
+			if (!artifactPath) return undefined;
+			await publishExplicitArtifactText(artifactPath, wrapUntrustedContent(output), assertOwner);
+			assertOwner();
+			return id;
+		}, "publication");
+		const failure = artifactSaveFailureText(outcome);
+		if (failure) return { failure };
+		if (outcome.status !== "settled" || !outcome.value) return {};
+		return { artifactId: outcome.value };
+	} catch {
+		return { failure: "no artifact reference is available" };
+	}
 }
 
 async function ensureReadUrlCacheArtifact(
@@ -1684,14 +1701,19 @@ async function ensureReadUrlCacheArtifact(
 	entry: ReadUrlCacheEntry,
 	assertOwner: () => void,
 ): Promise<ReadUrlCacheEntry> {
-	if (entry.artifactId) return entry;
-	const artifactId = await persistReadUrlArtifact(session, entry.output, assertOwner);
-	return artifactId ? { ...entry, artifactId } : entry;
+	if (entry.artifactId || entry.artifactFailureDiagnostic) return entry;
+	const persisted = await persistReadUrlArtifact(session, entry.output, assertOwner);
+	if (persisted.artifactId) return { ...entry, artifactId: persisted.artifactId };
+	if (persisted.failure) return { ...entry, artifactFailureDiagnostic: persisted.failure };
+	return entry;
 }
 
 function cacheReadUrlEntry(session: ToolSession, requestedUrl: string, raw: boolean, entry: ReadUrlCacheEntry): void {
+	// The failure applies only to the attempt that produced this result; a later tool call may retry the save,
+	// while the current call never retries or links a late artifact.
+	const { artifactFailureDiagnostic: _artifactFailureDiagnostic, ...cacheable } = entry;
 	const cached = {
-		entry,
+		entry: cacheable,
 		artifactOwnerToken: session.getArtifactOwnerToken?.(),
 		sessionId: session.getSessionId?.(),
 		identityGeneration: session.getSessionIdentityGeneration?.(),
@@ -1723,12 +1745,13 @@ async function buildReadUrlCacheEntry(
 	const result = await renderUrl(url, effectiveTimeout, raw, session.settings, signal, storage);
 	options.assertOwner();
 	const built = buildUrlReadOutput(result, result.content);
-	const artifactId = options.ensureArtifact
+	const persisted = options.ensureArtifact
 		? await persistReadUrlArtifact(session, built.output, options.assertOwner)
 		: undefined;
 
 	return {
-		artifactId,
+		artifactId: persisted?.artifactId,
+		...(persisted?.failure ? { artifactFailureDiagnostic: persisted.failure } : {}),
 		details: {
 			kind: "url",
 			url: result.url,
@@ -1875,7 +1898,7 @@ export async function executeReadUrl(
 		direction: effectiveDirection,
 	});
 	const needsArtifact = truncation.truncated;
-	if (needsArtifact && !cacheEntry.artifactId) {
+	if (needsArtifact && !cacheEntry.artifactId && !cacheEntry.artifactFailureDiagnostic) {
 		cacheEntry = await ensureReadUrlCacheArtifact(session, cacheEntry, assertOwner);
 		assertOwner();
 		cacheReadUrlEntry(session, params.path, params.raw ?? false, cacheEntry);
@@ -1903,6 +1926,9 @@ export async function executeReadUrl(
 		resultBuilder.truncation(truncation, {
 			direction: effectiveDirection === "both" ? "middle" : effectiveDirection === "last" ? "tail" : "head",
 			artifactId: cacheEntry.artifactId,
+			...(cacheEntry.artifactFailureDiagnostic && !cacheEntry.artifactId
+				? { artifactFailureDiagnostic: cacheEntry.artifactFailureDiagnostic }
+				: {}),
 			...(effectiveDirection !== "head" ? { maxBytes: DEFAULT_MAX_BYTES } : {}),
 		});
 	} else if (cacheEntry.details.truncated) {
@@ -1975,7 +2001,7 @@ export function renderReadUrlResult(
 	const hasRedirect = details.url !== details.finalUrl;
 	const hasNotes = details.notes.length > 0;
 	const truncation = details.meta?.truncation;
-	const truncated = Boolean(details.truncated || truncation);
+	const truncated = Boolean(details.truncated || hasTruncatedOutput(truncation));
 
 	const header = renderStatusLine(
 		{

@@ -35,6 +35,7 @@ import {
 	truncateHeadBytes,
 	truncateMiddleWindows,
 	truncateTailBytes,
+	truncateTextTailWithSecretAwareness,
 	truncateTextWithSecretAwareness,
 } from "../session/streaming-output";
 import { TranscriptionError, transcribe } from "../stt/transcriber";
@@ -265,6 +266,27 @@ function rebaseWindow(window: ReadWindow, offset: number): ReadWindow {
 		if (descriptor) Object.defineProperty(rebased, key, descriptor);
 	}
 	return rebased;
+}
+
+function clipPartialLineForColumns(
+	content: string,
+	maxColumns: number,
+	retain: "first" | "last",
+): { text: string; bytes: number; clipped: boolean } {
+	if (maxColumns <= 0 || content.length <= maxColumns) {
+		return { text: content, bytes: Buffer.byteLength(content, "utf-8"), clipped: false };
+	}
+	if (retain === "last") {
+		const truncated = truncateTextTailWithSecretAwareness(content, maxColumns);
+		return {
+			text: truncated.text,
+			bytes: Buffer.byteLength(truncated.text, "utf-8"),
+			clipped: truncated.wasTruncated,
+		};
+	}
+	const truncated = truncateTextWithSecretAwareness(content, maxColumns);
+	const shown = truncated.wasTruncated ? truncated.text.slice(0, -1) : truncated.text;
+	return { text: truncated.text, bytes: Buffer.byteLength(shown, "utf-8"), clipped: truncated.wasTruncated };
 }
 
 function renderReadWindow(window: ReadWindow, shouldAddLineNumbers: boolean, maxColumns = 0): string {
@@ -2348,6 +2370,50 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		return resultBuilder.done();
 	}
 
+	#withUrlArtifactFailure(
+		result: AgentToolResult<ReadToolDetails>,
+		failure: string,
+	): AgentToolResult<ReadToolDetails> {
+		const notice = `Artifact storage failed: ${failure}`;
+		const content = result.content.map((block, index) =>
+			index === result.content.length - 1 && block.type === "text"
+				? { ...block, text: `${block.text}\n\n${notice}` }
+				: block,
+		);
+		const details: ReadToolDetails = { ...(result.details ?? {}) };
+		const finalText = content
+			.filter((block): block is Extract<typeof block, { type: "text" }> => block.type === "text")
+			.map(block => block.text)
+			.join("\n");
+		const meta: OutputMeta = { ...(details.meta ?? {}) };
+		const existing = meta.truncation;
+		if (existing) {
+			meta.truncation = {
+				...existing,
+				artifactFailureDiagnostic: failure,
+				artifactFailureNoticeOwner: "body",
+				artifactFailureNoticeText: notice,
+			};
+		} else {
+			const totalBytes = Buffer.byteLength(finalText, "utf-8");
+			const totalLines = finalText.split("\n").length;
+			meta.truncation = {
+				direction: "tail",
+				truncatedBy: "lines",
+				totalLines,
+				totalBytes,
+				outputLines: totalLines,
+				outputBytes: totalBytes,
+				artifactFailureDiagnostic: failure,
+				artifactFailureNoticeOwner: "body",
+				artifactFailureNoticeText: notice,
+				noticeOwner: "body",
+			};
+		}
+		details.meta = meta;
+		return { ...result, content, details };
+	}
+
 	/**
 	 * Render a multi-range read against in-memory text. Each range emits a
 	 * formatted block with its own anchors / line numbers, blocks are joined
@@ -2390,33 +2456,41 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 		const renderBlockWindow = (
 			window: ReadWindow,
-		): { text: string; partialTail?: Extract<ReadSegment, { kind: "partial-line" }> } => {
-			const renderSegment = (segment: ReadSegment): string => {
+		): { text: string; partialDisplay?: { bytes: number; clipped: boolean } } => {
+			let partialDisplay: { bytes: number; clipped: boolean } | undefined;
+			const renderSegment = (segment: ReadSegment, isTail: boolean): string => {
 				// A partial line is a byte suffix, not a complete source line. Never
 				// give it line numbers that could make the preview look fully readable.
 				const numbers = shouldAddLineNumbers && segment.kind === "lines";
 				let renderContent = segment.content;
 				if (!options.raw && maxColumns > 0) {
-					const result = truncateTextWithSecretAwareness(segment.content, maxColumns);
-					if (result.wasTruncated) columnTruncated = maxColumns;
-					renderContent = result.text;
+					if (segment.kind === "partial-line") {
+						const clipped = clipPartialLineForColumns(segment.content, maxColumns, isTail ? "last" : "first");
+						if (clipped.clipped) columnTruncated = maxColumns;
+						renderContent = clipped.text;
+						if (isTail || !partialDisplay) partialDisplay = { bytes: clipped.bytes, clipped: clipped.clipped };
+					} else {
+						const result = truncateTextWithSecretAwareness(segment.content, maxColumns);
+						if (result.wasTruncated) columnTruncated = maxColumns;
+						renderContent = result.text;
+					}
 				}
 				return formatTextWithMode(renderContent, segment.origin.startLine, numbers);
 			};
 			let text = "";
-			if (window.kind === "full") text = window.head ? renderSegment(window.head) : "";
-			else if (window.kind === "head-only") text = window.head ? renderSegment(window.head) : "";
-			else if (window.kind === "tail-only") text = window.tail ? renderSegment(window.tail) : "";
+			if (window.kind === "full") text = window.head ? renderSegment(window.head, false) : "";
+			else if (window.kind === "head-only") text = window.head ? renderSegment(window.head, false) : "";
+			else if (window.kind === "tail-only") text = window.tail ? renderSegment(window.tail, true) : "";
 			else {
 				const marker = formatMiddleElisionMarker(window.elidedLines, window.elidedBytes);
 				if (window.head && window.tail) {
 					text =
 						window.elidedLines <= 0
-							? `${renderSegment(window.head)}\n${renderSegment(window.tail)}`
-							: `${renderSegment(window.head)}\n${marker}\n${renderSegment(window.tail)}`;
+							? `${renderSegment(window.head, false)}\n${renderSegment(window.tail, true)}`
+							: `${renderSegment(window.head, false)}\n${marker}\n${renderSegment(window.tail, true)}`;
 				}
 			}
-			return { text, partialTail: partialTailOf(window) };
+			return { text, partialDisplay };
 		};
 
 		const parts: string[] = [];
@@ -2447,9 +2521,16 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			outputLines += windowOutputLines(window);
 			outputBytes += windowOutputBytes(window);
 			hasPartialSegment ||= windowHasPartialSegment(window);
-			const capped = describeCappedMultiRangeWindow(window, range.startLine, effectiveEnd, blockMaxBytes);
-			if (capped) cappedBlocks.push(capped);
 			const rendered = renderBlockWindow(window);
+			const capped = describeCappedMultiRangeWindow(window, range.startLine, effectiveEnd, blockMaxBytes);
+			if (capped?.partialLine && rendered.partialDisplay?.clipped) {
+				const shownBytes = rendered.partialDisplay.bytes;
+				if (shownBytes < capped.partialLine.bytes) {
+					outputBytes -= capped.partialLine.bytes - shownBytes;
+				}
+				capped.partialLine = { ...capped.partialLine, bytes: shownBytes };
+			}
+			if (capped) cappedBlocks.push(capped);
 			let blockOutput = rendered.text;
 			if (capped) {
 				const disclosure = formatMultiRangeBlockDisclosure(
@@ -2622,17 +2703,19 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			if (usePartialHead) {
 				hasPartialSegment = true;
 				let previewText = firstLinePreview.text;
+				let previewBytes = firstLinePreview.bytes;
 				if (!rawSelector && maxColumns > 0) {
-					const clipped = truncateTextWithSecretAwareness(previewText, maxColumns);
-					if (clipped.wasTruncated) {
+					const clipped = clipPartialLineForColumns(previewText, maxColumns, "first");
+					if (clipped.clipped) {
 						previewText = clipped.text;
+						previewBytes = clipped.bytes;
 						columnTruncated = maxColumns;
 					}
 				}
 				const sourceLineBytes = streamResult.firstLineByteLength ?? firstLinePreview.bytes;
 				const relativeWindow = makePartialHeadWindow(
 					previewText,
-					firstLinePreview.bytes,
+					previewBytes,
 					sourceLineBytes,
 					blockTotalLines,
 					streamResult.selectedBytesTotal,
@@ -3526,7 +3609,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					cached.wrappedPreambleChars,
 				);
 
-				return this.#buildInMemoryMultiRangeResult(selectorInput.text, parsedUrlTarget.ranges, {
+				const result = this.#buildInMemoryMultiRangeResult(selectorInput.text, parsedUrlTarget.ranges, {
 					details: { ...cached.details },
 					sourceUrl: cached.details.finalUrl,
 					disclosurePath: parsedUrlTarget.raw ? `${parsedUrlTarget.path}:raw` : parsedUrlTarget.path,
@@ -3536,6 +3619,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					wrapUntrusted: true,
 					truncationDirection: direction,
 				});
+				return cached.artifactFailureDiagnostic
+					? this.#withUrlArtifactFailure(result, cached.artifactFailureDiagnostic)
+					: result;
 			}
 			if (parsedUrlTarget.offset !== undefined || parsedUrlTarget.limit !== undefined) {
 				const cached = await loadReadUrlCacheEntry(
@@ -3560,17 +3646,25 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					cached.wrappedPreambleChars,
 				);
 
-				return this.#buildInMemoryTextResult(selectorInput.text, parsedUrlTarget.offset, parsedUrlTarget.limit, {
-					details: { ...cached.details },
-					sourceUrl: cached.details.finalUrl,
-					entityLabel: "URL output",
-					immutable: true,
-					raw: parsedUrlTarget.raw,
-					wrapUntrusted: true,
-					truncationDirection: direction,
-					protectedPrefixChars: selectorInput.preambleChars,
-					truncationMetadataBodyRelative: true,
-				});
+				const result = this.#buildInMemoryTextResult(
+					selectorInput.text,
+					parsedUrlTarget.offset,
+					parsedUrlTarget.limit,
+					{
+						details: { ...cached.details },
+						sourceUrl: cached.details.finalUrl,
+						entityLabel: "URL output",
+						immutable: true,
+						raw: parsedUrlTarget.raw,
+						wrapUntrusted: true,
+						truncationDirection: direction,
+						protectedPrefixChars: selectorInput.preambleChars,
+						truncationMetadataBodyRelative: true,
+					},
+				);
+				return cached.artifactFailureDiagnostic
+					? this.#withUrlArtifactFailure(result, cached.artifactFailureDiagnostic)
+					: result;
 			}
 			return executeReadUrl(
 				this.session,

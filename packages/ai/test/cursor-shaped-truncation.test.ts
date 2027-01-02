@@ -45,6 +45,28 @@ describe("Cursor shaped truncation mapping", () => {
 		});
 	});
 
+	test("does not map body-owned save-failure metadata into PiTruncation", () => {
+		const failureOnlyTruncation = {
+			direction: "tail",
+			truncatedBy: "lines",
+			totalLines: 2,
+			totalBytes: 28,
+			outputLines: 2,
+			outputBytes: 28,
+			artifactFailureDiagnostic: "no artifact reference is available",
+			artifactFailureNoticeOwner: "body",
+			artifactFailureNoticeText: "Artifact storage failed: no artifact reference is available",
+			noticeOwner: "body",
+		};
+		const result = buildPiBashResult({
+			...shapedToolResult("bash"),
+			details: { meta: { truncation: failureOnlyTruncation } },
+		});
+		expect(result.result.case).toBe("success");
+		if (result.result.case !== "success") throw new Error("expected success");
+		expect(result.result.value.truncation).toBeUndefined();
+	});
+
 	test("maps shaped grep meta.truncation into PiTruncation", () => {
 		const result = buildPiGrepResult(shapedToolResult("search"));
 		expect(result.result.case).toBe("success");
