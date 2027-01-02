@@ -23,7 +23,7 @@ import type { ToolSession } from ".";
 import { captureArtifactUrlOwner } from "./artifact-owner";
 import { confinedGlob } from "./confine-walk";
 import { applyListLimit } from "./list-limit";
-import { formatFullOutputReference, type OutputMeta } from "./output-meta";
+import { formatFullOutputReference, hasTruncatedOutput, type OutputMeta } from "./output-meta";
 import {
 	assertLocalOnlyReadPaths,
 	assertLocalOnlyReadPathsResolved,
@@ -585,7 +585,8 @@ export const findToolRenderer = {
 		}
 
 		const fileCount = details?.fileCount ?? 0;
-		const truncation = details?.truncation ?? details?.meta?.truncation;
+		const metaTruncation = details?.meta?.truncation;
+		const truncation = details?.truncation ?? (hasTruncatedOutput(metaTruncation) ? metaTruncation : undefined);
 		const limits = details?.meta?.limits;
 		const truncated = Boolean(details?.truncated || truncation || details?.resultLimitReached || limits?.resultLimit);
 		const files = details?.files ?? [];

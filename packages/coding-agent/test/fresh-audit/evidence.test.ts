@@ -812,6 +812,36 @@ describe("fresh-audit evidence bundle", () => {
 		expect(masked.attachments).toEqual([{ type: "image", data: PNG_A, mimeType: "image/[masked]" }]);
 	});
 
+	it("keeps paths from complete tool output whose metadata only records a save failure", () => {
+		const paths = extractArtifactPaths([
+			entry({
+				role: "toolResult",
+				toolCallId: "save-fail",
+				toolName: "read",
+				content: [{ type: "text", text: "rendered out/chart.png" }],
+				isError: false,
+				timestamp: 3,
+				details: {
+					meta: {
+						truncation: {
+							direction: "tail",
+							truncatedBy: "lines",
+							totalLines: 1,
+							totalBytes: 23,
+							outputLines: 1,
+							outputBytes: 23,
+							artifactFailureDiagnostic: "no artifact reference is available",
+							artifactFailureNoticeOwner: "body",
+							artifactFailureNoticeText: "Artifact storage failed: no artifact reference is available",
+							noticeOwner: "body",
+						},
+					},
+				},
+			} as AgentMessage),
+		]);
+		expect(paths).toEqual([{ path: "out/chart.png", source: "tool_result", tool: "read" }]);
+	});
+
 	it("scans huge tool output linearly and ignores oversized tokens", () => {
 		const blob = "a".repeat(200_000);
 		const started = performance.now();
