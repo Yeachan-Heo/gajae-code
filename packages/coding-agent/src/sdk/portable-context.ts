@@ -1,4 +1,5 @@
 import { canContinuePersistedHistory } from "@gajae-code/agent-core";
+import { stripLegacyThinkingParts } from "@gajae-code/agent-core/compaction/utils";
 import { redactCrashSecrets } from "@gajae-code/utils";
 import { sessionClaimSetOf } from "../session/internal/session-claim-set";
 import { SessionManager } from "../session/session-manager";
@@ -24,8 +25,9 @@ function digest(json: string): string {
 	return new Bun.CryptoHasher("sha256").update(json).digest("hex");
 }
 
-function sanitize(text: string): string {
-	return redactImportedText(redactCrashSecrets(text)).value;
+function sanitize(kind: Kind, text: string): string {
+	const cleaned = redactImportedText(redactCrashSecrets(text)).value;
+	return kind === "summary" ? stripLegacyThinkingParts(cleaned) : cleaned;
 }
 
 function bounded(json: string): void {
@@ -48,7 +50,9 @@ export function capturePortableContext(
 	let omitted = 0;
 	let bytes = 0;
 	function add(kind: Kind, value: string) {
-		const text = sanitize(options.redact(value));
+		// Strip before the host callback too: the callback may rewrite the legacy label.
+		const visible = kind === "summary" ? stripLegacyThinkingParts(value) : value;
+		const text = sanitize(kind, options.redact(visible));
 		if (!text.trim()) {
 			omitted++;
 			return;
@@ -143,7 +147,7 @@ function decode(json: string, reviewedDigest: string) {
 	)
 		throw new Error("Invalid handoff context");
 	const history: Item[] = items.map(({ kind, text }) => {
-		if (!kinds.includes(kind) || typeof text !== "string" || !text.trim() || sanitize(text) !== text)
+		if (!kinds.includes(kind) || typeof text !== "string" || !text.trim() || sanitize(kind, text) !== text)
 			throw new Error("Invalid handoff item");
 		return { kind, text };
 	});

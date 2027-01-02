@@ -86,6 +86,80 @@ test("only current branch history travels; import cannot dispatch tools or resto
 	}
 });
 
+test("strips legacy thinking labels from active branch and compaction summaries but keeps their public prefix", async () => {
+	const source = SessionManager.inMemory();
+	try {
+		const branchId = source.branchWithSummary(
+			null,
+			"branch checkpoint secret-fixture\n[Assistant thinking]: private branch reasoning\nprivate branch tail",
+		);
+		source.appendCompaction(
+			"compaction checkpoint secret-fixture\n[Assistant thinking]: private compaction reasoning\nprivate compaction tail",
+			undefined,
+			branchId,
+			100,
+		);
+		const { json } = capturePortableContext(source, { redact });
+		expect(JSON.parse(json).items).toEqual([
+			{ kind: "summary", text: "branch checkpoint [masked]" },
+			{ kind: "summary", text: "compaction checkpoint [masked]" },
+		]);
+		expect(json).not.toContain("[Assistant thinking]");
+		expect(json).not.toContain("private");
+	} finally {
+		await source.close();
+	}
+});
+
+test("does not strip user text that starts a line with the legacy thinking label", async () => {
+	const source = SessionManager.inMemory();
+	try {
+		source.appendMessage({
+			role: "user",
+			content: "normal user prefix\n[Assistant thinking]: literal user text\nliteral user tail",
+			timestamp: 1,
+		});
+		const { json } = capturePortableContext(source, { redact });
+		expect(JSON.parse(json).items).toEqual([
+			{
+				kind: "user",
+				text: "normal user prefix\n[Assistant thinking]: literal user text\nliteral user tail",
+			},
+		]);
+	} finally {
+		await source.close();
+	}
+});
+
+test("rejects a re-digested packet whose summary has a legacy thinking label before publication", async () => {
+	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-portable-"));
+	const source = SessionManager.inMemory(cwd);
+	try {
+		source.appendMessage({ role: "user", content: "hello", timestamp: 1 });
+		const packet = capturePortableContext(source, { redact });
+		const forged = JSON.parse(packet.json) as { items: Array<{ kind: string; text: string }> };
+		forged.items.push({ kind: "summary", text: "public prefix\n[Assistant thinking]: hidden reasoning" });
+		const forgedJson = JSON.stringify(forged);
+		const forgedDigest = new Bun.CryptoHasher("sha256").update(forgedJson).digest("hex");
+		let attempted = 0;
+		await expect(
+			importPortableContext(forgedJson, {
+				cwd,
+				managed: true,
+				agentDir: path.join(cwd, "agent"),
+				reviewedDigest: forgedDigest,
+				beforePublish: async () => {
+					attempted++;
+				},
+			}),
+		).rejects.toThrow("Invalid handoff item");
+		expect(attempted).toBe(0);
+	} finally {
+		await source.close();
+		await safeRm(cwd, { recursive: true, force: true });
+	}
+});
+
 test("rejects tampering, executable roles, and refused journal writes before publication", async () => {
 	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-portable-"));
 	const source = SessionManager.inMemory(cwd);
