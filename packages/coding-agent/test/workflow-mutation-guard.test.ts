@@ -2489,6 +2489,43 @@ describe("workflow mutation guard", () => {
 		});
 	});
 
+	it("follows a literal cd through an && chain and scans literal preload files", async () => {
+		const execCwd = await makeTempRoot();
+		await writeActiveSkill(execCwd, "ultragoal", "executing");
+		await fs.mkdir(path.join(execCwd, ".gjc", "state"), { recursive: true });
+		await Bun.write(path.join(execCwd, "evil.py"), "open('.gjc/state/x', 'w').write('x')\n");
+		await Bun.write(path.join(execCwd, "evil.ts"), "require('node:fs').writeFileSync('.gjc/state/x', 'x');\n");
+		await Bun.write(path.join(execCwd, "ok.ts"), "console.log('ok');\n");
+		await Bun.write(path.join(execCwd, "wr", "a.txt"), "a");
+		const decide = (args: Record<string, unknown>) =>
+			getWorkflowMutationDecision({ cwd: execCwd, sessionId: "session-a", tool: tool("bash"), args });
+		for (const args of [
+			{ command: "cd .. && cd .gjc && rm -rf state", cwd: "wr" },
+			{ command: "cd .. && python3 evil.py", cwd: "wr" },
+			{ command: "cd wr && cd .. && python3 evil.py" },
+			{ command: "[ -d x ] || cd ..; rm -rf .gjc", cwd: "wr" },
+			{ command: "bun test --preload ./evil.ts ok.ts" },
+			{ command: "bun --preload=./evil.ts ok.ts" },
+			{ command: "bun --preload ./ok.ts evil.ts" },
+			{ command: "node -r some-package/register evil.ts" },
+		]) {
+			const decision = await decide(args);
+			expect({ args, blocked: decision.blocked, reason: decision.reason }).toEqual({
+				args,
+				blocked: true,
+				reason: "gjc-target",
+			});
+		}
+		for (const args of [
+			{ command: "true && cd wr; rm -f a.txt" },
+			{ command: "bun --preload ./ok.ts ok.ts" },
+			{ command: "cd .. && cat .gjc/state/x", cwd: "wr" },
+		]) {
+			const decision = await decide(args);
+			expect({ args, blocked: decision.blocked }).toEqual({ args, blocked: false });
+		}
+	});
+
 	it("uses literal tool env as initial shell variables with statement-order overrides", async () => {
 		const execCwd = await makeTempRoot();
 		await writeActiveSkill(execCwd, "ultragoal", "active");

@@ -3565,8 +3565,9 @@ function collectInterpreterOneLinerWrites(
 				}
 				continue;
 			}
-			// Node/Bun preload flags load a module the scanner never sees, so fail closed
-			// for every detached, attached, and equals-form spelling.
+			// Node/Bun preload flags may name an installed package the scanner never sees, so
+			// every detached, attached, and equals-form spelling leaves the command undetermined.
+			// A literal file is still scanned, and so is the program that follows.
 			if (/^(?:node|bun)$/.test(binary) && !scriptSeen) {
 				// `--` ends Node/Bun option parsing and the remaining words are the program's
 				// own argv, unless an option this scanner cannot model came first.
@@ -3577,7 +3578,11 @@ function collectInterpreterOneLinerWrites(
 				if (NODE_PRELOAD_FLAG_RE.test(flagWord)) {
 					targets.explicitMutation = true;
 					targets.unknown = true;
-					return;
+					const attached = /^(?:--[\w-]+=|-r=?)(.+)$/s.exec(flagWord)?.[1];
+					const preload = attached ?? words[++index];
+					if (preload && /^\.{0,2}\//.test(cleanShellWord(preload)))
+						addFileBackedInterpreter(targets, preload, "js", matchCwd, earlierForMatch());
+					continue;
 				}
 			}
 			if (!scriptSeen && (valueOptions.has(flagWord) || valueOptions.has(part))) {
@@ -11605,6 +11610,9 @@ function shellCwdResolver(command: string, baseCwd: string | null | undefined): 
 	let index = 0;
 	let conditionalDepth = 0;
 	let nextSegmentConditional = false;
+	// The right side of `&&` runs only when everything before it succeeded, so a literal
+	// `cd` there is exact for the rest of the chain and unknown once the chain ends.
+	let nextSegmentChained = false;
 	let guardedRightSegment = false;
 	let segmentChangedCwd = false;
 	const shellControlWord = (segment: string): string => {
@@ -11626,21 +11634,19 @@ function shellCwdResolver(command: string, baseCwd: string | null | undefined): 
 		const isConditional =
 			conditionalDepth > 0 ||
 			nextSegmentConditional ||
-			guardedRightSegment ||
 			opensConditional ||
 			["then", "elif", "else", "do", "fi", "done", "esac"].includes(control);
+		const endsChain = nextSegmentChained && separatorIsSequential;
 		nextSegmentConditional = false;
+		nextSegmentChained = false;
 		segmentChangedCwd = false;
 		if (propagate) {
 			const update = applyLiteralCdCwd(segment, current);
 			if (update.changed) {
 				segmentChangedCwd = true;
-				current = isConditional ? null : update.cwd;
+				current = isConditional || endsChain ? null : update.cwd;
 				if (separatorPosition !== undefined) events.push({ position: separatorPosition, cwd: current });
 			}
-		} else if (isConditional && guardedRightSegment && separatorIsSequential) {
-			current = null;
-			if (separatorPosition !== undefined) events.push({ position: separatorPosition, cwd: null });
 		}
 		if (guardedRightSegment && separatorIsSequential) {
 			if (current !== null) {
@@ -11686,7 +11692,7 @@ function shellCwdResolver(command: string, baseCwd: string | null | undefined): 
 			if (next === "&") {
 				finishSegment(index, index, true);
 				if (segmentChangedCwd) guardedRightSegment = true;
-				nextSegmentConditional = true;
+				nextSegmentChained = true;
 				segmentStart = index + 2;
 				index += 2;
 				continue;
@@ -13865,7 +13871,12 @@ function resolveBashEffectiveCwd(cwd: string, args: unknown): string | null {
  * checks, allowlists, and workflow state stay rooted at the session cwd. Re-express
  * relative shell targets against the session cwd before policy sees them.
  */
-function rebaseShellTargetPaths(targets: ExtractedTargets, shellCwd: string | null, sessionCwd: string): void {
+function rebaseShellTargetPaths(
+	targets: ExtractedTargets,
+	shellCwd: string | null,
+	sessionCwd: string,
+	changesCwd: boolean,
+): void {
 	if (shellCwd === sessionCwd) return;
 	const expandCwdTokens = (value: string): string =>
 		shellCwd === null
@@ -13892,7 +13903,9 @@ function rebaseShellTargetPaths(targets: ExtractedTargets, shellCwd: string | nu
 	if (targets.recursivePaths) targets.recursivePaths = targets.recursivePaths.map(mapPath);
 	if (targets.aliasSources) targets.aliasSources = targets.aliasSources.map(mapPath);
 	if (targets.pathReferences) {
-		targets.pathReferences = targets.pathReferences.map(reference => {
+		// References carry no position, so after a `cd` they may still name the session's own `.gjc`.
+		const unpositioned = changesCwd ? targets.pathReferences : [];
+		const rebased = targets.pathReferences.map(reference => {
 			const normalized = normalizeGjcReferencePath(reference) ?? reference;
 			if (path.isAbsolute(normalized)) return reference;
 			if (shellCwd === null) {
@@ -13903,6 +13916,7 @@ function rebaseShellTargetPaths(targets: ExtractedTargets, shellCwd: string | nu
 			if (resolved.unknown || !resolved.absolutePath) return reference;
 			return path.relative(sessionCwd, resolved.absolutePath) || ".";
 		});
+		targets.pathReferences = [...new Set([...rebased, ...unpositioned])];
 	}
 	if (unknownRelative) {
 		targets.explicitMutation = true;
@@ -13991,7 +14005,8 @@ export async function getWorkflowMutationDecision(
 		mergeExtractedTargets(targets, scriptTargets);
 	}
 	if (input.tool.name === "bash" && shellCwd !== undefined) {
-		rebaseShellTargetPaths(targets, shellCwd, input.cwd);
+		const changesCwd = /\b(?:cd|pushd|popd)\b/.test(safeString(getRecord(input.args)?.command));
+		rebaseShellTargetPaths(targets, shellCwd, input.cwd, changesCwd);
 	}
 	const guardContext =
 		input.guardContext ??
