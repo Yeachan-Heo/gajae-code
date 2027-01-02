@@ -1704,32 +1704,77 @@ describe("named-claim artifact lookup", () => {
 		}
 	});
 
-	it.skipIf(process.platform !== "linux")("clears a deep named claim before a failed plain named write", async () => {
+	it.skipIf(process.platform !== "linux")(
+		"does not mutate a claim when the legacy writer fence rejects a named write",
+		async () => {
+			const { dir } = await openRoot(0);
+			fsSync.writeFileSync(path.join(dir, ".artifact-id-0"), "0.read.log", { flag: "wx", mode: 0o600 });
+			fsSync.writeFileSync(path.join(dir, "0.read.log"), "one", { flag: "wx", mode: 0o600 });
+			fsSync.writeFileSync(path.join(dir, "artifact-generation"), "", { flag: "wx", mode: 0o600 });
+			const manager = new ArtifactManager(dir);
+			await expect(manager.replaceNamed("0.other.log", "two")).rejects.toThrow("artifact_namespace_present");
+			expect(await fsp.readFile(path.join(dir, ".artifact-id-0"), "utf8")).toBe("0.read.log");
+			expect(fsSync.existsSync(path.join(dir, "0.other.log"))).toBe(false);
+		},
+	);
+
+	it.skipIf(process.platform !== "linux")("leaves a retained-store claim empty when its path cannot fit", async () => {
 		const { root } = await openRoot(0);
-		const short = path.join(root, "short");
-		await fsp.mkdir(short, { mode: 0o700 });
-		fsSync.writeFileSync(path.join(short, ".artifact-id-0"), "0.read.log", { flag: "wx", mode: 0o600 });
-		fsSync.writeFileSync(path.join(short, "0.read.log"), "one", { flag: "wx", mode: 0o600 });
-		fsSync.writeFileSync(path.join(short, "0.a"), "old", { flag: "wx", mode: 0o600 });
-		let parent = path.join(root, "deep");
-		await fsp.mkdir(parent, { mode: 0o700 });
-		while (Buffer.byteLength(parent) < 3900) {
-			parent = path.join(parent, "d".repeat(100));
-			await fsp.mkdir(parent, { mode: 0o700 });
+		let dir = path.join(root, "deep");
+		await fsp.mkdir(dir, { mode: 0o700 });
+		while (Buffer.byteLength(dir) < 3900) {
+			dir = path.join(dir, "d".repeat(100));
+			await fsp.mkdir(dir, { mode: 0o700 });
 		}
-		const tail = 4085 - Buffer.byteLength(parent) - 1;
-		const deep = path.join(parent, "e".repeat(tail));
-		expect(Buffer.byteLength(deep)).toBe(4085);
-		fsSync.renameSync(short, deep);
-		try {
-			const manager = new ArtifactManager(deep);
-			await expect(manager.replaceNamed("0.a", "two")).rejects.toThrow("ENAMETOOLONG");
-		} finally {
-			fsSync.renameSync(deep, short);
+		const remaining = 4074 - Buffer.byteLength(dir) - 1;
+		if (remaining > 0) {
+			dir = path.join(dir, "e".repeat(remaining));
+			await fsp.mkdir(dir, { mode: 0o700 });
 		}
-		expect(fsSync.readFileSync(path.join(short, ".artifact-id-0"))).toEqual(Buffer.alloc(0));
-		const fresh = new ArtifactManager(short);
-		await expect(fresh.readRange("0")).rejects.toThrow("artifact://0 ambiguous id");
+		expect(Buffer.byteLength(dir)).toBe(4074);
+		fsSync.writeFileSync(path.join(dir, ".artifact-id-9999999"), "", { flag: "wx", mode: 0o600 });
+		const store = new ManagedSessionDescendantStore(managedDirectoryRoot(root), dir);
+		stores.push(store);
+		const manager = new ArtifactManager(store);
+		expect(await manager.save("x", "read")).toBe("10000000");
+		const moved = path.join(root, "moved");
+		fsSync.renameSync(dir, moved);
+		expect(fsSync.readFileSync(path.join(moved, ".artifact-id-10000000"))).toEqual(Buffer.alloc(0));
+		expect(await fsp.readFile(path.join(moved, "10000000.read.log"), "utf8")).toBe("x");
+	});
+
+	it("clears a claim before a second sync publication adds another payload", async () => {
+		for (const targetKind of ["plain", "store"] as const) {
+			const { store, dir } = await openRoot(0);
+			const manager = new ArtifactManager(targetKind === "store" ? store : dir);
+			const { id } = await manager.allocatePath("read");
+			manager.publishAllocatedSync(id, "read", Buffer.from("one"));
+			expect(await fsp.readFile(path.join(dir, ".artifact-id-0"), "utf8")).toBe("0.read.log");
+			manager.publishAllocatedSync(id, "other", Buffer.from("two"));
+			expect(fsSync.readFileSync(path.join(dir, ".artifact-id-0"))).toEqual(Buffer.alloc(0));
+			await expect(manager.exists("0")).rejects.toThrow("artifact://0 ambiguous id");
+		}
+	});
+
+	it("clears a claim before a managed output generation adds a payload for the ID", async () => {
+		const { store, dir } = await openRoot(0);
+		const manager = new ArtifactManager(store);
+		await manager.save("one", "read");
+		await manager.publishManagedOutputGeneration("selector.json", "0", Buffer.from("out"), Buffer.from("meta"));
+		expect(fsSync.readFileSync(path.join(dir, ".artifact-id-0"))).toEqual(Buffer.alloc(0));
+		await expect(manager.exists("0")).rejects.toThrow("artifact://0 ambiguous id");
+	});
+
+	it("clears a claim when replacing the same-named payload after a duplicate appears", async () => {
+		const { dir } = await openRoot(0);
+		const manager = new ArtifactManager(dir);
+		await manager.save("one", "read");
+		fsSync.unlinkSync(path.join(dir, "0.read.log"));
+		fsSync.writeFileSync(path.join(dir, "0.other.log"), "two", { flag: "wx", mode: 0o600 });
+		await manager.replaceNamed("0.read.log", "new");
+		expect(fsSync.readFileSync(path.join(dir, ".artifact-id-0"))).toEqual(Buffer.alloc(0));
+		expect(await fsp.readFile(path.join(dir, "0.read.log"), "utf8")).toBe("new");
+		await expect(manager.exists("0")).rejects.toThrow("artifact://0 ambiguous id");
 	});
 
 	it.skipIf(process.platform !== "linux")("writes a named claim for a retained-store save near PATH_MAX", async () => {

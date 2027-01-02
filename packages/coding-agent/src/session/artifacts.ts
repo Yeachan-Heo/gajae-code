@@ -271,6 +271,7 @@ export class ArtifactManager {
 	#initializedComplete = false;
 	readonly #attemptId: string | undefined;
 	readonly #allocatedIds = new Set<string>();
+	readonly #allocatedFilenames = new Map<string, string>();
 	readonly #savedFiles = new Map<string, { size: number; digest: string }>();
 	#activeWrites = 0;
 	#issuedPathRoot?: ManagedDirectoryRoot;
@@ -526,28 +527,27 @@ export class ArtifactManager {
 		);
 	}
 
-	#claimContent(content: string | undefined): string {
-		return content !== undefined && Buffer.byteLength(content, "utf8") <= this.#maxClaimContentBytes() ? content : "";
+	#claimContent(content: string | undefined, candidateId: number): string {
+		const claimPathBytes = Buffer.byteLength(path.join(this.#dir, this.#claimFilename(candidateId)), "utf8");
+		return content !== undefined &&
+			claimPathBytes < FILESYSTEM_PATH_MAX_BYTES &&
+			Buffer.byteLength(content, "utf8") <= this.#maxClaimContentBytes()
+			? content
+			: "";
 	}
 
-	#demoteClaimToEmpty(id: string, expected?: string, unless?: string): void {
+	#demoteClaimToEmpty(id: string, expected?: string): void {
 		const claimName = `${ARTIFACT_CLAIM_PREFIX}${id}`;
 		const matches = (parsed: ParsedArtifactClaim): boolean =>
-			parsed.kind === "named" &&
-			(expected === undefined || parsed.filename === expected) &&
-			(unless === undefined || parsed.filename !== unless);
+			parsed.kind === "named" && (expected === undefined || parsed.filename === expected);
 		let directoryFd: number | undefined;
 		try {
 			if (this.#store?.hasRetainedAuthority()) {
-				try {
-					const current = this.#store.readExpected(claimName);
-					if (!current || current.bytes.byteLength === 0) return;
-					if (!matches(parseArtifactClaimBytes(current.bytes, id))) return;
-					this.#store.replaceSync(claimName, new Uint8Array());
-					return;
-				} catch {
-					// Fall through to direct in-place demotion when replacement fails.
-				}
+				const current = this.#store.readExpected(claimName);
+				if (!current || current.bytes.byteLength === 0) return;
+				if (!matches(parseArtifactClaimBytes(current.bytes, id))) return;
+				this.#store.replaceSync(claimName, new Uint8Array());
+				return;
 			}
 			let claimPath = path.join(this.#dir, claimName);
 			let usesDirectoryFd = false;
@@ -639,7 +639,7 @@ export class ArtifactManager {
 	#demoteClaimForNamedArtifact(filename: string): void {
 		if (this.#isNamespaceScoped()) return;
 		const id = artifactFileId(filename);
-		if (id !== undefined) this.#demoteClaimToEmpty(id, undefined, filename);
+		if (id !== undefined) this.#demoteClaimToEmpty(id);
 	}
 
 	#claimFilenameForToolType(id: number, toolType: string): string | undefined {
@@ -681,7 +681,7 @@ export class ArtifactManager {
 				// Claims are permanent, including a partial prefix on conflict or failure.
 				for (let offset = 0; offset < count; offset++) {
 					const candidateId = String(start + offset);
-					const content = this.#claimContent(contentFor?.(start + offset, offset));
+					const content = this.#claimContent(contentFor?.(start + offset, offset), start + offset);
 					try {
 						assertOwner?.();
 						await this.#publish(content, this.#claimFilename(start + offset), assertOwner);
@@ -801,10 +801,10 @@ export class ArtifactManager {
 			assertNamespaceNamedArtifactAllowed(filename);
 		}
 		using _write = this.#beginWrite();
-		this.#demoteClaimForNamedArtifact(filename);
 		await this.#ensureDir([filename]);
 		this.#assertNamespace();
 		this.#notePreOwnMutation();
+		this.#demoteClaimForNamedArtifact(filename);
 		if (this.#store) await this.#store.replace(filename, Buffer.from(content, "utf8"));
 		else if (this.#issuedPathRoot) this.#replaceAttemptBytes(filename, Buffer.from(content, "utf8"));
 		else {
@@ -826,10 +826,10 @@ export class ArtifactManager {
 			assertNamespaceNamedArtifactAllowed(filename);
 		}
 		using _write = this.#beginWrite();
-		this.#demoteClaimForNamedArtifact(filename);
 		await this.#ensureDir([filename]);
 		this.#assertNamespace();
 		this.#notePreOwnMutation();
+		this.#demoteClaimForNamedArtifact(filename);
 		if (this.#store) await this.#store.replace(filename, bytes);
 		else if (this.#issuedPathRoot) this.#replaceAttemptBytes(filename, bytes);
 		else {
@@ -911,6 +911,8 @@ export class ArtifactManager {
 		// Immutable generations are not visible until the selector is replaced.
 		assertPublicationOwner?.();
 		this.#assertNamespace();
+		this.#demoteClaimForNamedArtifact(outputFilename);
+		this.#demoteClaimForNamedArtifact(selectorFilename);
 		await this.#store.publishNoReplace(outputFilename, outputBytes);
 		assertPublicationOwner?.();
 		this.#assertNamespace();
@@ -981,10 +983,10 @@ export class ArtifactManager {
 			assertNamespaceNamedArtifactAllowed(filename);
 		}
 		using _write = this.#beginWrite();
-		this.#demoteClaimForNamedArtifact(filename);
 		await this.#ensureDir([filename]);
 		this.#assertNamespace();
 		this.#notePreOwnMutation();
+		this.#demoteClaimForNamedArtifact(filename);
 		const id = /^(\d+)\.[a-zA-Z0-9_-]+\.log$/.exec(filename)?.[1];
 		const proof =
 			id && this.#stagingParent && this.#allocatedIds.has(id)
@@ -1268,6 +1270,7 @@ export class ArtifactManager {
 		this.#assertNamespace();
 		this.#noteOwnMutation();
 		this.#allocatedIds.add(id);
+		this.#allocatedFilenames.set(id, this.#filename(id, toolType));
 		this.#trackNamespaceToolType(id, toolType);
 		this.#grantNamespacePublishRight(id);
 		if (this.#store || this.#stagingParent) return { id };
@@ -1286,6 +1289,7 @@ export class ArtifactManager {
 			const filename = this.#filename(id, toolType);
 			this.#trackNamespaceToolType(id, toolType, true);
 			this.#notePreOwnMutation();
+			if (this.#allocatedFilenames.get(id) !== filename) this.#demoteClaimForNamedArtifact(filename);
 			this.#publishBytesSync(bytes, filename);
 			this.#reserveOwnArtifactId(filename);
 			this.#noteOwnMutation();
