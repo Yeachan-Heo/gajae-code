@@ -6536,6 +6536,23 @@ function modeWrites(raw: string | undefined): boolean | null {
 	return literal === null ? null : /[wax+]/.test(literal);
 }
 
+/**
+ * `tarfile.open()` modes are `[access][:|compression]`, so the `x` in `r:xz`
+ * is a compression suffix, not exclusive-create mode. Parse the access prefix
+ * separately and fail closed on malformed or unknown access modes.
+ */
+function tarfileModeWrites(raw: string | undefined): boolean | null {
+	if (raw === undefined) return false;
+	const literal = simpleLiteral(raw);
+	if (literal === null) return null;
+	const separator = literal.search(/[:|]/);
+	const access = separator < 0 ? literal : literal.slice(0, separator);
+	if (separator >= 0 && /[:|]/.test(literal.slice(separator + 1))) return null;
+	if (access === "") return separator >= 0 ? false : null;
+	if (!/^[rwxa]\+?$/.test(access)) return null;
+	return /[wax+]/.test(access);
+}
+
 const PY_OS_MUTATORS = new Set(
 	"remove unlink rename replace rmtree move copy copy2 copyfile symlink link mkdir makedirs rmdir truncate open fdopen dup2 dup3".split(
 		" ",
@@ -6564,7 +6581,12 @@ function nextCallArg(code: string, end: number): { raw: string; end: number } | 
 	return readArg(code, cursor + 1);
 }
 
-function openModeWrites(code: string, first: { raw: string; end: number }, omittedWrites = false): boolean | null {
+function openModeWrites(
+	code: string,
+	first: { raw: string; end: number },
+	omittedWrites = false,
+	tarfile = false,
+): boolean | null {
 	let cursor = first.end;
 	let positionalIndex = 1;
 	let mode: string | undefined;
@@ -6591,7 +6613,7 @@ function openModeWrites(code: string, first: { raw: string; end: number }, omitt
 		cursor = argument.end;
 	}
 	if (unknownMode) return null;
-	return mode === undefined ? omittedWrites : modeWrites(mode);
+	return mode === undefined ? omittedWrites : tarfile ? tarfileModeWrites(mode) : modeWrites(mode);
 }
 
 /** `os.fdopen(fd, mode="r", ...)` opens a descriptor; only its mode decides writes. */
@@ -7024,6 +7046,13 @@ function scanInterpreterWritesInto(inputCode: string, language: "py" | "js", tar
 				(name === "ZipFile" || directReferences.some(ref => ref.module === "zipfile" && ref.name === "ZipFile"))) ||
 				(dotted === "ZipFile" &&
 					(name === "zipfile" || importedModule === "zipfile" || (pythonAliases?.star.has("zipfile") ?? false))));
+		const tarfileOpenCall =
+			language === "py" &&
+			((dotted === "" &&
+				(directReferences.some(ref => ref.module === "tarfile" && ref.name === "open") ||
+					(name === "open" && directReferences.length === 0 && (pythonAliases?.star.has("tarfile") ?? false)))) ||
+				(dotted === "open" &&
+					(name === "tarfile" || importedModule === "tarfile" || (pythonAliases?.star.has("tarfile") ?? false))));
 		const fileHandlerCtor =
 			language === "py" &&
 			((dotted === "" &&
@@ -7126,7 +7155,7 @@ function scanInterpreterWritesInto(inputCode: string, language: "py" | "js", tar
 			continue;
 		}
 		if (openCall || zipFileCtor || fileHandlerCtor) {
-			literalWrite(targets, first.raw, openModeWrites(code, first, fileHandlerCtor));
+			literalWrite(targets, first.raw, openModeWrites(code, first, fileHandlerCtor, tarfileOpenCall));
 			index = Math.max(first.end, index + 1);
 			continue;
 		}

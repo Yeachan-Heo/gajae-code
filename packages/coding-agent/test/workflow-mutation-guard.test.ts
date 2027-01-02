@@ -5463,6 +5463,59 @@ print(config)'`,
 		expect(await Bun.file(statePath).text()).toBe(persisted);
 	});
 
+	it("parses tarfile compression suffixes separately from access modes", async () => {
+		const cwd = await makeTempRoot();
+		await writeActiveSkill(cwd, "deep-interview", "interviewing");
+		const readOnlyCommands = [
+			`python3 -c 'from tarfile import open as tar_open; tar_open("archive.tar.xz", "r:xz").getnames()'`,
+			`python3 -c 'from tarfile import open as tar_open; tar_open("archive.tar.xz", "r|xz").getnames()'`,
+			`python3 -c 'import tarfile; tarfile.open("archive.tar.xz", "r:xz").getnames()'`,
+			`python3 -c 'import tarfile; tarfile.open("archive.tar.xz", mode="r|xz").getnames()'`,
+			`python3 -c 'import tarfile as archive; archive.open("archive.tar.gz", "r:gz")'`,
+			`python3 -c 'import tarfile; tarfile.open("archive.tar.bz2", "r:bz2")'`,
+			`python3 -c 'import tarfile; tarfile.open("archive.tar")'`,
+			`python3 -c 'from tarfile import *; open("archive.tar.xz", "r:xz")'`,
+		];
+		for (const command of readOnlyCommands) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+		const readOnlyCode = 'from tarfile import open as tar_open\ntar_open("archive.tar.xz", "r:xz").getnames()\n';
+		const readOnlyTool = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("python"),
+			args: { code: readOnlyCode },
+		});
+		expect({ code: readOnlyCode, blocked: readOnlyTool.blocked }).toEqual({ code: readOnlyCode, blocked: false });
+
+		const writableCommands = [
+			`python3 -c 'from tarfile import open as tar_open; tar_open("archive.tar.gz", "w:gz")'`,
+			`python3 -c 'import tarfile; tarfile.open("archive.tar.xz", "w|xz")'`,
+			`python3 -c 'import tarfile; tarfile.open("archive.tar", "w")'`,
+			`python3 -c 'import tarfile; tarfile.open("archive.tar", "x")'`,
+			`python3 -c 'import tarfile; tarfile.open("archive.tar", "x:gz")'`,
+			`python3 -c 'import tarfile; tarfile.open("archive.tar", "a")'`,
+			`python3 -c 'import tarfile; tarfile.open("archive.tar", "a:bz2")'`,
+			`python3 -c 'import tarfile; tarfile.open("archive.tar", "r+")'`,
+			`python3 -c 'import tarfile; tarfile.open("archive.tar", mode=unknown_mode)'`,
+			`python3 -c 'import tarfile; tarfile.open("archive.tar", "q")'`,
+			`python3 -c 'import tarfile; tarfile.open("archive.tar", "r:gz:extra")'`,
+		];
+		for (const command of writableCommands) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+		}
+		const writableCode = 'from tarfile import open as tar_open\ntar_open("archive.tar.gz", "w:gz")\n';
+		const writableTool = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("python"),
+			args: { code: writableCode },
+		});
+		expect({ code: writableCode, blocked: writableTool.blocked }).toEqual({ code: writableCode, blocked: true });
+	});
+
 	it("classifies Python os.fdopen mode before treating it as a mutation", async () => {
 		const cwd = await makeTempRoot();
 		const readOnlyCommands = [
