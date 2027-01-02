@@ -2316,6 +2316,80 @@ describe("nested managed parents", () => {
 		expect(markerFiles(root)).toEqual([]);
 	});
 
+	it("rejects a symlinked nested parent without scanning or mutating its target", async () => {
+		const scope = createScope(root);
+		const external = path.join(root, "external-target");
+		const externalSub = path.join(external, "sub");
+		fs.mkdirSync(externalSub, { recursive: true, mode: 0o700 });
+		const target = path.join(externalSub, "file.json");
+		await writePrivateFile(target, "external\n");
+		const outsideRemnant = path.join(externalSub, ".gjc-exact-unlink-placeholder-outside");
+		await writePrivateFile(outsideRemnant, "");
+		fs.symlinkSync(external, path.join(scope, "link"), "dir");
+		const store = openStore(root, scope);
+		let externalOpens = 0;
+		const realOpendirSync = fs.opendirSync;
+		const opendir = vi.spyOn(fs, "opendirSync");
+		opendir.mockImplementation((targetPath, options) => {
+			if (path.resolve(String(targetPath)) === path.resolve(externalSub)) externalOpens++;
+			return realOpendirSync(targetPath, options);
+		});
+		try {
+			expect(() => store.ensureDirectory(path.join("link", "sub", "child"))).toThrow();
+			expect(externalOpens).toBe(0);
+			expect(await Bun.file(target).text()).toBe("external\n");
+			expect(fs.existsSync(outsideRemnant)).toBe(true);
+			expect(fs.readdirSync(externalSub).sort()).toEqual(
+				["file.json", ".gjc-exact-unlink-placeholder-outside"].sort(),
+			);
+		} finally {
+			opendir.mockRestore();
+			store.close();
+		}
+	});
+
+	it("reaps a warm nested replacement remnant on its own parent timer", async () => {
+		vi.useFakeTimers();
+		const scope = createScope(root);
+		const nestedRelative = ".gjc-task-artifact-owners/owner-4/manifest.json";
+		const nestedParent = path.join(scope, ".gjc-task-artifact-owners", "owner-4");
+		fs.mkdirSync(nestedParent, { recursive: true, mode: 0o700 });
+		const destination = path.join(scope, nestedRelative);
+		await writePrivateFile(destination, "predecessor\n");
+		const store = openStore(root, scope);
+		try {
+			store.publishNoReplaceSync("warm.log", Buffer.from("warm\n"));
+			store.replaceSync(nestedRelative, Buffer.from("warm nested\n"));
+			await yieldRealIo();
+			const remnantName = ".gjc-exact-unlink-placeholder-nested-warm";
+			const remnantPath = path.join(nestedParent, remnantName);
+			await writePrivateFile(remnantPath, "");
+			const aged = new Date(Date.now() - SCRUBBED_REMNANT_MIN_AGE_MS - 5_000);
+			fs.utimesSync(remnantPath, aged, aged);
+			const realExactUnlink = native.exactUnlink;
+			let intercepted = false;
+			vi.spyOn(native, "exactUnlink").mockImplementation((pathname, expected) => {
+				if (!intercepted && path.dirname(pathname) === nestedParent && pathname.includes(".gjc-replace-cleanup-")) {
+					intercepted = true;
+					return {
+						ok: false,
+						code: "cleanup_pending",
+						payloadDurable: true,
+						retainedUnknownPath: remnantPath,
+					} as NativeExactUnlinkResult;
+				}
+				return realExactUnlink(pathname, expected);
+			});
+			expect(() => store.replaceSync(nestedRelative, Buffer.from("second nested\n"))).toThrow();
+			expect(intercepted).toBe(true);
+			vi.advanceTimersByTime(SCRUBBED_REMNANT_MIN_AGE_MS + 2_000);
+			await waitForRealIo(() => !fs.existsSync(remnantPath));
+		} finally {
+			store.close();
+			vi.useRealTimers();
+		}
+	});
+
 	for (const step of ["receipt-pending", "pending-work", "cleanup-receipt", "replaced"] as const) {
 		it(`reopens and recovers a nested crash killed at ${step}`, async () => {
 			const child = Bun.spawn(

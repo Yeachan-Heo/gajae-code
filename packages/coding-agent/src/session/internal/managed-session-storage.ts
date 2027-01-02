@@ -3034,9 +3034,13 @@ export class ManagedSessionDescendantStore {
 	#replacementCleanupReconciled = new Set<string>();
 	#remnantReapInFlight = false;
 	#remnantReapTimer: NodeJS.Timeout | undefined;
-	#knownRemnants = new Map<string, number>();
-	#knownRemnantPendingSlots = new Set<string>();
-	#deferredRemnantNames = new Set<string>();
+	#knownRemnants = new Map<string, { dueAt: number; parentPath: string; parentIdentity: ReaperParentIdentity }>();
+	#knownRemnantPendingSlots = new Map<string, { parentPath: string; parentIdentity: ReaperParentIdentity }>();
+	#deferredRemnantBatches: Array<{
+		parentPath: string;
+		parentIdentity: ReaperParentIdentity;
+		names: string[];
+	}> = [];
 	#unindexedHardLinkAttempts = new Map<string, string>();
 	#deadPublisherColdPassMarkers = new Set<string>();
 	#deadPublisherColdPassRetry = false;
@@ -3386,7 +3390,7 @@ export class ManagedSessionDescendantStore {
 		}
 		this.#knownRemnants.clear();
 		this.#knownRemnantPendingSlots.clear();
-		this.#deferredRemnantNames.clear();
+		this.#deferredRemnantBatches.length = 0;
 		this.#unindexedHardLinkAttempts.clear();
 		this.#deadPublisherColdPassMarkers.clear();
 		this.#deadPublisherColdPassRetry = false;
@@ -3803,11 +3807,7 @@ export class ManagedSessionDescendantStore {
 			sha256: placeholder.identity.sha256,
 			quarantineName,
 		});
-		reportNativeRemnantNames(
-			parentPath,
-			parentPath === this.#baseDir ? names => this.#noteCreatedRemnantNames(names) : undefined,
-			removed,
-		);
+		reportNativeRemnantNames(parentPath, names => this.#noteCreatedRemnantNames(names, parentPath), removed);
 		if (isPeerOwnedReceiptRetirement(removed)) return true;
 		if (
 			(!exactUnlinkCompleted(removed) && removed.code !== "not_found") ||
@@ -3855,11 +3855,7 @@ export class ManagedSessionDescendantStore {
 			detachOnly: true,
 			quarantineName,
 		});
-		reportNativeRemnantNames(
-			parentPath,
-			parentPath === this.#baseDir ? names => this.#noteCreatedRemnantNames(names) : undefined,
-			detached,
-		);
+		reportNativeRemnantNames(parentPath, names => this.#noteCreatedRemnantNames(names, parentPath), detached);
 		if (isPeerOwnedReceiptRetirement(detached)) return true;
 		if (
 			!detached.ok &&
@@ -3966,11 +3962,7 @@ export class ManagedSessionDescendantStore {
 			sha256: staged.sha256,
 			quarantineName: path.basename(held.path === staging ? quarantine : staging),
 		});
-		reportNativeRemnantNames(
-			parentPath,
-			parentPath === this.#baseDir ? names => this.#noteCreatedRemnantNames(names) : undefined,
-			removed,
-		);
+		reportNativeRemnantNames(parentPath, names => this.#noteCreatedRemnantNames(names, parentPath), removed);
 		// Anything short of a finished unlink keeps the receipt, a vanished name included: the next pass
 		// retires it only once neither name holds the copy.
 		if (!removed.ok) throw pending;
@@ -4038,11 +4030,7 @@ export class ManagedSessionDescendantStore {
 				new Error("managed_replace_prepared_receipt_owned"),
 			);
 		const removed = exactReaperUnlinkSync(staging, stagingStat, successor.sha256, allowHardLink, parentIdentity);
-		reportNativeRemnantNames(
-			parentDir,
-			parentDir === this.#baseDir ? names => this.#noteCreatedRemnantNames(names) : undefined,
-			removed,
-		);
+		reportNativeRemnantNames(parentDir, names => this.#noteCreatedRemnantNames(names, parentDir), removed);
 		if (removed.ok) {
 			try {
 				fsyncDirectory(parentDir);
@@ -4124,11 +4112,7 @@ export class ManagedSessionDescendantStore {
 			detachOnly: true,
 			quarantineName,
 		});
-		reportNativeRemnantNames(
-			parentPath,
-			parentPath === this.#baseDir ? names => this.#noteCreatedRemnantNames(names) : undefined,
-			detached,
-		);
+		reportNativeRemnantNames(parentPath, names => this.#noteCreatedRemnantNames(names, parentPath), detached);
 		if (isPeerOwnedReceiptRetirement(detached)) return;
 		if (
 			!detached.ok &&
@@ -4184,11 +4168,7 @@ export class ManagedSessionDescendantStore {
 			sha256: parsed.identity.sha256,
 			quarantineName: `.gjc-replace-retry-${parsed.identity.dev.toString(16)}-${parsed.identity.ino.toString(16)}`,
 		});
-		reportNativeRemnantNames(
-			parentPath,
-			parentPath === this.#baseDir ? names => this.#noteCreatedRemnantNames(names) : undefined,
-			retired,
-		);
+		reportNativeRemnantNames(parentPath, names => this.#noteCreatedRemnantNames(names, parentPath), retired);
 		if (!exactUnlinkCompleted(retired) && retired.code !== "not_found")
 			throw new Error(`managed_replace_cleanup_pending:${retired.code ?? "unknown"}`);
 
@@ -4218,11 +4198,7 @@ export class ManagedSessionDescendantStore {
 			sha256: currentReceipt.identity.sha256,
 			quarantineName: `.gjc-receipt-remove-${currentReceipt.identity.dev.toString(16)}-${currentReceipt.identity.ino.toString(16)}`,
 		});
-		reportNativeRemnantNames(
-			parentPath,
-			parentPath === this.#baseDir ? names => this.#noteCreatedRemnantNames(names) : undefined,
-			removed,
-		);
+		reportNativeRemnantNames(parentPath, names => this.#noteCreatedRemnantNames(names, parentPath), removed);
 		if (!exactUnlinkCompleted(removed) && removed.code !== "not_found")
 			throw new Error(`managed_replace_receipt_cleanup_pending:${removed.code ?? "unknown"}`);
 		fsyncDirectory(parentPath);
@@ -4695,6 +4671,9 @@ export class ManagedSessionDescendantStore {
 		readonly entries: LoadedPendingWorkMarker[];
 		readonly keyDir: string | undefined;
 	} {
+		if (parentPath !== this.#baseDir && !this.#nestedParentContained(parentPath)) {
+			return { entries: [], keyDir: undefined };
+		}
 		const markerAuthority = this.#pendingWorkRoot;
 		if (!markerAuthority) return { entries: [], keyDir: undefined };
 		const markerRoot = pendingWorkRootPath(markerAuthority);
@@ -4892,6 +4871,7 @@ export class ManagedSessionDescendantStore {
 	}
 
 	#coldMigrateReplacementCleanupReceipts(parentPath: string = this.#baseDir): void {
+		if (parentPath !== this.#baseDir && !this.#nestedParentContained(parentPath)) return;
 		const markerAuthority = this.#pendingWorkRootFor(parentPath);
 		const receiptNames: string[] = [];
 		const reapCandidates: string[] = [];
@@ -4931,7 +4911,7 @@ export class ManagedSessionDescendantStore {
 			const names = [...reapCandidates, ...pendingSlotNames];
 			if (parentPath === this.#baseDir) {
 				this.#noteColdRemnantNames(reapCandidates, pendingSlotNames);
-				this.#scheduleRemnantReap(names);
+				this.#scheduleRemnantReap(this.#baseDir, this.#subtreeRoot, names);
 			} else {
 				const parentIdentity = this.#replacementParentIdentity(parentPath);
 				void reapScrubbedProtocolRemnants(
@@ -4979,8 +4959,10 @@ export class ManagedSessionDescendantStore {
 
 	#reconcileReplacementCleanupReceipts(parentPath: string = this.#baseDir): void {
 		if (this.#reconcilingReplacementCleanup) return;
+		const containedParent = this.#nestedParentContained(parentPath) ? parentPath : this.#baseDir;
 		this.#reconcilingReplacementCleanup = true;
 		try {
+			parentPath = containedParent;
 			const markerAuthority = this.#pendingWorkRootFor(parentPath);
 			if (!this.#pendingWorkRoot) {
 				// Markerless root==base stores (including picker-style stores where markers
@@ -5029,6 +5011,7 @@ export class ManagedSessionDescendantStore {
 
 	#replacementParentIdentity(parentPath: string): ReaperParentIdentity {
 		if (parentPath === this.#baseDir) return { dev: this.#subtreeRoot.dev, ino: this.#subtreeRoot.ino };
+		if (!this.#nestedParentContained(parentPath)) throw new Error("managed_replace_cleanup_receipt_invalid");
 		const named = lstatBigIntMaybeSync(parentPath);
 		if (!named?.isDirectory() || named.isSymbolicLink()) throw new Error("managed_replace_cleanup_receipt_invalid");
 		return {
@@ -5037,9 +5020,19 @@ export class ManagedSessionDescendantStore {
 		};
 	}
 
+	#nestedParentContained(parentPath: string): boolean {
+		if (parentPath === this.#baseDir) return true;
+		try {
+			relativeWithinManagedRoot(this.#baseDir, parentPath);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
 	#pendingWorkRootFor(parentPath: string): ManagedDirectoryRoot | undefined {
 		const markerAuthority = this.#pendingWorkRoot;
-		if (!markerAuthority) return undefined;
+		if (!markerAuthority || !this.#nestedParentContained(parentPath)) return undefined;
 		try {
 			return pendingWorkMarkerParentRepresentable(markerAuthority, parentPath) ? markerAuthority : undefined;
 		} catch {
@@ -5055,7 +5048,8 @@ export class ManagedSessionDescendantStore {
 			targetPath === undefined || targetPath === this.#baseDir ? this.#baseDir : path.dirname(targetPath);
 		const parentStat = parentPath === this.#baseDir ? undefined : lstatMaybeSync(parentPath);
 		const reconciliationParent =
-			parentPath === this.#baseDir || (parentStat?.isDirectory() && !parentStat.isSymbolicLink())
+			parentPath === this.#baseDir ||
+			(parentStat?.isDirectory() && !parentStat.isSymbolicLink() && this.#nestedParentContained(parentPath))
 				? parentPath
 				: this.#baseDir;
 		this.#reconcileReplacementCleanupReceipts(reconciliationParent);
@@ -5134,6 +5128,7 @@ export class ManagedSessionDescendantStore {
 
 	#forceColdReconcileReplacementCleanupReceipts(parentPath: string = this.#baseDir): boolean {
 		if (this.#reconcilingReplacementCleanup) return false;
+		if (parentPath !== this.#baseDir && !this.#nestedParentContained(parentPath)) return false;
 		this.#reconcilingReplacementCleanup = true;
 		try {
 			this.#coldMigrateReplacementCleanupReceipts(parentPath);
@@ -5216,10 +5211,28 @@ export class ManagedSessionDescendantStore {
 		return true;
 	}
 
+	#remnantTrackingParent(
+		parentPath: string,
+	): { parentPath: string; parentIdentity: ReaperParentIdentity } | undefined {
+		if (parentPath === this.#baseDir) {
+			return { parentPath, parentIdentity: this.#subtreeRoot };
+		}
+		if (!this.#nestedParentContained(parentPath)) return undefined;
+		try {
+			return { parentPath, parentIdentity: this.#replacementParentIdentity(parentPath) };
+		} catch {
+			return undefined;
+		}
+	}
+
+	#remnantTrackingKey(parentPath: string, name: string): string {
+		return `${parentPath}\u0000${name}`;
+	}
+
 	#armRemnantReapTimer(): void {
 		if (this.#closed || this.#remnantReapTimer || this.#knownRemnants.size === 0) return;
 		let nextDue = Number.POSITIVE_INFINITY;
-		for (const dueAt of this.#knownRemnants.values()) if (dueAt < nextDue) nextDue = dueAt;
+		for (const entry of this.#knownRemnants.values()) if (entry.dueAt < nextDue) nextDue = entry.dueAt;
 		if (!Number.isFinite(nextDue)) return;
 		this.#remnantReapTimer = setTimeout(
 			() => {
@@ -5233,87 +5246,110 @@ export class ManagedSessionDescendantStore {
 
 	#flushKnownRemnants(): void {
 		if (this.#closed) return;
-		const due: string[] = [];
+		const batches = new Map<string, { parentPath: string; parentIdentity: ReaperParentIdentity; names: string[] }>();
 		const now = Date.now();
-		for (const [name, dueAt] of this.#knownRemnants) {
-			if (dueAt > now) continue;
-			this.#knownRemnants.delete(name);
-			due.push(name);
+		for (const [key, entry] of this.#knownRemnants) {
+			if (entry.dueAt > now) continue;
+			this.#knownRemnants.delete(key);
+			const existing = batches.get(entry.parentPath);
+			const name = key.slice(entry.parentPath.length + 1);
+			if (existing) existing.names.push(name);
+			else batches.set(entry.parentPath, { ...entry, names: [name] });
 		}
-		if (due.length > 0) {
-			const pendingSlots = [...this.#knownRemnantPendingSlots];
-			this.#scheduleRemnantReap(pendingSlots.length > 0 ? [...due, ...pendingSlots] : due);
+		if (batches.size > 0) {
+			for (const [key, slot] of this.#knownRemnantPendingSlots) {
+				const batch = batches.get(slot.parentPath);
+				if (!batch) continue;
+				const name = key.slice(slot.parentPath.length + 1);
+				if (!batch.names.includes(name)) batch.names.push(name);
+			}
 		}
+		for (const batch of batches.values())
+			this.#scheduleRemnantReap(batch.parentPath, batch.parentIdentity, batch.names);
 		if (this.#knownRemnants.size === 0) this.#knownRemnantPendingSlots.clear();
 		this.#armRemnantReapTimer();
 	}
 
-	#noteCreatedRemnantNames(names: readonly string[]): void {
+	#noteCreatedRemnantNames(names: readonly string[], parentPath: string = this.#baseDir): void {
 		if (this.#closed) return;
+		const parent = this.#remnantTrackingParent(parentPath);
+		if (!parent) return;
 		const dueAt = Date.now() + SCRUBBED_REMNANT_MIN_AGE_MS + 1_000;
 		const cleanupSlots: string[] = [];
 		for (const name of names) {
 			if (name !== path.basename(name)) continue;
 			if (isPendingWorkCleanupReceiptName(name)) {
-				if (this.#knownRemnantPendingSlots.has(name) || cleanupSlots.includes(name)) continue;
-				cleanupSlots.push(name);
+				const key = this.#remnantTrackingKey(parent.parentPath, name);
+				if (this.#knownRemnantPendingSlots.has(key) || cleanupSlots.includes(key)) continue;
+				cleanupSlots.push(key);
 				continue;
 			}
 			if (!isRemnantReapCandidateName(name)) continue;
-			if (this.#knownRemnants.has(name)) continue;
+			const key = this.#remnantTrackingKey(parent.parentPath, name);
+			if (this.#knownRemnants.has(key)) continue;
 			if (this.#knownRemnants.size >= KNOWN_REMNANT_LIMIT) break;
-			this.#knownRemnants.set(name, dueAt);
+			this.#knownRemnants.set(key, {
+				dueAt,
+				parentPath: parent.parentPath,
+				parentIdentity: parent.parentIdentity,
+			});
 		}
-		if (this.#knownRemnants.size === 0) return;
-		for (const name of cleanupSlots) {
+		if (this.#knownRemnants.size === 0) {
+			this.#armRemnantReapTimer();
+			return;
+		}
+		for (const key of cleanupSlots) {
 			if (this.#knownRemnantPendingSlots.size >= KNOWN_REMNANT_SLOT_LIMIT) break;
-			this.#knownRemnantPendingSlots.add(name);
+			this.#knownRemnantPendingSlots.set(key, parent);
 		}
 		this.#armRemnantReapTimer();
 	}
 
 	#noteColdRemnantNames(candidates: readonly string[], pendingSlotNames: readonly string[]): void {
 		if (this.#closed || candidates.length === 0) return;
+		const parent = { parentPath: this.#baseDir, parentIdentity: this.#subtreeRoot };
 		const dueAt = Date.now() + SCRUBBED_REMNANT_MIN_AGE_MS + 1_000;
 		const newSlots = new Set<string>();
 		for (const name of pendingSlotNames) {
-			if (name !== path.basename(name) || this.#knownRemnantPendingSlots.has(name) || newSlots.has(name)) continue;
+			if (name !== path.basename(name)) continue;
+			const key = this.#remnantTrackingKey(parent.parentPath, name);
+			if (this.#knownRemnantPendingSlots.has(key) || newSlots.has(key)) continue;
 			if (this.#knownRemnantPendingSlots.size + newSlots.size >= KNOWN_REMNANT_SLOT_LIMIT) return;
-			newSlots.add(name);
+			newSlots.add(key);
 		}
-		for (const name of newSlots) this.#knownRemnantPendingSlots.add(name);
+		for (const key of newSlots) this.#knownRemnantPendingSlots.set(key, parent);
 		for (const name of candidates) {
 			if (!isRemnantReapCandidateName(name) || name !== path.basename(name)) continue;
-			if (this.#knownRemnants.has(name)) continue;
+			const key = this.#remnantTrackingKey(parent.parentPath, name);
+			if (this.#knownRemnants.has(key)) continue;
 			if (this.#knownRemnants.size >= KNOWN_REMNANT_LIMIT) break;
-			this.#knownRemnants.set(name, dueAt);
+			this.#knownRemnants.set(key, { dueAt, ...parent });
 		}
 		this.#armRemnantReapTimer();
 	}
 
-	#scheduleRemnantReap(names?: readonly string[]): void {
-		if (this.#closed || !names || names.length === 0) return;
+	#scheduleRemnantReap(parentPath: string, parentIdentity: ReaperParentIdentity, names: readonly string[]): void {
+		if (this.#closed || names.length === 0) return;
 		if (this.#remnantReapInFlight) {
-			for (const name of names) this.#deferredRemnantNames.add(name);
+			this.#deferredRemnantBatches.push({ parentPath, parentIdentity, names: [...names] });
 			return;
 		}
 		this.#remnantReapInFlight = true;
-		void reapScrubbedProtocolRemnants(this.#baseDir, SCRUBBED_REMNANT_MIN_AGE_MS, this.#subtreeRoot, undefined, names)
+		void reapScrubbedProtocolRemnants(parentPath, SCRUBBED_REMNANT_MIN_AGE_MS, parentIdentity, undefined, names)
 			.catch((error: unknown) => {
 				logger.warn("Managed session remnant reaping failed", { error: String(error) });
 			})
 			.finally(() => {
 				this.#remnantReapInFlight = false;
 				if (this.#closed) return;
-				if (this.#deferredRemnantNames.size > 0) {
-					const deferred = [...this.#deferredRemnantNames];
-					this.#deferredRemnantNames.clear();
-					this.#scheduleRemnantReap(deferred);
+				const deferred = this.#deferredRemnantBatches.shift();
+				if (deferred) {
+					this.#scheduleRemnantReap(deferred.parentPath, deferred.parentIdentity, deferred.names);
+				} else {
+					this.#armRemnantReapTimer();
 				}
-				this.#armRemnantReapTimer();
 			});
 	}
-
 	ensureDirectory(relativePath = ""): ManagedDirectoryRoot {
 		this.#beforeMutation(relativePath);
 		this.#assertBound();
@@ -5489,7 +5525,7 @@ export class ManagedSessionDescendantStore {
 					undefined,
 					{
 						pendingWorkRoot: this.#pendingWorkRoot,
-						onRemnantNames: names => this.#noteCreatedRemnantNames(names),
+						onRemnantNames: names => this.#noteCreatedRemnantNames(names, path.dirname(resolved)),
 						onPendingWorkRegistrationFailed: () => this.#markPendingWorkRegistrationFailed(),
 					},
 				);
@@ -5539,7 +5575,7 @@ export class ManagedSessionDescendantStore {
 				mode,
 				{
 					pendingWorkRoot: this.#pendingWorkRoot,
-					onRemnantNames: names => this.#noteCreatedRemnantNames(names),
+					onRemnantNames: names => this.#noteCreatedRemnantNames(names, path.dirname(resolved)),
 					onPendingWorkRegistrationFailed: () => this.#markPendingWorkRegistrationFailed(),
 				},
 			);
@@ -5652,7 +5688,7 @@ export class ManagedSessionDescendantStore {
 				control,
 				{
 					pendingWorkRoot: this.#pendingWorkRoot,
-					onRemnantNames: names => this.#noteCreatedRemnantNames(names),
+					onRemnantNames: names => this.#noteCreatedRemnantNames(names, path.dirname(resolved)),
 					onPendingWorkRegistrationFailed: () => this.#markPendingWorkRegistrationFailed(),
 				},
 			);
@@ -5699,7 +5735,7 @@ export class ManagedSessionDescendantStore {
 					undefined,
 					{
 						pendingWorkRoot: this.#pendingWorkRoot,
-						onRemnantNames: names => this.#noteCreatedRemnantNames(names),
+						onRemnantNames: names => this.#noteCreatedRemnantNames(names, path.dirname(resolved)),
 						onPendingWorkRegistrationFailed: () => this.#markPendingWorkRegistrationFailed(),
 					},
 				);
@@ -5783,7 +5819,7 @@ export class ManagedSessionDescendantStore {
 				current,
 				mode,
 				this.#pendingWorkRoot,
-				names => this.#noteCreatedRemnantNames(names),
+				names => this.#noteCreatedRemnantNames(names, path.dirname(this.#resolve(relativePath))),
 				() => this.#markPendingWorkRegistrationFailed(),
 			);
 			this.#assertBound();
@@ -5916,7 +5952,7 @@ export class ManagedSessionDescendantStore {
 			undefined,
 			undefined,
 			this.#pendingWorkRoot,
-			names => this.#noteCreatedRemnantNames(names),
+			names => this.#noteCreatedRemnantNames(names, path.dirname(resolved)),
 			() => this.#markPendingWorkRegistrationFailed(),
 		);
 		const receipt = managedAppendReceiptFromIdentity(successor);
