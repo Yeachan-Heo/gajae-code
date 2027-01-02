@@ -1203,6 +1203,11 @@ function pendingWorkMarkerParentRepresentable(root: ManagedDirectoryRoot, parent
 	const maxPendingName = `.gjc-replace-receipt-pending-${U64_MAX.toString(16)}-${U64_MAX.toString(16)}-receipt-${U64_MAX.toString(16)}-${U64_MAX.toString(16)}.json`;
 	const maxCleanupName = `.gjc-replace-cleanup-${U64_MAX.toString(16)}-${U64_MAX.toString(16)}-receipt-${U64_MAX.toString(16)}-${U64_MAX.toString(16)}.json`;
 	const maxPreparedName = `.gjc-replace-receipt-prepared-00000000-0000-0000-0000-000000000000.json`;
+	if (
+		pendingWorkMarkerPathLength(path.join(parent, maxPendingName)) > pendingWorkMarkerPathLimit() ||
+		pendingWorkMarkerPathLength(path.join(parent, maxCleanupName)) > pendingWorkMarkerPathLimit()
+	)
+		return false;
 	const serialized = serializePendingWorkMarker({
 		pendingName: maxPendingName,
 		cleanupName: maxCleanupName,
@@ -1332,8 +1337,17 @@ function samePendingWorkMarkerNames(left: PendingWorkMarkerNames, right: Pending
 	);
 }
 
+function pendingWorkReferencedStat(pathname: string): fs.BigIntStats | undefined {
+	try {
+		return lstatBigIntMaybeSync(pathname);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENAMETOOLONG") return undefined;
+		throw error;
+	}
+}
+
 function pendingWorkPathExists(baseDir: string, name: string): boolean {
-	return lstatMaybeSync(path.join(baseDir, name)) !== undefined;
+	return pendingWorkReferencedStat(path.join(baseDir, name)) !== undefined;
 }
 
 function ensurePendingWorkKeyDirectory(
@@ -4350,7 +4364,7 @@ export class ManagedSessionDescendantStore {
 		const expected = pendingWorkMarkerReceiptIdentity(markerPath);
 		if (!expected) return false;
 		const preparedPath = path.join(parentPath, marker.preparedName);
-		const named = lstatBigIntMaybeSync(preparedPath);
+		const named = pendingWorkReferencedStat(preparedPath);
 		if (!named) return false;
 		if (!named.isFile() || named.isSymbolicLink() || named.nlink !== 1n) return true;
 		if (
@@ -4376,7 +4390,7 @@ export class ManagedSessionDescendantStore {
 	#removePreparedPendingReceipt(parentPath: string, markerPath: string, marker: PendingWorkMarkerNames): boolean {
 		if (!marker.preparedName) return true;
 		const preparedPath = path.join(parentPath, marker.preparedName);
-		const named = lstatBigIntMaybeSync(preparedPath);
+		const named = pendingWorkReferencedStat(preparedPath);
 		if (!named) return true;
 		if (!named.isFile() || named.isSymbolicLink() || named.nlink !== 1n) return false;
 		const expected = pendingWorkMarkerReceiptIdentity(markerPath);

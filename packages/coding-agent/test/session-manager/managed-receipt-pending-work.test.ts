@@ -2607,6 +2607,27 @@ describe("marker representation bounds", () => {
 			ManagedSessionScopeTestHooks.platform = previousPlatform;
 		}
 	});
+
+	it("falls back markerless when pending receipt names would exceed the path bound", async () => {
+		const relativeLength = 3900 - Buffer.byteLength(root) - 1;
+		const configured = createNestedScope(root, relativeLength);
+		expect(Buffer.byteLength(configured)).toBe(3900);
+		const scope = path.join(configured, "p".repeat(120));
+		fs.mkdirSync(scope, { mode: 0o700 });
+		expect(Buffer.byteLength(scope)).toBe(4021);
+		const destination = path.join(scope, "session.jsonl");
+		await writePrivateFile(destination, "predecessor\n");
+		const store = openStore(configured, scope);
+		try {
+			store.replaceSync("session.jsonl", Buffer.from("successor\n"));
+			store.replaceSync("short", Buffer.from("again\n"));
+		} finally {
+			store.close();
+		}
+		expect(await Bun.file(destination).text()).toBe("successor\n");
+		expect(await Bun.file(path.join(scope, "short")).text()).toBe("again\n");
+		expect(fs.existsSync(path.join(configured, ".gjc-pending-work"))).toBe(false);
+	});
 });
 
 describe("artifact save and lookup together", () => {
