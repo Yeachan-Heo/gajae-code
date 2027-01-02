@@ -32,6 +32,7 @@ import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
 	formatMiddleElisionMarker,
+	partialPreviewMustBeSuppressed,
 	truncateHead,
 	truncateHeadBytes,
 	truncateHeadBytesWithSecretAwareness,
@@ -472,9 +473,12 @@ function formatDirectionalFooter(readPath: string, window: ReadWindow): string {
 	if (partialTail) {
 		return `[Showing last ${formatBytes(partialTail.bytes)} of line ${partialTail.origin.startLine} (line is ${formatBytes(partialTail.sourceLineBytes)}); re-read ${readPath}:1-${total} or ${readPath}:raw for the full file]`;
 	}
-	if (window.kind === "tail-only" && tail) {
-		const start = tail.origin.startLine;
-		return `[Showing last ${tail.lines} of ${total} lines (lines ${start}-${tail.origin.endLine}, ~${Math.ceil(shownBytes / 1024)} KiB); omitted lines 1-${start - 1}; re-read ${readPath}:1-${total} or ${readPath}:raw for the full file]`;
+	if (window.kind === "tail-only") {
+		if (tail) {
+			const start = tail.origin.startLine;
+			return `[Showing last ${tail.lines} of ${total} lines (lines ${start}-${tail.origin.endLine}, ~${Math.ceil(shownBytes / 1024)} KiB); omitted lines 1-${start - 1}; re-read ${readPath}:1-${total} or ${readPath}:raw for the full file]`;
+		}
+		return `[Showing last 0 of ${total} lines (~0 KiB); no tail preview is available (possibly withheld); re-read ${readPath}:1-${total} or ${readPath}:raw for the full file]`;
 	}
 	if (window.kind === "middle" && head && tail) {
 		const omittedStart = head.origin.endLine + 1;
@@ -836,7 +840,8 @@ export async function streamLinesFromFile(
 	// Retain bounded prefix bytes beyond the retained tail window so a secret
 	// that crosses the tail cutoff is still fully visible to the secret-aware
 	// preview trimmer. Head-only collection uses its own head preview path.
-	const tailPreviewContextBytes = collect === "head" ? 0 : activePlainSecretContextBytes();
+	const tailPreviewContextBytes =
+		collect === "head" || partialPreviewMustBeSuppressed() ? 0 : activePlainSecretContextBytes();
 	const ringCaptureBytes = ringBudgetBytes > 0 ? ringBudgetBytes + tailPreviewContextBytes : ringBudgetBytes;
 	const fullFitCaptureBytes = maxBytes > 0 ? maxBytes + tailPreviewContextBytes : maxBytes;
 	const headBudgetLines = collect === "both" ? Math.max(1, Math.floor(maxLinesToCollect / 2)) : 0;

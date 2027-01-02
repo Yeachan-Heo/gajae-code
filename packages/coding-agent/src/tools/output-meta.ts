@@ -361,7 +361,7 @@ export class OutputMetaBuilder {
 			return this;
 		}
 
-		if (windows.kind === "tail-only" && windows.tail) {
+		if (windows.kind === "tail-only") {
 			const { tail } = windows;
 			this.#meta.truncation = {
 				direction: "tail",
@@ -370,10 +370,10 @@ export class OutputMetaBuilder {
 				...rangeBaseMeta,
 				totalLines: windows.totalLines,
 				totalBytes: windows.totalBytes,
-				outputLines: outputLinesOverride ?? tail.lines,
-				outputBytes: outputBytesOverride ?? tail.bytes,
+				outputLines: outputLinesOverride ?? (tail?.lines ?? 0),
+				outputBytes: outputBytesOverride ?? (tail?.bytes ?? 0),
 				...(maxBytes !== undefined ? { maxBytes } : {}),
-				shownRange: { start: tail.origin.startLine, end: tail.origin.endLine },
+				...(tail ? { shownRange: { start: tail.origin.startLine, end: tail.origin.endLine } } : {}),
 				artifactId,
 			};
 			return this;

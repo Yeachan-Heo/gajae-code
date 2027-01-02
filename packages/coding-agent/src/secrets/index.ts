@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { isEnoent, logger, pathIsWithin } from "@gajae-code/utils";
 import { YAML } from "bun";
 import { type SecretEntry, SecretObfuscator } from "./obfuscator";
+import { MAX_SECRETS_ENTRY_COUNT, MAX_SECRETS_FILE_BYTES, MAX_SECRET_CONTENT_BYTES } from "./plain-secrets";
 import { compileSecretRegex } from "./regex";
 
 const PROCESS_SECRET_OBFUSCATION_KEY = randomBytes(32);
@@ -17,6 +18,14 @@ export {
 	createLinePreservingSecretRedactor,
 	type LinePreservingSecretRedactor,
 } from "./redact";
+export {
+	expandPlainSecretVariants,
+	MAX_PARTIAL_PREVIEW_SECRET_CONTEXT_BYTES,
+	MAX_SECRETS_ENTRY_COUNT,
+	MAX_SECRETS_FILE_BYTES,
+	MAX_SECRET_CONTENT_BYTES,
+	plainSecretVariants,
+} from "./plain-secrets";
 
 /** Unambiguous, length-safe identity for deduplication and policy pinning. */
 export function secretEntryKey(entry: Pick<SecretEntry, "type" | "content" | "flags">): string {
@@ -105,10 +114,31 @@ interface LoadSecretsFileResult {
 
 async function loadSecretsFile(filePath: string, scope: SecretsFileScope): Promise<LoadSecretsFileResult> {
 	try {
-		const text = await Bun.file(filePath).text();
+		const file = Bun.file(filePath);
+		if (file.size > MAX_SECRETS_FILE_BYTES) {
+			logger.warn("secrets.yml exceeds the maximum file size", {
+				path: filePath,
+				size: file.size,
+				limit: MAX_SECRETS_FILE_BYTES,
+			});
+			return { entries: [], failed: true };
+		}
+		const text = await file.text();
+		if (Buffer.byteLength(text, "utf-8") > MAX_SECRETS_FILE_BYTES) {
+			logger.warn("secrets.yml exceeds the maximum file size", { path: filePath, limit: MAX_SECRETS_FILE_BYTES });
+			return { entries: [], failed: true };
+		}
 		const raw = YAML.parse(text);
 		if (!Array.isArray(raw)) {
 			logger.warn("secrets.yml must be a YAML array", { path: filePath });
+			return { entries: [], failed: true };
+		}
+		if (raw.length > MAX_SECRETS_ENTRY_COUNT) {
+			logger.warn("secrets.yml exceeds the maximum entry count", {
+				path: filePath,
+				entries: raw.length,
+				limit: MAX_SECRETS_ENTRY_COUNT,
+			});
 			return { entries: [], failed: true };
 		}
 		const entries: SecretEntry[] = [];
@@ -162,6 +192,13 @@ function validateEntry(entry: unknown, filePath: string, index: number): entry i
 	}
 	if (typeof e.content !== "string" || e.content.length === 0) {
 		logger.warn(`secrets.yml[${index}]: content must be a non-empty string`, { path: filePath });
+		return false;
+	}
+	if (Buffer.byteLength(e.content, "utf-8") > MAX_SECRET_CONTENT_BYTES) {
+		logger.warn(`secrets.yml[${index}]: content exceeds the maximum secret length`, {
+			path: filePath,
+			limit: MAX_SECRET_CONTENT_BYTES,
+		});
 		return false;
 	}
 	if (e.mode !== undefined && e.mode !== "obfuscate" && e.mode !== "replace") {

@@ -142,6 +142,43 @@ describe("read oversized line handling (#9159)", () => {
 		});
 	});
 
+	test("malformed UTF-8 bytes do not expand the one-line both fallback past its budget", async () => {
+		const file = path.join(tempDir, "one-line-malformed-utf8.txt");
+		await Bun.write(file, new Uint8Array(60_000).fill(0xff));
+		const settings = baseSettings({ "read.receiptBudgetLines": 1 });
+		const tool = wrapToolWithMetaNotice(new ReadTool(createSession(tempDir, settings)));
+
+		const result = await tool.execute(
+			"local-both-malformed-utf8",
+			{ path: file, truncation: "both" },
+			undefined,
+			undefined,
+			createContext(settings, tempDir),
+		);
+		const text = textOf(result);
+		const body = result.details?.displayContent?.text ?? "";
+		const bodyBytes = Buffer.byteLength(body, "utf8");
+
+		expect(body.length).toBeGreaterThan(0);
+		expect(bodyBytes).toBeLessThanOrEqual(5_120);
+		expect(Buffer.from(body, "utf8").toString("utf8")).toBe(body);
+		expect(text).toContain("Showing last");
+		expect(text).not.toContain("Showing first 0");
+		expect(text).toContain("of line 1");
+		expect(result.details?.truncation?.lastLinePartial).toBe(true);
+		expect(result.details?.truncation?.outputBytes).toBe(bodyBytes);
+		expect(result.details?.meta?.truncation).toMatchObject({
+			direction: "tail",
+			truncatedBy: "bytes",
+			totalLines: 1,
+			totalBytes: 60_000,
+			outputLines: 1,
+			outputBytes: bodyBytes,
+			maxBytes: 10_240,
+			partialLine: { line: 1, bytes: bodyBytes, sourceBytes: 60_000 },
+		});
+	});
+
 	test("local single oversized line with truncation both and a zero-line receipt budget keeps an empty body", async () => {
 		const file = path.join(tempDir, "one-line-zero-budget.txt");
 		await Bun.write(file, OVERSIZED);

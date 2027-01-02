@@ -6,6 +6,7 @@ import type { AgentToolUpdateCallback } from "@gajae-code/agent-core";
 import { search } from "@gajae-code/natives";
 
 import { formatBytes, sanitizeText } from "@gajae-code/utils";
+import { expandPlainSecretVariants, MAX_PARTIAL_PREVIEW_SECRET_CONTEXT_BYTES } from "../secrets/plain-secrets";
 import { sanitizeWithOptionalSixelPassthrough } from "../utils/sixel";
 
 function sanitizeOutputChunk(rawChunk: string): string {
@@ -137,7 +138,12 @@ export function runWithOutputRedaction<T>(
 	redactionIncomplete = false,
 ): T {
 	return outputRedactionScope.run(
-		{ plainSecrets, redact, hasRegex: redact !== undefined && hasRegex, redactionIncomplete },
+		{
+			plainSecrets: expandPlainSecretVariants(plainSecrets),
+			redact,
+			hasRegex: redact !== undefined && hasRegex,
+			redactionIncomplete,
+		},
 		fn,
 	);
 }
@@ -213,25 +219,47 @@ export function maskActiveSecretsForArtifact(content: string): MaskedArtifactCon
 	);
 }
 
+function activePlainSecretContextBytesUncapped(): number {
+	let max = 0;
+	for (const secret of activePlainSecrets() ?? []) {
+		max = Math.max(max, Buffer.byteLength(secret, "utf-8"));
+	}
+	return max;
+}
+
+function plainSecretsExceedContextCap(secrets: readonly string[]): boolean {
+	for (const secret of secrets) {
+		if (Buffer.byteLength(secret, "utf-8") > MAX_PARTIAL_PREVIEW_SECRET_CONTEXT_BYTES) return true;
+	}
+	return false;
+}
+
+/** Bounded secret lookbehind retained by single-line tail/both capture. */
 export function activePlainSecretContextBytes(): number {
-	return (
-		activePlainSecrets()?.reduce((max, secret) => {
-			for (const value of [secret, sanitizeText(secret)]) {
-				max = Math.max(max, Buffer.byteLength(value, "utf-8"));
-			}
-			return max;
-		}, 0) ?? 0
-	);
+	return Math.min(activePlainSecretContextBytesUncapped(), MAX_PARTIAL_PREVIEW_SECRET_CONTEXT_BYTES);
+}
+
+/** Bounded secret lookbehind in UTF-16 code units for line context buffers. */
+export function activePlainSecretContextChars(): number {
+	let max = 0;
+	for (const secret of activePlainSecrets() ?? []) max = Math.max(max, secret.length);
+	return Math.min(max, MAX_PARTIAL_PREVIEW_SECRET_CONTEXT_BYTES);
 }
 
 /**
  * Partial previews crop a single line before outbound masking runs. A configured
  * regex can match across that crop, leaving a fragment that provider-side
  * redaction can no longer recognize, so partial previews fail closed whenever
- * regex masking is active or secret loading was incomplete.
+ * regex masking is active or secret loading was incomplete. Preview boundaries
+ * also fail closed when the configured plain-secret lookbehind exceeds the
+ * finite per-read context cap instead of retaining unbounded state.
  */
 export function partialPreviewMustBeSuppressed(): boolean {
-	return activeOutputRedactionHasRegex() || activeOutputRedactionIncomplete();
+	return (
+		activeOutputRedactionHasRegex() ||
+		activeOutputRedactionIncomplete() ||
+		activePlainSecretContextBytesUncapped() > MAX_PARTIAL_PREVIEW_SECRET_CONTEXT_BYTES
+	);
 }
 
 /**
@@ -533,6 +561,25 @@ function findUtf8BoundaryBackward(buf: Buffer, cut: number): number {
 // Byte-level truncation (windowed encoding)
 // =============================================================================
 
+function decodeBoundedBytes(slice: Buffer, maxBytes: number, mode: "head" | "tail"): ByteTruncationResult {
+	const text = slice.toString("utf-8");
+	const bytes = Buffer.byteLength(text, "utf-8");
+	if (bytes <= maxBytes) return { text, bytes };
+	// Lenient decoding of malformed bytes replaces each invalid byte with a
+	// three-byte U+FFFD, which can expand past the allocated byte budget. Clamp
+	// the decoded text so the emitted preview and its metadata stay within budget.
+	const buf = Buffer.from(text, "utf-8");
+	if (mode === "head") {
+		const end = findUtf8BoundaryBackward(buf, maxBytes);
+		if (end <= 0) return { text: "", bytes: 0 };
+		const bounded = buf.subarray(0, end);
+		return { text: bounded.toString("utf-8"), bytes: bounded.length };
+	}
+	const start = findUtf8BoundaryForward(buf, buf.length - maxBytes);
+	const bounded = buf.subarray(start);
+	return { text: bounded.toString("utf-8"), bytes: bounded.length };
+}
+
 function truncateBytesWindowed(
 	data: string | Uint8Array,
 	maxBytesRaw: number,
@@ -576,18 +623,16 @@ function truncateBytesWindowed(
 	// Uint8Array / Buffer path
 	// --------------------------
 	const buf = asBuffer(data);
-	if (buf.length <= maxBytes) return { text: buf.toString("utf-8"), bytes: buf.length };
+	if (buf.length <= maxBytes) return decodeBoundedBytes(buf, maxBytes, mode);
 
 	if (mode === "head") {
 		const end = findUtf8BoundaryBackward(buf, maxBytes);
 		if (end <= 0) return { text: "", bytes: 0 };
-		const slice = buf.subarray(0, end);
-		return { text: slice.toString("utf-8"), bytes: slice.length };
+		return decodeBoundedBytes(buf.subarray(0, end), maxBytes, "head");
 	} else {
 		const startAt = buf.length - maxBytes;
 		const start = findUtf8BoundaryForward(buf, startAt);
-		const slice = buf.subarray(start);
-		return { text: slice.toString("utf-8"), bytes: slice.length };
+		return decodeBoundedBytes(buf.subarray(start), maxBytes, "tail");
 	}
 }
 
@@ -638,6 +683,7 @@ export function truncateTailBytesWithSecretAwareness(
 	const tail = truncateTailBytes(data, maxBytes);
 	const activeSecrets = secrets ?? activePlainSecrets();
 	if (tail.bytes === 0 || !activeSecrets?.some(secret => secret.length > 0)) return tail;
+	if (plainSecretsExceedContextCap(activeSecrets)) return { text: "", bytes: 0 };
 	const sourceBytes = typeof data === "string" ? Buffer.byteLength(data, "utf-8") : asBuffer(data).length;
 	if (sourceBytes <= maxBytes) return tail;
 	const source = typeof data === "string" ? data : asBuffer(data).toString("utf-8");
@@ -681,6 +727,7 @@ export function truncateHeadBytesWithSecretAwareness(
 	const head = truncateHeadBytes(data, maxBytes);
 	const activeSecrets = secrets ?? activePlainSecrets();
 	if (head.bytes === 0 || !activeSecrets?.some(secret => secret.length > 0)) return head;
+	if (plainSecretsExceedContextCap(activeSecrets)) return { text: "", bytes: 0 };
 	const source = typeof data === "string" ? data : asBuffer(data).toString("utf-8");
 	let cut = head.text.length;
 	while (cut > 0) {
@@ -988,8 +1035,7 @@ export function truncateTail(content: string, options: TruncationOptions = {}): 
 				// Window the line substring to avoid materializing a giant string,
 				// keeping a bounded prefix as context for secret-crossing detection.
 				const windowStart = Math.max(lineStart, end - maxBytes);
-				const secretContextChars =
-					activePlainSecrets()?.reduce((max, secret) => Math.max(max, secret.length), 0) ?? 0;
+				const secretContextChars = activePlainSecretContextChars();
 				const window = content.substring(Math.max(lineStart, windowStart - secretContextChars), end);
 				const tail = truncateTailBytesWithSecretAwareness(window, maxBytes);
 				return partialTailResult(tail, totalLines, totalBytes);
@@ -2182,7 +2228,7 @@ export class OutputSink {
 		if (view && (view.match !== undefined || this.#redact !== undefined)) this.#matchSource = new TailChunkQueue();
 		this.#sourceTruncated = sourceTruncated;
 		if (sourceTruncated && this.#matchSource) this.#matchSourceTrimmed = true;
-		this.#plainSecretContextChars = this.#plainSecrets?.reduce((max, secret) => Math.max(max, secret.length), 0) ?? 0;
+		this.#plainSecretContextChars = activePlainSecretContextChars();
 		this.#matchSourceContextBytes = activePlainSecretContextBytes();
 		this.#matchSourceBudget = matchSourceBudget;
 		if (this.#matchSource && this.#matchSourceBudget) {

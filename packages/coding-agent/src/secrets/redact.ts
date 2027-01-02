@@ -1,6 +1,6 @@
-import { sanitizeDisplayLine, sanitizeText } from "@gajae-code/utils";
 import { type ExcerptSecretRange, findExcerptSecretRanges } from "../session/internal/mask-excerpt-secrets";
 import type { SecretEntry } from "./obfuscator";
+import { plainSecretVariants } from "./plain-secrets";
 import { compileSecretRegex } from "./regex";
 
 const REDACTED = "[REDACTED]";
@@ -50,15 +50,6 @@ function redactMatchPreservingLines(match: string): string {
 	return output;
 }
 
-function displaySecretForm(content: string): string {
-	const lineSafe = content
-		.replace(/\r\n?|\u2028|\u2029/gu, "\n")
-		.split("\n")
-		.map(line => sanitizeDisplayLine(line))
-		.join("\n");
-	return sanitizeDisplayLine(lineSafe.replace(/[\t\u2028\u2029]+/gu, " "));
-}
-
 /**
  * Build a non-reversible redactor covering every configured secret type. Unlike
  * the session obfuscator it keeps newline characters inside multiline matches,
@@ -73,13 +64,8 @@ export function createLinePreservingSecretRedactor(entries: readonly SecretEntry
 		// Captured output passes through sanitizeText before outbound redaction, so a
 		// configured secret (for example a CRLF private key) can reach the redactor in
 		// a normalized form that no longer matches the literal configured value.
-		const displayForm = displaySecretForm(entry.content);
-		const variants =
-			displayForm.trim().length === 0
-				? [entry.content, sanitizeText(entry.content)]
-				: [entry.content, sanitizeText(entry.content), displayForm];
-		for (const value of variants) {
-			if (value.length === 0 || seenPlain.has(value)) continue;
+		for (const value of plainSecretVariants(entry.content)) {
+			if (seenPlain.has(value)) continue;
 			seenPlain.add(value);
 			plain.push(value);
 		}

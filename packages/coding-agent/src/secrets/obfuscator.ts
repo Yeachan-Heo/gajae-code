@@ -15,6 +15,7 @@ import {
 	type SessionContext,
 	transferSessionMessageIdentity,
 } from "../session/session-manager";
+import { plainSecretVariants } from "./plain-secrets";
 import { compileSecretRegex } from "./regex";
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -218,6 +219,31 @@ export class SecretObfuscator {
 					this.#regexEntries.push({ regex, mode, replacement: entry.replacement });
 				} catch {
 					// Invalid regex — skip silently (validation happens at load time)
+				}
+			}
+		}
+		// Captured output is sanitized before reaching the provider, so a configured
+		// plain secret can appear in its sanitized or display form. Register those
+		// variants against the same placeholder/replacement as the raw value.
+		for (const entry of entries) {
+			if (entry.type !== "plain") continue;
+			const mode = entry.mode ?? "obfuscate";
+			if (mode === "obfuscate") {
+				const mappingIndex = this.#obfuscateIndexBySecret.get(entry.content);
+				if (mappingIndex === undefined) continue;
+				for (const variant of plainSecretVariants(entry.content)) {
+					if (variant === entry.content) continue;
+					if (this.#plainMappings.has(variant) || this.#replaceMappings.has(variant)) continue;
+					this.#plainMappings.set(variant, mappingIndex);
+					this.#obfuscateIndexBySecret.set(variant, mappingIndex);
+				}
+			} else {
+				const replacement = this.#replaceMappings.get(entry.content);
+				if (replacement === undefined) continue;
+				for (const variant of plainSecretVariants(entry.content)) {
+					if (variant === entry.content) continue;
+					if (this.#plainMappings.has(variant) || this.#replaceMappings.has(variant)) continue;
+					this.#replaceMappings.set(variant, replacement);
 				}
 			}
 		}
