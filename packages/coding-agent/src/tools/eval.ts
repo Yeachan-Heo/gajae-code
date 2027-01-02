@@ -480,6 +480,9 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 						return allocated;
 					}, "publication");
 					assertActive();
+					// Allocation refusal is an execution authorization decision, not a late save:
+					// callers must still observe the original refusal instead of a successful result.
+					if (outcome.status === "failed") throw outcome.error;
 					if (outcome.status === "settled") {
 						artifactPath = outcome.value.path;
 						artifactId = outcome.value.id;

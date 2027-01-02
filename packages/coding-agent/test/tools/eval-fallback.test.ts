@@ -419,21 +419,41 @@ describe("EvalTool path-only artifact saves", () => {
 		}
 	});
 
-	it("reports a failed path-only eval reservation without private details", async () => {
+	it("forwards a path-only eval allocation refusal without running cells", async () => {
+		const refusal = new Error("artifact allocation refused");
 		const allocateOutputArtifact = vi.fn(async () => {
-			throw new Error("/private/session artifact://bogus");
+			throw refusal;
 		});
 		stubLargeJsCell();
-		const result = await wrappedEval(artifactSession(allocateOutputArtifact));
-		const text = textOf(result);
+		await expect(wrappedEval(artifactSession(allocateOutputArtifact))).rejects.toBe(refusal);
 		expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
-		expect(evalIndex.jsBackend.execute).toHaveBeenCalledTimes(1);
-		expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(12 * 1024);
-		expect(text).toContain("Artifact storage failed: no artifact reference is available");
-		expect(text).not.toContain("artifact://");
-		expect(text).not.toContain("/private/session");
-		expect(JSON.stringify(result)).not.toContain("/private/session");
-		expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
+		expect(evalIndex.jsBackend.execute).not.toHaveBeenCalled();
+	});
+
+	it("reports a failed path-only eval publication without private details", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "eval-artifact-publish-fail-"));
+		const victim = path.join(root, "victim.log");
+		const artifactPath = path.join(root, "0.eval.log");
+		await fs.writeFile(victim, "SECRET-VICTIM", { mode: 0o600 });
+		await fs.symlink(victim, artifactPath);
+		const allocateOutputArtifact = vi.fn(async () => ({ id: "0", path: artifactPath }));
+		stubLargeJsCell();
+		try {
+			const result = await wrappedEval(artifactSession(allocateOutputArtifact));
+			const text = textOf(result);
+			expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+			expect(evalIndex.jsBackend.execute).toHaveBeenCalledTimes(1);
+			expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(12 * 1024);
+			expect(text).toContain("Artifact storage failed: failed: artifact save rejected");
+			expect(text).not.toContain("artifact://");
+			expect(text).not.toContain("artifact_destination_symlink");
+			expect(text).not.toContain("/private/session");
+			expect(JSON.stringify(result)).not.toContain("/private/session");
+			expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
+			expect(await fs.readFile(victim, "utf8")).toBe("SECRET-VICTIM");
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
 	});
 
 	it("bounds a path-only eval publication that never settles", async () => {
