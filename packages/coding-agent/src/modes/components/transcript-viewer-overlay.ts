@@ -75,13 +75,20 @@ export type TranscriptViewState = {
 	followingTail: boolean;
 };
 
+export type TranscriptViewerPerfCountersSnapshot = {
+	layoutCacheHits: number;
+	layoutCacheMisses: number;
+	refreshRuns: number;
+	rebuildRuns: number;
+};
+
 export const __transcriptViewerPerfCounters = {
 	enabled: false,
 	layoutCacheHits: 0,
 	layoutCacheMisses: 0,
 	refreshRuns: 0,
 	rebuildRuns: 0,
-	snapshot() {
+	snapshot(): TranscriptViewerPerfCountersSnapshot {
 		return {
 			layoutCacheHits: this.layoutCacheHits,
 			layoutCacheMisses: this.layoutCacheMisses,
@@ -528,7 +535,7 @@ export class TranscriptViewerOverlay extends Container {
 		this.#layoutCache.clear();
 		this.#richLayoutCache.clear();
 	}
-	protected refreshWhenEntriesChanged(preserveLayoutCache: boolean): void {
+	refreshWhenEntriesChanged(preserveLayoutCache: boolean): void {
 		if (this.#options.getEntries() === this.#entries) return;
 		this.refresh(undefined, preserveLayoutCache);
 	}

@@ -18,8 +18,13 @@ import {
 	__sessionObserverPathCounters,
 	__sessionObserverProjectionCounters,
 	SessionObserverOverlayComponent,
+	type SessionObserverPathCountersSnapshot,
+	type SessionObserverProjectionCountersSnapshot,
 } from "../src/modes/components/session-observer-overlay";
-import { __transcriptViewerPerfCounters } from "../src/modes/components/transcript-viewer-overlay";
+import {
+	__transcriptViewerPerfCounters,
+	type TranscriptViewerPerfCountersSnapshot,
+} from "../src/modes/components/transcript-viewer-overlay";
 import { initTheme } from "../src/modes/theme/theme";
 import type { ObservableSession } from "../src/modes/session-observer-registry";
 import type { RetainedSubsessionSummary } from "../src/sdk/subsession-service";
@@ -32,9 +37,9 @@ type ScenarioResult = {
 	rssBytes: number;
 	peakRssBytes: number;
 	counters: {
-		projection: ReturnType<typeof __sessionObserverProjectionCounters.snapshot>;
-		viewer: ReturnType<typeof __transcriptViewerPerfCounters.snapshot>;
-		path: ReturnType<typeof __sessionObserverPathCounters.snapshot>;
+		projection: SessionObserverProjectionCountersSnapshot;
+		viewer: TranscriptViewerPerfCountersSnapshot;
+		path: SessionObserverPathCountersSnapshot;
 	};
 };
 
@@ -359,7 +364,7 @@ async function runSize(sizeMb: number, scenariosToRun: Set<string>): Promise<Siz
 		const built = generateSession(file, targetBytes);
 		const fileBytes = fs.statSync(file).size;
 		const results: Record<string, ScenarioResult> = {};
-		const log = (name: string) => console.error(`[bench ${sizeMb}MB] ${name}`);
+		const log = (name: string) => process.stderr.write(`[bench ${sizeMb}MB] ${name}\n`);
 		__sessionObserverProjectionCounters.enable();
 		__transcriptViewerPerfCounters.enable();
 		__sessionObserverPathCounters.enable();
@@ -577,4 +582,4 @@ const output: SizeResult[] = [];
 for (const size of sizes) {
 	output.push(await runSize(size, scenarios));
 }
-console.log(JSON.stringify(output, null, 2));
+process.stdout.write(`${JSON.stringify(output, null, 2)}\n`);

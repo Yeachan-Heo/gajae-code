@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, test } from "bun:test";
-import * as fs from "node:fs";
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "../src/config/settings";
@@ -112,15 +112,15 @@ function disableCounters(): void {
 	__transcriptViewerPerfCounters.disable();
 }
 
-function tempSession(): { file: string; lastId: string; cleanup: () => void } {
-	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-hub-hot-path-"));
+async function tempSession(): Promise<{ file: string; lastId: string; cleanup: () => Promise<void> }> {
+	const directory = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-hub-hot-path-"));
 	const file = path.join(directory, "session.jsonl");
 	const built = buildTranscript();
-	fs.writeFileSync(file, built.content);
+	await Bun.write(file, built.content);
 	return {
 		file,
 		lastId: built.lastId,
-		cleanup: () => fs.rmSync(directory, { recursive: true, force: true }),
+		cleanup: () => fs.rm(directory, { recursive: true, force: true }),
 	};
 }
 
@@ -138,7 +138,7 @@ function observedSession(file: string): ObservableSession {
 
 describe("Agent Hub transcript hot path counters", () => {
 	test("deferred appends extend the rich prefix and keep historical layouts", async () => {
-		const { file, lastId, cleanup } = tempSession();
+		const { file, lastId, cleanup } = await tempSession();
 		const session = observedSession(file);
 		const overlay = makeOverlay(session);
 		try {
@@ -150,7 +150,7 @@ describe("Agent Hub transcript hot path counters", () => {
 			let parent = lastId;
 			for (let index = 0; index < 2; index++) {
 				const id = `append-${index}`;
-				fs.appendFileSync(file, record(id, parent, { role: "user", content: `APPEND-${index}`, timestamp: 1 }));
+				await fs.appendFile(file, record(id, parent, { role: "user", content: `APPEND-${index}`, timestamp: 1 }));
 				parent = id;
 				overlay.refreshFromRegistry();
 				await waitFor(() => overlay.renderHubDetail(120, 40).join("\n").includes(`APPEND-${index}`));
@@ -174,12 +174,12 @@ describe("Agent Hub transcript hot path counters", () => {
 		} finally {
 			disableCounters();
 			overlay.dispose();
-			cleanup();
+			await cleanup();
 		}
 	});
 
 	test("a no-change deferred refresh does not rebuild viewer layouts", async () => {
-		const { file, cleanup } = tempSession();
+		const { file, cleanup } = await tempSession();
 		const session = observedSession(file);
 		const overlay = makeOverlay(session);
 		try {
@@ -199,12 +199,12 @@ describe("Agent Hub transcript hot path counters", () => {
 		} finally {
 			disableCounters();
 			overlay.dispose();
-			cleanup();
+			await cleanup();
 		}
 	});
 
 	test("streaming live assistant updates rebuild only the suffix", async () => {
-		const { file, cleanup } = tempSession();
+		const { file, cleanup } = await tempSession();
 		const session = observedSession(file);
 		const overlay = makeOverlay(session);
 		try {
@@ -239,12 +239,12 @@ describe("Agent Hub transcript hot path counters", () => {
 		} finally {
 			disableCounters();
 			overlay.dispose();
-			cleanup();
+			await cleanup();
 		}
 	});
 
 	test("settlement changes do not invalidate cached history layouts", async () => {
-		const { file, cleanup } = tempSession();
+		const { file, cleanup } = await tempSession();
 		const session = observedSession(file);
 		const overlay = makeOverlay(session);
 		try {
@@ -264,7 +264,7 @@ describe("Agent Hub transcript hot path counters", () => {
 		} finally {
 			disableCounters();
 			overlay.dispose();
-			cleanup();
+			await cleanup();
 		}
 	});
 });

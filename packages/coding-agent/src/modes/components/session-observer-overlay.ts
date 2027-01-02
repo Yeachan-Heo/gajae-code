@@ -191,6 +191,14 @@ type LeafCacheUpdate = {
 	preserveLayoutCache: boolean;
 };
 
+export type SessionObserverProjectionCountersSnapshot = {
+	projectionFullRuns: number;
+	projectionIncrementalRuns: number;
+	sourceMessagesProjected: number;
+	projectedEntriesAppended: number;
+	resultPatchCount: number;
+};
+
 export const __sessionObserverProjectionCounters = {
 	enabled: false,
 	projectionFullRuns: 0,
@@ -198,7 +206,7 @@ export const __sessionObserverProjectionCounters = {
 	sourceMessagesProjected: 0,
 	projectedEntriesAppended: 0,
 	resultPatchCount: 0,
-	snapshot() {
+	snapshot(): SessionObserverProjectionCountersSnapshot {
 		return {
 			projectionFullRuns: this.projectionFullRuns,
 			projectionIncrementalRuns: this.projectionIncrementalRuns,
@@ -222,12 +230,20 @@ export const __sessionObserverProjectionCounters = {
 	},
 };
 
-function recordProjectionCounter(
-	counter: keyof ReturnType<typeof __sessionObserverProjectionCounters.snapshot>,
-	amount = 1,
-): void {
+function recordProjectionCounter(counter: keyof SessionObserverProjectionCountersSnapshot, amount = 1): void {
 	if (__sessionObserverProjectionCounters.enabled) __sessionObserverProjectionCounters[counter] += amount;
 }
+
+export type SessionObserverPathCountersSnapshot = {
+	entriesRecomputes: number;
+	richPrefixBuilds: number;
+	richPrefixExtensions: number;
+	richSuffixBuilds: number;
+	contextRecomputes: number;
+	snapshotBytesRead: number;
+	sliceBytesRead: number;
+	splitBytesRead: number;
+};
 
 export const __sessionObserverPathCounters = {
 	enabled: false,
@@ -239,7 +255,7 @@ export const __sessionObserverPathCounters = {
 	snapshotBytesRead: 0,
 	sliceBytesRead: 0,
 	splitBytesRead: 0,
-	snapshot() {
+	snapshot(): SessionObserverPathCountersSnapshot {
 		return {
 			entriesRecomputes: this.entriesRecomputes,
 			richPrefixBuilds: this.richPrefixBuilds,
@@ -269,7 +285,7 @@ export const __sessionObserverPathCounters = {
 	},
 };
 
-function recordPathCounter(counter: keyof ReturnType<typeof __sessionObserverPathCounters.snapshot>, amount = 1): void {
+function recordPathCounter(counter: keyof SessionObserverPathCountersSnapshot, amount = 1): void {
 	if (__sessionObserverPathCounters.enabled) __sessionObserverPathCounters[counter] += amount;
 }
 
@@ -294,7 +310,7 @@ type RichPrefixCache = {
 	summaryEntries: TranscriptViewerEntry[];
 };
 
-const ENTRY_EXTENSION_BASE = new WeakMap<readonly SessionMessageEntry[], readonly SessionMessageEntry[]>();
+const ENTRY_EXTENSION_BASE = new WeakMap<readonly SessionMessageEntry[], WeakRef<readonly SessionMessageEntry[]>>();
 
 function extendSessionEntries(
 	previous: SessionMessageEntry[],
@@ -303,7 +319,7 @@ function extendSessionEntries(
 	if (!isMessageEntryPrefix(previous, reconstructed)) return reconstructed;
 	if (reconstructed.length === previous.length) return previous;
 	const merged = [...previous, ...reconstructed.slice(previous.length)];
-	ENTRY_EXTENSION_BASE.set(merged, previous);
+	ENTRY_EXTENSION_BASE.set(merged, new WeakRef(previous));
 	return merged;
 }
 type RichSuffixPending = {
@@ -2052,7 +2068,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		recordPathCounter("entriesRecomputes");
 		const host = this.#transcriptHost();
 		const hostKey = richHostKey(host);
-		const extensionBase = ENTRY_EXTENSION_BASE.get(sourceEntries);
+		const extensionBase = ENTRY_EXTENSION_BASE.get(sourceEntries)?.deref();
 		const reusablePrefix =
 			this.#richPrefix &&
 			this.#richPrefix.hostKey === hostKey &&
@@ -2066,6 +2082,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		} else if (reusablePrefix.source !== sourceEntries) {
 			this.#extendRichPrefix(reusablePrefix, sourceEntries, host);
 		}
+		ENTRY_EXTENSION_BASE.delete(sourceEntries);
 		const prefix = this.#richPrefix!;
 
 		const liveMessageAppended = liveMessage !== undefined && sourceEntries.at(-1)?.message !== liveMessage;
