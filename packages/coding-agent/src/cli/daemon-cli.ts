@@ -17,10 +17,12 @@ import type {
 import {
 	DAEMON_ACTION_TOKENS,
 	daemonOperationOutcome,
+	daemonResultWarnings,
 	formatDaemonResult,
 	formatDaemonStatus,
 	resolveDaemonAction,
 } from "../daemon/operator-contract";
+import { COMPILED_RELOAD_WARNING } from "../daemon/runtime";
 import { runChatDaemonInternal } from "../sdk/bus/chat-daemon-cli";
 import { requireDaemonInternalOwnerId } from "../sdk/bus/daemon-internal-cli-args";
 import { PublicCommandFailure, type PublicDaemonTargetOutcome } from "./public-command-errors";
@@ -206,7 +208,21 @@ export async function runDaemonCommand(cmd: DaemonCommandArgs, deps: DaemonComma
 	deps.onResults?.(results);
 	const writeStdout = deps.writeStdout ?? ((text: string) => void process.stdout.write(text));
 	if (cmd.json) {
-		writeStdout(`${JSON.stringify(results, null, 2)}\n`);
+		const presentation = results.map(result => {
+			if (result.action !== "stop") return result;
+			const stripStatus = (status: DaemonStatus | undefined): DaemonStatus | undefined => {
+				if (!status || status.runtime.warning !== COMPILED_RELOAD_WARNING) return status;
+				const { warning: _warning, ...runtime } = status.runtime;
+				return { ...status, runtime };
+			};
+			return {
+				...result,
+				warnings: daemonResultWarnings(result),
+				...(result.before ? { before: stripStatus(result.before) } : {}),
+				...(result.after ? { after: stripStatus(result.after) } : {}),
+			};
+		});
+		writeStdout(`${JSON.stringify(presentation, null, 2)}\n`);
 	} else {
 		writeStdout(`${results.map(formatDaemonResult).join("\n")}\n`);
 	}
