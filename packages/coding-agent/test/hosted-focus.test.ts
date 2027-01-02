@@ -689,6 +689,62 @@ test("late prompt acceptance after the local timeout reconciles the original pro
 	await f.service.dispose();
 });
 
+test("rejected steer during turn replacement reconciles to the new turn and preserves the draft", async () => {
+	const f = await fixture();
+	const response = Promise.withResolvers<"queued">();
+	let body = "old turn";
+	f.children.get("alpha")!.read = async () => ({
+		entries: [{ id: "stream", text: JSON.stringify({ role: "assistant", body }) }],
+		truncated: false,
+		retentionGap: false,
+	});
+	f.listeners.get("alpha")?.({ type: "agent_end", messages: [] });
+	await flush();
+	expect(f.view()).toContain("old turn");
+	f.children.get("alpha")!.steer = () => response.promise;
+	f.keys("i", "retained", "\r");
+	await flush();
+	body = "new turn";
+	await f.service.prompt(f.a.handle, "next", "replacement");
+	f.overlay.refreshFromRegistry();
+	f.listeners.get("alpha")?.({ type: "agent_start" });
+	await flush();
+	response.reject(Object.assign(new Error("The expected run is not active."), { code: "turn_not_active" }));
+	await flush();
+	await flush();
+	expect(f.view()).toContain("new turn");
+	expect(f.view()).not.toContain("old turn");
+	expect(f.view()).toContain("The expected run is not active.");
+	f.keys("i");
+	expect(f.view()).toContain("retained");
+	f.overlay.dispose();
+	await f.service.dispose();
+});
+
+test("reselecting the selected hosted child reattaches a lost detail", async () => {
+	const f = await fixture();
+	let body = "old turn";
+	f.children.get("alpha")!.read = async () => ({
+		entries: [{ id: "stream", text: JSON.stringify({ role: "assistant", body }) }],
+		truncated: false,
+		retentionGap: false,
+	});
+	f.listeners.get("alpha")?.({ type: "agent_end", messages: [] });
+	await flush();
+	expect(f.view()).toContain("old turn");
+	body = "new turn";
+	await f.service.prompt(f.a.handle, "next", "replacement");
+	f.listeners.get("alpha")?.({ type: "agent_start" });
+	await flush();
+	expect(f.view()).toContain("Child attachment or run unavailable");
+	expect(f.overlay.focusChild("alpha")).toBe(true);
+	await flush();
+	expect(f.view()).toContain("new turn");
+	expect(f.view()).not.toContain("old turn");
+	f.overlay.dispose();
+	await f.service.dispose();
+});
+
 test("recoverable transcript read failure reattaches on same-target refresh", async () => {
 	const f = await fixture();
 	const alpha = f.children.get("alpha")!;

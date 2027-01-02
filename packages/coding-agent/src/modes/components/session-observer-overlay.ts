@@ -815,10 +815,11 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		if (this.#selectedKey === key) {
 			if (
 				!options.preview &&
-				this.#deferTranscriptLoad &&
-				(this.#desiredDeferredLoad?.preview === true ||
-					this.#inFlightDeferredLoad?.preview === true ||
-					(this.#cache?.windowStartOffset ?? 0) > 0)
+				(key.startsWith("GJC:") ||
+					(this.#deferTranscriptLoad &&
+						(this.#desiredDeferredLoad?.preview === true ||
+							this.#inFlightDeferredLoad?.preview === true ||
+							(this.#cache?.windowStartOffset ?? 0) > 0)))
 			) {
 				this.#refreshCurrentSource();
 			}
@@ -926,7 +927,6 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.#sending = true;
 		this.#notice = "Sending… Navigation locked";
 		this.#requestRender();
-		let refreshAfter = false;
 		try {
 			if (recipient) {
 				const { target } = recipient;
@@ -937,7 +937,6 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 					this.#assertRecipient(recipient);
 					const turn = await recipient.prompt(text);
 					this.#notice = `Prompt accepted for ${target.sessionId} · turn ${turn.clientRef}.`;
-					refreshAfter = true;
 				} else if (recipient.running) {
 					this.#assertRecipient(recipient);
 					const status = await recipient.steer(text);
@@ -945,12 +944,10 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 						status === "queued"
 							? `Steer queued for ${target.sessionId}; takes effect at its next steering boundary.`
 							: `Steer acknowledged for ${target.sessionId}.`;
-					refreshAfter = true;
 				} else {
 					this.#assertPromptable(recipient);
 					const turn = await recipient.prompt(text, null);
 					this.#notice = `Prompt accepted for ${target.sessionId} · turn ${turn.clientRef}.`;
-					refreshAfter = true;
 				}
 			} else {
 				if (!this.#intervene || task?.status !== "active")
@@ -967,8 +964,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			if (this.#selectedKey) this.#drafts.set(this.#selectedKey, this.#composer.getValue());
 		} finally {
 			this.#sending = false;
-			if (refreshAfter && this.#selectedKey?.startsWith("GJC:"))
-				this.#refreshCurrentSource({ preserveNotice: true });
+			if (this.#selectedKey?.startsWith("GJC:")) this.#refreshCurrentSource({ preserveNotice: true });
 			this.#requestRender();
 		}
 	}
