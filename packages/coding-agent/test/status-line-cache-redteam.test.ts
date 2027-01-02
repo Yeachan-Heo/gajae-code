@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
 import * as fs from "node:fs";
+import { visibleWidth } from "@gajae-code/tui";
 import { getProjectDir, setProjectDir } from "@gajae-code/utils";
 import { resetSettingsForTest, Settings } from "../src/config/settings";
 import * as statusLineGh from "../src/modes/components/status-line/gh";
@@ -124,6 +125,30 @@ describe("StatusLineComponent cache red-team coverage", () => {
 		await tick();
 		expect(statusSpy).toHaveBeenCalledTimes(1);
 	});
+
+	it("resizes while a Git status refresh is pending without starting another lookup", async () => {
+		spyOn(git.head, "resolveSync").mockImplementation(() => refHead("feature/resize"));
+		const pending = Promise.withResolvers<git.GitStatusSummary | null>();
+		const summary = spyOn(git.status, "summary").mockReturnValue(pending.promise);
+		const component = new StatusLineComponent(makeSession(), { version: "redteam" });
+		component.updateSettings({ preset: "custom", leftSegments: ["git"], rightSegments: [] });
+
+		try {
+			const wide = component.render(434);
+			await tick();
+			expect(summary).toHaveBeenCalledTimes(1);
+			expect(wide.some(row => visibleWidth(row) > 201)).toBe(true);
+			const narrow = component.render(201);
+			expect(text(narrow)).toContain("feature/resize");
+			for (const row of narrow) expect(visibleWidth(row)).toBeLessThanOrEqual(201);
+			await tick();
+			expect(summary).toHaveBeenCalledTimes(1);
+		} finally {
+			pending.resolve(null);
+			await tick();
+		}
+	});
+
 	it("limits branch resolution inside TTL and refreshes once at the TTL boundary", () => {
 		let now = 50_000;
 		spyOn(Date, "now").mockImplementation(() => now);
