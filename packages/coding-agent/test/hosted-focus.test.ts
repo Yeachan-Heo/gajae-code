@@ -92,6 +92,24 @@ async function fixture() {
 	await flush();
 	return { keys, view, listeners, children, sent, overlay, service, registry, a, closed: () => closed };
 }
+async function replacedTurnSteer(next: (call: number) => Promise<"queued" | "acknowledged">) {
+	const f = await fixture();
+	const child = f.children.get("alpha")!;
+	const refs: string[] = [];
+	const turns: SubsessionTurn[] = [];
+	child.steer = async (_text, ref, turn) => {
+		refs.push(ref);
+		turns.push(turn);
+		if (refs.length === 1) throw Object.assign(new Error("lost"), { phase: "ambiguous" });
+		return next(refs.length);
+	};
+	f.keys("i", "retain", "\r");
+	await flush();
+	const replacement = await f.service.prompt(f.a.handle, "next", "replacement");
+	f.overlay.refreshFromRegistry();
+	await flush();
+	return { f, child, refs, turns, replacement };
+}
 test("hosted focus follows tools, restores manual anchors and isolates drafts", async () => {
 	const f = await fixture();
 	expect(f.view()).toContain("alpha line 23");
@@ -741,6 +759,171 @@ test("reselecting the selected hosted child reattaches a lost detail", async () 
 	await flush();
 	expect(f.view()).toContain("new turn");
 	expect(f.view()).not.toContain("old turn");
+	f.overlay.dispose();
+	await f.service.dispose();
+});
+
+test("unconfirmed steer stays bound to its replaced turn and reconciles instead of resending on the successor", async () => {
+	const { f, child, refs, turns, replacement } = await replacedTurnSteer(async () => "acknowledged");
+	expect(f.view()).toContain("Delivery unconfirmed");
+	expect(f.view()).toContain("Ctrl+X");
+	f.keys("i");
+	expect(f.view()).toContain("retain");
+	expect(f.view()).toContain("Delivery unconfirmed");
+	f.keys("\r");
+	await flush();
+	expect(refs).toHaveLength(2);
+	expect(refs[1]).toBe(refs[0]);
+	expect(turns[1]).toEqual(child.initialTurn);
+	expect(turns[1]).not.toEqual(replacement);
+	expect(f.view()).toContain("Steer acknowledged for alpha.");
+	expect(f.view()).not.toContain("Delivery unconfirmed");
+	f.keys("i");
+	expect(f.view()).not.toContain("retain");
+	f.overlay.dispose();
+	await f.service.dispose();
+});
+
+test("unconfirmed steer on a replaced turn reconciles to a confirmed rejection and unblocks the successor", async () => {
+	const { f, child, refs, turns, replacement } = await replacedTurnSteer(async call => {
+		if (call === 2) throw Object.assign(new Error("The expected run is not active."), { code: "turn_not_active" });
+		return "queued";
+	});
+	f.keys("i");
+	expect(f.view()).toContain("retain");
+	f.keys("\r");
+	await flush();
+	expect(refs).toHaveLength(2);
+	expect(refs[1]).toBe(refs[0]);
+	expect(turns[1]).toEqual(child.initialTurn);
+	expect(f.view()).toContain("The expected run is not active.");
+	expect(f.view()).not.toContain("Delivery unconfirmed");
+	expect(f.view()).toContain("retain");
+	f.keys("!", "\r");
+	await flush();
+	expect(refs).toHaveLength(3);
+	expect(refs[2]).not.toBe(refs[0]);
+	expect(turns[2]).toEqual(replacement);
+	expect(f.view()).toContain("Steer queued for alpha");
+	f.overlay.dispose();
+	await f.service.dispose();
+});
+
+test("explicit abandonment releases a replaced-turn steer for a new successor request", async () => {
+	const { f, refs, turns, replacement } = await replacedTurnSteer(async () => "queued");
+	expect(f.view()).toContain("Delivery unconfirmed");
+	f.keys("x");
+	expect(f.view()).not.toContain("Delivery unconfirmed");
+	expect(f.view()).toContain("Unconfirmed steer abandoned");
+	f.keys("i");
+	expect(f.view()).toContain("retain");
+	f.keys("\r");
+	await flush();
+	expect(refs).toHaveLength(2);
+	expect(refs[1]).not.toBe(refs[0]);
+	expect(turns[1]).toEqual(replacement);
+	expect(f.view()).toContain("Steer queued for alpha");
+	f.overlay.dispose();
+	await f.service.dispose();
+});
+
+test("Ctrl+X abandons an unconfirmed replaced-turn steer from the composer", async () => {
+	const { f, refs, turns, replacement } = await replacedTurnSteer(async () => "queued");
+	f.keys("i");
+	expect(f.view()).toContain("retain");
+	f.keys("\x18");
+	expect(f.view()).toContain("Unconfirmed steer abandoned");
+	expect(f.view()).not.toContain("Delivery unconfirmed");
+	f.keys("\r");
+	await flush();
+	expect(refs).toHaveLength(2);
+	expect(refs[1]).not.toBe(refs[0]);
+	expect(turns[1]).toEqual(replacement);
+	f.overlay.dispose();
+	await f.service.dispose();
+});
+
+test("unconfirmed replaced-turn steer survives switching sessions and reconciling afterward", async () => {
+	const { f, child, refs, turns } = await replacedTurnSteer(async () => "acknowledged");
+	f.keys("]");
+	await flush();
+	expect(f.view()).toContain("beta line 23");
+	f.keys("[");
+	await flush();
+	expect(f.view()).toContain("Delivery unconfirmed");
+	f.keys("i");
+	expect(f.view()).toContain("retain");
+	f.keys("\r");
+	await flush();
+	expect(refs).toHaveLength(2);
+	expect(refs[1]).toBe(refs[0]);
+	expect(turns[1]).toEqual(child.initialTurn);
+	expect(f.view()).toContain("Steer acknowledged");
+	f.overlay.dispose();
+	await f.service.dispose();
+});
+
+test("closing and reopening the Hub restores an unresolved replaced-turn steer", async () => {
+	const { f, child, refs, turns } = await replacedTurnSteer(async () => "acknowledged");
+	f.overlay.dispose();
+	const reopened = new SessionObserverOverlayComponent(f.registry, () => {}, [], {
+		hosted: () => f.service.focusRoster(),
+		service: f.service,
+	});
+	await flush();
+	const reopenedView = () => Bun.stripANSI(reopened.render(80).join("\n"));
+	expect(reopenedView()).toContain("Delivery unconfirmed");
+	reopened.handleInput("i");
+	expect(reopenedView()).toContain("retain");
+	reopened.handleInput("\r");
+	await flush();
+	expect(refs).toHaveLength(2);
+	expect(refs[1]).toBe(refs[0]);
+	expect(turns[1]).toEqual(child.initialTurn);
+	expect(reopenedView()).toContain("Steer acknowledged");
+	reopened.dispose();
+	await f.service.dispose();
+});
+
+test("unconfirmed replaced-turn steer survives a disposed child detail and reconciles after reattach", async () => {
+	const { f, child, refs, turns } = await replacedTurnSteer(async () => "acknowledged");
+	const read = child.read.bind(child);
+	let fail = true;
+	child.read = async input => {
+		if (fail) {
+			fail = false;
+			throw new Error("disposed child detail");
+		}
+		return read(input);
+	};
+	f.listeners.get("alpha")?.({ type: "agent_end", messages: [] });
+	await flush();
+	f.overlay.refreshFromRegistry();
+	await flush();
+	expect(f.view()).toContain("Delivery unconfirmed");
+	f.keys("i");
+	expect(f.view()).toContain("retain");
+	f.keys("\r");
+	await flush();
+	expect(refs).toHaveLength(2);
+	expect(refs[1]).toBe(refs[0]);
+	expect(turns[1]).toEqual(child.initialTurn);
+	expect(f.view()).toContain("Steer acknowledged");
+	f.overlay.dispose();
+	await f.service.dispose();
+});
+
+test("an unconfirmed steer on a disposed child stays visible and abandonable without resending", async () => {
+	const { f, refs } = await replacedTurnSteer(async () => "queued");
+	await f.service.cancel(f.a.handle, { scope: "session" });
+	f.overlay.refreshFromRegistry();
+	await flush();
+	expect(f.view()).toContain("Delivery unconfirmed");
+	expect(f.view()).toContain("Ctrl+X");
+	f.keys("x");
+	expect(f.view()).not.toContain("Delivery unconfirmed");
+	expect(f.view()).toContain("Unconfirmed steer abandoned");
+	expect(refs).toHaveLength(1);
 	f.overlay.dispose();
 	await f.service.dispose();
 });
