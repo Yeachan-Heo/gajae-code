@@ -227,12 +227,13 @@ export class TranscriptViewerOverlay extends Container {
 		for (const id of entryIds) this.#layoutCache.delete(id);
 	}
 	override render(width: number): string[] {
+		const embeddedChanged = this.#embedded;
 		this.#embedded = false;
 		const nextWidth = Math.max(1, width);
 		const widthChanged = nextWidth !== this.#width;
 		this.#width = nextWidth;
 		if (widthChanged) this.#layoutCache.clear();
-		if (widthChanged || getMarkdownTheme() !== this.#mdTheme) this.#rebuild();
+		if (widthChanged || embeddedChanged || getMarkdownTheme() !== this.#mdTheme) this.#rebuild();
 		const defaultHeader = this.#fullscreen
 			? [theme.fg("accent", "Transcript block")]
 			: [theme.fg("accent", sanitizeText(this.#options.title ?? "Transcript"))];
@@ -280,12 +281,13 @@ export class TranscriptViewerOverlay extends Container {
 
 	/** Render only the scrolling transcript rows for an embedding host. */
 	renderEmbedded(width: number, viewportHeight: number, contentOrigin = 0): { lines: string[]; range?: string } {
+		const embeddedChanged = !this.#embedded;
 		this.#embedded = true;
 		const nextWidth = Math.max(1, width);
 		const widthChanged = nextWidth !== this.#width;
 		this.#width = nextWidth;
 		if (widthChanged) this.#layoutCache.clear();
-		if (widthChanged || getMarkdownTheme() !== this.#mdTheme) this.#rebuild();
+		if (widthChanged || embeddedChanged || getMarkdownTheme() !== this.#mdTheme) this.#rebuild();
 		this.#viewportHeight = Math.max(1, viewportHeight);
 		this.#contentOrigin = Math.max(0, contentOrigin);
 		const maxScroll = Math.max(0, this.#lines.length - this.#viewportHeight);

@@ -200,7 +200,7 @@ describe("Agent Hub main-transcript parity", () => {
 			const file = path.join(dir, "session.jsonl");
 			await writeSession(file, "parity-session", parityMessages);
 			const overlay = observerForSession(file);
-			for (const width of [100, 48]) {
+			for (const width of [80, 100, 48]) {
 				const main = renderMain(parityMessages, width);
 				const hub = overlay.renderEmbedded(width, 10_000).lines;
 				expect(hub).toEqual(main);
