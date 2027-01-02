@@ -6,7 +6,11 @@ import type { AgentToolUpdateCallback } from "@gajae-code/agent-core";
 import { search } from "@gajae-code/natives";
 
 import { formatBytes, sanitizeText } from "@gajae-code/utils";
-import { expandPlainSecretVariants, MAX_PARTIAL_PREVIEW_SECRET_CONTEXT_BYTES } from "../secrets/plain-secrets";
+import {
+	expandPlainSecretVariants,
+	MAX_PARTIAL_PREVIEW_SECRET_CONTEXT_BYTES,
+	maskMultilineSecretFragments,
+} from "../secrets/plain-secrets";
 import { sanitizeWithOptionalSixelPassthrough } from "../utils/sixel";
 
 function sanitizeOutputChunk(rawChunk: string): string {
@@ -187,6 +191,17 @@ function activePlainSecrets(): readonly string[] | undefined {
 /** Whether the active output-redaction scope has any configured plain secrets. */
 export function hasActivePlainSecrets(): boolean {
 	return activePlainSecrets()?.some(secret => secret.length > 0) ?? false;
+}
+
+/**
+ * Mask line fragments of configured multi-line plain secrets in retained
+ * text. Whole-value redaction cannot recognize a fragment after the rest of
+ * the value was cut away.
+ */
+export function maskActiveMultilineSecretFragments(text: string): string {
+	const secrets = activePlainSecrets();
+	if (!secrets || secrets.length === 0) return text;
+	return maskMultilineSecretFragments(text, secrets);
 }
 
 export type MaskedArtifactContent =
@@ -897,7 +912,8 @@ export function truncateTextTailWithSecretAwareness(
 ): { text: string; wasTruncated: boolean } {
 	const activeSecrets = secrets ?? activePlainSecrets();
 	if (sourceContext && !text.includes(NL)) {
-		return truncateSingleLineTailWithSecretContext(text, maxChars, activeSecrets, sourceContext);
+		const result = truncateSingleLineTailWithSecretContext(text, maxChars, activeSecrets, sourceContext);
+		return { ...result, text: maskSecretsForText(result.text, activeSecrets) };
 	}
 	const lines = text.split(NL);
 	let wasTruncated = false;
@@ -929,7 +945,12 @@ export function truncateTextTailWithSecretAwareness(
 		}
 		return line.slice(start);
 	});
-	return { text: truncated.join(NL), wasTruncated };
+	return { text: maskSecretsForText(truncated.join(NL), activeSecrets), wasTruncated };
+}
+
+function maskSecretsForText(text: string, secrets: readonly string[] | undefined): string {
+	if (text.length === 0 || !secrets || secrets.length === 0) return text;
+	return maskMultilineSecretFragments(text, secrets);
 }
 
 function truncateSingleLineHeadWithSecretContext(
@@ -994,7 +1015,8 @@ export function truncateTextWithSecretAwareness(
 ): { text: string; wasTruncated: boolean } {
 	const activeSecrets = secrets ?? activePlainSecrets();
 	if (sourceContext && !text.includes(NL)) {
-		return truncateSingleLineHeadWithSecretContext(text, maxChars, activeSecrets, sourceContext);
+		const result = truncateSingleLineHeadWithSecretContext(text, maxChars, activeSecrets, sourceContext);
+		return { ...result, text: maskSecretsForText(result.text, activeSecrets) };
 	}
 	const lines = text.split(NL);
 	if (!activeSecrets?.some(secret => secret.length > 0)) {
@@ -1004,7 +1026,7 @@ export function truncateTextWithSecretAwareness(
 			wasTruncated ||= result.wasTruncated;
 			return result.text;
 		});
-		return { text: truncated.join(NL), wasTruncated };
+		return { text: maskSecretsForText(truncated.join(NL), activeSecrets), wasTruncated };
 	}
 
 	const contextChars = activeSecrets.reduce((max, secret) => Math.max(max, secret.length), 0);
@@ -1049,7 +1071,7 @@ export function truncateTextWithSecretAwareness(
 		outputParts.push(line.slice(0, keptChars), ELLIPSIS, newline);
 		context = "";
 	}
-	return { text: outputParts.join(""), wasTruncated };
+	return { text: maskSecretsForText(outputParts.join(""), activeSecrets), wasTruncated };
 }
 
 // =============================================================================
@@ -1602,14 +1624,19 @@ export function truncateMiddle(content: string, options: TruncationOptions = {})
  * Dispatch truncation using the caller-facing direction vocabulary.
  */
 export function truncateContent(content: string, options: TruncationOptions = {}): TruncationResult {
-	switch (options.direction) {
-		case "last":
-			return truncateTail(content, options);
-		case "both":
-			return truncateMiddle(content, options);
-		default:
-			return truncateHead(content, options);
-	}
+	const result =
+		options.direction === "last"
+			? truncateTail(content, options)
+			: options.direction === "both"
+				? truncateMiddle(content, options)
+				: truncateHead(content, options);
+	const masked = maskSecretsForText(result.content, activePlainSecrets());
+	if (masked === result.content) return result;
+	return {
+		...result,
+		content: masked,
+		...(result.outputBytes !== undefined ? { outputBytes: Buffer.byteLength(masked, "utf-8") } : {}),
+	};
 }
 
 // =============================================================================

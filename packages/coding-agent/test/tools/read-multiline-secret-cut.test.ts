@@ -1,0 +1,337 @@
+import { Database } from "bun:sqlite";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fsp from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import type { AgentToolContext, AgentToolResult } from "@gajae-code/agent-core";
+import { Settings } from "@gajae-code/coding-agent/config/settings";
+import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import {
+	runWithOutputRedaction,
+	truncateContent,
+	truncateTextWithSecretAwareness,
+} from "@gajae-code/coding-agent/session/streaming-output";
+import type { ToolSession } from "@gajae-code/coding-agent/tools";
+import { loadReadUrlCacheEntry, readUrlCacheTestHooks } from "@gajae-code/coding-agent/tools/fetch";
+import { wrapToolWithMetaNotice } from "@gajae-code/coding-agent/tools/output-meta";
+import type { ReadToolDetails } from "@gajae-code/coding-agent/tools/read";
+import { ReadTool } from "@gajae-code/coding-agent/tools/read";
+import { WriteTool } from "@gajae-code/coding-agent/tools/write";
+import { specialHandlers } from "@gajae-code/coding-agent/web/scrapers";
+import * as scrapers from "@gajae-code/coding-agent/web/scrapers/types";
+import * as urlGuard from "../../src/web/insane/url-guard";
+
+const FIRST_PART = "MLFIRSTPART-4444";
+const SECOND_PART = "MLSECONDPART-5555";
+const MULTILINE_SECRET = `${FIRST_PART}\n${SECOND_PART}`;
+const FILLER = "x".repeat(60_000);
+
+function textOf(result: AgentToolResult<ReadToolDetails>): string {
+	return result.content
+		.filter((block): block is { type: "text"; text: string } => block.type === "text")
+		.map(block => block.text)
+		.join("\n");
+}
+
+function createSession(cwd: string, settings: Settings): ToolSession {
+	return {
+		cwd,
+		hasUI: false,
+		enableLsp: false,
+		getSessionFile: () => path.join(cwd, "session.jsonl"),
+		getSessionId: () => "session",
+		getSessionSpawns: () => "*",
+		getArtifactsDir: () => path.join(cwd, "artifacts"),
+		allocateOutputArtifact: async (toolType: string) => ({
+			id: "artifact-1",
+			path: path.join(cwd, "artifacts", `artifact-1.${toolType}.log`),
+		}),
+		settings,
+	} as unknown as ToolSession;
+}
+
+function createContext(settings: Settings, cwd: string): AgentToolContext {
+	return {
+		sessionManager: SessionManager.create(cwd, path.join(cwd, "sessions")),
+		settings,
+		toolNames: ["read", "write"],
+		isIdle: () => true,
+		hasQueuedMessages: () => false,
+		abort: () => {},
+	} as unknown as AgentToolContext;
+}
+
+async function secretSettings(
+	root: string,
+	options: { enabled?: boolean; secret?: string; configureSecret?: boolean } = {},
+): Promise<{ cwd: string; agentDir: string; settings: Settings }> {
+	const cwd = path.join(root, "project");
+	const agentDir = path.join(root, "agent");
+	await fsp.mkdir(path.join(cwd, ".gjc"), { recursive: true });
+	await fsp.mkdir(agentDir, { recursive: true });
+	await fsp.writeFile(
+		path.join(agentDir, "config.yml"),
+		`secrets:\n  enabled: ${options.enabled === false ? "false" : "true"}\n`,
+	);
+	if (options.configureSecret !== false) {
+		await fsp.writeFile(
+			path.join(cwd, ".gjc", "secrets.yml"),
+			`- type: plain\n  content: ${JSON.stringify(options.secret ?? MULTILINE_SECRET)}\n`,
+		);
+	}
+	const settings = await Settings.loadForScope({ cwd, agentDir });
+	settings.override("read.summarize.enabled", false);
+	settings.override("tools.maxInlineResultBytes", 1);
+	return { cwd, agentDir, settings };
+}
+
+describe("read multiline secret cut fragments", () => {
+	let root: string;
+	let cleanup: Array<() => Promise<void> | void>;
+
+	beforeEach(async () => {
+		root = await fsp.mkdtemp(path.join(os.tmpdir(), "read-multiline-secret-cut-"));
+		cleanup = [];
+		readUrlCacheTestHooks.reset();
+		vi.spyOn(urlGuard, "validatePublicHttpUrl").mockImplementation(async rawUrl => {
+			const url = new URL(rawUrl);
+			return { ok: true, url, addresses: ["93.184.216.34"] };
+		});
+	});
+
+	afterEach(async () => {
+		for (const fn of cleanup.reverse()) await fn();
+		vi.restoreAllMocks();
+		readUrlCacheTestHooks.reset();
+		await fsp.rm(root, { recursive: true, force: true });
+	});
+
+	function trackSettings(settings: Settings): Settings {
+		cleanup.push(() => settings.close());
+		return settings;
+	}
+
+	it("never exposes a line fragment of a multiline secret in the four reported reads", async () => {
+		const { cwd, settings } = await secretSettings(root);
+		trackSettings(settings);
+		const file = path.join(cwd, "secret.txt");
+		await fsp.writeFile(file, `${FILLER}${FIRST_PART}\n${SECOND_PART}\n`);
+		const tool = wrapToolWithMetaNotice(new ReadTool(createSession(cwd, settings)));
+
+		const cases: Array<{ name: string; path: string; truncation: "last" | "both" }> = [
+			{ name: "whole-last", path: file, truncation: "last" },
+			{ name: "whole-both", path: file, truncation: "both" },
+			{ name: "line2-last", path: `${file}:2-2`, truncation: "last" },
+			{ name: "line2-both", path: `${file}:2-2`, truncation: "both" },
+		];
+		for (const testCase of cases) {
+			const result = await tool.execute(
+				testCase.name,
+				{ path: testCase.path, truncation: testCase.truncation },
+				undefined,
+				undefined,
+				createContext(settings, cwd),
+			);
+			const text = textOf(result);
+			expect(text).not.toContain(FIRST_PART);
+			expect(text).not.toContain(SECOND_PART);
+			expect(text).not.toContain(FIRST_PART.slice(4));
+			expect(text).not.toContain(SECOND_PART.slice(4));
+			expect(text).toContain("[REDACTED]");
+		}
+	});
+
+	it("keeps the explicit single-line raw read unchanged (separate decision)", async () => {
+		const { cwd, settings } = await secretSettings(root);
+		trackSettings(settings);
+		const file = path.join(cwd, "secret.txt");
+		await fsp.writeFile(file, `${FILLER}${FIRST_PART}\n${SECOND_PART}\n`);
+		const tool = wrapToolWithMetaNotice(new ReadTool(createSession(cwd, settings)));
+		const result = await tool.execute(
+			"line2-raw",
+			{ path: `${file}:2-2:raw` },
+			undefined,
+			undefined,
+			createContext(settings, cwd),
+		);
+		expect(textOf(result)).toContain(SECOND_PART);
+	});
+
+	it("leaves output unchanged when no secrets are configured or secrets are disabled", async () => {
+		for (const variant of ["none", "disabled"] as const) {
+			const subRoot = path.join(root, variant);
+			const { cwd, settings } =
+				variant === "none"
+					? await secretSettings(subRoot, { configureSecret: false })
+					: await secretSettings(subRoot, { enabled: false });
+			trackSettings(settings);
+			const file = path.join(cwd, "secret.txt");
+			await fsp.writeFile(file, `${FILLER}${FIRST_PART}\n${SECOND_PART}\n`);
+			const tool = wrapToolWithMetaNotice(new ReadTool(createSession(cwd, settings)));
+			for (const truncation of ["last", "both"] as const) {
+				const result = await tool.execute(
+					`unchanged-${variant}-${truncation}`,
+					{ path: file, truncation },
+					undefined,
+					undefined,
+					createContext(settings, cwd),
+				);
+				const text = textOf(result);
+				expect(text).toContain(SECOND_PART);
+				expect(text).not.toContain("[REDACTED]");
+			}
+		}
+	});
+
+	it("masks multiline fragments in streaming truncation helpers", () => {
+		runWithOutputRedaction([MULTILINE_SECRET], () => {
+			const content = `${FILLER}${FIRST_PART}\n${SECOND_PART}`;
+			for (const direction of ["last", "both"] as const) {
+				const result = truncateContent(content, {
+					direction,
+					maxBytes: 50 * 1024,
+					maxLines: 3000,
+				});
+				expect(result.content).not.toContain(SECOND_PART);
+				expect(result.content).not.toContain(FIRST_PART);
+				expect(result.outputBytes).toBe(Buffer.byteLength(result.content, "utf-8"));
+			}
+			const clipped = truncateTextWithSecretAwareness(`${SECOND_PART}\nkeep`, 1024);
+			expect(clipped.text).not.toContain(SECOND_PART);
+			expect(clipped.text).toContain("keep");
+		});
+	});
+
+	it("masks a cached web page fragment when the secret is configured after caching", async () => {
+		const { cwd, settings } = await secretSettings(root, { configureSecret: false });
+		trackSettings(settings);
+		settings.override("fetch.enabled", true);
+		const session = createSession(cwd, settings);
+		const url = "https://example.com/cached-multiline-secret";
+		const loadPageSpy = vi.spyOn(scrapers, "loadPage").mockImplementation(async requestedUrl => ({
+			ok: true,
+			status: 200,
+			contentType: "text/plain",
+			finalUrl: requestedUrl,
+			content: `${FILLER}${FIRST_PART}\n${SECOND_PART}`,
+		}));
+		const cached = await loadReadUrlCacheEntry(session, { path: url }, undefined, { preferCached: true });
+		expect(loadPageSpy).toHaveBeenCalledTimes(1);
+		expect(cached.output).toContain(MULTILINE_SECRET);
+
+		await fsp.writeFile(
+			path.join(cwd, ".gjc", "secrets.yml"),
+			`- type: plain\n  content: ${JSON.stringify(MULTILINE_SECRET)}\n`,
+		);
+		const tool = wrapToolWithMetaNotice(new ReadTool(session));
+		for (const truncation of ["last", "both"] as const) {
+			const result = await tool.execute(
+				`cached-${truncation}`,
+				{ path: url, truncation },
+				undefined,
+				undefined,
+				createContext(settings, cwd),
+			);
+			const text = textOf(result);
+			expect(text).not.toContain(FIRST_PART);
+			expect(text).not.toContain(SECOND_PART);
+		}
+		expect(loadPageSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it("masks a fragment left by a shortened site-specific web reader", async () => {
+		const { cwd, settings } = await secretSettings(root);
+		trackSettings(settings);
+		settings.override("fetch.enabled", true);
+		const session = createSession(cwd, settings);
+		const url = "https://example.com/shortened-site-reader";
+		const handler = async (requestedUrl: string) =>
+			requestedUrl === url
+				? {
+						url: requestedUrl,
+						finalUrl: requestedUrl,
+						contentType: "text/plain",
+						method: "fixture",
+						// The site-specific reader kept only one line of the two-line secret.
+						content: `Shortened excerpt: ${SECOND_PART}`,
+						fetchedAt: new Date().toISOString(),
+						truncated: true,
+						notes: [],
+					}
+				: null;
+		specialHandlers.unshift(handler);
+		cleanup.push(() => {
+			const index = specialHandlers.indexOf(handler);
+			if (index >= 0) specialHandlers.splice(index, 1);
+		});
+		const tool = wrapToolWithMetaNotice(new ReadTool(session));
+		const result = await tool.execute(
+			"site-reader",
+			{ path: url },
+			undefined,
+			undefined,
+			createContext(settings, cwd),
+		);
+		const text = textOf(result);
+		expect(text).not.toContain(FIRST_PART);
+		expect(text).not.toContain(SECOND_PART);
+	});
+
+	it("masks multiline secret lines escaped by SQLite value rendering", async () => {
+		const { cwd, settings } = await secretSettings(root);
+		trackSettings(settings);
+		const dbPath = path.join(cwd, "secrets.sqlite");
+		const db = new Database(dbPath, { create: true, strict: true });
+		try {
+			db.run("CREATE TABLE items (id INTEGER PRIMARY KEY, value TEXT)");
+			db.prepare("INSERT INTO items (id, value) VALUES (?, ?)").run(1, MULTILINE_SECRET);
+		} finally {
+			db.close();
+		}
+		const tool = wrapToolWithMetaNotice(new ReadTool(createSession(cwd, settings)));
+		const result = await tool.execute(
+			"sqlite-secret",
+			{ path: `${dbPath}:items?limit=10` },
+			undefined,
+			undefined,
+			createContext(settings, cwd),
+		);
+		const text = textOf(result);
+		expect(text).not.toContain(FIRST_PART);
+		expect(text).not.toContain(SECOND_PART);
+	});
+
+	it("masks conflict block fragments without changing the text used to resolve the conflict", async () => {
+		const { cwd, settings } = await secretSettings(root);
+		trackSettings(settings);
+		settings.override("tools.outputMaxColumns", 128);
+		const file = path.join(cwd, "conflict.ts");
+		const longOurs = `${"x".repeat(200)}${FIRST_PART}`;
+		await fsp.writeFile(
+			file,
+			["line 1", "<<<<<<< HEAD", longOurs, "=======", SECOND_PART, ">>>>>>> feature/x", "line N", ""].join("\n"),
+		);
+		const session = createSession(cwd, settings);
+		const read = wrapToolWithMetaNotice(new ReadTool(session));
+		const context = createContext(settings, cwd);
+		const readResult = await read.execute("read-conflict", { path: file }, undefined, undefined, context);
+		const readText = textOf(readResult);
+		expect(readText).not.toContain(FIRST_PART);
+		expect(readText).not.toContain(SECOND_PART);
+
+		const entry = session.conflictHistory?.get(1);
+		expect(entry).toBeDefined();
+		expect(entry?.oursLines).toContain(longOurs);
+		expect(entry?.theirsLines).toContain(SECOND_PART);
+
+		const write = wrapToolWithMetaNotice(new WriteTool(session));
+		await write.execute(
+			"resolve-conflict",
+			{ path: "conflict://1", content: "@ours" },
+			undefined,
+			undefined,
+			context,
+		);
+		expect(await fsp.readFile(file, "utf-8")).toBe(`line 1\n${longOurs}\nline N\n`);
+	});
+});

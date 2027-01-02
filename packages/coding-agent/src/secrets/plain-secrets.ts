@@ -55,3 +55,45 @@ export function expandPlainSecretVariants(contents: readonly string[]): string[]
 	}
 	return result;
 }
+
+const MULTILINE_BREAK_RE = /\r\n?|\n|\u2028|\u2029/u;
+const MULTILINE_SPLIT_RE = /\r\n?|\n|\u2028|\u2029/u;
+
+/**
+ * Non-empty line fragments of configured multi-line plain secrets. A cut that
+ * keeps only one side of a multi-line secret leaves one of these fragments in
+ * the output, where whole-value masking can no longer recognize it.
+ */
+export function multilineSecretFragments(contents: readonly string[]): string[] {
+	const result: string[] = [];
+	const seen = new Set<string>();
+	for (const content of expandPlainSecretVariants(contents)) {
+		if (!MULTILINE_SPLIT_RE.test(content)) continue;
+		for (const fragment of content.split(MULTILINE_SPLIT_RE)) {
+			if (fragment.length === 0 || seen.has(fragment)) continue;
+			seen.add(fragment);
+			result.push(fragment);
+		}
+	}
+	result.sort((a, b) => b.length - a.length);
+	return result;
+}
+
+function escapeRegExp(value: string): string {
+	return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+/**
+ * Mask line fragments of configured multi-line plain secrets that remain in
+ * truncated output. Whole-value redaction cannot match a fragment whose other
+ * lines were cut away, so mask those fragments fail-closed.
+ */
+export function maskMultilineSecretFragments(text: string, contents: readonly string[]): string {
+	if (text.length === 0 || !contents.some(content => MULTILINE_BREAK_RE.test(content))) return text;
+	const fragments = multilineSecretFragments(contents);
+	if (fragments.length === 0) return text;
+	const present = fragments.filter(fragment => text.includes(fragment));
+	if (present.length === 0) return text;
+	const pattern = present.map(escapeRegExp).join("|");
+	return text.replace(new RegExp(pattern, "gu"), "[REDACTED]");
+}

@@ -39,6 +39,7 @@ import {
 	DEFAULT_MAX_LINES,
 	formatMiddleElisionMarker,
 	hasActivePlainSecrets,
+	maskActiveMultilineSecretFragments,
 	partialPreviewMustBeSuppressed,
 	truncateHead,
 	truncateHeadBytes,
@@ -1903,6 +1904,72 @@ function isVideoTranscriptSelector(selector: string | undefined): boolean {
 	return selector === "transcript" || selector?.endsWith(":transcript") === true;
 }
 
+/** Whether the request explicitly asks for raw/verbatim output. */
+function isRawReadRequest(rawPath: string): boolean {
+	const conflictUri = parseConflictUri(rawPath);
+	if (conflictUri) return false;
+	const urlTarget = parseReadUrlTarget(rawPath);
+	if (urlTarget) return urlTarget.raw === true;
+	const internalTarget = splitInternalUrlSel(normalizeInternalUrlInput(rawPath), {
+		activeSkillNames: getActiveSkills().map(skill => skill.name),
+	});
+	if (InternalUrlRouter.instance().canHandle(internalTarget.path)) {
+		if (internalTarget.sel === undefined) return false;
+		try {
+			return isRawSelector(parseSel(internalTarget.sel));
+		} catch {
+			return false;
+		}
+	}
+	if (splitMediaReadTarget(rawPath)) return false;
+	const { sel } = splitPathAndSel(rawPath);
+	if (sel === undefined) return false;
+	try {
+		return isRawSelector(parseSel(sel));
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Mask line fragments of configured multi-line plain secrets that survive a
+ * line/column cut. Whole-value masking cannot recognize a fragment whose
+ * other lines were omitted, so mask it before the output leaves read.
+ */
+function maskReadResultSecretFragments(
+	result: AgentToolResult<ReadToolDetails>,
+	rawPath: string,
+): AgentToolResult<ReadToolDetails> {
+	if (!hasActivePlainSecrets() || isRawReadRequest(rawPath)) return result;
+	let changed = false;
+	const mask = (text: string): string => {
+		const masked = maskActiveMultilineSecretFragments(text);
+		if (masked !== text) changed = true;
+		return masked;
+	};
+	const content = result.content.map(block => (block.type === "text" ? { ...block, text: mask(block.text) } : block));
+	const details = result.details;
+	let maskedDetails = details;
+	if (details) {
+		const nextDetails: ReadToolDetails = { ...details };
+		if (details.displayContent) {
+			const text = mask(details.displayContent.text);
+			if (text !== details.displayContent.text) {
+				nextDetails.displayContent = { ...details.displayContent, text };
+			}
+		}
+		if (details.truncation?.content !== undefined) {
+			const text = mask(details.truncation.content);
+			if (text !== details.truncation.content) {
+				nextDetails.truncation = { ...details.truncation, content: text };
+			}
+		}
+		if (changed) maskedDetails = nextDetails;
+	}
+	if (!changed) return result;
+	return { ...result, content, details: maskedDetails };
+}
+
 function formatAudioClipSeconds(seconds: number): string {
 	return `${Number(seconds.toFixed(2))}s`;
 }
@@ -3747,12 +3814,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		_toolContext?: AgentToolContext,
 	): Promise<AgentToolResult<ReadToolDetails>> {
 		const boundary = this.session.credentialBoundary;
-		if (!boundary || getActiveCredentialBoundary()) {
-			return this.#execute(_toolCallId, params, signal, _onUpdate, _toolContext);
-		}
-		return runWithCredentialBoundary(boundary, () =>
-			this.#execute(_toolCallId, params, signal, _onUpdate, _toolContext),
-		);
+		const result =
+			!boundary || getActiveCredentialBoundary()
+				? await this.#execute(_toolCallId, params, signal, _onUpdate, _toolContext)
+				: await runWithCredentialBoundary(boundary, () =>
+						this.#execute(_toolCallId, params, signal, _onUpdate, _toolContext),
+					);
+		return maskReadResultSecretFragments(result, params.path);
 	}
 
 	async #execute(
@@ -4499,6 +4567,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						// view — column truncation surfaces separately via `.limits()`.
 
 						const maxColumns = resolveOutputMaxColumns(this.session.settings);
+						// Keep the raw source lines for conflict registration: secret masking
+						// must not rewrite the text later used to resolve the conflict.
+						const rawCollectedLinesForConflicts = collectedLines.slice();
 						if (!rawSelector && maxColumns > 0) {
 							const clipped = truncateTextWithSecretAwareness(collectedLines.join("\n"), maxColumns);
 							if (clipped.wasTruncated) {
@@ -4648,7 +4719,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						}
 
 						if (!firstLineExceedsLimit && collectedLines.length > 0) {
-							const blocks = scanConflictLines(collectedLines, startLineDisplay);
+							const blocks = scanConflictLines(rawCollectedLinesForConflicts, startLineDisplay);
 							if (blocks.length > 0) {
 								const history = getConflictHistory(this.session);
 								const displayPathForWarning = formatPathRelativeToCwd(absolutePath, this.session.cwd);

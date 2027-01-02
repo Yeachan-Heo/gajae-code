@@ -17,6 +17,7 @@ import {
 	artifactSaveFailureText,
 	awaitBoundedArtifactOperation,
 	DEFAULT_MAX_BYTES,
+	maskActiveMultilineSecretFragments,
 	type TruncationDirection,
 	type TruncationResult,
 	truncateContent,
@@ -1973,7 +1974,16 @@ export async function executeReadUrl(
 		});
 	}
 
-	return resultBuilder.done();
+	const result = resultBuilder.done();
+	if (params.raw) return result;
+	const maskedContent = result.content.map(block => {
+		if (block.type !== "text") return block;
+		const masked = maskActiveMultilineSecretFragments(block.text);
+		return masked === block.text ? block : { ...block, text: masked };
+	});
+	return maskedContent.some((block, index) => block !== result.content[index])
+		? { ...result, content: maskedContent }
+		: result;
 }
 
 // =============================================================================
