@@ -1,4 +1,4 @@
-import { afterEach, expect, test, vi } from "bun:test";
+import { afterEach, beforeEach, expect, test, vi } from "bun:test";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -10,6 +10,7 @@ import { GithubTool } from "@gajae-code/coding-agent/tools/gh";
 import { ReadTool } from "@gajae-code/coding-agent/tools/read";
 import * as git from "@gajae-code/coding-agent/utils/git";
 import * as scrapers from "@gajae-code/coding-agent/web/scrapers/types";
+import * as urlGuard from "../../src/web/insane/url-guard";
 
 function symlinkCreationAllowed(): boolean {
 	const dir = fsSync.mkdtempSync(path.join(os.tmpdir(), "artifact-link-probe-"));
@@ -33,6 +34,13 @@ async function modeOf(file: string): Promise<number> {
 }
 
 let dir = "";
+
+beforeEach(() => {
+	vi.spyOn(urlGuard, "validatePublicHttpUrl").mockImplementation(async rawUrl => {
+		const url = new URL(rawUrl);
+		return { ok: true, url, addresses: ["93.184.216.34"] };
+	});
+});
 
 afterEach(async () => {
 	vi.restoreAllMocks();
@@ -179,7 +187,13 @@ test.skipIf(!canCreateSymlink)("does not write through a github artifact symlink
 	const { cwd, artifact, victim } = await setup();
 	await fs.writeFile(victim, "SECRET-VICTIM", { mode: 0o600 });
 	await fs.symlink(victim, artifact);
-	await expect(runGithub(cwd, artifact)).rejects.toThrow(/artifact_destination_symlink/);
+	const result = await runGithub(cwd, artifact);
+	const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+	expect(text).toContain("Artifact storage failed: no artifact reference is available");
+	expect(text).not.toContain("/private/session");
+	expect(text).not.toContain("artifact_destination_symlink");
+	expect(text).not.toContain("artifact://");
+	expect(result.details?.artifactId).toBeUndefined();
 	expect(await fs.readFile(victim, "utf8")).toBe("SECRET-VICTIM");
 	expect((await fs.lstat(artifact)).isSymbolicLink()).toBe(true);
 });
@@ -299,7 +313,12 @@ test.skipIf(!canCreateSymlink)("does not write through a page artifact symlink",
 	const { cwd, artifact, victim } = await setup();
 	await fs.writeFile(victim, "SECRET-VICTIM", { mode: 0o600 });
 	await fs.symlink(victim, artifact);
-	await expect(runRead(cwd, artifact)).rejects.toThrow(/artifact_destination_symlink/);
+	const result = await runRead(cwd, artifact);
+	const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+	expect(result.details?.meta?.truncation?.artifactFailureDiagnostic).toBe("no artifact reference is available");
+	expect(text).not.toContain("artifact_destination_symlink");
+	expect(text).not.toContain("artifact://");
+	expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
 	expect(await fs.readFile(victim, "utf8")).toBe("SECRET-VICTIM");
 	expect((await fs.lstat(artifact)).isSymbolicLink()).toBe(true);
 });
