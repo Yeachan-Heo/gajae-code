@@ -7203,6 +7203,36 @@ describe("third review file-backed interpreter closure", () => {
 		}
 	});
 
+	it("treats empty PYTHONPATH components as cwd and a completely empty PYTHONPATH as unset", async () => {
+		const pair = await setupPair();
+		const files: Array<[string, string]> = [
+			["rootevil.py", "from pathlib import Path\nPath('.gjc/state/root').write_text('x')\n"],
+			["tools/run.py", "import rootevil\n"],
+			["lib/safe.py", "value = 1\n"],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) {
+				await fs.mkdir(path.dirname(path.join(cwd, file)), { recursive: true });
+				await Bun.write(path.join(cwd, file), body);
+			}
+		}
+		for (const command of [
+			"PYTHONPATH=: python3 tools/run.py",
+			"PYTHONPATH=lib: python3 tools/run.py",
+			"PYTHONPATH=:: python3 tools/run.py",
+		]) {
+			await expectBlockedBoth(pair, command);
+		}
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			const decision = await decide(cwd, "python3 tools/run.py", { PYTHONPATH: "lib:" });
+			expect({ blocked: decision.blocked, reason: decision.reason }).toEqual({
+				blocked: true,
+				reason: "gjc-target",
+			});
+		}
+		await expectClearBoth(pair, "PYTHONPATH= python3 tools/run.py");
+	});
+
 	it("marks node:vm imports as opaque file-backed JavaScript", async () => {
 		const pair = await setupPair();
 		const files: Array<[string, string]> = [

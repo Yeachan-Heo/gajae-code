@@ -11109,8 +11109,11 @@ function emptyPythonPathSpec(): PythonPathSpec {
 }
 
 function pythonPathSpecFromRaw(raw: string): PythonPathSpec {
+	// An empty PYTHONPATH means unset. Inside a non-empty value, empty components
+	// mean the current directory on POSIX.
+	if (raw.length === 0) return emptyPythonPathSpec();
 	return {
-		entries: raw.split(path.delimiter).filter(entry => entry.length > 0),
+		entries: raw.split(path.delimiter),
 		unresolved: false,
 	};
 }
@@ -11135,16 +11138,18 @@ function parsePythonPathAssignmentWord(
 	const entries: Array<string | null> = [];
 	let text = "";
 	let unknown = false;
+	let sawDelimiter = false;
 	const flush = (): void => {
-		if (unknown) entries.push(null);
-		else if (text.length > 0) entries.push(text);
+		entries.push(unknown ? null : text);
 		text = "";
 		unknown = false;
 	};
 	const appendText = (value: string): void => {
 		for (const character of value) {
-			if (character === path.delimiter) flush();
-			else text += character;
+			if (character === path.delimiter) {
+				sawDelimiter = true;
+				flush();
+			} else text += character;
 		}
 	};
 	const appendUnknown = (): void => {
@@ -11246,19 +11251,27 @@ function parsePythonPathAssignmentWord(
 		appendText(character);
 		index += 1;
 	}
-	flush();
+	if (sawDelimiter || text.length > 0 || unknown) flush();
 	return pythonPathSpecFromEntries(entries);
 }
 
-/** Resolve every known PYTHONPATH entry against the command's cwd. */
+/** Resolve every PYTHONPATH entry against the command's cwd; empty entries mean cwd. */
+function pythonPathResolvedEntries(baseDir: string, spec: PythonPathSpec): Array<string | null> {
+	return spec.entries.map(entry => {
+		if (entry === null) return null;
+		if (entry === "") return baseDir;
+		const resolved = resolveRawPath(baseDir, entry);
+		return resolved.unknown || !resolved.absolutePath ? entry : resolved.absolutePath;
+	});
+}
+
 function pythonPathRoots(baseDir: string, spec: PythonPathSpec): string[] {
 	const roots: string[] = [];
-	for (const entry of spec.entries) {
-		if (entry === null || !entry) continue;
-		const resolved = resolveRawPath(baseDir, entry);
-		roots.push(resolved.unknown || !resolved.absolutePath ? entry : resolved.absolutePath);
+	for (const entry of pythonPathResolvedEntries(baseDir, spec)) {
+		if (entry === null) continue;
+		if (!roots.includes(entry)) roots.push(entry);
 	}
-	return [...new Set(roots)];
+	return roots;
 }
 
 function shellCommandSegmentStart(command: string, end: number): number {

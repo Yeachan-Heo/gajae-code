@@ -8,6 +8,7 @@
 - Type-only JavaScript imports and re-exports erased by Bun and Node (`import type ...`, `export type ... from`) are no longer followed or treated as opaque module loads, while runtime forms such as `import { type F } from`, `import type from`, and side-effect imports stay inspected.
 
 - Bash and other guarded command tools with a tool-call `cwd` inspect shell targets from that effective working directory (as if the command began with literal `cd <cwd>`), including script operands, relative writes, `$PWD`, `PYTHONPATH`, globs, patch application, and nested commands, while workflow state, project-root policy, allowlists, and refusal recording stay rooted at the session cwd; an unresolved `cwd` (such as an internal URL) stays an unknown working directory.
+- Empty `PYTHONPATH` components (`:`, `lib:`, `a::b`) resolve to the command cwd in both shell words and raw environment values, while a completely empty `PYTHONPATH` is treated as unset.
 
 ### Changed
 
