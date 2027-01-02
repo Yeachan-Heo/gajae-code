@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test, vi } from "bun:test";
 import { getBundledModel, type Model } from "@gajae-code/ai";
 import type { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
@@ -14,6 +14,13 @@ const KEY = {
 	left: "\x1b[D",
 	right: "\x1b[C",
 	down: "\x1b[B",
+	up: "\x1b[A",
+	shiftUp: "\x1b[1;2A",
+	shiftDown: "\x1b[1;2B",
+	altLeft: "\x1b[1;3D",
+	altRight: "\x1b[1;3C",
+	backspace: "\x7f",
+	space: " ",
 } as const;
 
 const MODEL_CURSOR = "›";
@@ -124,6 +131,35 @@ type BrowserFixture = {
 	cancelled: () => number;
 	models: Model[];
 };
+
+function selectedContentLine(b: BrowserFixture, width = 110): string {
+	return contentLines(b.raw(width)).find(line => line.includes(MODEL_CURSOR)) ?? "";
+}
+
+function pressUntilContentSelected(b: BrowserFixture, predicate: (line: string) => boolean): void {
+	for (let i = 0; i < 100; i++) {
+		const line = selectedContentLine(b);
+		if (predicate(line)) return;
+		b.press(KEY.down);
+	}
+	throw new Error("role row not reachable");
+}
+
+function selectRoleRow(b: BrowserFixture, tag: string): void {
+	pressUntilContentSelected(b, line => line.includes(tag));
+}
+
+function selectRoleAction(b: BrowserFixture, text: string): void {
+	pressUntilContentSelected(b, line => line.includes(text));
+}
+
+function switchToCategory(b: BrowserFixture, label: string): void {
+	for (let i = 0; i < 40; i++) {
+		if (b.render(110).includes(`Models · ${label}`)) return;
+		b.press("\t");
+	}
+	throw new Error(`category ${label} not reachable`);
+}
 
 function expectNarrowCategory(b: BrowserFixture, label: string, width = 60): { plain: string; raw: string } {
 	const rawLines = b.selector.render(width);
@@ -248,7 +284,8 @@ test("Roles opens the exact executor assignment and applies once without a secon
 	const b = await browser(false);
 	expect(b.render()).toMatch(/Roles[\s\S]*All models/);
 	expect(b.render()).toMatch(/EXECUTOR\s+beta\/shared/);
-	b.press("\x1b[B", "\r");
+	selectRoleRow(b, "EXECUTOR");
+	b.press("\r");
 	expectAssignHeader(b.raw(), "EXECUTOR", "accent", "primary model");
 	b.press("\r", "\r");
 	expect(b.selections).toEqual([
@@ -258,7 +295,8 @@ test("Roles opens the exact executor assignment and applies once without a secon
 
 test("Esc backs through effort and empty search to the same role without changing settings", async () => {
 	const b = await browser(false, true);
-	b.press("\x1b[B", "\r", ..."orchid", "\r");
+	selectRoleRow(b, "EXECUTOR");
+	b.press("\r", ..."orchid", "\r");
 	expect(b.render()).toContain("Reasoning for Executor");
 	b.press("\x1b", "z", "\r");
 	expect(b.render()).toContain("No matching models");
@@ -314,6 +352,59 @@ test("role filter searches configured assignments only", async () => {
 	b.press(..."@nonexistent", "\r");
 	expect(b.render()).toContain("No matching models");
 	expect(b.selections).toEqual([]);
+});
+
+test("provider-scoped typing searches all models, ranks origin matches first, and clearing restores the provider", async () => {
+	const b = await browser(false);
+	switchToCategory(b, "BETA");
+	expect(b.render()).toContain("Models · BETA");
+	expect(b.render()).toContain("Model Name: 漢字");
+	expect(b.render()).not.toContain("Orchid");
+
+	b.press(..."shared");
+	expect(b.render()).toContain("Models · All models");
+	expect(b.render()).toContain("alpha/shared");
+	expect(b.render()).toContain("beta/shared");
+	expect(selectedContentLine(b)).toContain("beta/shared");
+
+	for (let i = 0; i < "shared".length; i++) b.press(KEY.backspace);
+	expect(b.render()).toContain("Models · BETA");
+	expect(b.render()).toContain("Model Name: 漢字");
+	expect(b.render()).not.toContain("Orchid");
+});
+
+test("Recent-scoped typing searches all models, ranks recent matches first, and clearing restores Recent", async () => {
+	const b = await browser(false);
+	const storage = vi
+		.spyOn(b.settings, "getStorage")
+		.mockReturnValue({ getModelUsageOrder: () => ["beta/shared"] } as never);
+	try {
+		switchToCategory(b, "Recent");
+		expect(b.render()).toContain("Models · Recent");
+		expect(b.render()).toContain("Model Name: 漢字");
+		expect(b.render()).not.toContain("Orchid");
+
+		b.press(..."shared");
+		expect(b.render()).toContain("Models · All models");
+		expect(b.render()).toContain("alpha/shared");
+		expect(b.render()).toContain("beta/shared");
+		expect(selectedContentLine(b)).toContain("beta/shared");
+
+		for (let i = 0; i < "shared".length; i++) b.press(KEY.backspace);
+		expect(b.render()).toContain("Models · Recent");
+		expect(b.render()).toContain("Model Name: 漢字");
+		expect(b.render()).not.toContain("Orchid");
+	} finally {
+		storage.mockRestore();
+	}
+});
+
+test("role query from Roles still limits results to configured role assignments", async () => {
+	const b = await browser(false);
+	b.press(..."@default");
+	expect(b.render()).toContain("Models · All models");
+	expect(b.render()).toContain("alpha/shared");
+	expect(b.render()).not.toContain("beta/shared");
 });
 test("search uses display name and qualified id; empty results and Escape never apply", async () => {
 	const b = await browser();
@@ -393,7 +484,7 @@ test("Roles rows keep uppercase fixed-width badges, aligned models, dim provider
 	assertRows(initial, "DEFAULT");
 	expect(roleRow(initial, "EXECUTOR").raw).not.toContain(theme.fg("accent", "shared"));
 
-	b.press(KEY.down);
+	b.press(KEY.down, KEY.down);
 	const moved = b.raw(89);
 	assertRows(moved, "EXECUTOR");
 	const defaultRow = roleRow(moved, "DEFAULT");
@@ -450,7 +541,7 @@ test("role table keeps selected, unselected, and header columns aligned with emp
 			);
 		};
 		assertAligned(b.raw(89), "DEFAULT");
-		b.press(KEY.down);
+		b.press(KEY.down, KEY.down);
 		assertAligned(b.raw(89), "EXECUTOR");
 	}
 });
@@ -536,7 +627,7 @@ test("shrinking from 90 to 89 columns hides the Browse rail and returns focus to
 	const cursorLine = b.lines(89).find(line => countCursors(line) > 0);
 	expect(cursorLine).toContain("DEFAULT");
 
-	b.press(KEY.down);
+	b.press(KEY.down, KEY.down);
 	expect(b.render(89)).toMatch(/›\s+EXECUTOR/);
 	expect(b.selections).toEqual([]);
 });
@@ -554,7 +645,8 @@ test("short comparison panes show both sides and Right moves the search caret", 
 
 test("short terminals keep role validation and pinned comparisons visible", async () => {
 	const roles = await browser(false, false, 0, 11);
-	roles.press("n", ..."default", "\r");
+	selectRoleAction(roles, "+ new role");
+	roles.press("\r", ..."default", "\r");
 	expect(roles.render()).toContain("New role: default");
 	expect(roles.render()).toContain("Choose a unique lowercase name");
 	expect(roles.raw().length).toBeLessThanOrEqual(11);
@@ -592,8 +684,10 @@ test("compact tabs accept Right before the first render", async () => {
 	expect(b.render(80)).toContain("Models · Presets");
 });
 
-test("PageDown before the first render uses the visible role count on a short terminal", async () => {
+	test("PageDown before the first render uses the visible role count on a short terminal", async () => {
 	const b = await browser(false, false, 0, 10);
+	b.press("\x1b[6~");
+	expect(selectedContentLine(b)).toContain("+ retry model");
 	b.press("\x1b[6~");
 	expect(b.render()).toContain("›  EXECUTOR");
 });
@@ -612,7 +706,8 @@ test("wrapped keyboard hints end immediately above the border regardless of focu
 	const b = await browser(false);
 	const footer = () => b.lines(110).at(-2);
 	expect(footer()).toContain("Type to search all");
-	b.press("n");
+	selectRoleAction(b, "+ new role");
+	b.press("\r");
 	expect(footer()).toContain("Enter pick · Esc cancel");
 	b.press("\x1b", KEY.left);
 	expect(footer()).toContain("Esc back");
@@ -627,8 +722,8 @@ test("navigation hints follow focus and the assignment menu owns the cursor", as
 	expect(b.render()).toContain("← Browse");
 	b.press(KEY.left);
 	expect(b.render()).toContain("→/Enter open");
-	expect(b.render()).not.toContain("x clear");
-	b.press("x", KEY.down, KEY.down, KEY.right);
+	expect(b.render()).not.toContain("Backspace clear");
+	b.press(KEY.backspace, KEY.down, KEY.down, KEY.right);
 	expect(b.settings.getModelRole("default")).toBe("alpha/shared");
 	expect(b.render()).toContain("Ctrl+P pin");
 	b.press("\r");
@@ -721,7 +816,8 @@ test("resizing between wide and narrow while in Presets keeps Browse order and c
 
 test("narrow category cycling preserves the role assignment in progress", async () => {
 	const b = await browser(false, false, 0, 26, 60);
-	b.press(KEY.down, "\r");
+	selectRoleRow(b, "EXECUTOR");
+	b.press("\r");
 	expectAssignHeader(b.raw(60), "EXECUTOR", "accent", "primary model");
 	for (const label of ["Recent", "Canonical", "ALPHA", "BETA", "Roles", "Presets", "All models"]) {
 		b.press("\t");
@@ -754,7 +850,8 @@ test("narrow category hints match the real keys and stay bounded at 60 and 28 co
 
 test("cycling through Presets preserves the assignment target and cycling through Roles preserves search", async () => {
 	const role = await browser(false);
-	role.press(KEY.down, "\r", "\x1b[Z");
+	selectRoleRow(role, "EXECUTOR");
+	role.press("\r", "\x1b[Z");
 	expect(role.render()).toContain("Model presets");
 	role.press("\t");
 	expectAssignHeader(role.raw(), "EXECUTOR", "accent", "primary model");
@@ -769,7 +866,8 @@ test("cycling through Presets preserves the assignment target and cycling throug
 
 test("role target stays prominent while tabbing across model categories", async () => {
 	const b = await browser(false);
-	b.press(KEY.down, "\r");
+	selectRoleRow(b, "EXECUTOR");
+	b.press("\r");
 	for (const label of ["All models", "Recent", "CANONICAL", "ALPHA"]) {
 		const rawLines = b.raw();
 		expect(contentLines(rawLines).map(line => line.trim())).toContain(label);

@@ -24,14 +24,60 @@ const gpt4oMini = getBundledModel("openai", "gpt-4o-mini")!;
 const claude = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 const DEFAULT_MODELS: Model[] = [o3, gpt4o, gpt4oMini, claude];
 const id = (model: Model): string => `${model.provider}/${model.id}`;
+const up = "\x1b[A";
 const down = "\x1b[B";
 const enter = "\r";
 const esc = "\x1b";
+const shiftUp = "\x1b[1;2A";
+const shiftDown = "\x1b[1;2B";
+const altLeft = "\x1b[1;3D";
+const altRight = "\x1b[1;3C";
+const backspace = "\x7f";
+const space = " ";
 const enterText = (text: string): string[] => [...text];
 
 function invertedBadge(label: string, color: Parameters<typeof theme.getFgAnsi>[0]): string {
 	const bgAnsi = theme.getFgAnsi(color).replace(/\x1b\[38;/g, "\x1b[48;");
 	return `${bgAnsi}\x1b[30m ${label} \x1b[39m\x1b[49m`;
+}
+
+function selectedRoleLine(
+	selector: Pick<ModelSelectorComponent, "render">,
+	width = 140,
+): string {
+	return (
+		Bun.stripANSI(selector.render(width).join("\n"))
+			.split("\n")
+			.find(line => line.includes("›")) ?? ""
+	);
+}
+
+function selectRole(selector: ModelSelectorComponent, press: (...keys: string[]) => void, label: string): void {
+	for (let i = 0; i < 80; i++) {
+		if (selectedRoleLine(selector).includes(label)) return;
+		press(down);
+	}
+	throw new Error(`role row ${label} not reachable`);
+}
+
+function selectAddRowForSelectedRole(
+	selector: ModelSelectorComponent,
+	press: (...keys: string[]) => void,
+): void {
+	for (let i = 0; i < 20; i++) {
+		const line = selectedRoleLine(selector);
+		if (line.includes("+ retry model") || line.includes("+ alternative")) return;
+		press(down);
+	}
+	throw new Error("add-model row not reachable");
+}
+
+function selectRoleAction(selector: ModelSelectorComponent, press: (...keys: string[]) => void, text: string): void {
+	for (let i = 0; i < 80; i++) {
+		if (selectedRoleLine(selector).includes(text)) return;
+		press(down);
+	}
+	throw new Error(`role action ${text} not reachable`);
 }
 
 function roleRow(rawLines: string[], tag: string): { plain: string; raw: string } {
@@ -170,7 +216,7 @@ test("role row actions edit the displayed session default chain instead of hidde
 	expect(rendered).toContain(`${id(o3)} (high)`);
 	expect(rendered).toContain("retry 1");
 	expect(rendered).toContain(`${id(gpt4o)} (low)`);
-	s.press(down, "x");
+	s.press(down, backspace);
 	await settle();
 	expect(settings.getModelRole("default")).toBe(`${id(o3)}:high`);
 });
@@ -189,8 +235,12 @@ test("Roles renders fallback retry rows, cycle/compaction footer, and stays boun
 	expect(rendered).toContain(id(gpt4o));
 	expect(rendered).toContain("Cycle: default");
 	expect(rendered).toContain("Compaction: default");
-	expect(rendered).toContain("[ ] reorder");
-	expect(rendered).toContain("c cycle");
+	expect(rendered).toContain("+ retry model");
+	expect(rendered).toContain("+ new role");
+	expect(rendered).toContain("Alt+←/→ thinking/limit");
+	expect(rendered).toContain("Shift+↑↓ reorder");
+	expect(rendered).toContain("Space cycle");
+	expect(rendered).toContain("Backspace clear");
 
 	// Narrow terminals keep every line bounded and still show the selected role cursor.
 	const narrow = s.view(28);
@@ -265,7 +315,7 @@ test("Roles renders built-in roles as 11-cell badges and keeps role colors throu
 
 	assertRows("DEFAULT");
 	for (const [tag] of builtins.slice(1)) {
-		s.press(down);
+		selectRole(s.selector, s.press, tag);
 		assertRows(tag);
 	}
 });
@@ -304,8 +354,8 @@ test("f adds a fallback retry, rejects duplicates, Esc cancels without settings 
 	const s = createSelector(settings);
 	await settle();
 
-	// Open picker from Roles default, search a model, and confirm.
-	s.press("f", ...enterText("mini"), enter);
+	// Open picker from the selectable + retry model row under the selected role, search a model, and confirm.
+	s.press(down, enter, ...enterText("mini"), enter);
 	await settle();
 	expect(settings.getModelRole("default")).toEqual([id(o3), id(gpt4oMini)]);
 	expect(s.view()).toContain("retry 1");
@@ -314,23 +364,28 @@ test("f adds a fallback retry, rejects duplicates, Esc cancels without settings 
 	// Escape from a picker backs out to Roles without modifying settings.
 	const before = structuredClone(settings.getGlobal("modelRoles"));
 	// Selected row is now retry 1; move to primary and try to add a duplicate fallback.
-	s.press("\x1b[A");
-	s.press("f", ...enterText("mini"), enter);
+	s.press(up);
+	selectAddRowForSelectedRole(s.selector, s.press);
+	s.press(enter, ...enterText("mini"), enter);
 	await settle();
 	expect(s.view()).toContain("Already in chain");
 	expect(settings.getModelRole("default")).toEqual([id(o3), id(gpt4oMini)]);
 
 	// Add then cancel; disk/global state must remain unchanged.
-	s.press("f", ...enterText("gpt-4o"), esc);
+	s.press(enter, ...enterText("gpt-4o"), esc);
 	await settle();
 	expect(s.view()).toContain("retry 1");
 	expect(settings.getGlobal("modelRoles")).toEqual(before);
 
-	// Clearing a retry row preserves the primary and clamps focus to it; clearing the primary removes the role.
-	s.press(down, "x");
+	// Clearing a retry row preserves the primary and clamps focus to it; clearing the primary needs two Backspaces.
+	s.press(up, backspace);
 	await settle();
 	expect(settings.getModelRole("default")).toBe(id(o3));
-	s.press("x");
+	s.press(backspace);
+	await settle();
+	expect(settings.getModelRole("default")).toBe(id(o3));
+	expect(s.view()).toContain("Press Backspace again to clear role");
+	s.press(backspace);
 	await settle();
 	expect(settings.getModelRole("default")).toBeUndefined();
 	expect(s.view()).toContain("Unassigned");
@@ -343,28 +398,34 @@ test("retry rows replace, reorder, and cycle role thinking effort", async () => 
 	await settle();
 	expect(s.view()).toContain("retry 2");
 
-	s.press(down, down, "[");
+	s.press(down, down, shiftUp);
 	await settle();
 	expect(settings.getModelRole("default")).toEqual([id(o3), id(gpt4oMini), id(gpt4o)]);
 	expect(s.view()).toContain("retry 2");
 
-	s.press("]");
+	s.press(shiftDown);
 	await settle();
 	expect(settings.getModelRole("default")).toEqual([id(o3), id(gpt4o), id(gpt4oMini)]);
 
 	// Replace retry 1 with a different model while preserving the tail.
-	s.press("\x1b[A", enter, ...enterText("claude-sonnet-4-5"), enter);
+	s.press(up, enter, ...enterText("claude-sonnet-4-5"), enter);
 	await settle();
 	expect(settings.getModelRole("default")).toEqual([id(o3), id(claude), id(gpt4oMini)]);
 
-	// Cycle thinking effort on the primary o3 row: Inherit -> off.
-	s.press("\x1b[A", "t");
+	// Alt+Right and Alt+Left cycle thinking effort on the primary row.
+	s.press(up, altRight);
 	await settle();
 	expect(settings.getModelRole("default")).toEqual([`${id(o3)}:off`, id(claude), id(gpt4oMini)]);
 	expect(s.view()).toContain("(off)");
-	s.press("t");
+	s.press(altRight);
 	await settle();
 	expect(settings.getModelRole("default")).toEqual([`${id(o3)}:minimal`, id(claude), id(gpt4oMini)]);
+	s.press(altLeft);
+	await settle();
+	expect(settings.getModelRole("default")).toEqual([`${id(o3)}:off`, id(claude), id(gpt4oMini)]);
+	s.press(altLeft);
+	await settle();
+	expect(settings.getModelRole("default")).toEqual([id(o3), id(claude), id(gpt4oMini)]);
 });
 
 test("cycle membership, cycle order, compaction limit, and custom roles persist", async () => {
@@ -374,51 +435,182 @@ test("cycle membership, cycle order, compaction limit, and custom roles persist"
 	const s = createSelector(settings);
 	await settle();
 
-	// default is in the initial cycle; toggling removes and re-adding restores it.
-	s.press("c");
+	// default is in the initial cycle; toggling with Space removes and re-adding restores it.
+	s.press(space);
 	await settle();
 	expect(settings.get("cycleOrder")).toEqual([]);
-	s.press("c");
+	s.press(space);
 	await settle();
 	expect(settings.get("cycleOrder")).toEqual(["default"]);
 
 	// Agent override rows (not modelRoles) cannot join the cycle.
-	s.press(down, "c");
+	selectRole(s.selector, s.press, "EXECUTOR");
+	s.press(space);
 	expect(s.view()).toContain("Cycle uses text model roles only");
 
 	// Add the custom fast role to the cycle and move it ahead of default.
-	const selectFast = () => {
-		for (let i = 0; i < 10; i++) {
-			if (s.view().includes("› fast")) return;
-			s.press(down);
-		}
-		throw new Error("fast row not reachable");
-	};
-	selectFast();
-	s.press("c");
+	selectRole(s.selector, s.press, "fast");
+	s.press(space);
 	await settle();
 	expect(settings.get("cycleOrder")).toEqual(["default", "fast"]);
-	s.press("[");
+	s.press(shiftUp);
 	await settle();
 	expect(settings.get("cycleOrder")).toEqual(["fast", "default"]);
 	expect(s.view()).toContain("Cycle: fast > default");
+	s.press(shiftDown);
+	await settle();
+	expect(settings.get("cycleOrder")).toEqual(["default", "fast"]);
+	s.press(shiftUp);
+	await settle();
+	expect(settings.get("cycleOrder")).toEqual(["fast", "default"]);
 
-	// l cycles compaction threshold from default (-1) to 25000.
-	s.press("l");
+	// Alt+Right and Alt+Left on the selectable Compaction row step through the documented limits.
+	selectRoleAction(s.selector, s.press, "Compaction:");
+	s.press(altRight);
 	await settle();
 	expect(settings.get("compaction.thresholdTokens")).toBe(25000);
 	expect(s.view()).toContain("Compaction: 25000 tokens");
+	s.press(altLeft);
+	await settle();
+	expect(settings.get("compaction.thresholdTokens")).toBe(-1);
+	expect(s.view()).toContain("Compaction: default");
 
-	// n creates a lowercase custom role and immediately opens its picker.
-	s.press("n", ...enterText("deep"), enter, ...enterText("mini"), enter);
+	// + new role creates a lowercase custom role and immediately opens its picker.
+	selectRoleAction(s.selector, s.press, "+ new role");
+	s.press(enter, ...enterText("deep"), enter, ...enterText("mini"), enter);
 	await settle();
 	expect(settings.getModelRole("deep")).toBe(id(gpt4oMini));
 	expect(s.view()).toContain("deep");
 
 	// Invalid/duplicate names are rejected without changing settings.
-	s.press("n", ...enterText("deep"), enter);
+	selectRoleAction(s.selector, s.press, "+ new role");
+	s.press(enter, ...enterText("deep"), enter);
 	expect(s.view()).toContain("Choose a unique lowercase name");
 	s.press(esc);
+});
+
+test("Roles printable keys open All models search instead of legacy shortcuts", async () => {
+	const words = ["claude", "fable", "llama", "nemotron", "xylophone", "tango"];
+	const shortcutModels = words.map(
+		(word, index): Model => ({
+			...o3,
+			id: `${word}-model`,
+			name: `${word} Model`,
+			provider: index % 2 === 0 ? "openai" : "anthropic",
+		}),
+	);
+	const settings = Settings.isolated();
+	settings.setGlobalModelRole("default", id(shortcutModels[0]!));
+	settings.set("cycleOrder", ["default"]);
+	settings.set("compaction.thresholdTokens", 25000);
+	settings.override("task.agentModelOverrides", { executor: id(shortcutModels[1]!) });
+	for (const word of words) {
+		const s = createSelector(settings, shortcutModels);
+		await settle();
+		const before = JSON.stringify({
+			modelRoles: settings.getGlobal("modelRoles"),
+			cycleOrder: settings.getGlobal("cycleOrder"),
+			threshold: settings.getGlobal("compaction.thresholdTokens"),
+			overrides: settings.getGlobal("task.agentModelOverrides"),
+		});
+		s.press(...enterText(word));
+		await settle();
+		expect(s.selector.getSearchInput().getValue()).toBe(word);
+		expect(s.view(140)).toContain("Models · All models");
+		expect(s.view(140)).toContain(`${word}-model`);
+		expect(s.view(140)).not.toContain("Assign ");
+		expect(s.view(140)).not.toContain("New role:");
+		expect(
+			JSON.stringify({
+				modelRoles: settings.getGlobal("modelRoles"),
+				cycleOrder: settings.getGlobal("cycleOrder"),
+				threshold: settings.getGlobal("compaction.thresholdTokens"),
+				overrides: settings.getGlobal("task.agentModelOverrides"),
+			}),
+		).toBe(before);
+	}
+});
+
+test("pending role clear is cancelled by another key or selection change", async () => {
+	const settings = Settings.isolated();
+	settings.setGlobalModelRole("default", [id(o3), id(gpt4o)]);
+	settings.set("task.agentModelOverrides", { executor: id(gpt4oMini) });
+	const s = createSelector(settings);
+	await settle();
+
+	s.press(backspace);
+	await settle();
+	expect(s.view()).toContain("Press Backspace again to clear role");
+	s.press(altRight);
+	await settle();
+	expect(s.view()).not.toContain("Press Backspace again to clear role");
+	expect(settings.getModelRole("default")).toEqual([`${id(o3)}:off`, id(gpt4o)]);
+
+	s.press(backspace);
+	await settle();
+	expect(s.view()).toContain("Press Backspace again to clear role");
+	s.press(down);
+	await settle();
+	expect(s.view()).not.toContain("Press Backspace again to clear role");
+	expect(selectedRoleLine(s.selector)).toContain(id(gpt4o));
+	s.press(backspace);
+	await settle();
+	expect(settings.getModelRole("default")).toBe(`${id(o3)}:off`);
+});
+
+test("role selection stays stable as the contextual add row appears and moves", async () => {
+	const settings = Settings.isolated();
+	settings.setGlobalModelRole("default", id(o3));
+	settings.set("task.agentModelOverrides", { executor: id(gpt4oMini) });
+	const s = createSelector(settings);
+	await settle();
+	expect(selectedRoleLine(s.selector)).toContain("DEFAULT");
+
+	s.press(down);
+	expect(selectedRoleLine(s.selector)).toContain("+ retry model");
+	s.press(down);
+	expect(selectedRoleLine(s.selector)).toContain("EXECUTOR");
+	s.press(down);
+	expect(selectedRoleLine(s.selector)).toContain("+ retry model");
+	s.press(down);
+	expect(selectedRoleLine(s.selector)).toContain("ARCHITECT");
+
+	const lines = s.selector.render(140).map(line => Bun.stripANSI(line));
+	const architectIndex = lines.findIndex(line => line.includes("ARCHITECT"));
+	const addIndex = lines.findIndex((line, index) => index > architectIndex && line.includes("+ retry model"));
+	const nextRoleIndex = lines.findIndex((line, index) => index > architectIndex && line.includes("PLANNER"));
+	expect(addIndex).toBeGreaterThan(architectIndex);
+	expect(addIndex).toBeLessThan(nextRoleIndex);
+});
+
+test("compaction row steps both ways through documented limits and handles non-list values", async () => {
+	const settings = Settings.isolated();
+	settings.setGlobalModelRole("default", id(o3));
+	settings.set("compaction.thresholdTokens", 50000);
+	const s = createSelector(settings);
+	await settle();
+	selectRoleAction(s.selector, s.press, "Compaction:");
+	expect(selectedRoleLine(s.selector)).toContain("Compaction: 50000 tokens");
+
+	s.press(altLeft);
+	await settle();
+	expect(settings.get("compaction.thresholdTokens")).toBe(25000);
+	expect(selectedRoleLine(s.selector)).toContain("Compaction: 25000 tokens");
+
+	s.press(altRight);
+	await settle();
+	expect(settings.get("compaction.thresholdTokens")).toBe(50000);
+	expect(selectedRoleLine(s.selector)).toContain("Compaction: 50000 tokens");
+
+	// Values outside the documented list step to the nearest limit in the requested direction.
+	settings.set("compaction.thresholdTokens", 75000);
+	s.press(altRight);
+	await settle();
+	expect(settings.get("compaction.thresholdTokens")).toBe(100000);
+	settings.set("compaction.thresholdTokens", 75000);
+	s.press(altLeft);
+	await settle();
+	expect(settings.get("compaction.thresholdTokens")).toBe(50000);
 });
 
 test("image role rows use alternative labels, image-only picker filtering, and availability-only note", async () => {
@@ -435,14 +627,14 @@ test("image role rows use alternative labels, image-only picker filtering, and a
 	settings.setGlobalModelRole("image", [id(imageOne), id(imageTwo)]);
 	const s = createSelector(settings, models);
 	await settle();
-	// Move from default to the image role row (default, executor, architect, planner, critic, image).
-	s.press(down, down, down, down, down);
+	selectRole(s.selector, s.press, "IMAGE");
 	const rendered = s.view(140);
 	expect(rendered).toContain("alt 1");
-	expect(rendered).toContain("f add alternative");
+	expect(rendered).toContain("+ alternative");
 	expect(rendered).toContain("no retry on request failure");
 
-	s.press("f");
+	selectAddRowForSelectedRole(s.selector, s.press);
+	s.press(enter);
 	const picker = s.view(140);
 	expectAssignHeader(s.selector.render(140), "IMAGE", "mdLink", "alternative 2");
 	expect(picker).toContain("img-one");
@@ -498,8 +690,9 @@ test("image role picker keeps first-party OpenAI Responses image-generation mode
 	settings.setGlobalModelRole("image", id(imageOne));
 	const s = createSelector(settings, [imageOne, gpt55]);
 	await settle();
-	// Move from default to the image role row, then add an alternative image model.
-	s.press(down, down, down, down, down, "f");
+	selectRole(s.selector, s.press, "IMAGE");
+	selectAddRowForSelectedRole(s.selector, s.press);
+	s.press(enter);
 	expect(s.view(140)).toContain("gpt-5.5");
 	s.press(...enterText("gpt-5.5"), enter);
 	await settle();
@@ -529,7 +722,8 @@ test("role picker shows catalog cost, session rate, filters, pin comparison, and
 	await settle();
 
 	// Open executor role picker; beta is preselected and its catalog/rate details render.
-	s.press(down, enter);
+	selectRole(s.selector, s.press, "EXECUTOR");
+	s.press(enter);
 	expectAssignHeader(s.selector.render(140), "EXECUTOR", "accent", "primary model");
 	let picker = s.view(140);
 	expect(picker).toContain("Catalog $/1M in 2 out 8 · Cache R 0.2 W 3");
@@ -578,7 +772,8 @@ test("role picker Enter applies the exact provider/model once for duplicate ids 
 	const s = createSelector(settings, models);
 	await settle();
 
-	s.press(down, enter, ...enterText("beta/shared"), enter);
+	selectRole(s.selector, s.press, "EXECUTOR");
+	s.press(enter, ...enterText("beta/shared"), enter);
 	await settle();
 	expect(s.selections).toHaveLength(1);
 	expect(s.selections[0]).toEqual(
@@ -596,7 +791,7 @@ test("role picker Enter applies the exact provider/model once for duplicate ids 
 
 for (const [path, role, sibling, navigation] of [
 	["modelRoles", "default", "image", []],
-	["task.agentModelOverrides", "executor", "planner", [down]],
+	["task.agentModelOverrides", "executor", "planner", [down, down]],
 ] as const) {
 	test(`Roles saves and removes only the edited ${path} override without claiming omissions`, async () => {
 		const settings = Settings.isolated();
@@ -611,7 +806,9 @@ for (const [path, role, sibling, navigation] of [
 		const s = createSelector(settings);
 		await settle();
 
-		s.press(...navigation, "f", ...enterText("mini"), enter);
+		s.press(...navigation);
+		selectAddRowForSelectedRole(s.selector, s.press);
+		s.press(enter, ...enterText("mini"), enter);
 		await settle();
 		const chain = [id(gpt4o), id(gpt4oMini)];
 		expect(settings.getGlobal(path)?.[role]).toEqual(chain);
@@ -621,10 +818,13 @@ for (const [path, role, sibling, navigation] of [
 		expect(settings.getOverrideEntryRevision(path, sibling)).toBe(untouched);
 		expect(settings.getOverrideReplacementRevision(path)).toBe(replacement);
 
-		s.press("x");
+		s.press(backspace);
 		await settle();
 		expect(settings.getGlobal(path)?.[role]).toBe(id(gpt4o));
-		s.press("x");
+		s.press(backspace);
+		await settle();
+		expect(settings.getGlobal(path)?.[role]).toBe(id(gpt4o));
+		s.press(backspace);
 		await settle();
 		expect(settings.getGlobal(path)?.[role]).toBeUndefined();
 		expect(settings.getOverride(path)).toEqual({ [sibling]: id(o3) });
@@ -636,7 +836,7 @@ for (const [path, role, sibling, navigation] of [
 
 for (const [path, role, sibling, navigation] of [
 	["modelRoles", "default", "plan", []],
-	["task.agentModelOverrides", "executor", "planner", [down]],
+	["task.agentModelOverrides", "executor", "planner", [down, down]],
 ] as const) {
 	test(`Roles deletion of omitted ${role} survives profile rollback while ${sibling} restores`, async () => {
 		const settings = Settings.isolated();
@@ -649,7 +849,7 @@ for (const [path, role, sibling, navigation] of [
 		const s = createSelector(settings);
 		await settle();
 		expect(settings.get(path)?.[role]).toBe(id(gpt4o));
-		s.press(...navigation, "x");
+		s.press(...navigation, backspace, backspace);
 		await settle();
 		expect(settings.getGlobal(path)?.[role]).toBeUndefined();
 		expect(settings.get(path)?.[role]).toBeUndefined();
@@ -683,7 +883,9 @@ test("task agent override chain edits use the separate overrides path and emit a
 	const s = createSelector(settings);
 	await settle();
 
-	s.press(down, "f", ...enterText("mini"), enter);
+	selectRole(s.selector, s.press, "EXECUTOR");
+	selectAddRowForSelectedRole(s.selector, s.press);
+	s.press(enter, ...enterText("mini"), enter);
 	await settle();
 	expect(settings.get("task.agentModelOverrides")?.executor).toEqual([id(gpt4o), id(gpt4oMini)]);
 	expect(settings.getGlobal("modelRoles")?.executor).toBeUndefined();
@@ -705,7 +907,8 @@ test("inline thinking edit under an active preset reads the preset override chai
 	settings.override("task.agentModelOverrides", { executor: `${id(gpt5)}:low` });
 	const s = createSelector(settings, [o3, gpt5], { activeModelProfile: "deepseek" });
 	await settle();
-	s.press(down, "t");
+	selectRole(s.selector, s.press, "EXECUTOR");
+	s.press(altRight);
 	await settle();
 	expect(s.changes).toEqual([
 		expect.objectContaining({
@@ -741,7 +944,8 @@ test("active preset task role display and edit use the session-merged overrides"
 	expect(executorRow).toContain(id(gpt5));
 	expect(executorRow).not.toContain(id(gpt4o));
 
-	s.press(down, "t");
+	selectRole(s.selector, s.press, "EXECUTOR");
+	s.press(altRight);
 	await settle();
 	expect(commits).toEqual([
 		expect.objectContaining({
@@ -767,7 +971,7 @@ test("cycle and compaction edits reject concurrent external settings updates", a
 	commit.mockImplementationOnce(async buildPatches =>
 		originalCommit(async current => buildPatches({ ...current, cycleOrder: ["fast", "default"] })),
 	);
-	s.press("c");
+	s.press(space);
 	await settle();
 	expect(s.view()).toContain("Save failed; check config or reopen");
 	expect(settings.getGlobal("cycleOrder")).toEqual(["default"]);
@@ -775,7 +979,8 @@ test("cycle and compaction edits reject concurrent external settings updates", a
 	commit.mockImplementationOnce(async buildPatches =>
 		originalCommit(async current => buildPatches({ ...current, compaction: { thresholdTokens: 50000 } })),
 	);
-	s.press("l");
+	selectRoleAction(s.selector, s.press, "Compaction:");
+	s.press(altRight);
 	await settle();
 	expect(s.view()).toContain("Save failed; check config or reopen");
 	expect(settings.getGlobal("compaction.thresholdTokens")).toBe(25000);
@@ -787,7 +992,8 @@ test("failed atomic save surfaces an error and leaves settings unchanged", async
 	const s = createSelector(settings);
 	await settle();
 	const commit = spyOn(settings, "commitAtomicBatchWithCurrent").mockRejectedValueOnce(new Error("conflict"));
-	s.press("f", ...enterText("mini"), enter);
+	selectAddRowForSelectedRole(s.selector, s.press);
+	s.press(enter, ...enterText("mini"), enter);
 	await settle();
 	expect(commit).toHaveBeenCalledTimes(1);
 	expect(s.view()).toContain("Save failed; check config or reopen");
@@ -852,7 +1058,8 @@ test("primary role replacement preserves the fallback tail on built-in roles", a
 	const s = createSelector(settings);
 	await settle();
 
-	s.press(down, enter, ...enterText("claude-sonnet-4-5"), enter);
+	selectRole(s.selector, s.press, "EXECUTOR");
+	s.press(enter, ...enterText("claude-sonnet-4-5"), enter);
 	await settle();
 	expect(settings.get("task.agentModelOverrides")?.executor).toEqual([id(claude), id(gpt4oMini)]);
 	expect(s.selections).toEqual([]);
@@ -865,7 +1072,7 @@ test("role picker header sanitizes custom role names without changing the edited
 	settings.setGlobalModelRole(badRole, id(gpt4o));
 	const s = createSelector(settings);
 	await settle();
-	for (let i = 0; i < 6; i++) s.press(down);
+	selectRole(s.selector, s.press, "evil");
 	s.press(enter);
 	const rawLines = s.selector.render(140);
 	const raw = rawLines.join("\n");
@@ -892,7 +1099,9 @@ test("role chain picker rejects confirmation after a config reload drops profile
 		profiles,
 	});
 	await settle();
-	s.press(down, "f", ...enterText("mini"));
+	selectRole(s.selector, s.press, "EXECUTOR");
+	selectAddRowForSelectedRole(s.selector, s.press);
+	s.press(enter, ...enterText("mini"));
 	// A reload removes the profile role binding while leaving the global value unchanged.
 	profiles.delete(profile.name);
 	s.selector.refreshRoleAssignments({ activeModelProfile: profile.name });
@@ -909,7 +1118,8 @@ test("stale role chain confirmation is rejected after a newer same-role value lo
 	const s = createSelector(settings);
 	await settle();
 
-	s.press("f", ...enterText("mini"));
+	selectAddRowForSelectedRole(s.selector, s.press);
+	s.press(enter, ...enterText("mini"));
 	settings.setGlobalModelRole("default", [id(o3), id(gpt4o)]);
 	s.press(enter);
 	await settle();
@@ -936,7 +1146,9 @@ test("profile-owned role chain edits use and persist the effective binding", asy
 		profiles,
 	});
 	await settle();
-	missingGlobalSelector.press(down, "f", ...enterText("mini"), enter);
+	selectRole(missingGlobalSelector.selector, missingGlobalSelector.press, "EXECUTOR");
+	selectAddRowForSelectedRole(missingGlobalSelector.selector, missingGlobalSelector.press);
+	missingGlobalSelector.press(enter, ...enterText("mini"), enter);
 	await settle();
 	expect(missingGlobal.get("task.agentModelOverrides")?.executor).toEqual([id(gpt4o), id(gpt4oMini)]);
 	expect(missingGlobal.getGlobal("task.agentModelOverrides")?.executor).toEqual([id(gpt4o), id(gpt4oMini)]);
@@ -951,7 +1163,9 @@ test("profile-owned role chain edits use and persist the effective binding", asy
 		profiles,
 	});
 	await settle();
-	shadowedSelector.press(down, "f", ...enterText("mini"), enter);
+	selectRole(shadowedSelector.selector, shadowedSelector.press, "EXECUTOR");
+	selectAddRowForSelectedRole(shadowedSelector.selector, shadowedSelector.press);
+	shadowedSelector.press(enter, ...enterText("mini"), enter);
 	await settle();
 	expect(shadowed.get("task.agentModelOverrides")?.executor).toEqual([id(claude), id(gpt4oMini)]);
 	expect(shadowed.getGlobal("task.agentModelOverrides")?.executor).toEqual([id(claude), id(gpt4oMini)]);
@@ -975,7 +1189,8 @@ test("agent role chain edit atomically reconciles legacy fallback tails after pr
 		expect(settings.getModelRole("fast")).toEqual([ids[1], ids[2]]);
 		const s = createSelector(settings, [o3, gpt4oMini, claude]);
 		await settle();
-		s.press("f", ...enterText("mini"), enter);
+		selectAddRowForSelectedRole(s.selector, s.press);
+		s.press(enter, ...enterText("mini"), enter);
 		await waitFor(() => {
 			const configured = settings.getGlobal("modelRoles")?.default;
 			return Array.isArray(configured) && configured.length === 2;
@@ -998,7 +1213,8 @@ test("role picker restores the assigned model after a delayed catalog load", asy
 
 	// The catalog is still empty when the picker opens, so the initial
 	// preselection search cannot see gpt-4o (the second row in the catalog).
-	s.press(down, down, down, enter);
+	// default, + retry model, executor, + retry model, architect, + retry model, planner
+	s.press(down, down, down, down, down, down, enter);
 	await settle();
 	s.press(enter);
 	expect(s.selections).toHaveLength(0);

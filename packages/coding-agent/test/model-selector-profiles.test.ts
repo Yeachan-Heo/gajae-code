@@ -34,6 +34,32 @@ function invertedBadge(label: string, color: Parameters<typeof theme.getFgAnsi>[
 let testTheme = await loadTestTheme();
 
 const MODEL_CURSOR = "›";
+const ROLE_DOWN = "\x1b[B";
+
+function selectedRoleLine(selector: ModelSelectorComponent): string {
+	return (
+		Bun.stripANSI(selector.render(220).join("\n"))
+			.split("\n")
+			.find(line => line.includes(MODEL_CURSOR)) ?? ""
+	);
+}
+
+function selectRoleRow(selector: ModelSelectorComponent, label: string): void {
+	for (let index = 0; index < 80; index++) {
+		if (selectedRoleLine(selector).includes(label)) return;
+		selector.handleInput(ROLE_DOWN);
+	}
+	throw new Error(`role row ${label} not reachable`);
+}
+
+function selectAddRowForSelectedRole(selector: ModelSelectorComponent): void {
+	for (let index = 0; index < 20; index++) {
+		const line = selectedRoleLine(selector);
+		if (line.includes("+ retry model") || line.includes("+ alternative")) return;
+		selector.handleInput(ROLE_DOWN);
+	}
+	throw new Error("add-model row not reachable");
+}
 
 const defaultModel = model("provider-a", "default");
 const alternateModel = model("provider-a", "alternate");
@@ -1370,8 +1396,9 @@ describe("model selector profiles", () => {
 		expect(rendered).toContain("provider-a/alternate");
 
 		// Add a retry inline to the preset-overridden executor row (the old global chain was empty).
-		selector.handleInput("\x1b[B");
-		selector.handleInput("f");
+		selectRoleRow(selector, "EXECUTOR");
+		selectAddRowForSelectedRole(selector);
+		selector.handleInput("\r");
 		for (const char of "provider-a/default") selector.handleInput(char);
 		selector.handleInput("\r");
 		for (let i = 0; i < 100; i++) {
@@ -1412,7 +1439,8 @@ describe("model selector profiles", () => {
 		const selector = ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent;
 		await Bun.sleep(10);
 		setThemeInstance(testTheme);
-		selector.handleInput("f");
+		selectAddRowForSelectedRole(selector);
+		selector.handleInput("\r");
 		for (const char of "provider-a/alternate") selector.handleInput(char);
 		selector.handleInput("\r");
 		for (let i = 0; i < 100; i++) {

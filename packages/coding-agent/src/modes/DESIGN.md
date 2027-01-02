@@ -18,13 +18,24 @@ categories, window each pane independently and pad short lists. Recompute
 the row budget on terminal resize; prioritize focused rows over extra hints.
 Enter drills into search for that role, Esc restores the cursor, and F2
 opens presets. Role rows support inline editing without a separate full-screen
-editor: `f` appends a fallback shown as indented `retry N`/`alt N` rows, `t`
-cycles that row's thinking effort, `x` clears the row or chain, `[`/`]` reorder
-retries or cycle order, `c` toggles text-role cycle membership, `l` cycles the
-compaction limit, and `n` names a new role. The footer displays `Cycle:` and
-`Compaction:`; image rows explain availability-only alternatives. Each edit
-commits atomically (with a `Saving…` notice and an error notice on failure), and
-Esc cancels the current picker or name entry without changing settings.
+editor: the selectable `+ retry model` / `+ alternative` row under the selected
+role opens its picker, `+ new role` names a new role, `Alt+←/→` cycles the
+selected model row's thinking effort, `Shift+↑/↓` reorders retries or cycle
+membership, `Space` toggles text-role cycle membership, and `Backspace` removes
+a selected retry immediately or clears a selected role after a second
+confirmation press. Any other key or selection change cancels a pending clear.
+The selectable `Compaction:` row steps through the documented limits with
+`Alt+←/→`. The footer displays `Cycle:` and `Compaction:`; image rows explain
+availability-only alternatives. Each edit commits atomically (with a `Saving…`
+notice and an error notice on failure), and Esc cancels the current picker or
+name entry without changing settings.
+
+Typing any printable character (except Space in Roles) starts a search across
+all models. From provider or Recent scopes this switches to All models, ranks
+origin-scope matches first, and clearing the query restores the origin scope.
+The `@role` query still limits results to configured assignments; image and
+reasoning filters, the image-role picker, and role assignment/retry pickers
+keep their existing limits.
 Tab opens the browser from F2. At 90 cells the assignment browser pairs a windowed
 provider rail with search, results and selected model details. The picker
 supports Ctrl+V image-input and Ctrl+R reasoning filters, Ctrl+P pinned
