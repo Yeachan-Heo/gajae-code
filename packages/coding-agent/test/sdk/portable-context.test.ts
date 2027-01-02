@@ -3,10 +3,47 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { safeRm } from "../../../../scripts/safe-cleanup";
-import { capturePortableContext, importPortableContext } from "../../src/sdk/portable-context";
+import { capturePortableContext, importPortableContext, reservePortableSession } from "../../src/sdk/portable-context";
 import { SessionManager } from "../../src/session/session-manager";
 
 const redact = (text: string) => text.replaceAll("secret-fixture", "[masked]");
+
+test("receiver can bind an id before the checkout exists but cannot replay or copy the reservation", async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-portable-"));
+	const source = SessionManager.inMemory(root);
+	try {
+		source.appendMessage({ role: "user", content: "review", timestamp: 1 });
+		const packet = capturePortableContext(source, { redact });
+		const reservation = reservePortableSession();
+		const cwd = path.join(root, "fresh");
+		expect(await fs.readdir(root)).toEqual([]);
+		await fs.mkdir(cwd);
+		const ids: string[] = [];
+		const options = {
+			cwd,
+			directory: path.join(root, "sessions"),
+			reservation,
+			reviewedDigest: packet.digest,
+			beforePublish: async (id: string) => {
+				ids.push(id);
+			},
+		};
+		await expect(importPortableContext(packet.json, { ...options, reservation: { ...reservation } })).rejects.toThrow(
+			"reservation",
+		);
+		const manager = await importPortableContext(packet.json, options);
+		try {
+			expect(manager.getSessionId()).toBe(reservation.sessionId);
+		} finally {
+			await manager.close();
+		}
+		await expect(importPortableContext(packet.json, options)).rejects.toThrow("reservation");
+		expect(ids).toEqual([reservation.sessionId]);
+	} finally {
+		await source.close();
+		await safeRm(root, { recursive: true, force: true });
+	}
+});
 
 test("active root summary survives without traversing sibling messages or parsing unrelated extension data", async () => {
 	const source = SessionManager.inMemory();

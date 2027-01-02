@@ -2,7 +2,10 @@ import { canContinuePersistedHistory } from "@gajae-code/agent-core";
 import { stripLegacyThinkingParts } from "@gajae-code/agent-core/compaction/utils";
 import { redactCrashSecrets } from "@gajae-code/utils";
 import { sessionClaimSetOf } from "../session/internal/session-claim-set";
-import { SessionManager } from "../session/session-manager";
+import { reservePortableSession, SessionManager } from "../session/session-manager";
+
+export { reservePortableSession };
+
 import { redactImportedText } from "../session-import/redact";
 import type { TodoPhase } from "../tools/todo-write";
 
@@ -178,6 +181,8 @@ export async function importPortableContext(
 	options: {
 		cwd: string;
 		reviewedDigest: string;
+		/** Reserve before Git restoration to journal the destination. Never reissue on uncertain recovery. */
+		reservation?: { readonly sessionId: string };
 		beforePublish: (sessionId: string) => Promise<void>;
 	} & ({ directory: string; managed?: false } | { managed: true; agentDir: string }),
 ): Promise<SessionManager> {
@@ -188,7 +193,7 @@ export async function importPortableContext(
 		? SessionManager.managedDestination(options.cwd, options.agentDir)
 		: options.directory;
 	const manager = SessionManager.create(options.cwd, destination, undefined, undefined, false, {
-		independentImport: true,
+		independentImport: options.reservation ?? reservePortableSession(),
 	});
 	const id = manager.getSessionId();
 	let publishing = false;

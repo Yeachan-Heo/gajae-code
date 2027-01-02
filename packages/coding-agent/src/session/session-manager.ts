@@ -3860,6 +3860,15 @@ function lifecyclePreallocatedSessionId(): string | undefined {
 	return id;
 }
 
+const independentImports = new WeakSet<{ readonly sessionId: string }>();
+
+/** Allocate before workspace restoration. Only this process can consume the original token, once. */
+export function reservePortableSession(): { readonly sessionId: string } {
+	const token = Object.freeze({ sessionId: createSessionId() });
+	independentImports.add(token);
+	return token;
+}
+
 /** Generate a unique short ID (8 hex chars, collision-checked) */
 function generateId(byId: { has(id: string): boolean }): string {
 	for (let i = 0; i < 100; i++) {
@@ -12161,8 +12170,8 @@ export class SessionManager {
 		}
 	}
 
-	#freshSessionState(options?: NewSessionOptions, sessionFileOverride?: string): FreshSessionState {
-		const preallocated = this.#lifecycleIdAdopted ? undefined : lifecyclePreallocatedSessionId();
+	#freshSessionState(options?: NewSessionOptions, sessionFileOverride?: string, importId?: string): FreshSessionState {
+		const preallocated = importId ?? (this.#lifecycleIdAdopted ? undefined : lifecyclePreallocatedSessionId());
 		const sessionId = preallocated ?? createSessionId();
 		const timestamp = new Date().toISOString();
 		const sessionFile =
@@ -16935,8 +16944,8 @@ export class SessionManager {
 	}
 
 	/** Sync version for initial creation (no existing writer to close). */
-	#newSessionSync(options?: NewSessionOptions, writeBreadcrumb = true): string | undefined {
-		const fresh = this.#freshSessionState(options);
+	#newSessionSync(options?: NewSessionOptions, writeBreadcrumb = true, importId?: string): string | undefined {
+		const fresh = this.#freshSessionState(options, undefined, importId);
 		const prepared = this.#prepareFreshSessionTransition(fresh, "memory-fallback");
 		this.#applyFreshSessionMetadata(fresh);
 		this.#commitResidentTextStoreTransition(prepared);
@@ -29916,8 +29925,11 @@ export class SessionManager {
 		storage: SessionStorage = new FileSessionStorage(),
 		ownership?: SessionOwnershipDecision,
 		confined = false,
-		options?: Pick<NewSessionOptions, "spawnProvenance"> & { independentImport?: boolean },
+		options?: Pick<NewSessionOptions, "spawnProvenance"> & { independentImport?: { readonly sessionId: string } },
 	): SessionManager {
+		const reservation = options?.independentImport;
+		if (reservation !== undefined && !independentImports.delete(reservation))
+			throw new Error("Invalid or consumed session reservation");
 		const destination = destinationFor(cwd, destinationInput, storage);
 		if (confined) {
 			assertConfinementSupported();
@@ -29934,10 +29946,9 @@ export class SessionManager {
 			false,
 			confined ? "cwd" : undefined,
 		);
-		if (options?.independentImport) {
+		if (reservation) {
 			// An import is neither the process's preallocated root nor a terminal selection.
-			manager.#lifecycleIdAdopted = true;
-			manager.#newSessionSync(options, false);
+			manager.#newSessionSync(options, false, reservation.sessionId);
 		} else manager.#initNewSession(options);
 		// Sync factory: the fresh id is claimed in the background; nothing is written before a turn.
 		manager.#ownershipClaims.claimInBackground(manager.#sessionId);
