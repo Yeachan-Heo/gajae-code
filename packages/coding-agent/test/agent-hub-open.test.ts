@@ -4,7 +4,7 @@ import * as fsAsync from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { MouseEvent } from "@gajae-code/tui";
-import { Settings } from "../src/config/settings";
+import { Settings, settings } from "../src/config/settings";
 import { SessionHub } from "../src/modes/components/session-hub";
 import {
 	__sessionObserverProjectionCounters,
@@ -145,6 +145,83 @@ function toolResultLine(id: string, callId: string, text: string, parentId: stri
 			timestamp: 3,
 		},
 	});
+}
+
+function ircToolCallLine(id: string, callId: string, parentId: string | null = null): string {
+	return JSON.stringify({
+		type: "message",
+		id,
+		parentId,
+		timestamp: "2025-01-01T00:00:02.000Z",
+		message: {
+			role: "assistant",
+			content: [
+				{
+					type: "toolCall",
+					id: callId,
+					name: "irc",
+					arguments: { op: "send", to: "peer", message: "hi" },
+				},
+			],
+			timestamp: 2,
+		},
+	});
+}
+
+function ircToolResultLine(id: string, callId: string, parentId: string | null = null): string {
+	return JSON.stringify({
+		type: "message",
+		id,
+		parentId,
+		timestamp: "2025-01-01T00:00:03.000Z",
+		message: {
+			role: "toolResult",
+			toolCallId: callId,
+			toolName: "irc",
+			content: [{ type: "text", text: "sent" }],
+			isError: false,
+			timestamp: 3,
+		},
+	});
+}
+
+function ircIncomingLine(id: string, parentId: string | null, callId: string): string {
+	return JSON.stringify({
+		type: "custom_message",
+		id,
+		parentId,
+		timestamp: "2025-01-01T00:00:04.000Z",
+		customType: "irc:incoming",
+		content: "hello",
+		display: true,
+		attribution: "agent",
+		details: { observationId: "obs-1", from: "peer", message: "hello", toolCallId: callId },
+	});
+}
+
+function trackOverlayRefresh(): { maxDepth: () => number; callCount: () => number; restore: () => void } {
+	const original = SessionObserverOverlayComponent.prototype.refresh;
+	let depth = 0;
+	let max = 0;
+	let calls = 0;
+	const spy = spyOn(SessionObserverOverlayComponent.prototype, "refresh").mockImplementation(function (
+		this: SessionObserverOverlayComponent,
+		...args: Parameters<typeof original>
+	) {
+		depth++;
+		calls++;
+		max = Math.max(max, depth);
+		try {
+			return original.apply(this, args);
+		} finally {
+			depth--;
+		}
+	});
+	return {
+		maxDepth: () => max,
+		callCount: () => calls,
+		restore: () => spy.mockRestore(),
+	};
 }
 
 function numberedMessages(prefix: string, count: number): { records: string[]; lastId: string } {
@@ -2728,6 +2805,164 @@ describe("Agent Hub live transcript refresh", () => {
 			}
 		} finally {
 			listAll.mockRestore();
+		}
+	});
+
+	test("irc tool plus irc message in the prefix builds once and renders", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "main-irc-prefix.jsonl");
+		const { records, lastId } = numberedMessages("MAIN", 4);
+		records.push(
+			ircToolCallLine("irc-call", "irc-1", lastId),
+			ircToolResultLine("irc-result", "irc-1", "irc-call"),
+			ircIncomingLine("irc-msg", "irc-result", "irc-1"),
+			messageLine("end", "MAIN-END", "irc-msg"),
+		);
+		await Bun.write(file, transcript(records));
+		const registry = new SessionObserverRegistry();
+		registry.setMainSession(file);
+		const harness = makeControllerHarness(() => []);
+		harness.setLeafId("end");
+		const listAll = spyOn(SessionManager, "listAll").mockResolvedValue([]);
+		const refresh = trackOverlayRefresh();
+		try {
+			const controller = new SelectorController(harness.ctx);
+			await controller.showSessionObserver(registry);
+			const sessions = harness.handles[0]!.component.sessions;
+			const preview = () => Bun.stripANSI(sessions.renderHubDetail(120, 30, { previewKey: "main" }).join("\n"));
+			try {
+				await waitFor(() => preview().includes("MAIN-END"));
+				expect(preview()).toContain("hello");
+				expect(refresh.maxDepth()).toBe(1);
+				const settled = refresh.callCount();
+				await Bun.sleep(25);
+				expect(refresh.callCount()).toBe(settled);
+			} finally {
+				sessions.dispose();
+			}
+		} finally {
+			refresh.restore();
+			listAll.mockRestore();
+		}
+	});
+
+	test("irc tool plus irc message in the live suffix builds once and renders", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "main-irc-suffix.jsonl");
+		const { records, lastId } = numberedMessages("MAIN", 4);
+		records.push(
+			ircToolCallLine("irc-call", "irc-1", lastId),
+			ircIncomingLine("irc-msg", "irc-call", "irc-1"),
+			messageLine("end", "MAIN-END", "irc-msg"),
+		);
+		await Bun.write(file, transcript(records));
+		const registry = new SessionObserverRegistry();
+		registry.setMainSession(file);
+		const harness = makeControllerHarness(() => []);
+		harness.setLeafId("end");
+		const listAll = spyOn(SessionManager, "listAll").mockResolvedValue([]);
+		const refresh = trackOverlayRefresh();
+		try {
+			const controller = new SelectorController(harness.ctx);
+			await controller.showSessionObserver(registry);
+			const sessions = harness.handles[0]!.component.sessions;
+			const preview = () => Bun.stripANSI(sessions.renderHubDetail(120, 30, { previewKey: "main" }).join("\n"));
+			try {
+				await waitFor(() => preview().includes("MAIN-END"));
+				expect(preview()).toContain("hello");
+				expect(refresh.maxDepth()).toBe(1);
+				const settled = refresh.callCount();
+				await Bun.sleep(25);
+				expect(refresh.callCount()).toBe(settled);
+			} finally {
+				sessions.dispose();
+			}
+		} finally {
+			refresh.restore();
+			listAll.mockRestore();
+		}
+	});
+
+	test("a render request raised after the entry build still repaints", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "main-repaint.jsonl");
+		const { records, lastId } = numberedMessages("MAIN", 4);
+		const callEntry = assistantToolCallLine("call", "call-1", lastId);
+		const resultEntry = toolResultLine("result", "call-1", "echo ok", "call");
+		const end = messageLine("end", "MAIN-END", "result");
+		await Bun.write(file, transcript([...records, callEntry, resultEntry, end]));
+		const registry = new SessionObserverRegistry();
+		registry.setMainSession(file);
+		const originalOnChanged = settings.onChanged.bind(settings);
+		const listeners: Array<Parameters<typeof originalOnChanged>[0]> = [];
+		const onChangedSpy = spyOn(Settings.prototype, "onChanged").mockImplementation(function (
+			this: Settings,
+			listener,
+			phase,
+		) {
+			listeners.push(listener);
+			return originalOnChanged(listener, phase);
+		});
+		let renderRequests = 0;
+		const overlay = new SessionObserverOverlayComponent(registry, () => {}, ["ctrl+s"], {
+			startOnRoster: true,
+			deferTranscriptLoad: true,
+			requestRender: () => {
+				renderRequests++;
+			},
+		});
+		const refresh = trackOverlayRefresh();
+		try {
+			const preview = () => Bun.stripANSI(overlay.renderHubDetail(120, 30, { previewKey: "main" }).join("\n"));
+			await waitFor(() => preview().includes("MAIN-END"));
+			const beforeRender = renderRequests;
+			const beforeRefresh = refresh.callCount();
+			for (const listener of listeners) listener("terminal.showImages");
+			await waitFor(() => renderRequests > beforeRender);
+			expect(refresh.callCount()).toBeGreaterThan(beforeRefresh);
+			expect(refresh.maxDepth()).toBe(1);
+			const settled = refresh.callCount();
+			await Bun.sleep(25);
+			expect(refresh.callCount()).toBe(settled);
+		} finally {
+			refresh.restore();
+			onChangedSpy.mockRestore();
+			overlay.dispose();
+		}
+	});
+
+	test("returning to Main with irc tool and message builds once", async () => {
+		const directory = await tempDir();
+		const mainFile = path.join(directory, "main-return.jsonl");
+		const childFile = path.join(directory, "child-return.jsonl");
+		const { records, lastId } = numberedMessages("MAIN", 4);
+		records.push(
+			ircToolCallLine("irc-call", "irc-1", lastId),
+			ircToolResultLine("irc-result", "irc-1", "irc-call"),
+			ircIncomingLine("irc-msg", "irc-result", "irc-1"),
+			messageLine("end", "MAIN-END", "irc-msg"),
+		);
+		await Bun.write(mainFile, transcript(records));
+		await Bun.write(childFile, transcript([messageLine("child-1", "CHILD-MARKER")]));
+		const registry = new SessionObserverRegistry();
+		registry.setMainSession(mainFile);
+		const rows = [retainedRow("child", { sessionFile: childFile })];
+		const overlay = hostedOverlay(registry, () => rows);
+		const refresh = trackOverlayRefresh();
+		try {
+			const preview = (key: string) =>
+				Bun.stripANSI(overlay.renderHubDetail(120, 30, { previewKey: key }).join("\n"));
+			await waitFor(() => preview("main").includes("MAIN-END"));
+			await waitFor(() => preview("GJC:child").includes("CHILD-MARKER"));
+			await waitFor(() => preview("main").includes("MAIN-END"));
+			expect(preview("main")).toContain("hello");
+			expect(refresh.maxDepth()).toBe(1);
+			const settled = refresh.callCount();
+			await Bun.sleep(25);
+			expect(refresh.callCount()).toBe(settled);
+		} finally {
+			overlay.dispose();
+			refresh.restore();
 		}
 	});
 
