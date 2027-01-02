@@ -993,6 +993,7 @@ ${chalk.bold("Provider example:")}
   ${APP_NAME} setup provider --preset voight
   ${APP_NAME} setup provider --preset nodecode
   ${APP_NAME} setup provider --preset oaklm
+  ${APP_NAME} setup provider --preset infron
   ${APP_NAME} setup provider --preset trustedrouter
   ${APP_NAME} setup provider --preset aiapi-network
   ${APP_NAME} setup provider --preset quicksilverpro
