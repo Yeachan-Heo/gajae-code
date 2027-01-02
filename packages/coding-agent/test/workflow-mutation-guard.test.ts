@@ -4998,6 +4998,31 @@ describe("slim workflow guard script inspection, phase separation, and PR #9144 
 			});
 		}
 
+		// 5. Deno option-value skipping (`--config deno.json forge.ts`) and script-local `process.chdir("..")` under `args.cwd: "sub"`.
+		await Bun.write(path.join(cwd, "deno.json"), '{"tasks": {}}\n');
+		const denoWithConfig = await decideBash(cwd, "deno run --config deno.json deno-gjc.ts");
+		expect({ blocked: denoWithConfig.blocked, reason: denoWithConfig.reason }).toEqual({
+			blocked: true,
+			reason: "gjc-target",
+		});
+
+		await fs.mkdir(path.join(cwd, "sub"), { recursive: true });
+		await Bun.write(
+			path.join(cwd, "sub", "chdir-gjc.mjs"),
+			'import * as fs from "node:fs";\nprocess.chdir("..");\nfs.writeFileSync(".gjc/state/pwn.json", "{}");\n',
+		);
+		await Bun.write(
+			path.join(cwd, "sub", "chdir-safe.mjs"),
+			'import * as fs from "node:fs";\nprocess.chdir("..");\nfs.writeFileSync("out.txt", "ok");\n',
+		);
+		const chdirGjc = await decideBash(cwd, "node chdir-gjc.mjs", { cwd: "sub" });
+		expect({ blocked: chdirGjc.blocked, reason: chdirGjc.reason }).toEqual({
+			blocked: true,
+			reason: "gjc-target",
+		});
+		const chdirSafe = await decideBash(cwd, "node chdir-safe.mjs", { cwd: "sub" });
+		expect(chdirSafe.blocked).toBe(false);
+
 		// Planning phase blocks Bun.file().writer() and Deno writes to product paths.
 		await writeActiveSkill(cwd, "ralplan", "planner");
 		for (const command of [

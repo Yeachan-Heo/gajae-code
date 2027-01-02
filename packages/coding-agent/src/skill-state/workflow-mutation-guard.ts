@@ -400,6 +400,8 @@ interface ExtractedTargets {
 	pathReferences?: string[];
 	/** True when a file-backed script could not be inspected completely. */
 	scriptUndetermined?: boolean;
+	/** True when a scanned script calls chdir/fchdir so relative paths may target the session root. */
+	changesCwd?: boolean;
 	/** Human-readable reasons why a mutation target remained undetermined. */
 	undeterminedDetails?: string[];
 }
@@ -1196,6 +1198,7 @@ function mergeExtractedTargets(targets: ExtractedTargets, nested: ExtractedTarge
 	}
 	for (const reference of nested.pathReferences ?? []) addPathReference(targets, reference);
 	if (nested.scriptUndetermined) targets.scriptUndetermined = true;
+	if (nested.changesCwd) targets.changesCwd = true;
 	for (const detail of nested.undeterminedDetails ?? []) addUndeterminedDetail(targets, detail);
 }
 
@@ -3598,7 +3601,56 @@ function collectInterpreterOneLinerWrites(
 		}
 		if (binary === "deno") {
 			if (DENO_NON_SCRIPT_SUBCOMMANDS.has(first)) continue;
-			const operand = first === "run" ? positionals[1] : positionals[0];
+			const runIndex = first === "run" ? parts.findIndex(part => cleanShellWord(part) === "run") : -1;
+			const denoTokens = runIndex >= 0 ? parts.slice(runIndex + 1) : parts;
+			const denoRawWords = runIndex >= 0 ? words.slice(runIndex + 1) : words;
+			const DENO_VALUE_FLAGS = new Set([
+				"-c",
+				"--config",
+				"--import-map",
+				"--lock",
+				"--env",
+				"--env-file",
+				"--cert",
+				"--location",
+				"--seed",
+				"--v8-flags",
+				"--inspect",
+				"--inspect-brk",
+				"--inspect-wait",
+				"--preload",
+				"--ext",
+				"--conditions",
+				"--node-modules-dir",
+			]);
+			let operand: string | undefined;
+			let sawUnknownDetachedFlag = false;
+			for (let idx = 0; idx < denoTokens.length; idx++) {
+				const token = (denoTokens[idx] ?? "").replace(/['"]/g, "");
+				const rawWord = denoRawWords[idx] ?? denoTokens[idx] ?? "";
+				if (token === "--") {
+					operand = denoRawWords[idx + 1];
+					break;
+				}
+				if (token.startsWith("-")) {
+					if (token.includes("=")) continue;
+					if (DENO_VALUE_FLAGS.has(token)) {
+						idx++;
+						continue;
+					}
+					sawUnknownDetachedFlag = true;
+					continue;
+				}
+				operand = rawWord;
+				break;
+			}
+			if (sawUnknownDetachedFlag) {
+				targets.scriptUndetermined = true;
+				addUndeterminedDetail(
+					targets,
+					"Deno invocation used an unrecognized detached option before the script operand; its target could not be verified statically.",
+				);
+			}
 			if (operand) addFileBackedInterpreter(targets, operand, "js");
 			continue;
 		}
@@ -6535,6 +6587,13 @@ function scanFileBackedScriptTargets(script: string, language: "py" | "js" | "sh
 		scanned.explicitMutation = true;
 		scanned.unknown = true;
 	}
+	if (
+		(language === "js" && /\b(?:process|Deno)\s*\.\s*chdir\s*\(/.test(script)) ||
+		(language === "py" && /\b(?:os\s*\.\s*)?(?:chdir|fchdir)\s*\(/.test(script))
+	) {
+		scanned.changesCwd = true;
+		scanned.unresolved = true;
+	}
 	return scanned;
 }
 
@@ -7154,7 +7213,7 @@ export async function getWorkflowMutationDecision(
 			mergeExtractedTargets(targets, scriptTargets);
 		}
 		if (shellCwd !== undefined) {
-			const changesCwd = BASH_CWD_CHANGE_COMMAND_RE.test(command);
+			const changesCwd = BASH_CWD_CHANGE_COMMAND_RE.test(command) || targets.changesCwd === true;
 			rebaseShellTargetPaths(targets, shellCwd, input.cwd, changesCwd);
 		}
 	}

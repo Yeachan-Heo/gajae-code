@@ -742,30 +742,34 @@ export async function recordUltragoalGuardRefusal(input: {
 }): Promise<UltragoalLedgerEvent | undefined> {
 	const sessionId = input.sessionId?.trim() || process.env.GJC_SESSION_ID?.trim();
 	if (!sessionId) return undefined;
-	const plan = await readUltragoalPlan(input.cwd, sessionId);
-	if (!plan || plan.supersededPlanSha256) return undefined;
-	if (getUltragoalRunCompletionState(plan).incompleteGoals.length === 0) {
-		const ledger = await readUltragoalLedger(input.cwd, sessionId).catch(() => null);
-		if (ledger && isUltragoalPlanVerifiedComplete(plan, ledger)) return undefined;
-	}
-	const activeGoal = plan.goals.find(goal => goal.status === "active");
-	const pendingGoal = plan.goals.find(goal => goal.status === "pending");
-	const completedGoal = plan.goals.findLast(goal => goal.status === "complete");
-	const targetGoal = activeGoal ?? pendingGoal ?? completedGoal ?? plan.goals[0];
-	const goalId = targetGoal?.id;
+	const initialPlan = await readUltragoalPlan(input.cwd, sessionId);
+	if (!initialPlan || initialPlan.supersededPlanSha256) return undefined;
 	try {
-		return await appendLedger(
-			input.cwd,
-			{
-				event: ULTRAGOAL_GUARD_REFUSAL_EVENT,
-				tool: input.tool,
-				...(goalId ? { goalId } : {}),
-				...(targetGoal ? { goalStatus: targetGoal.status } : {}),
-				...(input.reason ? { reason: input.reason } : {}),
-				workableAlternative: true,
-			},
-			sessionId,
-		);
+		return await withUltragoalPlanOwnership(input.cwd, sessionId, async () => {
+			const plan = await readUltragoalPlan(input.cwd, sessionId);
+			if (!plan || plan.supersededPlanSha256) return undefined;
+			if (getUltragoalRunCompletionState(plan).incompleteGoals.length === 0) {
+				const ledger = await readUltragoalLedger(input.cwd, sessionId).catch(() => null);
+				if (ledger && isUltragoalPlanVerifiedComplete(plan, ledger)) return undefined;
+			}
+			const activeGoal = plan.goals.find(goal => goal.status === "active");
+			const pendingGoal = plan.goals.find(goal => goal.status === "pending");
+			const completedGoal = plan.goals.findLast(goal => goal.status === "complete");
+			const targetGoal = activeGoal ?? pendingGoal ?? completedGoal ?? plan.goals[0];
+			const goalId = targetGoal?.id;
+			return await appendLedger(
+				input.cwd,
+				{
+					event: ULTRAGOAL_GUARD_REFUSAL_EVENT,
+					tool: input.tool,
+					...(goalId ? { goalId } : {}),
+					...(targetGoal ? { goalStatus: targetGoal.status } : {}),
+					...(input.reason ? { reason: input.reason } : {}),
+					workableAlternative: true,
+				},
+				sessionId,
+			);
+		});
 	} catch {
 		throw new UltragoalGuardRefusalNotRecordedError();
 	}
