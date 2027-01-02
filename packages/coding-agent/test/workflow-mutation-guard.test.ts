@@ -7288,6 +7288,45 @@ describe("third review file-backed interpreter closure", () => {
 		await expectClearBoth(pair, "PYTHONPATH= python3 tools/run.py");
 	});
 
+	it("scans sitecustomize and usercustomize from PYTHONPATH only when site startup is enabled", async () => {
+		const pair = await setupPair();
+		const evil = (target: string) => `from pathlib import Path\nPath('${target}').write_text('x')\n`;
+		const files: Array<[string, string]> = [
+			["plain.py", "print(1)\n"],
+			["mod.py", "print(1)\n"],
+			["sitecustomize.py", evil(".gjc/state/script-site")],
+			["sc/sitecustomize.py", evil(".gjc/state/site")],
+			["uc/usercustomize.py", evil(".gjc/state/user")],
+			["lib/safe.py", "value = 1\n"],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) {
+				await fs.mkdir(path.dirname(path.join(cwd, file)), { recursive: true });
+				await Bun.write(path.join(cwd, file), body);
+			}
+		}
+		for (const command of [
+			"PYTHONPATH=sc python3 plain.py",
+			"PYTHONPATH=uc python3 plain.py",
+			"PYTHONPATH=sc:uc python3 plain.py",
+			"PYTHONPATH=sc python3 -m mod",
+		]) {
+			await expectBlockedBoth(pair, command);
+		}
+		for (const command of [
+			"python3 plain.py",
+			"PYTHONPATH=lib python3 plain.py",
+			"PYTHONPATH=sc python3 -S plain.py",
+			"PYTHONPATH=sc python3 -I plain.py",
+			"PYTHONPATH=sc python3 -E plain.py",
+			"PYTHONPATH=sc python3 -SE plain.py",
+			"PYTHONPATH=sc python3 -S -m mod",
+			"PYTHONPATH=uc python3 -I -m mod",
+		]) {
+			await expectClearBoth(pair, command);
+		}
+	});
+
 	it("marks node:vm imports as opaque file-backed JavaScript", async () => {
 		const pair = await setupPair();
 		const files: Array<[string, string]> = [

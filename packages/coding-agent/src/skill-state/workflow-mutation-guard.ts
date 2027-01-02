@@ -443,6 +443,8 @@ interface FileBackedInterpreterFact {
 	pythonPath?: PythonPathSpec;
 	/** `python -m` runs put the command cwd first on sys.path, not the module file's directory. */
 	pythonModuleMode?: boolean;
+	/** Python startup site hooks are disabled (`-S`, `-I`, `-E`). */
+	pythonNoSite?: boolean;
 }
 
 interface ModeState {
@@ -879,6 +881,7 @@ function addFileBackedInterpreter(
 				}
 			: {}),
 		...(details?.pythonModuleMode ? { pythonModuleMode: true } : {}),
+		...(details?.pythonNoSite ? { pythonNoSite: true } : {}),
 	};
 	const signature = (value: FileBackedInterpreterFact): string => JSON.stringify(value);
 	if (!targets.fileBackedInterpreters.some(existing => signature(existing) === signature(entry))) {
@@ -3441,8 +3444,14 @@ function collectInterpreterOneLinerWrites(
 		};
 		const detailsFor = (
 			language: FileBackedInterpreterLanguage,
-		): EarlierInterpreterWriteContext & { pythonPath?: PythonPathSpec } =>
-			language === "py" ? { ...earlierForMatch(), pythonPath: pythonPathForMatch() } : earlierForMatch();
+		): EarlierInterpreterWriteContext & { pythonPath?: PythonPathSpec; pythonNoSite?: boolean } =>
+			language === "py"
+				? {
+						...earlierForMatch(),
+						pythonPath: pythonPathForMatch(),
+						...(pythonNoSite ? { pythonNoSite: true } : {}),
+					}
+				: earlierForMatch();
 		const tail = command.slice(start, interpreterStatementEnd(command, start));
 		const rawWords = shellWords(tail);
 		const words: string[] = [];
@@ -3503,6 +3512,7 @@ function collectInterpreterOneLinerWrites(
 		let moduleSpecifier: string | undefined;
 		let scriptSeen = false;
 		let optionTerminator = false;
+		let pythonNoSite = false;
 		const positionals: string[] = [];
 		for (let index = 0; index < parts.length; index++) {
 			const part = parts[index] ?? "";
@@ -3521,6 +3531,13 @@ function collectInterpreterOneLinerWrites(
 				targets.explicitMutation = true;
 				targets.unknown = true;
 				return;
+			}
+			// Python site startup (`sitecustomize`/`usercustomize`) is off with
+			// `-S`, `-I`, or `-E`; treat these as modeled no-argument flags so a
+			// following `-m` is still recognized.
+			if (/^(?:python|pypy)/.test(binary) && !scriptSeen && !sawCodeOption && /^-[SEI]+$/.test(flagWord)) {
+				pythonNoSite = true;
+				continue;
 			}
 			// Python `-m` runs a module and its remaining arguments are module argv,
 			// not a script operand to read as a file.
@@ -3712,6 +3729,7 @@ function collectInterpreterOneLinerWrites(
 						...earlierForMatch(),
 						pythonPath,
 						pythonModuleMode: true,
+						...(pythonNoSite ? { pythonNoSite: true } : {}),
 					});
 				}
 				break;
@@ -12753,6 +12771,7 @@ interface PythonInvocationEnv {
 	spec: PythonPathSpec;
 	dirs: string[];
 	unresolved: boolean;
+	noSite?: boolean;
 }
 
 async function collectFileBackedInterpreterScriptTargets(
@@ -12773,7 +12792,12 @@ async function collectFileBackedInterpreterScriptTargets(
 			(initialEnv && Object.hasOwn(initialEnv, "PYTHONPATH")
 				? pythonPathSpecFromRaw(initialEnv.PYTHONPATH ?? "")
 				: emptyPythonPathSpec());
-		return { spec, dirs: pythonPathRoots(effectiveCwd, spec), unresolved: spec.unresolved };
+		return {
+			spec,
+			dirs: pythonPathRoots(effectiveCwd, spec),
+			unresolved: spec.unresolved,
+			...(fact.pythonNoSite ? { noSite: true } : {}),
+		};
 	};
 	const visit = async (
 		fact: FileBackedInterpreterFact,
@@ -12854,8 +12878,9 @@ async function collectFileBackedInterpreterScriptTargets(
 		// the resolved real directory; Python __file__ and bash BASH_SOURCE/$0 keep
 		// the path spelling given on the command line.
 		const interpreterScriptDir = fact.language === "js" ? scriptRealDir : scriptDir;
+		const pythonEnvBase = inheritedPythonEnv ?? pythonEnvForFact(fact, effectiveCwd);
 		const activePythonEnv =
-			fact.language === "py" ? (inheritedPythonEnv ?? pythonEnvForFact(fact, effectiveCwd)) : undefined;
+			fact.language === "py" ? (fact.pythonNoSite ? { ...pythonEnvBase, noSite: true } : pythonEnvBase) : undefined;
 		const sysPathAnalysis =
 			fact.language === "py" ? analyzePythonSysPath(sourceText, interpreterScriptDir) : undefined;
 		let scanSource = sourceText;
@@ -13223,6 +13248,43 @@ async function collectFileBackedInterpreterScriptTargets(
 				}
 				if (!anyFound && anyUnknown) markUndetermined(unresolvedNotFoundDetail(moduleLabel));
 			};
+			const visitPythonStartupModules = async (): Promise<void> => {
+				if (activePythonEnv?.noSite === true) return;
+				const roots = (activePythonEnv?.spec.entries ?? []).map(entry => resolvePythonSearchValue(entry));
+				for (const startupName of ["sitecustomize", "usercustomize"]) {
+					let unknownBefore = false;
+					for (const root of roots) {
+						if (root === null) {
+							unknownBefore = true;
+							continue;
+						}
+						const moduleStatus = await visitPythonCandidate(path.join(root, `${startupName}.py`), startupName);
+						if (moduleStatus === "unreadable") break;
+						if (moduleStatus === "found") {
+							if (unknownBefore) {
+								markUndetermined(
+									`The file-backed script \`${fact.operand}\` may load Python startup module \`${startupName}\` after an unresolved PYTHONPATH entry; its writes could not be verified statically.`,
+								);
+							}
+							break;
+						}
+						const initStatus = await visitPythonCandidate(
+							path.join(root, startupName, "__init__.py"),
+							startupName,
+						);
+						if (initStatus === "unreadable") break;
+						if (initStatus === "found") {
+							if (unknownBefore) {
+								markUndetermined(
+									`The file-backed script \`${fact.operand}\` may load Python startup module \`${startupName}\` after an unresolved PYTHONPATH entry; its writes could not be verified statically.`,
+								);
+							}
+							break;
+						}
+					}
+				}
+			};
+			await visitPythonStartupModules();
 			for (const directive of collectPythonImportDirectives(sourceText)) {
 				if (directive.level === 0 && PYTHON_STARTUP_MODULES.has(directive.moduleParts[0] ?? "")) continue;
 				if (directive.level > 0) {
