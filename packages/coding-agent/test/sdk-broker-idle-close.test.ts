@@ -4,7 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as native from "@gajae-code/natives";
-import { Broker } from "../src/sdk/broker/broker";
+import { Broker, type BrokerResponse } from "../src/sdk/broker/broker";
 import { endpointIncarnation } from "../src/sdk/broker/endpoint-authority";
 import { getBrokerIdentityKey } from "../src/sdk/broker/identity";
 import {
@@ -16,7 +16,7 @@ import {
 import * as processIncarnationModule from "../src/sdk/broker/process-incarnation";
 import { observeProcessIncarnation, processIncarnation } from "../src/sdk/broker/process-incarnation";
 import type { IndexedSession } from "../src/sdk/broker/session-index";
-import { SpawnAuthorityStore } from "../src/sdk/broker/spawn-authority";
+import { SpawnAuthorityStore, type SpawnSubstrateProvider } from "../src/sdk/broker/spawn-authority";
 import { createSpawnSubstrateProvider } from "../src/sdk/broker/spawn-substrate";
 import { SdkClient } from "../src/sdk/client";
 import { SdkClientError } from "../src/sdk/client/client";
@@ -30,6 +30,20 @@ interface FixtureState {
 	runningJobs: number;
 	work: boolean;
 }
+interface FixtureHost {
+	root: string;
+	agentDir: string;
+	broker: Broker;
+	client: SdkClient;
+	sessionId: string;
+	state: (action?: string) => Promise<FixtureState>;
+	close: (ifIdle?: boolean, key?: string) => Promise<BrokerResponse>;
+	provider: SpawnSubstrateProvider;
+	originalSubstrateClose: SpawnSubstrateProvider["close"];
+	substrateClose: Mock<SpawnSubstrateProvider["close"]>;
+	idle: () => Promise<FixtureState>;
+	cleanup: () => Promise<void>;
+}
 async function waitFor<T>(read: () => Promise<T | undefined>, label: string): Promise<T> {
 	const deadline = Date.now() + 15_000;
 	while (Date.now() < deadline) {
@@ -39,7 +53,7 @@ async function waitFor<T>(read: () => Promise<T | undefined>, label: string): Pr
 	}
 	throw new Error(`Timed out waiting for ${label}`);
 }
-async function fixture(spawned = false, managed = false, mismatchAfterExit = false) {
+async function fixture(spawned = false, managed = false, mismatchAfterExit = false): Promise<FixtureHost> {
 	const root = await fs.mkdtemp(path.join(import.meta.dirname, ".tmp-idle-close-"));
 	const agentDir = path.join(root, "agent");
 	let managedChild: Bun.Subprocess | undefined;
@@ -364,7 +378,7 @@ async function waitForProcessAbsent(pid: number): Promise<void> {
 }
 
 async function seedBaseFailedCloseRow(
-	host: Awaited<ReturnType<typeof fixture>>,
+	host: FixtureHost,
 	options: { omitIncarnation?: boolean; forcedStaleRelease?: boolean } = {},
 ) {
 	await host.broker.index.refresh();
@@ -1140,6 +1154,74 @@ test("close recovery settles after a broker restart between index close and ledg
 			}
 			await host.cleanup();
 		}
+	}
+}, 45_000);
+
+test("session.list omits the recovered-close marker and recovery survives a broker restart", async () => {
+	const host = await fixture();
+	const realKill = process.kill;
+	let hostPid = 0;
+	try {
+		await host.idle();
+		const row = await seedBaseFailedCloseRow(host);
+		hostPid = row.pid;
+		const locator = row.locator;
+		const closeIdentity = await seedBaseFailedCloseLedger(host.broker, host.sessionId, "marker-restart");
+		realKill(hostPid, "SIGKILL");
+		await waitForProcessAbsent(hostPid);
+		await host.broker.stop();
+		await host.broker.start();
+		const originalTransition = host.broker.ledger.transition.bind(host.broker.ledger);
+		const failedSettlement = spyOn(host.broker.ledger, "transition").mockImplementation(async (...args) => {
+			if (args[0] === closeIdentity && args[1] === "terminal_error")
+				throw new Error("simulated crash before ledger settlement");
+			return await originalTransition(...args);
+		});
+		try {
+			await host.broker
+				.handleRequest("session.close", { sessionId: host.sessionId }, "crash-before-list")
+				.catch(() => undefined);
+		} finally {
+			failedSettlement.mockRestore();
+		}
+		const listed = await host.broker.handleRequest(
+			"session.list",
+			{ resolveSessionId: host.sessionId },
+			"list-recovered-row",
+		);
+		expect(listed).toMatchObject({ ok: true });
+		if (!listed.ok) throw new Error("Expected session.list to succeed");
+		const sessions = (listed.result as { sessions?: Array<Record<string, unknown>> }).sessions;
+		const listedRow = sessions?.find(session => session.sessionId === host.sessionId);
+		expect(listedRow).toBeDefined();
+		expect(listedRow).toMatchObject({ sessionId: host.sessionId, terminal: true });
+		expect(listedRow).not.toHaveProperty("terminalUncertainRecovered");
+		expect(host.broker.ledger.get(closeIdentity)).toMatchObject({ state: "terminal_uncertain" });
+		await host.broker.stop();
+		await host.broker.start();
+		const reclosed = await host.broker.handleRequest(
+			"session.close",
+			{ sessionId: host.sessionId },
+			"reclose-after-marker-restart",
+		);
+		expect(reclosed).toEqual({ ok: true, result: { sessionId: host.sessionId } });
+		expect(host.broker.ledger.get(closeIdentity)).toMatchObject({ state: "terminal_error" });
+		const sessionPath = await findSessionTranscript(host.root, host.sessionId);
+		if (!sessionPath) throw new Error("Missing session transcript");
+		const deleted = await host.broker.handleRequest(
+			"session.delete",
+			{ sessionId: host.sessionId, sessionPath, cwd: locator.cwd },
+			"delete-after-marker-restart",
+		);
+		expect(deleted).toEqual({ ok: true, result: { sessionId: host.sessionId } });
+	} finally {
+		if (hostPid) {
+			try {
+				realKill(hostPid, "SIGKILL");
+			} catch {}
+			await waitForProcessAbsent(hostPid).catch(() => undefined);
+		}
+		await host.cleanup();
 	}
 }, 45_000);
 
