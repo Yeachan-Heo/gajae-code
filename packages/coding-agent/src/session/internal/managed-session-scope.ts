@@ -2151,7 +2151,7 @@ function assertManagedGcArtifactsRemovedState(
 	currentState: ManagedGcSessionRetirementState,
 ): void {
 	const fence = removal ?? new LegacyArtifactGcFence();
-	fence.beginPreparedReplay(prepared.artifactPlan);
+	fence.beginPreparedReplay(prepared.artifactPlan, currentState !== "prepared");
 	const planned = prepared.artifactPlan?.directory;
 	if (planned && currentState === "prepared" && !removal?.removedPlan(transcriptPath, planned)) {
 		inspectDisplacedGcTrees(
@@ -2194,7 +2194,7 @@ async function managedGcPreparedRemovalFence(
 	const read = await managedGcReadPreparedRemoval(scope, target.path);
 	if (!read) return undefined;
 	const fence = new LegacyArtifactGcFence();
-	fence.beginPreparedReplay(read.prepared.artifactPlan);
+	fence.beginPreparedReplay(read.prepared.artifactPlan, read.state !== "prepared");
 	return { fence, plan: read.prepared.artifactPlan, state: read.state };
 }
 
@@ -3263,6 +3263,7 @@ function parseManagedGcReceiptFile(
 	ownerContext: TaskArtifactOwnerStorageContext,
 	target: ManagedGcSessionRetirementTarget,
 	history?: MutableManagedGcReceiptHistory,
+	scopeIdentityOverride?: ManagedDirectoryIdentity,
 ): ManagedGcSessionRetirementReceipt | undefined {
 	const snapshot = readManagedGcReceiptSnapshot(store, relativePath, history);
 	if (!snapshot) return undefined;
@@ -3272,7 +3273,7 @@ function parseManagedGcReceiptFile(
 	} catch {
 		throw new Error("task_artifact_owner_continuation_corrupt");
 	}
-	const scopeIdentity = managedDirectoryIdentityForScope(scope);
+	const scopeIdentity = scopeIdentityOverride ?? managedDirectoryIdentityForScope(scope);
 	const transcriptVolumeGuid = windowsVolumeGuidForDirectory(
 		path.dirname(target.transcriptPath),
 		ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
@@ -4107,6 +4108,25 @@ export class ManagedGcArtifactJournal {
 				const prepared = parseManagedGcRetirementReceipt(header.value, digest, context, target);
 				const sibling = prepared.artifactPlan?.directory;
 				const directoryKey = sibling ? `directory:${sibling.dev}:${sibling.ino}` : undefined;
+				// Only a prepared journal still protects an artifact tree that may have
+				// moved. Later states record proven artifact removal, so the freed
+				// directory inode must not protect an unrelated reused directory.
+				const artifactsName = `${MANAGED_GC_RETIREMENT_PREFIX}${key}-artifacts_removed.json`;
+				let artifactsRemoved = false;
+				if (directoryKey && names.includes(artifactsName)) {
+					const parsed = parseManagedGcReceiptFile(
+						store,
+						`${MANAGED_GC_RETIREMENT_RECEIPTS}/${artifactsName}`,
+						scope,
+						context,
+						target,
+						history,
+					);
+					if (!parsed || parsed.state !== "artifacts_removed")
+						throw new Error("task_artifact_owner_continuation_state_missing");
+					assertSameManagedGcImmutableAuthority(prepared, parsed);
+					artifactsRemoved = true;
+				}
 				const retired =
 					directoryKey &&
 					names.some(name => name.endsWith("-owner_retired.json")) &&
@@ -4121,8 +4141,8 @@ export class ManagedGcArtifactJournal {
 						header,
 						true,
 					).receipt?.state === "owner_retired";
-				if (directoryKey && !retired) identities.add(directoryKey);
-				paths.set(header.transcriptPath, retired ? directoryKey : undefined);
+				if (directoryKey && !artifactsRemoved && !retired) identities.add(directoryKey);
+				paths.set(header.transcriptPath, undefined);
 				const file = `${identity.dev}:${identity.ino}`;
 				// Multiple recorded generations are ambiguous: withhold rather
 				// than hashing one large transcript against every historical prefix.
@@ -4318,7 +4338,8 @@ export async function readManagedGcSessionRetirementReceiptReadOnly(
 			);
 			receipt = read.receipt;
 			// The detach plan is immutable and lives only in the first record.
-			if (read.prepared) replayFence?.beginPreparedReplay(read.prepared.artifactPlan);
+			if (read.prepared)
+				replayFence?.beginPreparedReplay(read.prepared.artifactPlan, read.receipt?.state !== "prepared");
 			const after = managedGcReceiptDirectoryInventory(scope, store, operation, inventory);
 			if (!managedGcSameReceiptDirectoryInventory(inventory, after))
 				throw new Error("task_artifact_owner_continuation_authority_mismatch");
@@ -4447,6 +4468,12 @@ function hasManagedGcRetirementJournalWithoutWorkspace(
 					scope.platform === "win32" ? ("windows-existing-verify-first" as const) : ("default" as const),
 				profileAgentDir: scope.agentDir,
 			};
+			const scopeIdentity = captureManagedDirectoryIdentity(
+				scope.directoryPath,
+				identity,
+				rootPlatform,
+				ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
+			);
 			for (const [key, names] of groupManagedGcReceipts(before, operation)) {
 				const header = readManagedGcPreparedHeader(
 					scope,
@@ -4456,31 +4483,47 @@ function hasManagedGcRetirementJournalWithoutWorkspace(
 					history,
 				);
 				const target = targetFromPreparedRecord(header.value, header.transcriptPath);
+				const digest = scopeDigest(scope.platform, scope.canonicalCwd);
 				const prepared = parseManagedGcRetirementReceipt(
 					header.value,
-					scopeDigest(scope.platform, scope.canonicalCwd),
+					digest,
 					context,
 					target,
+					managedScopePlatform(scope),
 				);
 				protectedTranscripts?.push(prepared);
-				if (
-					names.some(name => name.endsWith("-owner_retired.json")) &&
-					!fs.lstatSync(header.transcriptPath, { throwIfNoEntry: false })
-				) {
-					const terminal = readManagedGcSessionRetirementReceiptUnlocked(
-						scope,
-						header.transcriptPath,
-						{ ownerContext: context },
+				const readStateFile = (name: string, state: ManagedGcSessionRetirementState) => {
+					const parsed = parseManagedGcReceiptFile(
 						store,
-						operation,
-						before,
-						names,
-						header,
-						true,
+						`${MANAGED_GC_RETIREMENT_RECEIPTS}/${name}`,
+						scope,
+						context,
+						target,
+						history,
+						scopeIdentity,
 					);
-					if (terminal.receipt?.state === "owner_retired") continue;
-				}
-				rememberReservation(reservations, scope, prepared);
+					if (!parsed || parsed.state !== state) throw new Error("task_artifact_owner_continuation_state_missing");
+					assertSameManagedGcImmutableAuthority(prepared, parsed);
+					return parsed;
+				};
+				const artifactsName = `${MANAGED_GC_RETIREMENT_PREFIX}${key}-artifacts_removed.json`;
+				const artifactsRemovedReceipt = names.includes(artifactsName)
+					? readStateFile(artifactsName, "artifacts_removed")
+					: undefined;
+				const retiredName = `${MANAGED_GC_RETIREMENT_PREFIX}${key}-owner_retired.json`;
+				const ownerRetiredReceipt = names.includes(retiredName)
+					? readStateFile(retiredName, "owner_retired")
+					: undefined;
+				if (
+					(names.some(name => name.includes("-owner_pending-")) || ownerRetiredReceipt) &&
+					!artifactsRemovedReceipt
+				)
+					throw new Error("task_artifact_owner_continuation_state_missing");
+				if (ownerRetiredReceipt && !fs.lstatSync(header.transcriptPath, { throwIfNoEntry: false })) continue;
+				// Only a prepared journal still protects an artifact tree that may
+				// have moved. Every later state records proven artifact removal, so
+				// its inode is free to be reused by an unrelated directory.
+				if (!artifactsRemovedReceipt) rememberReservation(reservations, scope, prepared);
 			}
 			const finalNames = readNames();
 			if (
@@ -4757,13 +4800,10 @@ async function discoverManagedGcSessionRetirementReceiptsWithOperation(
 				if (!receipt) throw new Error("task_artifact_owner_continuation_state_missing");
 				managedGcReserveInventoryWork(operation);
 				if (input.onReservations) protectedTranscripts.push(receipt);
-				// Terminal journals remain for audit, but a retired, unlinked session
-				// no longer reserves an inode the filesystem is free to reuse.
-				if (
-					input.onReservations &&
-					read.prepared &&
-					(receipt.state !== "owner_retired" || fs.lstatSync(receipt.transcriptPath, { throwIfNoEntry: false }))
-				)
+				// Only a prepared journal still protects an artifact tree that may have
+				// moved. Every later state records proven artifact removal, so its
+				// inode is free to be reused by an unrelated directory.
+				if (input.onReservations && read.prepared && receipt.state === "prepared")
 					rememberReservation(reservations, scope, read.prepared);
 				result.push({ scope, receipt });
 			}
