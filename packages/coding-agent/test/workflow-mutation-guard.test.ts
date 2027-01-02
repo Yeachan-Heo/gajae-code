@@ -5839,4 +5839,42 @@ print(config)'`,
 			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
 		}
 	});
+
+	it("preserves syntax-check-only node pipeline consumers", async () => {
+		const cwd = await makeTempRoot();
+		const syntaxCheckCommands = [
+			`python3 -c 'print("const value = 1;")' | node --check`,
+			`python3 -S -c 'import sys; sys.stdout.write("rm src/product.ts")' | node --check`,
+			`python3 -S -c 'import sys; sys.stdout.write("rm src/product.ts")' | node -c`,
+			`python3 -S -c 'import sys; sys.stdout.write("rm src/product.ts")' | /usr/bin/node --check`,
+			`python3 -S -c 'import sys; sys.stdout.write("rm src/product.ts")' | node --check -`,
+			`python3 -S -c 'import sys; sys.stdout.write("rm src/product.ts")' | node -c -`,
+			`python3 -S -c 'import sys; sys.stdout.write("rm src/product.ts")' | env FOO=bar node --check`,
+			`python3 -S -c 'import sys; sys.stdout.write("rm src/product.ts")' |& node --check`,
+		];
+		for (const command of [
+			`python3 -c 'print("console.log(1)")' | node`,
+			`python3 -S -c 'import sys; sys.stdout.write("rm src/product.ts")' | node`,
+			`python3 -S -c 'import sys; sys.stdout.write("rm src/product.ts")' | node --no-check`,
+			`python3 -S -c 'import sys; sys.stdout.write("rm src/product.ts")' | node --check --no-check`,
+			`python3 -S -c 'import sys; sys.stdout.write("rm src/product.ts")' | node -c --no-check`,
+			`python3 -S -c 'import sys; sys.stdout.write("rm src/product.ts")' | bun --check`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
+				command,
+				blocked: true,
+				reason: "unknown-target",
+			});
+		}
+		for (const command of syntaxCheckCommands) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+		await writeActiveSkill(cwd, "deep-interview", "interviewing");
+		for (const command of syntaxCheckCommands) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+	});
 });

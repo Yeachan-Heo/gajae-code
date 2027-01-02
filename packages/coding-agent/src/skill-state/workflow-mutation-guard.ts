@@ -2085,6 +2085,7 @@ function shellOptionClusterEnablesNoExec(word: string): boolean {
 function bashInterpreterReadsProgramFromStdin(binary: string, args: string[]): boolean {
 	const shell = /^(?:bash|ash|sh|zsh|dash|ksh|fish)$/.test(binary);
 	const python = /^(?:python|pypy)/.test(binary);
+	const node = /^node(?:js)?$/.test(binary);
 	const nodeLike = /^(?:node(?:js)?|bun)$/.test(binary);
 	const inlineCodeCluster =
 		shell || python
@@ -2122,6 +2123,10 @@ function bashInterpreterReadsProgramFromStdin(binary: string, args: string[]): b
 			if (python && /^-[^-]*m/.test(word)) source = "file";
 			if (shell && /^-[^-]*s/.test(word)) source = "stdin";
 			if (shell && shellOptionClusterEnablesNoExec(word)) syntaxCheckOnly = true;
+			// Node's `--check`/`-c` parses stdin without executing it, unless a later
+			// `--no-check` re-enables execution. Bun has no equivalent syntax-check flag.
+			if (node && (word === "--check" || word === "-c")) syntaxCheckOnly = true;
+			if (node && (word === "--no-check" || word.startsWith("--no-check="))) syntaxCheckOnly = false;
 			if (python && (word === "-X" || word === "-W")) skipNext = true;
 			if (shell && (word === "-o" || word === "+o")) {
 				skipNext = true;
@@ -2141,8 +2146,9 @@ function bashInterpreterReadsProgramFromStdin(binary: string, args: string[]): b
 		}
 		if (source === "none") source = "file";
 	}
-	// A syntax-check-only shell (`bash -n`, `sh -n`, `bash -o noexec`) parses the
-	// piped program without executing it, so its stdin is inert data.
+	// A syntax-check-only interpreter (`bash -n`, `sh -n`, `bash -o noexec`,
+	// `node --check`, `node -c`) parses the piped program without executing it, so
+	// its stdin is inert data.
 	return !inline && source !== "file" && !syntaxCheckOnly;
 }
 
