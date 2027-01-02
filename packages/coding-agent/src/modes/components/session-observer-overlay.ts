@@ -65,12 +65,12 @@ export interface ObserverRenderOptions {
 	cwd?: string | (() => string);
 	getToolByName?: (name: string) => AgentTool | undefined;
 	getMessageRenderer?: (customType: string) => MessageRenderer | undefined;
-	hideThinkingBlock?: boolean;
-	toolOutputExpanded?: boolean;
-	showImages?: boolean;
-	readToolResultPreview?: boolean;
-	editFuzzyThreshold?: number;
-	editAllowFuzzy?: boolean;
+	hideThinkingBlock?: boolean | (() => boolean);
+	toolOutputExpanded?: boolean | (() => boolean);
+	showImages?: boolean | (() => boolean);
+	readToolResultPreview?: boolean | (() => boolean);
+	editFuzzyThreshold?: number | (() => number);
+	editAllowFuzzy?: boolean | (() => boolean);
 	observerShortcut?: string;
 	parentAgentId?: string;
 	getLeafId?: () => string | null;
@@ -98,6 +98,11 @@ function optionalSetting<T>(read: () => T, fallback: T): T {
 	} catch {
 		return fallback;
 	}
+}
+
+function resolvedOption<T>(value: T | (() => T) | undefined, fallback: T): T {
+	if (value === undefined) return fallback;
+	return typeof value === "function" ? (value as () => T)() : value;
 }
 const FATAL_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
 
@@ -527,6 +532,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#intervene?: (id: string, text: string) => Promise<void>;
 	#requestRender: () => void;
 	#controlGate?: () => { allowed: boolean; reason?: string };
+	#toolExpandKeys: readonly KeyId[] = [];
+	#onToggleToolExpand?: () => void;
 	#attachHintEnabled = true;
 	#attachAgentDir = getAgentDir();
 	#copyToClipboard?: (text: string) => unknown;
@@ -553,6 +560,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			/** Roster-level retained-child loader state. */
 			hostedStatus?: () => { loading?: boolean; error?: string };
 			controlGate?: () => { allowed: boolean; reason?: string };
+			toolExpandKeys?: readonly KeyId[];
+			onToggleToolExpand?: () => void;
 			backLabel?: string;
 			attachHint?: boolean;
 			attachAgentDir?: string;
@@ -601,6 +610,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.#intervene = options.intervene;
 		this.#requestRender = options.requestRender ?? (() => {});
 		this.#controlGate = options.controlGate;
+		this.#toolExpandKeys = options.toolExpandKeys ?? [];
+		this.#onToggleToolExpand = options.onToggleToolExpand;
 		this.#attachHintEnabled = options.attachHint !== false;
 		this.#attachAgentDir = options.attachAgentDir ?? getAgentDir();
 		this.#copyToClipboard = options.copyToClipboard;
@@ -1539,6 +1550,19 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			this.#onDone();
 			return;
 		}
+		if (
+			this.#onToggleToolExpand &&
+			this.#rosterKey === undefined &&
+			this.#toolExpandKeys.some(key => matchesKey(keyData, key))
+		) {
+			this.#onToggleToolExpand();
+			this.#expandedBlocks.clear();
+			this.#collapsedBlocks.clear();
+			this.#clearRichEntries();
+			this.refresh(undefined, false);
+			this.#requestRender();
+			return;
+		}
 		if (keyData === "]" || matchesKey(keyData, "right") || matchesKey(keyData, "tab")) {
 			this.#cycle(1);
 			return;
@@ -1734,15 +1758,27 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		return {
 			ui: options.ui ?? fallbackUi,
 			cwd,
-			hideThinkingBlock:
-				options.hideThinkingBlock ?? optionalSetting(() => settings.get("hideThinkingBlock"), false),
-			toolOutputExpanded: options.toolOutputExpanded ?? false,
-			showImages: options.showImages ?? optionalSetting(() => settings.get("terminal.showImages"), true),
-			readToolResultPreview:
-				options.readToolResultPreview ?? optionalSetting(() => settings.get("read.toolResultPreview"), false),
-			editFuzzyThreshold:
-				options.editFuzzyThreshold ?? optionalSetting(() => settings.get("edit.fuzzyThreshold"), 0.95),
-			editAllowFuzzy: options.editAllowFuzzy ?? optionalSetting(() => settings.get("edit.fuzzyMatch"), true),
+			hideThinkingBlock: resolvedOption(
+				options.hideThinkingBlock,
+				optionalSetting(() => settings.get("hideThinkingBlock"), false),
+			),
+			toolOutputExpanded: resolvedOption(options.toolOutputExpanded, false),
+			showImages: resolvedOption(
+				options.showImages,
+				optionalSetting(() => settings.get("terminal.showImages"), true),
+			),
+			readToolResultPreview: resolvedOption(
+				options.readToolResultPreview,
+				optionalSetting(() => settings.get("read.toolResultPreview"), false),
+			),
+			editFuzzyThreshold: resolvedOption(
+				options.editFuzzyThreshold,
+				optionalSetting(() => settings.get("edit.fuzzyThreshold"), 0.95),
+			),
+			editAllowFuzzy: resolvedOption(
+				options.editAllowFuzzy,
+				optionalSetting(() => settings.get("edit.fuzzyMatch"), true),
+			),
 			observerShortcut: options.observerShortcut,
 			parentAgentId: options.parentAgentId,
 			terminal,
@@ -1846,9 +1882,11 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		const explicitlyCollapsed = this.#collapsedBlocks.has(baseId);
 		if (explicitlyExpanded) this.#applyBlockExpanded(block, true);
 		else if (explicitlyCollapsed) this.#applyBlockExpanded(block, false);
-		const toolOutputExpanded = this.#renderOptions.toolOutputExpanded ?? false;
-		const hideThinkingBlock =
-			this.#renderOptions.hideThinkingBlock ?? optionalSetting(() => settings.get("hideThinkingBlock"), false);
+		const toolOutputExpanded = resolvedOption(this.#renderOptions.toolOutputExpanded, false);
+		const hideThinkingBlock = resolvedOption(
+			this.#renderOptions.hideThinkingBlock,
+			optionalSetting(() => settings.get("hideThinkingBlock"), false),
+		);
 		let defaultExpanded = block.components.some(component => {
 			if (component instanceof AssistantMessageComponent) return !hideThinkingBlock;
 			return typeof (component as { setExpanded?: unknown }).setExpanded === "function" && toolOutputExpanded;

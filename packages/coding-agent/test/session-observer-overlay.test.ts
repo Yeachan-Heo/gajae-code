@@ -842,6 +842,64 @@ describe("SessionObserverOverlayComponent incremental projection", () => {
 		}
 	});
 
+	test("global tool expansion key updates the Hub transcript like normal chat", async () => {
+		const dir = await fsAsync.mkdtemp(path.join(os.tmpdir(), "observer-tool-expand-"));
+		try {
+			const file = path.join(dir, "session.jsonl");
+			const lines = Array.from({ length: 40 }, (_, index) => `TOOL-LINE-${String(index).padStart(3, "0")}`).join(
+				"\n",
+			);
+			await Bun.write(
+				file,
+				source(
+					"observed",
+					`${assistantRecord("assistant-tool", [{ type: "toolCall", id: "tool-1", name: "bash", arguments: { command: "print.lines" } }])}\n` +
+						`${toolResultRecord("result-tool", "tool-1", lines)}\n`,
+				),
+			);
+			let expanded = false;
+			let toggles = 0;
+			const overlay = new SessionObserverOverlayComponent(
+				registry({
+					id: "observed",
+					kind: "subagent",
+					label: "Observed",
+					status: "active",
+					sessionFile: file,
+					order: 1,
+					lastUpdate: 1,
+				}),
+				() => {},
+				["ctrl+s"],
+				{
+					toolExpandKeys: ["ctrl+o"],
+					onToggleToolExpand: () => {
+						expanded = !expanded;
+						toggles++;
+					},
+					render: { cwd: "/repo", toolOutputExpanded: () => expanded },
+				},
+			);
+			overlay.focusSession("observed");
+			try {
+				const collapsed = Bun.stripANSI(overlay.renderEmbedded(100, 2_000).lines.join("\n"));
+				expect(collapsed).not.toContain("TOOL-LINE-020");
+				overlay.handleInput("\x0f");
+				expect(toggles).toBe(1);
+				const expandedView = Bun.stripANSI(overlay.renderEmbedded(100, 2_000).lines.join("\n"));
+				expect(expandedView).toContain("TOOL-LINE-020");
+				overlay.handleInput("\x0f");
+				expect(toggles).toBe(2);
+				const collapsedAgain = Bun.stripANSI(overlay.renderEmbedded(100, 2_000).lines.join("\n"));
+				expect(collapsedAgain).not.toContain("TOOL-LINE-020");
+			} finally {
+				overlay.dispose();
+			}
+		} finally {
+			await fsAsync.rm(dir, { recursive: true, force: true });
+		}
+	});
+
 	test("renders pending read calls before their results arrive", async () => {
 		const dir = await fsAsync.mkdtemp(path.join(os.tmpdir(), "observer-pending-read-"));
 		try {
