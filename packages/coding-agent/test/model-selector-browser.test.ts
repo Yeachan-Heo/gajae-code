@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from "bun:test";
 import { getBundledModel, type Model } from "@gajae-code/ai";
+import type { ModelProfileDefinition } from "@gajae-code/coding-agent/config/model-profiles";
 import type { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import {
@@ -22,6 +23,13 @@ const KEY = {
 	backspace: "\x7f",
 	space: " ",
 } as const;
+
+const PASTE_START = "\x1b[200~";
+const PASTE_END = "\x1b[201~";
+
+function bracketedPaste(text: string): string {
+	return `${PASTE_START}${text}${PASTE_END}`;
+}
 
 const MODEL_CURSOR = "›";
 const BIDI_RE = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/u;
@@ -161,6 +169,75 @@ function switchToCategory(b: BrowserFixture, label: string): void {
 	throw new Error(`category ${label} not reachable`);
 }
 
+function focusRailDestination(b: BrowserFixture, label: string): void {
+	b.press(KEY.left);
+	for (let i = 0; i < 12; i++) {
+		if (railCursorLabels(b.raw())[0] === label) return;
+		b.press("\t");
+	}
+	throw new Error(`rail destination ${label} not reachable: ${railCursorLabels(b.raw()).join(", ")}`);
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 1000): Promise<void> {
+	const started = Date.now();
+	while (!predicate()) {
+		if (Date.now() - started > timeoutMs) throw new Error("Timed out waiting for selector state");
+		await Bun.sleep(2);
+	}
+}
+
+const RAIL_MATRIX_DESTINATIONS = ["Roles", "Presets", "All models", "Canonical", "Recent", "BETA"] as const;
+const RAIL_MATRIX_HEADERS = {
+	assignment: "Assign EXECUTOR · primary model",
+	retry: "Assign EXECUTOR · retry 1",
+	image: "Assign IMAGE · primary model",
+} as const;
+type RailMatrixState = "plain" | keyof typeof RAIL_MATRIX_HEADERS | "pendingClear" | "existingQuery";
+const RAIL_MATRIX_STATES: RailMatrixState[] = [
+	"plain",
+	"assignment",
+	"retry",
+	"image",
+	"pendingClear",
+	"existingQuery",
+];
+
+function recentUsageOrderSpy(b: BrowserFixture) {
+	return vi.spyOn(b.settings, "getStorage").mockReturnValue({ getModelUsageOrder: () => ["beta/shared"] } as never);
+}
+
+async function setupRailMatrixState(state: RailMatrixState, extraModels = 0): Promise<BrowserFixture> {
+	const b = await browser(false, false, extraModels, 26, 110, 0, new Map(), state === "image");
+	switch (state) {
+		case "plain":
+			break;
+		case "assignment":
+			selectRoleRow(b, "EXECUTOR");
+			b.press("\r");
+			break;
+		case "retry":
+			selectRoleRow(b, "EXECUTOR");
+			pressUntilContentSelected(b, line => line.includes("+ retry model"));
+			b.press("\r");
+			break;
+		case "image":
+			selectRoleRow(b, "IMAGE");
+			b.press("\r");
+			break;
+		case "pendingClear":
+			selectRoleRow(b, "DEFAULT");
+			b.press(KEY.backspace);
+			expect(b.render(110)).toContain("Press Backspace again");
+			break;
+		case "existingQuery":
+			switchToCategory(b, "All models");
+			b.press(..."share");
+			expect(b.selector.getSearchInput().getValue()).toBe("share");
+			break;
+	}
+	return b;
+}
+
 function expectNarrowCategory(b: BrowserFixture, label: string, width = 60): { plain: string; raw: string } {
 	const rawLines = b.selector.render(width);
 	for (const line of rawLines) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
@@ -186,8 +263,11 @@ async function browser(
 	rows = 26,
 	columns = 110,
 	extraProviders = 0,
+	profiles: ReadonlyMap<string, ModelProfileDefinition> = new Map(),
+	imageCapable = false,
 ): Promise<BrowserFixture> {
-	const base = reasoning ? getBundledModel("openai", "o3") : getBundledModel("openai", "gpt-4o");
+	const bundled = reasoning ? getBundledModel("openai", "o3") : getBundledModel("openai", "gpt-4o");
+	const base = imageCapable ? { ...bundled, output: ["text", "image"] as Array<"text" | "image"> } : bundled;
 	const models = ["alpha", "beta"].map(provider => ({
 		...base,
 		provider: reasoning && provider === "alpha" ? "openai" : provider,
@@ -225,9 +305,11 @@ async function browser(
 		getAll: () => models,
 		getAvailable: () => models,
 		getError: () => undefined,
-		getModelProfiles: () => new Map(),
+		getModelProfiles: () => profiles,
+		getModelProfile: (name: string) => profiles.get(name),
 		getCanonicalModelSelections: () => [],
 		getDiscoverableProviders: () => [],
+		getProviderDiscoveryState: () => undefined,
 		hasConfiguredProviderAuth: () => true,
 	} as unknown as ModelRegistry;
 	const selections: ModelSelectorSelection[] = [];
@@ -734,6 +816,348 @@ test("navigation hints follow focus and the assignment menu owns the cursor", as
 	expect(b.selections).toEqual([]);
 });
 
+test("printable input on the focused Browse rail starts global search across all models", async () => {
+	const roles = await browser(false);
+	roles.press(KEY.left);
+	expect(railCursorLabels(roles.raw())).toEqual(["Roles"]);
+	roles.press("x");
+	const rolesRender = roles.render(110);
+	expect(rolesRender).toContain("Models · All models");
+	expect(rolesRender).toContain("> x");
+	expect(railCursorLabels(roles.raw())).toEqual([]);
+	expect(roles.settings.getModelRole("default")).toBe("alpha/shared");
+	expect(roles.selections).toEqual([]);
+
+	const space = await browser(false);
+	space.press(KEY.left, KEY.space);
+	expect(railCursorLabels(space.raw())).toEqual(["Roles"]);
+	expect(space.render(110)).toContain("Models · Roles");
+
+	const profile: ModelProfileDefinition = {
+		name: "alpha-profile",
+		displayName: "Alpha Profile",
+		requiredProviders: ["alpha"],
+		modelMapping: { default: "alpha/shared" },
+		source: "registry",
+	};
+	const presets = await browser(false, false, 0, 26, 110, 0, new Map([[profile.name, profile]]));
+	presets.press(KEY.left, KEY.down, KEY.right);
+	presets.press("\r");
+	presets.press(KEY.left);
+	expect(railCursorLabels(presets.raw())).toEqual(["Presets"]);
+	presets.press("d");
+	const presetsRender = presets.render(110);
+	expect(presetsRender).toContain("Models · All models");
+	expect(presetsRender).toContain("> d");
+	expect(presets.selections).toEqual([]);
+	expect(railCursorLabels(presets.raw())).toEqual([]);
+
+	const canonical = await browser(false);
+	canonical.press(KEY.left);
+	for (let step = 0; step < 4; step++) canonical.press("\t");
+	expect(railCursorLabels(canonical.raw())).toEqual(["Canonical"]);
+	canonical.press("o");
+	const canonicalRender = canonical.render(110);
+	expect(canonicalRender).toContain("Models · All models");
+	expect(canonicalRender).toContain("> o");
+	expect(railCursorLabels(canonical.raw())).toEqual([]);
+
+	const provider = await browser(false);
+	provider.press(KEY.left);
+	for (let step = 0; step < 5; step++) provider.press("\t");
+	expect(railCursorLabels(provider.raw())).toEqual(["ALPHA"]);
+	provider.press("o");
+	const providerRender = provider.render(110);
+	expect(providerRender).toContain("Models · All models");
+	expect(providerRender).toContain("> o");
+	expect(railCursorLabels(provider.raw())).toEqual([]);
+	provider.press(KEY.backspace);
+	expect(provider.render(110)).toContain("Models · ALPHA");
+	expect(provider.selections).toEqual([]);
+});
+
+test("focused Browse rail typing preserves the active role edit target", async () => {
+	for (const [tag, slot, retry] of [
+		["EXECUTOR", "primary model", false],
+		["EXECUTOR", "retry 1", true],
+		["IMAGE", "primary model", false],
+	] as const) {
+		const b = await browser(false);
+		selectRoleRow(b, tag);
+		if (retry) {
+			pressUntilContentSelected(b, line => line.includes("+ retry model") || line.includes("+ alternative"));
+			b.press("\r");
+		} else {
+			b.press("\r");
+		}
+		expect(b.render(110)).toContain(`Assign ${tag} · ${slot}`);
+		b.press(KEY.left);
+		expect(railCursorLabels(b.raw())).toEqual(["All models"]);
+		b.press("o");
+		const render = b.render(110);
+		expect(render).toContain(`Assign ${tag} · ${slot}`);
+		expect(render).toContain("> o");
+		expect(railCursorLabels(b.raw())).toEqual([]);
+	}
+});
+
+test("focused Browse rail typing from a preserved Presets preview keeps the role edit target", async () => {
+	const b = await browser(false);
+	selectRoleRow(b, "EXECUTOR");
+	b.press("\r");
+	expect(b.render(110)).toContain("Assign EXECUTOR · primary model");
+	b.press(KEY.left, KEY.up);
+	expect(railCursorLabels(b.raw())).toEqual(["Presets"]);
+	b.press("o");
+	expect(b.render(110)).toContain("Assign EXECUTOR · primary model");
+	expect(b.render(110)).toContain("> o");
+});
+
+test("focused Browse rail typing resets the selection while All models is already active", async () => {
+	const b = await browser(false, false, 4);
+	switchToCategory(b, "All models");
+	b.press(KEY.down, KEY.down, KEY.down);
+	expect(selectedContentLine(b)).not.toContain("alpha/shared");
+	b.press(KEY.left);
+	expect(railCursorLabels(b.raw())).toEqual(["All models"]);
+	b.press("s");
+	expect(b.render(110)).toContain("> s");
+	expect(selectedContentLine(b)).toContain("alpha/shared");
+});
+
+test("focused Browse rail typing matches the global search route across every destination and state", async () => {
+	for (const state of RAIL_MATRIX_STATES) {
+		for (const destination of RAIL_MATRIX_DESTINATIONS) {
+			const b = await setupRailMatrixState(state);
+			const storage = destination === "Recent" ? recentUsageOrderSpy(b) : undefined;
+			try {
+				focusRailDestination(b, destination);
+				b.press(...(state === "existingQuery" ? "d" : "shared"));
+				expect(b.selector.getSearchInput().getValue()).toBe("shared");
+				const typed = b.render(110);
+				expect(typed).toContain("> shared");
+				expect(typed).toContain("All models");
+				expect(typed).toContain("alpha/shared");
+				expect(typed).toContain("beta/shared");
+				const expectedFirst = destination === "BETA" || destination === "Recent" ? "beta/shared" : "alpha/shared";
+				expect(selectedContentLine(b)).toContain(expectedFirst);
+				const header =
+					state in RAIL_MATRIX_HEADERS
+						? RAIL_MATRIX_HEADERS[state as keyof typeof RAIL_MATRIX_HEADERS]
+						: undefined;
+				if (header) {
+					expect(typed).toContain(header);
+				} else {
+					expect(typed).toContain("Models · All models");
+					expect(typed).not.toContain("Assign ");
+				}
+				if (state === "pendingClear") expect(typed).not.toContain("Press Backspace again");
+
+				for (let i = 0; i < "shared".length; i++) b.press(KEY.backspace);
+				expect(b.selector.getSearchInput().getValue()).toBe("");
+				const cleared = b.render(110);
+				expect(cleared).not.toContain("> shared");
+				if (header) expect(cleared).toContain(header);
+				if (destination === "BETA" || destination === "Recent") {
+					expect(cleared).toContain("shared");
+					expect(cleared).not.toContain("Orchid");
+				} else {
+					if (!header) expect(cleared).toContain("Models · All models");
+					expect(cleared).toContain("alpha/shared");
+					expect(cleared).toContain("beta/shared");
+				}
+				expect(b.settings.getModelRole("default")).toBe("alpha/shared");
+				expect(b.settings.get("task.agentModelOverrides").executor).toBe("beta/shared");
+			} finally {
+				storage?.mockRestore();
+			}
+		}
+	}
+});
+
+test("focused Browse rail typing applies Enter to the preserved role target from every destination", async () => {
+	const cases = [
+		{ state: "assignment", role: "executor" },
+		{ state: "retry", role: "executor" },
+		{ state: "image", role: "image" },
+	] as const;
+	for (const { state, role } of cases) {
+		const header = RAIL_MATRIX_HEADERS[state];
+		for (const destination of RAIL_MATRIX_DESTINATIONS) {
+			const b = await setupRailMatrixState(state, 1);
+			const storage = destination === "Recent" ? recentUsageOrderSpy(b) : undefined;
+			try {
+				focusRailDestination(b, destination);
+				b.press(..."extra");
+				expect(b.selector.getSearchInput().getValue()).toBe("extra");
+				expect(b.render(110)).toContain(header);
+				expect(selectedContentLine(b)).toContain("alpha/extra-0");
+				if (state === "retry") {
+					b.press("\r");
+					await waitFor(() => {
+						const value = (b.settings.get("task.agentModelOverrides") as Record<string, unknown>).executor;
+						return Array.isArray(value) && value.includes("alpha/extra-0");
+					});
+					expect((b.settings.get("task.agentModelOverrides") as Record<string, unknown>).executor).toEqual([
+						"beta/shared",
+						"alpha/extra-0",
+					]);
+				} else {
+					b.press("\r");
+					if (b.selections.length === 0) b.press("\r");
+					expect(b.selections.at(-1)).toMatchObject({ kind: "assignment", role, selector: "alpha/extra-0" });
+				}
+			} finally {
+				storage?.mockRestore();
+			}
+		}
+	}
+});
+
+test("focused Browse rail typing without a role target never assigns a role on Enter", async () => {
+	for (const state of ["plain", "pendingClear", "existingQuery"] as const) {
+		for (const destination of RAIL_MATRIX_DESTINATIONS) {
+			const b = await setupRailMatrixState(state, 1);
+			const storage = destination === "Recent" ? recentUsageOrderSpy(b) : undefined;
+			try {
+				focusRailDestination(b, destination);
+				b.press(...(state === "existingQuery" ? "d" : "extra"));
+				b.press("\r");
+				expect(b.selections).toEqual([]);
+				expect(b.settings.getModelRole("default")).toBe("alpha/shared");
+				expect(b.settings.get("task.agentModelOverrides").executor).toBe("beta/shared");
+			} finally {
+				storage?.mockRestore();
+			}
+		}
+	}
+});
+
+test("Space on the focused Browse rail never starts search for any destination", async () => {
+	for (const destination of RAIL_MATRIX_DESTINATIONS) {
+		const b = await browser(false);
+		focusRailDestination(b, destination);
+		const before = b.render(110);
+		b.press(KEY.space);
+		expect(b.selector.getSearchInput().getValue()).toBe("");
+		expect(railCursorLabels(b.raw())).toEqual([destination]);
+		expect(b.render(110)).toBe(before);
+	}
+});
+
+test("focused Browse rail paste searches from Provider, Recent, and Presets rails and preserves the role edit target", async () => {
+	for (const destination of ["BETA", "Recent", "Presets"] as const) {
+		const b = await setupRailMatrixState("assignment");
+		const storage = destination === "Recent" ? recentUsageOrderSpy(b) : undefined;
+		try {
+			focusRailDestination(b, destination);
+			b.press(bracketedPaste("shared"));
+			expect(b.selector.getSearchInput().getValue()).toBe("shared");
+			expect(b.render(110)).toContain("> shared");
+			expect(b.render(110)).toContain("Assign EXECUTOR · primary model");
+			if (destination !== "Presets") {
+				expect(selectedContentLine(b)).toContain("beta/shared");
+				for (let i = 0; i < "shared".length; i++) b.press(KEY.backspace);
+				expect(b.selector.getSearchInput().getValue()).toBe("");
+				expect(b.render(110)).toContain("Assign EXECUTOR · primary model");
+				expect(contentLines(b.raw(110)).map(line => line.trim())).toContain(destination);
+				if (destination === "BETA") expect(contentLines(b.raw(110)).join("\n")).not.toContain("Orchid");
+			} else {
+				for (let i = 0; i < "shared".length; i++) b.press(KEY.backspace);
+				expect(b.selector.getSearchInput().getValue()).toBe("");
+				expect(b.render(110)).toContain("Assign EXECUTOR · primary model");
+			}
+			expect(b.selections).toEqual([]);
+			b.press("\r", "\r");
+			await waitFor(() => b.selections.length > 0);
+			expect(b.selections.at(-1)).toMatchObject({ kind: "assignment", role: "executor" });
+		} finally {
+			storage?.mockRestore();
+		}
+	}
+});
+
+test("focused Browse rail paste split across input chunks matches a single paste", async () => {
+	const b = await browser(false);
+	focusRailDestination(b, "All models");
+	b.press("\x1b[20", "0~sha");
+	expect(b.selector.getSearchInput().getValue()).toBe("");
+	b.press("red\x1b[20");
+	expect(b.selector.getSearchInput().getValue()).toBe("");
+	b.press("1~");
+	expect(b.selector.getSearchInput().getValue()).toBe("shared");
+	expect(b.render(110)).toContain("> shared");
+	expect(b.selections).toEqual([]);
+});
+
+test("focused Browse rail split paste with newlines and spaces never triggers Enter, Space, or shortcuts", async () => {
+	const b = await browser(false, false, 1);
+	focusRailDestination(b, "All models");
+	b.press(`${PASTE_START}sha`);
+	b.press("\n");
+	b.press("red");
+	b.press(" ");
+	b.press(`extra${PASTE_END}`);
+	expect(b.selector.getSearchInput().getValue()).toBe("shared extra");
+	expect(b.render(110)).toContain("> shared extra");
+	expect(b.selections).toEqual([]);
+	expect(b.cancelled()).toBe(0);
+	expect(b.render(110)).not.toContain("Assign ");
+	expect(b.settings.getModelRole("default")).toBe("alpha/shared");
+	b.press("\r");
+	expect(b.selections).toEqual([]);
+});
+
+test("paste containing newlines and spaces matches the focused search field result", async () => {
+	const frame = bracketedPaste("Extra\n model");
+	const direct = await browser(false, false, 2);
+	switchToCategory(direct, "All models");
+	direct.press(frame);
+	const rail = await browser(false, false, 2);
+	focusRailDestination(rail, "All models");
+	rail.press(frame);
+	expect(direct.selector.getSearchInput().getValue()).toBe("Extra model");
+	expect(rail.selector.getSearchInput().getValue()).toBe(direct.selector.getSearchInput().getValue());
+	expect(selectedContentLine(rail)).toBe(selectedContentLine(direct));
+});
+
+test("focused Browse rail paste of a space starts search instead of acting as the Space key", async () => {
+	const b = await browser(false);
+	focusRailDestination(b, "All models");
+	b.press(bracketedPaste(" "));
+	expect(b.selector.getSearchInput().getValue()).toBe(" ");
+	b.press(KEY.backspace);
+	expect(b.selector.getSearchInput().getValue()).toBe("");
+});
+
+test("bracketed paste on the Roles tab and narrow Presets landing starts search like typing", async () => {
+	const roles = await browser(false);
+	roles.press(bracketedPaste("shared"));
+	expect(roles.selector.getSearchInput().getValue()).toBe("shared");
+	expect(roles.render(110)).toContain("> shared");
+
+	const narrow = await browser(false, false, 0, 26, 60);
+	narrow.press("\t");
+	expectNarrowCategory(narrow, "Presets");
+	narrow.press(bracketedPaste("shared"));
+	expect(narrow.selector.getSearchInput().getValue()).toBe("shared");
+	expect(narrow.render(60)).toContain("> shared");
+});
+
+test("focused Browse rail non-paste keys keep existing behavior", async () => {
+	const b = await browser(false);
+	focusRailDestination(b, "All models");
+	for (const key of [KEY.altLeft, KEY.altRight, KEY.shiftUp, KEY.shiftDown, KEY.backspace]) {
+		const before = b.render(110);
+		b.press(key);
+		expect(b.selector.getSearchInput().getValue()).toBe("");
+		expect(railCursorLabels(b.raw())).toEqual(["All models"]);
+		expect(b.render(110)).toBe(before);
+	}
+	b.press(..."shared");
+	expect(b.selector.getSearchInput().getValue()).toBe("shared");
+});
+
 test("Tab and Shift+Tab follow visible Browse order, including presets and providers", async () => {
 	const b = await browser(false);
 	b.press(KEY.left);
@@ -895,6 +1319,7 @@ test("bidi controls in provider IDs and model names are stripped while selection
 		getModelProfiles: () => new Map(),
 		getCanonicalModelSelections: () => [],
 		getDiscoverableProviders: () => [],
+		getProviderDiscoveryState: () => undefined,
 		hasConfiguredProviderAuth: () => true,
 	} as unknown as ModelRegistry;
 	const settings = Settings.isolated({});

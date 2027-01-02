@@ -61,6 +61,11 @@ export class SingleLineEditor {
 		return this.#cursor;
 	}
 
+	/** True while bracketed-paste input is buffered awaiting more chunks. */
+	get hasPendingPasteFrame(): boolean {
+		return this.#pasteHandler.hasPendingFrame;
+	}
+
 	setValue(value: string): void {
 		const normalized = value.normalize("NFC");
 		this.#value = normalized;

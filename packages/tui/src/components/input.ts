@@ -33,6 +33,11 @@ export class Input implements Component, Focusable {
 		this.#editor.handleInput(data);
 	}
 
+	/** True while bracketed-paste input is buffered awaiting more chunks. */
+	hasPendingPasteFrame(): boolean {
+		return this.#editor.hasPendingPasteFrame;
+	}
+
 	invalidate(): void {
 		// No cached state to invalidate currently
 	}
