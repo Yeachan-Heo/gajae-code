@@ -2152,7 +2152,11 @@ export class OutputSink {
 	/** Active plain secrets exceed the retained lookbehind, so column clipping must fail closed. */
 	readonly #columnSecretContextUnsafe: boolean;
 	#columnSecretClipWithheld = false;
-	/** Bytes retained before the match window so the redactor sees secrets that cross its boundary. */
+	/**
+	 * Bytes retained before the match window so the redactor sees secrets that
+	 * cross its boundary. This must span the full plain secret: unlike partial
+	 * previews, a match filter cannot withhold only a cropped line.
+	 */
 	readonly #matchSourceContextBytes: number;
 	/** Text already retained for the open line. A later chunk may shorten it. */
 	#columnLine = "";
@@ -2250,7 +2254,7 @@ export class OutputSink {
 		this.#sourceTruncated = sourceTruncated;
 		if (sourceTruncated && this.#matchSource) this.#matchSourceTrimmed = true;
 		this.#plainSecretContextChars = activePlainSecretContextChars();
-		this.#matchSourceContextBytes = activePlainSecretContextBytes();
+		this.#matchSourceContextBytes = activePlainSecretContextBytesUncapped();
 		this.#matchSourceBudget = matchSourceBudget;
 		if (this.#matchSource && this.#matchSourceBudget) {
 			this.#matchSourceBudgetRegistered = true;
