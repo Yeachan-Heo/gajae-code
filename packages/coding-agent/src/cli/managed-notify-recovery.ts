@@ -56,19 +56,30 @@ function writeOutput(text: string): void {
 
 function summarizeStoppedDaemons(results: readonly DaemonOperationResult[]): string[] {
 	return results
-		.filter(result => result.action === "stop" && result.ok && /^stopped\s+\S+\s+daemon$/u.test(result.message))
+		.filter(
+			result =>
+				result.action === "stop" &&
+				result.ok &&
+				result.before?.health === "running" &&
+				result.after?.health !== "running",
+		)
 		.map(result => result.kind);
 }
 
+function reloadStartedDaemon(result: DaemonOperationResult): boolean {
+	if (result.action !== "reload" || !result.ok) return false;
+	const before = result.before;
+	const after = result.after;
+	if (after?.health !== "running") return false;
+	if (before === undefined) return true;
+	if (before.health !== "running") return true;
+	if (before.pid !== undefined && after.pid !== undefined && before.pid !== after.pid) return true;
+	if (before.ownerId !== undefined && after.ownerId !== undefined && before.ownerId !== after.ownerId) return true;
+	return before.startedAt !== undefined && after.startedAt !== undefined && before.startedAt !== after.startedAt;
+}
+
 function summarizeRestartedDaemons(results: readonly DaemonOperationResult[]): string[] {
-	return results
-		.filter(
-			result =>
-				result.action === "reload" &&
-				result.ok &&
-				/^reloaded\s+\S+\s+daemon(?:\s+\(owner_spawned\))?$/u.test(result.message),
-		)
-		.map(result => result.kind);
+	return results.filter(reloadStartedDaemon).map(result => result.kind);
 }
 
 function notificationRecoveryFailed(report: NotificationRecoveryReport): boolean {
@@ -81,7 +92,8 @@ function notificationRecoveryFailed(report: NotificationRecoveryReport): boolean
 		(report.endpointsRetainedPlaceholders?.length ?? 0) > 0 ||
 		(report.endpointsRetainedUnknown?.length ?? 0) > 0 ||
 		((report.endpointsDetached?.length ?? 0) > 0 && report.endpointsRemoved.length === 0) ||
-		(report.debrisFailures ?? 0) > 0
+		(report.debrisFailures ?? 0) > 0 ||
+		report.debrisScanFailed === true
 	);
 }
 

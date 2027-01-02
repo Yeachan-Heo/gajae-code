@@ -1657,7 +1657,8 @@ export async function sweepNotificationDebris(input: {
 	let names: string[] = [];
 	try {
 		names = await fs.readdir(input.dir);
-	} catch {
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return { removed, kept, failures };
 		return { removed, kept, failures, scanFailed: true };
 	}
 	for (const name of names) {

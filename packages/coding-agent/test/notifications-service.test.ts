@@ -1383,10 +1383,26 @@ describe("notification-service stale debris sweep", () => {
 		expect(report.kept).toBe(0);
 	});
 
-	test("a failed directory listing is reported instead of looking like a clean sweep", async () => {
+	test("an absent debris directory is an empty sweep rather than a scan failure", async () => {
 		const { fs } = mockFs({});
 		const report = await sweepNotificationDebris({
 			dir: "/tmp/gjc-debris-missing-dir",
+			deps: { fs, now: () => NOW, pidAlive: () => false },
+		});
+		expect(report).toMatchObject({ removed: [], kept: 0, failures: 0 });
+		expect(report.scanFailed).toBeUndefined();
+	});
+
+	test("a failed directory listing is reported instead of looking like a clean sweep", async () => {
+		const baseFs = mockFs({}).fs;
+		const fs: NotificationServiceFs = {
+			...baseFs,
+			readdir: async () => {
+				throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+			},
+		};
+		const report = await sweepNotificationDebris({
+			dir: "/tmp/gjc-debris-unreadable-dir",
 			deps: { fs, now: () => NOW, pidAlive: () => false },
 		});
 		expect(report).toMatchObject({ removed: [], kept: 0, failures: 0, scanFailed: true });
