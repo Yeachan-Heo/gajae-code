@@ -225,6 +225,16 @@ export function activePlainSecretContextBytes(): number {
 }
 
 /**
+ * Partial previews crop a single line before outbound masking runs. A configured
+ * regex can match across that crop, leaving a fragment that provider-side
+ * redaction can no longer recognize, so partial previews fail closed whenever
+ * regex masking is active or secret loading was incomplete.
+ */
+export function partialPreviewMustBeSuppressed(): boolean {
+	return activeOutputRedactionHasRegex() || activeOutputRedactionIncomplete();
+}
+
+/**
  * Pull a column-cap end back to the start of any plain secret that crosses it.
  * A secret that ends on the cut stays, so a later whole-string obfuscator can match it.
  */
@@ -624,6 +634,7 @@ export function truncateTailBytesWithSecretAwareness(
 	maxBytes: number,
 	secrets?: readonly string[],
 ): ByteTruncationResult {
+	if (partialPreviewMustBeSuppressed()) return { text: "", bytes: 0 };
 	const tail = truncateTailBytes(data, maxBytes);
 	const activeSecrets = secrets ?? activePlainSecrets();
 	if (tail.bytes === 0 || !activeSecrets?.some(secret => secret.length > 0)) return tail;
@@ -666,6 +677,7 @@ export function truncateHeadBytesWithSecretAwareness(
 	maxBytes: number,
 	secrets?: readonly string[],
 ): ByteTruncationResult {
+	if (partialPreviewMustBeSuppressed()) return { text: "", bytes: 0 };
 	const head = truncateHeadBytes(data, maxBytes);
 	const activeSecrets = secrets ?? activePlainSecrets();
 	if (head.bytes === 0 || !activeSecrets?.some(secret => secret.length > 0)) return head;
@@ -912,6 +924,35 @@ export function truncateTail(content: string, options: TruncationOptions = {}): 
 
 	let truncatedBy: "lines" | "bytes" = "lines";
 
+	const partialTailResult = (tail: ByteTruncationResult, lines: number, bytes: number): TruncationResult => {
+		if (tail.bytes === 0 || tail.text.length === 0) {
+			return {
+				content: "",
+				truncated: true,
+				truncatedBy: "bytes",
+				totalLines: lines,
+				totalBytes: bytes,
+				outputLines: 0,
+				outputBytes: 0,
+				lastLinePartial: false,
+				firstLineExceedsLimit: false,
+				lastLineExceedsLimit: true,
+			};
+		}
+		return {
+			content: tail.text,
+			truncated: true,
+			truncatedBy: "bytes",
+			totalLines: lines,
+			totalBytes: bytes,
+			outputLines: 1,
+			outputBytes: tail.bytes,
+			lastLinePartial: true,
+			firstLineExceedsLimit: false,
+			lastLineExceedsLimit: true,
+		};
+	};
+
 	while (includedLines < maxLines) {
 		// A terminal LF is a line terminator, not a content line. When the preceding
 		// content line cannot fit the byte budget, keep that oversized line as the
@@ -951,18 +992,7 @@ export function truncateTail(content: string, options: TruncationOptions = {}): 
 					activePlainSecrets()?.reduce((max, secret) => Math.max(max, secret.length), 0) ?? 0;
 				const window = content.substring(Math.max(lineStart, windowStart - secretContextChars), end);
 				const tail = truncateTailBytesWithSecretAwareness(window, maxBytes);
-				return {
-					content: tail.text,
-					truncated: true,
-					truncatedBy: "bytes",
-					totalLines,
-					totalBytes,
-					outputLines: 1,
-					outputBytes: tail.bytes,
-					lastLinePartial: true,
-					firstLineExceedsLimit: false,
-					lastLineExceedsLimit: true,
-				};
+				return partialTailResult(tail, totalLines, totalBytes);
 			}
 			break;
 		}
@@ -974,18 +1004,7 @@ export function truncateTail(content: string, options: TruncationOptions = {}): 
 			truncatedBy = "bytes";
 			if (includedLines === 0) {
 				const tail = truncateTailBytesWithSecretAwareness(lineText, maxBytes);
-				return {
-					content: tail.text,
-					truncated: true,
-					truncatedBy: "bytes",
-					totalLines,
-					totalBytes,
-					outputLines: 1,
-					outputBytes: tail.bytes,
-					lastLinePartial: true,
-					firstLineExceedsLimit: false,
-					lastLineExceedsLimit: true,
-				};
+				return partialTailResult(tail, totalLines, totalBytes);
 			}
 			break;
 		}

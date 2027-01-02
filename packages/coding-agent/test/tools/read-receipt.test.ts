@@ -564,6 +564,81 @@ describe("read receipt by default", () => {
 		}
 	});
 
+	it("does not leak a configured regex-only secret fragment through oversized head and tail previews", async () => {
+		const file = path.join(testDir, "regex-secret.pdf");
+		await Bun.write(file, "not a real pdf");
+		const projectDir = path.join(testDir, "regex-project");
+		const agentDir = path.join(testDir, "regex-agent");
+		await fsPromises.mkdir(projectDir, { recursive: true });
+		await fsPromises.mkdir(agentDir, { recursive: true });
+		const secret = "SECRET-REGEX-CANARY-0123456789-OVERSIZED-PREVIEW";
+		await Bun.write(path.join(agentDir, "config.yml"), "secrets:\n  enabled: true\n");
+		await Bun.write(
+			path.join(agentDir, "secrets.yml"),
+			JSON.stringify([{ type: "regex", content: "SECRET-REGEX-CANARY-[0-9]+-OVERSIZED-PREVIEW" }]),
+		);
+		const settings = await Settings.loadForScope({ cwd: projectDir, agentDir });
+		const localFile = path.join(projectDir, "regex-secret.txt");
+		const tool = wrapToolWithMetaNotice(new ReadTool(createSession(projectDir, settings)));
+		const execute = (pathArg: string, params: Record<string, unknown> = {}) =>
+			tool.execute(
+				"read-regex-secret",
+				{ path: pathArg, ...params },
+				undefined,
+				undefined,
+				createContext(settings, projectDir),
+			);
+		try {
+			const headPayload = `${`a`.repeat(10 * 1024 - 24)}${secret}tail`;
+			const headFragment = secret.slice(0, 24);
+			markitContent = headPayload;
+			await Bun.write(localFile, headPayload);
+			for (const target of [file, localFile]) {
+				const result = await execute(target);
+				const text = textOf(result);
+				const body = bodyOf(result);
+				expect(body).not.toContain(headFragment);
+				expect(text).not.toContain(headFragment);
+				expect(text).not.toContain(secret);
+			}
+
+			for (const direction of ["last", "both"] as const) {
+				const tailBudget = direction === "last" ? 10 * 1024 : 5 * 1024;
+				const before = "a".repeat(direction === "last" ? 100 : 6 * 1024);
+				const after = "b".repeat(tailBudget - secret.length + 12);
+				const payload = `${before}${secret}${after}`;
+				const leakedFragment = secret.slice(12);
+				markitContent = payload;
+				await Bun.write(localFile, payload);
+				for (const target of [file, localFile]) {
+					const result = await execute(target, { truncation: direction });
+					const text = textOf(result);
+					const body = bodyOf(result);
+					expect(body).not.toContain(leakedFragment);
+					expect(text).not.toContain(leakedFragment);
+					expect(text).not.toContain(secret);
+				}
+			}
+		} finally {
+			await settings.close();
+		}
+	});
+
+	it("lets the partial head receipt footer own the truncation notice", async () => {
+		const file = path.join(testDir, "oversized-head-receipt.pdf");
+		await Bun.write(file, "not a real pdf");
+		markitContent = `${`a`.repeat(10 * 1024)}tail`;
+
+		const result = await read(file);
+		const body = bodyOf(result);
+		const text = textOf(result);
+
+		expect(text).toContain("Showing first");
+		expect(text).toContain("of line 1");
+		expect(text).not.toContain("Showing 0");
+		expect(result.details?.truncation?.outputBytes).toBe(Buffer.byteLength(body, "utf8"));
+	});
+
 	it("does not apply the oversized head fallback when the receipt line budget is zero", async () => {
 		const file = path.join(testDir, "zero-line-budget.pdf");
 		await Bun.write(file, "not a real pdf");

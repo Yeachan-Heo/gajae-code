@@ -1167,7 +1167,7 @@ export async function streamLinesFromFile(
 	}
 
 	const tailPartial =
-		collect !== "head" && oversizedPending
+		collect !== "head" && oversizedPending && oversizedPending.preview.text.length > 0
 			? {
 					text: oversizedPending.preview.text,
 					bytes: oversizedPending.preview.bytes,
@@ -2265,6 +2265,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				direction: "head",
 				startLine: startLineDisplay,
 				totalFileLines: totalLines,
+				...(receipt && legacyHeadPreview && legacyHeadPreview.bytes > 0 ? { noticeOwner: "body" as const } : {}),
 				...(legacyHeadByteCeiling !== undefined ? { maxBytes: legacyHeadByteCeiling } : {}),
 			});
 		}
