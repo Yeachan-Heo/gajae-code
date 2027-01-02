@@ -8600,14 +8600,14 @@ async function inspectScriptCandidate(candidate: string): Promise<ScriptCandidat
 const MAX_FILE_BACKED_INTERPRETER_INSPECTED_FILES = 16;
 const FILE_BACKED_JS_IMPORT_EXTENSIONS = [".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"] as const;
 const FILE_BACKED_JS_EXTENSION_REPLACEMENTS: Readonly<Record<string, readonly string[]>> = {
-	".js": [".ts", ".tsx"],
-	".jsx": [".tsx"],
+	".js": [".ts", ".tsx", ".mts"],
+	".jsx": [".ts", ".tsx", ".mts"],
 	".mjs": [".mts"],
 	".cjs": [".cts"],
 };
 
 type ScriptModuleResolution =
-	| { kind: "found"; path: string }
+	| { kind: "found"; paths: readonly string[] }
 	| { kind: "missing" }
 	| { kind: "unreadable" }
 	| { kind: "undetermined" };
@@ -8641,32 +8641,26 @@ async function resolveScriptModuleSpecifier(anchorDir: string, specifier: string
 		basePath = raw.startsWith("/") ? raw : path.resolve(anchorDir, raw);
 	}
 	let unreadable = false;
-	const findFile = async (candidate: string): Promise<string | undefined> => {
+	const found = new Set<string>();
+	const collectFile = async (candidate: string): Promise<void> => {
 		const inspection = await inspectScriptCandidate(candidate);
-		if (inspection.kind === "file") return candidate;
-		if (inspection.kind === "unreadable") unreadable = true;
-		return undefined;
+		if (inspection.kind === "file") found.add(candidate);
+		else if (inspection.kind === "unreadable") unreadable = true;
 	};
 	let directoryCandidate: string | undefined;
 	if (!explicitDirectory) {
 		const exact = await inspectScriptCandidate(basePath);
-		if (exact.kind === "file") return { kind: "found", path: basePath };
+		if (exact.kind === "file") return { kind: "found", paths: [basePath] };
 		if (exact.kind === "unreadable") return { kind: "unreadable" };
 		if (exact.kind === "directory") directoryCandidate = basePath;
 		const extension = path.extname(basePath);
 		const replacements = FILE_BACKED_JS_EXTENSION_REPLACEMENTS[extension];
 		if (replacements) {
 			const stem = basePath.slice(0, basePath.length - extension.length);
-			for (const replacement of replacements) {
-				const found = await findFile(`${stem}${replacement}`);
-				if (found) return { kind: "found", path: found };
-			}
-		} else if (!extension) {
-			for (const addition of FILE_BACKED_JS_IMPORT_EXTENSIONS) {
-				const found = await findFile(`${basePath}${addition}`);
-				if (found) return { kind: "found", path: found };
-			}
+			for (const replacement of replacements) await collectFile(`${stem}${replacement}`);
 		}
+		for (const addition of FILE_BACKED_JS_IMPORT_EXTENSIONS) await collectFile(`${basePath}${addition}`);
+		if (found.size > 0) return { kind: "found", paths: [...found] };
 	} else {
 		directoryCandidate = basePath;
 	}
@@ -8676,9 +8670,9 @@ async function resolveScriptModuleSpecifier(anchorDir: string, specifier: string
 			const packageJson = await inspectScriptCandidate(path.join(directoryCandidate, "package.json"));
 			if (packageJson.kind !== "missing") return { kind: "undetermined" };
 			for (const extension of FILE_BACKED_JS_IMPORT_EXTENSIONS) {
-				const found = await findFile(path.join(directoryCandidate, `index${extension}`));
-				if (found) return { kind: "found", path: found };
+				await collectFile(path.join(directoryCandidate, `index${extension}`));
 			}
+			if (found.size > 0) return { kind: "found", paths: [...found] };
 		} else if (directory.kind === "unreadable") {
 			return { kind: "unreadable" };
 		}
@@ -11542,7 +11536,9 @@ async function collectFileBackedInterpreterScriptTargets(
 			for (const specifier of collectJavaScriptRelativeImportSpecifiers(sourceText)) {
 				const resolved = await resolveScriptModuleSpecifier(scriptRealDir, specifier);
 				if (resolved.kind === "found") {
-					await visit({ operand: resolved.path, language: "js", cwd: effectiveCwd, ...earlierContext });
+					for (const resolvedPath of resolved.paths) {
+						await visit({ operand: resolvedPath, language: "js", cwd: effectiveCwd, ...earlierContext });
+					}
 					continue;
 				}
 				const detail =
@@ -11573,8 +11569,9 @@ async function collectFileBackedInterpreterScriptTargets(
 				let undetermined = false;
 				for (const base of bases) {
 					const resolved = await resolveScriptModuleSpecifier(base, load.specifier);
-					if (resolved.kind === "found") resolvedLoads.add(resolved.path);
-					else if (resolved.kind === "unreadable") unreadable = true;
+					if (resolved.kind === "found") {
+						for (const resolvedPath of resolved.paths) resolvedLoads.add(resolvedPath);
+					} else if (resolved.kind === "unreadable") unreadable = true;
 					else if (resolved.kind === "undetermined") undetermined = true;
 				}
 				if (resolvedLoads.size === 0) {

@@ -6437,6 +6437,22 @@ describe("third review file-backed interpreter closure", () => {
 			["fm.mts", badBody],
 			["fc.cts", badBody],
 			["ft.tsx", badBody],
+			["a.config.ts", badBody],
+			["a.service.js", badBody],
+			["b.js.ts", badBody],
+			["d.json.ts", badBody],
+			["ok.config.ts", "export const v = 1;\n"],
+			["ok.test-helper.ts", "export const v = 1;\n"],
+			["two.ts", "export const v = 1;\n"],
+			["two.tsx", badBody],
+			["req.js", "export const v = 1;\n"],
+			["req.cts", badBody],
+			["mts.mts", badBody],
+			["ixa/index.ts", "export const v = 1;\n"],
+			["ixa/index.tsx", badBody],
+			["sib.ts", badBody],
+			["sib/index.ts", "export const v = 1;\n"],
+			["jsx.ts", badBody],
 			["pk/package.json", '{"main":"lib/go.ts"}\n'],
 			["pk/lib/go.ts", badBody],
 			["pm/package.json", '{"module":"m.js"}\n'],
@@ -6462,6 +6478,18 @@ describe("third review file-backed interpreter closure", () => {
 			["i_ok.ts", 'import { v } from "./safe.js"; console.log(v);\n'],
 			["i_ok_index.ts", 'import "./okix";\nconsole.log(1);\n'],
 			["i_gone.ts", 'import "./gone";\nconsole.log(1);\n'],
+			["i_cfgext.ts", 'import "./a.config";\nconsole.log(1);\n'],
+			["i_svcext.ts", 'import "./a.service";\nconsole.log(1);\n'],
+			["i_jsext.ts", 'import "./b.js";\nconsole.log(1);\n'],
+			["i_jsonext.ts", 'import "./d.json";\nconsole.log(1);\n'],
+			["i_two.ts", 'import "./two";\nconsole.log(1);\n'],
+			["i_reqext.ts", 'require("./req");\n'],
+			["i_jsmts.ts", 'import "./mts.js";\nconsole.log(1);\n'],
+			["i_ixtwo.ts", 'import "./ixa";\nconsole.log(1);\n'],
+			["i_sib.ts", 'import "./sib";\nconsole.log(1);\n'],
+			["i_jsxjs.ts", 'import "./jsx.jsx";\nconsole.log(1);\n'],
+			["i_okcfg.ts", 'import "./ok.config";\nconsole.log(1);\n'],
+			["i_okcfgjs.ts", 'import "./ok.test-helper"; import "./ok.config.js";\nconsole.log(1);\n'],
 		];
 		for (const cwd of [pair.execCwd, pair.planCwd]) {
 			for (const [file, body] of files) {
@@ -6497,7 +6525,21 @@ describe("third review file-backed interpreter closure", () => {
 		]) {
 			await expectUndetermined(pair, command);
 		}
-		for (const command of ["bun i_ok.ts", "bun i_ok_index.ts"]) {
+		for (const command of [
+			"bun i_cfgext.ts",
+			"bun i_svcext.ts",
+			"bun i_jsext.ts",
+			"bun i_jsonext.ts",
+			"bun i_two.ts",
+			"bun i_reqext.ts",
+			"bun i_jsmts.ts",
+			"bun i_ixtwo.ts",
+			"bun i_sib.ts",
+			"bun i_jsxjs.ts",
+		]) {
+			await expectBlockedBoth(pair, command);
+		}
+		for (const command of ["bun i_ok.ts", "bun i_ok_index.ts", "bun i_okcfg.ts", "bun i_okcfgjs.ts"]) {
 			await expectClearBoth(pair, command);
 		}
 	});
