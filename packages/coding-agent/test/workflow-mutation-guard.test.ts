@@ -2663,7 +2663,6 @@ describe("bash scanner quoting model", () => {
 
 	it("resolves generic patch commands outside planning and blocks .gjc destinations", async () => {
 		const cwd = await makeTempRoot();
-		await writeActiveSkill(cwd, "ultragoal", "active");
 		await Bun.write(
 			path.join(cwd, "product.diff"),
 			"--- a/src/product.ts\n+++ b/src/product.ts\n@@ -1 +1 @@\n-old\n+new\n",
@@ -4306,7 +4305,6 @@ process.stdout.write(JSON.stringify(decision));`,
 
 	it("fails closed on direct and aliased Python process-launch APIs outside planning", async () => {
 		const cwd = await makeTempRoot();
-		await writeActiveSkill(cwd, "ultragoal", "active");
 		const marker = path.join(cwd, ".gjc", "session", "human-cancellation.json");
 		const blockedScripts = [
 			`import subprocess; subprocess.run(["rm", "-f", ${JSON.stringify(marker)}])`,
@@ -4382,6 +4380,38 @@ process.stdout.write(JSON.stringify(decision));`,
 			expect({ code, blocked: decision.blocked }).toEqual({ code, blocked: false });
 		}
 	});
+
+	it("blocks idle sessions from dynamically unlinking a sibling session's cancellation marker", async () => {
+		const cwd = await makeTempRoot();
+		const siblingMarker = path.join(cwd, ".gjc", "_session-session-b", "ultragoal", "human-cancellation.json");
+		await Bun.write(siblingMarker, JSON.stringify({ held: true, scope: "run" }));
+		const code = `import os; p = os.path.join(".gjc", "_session-session-b", "ultragoal", "human-cancellation.json"); os.unlink(p)`;
+
+		const bashDecision = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("bash"),
+			args: { command: `python3 -c ${quoteBashSingle(code)}` },
+		});
+		expect({ surface: "bash", blocked: bashDecision.blocked, reason: bashDecision.reason }).toEqual({
+			surface: "bash",
+			blocked: true,
+			reason: "unknown-target",
+		});
+
+		const pythonDecision = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("python"),
+			args: { code },
+		});
+		expect({ surface: "python", blocked: pythonDecision.blocked, reason: pythonDecision.reason }).toEqual({
+			surface: "python",
+			blocked: true,
+			reason: "unknown-target",
+		});
+		expect(await Bun.file(siblingMarker).text()).toContain("held");
+	});
 });
 
 describe("git apply mutation guard", () => {
@@ -4421,29 +4451,8 @@ describe("git apply mutation guard", () => {
 		}
 	});
 
-	it("allows commands with unverifiable targets when no workflow is active", async () => {
-		const cwd = await makeTempRoot();
-		const commands = [
-			'git merge --no-ff -m "merge dev" 39c73e80e7',
-			"git restore bun.lock",
-			`python3 -c 'import sys; sys.stdout.write("x"*8+"\\n")'`,
-		];
-		for (const command of commands) {
-			const decision = await decideBash(cwd, command);
-			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
-		}
-		expect((await decideBash(cwd, "rm -f .gjc/state/test.json")).blocked).toBe(true);
-
-		await writeActiveSkill(cwd, "ultragoal", "active");
-		for (const command of commands) {
-			const decision = await decideBash(cwd, command);
-			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
-		}
-	});
-
 	it("applies the effective strip count to patch destinations", async () => {
 		const cwd = await makeTempRoot();
-		await writeActiveSkill(cwd, "ultragoal", "active");
 		await Bun.write(path.join(cwd, "scoped.patch"), scopedGjcPatch);
 		await Bun.write(path.join(cwd, "safe-scoped.patch"), scopedProductPatch);
 
@@ -4469,7 +4478,6 @@ describe("git apply mutation guard", () => {
 
 	it("exempts read-only git apply modes unless --apply is requested", async () => {
 		const cwd = await makeTempRoot();
-		await writeActiveSkill(cwd, "ultragoal", "active");
 		await Bun.write(path.join(cwd, "gjc.patch"), gjcPatch);
 
 		for (const command of [
@@ -4496,7 +4504,6 @@ describe("git apply mutation guard", () => {
 
 	it("fails closed when requested stdin cannot be resolved alongside named patches", async () => {
 		const cwd = await makeTempRoot();
-		await writeActiveSkill(cwd, "ultragoal", "active");
 		await Bun.write(path.join(cwd, "safe.patch"), productPatch);
 		await Bun.write(path.join(cwd, "gjc.patch"), gjcPatch);
 
@@ -4543,7 +4550,6 @@ describe("git apply mutation guard", () => {
 
 	it("exempts dry-run clean before rejecting worktree overrides", async () => {
 		const cwd = await makeTempRoot();
-		await writeActiveSkill(cwd, "ultragoal", "active");
 		for (const command of [
 			"git -C . clean -nd",
 			"git -C . clean --dry-run -fdx",
