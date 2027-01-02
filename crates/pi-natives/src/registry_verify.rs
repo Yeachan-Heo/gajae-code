@@ -774,6 +774,14 @@ fn canonical_string<'a>(
 // =============================================================================
 
 fn assert_safe_node(arena: &JsonArena<'_>, idx: u32) -> Result<(), &'static str> {
+	assert_safe_node_with_secret_exemption(arena, idx, None)
+}
+
+fn assert_safe_node_with_secret_exemption(
+	arena: &JsonArena<'_>,
+	idx: u32,
+	secret_exempt_idx: Option<u32>,
+) -> Result<(), &'static str> {
 	match arena.nodes[idx as usize] {
 		Node::String(span) => {
 			let s = arena.decode_str(span)?;
@@ -781,7 +789,10 @@ fn assert_safe_node(arena: &JsonArena<'_>, idx: u32) -> Result<(), &'static str>
 			if s_ref.contains("://") && url_regex().is_match(s_ref) && s_ref != SOURCE_REPOSITORY {
 				return Err("unsafe_url");
 			}
-			if may_contain_secret(s_ref.as_bytes()) && secret_regex().is_match(s_ref) {
+			if Some(idx) != secret_exempt_idx
+				&& may_contain_secret(s_ref.as_bytes())
+				&& secret_regex().is_match(s_ref)
+			{
 				return Err("unsafe_secret");
 			}
 			Ok(())
@@ -789,7 +800,7 @@ fn assert_safe_node(arena: &JsonArena<'_>, idx: u32) -> Result<(), &'static str>
 		Node::Array { start, len } => {
 			let elems = &arena.elems[start as usize..(start as usize + len as usize)];
 			for &elem in elems {
-				assert_safe_node(arena, elem)?;
+				assert_safe_node_with_secret_exemption(arena, elem, secret_exempt_idx)?;
 			}
 			Ok(())
 		},
@@ -800,12 +811,25 @@ fn assert_safe_node(arena: &JsonArena<'_>, idx: u32) -> Result<(), &'static str>
 				if is_unsafe_field_name(&key) {
 					return Err("unsafe_field");
 				}
-				assert_safe_node(arena, f.val)?;
+				assert_safe_node_with_secret_exemption(arena, f.val, secret_exempt_idx)?;
 			}
 			Ok(())
 		},
 		Node::Null | Node::Bool(_) | Node::Number { .. } => Ok(()),
 	}
+}
+
+/// A manifest's own Ed25519 signature is random base64 that can resemble a
+/// secret by chance. Skip the secret pattern only for the exact
+/// `$.signature.value` node of the manifest being scanned; every other string,
+/// including `signature.keyId` and all signed content, keeps the pattern.
+fn assert_safe_manifest(arena: &JsonArena<'_>, manifest: u32) -> Result<(), &'static str> {
+	let secret_exempt_idx = arena
+		.obj_get(manifest, "signature")
+		.ok()
+		.flatten()
+		.and_then(|signature| arena.obj_get(signature, "value").ok().flatten());
+	assert_safe_node_with_secret_exemption(arena, manifest, secret_exempt_idx)
 }
 
 fn identity_skeleton(value: &str) -> Cow<'_, str> {
@@ -1099,7 +1123,7 @@ fn verify_one_generation_inner<'a>(
 			.ok_or("missing_retained_dynamic_providers")?,
 	)?;
 
-	assert_safe_node(arena, manifest)?;
+	assert_safe_manifest(arena, manifest)?;
 
 	let signed = arena.obj_get(manifest, "signed")?.ok_or("missing_signed")?;
 	let revision = arena.node_str(
@@ -1324,5 +1348,24 @@ mod tests {
 		assert!(assert_safe_node(&a3, r3).is_ok());
 		let (a4, r4) = JsonArena::parse(r#"{"note":"Bearer secret-token"}"#).expect("parse");
 		assert!(assert_safe_node(&a4, r4).is_err());
+	}
+
+	#[test]
+	fn manifest_signature_value_only_skips_secret_pattern_at_exact_path() {
+		let (ok, root) = JsonArena::parse(
+			r#"{"signature":{"keyId":"test-key","value":"AKIA0123456789ABCDEF"},"signed":{}}"#,
+		)
+		.expect("parse");
+		assert_eq!(assert_safe_manifest(&ok, root), Ok(()));
+
+		for source in [
+			r#"{"signature":{"keyId":"AKIA0123456789ABCDEF","value":"A"},"signed":{}}"#,
+			r#"{"signature":{"value":"AKIA0123456789ABCDEF"},"signed":{"value":"AKIA0123456789ABCDEF"}}"#,
+			r#"{"signature":{"value":"AKIA0123456789ABCDEF"},"signed":{"signature":{"value":"AKIA0123456789ABCDEF"}}}"#,
+			r#"{"value":"AKIA0123456789ABCDEF"}"#,
+		] {
+			let (arena, root) = JsonArena::parse(source).expect("parse");
+			assert_eq!(assert_safe_manifest(&arena, root), Err("unsafe_secret"));
+		}
 	}
 }

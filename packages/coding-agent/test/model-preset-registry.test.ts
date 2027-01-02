@@ -124,11 +124,34 @@ interface SignedRegistryFixture {
 	presetsBody: string;
 }
 
-async function fixture(): Promise<RegistryFixture> {
+// TEST-ONLY deterministic Ed25519 key pair for the signature secret-scan regression.
+// This seed is public test source and must never be used to sign a real registry.
+const TEST_ONLY_ED25519_SEED_HEX = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a0000000000062294";
+// Signature of the default revision-1 test manifest under the test-only key; it
+// matches SAFE_REGISTRY_SECRET_RE through "5akIa" + 16 Base64 characters.
+const TEST_ONLY_SIGNATURE_SCAN_SIGNATURE =
+	"eaOENe15C4umJzvXkSKItzx5NblPB7DjrVuPW++xYhCIM5akIa84DNAcFoyuS8sJdWEdMZti4t6py50vjl7EBg==";
+
+function testOnlyFixedEd25519KeyPair(): { publicKey: crypto.KeyObject; privateKey: crypto.KeyObject } {
+	const privateKey = crypto.createPrivateKey({
+		key: Buffer.concat([
+			Buffer.from("302e020100300506032b657004220420", "hex"),
+			Buffer.from(TEST_ONLY_ED25519_SEED_HEX, "hex"),
+		]),
+		format: "der",
+		type: "pkcs8",
+	});
+	return { privateKey, publicKey: crypto.createPublicKey(privateKey) };
+}
+
+async function fixture(
+	keyPair: { publicKey: crypto.KeyObject; privateKey: crypto.KeyObject } = crypto.generateKeyPairSync("ed25519"),
+	keyId = "test-key",
+): Promise<RegistryFixture> {
 	const agentDir = await createTrackedDirectory("gjc-preset-registry-");
-	const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
+	const { publicKey, privateKey } = keyPair;
 	const trustedKey: ModelPresetRegistryTrustedKey = {
-		keyId: "test-key",
+		keyId,
 		publicKeyPem: publicKey.export({ type: "spki", format: "pem" }).toString(),
 		validFrom: "2026-01-01T00:00:00.000Z",
 	};
@@ -3006,5 +3029,82 @@ describe("signed model preset registry", () => {
 			release.resolve();
 			await dispose();
 		}
+	});
+
+	test("accepts a manifest whose Ed25519 signature matches the secret scan pattern on download and from cache", async () => {
+		const data = await fixture(testOnlyFixedEd25519KeyPair());
+		const registry = signedRegistry(data.privateKey, 1);
+		expect(registry.manifest.signature.value).toBe(TEST_ONLY_SIGNATURE_SCAN_SIGNATURE);
+		expect(registry.manifest.signature.value).toMatch(/AKIA[0-9A-Z]{16}/i);
+		await expect(accept(data, registry)).resolves.toMatchObject({ status: "updated", revision: 1 });
+		const cached = loadAcceptedModelPresetRegistry(data.agentDir, {});
+		expect(cached.revision).toBe(1);
+		expect(cached.keyId).toBe("test-key");
+		const status = getModelPresetRegistryStatus({ agentDir: data.agentDir });
+		expect(status).toMatchObject({ cacheHealth: "valid", activeRevision: 1 });
+		expect(status.lastError).toBeUndefined();
+		const state = await Bun.file(path.join(data.agentDir, "model-presets", "state.json")).text();
+		expect(state).toContain(registry.manifest.signature.value);
+	});
+
+	test("refuses a signature that matches the scan pattern but does not verify without leaking or storing it", async () => {
+		const data = await fixture(testOnlyFixedEd25519KeyPair());
+		const registry = signedRegistry(data.privateKey, 1);
+		const signature = registry.manifest.signature.value;
+		expect(signature).toBe(TEST_ONLY_SIGNATURE_SCAN_SIGNATURE);
+		expect(signature).toMatch(/AKIA[0-9A-Z]{16}/i);
+		const tamperedManifest: ModelPresetRegistryManifest = {
+			...registry.manifest,
+			signed: { ...registry.manifest.signed, publishedAt: "2026-08-24T09:41:43.000Z" },
+		};
+		const tampered: SignedRegistryFixture = {
+			...registry,
+			manifest: tamperedManifest,
+			manifestBody: canonicalModelPresetRegistryJson(tamperedManifest),
+		};
+		let error: unknown;
+		try {
+			await accept(data, tampered);
+		} catch (caught) {
+			error = caught;
+		}
+		expect(error).toBeInstanceOf(Error);
+		expect((error as Error).message).toMatch(/Registry manifest signature verification failed/);
+		expect((error as Error).message).not.toContain(signature);
+		const status = getModelPresetRegistryStatus({ agentDir: data.agentDir });
+		expect(status.lastError).toMatch(/Registry manifest signature verification failed/);
+		expect(status.lastError).not.toContain(signature);
+		const failure = await Bun.file(path.join(data.agentDir, "model-presets", "failure.json")).json();
+		expect(failure.lastError).not.toContain(signature);
+		const statePath = path.join(data.agentDir, "model-presets", "state.json");
+		expect(await fs.readFile(statePath, "utf8").catch(() => "")).not.toContain(signature);
+	});
+
+	test("keeps scanning signature.keyId and signed string fields for secret material", async () => {
+		const profileData = await fixture();
+		await expect(
+			accept(
+				profileData,
+				signedRegistry(profileData.privateKey, 1, [
+					{ ...registryProfile("remote"), displayName: TEST_ONLY_SIGNATURE_SCAN_SIGNATURE },
+				]),
+			),
+		).rejects.toThrow(/possible secret material at \$\.profiles\[0\]\.displayName/);
+		const secretKeyId = "akia0123456789abcdef";
+		const keyIdData = await fixture(testOnlyFixedEd25519KeyPair(), secretKeyId);
+		await expect(
+			accept(
+				keyIdData,
+				signedRegistry(
+					keyIdData.privateKey,
+					1,
+					[registryProfile("remote")],
+					[registryPreset("remote-model")],
+					{ consumerContract: { minVersion: "1.0.0", maxVersion: "1.0.0" } },
+					[],
+					secretKeyId,
+				),
+			),
+		).rejects.toThrow(/possible secret material at \$\.signature\.keyId/);
 	});
 });

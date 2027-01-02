@@ -11,6 +11,9 @@ function buildValidState(overrides?: {
 	extraPresetField?: Record<string, unknown>;
 	tamperPresetDigest?: boolean;
 	confusablePreset?: boolean;
+	signatureValue?: string;
+	signatureKeyId?: string;
+	profileDisplayName?: string;
 }) {
 	const revision = "00000001";
 	const presetsDoc = {
@@ -56,7 +59,7 @@ function buildValidState(overrides?: {
 		dynamicProviders: [],
 		profiles: [
 			{
-				displayName: "Default",
+				displayName: overrides?.profileDisplayName ?? "Default",
 				id: "default-profile",
 				providerGroup: "acme",
 				requiredProviders: ["acme"],
@@ -115,7 +118,11 @@ function buildValidState(overrides?: {
 	};
 	const manifest = {
 		schemaVersion: "1.0.0",
-		signature: { algorithm: "Ed25519", keyId: "registry-root-2026-01", value: "A".repeat(86) + "==" },
+		signature: {
+			algorithm: "Ed25519",
+			keyId: overrides?.signatureKeyId ?? "registry-root-2026-01",
+			value: overrides?.signatureValue ?? "A".repeat(86) + "==",
+		},
 		signed,
 	};
 	const manifestJson = JSON.stringify(manifest);
@@ -165,5 +172,19 @@ describe("native verifyRegistryStateBytes", () => {
 		const confusable = verifyRegistryStateBytes(buildValidState({ confusablePreset: true }).bytes);
 		expect(confusable.generations[0]?.ok).toBe(false);
 		expect(confusable.generations[0]?.reason).toBe("confusable_identity");
+	});
+
+	test("exempts secret pattern only at the manifest signature value", () => {
+		const secretValue = "AKIA0123456789ABCDEF";
+		const accepted = verifyRegistryStateBytes(buildValidState({ signatureValue: secretValue }).bytes);
+		expect(accepted.generations[0]?.ok).toBe(true);
+
+		const unsafeProfile = verifyRegistryStateBytes(buildValidState({ profileDisplayName: secretValue }).bytes);
+		expect(unsafeProfile.generations[0]?.ok).toBe(false);
+		expect(unsafeProfile.generations[0]?.reason).toBe("unsafe_secret");
+
+		const unsafeKeyId = verifyRegistryStateBytes(buildValidState({ signatureKeyId: secretValue }).bytes);
+		expect(unsafeKeyId.generations[0]?.ok).toBe(false);
+		expect(unsafeKeyId.generations[0]?.reason).toBe("unsafe_secret");
 	});
 });
