@@ -793,6 +793,8 @@ export interface DesktopTaskCompletion {
 }
 
 export interface RemoteStatus {
+	/** Other destinations, not recursively expanded. The top level is the inspected profile. */
+	peers?: RemoteStatus[];
 	target: string;
 	generation: string;
 	status: "offline" | "connecting" | "connected" | "error";

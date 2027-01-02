@@ -45,7 +45,8 @@ export function remoteSocketPath(dataDir: string = resolveDesktopDataDir(process
 }
 
 function tryConnect(socketPath: string): Promise<net.Socket | undefined> {
-	return new Promise((resolve, reject) => {
+	const { promise, resolve, reject } = Promise.withResolvers<net.Socket | undefined>();
+	try {
 		const socket = net.createConnection(socketPath);
 		const cleanup = () => {
 			socket.removeListener("connect", onConnect);
@@ -63,7 +64,10 @@ function tryConnect(socketPath: string): Promise<net.Socket | undefined> {
 		};
 		socket.once("connect", onConnect);
 		socket.once("error", onError);
-	});
+	} catch (error) {
+		reject(error);
+	}
+	return promise;
 }
 
 function daemonSpawnArguments(): string[] {
@@ -98,7 +102,8 @@ async function openRemoteSocket(socketPath: string): Promise<net.Socket> {
 }
 
 function proxyStreams(socket: net.Socket, input: Readable, output: Writable): Promise<void> {
-	return new Promise((resolve, reject) => {
+	const { promise, resolve, reject } = Promise.withResolvers<void>();
+	try {
 		let settled = false;
 		const cleanup = () => {
 			input.unpipe(socket);
@@ -143,7 +148,10 @@ function proxyStreams(socket: net.Socket, input: Readable, output: Writable): Pr
 		input.pipe(socket);
 		socket.pipe(output, { end: false });
 		if (socket.destroyed) finish();
-	});
+	} catch (error) {
+		reject(error);
+	}
+	return promise;
 }
 
 /** Stdio entrypoint: connect or auto-start the remote daemon and relay bytes. */
@@ -193,19 +201,19 @@ async function removeSocketFile(socketPath: string): Promise<void> {
 }
 
 async function listenOnSocket(server: net.Server, socketPath: string): Promise<void> {
-	await new Promise<void>((resolve, reject) => {
-		const onError = (error: Error) => {
-			server.removeListener("listening", onListening);
-			reject(error);
-		};
-		const onListening = () => {
-			server.removeListener("error", onError);
-			resolve();
-		};
-		server.once("error", onError);
-		server.once("listening", onListening);
-		server.listen(socketPath);
-	});
+	const listening = Promise.withResolvers<void>();
+	const onError = (error: Error) => {
+		server.removeListener("listening", onListening);
+		listening.reject(error);
+	};
+	const onListening = () => {
+		server.removeListener("error", onError);
+		listening.resolve();
+	};
+	server.once("error", onError);
+	server.once("listening", onListening);
+	server.listen(socketPath);
+	await listening.promise;
 }
 
 function reportBusyOrStorageError(error: unknown): void {
@@ -252,7 +260,13 @@ export async function runRemoteDaemon(): Promise<void> {
 				let closed: Promise<void> | undefined;
 				if (listenServer && listening) {
 					const serverToClose = listenServer;
-					closed = new Promise(resolve => serverToClose.close(() => resolve()));
+					const closing = Promise.withResolvers<void>();
+					closed = closing.promise;
+					try {
+						serverToClose.close(() => closing.resolve());
+					} catch (error) {
+						closing.reject(error);
+					}
 				}
 				try {
 					await remote?.close();

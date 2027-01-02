@@ -5,6 +5,9 @@
 .connections-panel section { margin: 0; }
 .connections-panel .error-banner { margin: 0; }
 .connections-panel h3 { margin: 0 0 0.5rem; }
+.connections-destination { display: flex; flex-wrap: wrap; align-items: center; gap: 0.375rem 0.5rem; min-width: 0; }
+.connections-destination > label { flex: none; margin: 0; color: var(--muted); font-size: 0.75rem; }
+.connections-destination > select { flex: 1 1 12rem; min-width: 0; padding: 0.375rem 0.5rem; font-size: 0.8125rem; }
 .connections-summary { display: grid; gap: 0.625rem; min-width: 0; padding: 0.75rem 0.875rem; border: 1px solid var(--border-soft); border-radius: var(--radius-md); background: var(--surface-2); }
 .connections-summary-main { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem 0.75rem; min-width: 0; }
 .connections-target { min-width: 0; font-weight: 600; word-break: keep-all; overflow-wrap: anywhere; }

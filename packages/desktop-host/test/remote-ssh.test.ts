@@ -107,7 +107,7 @@ test("ensure command checks the versioned helper, uploads raw bytes atomically a
 	expect(script).toContain("sha256sum");
 	expect(script).toContain("chmod 700");
 	expect(script).toContain("mktemp");
-	expect(script).toContain("mv -f --");
+	expect(script).toContain('chmod 600 -- "$tmp"');
 	expect(script).toContain(`GJC_REMOTE_HELPER_PRESENT_${NONCE}`);
 	expect(script).toContain(`GJC_REMOTE_HELPER_UPLOAD_${NONCE}`);
 	expect(script).not.toContain(process.cwd());
@@ -119,7 +119,8 @@ test("ensure command checks the versioned helper, uploads raw bytes atomically a
 	const uploadMarker = script.indexOf(`GJC_REMOTE_HELPER_UPLOAD_${NONCE}`);
 	const receive = script.indexOf('cat > "$tmp"');
 	const uploadDigest = script.lastIndexOf("sha256sum");
-	const publish = script.indexOf('mv -f -- "$tmp" "$helper"');
+	const publish = script.indexOf('mv -nT -- "$tmp" "$helper"');
+	expect(script.indexOf('chmod 700 -- "$tmp"')).toBeGreaterThan(uploadDigest);
 	expect(existingCheck).toBeGreaterThan(-1);
 	expect(makeDirectory).toBeGreaterThan(existingCheck);
 	expect(uploadMarker).toBeGreaterThan(makeDirectory);

@@ -19,6 +19,8 @@ interface ConnectionsCopy {
 	acknowledge: string;
 	acknowledging: string;
 	connectHeading: string;
+	existingConnections: string;
+	newConnection: string;
 	addressLabel: string;
 	addressPlaceholder: string;
 	aliasesLabel: string;
@@ -60,6 +62,8 @@ const englishCopy: ConnectionsCopy = {
 	acknowledge: "Acknowledge",
 	acknowledging: "Acknowledging…",
 	connectHeading: "Remote connection",
+	existingConnections: "Existing connections",
+	newConnection: "New connection",
 	addressLabel: "Address or SSH alias",
 	addressPlaceholder: "user@host",
 	aliasesLabel: "Saved SSH aliases",
@@ -101,6 +105,8 @@ const koreanCopy: ConnectionsCopy = {
 	acknowledge: "확인",
 	acknowledging: "확인 중…",
 	connectHeading: "원격 연결",
+	existingConnections: "기존 연결",
+	newConnection: "새 연결",
 	addressLabel: "주소 또는 SSH 별칭",
 	addressPlaceholder: "user@host",
 	aliasesLabel: "저장된 SSH 별칭",
@@ -168,6 +174,16 @@ function parseFolderListing(value: unknown): FolderListing | null {
 	return { path, parent, folders };
 }
 
+function connectionStatusLabel(status: RemoteStatus["status"], text: ConnectionsCopy): string {
+	return status === "connected"
+		? text.statusConnected
+		: status === "connecting"
+			? text.statusConnecting
+			: status === "error"
+				? text.statusError
+				: text.statusOffline;
+}
+
 function failureText(caught: unknown, fallback: string): string {
 	if (caught instanceof Error && caught.message.trim()) return caught.message.trim();
 	if (typeof caught === "string" && caught.trim()) return caught.trim();
@@ -191,6 +207,7 @@ export function Connections({ state, onClose, onAction, onSwitch, onOpen, browse
 	const locale = useLocale();
 	const text = locale === "ko" ? koreanCopy : englishCopy;
 	const addressId = useId();
+	const destinationId = useId();
 	const folderPanelId = useId();
 	const folderHeadingId = useId();
 	const mounted = useRef(true);
@@ -218,14 +235,18 @@ export function Connections({ state, onClose, onAction, onSwitch, onOpen, browse
 	const busy = pending !== null;
 	const connecting = state.status === "connecting" || pending === "connect";
 	const visibleUnknown = state.unknown.filter(item => !acknowledged.has(item.id));
-	const statusLabel =
-		state.status === "connected"
-			? text.statusConnected
-			: state.status === "connecting"
-				? text.statusConnecting
-				: state.status === "error"
-					? text.statusError
-					: text.statusOffline;
+	const connectionOptions: RemoteStatus[] = [];
+	const seenTargets = new Set<string>();
+	if (state.target) {
+		seenTargets.add(state.target);
+		connectionOptions.push(state);
+	}
+	for (const peer of state.peers ?? []) {
+		if (!peer.target || seenTargets.has(peer.target)) continue;
+		seenTargets.add(peer.target);
+		connectionOptions.push(peer);
+	}
+	const statusLabel = connectionStatusLabel(state.status, text);
 	const StatusIcon =
 		state.status === "connected"
 			? CircleCheck
@@ -320,8 +341,18 @@ export function Connections({ state, onClose, onAction, onSwitch, onOpen, browse
 		await perform("connect", "connect", { target, autoReconnect }, text.actionFailed);
 	}
 
+	async function inspectRemote(target: string) {
+		if (target === state.target) return;
+		await perform("inspect", "inspect", { target }, text.actionFailed);
+	}
+
 	async function disconnectRemote() {
-		await perform("disconnect", "disconnect", {}, text.actionFailed);
+		await perform(
+			"disconnect",
+			"disconnect",
+			{ target: state.target, generation: state.generation },
+			text.actionFailed,
+		);
 	}
 
 	async function acknowledge(id: string) {
@@ -360,6 +391,24 @@ export function Connections({ state, onClose, onAction, onSwitch, onOpen, browse
 	return (
 		<Modal title={text.title} className="connections-dialog" onClose={onClose}>
 			<div className="connections-panel">
+				{connectionOptions.length > 0 && (
+					<div className="connections-destination">
+						<label htmlFor={destinationId}>{text.existingConnections}</label>
+						<select
+							id={destinationId}
+							value={state.target}
+							disabled={busy}
+							onChange={event => void inspectRemote(event.target.value)}
+						>
+							<option value="">{text.newConnection}</option>
+							{connectionOptions.map(option => (
+								<option key={option.target} value={option.target}>
+									{option.target} · {connectionStatusLabel(option.status, text)}
+								</option>
+							))}
+						</select>
+					</div>
+				)}
 				<section className="connections-summary" aria-label={text.connectionDetails}>
 					<div className="connections-summary-main">
 						<span

@@ -364,7 +364,7 @@ export function buildRemoteEnsureCommand(sha256: string, nonce: string): string 
 		'cleanup() { rm -f -- "$tmp"; }',
 		"trap cleanup EXIT",
 		'trap "cleanup; exit 1" HUP INT TERM',
-		'chmod 700 -- "$tmp" || exit 1',
+		'chmod 600 -- "$tmp" || exit 1',
 		`printf "\\n%s\\n" "${uploadMarker}"`,
 		'cat > "$tmp" || exit 1',
 		'actual="$(sha256sum < "$tmp" | cut -d " " -f 1)" || exit 1',
@@ -373,7 +373,9 @@ export function buildRemoteEnsureCommand(sha256: string, nonce: string): string 
 		"  exit 1",
 		"fi",
 		'chmod 700 -- "$tmp" || exit 1',
-		'mv -f -- "$tmp" "$helper" || exit 1',
+		// An overlapping first connect may have already hard-linked its verified CLI.
+		'mv -nT -- "$tmp" "$helper" || exit 1',
+		'if [ -e "$tmp" ]; then cleanup; fi',
 		"trap - EXIT HUP INT TERM",
 		"exit 0",
 	].join("\n");
@@ -447,19 +449,16 @@ function watchChild(child: ChildProcessWithoutNullStreams): ChildWatch {
 	child.stderr.on("error", () => {
 		/* Diagnostics are best-effort; never fail the transport for stderr. */
 	});
-	let resolveClosed: ((value: ChildExit) => void) | undefined;
-	const closed = new Promise<ChildExit>(resolve => {
-		resolveClosed = resolve;
-	});
+	const closed = Promise.withResolvers<ChildExit>();
 	let settled = false;
 	const settle = (value: ChildExit): void => {
 		if (settled) return;
 		settled = true;
-		resolveClosed?.(value);
+		closed.resolve(value);
 	};
 	child.once("error", (error: Error) => settle({ code: null, signal: null, error }));
 	child.once("close", (code: number | null, signal: NodeJS.Signals | null) => settle({ code, signal }));
-	return { stderr, closed };
+	return { stderr, closed: closed.promise };
 }
 
 function boundedPreamble(bytes: Buffer): string {
@@ -498,90 +497,90 @@ function spawnSsh(destination: string, remoteCommand: string): ChildProcessWitho
 async function readUntilToken(options: ReadUntilTokenOptions): Promise<MarkerReadResult> {
 	const { stream, tokens, maxPreambleBytes, signal, child, watch, failureLabel } = options;
 	if (signal.aborted) throw abortError(signal);
-	return await new Promise<MarkerReadResult>((resolve, reject) => {
-		let accumulated: Buffer = Buffer.alloc(0);
-		let settled = false;
-		let pumping = false;
-		let closedResult: ChildExit | null = null;
+	const { promise, resolve, reject } = Promise.withResolvers<MarkerReadResult>();
+	let accumulated: Buffer = Buffer.alloc(0);
+	let settled = false;
+	let pumping = false;
+	let closedResult: ChildExit | null = null;
 
-		const cleanup = (): void => {
-			stream.off("readable", onReadable);
-			stream.off("end", onEnd);
-			stream.off("error", onError);
-			signal.removeEventListener("abort", onAbort);
-		};
-		const finish = (error: Error | null, value?: MarkerReadResult): void => {
-			if (settled) return;
-			settled = true;
-			cleanup();
-			if (error) reject(error);
-			else if (value) resolve(value);
-			else reject(new Error(failureLabel));
-		};
-		const inspect = (): boolean => {
-			for (let index = 0; index < tokens.length; index++) {
-				const token = tokens[index];
-				if (!token) continue;
-				const at = accumulated.indexOf(token);
-				if (at === -1) continue;
-				finish(null, { tokenIndex: index, remainder: accumulated.subarray(at + token.length) });
-				return true;
-			}
-			return false;
-		};
-		const pump = (): void => {
-			if (settled || pumping) return;
-			pumping = true;
-			try {
-				for (;;) {
-					const chunk: unknown = stream.read();
-					if (chunk === null) break;
-					const bytes = toBufferChunk(chunk);
-					if (bytes === null || bytes.length === 0) continue;
-					accumulated = accumulated.length === 0 ? Buffer.from(bytes) : Buffer.concat([accumulated, bytes]);
-					if (inspect()) return;
-					if (accumulated.length > maxPreambleBytes) {
-						killChild(child);
-						finish(
-							new Error(
-								`${failureLabel}: login shell output exceeded ${maxPreambleBytes} bytes before the remote helper handshake`,
-							),
-						);
-						return;
-					}
+	const cleanup = (): void => {
+		stream.off("readable", onReadable);
+		stream.off("end", onEnd);
+		stream.off("error", onError);
+		signal.removeEventListener("abort", onAbort);
+	};
+	const finish = (error: Error | null, value?: MarkerReadResult): void => {
+		if (settled) return;
+		settled = true;
+		cleanup();
+		if (error) reject(error);
+		else if (value) resolve(value);
+		else reject(new Error(failureLabel));
+	};
+	const inspect = (): boolean => {
+		for (let index = 0; index < tokens.length; index++) {
+			const token = tokens[index];
+			if (!token) continue;
+			const at = accumulated.indexOf(token);
+			if (at === -1) continue;
+			finish(null, { tokenIndex: index, remainder: accumulated.subarray(at + token.length) });
+			return true;
+		}
+		return false;
+	};
+	const pump = (): void => {
+		if (settled || pumping) return;
+		pumping = true;
+		try {
+			for (;;) {
+				const chunk: unknown = stream.read();
+				if (chunk === null) break;
+				const bytes = toBufferChunk(chunk);
+				if (bytes === null || bytes.length === 0) continue;
+				accumulated = accumulated.length === 0 ? Buffer.from(bytes) : Buffer.concat([accumulated, bytes]);
+				if (inspect()) return;
+				if (accumulated.length > maxPreambleBytes) {
+					killChild(child);
+					finish(
+						new Error(
+							`${failureLabel}: login shell output exceeded ${maxPreambleBytes} bytes before the remote helper handshake`,
+						),
+					);
+					return;
 				}
-			} catch (error) {
-				finish(error instanceof Error ? error : new Error(String(error)));
-				return;
-			} finally {
-				pumping = false;
 			}
-			if (closedResult !== null && !settled) {
-				finish(connectionFailure(failureLabel, closedResult, watch.stderr, accumulated));
-			}
-		};
-		const onReadable = (): void => pump();
-		const onEnd = (): void => pump();
-		const onError = (error: Error): void => {
-			killChild(child);
-			finish(error);
-		};
-		const onAbort = (): void => {
-			killChild(child);
-			finish(abortError(signal));
-		};
+		} catch (error) {
+			finish(error instanceof Error ? error : new Error(String(error)));
+			return;
+		} finally {
+			pumping = false;
+		}
+		if (closedResult !== null && !settled) {
+			finish(connectionFailure(failureLabel, closedResult, watch.stderr, accumulated));
+		}
+	};
+	const onReadable = (): void => pump();
+	const onEnd = (): void => pump();
+	const onError = (error: Error): void => {
+		killChild(child);
+		finish(error);
+	};
+	const onAbort = (): void => {
+		killChild(child);
+		finish(abortError(signal));
+	};
 
-		signal.addEventListener("abort", onAbort, { once: true });
-		stream.on("readable", onReadable);
-		stream.on("end", onEnd);
-		stream.on("error", onError);
-		void watch.closed.then(result => {
-			closedResult = result;
-			pump();
-			if (!settled) finish(connectionFailure(failureLabel, result, watch.stderr, accumulated));
-		});
+	signal.addEventListener("abort", onAbort, { once: true });
+	stream.on("readable", onReadable);
+	stream.on("end", onEnd);
+	stream.on("error", onError);
+	void watch.closed.then(result => {
+		closedResult = result;
 		pump();
+		if (!settled) finish(connectionFailure(failureLabel, result, watch.stderr, accumulated));
 	});
+	pump();
+	return await promise;
 }
 
 async function waitForChild(
@@ -594,26 +593,26 @@ async function waitForChild(
 		killChild(child);
 		throw abortError(signal);
 	}
-	const result = await new Promise<ChildExit>((resolve, reject) => {
-		let settled = false;
-		const cleanup = (): void => {
-			signal.removeEventListener("abort", onAbort);
-		};
-		const finish = (error: Error | null, value?: ChildExit): void => {
-			if (settled) return;
-			settled = true;
-			cleanup();
-			if (error) reject(error);
-			else if (value) resolve(value);
-			else reject(new Error(context));
-		};
-		const onAbort = (): void => {
-			killChild(child);
-			finish(abortError(signal));
-		};
-		signal.addEventListener("abort", onAbort, { once: true });
-		void watch.closed.then(value => finish(null, value));
-	});
+	const { promise, resolve, reject } = Promise.withResolvers<ChildExit>();
+	let settled = false;
+	const cleanup = (): void => {
+		signal.removeEventListener("abort", onAbort);
+	};
+	const finish = (error: Error | null, value?: ChildExit): void => {
+		if (settled) return;
+		settled = true;
+		cleanup();
+		if (error) reject(error);
+		else if (value) resolve(value);
+		else reject(new Error(context));
+	};
+	const onAbort = (): void => {
+		killChild(child);
+		finish(abortError(signal));
+	};
+	signal.addEventListener("abort", onAbort, { once: true });
+	void watch.closed.then(value => finish(null, value));
+	const result = await promise;
 	if (result.error) throw new Error(`${context}: ${result.error.message}`);
 	if (result.code !== 0) throw connectionFailure(context, result, watch.stderr);
 }

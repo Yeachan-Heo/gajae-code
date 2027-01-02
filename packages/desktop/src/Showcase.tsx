@@ -1355,48 +1355,96 @@ const fixtureConnectedStatus: RemoteStatus = {
 	unknown: [],
 };
 
+const fixtureRenderStatus: RemoteStatus = {
+	target: "snowy@render-node.internal",
+	status: "connected",
+	version: "0.1.0",
+	home: "/srv/render/작업-공간",
+	generation: "showcase-render",
+	aliases: fixtureRemoteAliases,
+	autoReconnect: true,
+	unknown: [],
+};
+const fixtureWorkerError: RemoteStatus = {
+	target: "snowy@gpu-worker",
+	status: "error",
+	error: "ssh: connect to host gpu-worker port 22: Connection refused",
+	generation: "showcase-worker",
+	aliases: fixtureRemoteAliases,
+	autoReconnect: false,
+	unknown: [],
+};
+const fixtureLongOffline: RemoteStatus = {
+	target: "snowy@한국어-호스트-이름이-아주-긴-원격-서버.internal",
+	status: "offline",
+	generation: "showcase-long",
+	aliases: fixtureRemoteAliases,
+	autoReconnect: false,
+	unknown: [],
+};
+
+function withFixturePeers(selected: RemoteStatus, peers: RemoteStatus[]): RemoteStatus {
+	return { ...selected, peers: peers.filter(peer => peer.target !== selected.target) };
+}
+
+function withoutFixturePeers(status: RemoteStatus): RemoteStatus {
+	const copy = { ...status };
+	delete copy.peers;
+	return copy;
+}
+
+function fixtureStatuses(state: RemoteStatus): RemoteStatus[] {
+	return [state, ...(state.peers ?? [])];
+}
+
+function fixtureAggregate(selected: RemoteStatus | null, statuses: RemoteStatus[], aliases: string[]): RemoteStatus {
+	const peers = new Map<string, RemoteStatus>();
+	for (const status of statuses) {
+		if (!status.target || (selected && status.target === selected.target) || peers.has(status.target)) continue;
+		peers.set(status.target, withoutFixturePeers(status));
+	}
+	const base: RemoteStatus = selected ?? {
+		target: "",
+		generation: "",
+		status: "offline",
+		autoReconnect: true,
+		unknown: [],
+		aliases,
+	};
+	return { ...withoutFixturePeers(base), aliases, peers: Array.from(peers.values()) };
+}
+
 const connectionsFixtures: ConnectionsFixture[] = [
 	{
 		enLabel: "Offline",
 		koLabel: "오프라인",
 		hintEn: "Disconnected workspaces stay stale, not failed.",
 		hintKo: "연결이 끊긴 작업 공간은 실패가 아니라 오래된 상태로 표시합니다.",
-		state: {
-			target: "snowy@한국어-호스트-이름이-아주-긴-원격-서버.internal",
-			status: "offline",
-			generation: "showcase",
-			aliases: fixtureRemoteAliases,
-			autoReconnect: false,
-			unknown: [],
-		},
+		state: withFixturePeers(fixtureLongOffline, [fixtureConnectedStatus, fixtureRenderStatus, fixtureWorkerError]),
 	},
 	{
 		enLabel: "Connecting",
 		koLabel: "연결 중",
 		hintEn: "A connection attempt is in progress.",
 		hintKo: "연결 시도가 진행 중입니다.",
-		state: {
-			target: "snowy@buildbox.internal",
-			status: "connecting",
-			generation: "showcase",
-			aliases: fixtureRemoteAliases,
-			autoReconnect: true,
-			unknown: [],
-		},
+		state: withFixturePeers({ ...fixtureConnectedStatus, status: "connecting" }, [
+			fixtureLongOffline,
+			fixtureWorkerError,
+		]),
 	},
 	{
 		enLabel: "Connected",
 		koLabel: "연결됨",
 		hintEn: "Connected with version and home details.",
 		hintKo: "버전과 홈 폴더 정보가 있는 연결 상태입니다.",
-		state: fixtureConnectedStatus,
+		state: withFixturePeers(fixtureConnectedStatus, [fixtureRenderStatus, fixtureWorkerError, fixtureLongOffline]),
 	},
 	{
 		enLabel: "Folder browser",
 		koLabel: "폴더 탐색",
 		hintEn: "Initial browse screen with remote folders.",
 		hintKo: "원격 폴더 탐색으로 시작하는 화면입니다.",
-		state: fixtureConnectedStatus,
+		state: withFixturePeers(fixtureConnectedStatus, [fixtureRenderStatus, fixtureWorkerError, fixtureLongOffline]),
 		browse: true,
 	},
 	{
@@ -1404,28 +1452,30 @@ const connectionsFixtures: ConnectionsFixture[] = [
 		koLabel: "오류",
 		hintEn: "The SSH connection failed and shows its diagnostic.",
 		hintKo: "SSH 연결이 실패하고 진단 메시지를 표시합니다.",
-		state: {
-			target: "snowy@gpu-worker",
-			status: "error",
-			error: "ssh: connect to host gpu-worker port 22: Connection refused",
-			generation: "showcase",
-			aliases: fixtureRemoteAliases,
-			autoReconnect: false,
-			unknown: [],
-		},
+		state: withFixturePeers(fixtureWorkerError, [fixtureConnectedStatus, fixtureRenderStatus, fixtureLongOffline]),
 	},
 	{
 		enLabel: "Unknown outcomes",
 		koLabel: "미확인 요청",
 		hintEn: "Unknown outcomes are acknowledged separately and never rerun.",
 		hintKo: "미확인 요청은 재실행 없이 각각 확인 처리합니다.",
-		state: {
-			...fixtureConnectedStatus,
-			unknown: [
-				{ id: "DESIGN-ONLY-request-7f3a", method: "session.send" },
-				{ id: "DESIGN-ONLY-request-91bc", method: "workspace.open" },
-			],
-		},
+		state: withFixturePeers(
+			{
+				...fixtureConnectedStatus,
+				unknown: [
+					{ id: "DESIGN-ONLY-request-7f3a", method: "session.send" },
+					{ id: "DESIGN-ONLY-request-91bc", method: "workspace.open" },
+				],
+			},
+			[fixtureRenderStatus, fixtureWorkerError],
+		),
+	},
+	{
+		enLabel: "Inspect while active",
+		koLabel: "활성 유지",
+		hintEn: "Two connected destinations; inspecting one keeps the other workspace live.",
+		hintKo: "두 SSH 대상이 연결되어 있고, 하나를 살펴봐도 다른 작업 공간은 유지됩니다.",
+		state: withFixturePeers(fixtureRenderStatus, [fixtureConnectedStatus, fixtureWorkerError]),
 	},
 ];
 
@@ -1477,31 +1527,58 @@ function ConnectionsShowcase() {
 	}
 
 	async function act(action: string, params?: Record<string, unknown>): Promise<unknown> {
+		const current = live;
+		const statuses = fixtureStatuses(current);
+		if (action === "inspect") {
+			const target = typeof params?.target === "string" ? params.target : "";
+			if (target && !statuses.some(status => status.target === target)) throw new Error("Unknown SSH destination");
+			const selected = target ? (statuses.find(status => status.target === target) ?? null) : null;
+			const next = fixtureAggregate(selected ? withoutFixturePeers(selected) : null, statuses, current.aliases);
+			setLive(next);
+			setNotice(korean ? `연결 선택: ${target || "새 연결"}` : `Inspecting: ${target || "new connection"}`);
+			return next;
+		}
 		if (action === "connect") {
-			const target = typeof params?.target === "string" ? params.target : live.target;
+			const target = (typeof params?.target === "string" ? params.target : current.target).trim();
+			if (!target) throw new Error("Invalid SSH target");
 			const autoReconnect = params?.autoReconnect === true;
-			setLive(current => ({
-				...current,
+			const existing = statuses.find(status => status.target === target);
+			const connected: RemoteStatus = {
+				...(existing
+					? withoutFixturePeers(existing)
+					: { target, generation: "showcase", aliases: current.aliases, autoReconnect, unknown: [] }),
 				target,
 				status: "connected",
 				autoReconnect,
 				error: undefined,
-				version: current.version ?? "0.1.0",
-				home: current.home ?? fixtureRemoteHome,
-			}));
+				version: existing?.version ?? "0.1.0",
+				home: existing?.home ?? fixtureRemoteHome,
+			};
+			const next = fixtureAggregate(connected, [connected, ...statuses], current.aliases);
+			setLive(next);
 			setNotice(korean ? `연결 요청: ${target}` : `Connect requested: ${target}`);
-			return { ok: true };
+			return next;
 		}
 		if (action === "disconnect") {
-			setLive(current => ({
-				...current,
+			const target = typeof params?.target === "string" ? params.target : current.target;
+			const generation = typeof params?.generation === "string" ? params.generation : current.generation;
+			const targetStatus = statuses.find(status => status.target === target && status.target !== "");
+			if (!targetStatus || targetStatus.generation !== generation) throw new Error("Remote connection unavailable");
+			const disconnected: RemoteStatus = {
+				...withoutFixturePeers(targetStatus),
 				status: "offline",
 				error: undefined,
 				version: undefined,
 				home: undefined,
-			}));
+			};
+			const updated = statuses.map(status =>
+				status.target === target && status.target !== "" ? disconnected : status,
+			);
+			const selected = current.target ? (updated.find(status => status.target === current.target) ?? null) : null;
+			const next = fixtureAggregate(selected, updated, current.aliases);
+			setLive(next);
 			setNotice(korean ? "연결 해제 요청됨" : "Disconnect requested");
-			return { ok: true };
+			return next;
 		}
 		if (action === "folders") {
 			const path = typeof params?.path === "string" ? params.path : undefined;
@@ -1511,12 +1588,22 @@ function ConnectionsShowcase() {
 		}
 		if (action === "acknowledge") {
 			const id = typeof params?.id === "string" ? params.id : "";
-			setLive(current => ({
-				...current,
-				unknown: current.unknown.filter(item => item.id !== id),
-			}));
+			const target = typeof params?.target === "string" ? params.target : current.target;
+			const generation = typeof params?.generation === "string" ? params.generation : current.generation;
+			const targetStatus = statuses.find(status => status.target === target && status.target !== "");
+			if (!targetStatus || targetStatus.generation !== generation) throw new Error("Remote connection unavailable");
+			const updated: RemoteStatus = {
+				...withoutFixturePeers(targetStatus),
+				unknown: targetStatus.unknown.filter(item => item.id !== id),
+			};
+			const statusList = statuses.map(status =>
+				status.target === target && status.target !== "" ? updated : status,
+			);
+			const selected = current.target ? (statusList.find(status => status.target === current.target) ?? null) : null;
+			const next = fixtureAggregate(selected, statusList, current.aliases);
+			setLive(next);
 			setNotice(korean ? `미확인 요청 확인: ${id}` : `Acknowledged: ${id}`);
-			return { ok: true };
+			return next;
 		}
 		setNotice(korean ? `로컬 픽스처 동작: ${action}` : `Local fixture action: ${action}`);
 		return { ok: true };
@@ -1550,6 +1637,7 @@ function ConnectionsShowcase() {
 			</p>
 			{open && (
 				<Connections
+					key={`${live.target}:${live.generation}`}
 					state={live}
 					browse={browseInitial}
 					onClose={() => setOpen(false)}

@@ -16,7 +16,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function delay(milliseconds: number): Promise<void> {
-	return new Promise(resolve => setTimeout(resolve, milliseconds));
+	return Bun.sleep(milliseconds);
 }
 
 async function waitFor(condition: () => boolean, timeoutMs = 1000): Promise<void> {
@@ -88,19 +88,21 @@ interface TestClient {
 
 async function connectClient(socketPath: string): Promise<TestClient> {
 	const socket = net.createConnection(socketPath);
-	await new Promise<void>((resolve, reject) => {
-		const onConnect = () => {
-			socket.removeListener("error", onError);
-			resolve();
-		};
-		const onError = (error: Error) => {
-			socket.removeListener("connect", onConnect);
-			reject(error);
-		};
-		socket.once("connect", onConnect);
-		socket.once("error", onError);
-	});
-	const closed = new Promise<void>(resolve => socket.once("close", () => resolve()));
+	const connected = Promise.withResolvers<void>();
+	const onConnect = () => {
+		socket.removeListener("error", onError);
+		connected.resolve();
+	};
+	const onError = (error: Error) => {
+		socket.removeListener("connect", onConnect);
+		connected.reject(error);
+	};
+	socket.once("connect", onConnect);
+	socket.once("error", onError);
+	await connected.promise;
+	const closedWait = Promise.withResolvers<void>();
+	const closed = closedWait.promise;
+	socket.once("close", () => closedWait.resolve());
 	socket.on("error", () => {});
 	const decoder = new TextDecoder();
 	let buffer = "";
@@ -122,7 +124,9 @@ async function connectClient(socketPath: string): Promise<TestClient> {
 	const nextLine = (): Promise<string> => {
 		const line = queued.shift();
 		if (line !== undefined) return Promise.resolve(line);
-		return new Promise(resolve => waiters.push(resolve));
+		const { promise, resolve } = Promise.withResolvers<string>();
+		waiters.push(resolve);
+		return promise;
 	};
 	return {
 		socket,
@@ -158,23 +162,25 @@ async function startServer(overrides: Partial<Omit<RemoteServerOptions, "hostFac
 		...overrides,
 	});
 	const listener = net.createServer(socket => server.accept(socket));
-	await new Promise<void>((resolve, reject) => {
-		const onError = (error: Error) => {
-			listener.removeListener("listening", onListening);
-			reject(error);
-		};
-		const onListening = () => {
-			listener.removeListener("error", onError);
-			resolve();
-		};
-		listener.once("error", onError);
-		listener.once("listening", onListening);
-		listener.listen(socketPath);
-	});
+	const listening = Promise.withResolvers<void>();
+	const onError = (error: Error) => {
+		listener.removeListener("listening", onListening);
+		listening.reject(error);
+	};
+	const onListening = () => {
+		listener.removeListener("error", onError);
+		listening.resolve();
+	};
+	listener.once("error", onError);
+	listener.once("listening", onListening);
+	listener.listen(socketPath);
+	await listening.promise;
 	const clients: TestClient[] = [];
 	const close = async () => {
 		for (const client of clients) client.socket.destroy();
-		await new Promise<void>(resolve => listener.close(() => resolve()));
+		const closed = Promise.withResolvers<void>();
+		listener.close(() => closed.resolve());
+		await closed.promise;
 		await server.close();
 		await fs.rm(root, { recursive: true, force: true });
 	};
@@ -306,6 +312,7 @@ describe("remote desktop server", () => {
 			const second = await harness.connect();
 			const secondHello = await second.nextFrame();
 			expect(secondHello.epoch).toBe(harness.server.epoch);
+			expect(await first.nextFrame()).toEqual({ type: "fatal", error: "connection_replaced" });
 			await first.closed;
 
 			finishOld?.();

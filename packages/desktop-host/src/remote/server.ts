@@ -224,7 +224,16 @@ export class RemoteServer {
 		socket.on("error", () => this.#dropLink(link));
 		socket.on("close", () => this.#dropLink(link));
 		socket.on("data", chunk => this.#onLinkData(link, typeof chunk === "string" ? Buffer.from(chunk) : chunk));
-		if (previous) previous.close();
+		if (previous) {
+			// Two SSH aliases can resolve to the same daemon. Report displacement
+			// before EOF so the old client won't reconnect and evict its successor.
+			previous.writeFrame({ type: "fatal", error: "connection_replaced" });
+			const deadline = setTimeout(() => previous.close(), 1000);
+			void previous.flush().finally(() => {
+				clearTimeout(deadline);
+				previous.close();
+			});
+		}
 		this.#touchActivity();
 		const hello: RemoteHelloFrame = {
 			type: "hello",

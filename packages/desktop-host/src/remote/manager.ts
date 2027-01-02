@@ -80,6 +80,7 @@ export class RemoteManager {
 		readonly directory: string,
 		readonly emit: (frame: DesktopFrame) => void,
 		readonly dial = connectSSH,
+		readonly profile?: { target: string },
 	) {}
 
 	#publish(): RemoteStatus {
@@ -107,9 +108,11 @@ export class RemoteManager {
 			)
 				throw new Error("Invalid connection preferences");
 			if (prefs.target) validateTarget(prefs.target);
+			if (this.profile && prefs.target !== this.profile.target)
+				throw new Error("SSH profile does not match its directory");
 			this.#prefs = prefs;
 		}
-		this.#state.aliases = await sshAliases().catch(() => []);
+		if (!this.profile) this.#state.aliases = await sshAliases().catch(() => []);
 		if (!this.#closed && this.#prefs.target && this.#prefs.autoReconnect && this.#prefs.resume) void this.#connect();
 	}
 
@@ -204,7 +207,11 @@ export class RemoteManager {
 								ready.resolve(this.#publish());
 							} else if (value.type === "response" && typeof value.ok === "boolean")
 								this.#pending.get(value.id)?.(value);
-							else if (events.has(value.type))
+							else if (value.type === "fatal" && value.error === "connection_replaced") {
+								this.#prefs.resume = false;
+								void this.#save().catch(() => this.#storageWarning());
+								return fail("Another connection is using this remote workspace.");
+							} else if (events.has(value.type))
 								this.emit({ type: "remote-frame", target, generation, frame: value });
 							else return fail("Invalid remote host response");
 						}
@@ -289,7 +296,7 @@ export class RemoteManager {
 		this.#publish();
 	}
 
-	async #action(params: Record<string, unknown>): Promise<unknown> {
+	async action(params: Record<string, unknown>): Promise<unknown> {
 		this.#init ??= this.#load();
 		await this.#init;
 		if (this.#closed) throw new Error(offline);
@@ -299,6 +306,7 @@ export class RemoteManager {
 			case "connect": {
 				if (typeof params.target !== "string") throw new Error("Invalid SSH target");
 				const target = validateTarget(params.target);
+				if (this.profile && target !== this.profile.target) throw new Error(offline);
 				const intent = ++this.#intent;
 				this.#detach();
 				this.#prefs = { ...this.#prefs, target, autoReconnect: params.autoReconnect === true, resume: true };
@@ -318,6 +326,8 @@ export class RemoteManager {
 				return state;
 			}
 			case "disconnect": {
+				if (this.profile && (params.target !== this.#state.target || params.generation !== this.#state.generation))
+					throw new Error(offline);
 				this.#intent++;
 				this.#detach();
 				this.#prefs.resume = false;
@@ -357,7 +367,7 @@ export class RemoteManager {
 
 	async handle({ id, params }: DesktopRequest): Promise<void> {
 		try {
-			this.emit({ type: "response", id, ok: true, result: await this.#action(params) });
+			this.emit({ type: "response", id, ok: true, result: await this.action(params) });
 		} catch (error) {
 			this.emit({ type: "response", id, ok: false, error: error instanceof Error ? error.message : offline });
 		}

@@ -594,7 +594,8 @@ suite("mounted SSH workspace", () => {
 			await page.waitForSelector(".sidebar-location-host");
 			await page.evaluate(state => window.fixture.emit({ type: "remote-status", state: { ...state, status: "offline" } }), state);
 			await page.waitForSelector(".remote-stale-banner");
-			await page.evaluate(state => window.fixture.emit({ type: "remote-status", state: { ...state, generation: "two" } }), state);
+			// Reconnect the active chat while a different profile is selected in Connections.
+			await page.evaluate(state => window.fixture.emit({ type: "remote-status", state: { ...state, target: "qa@second", generation: "other", peers: [{ ...state, generation: "two" }] } }), state);
 			await page.waitForFunction(() => window.fixture.requests().some(r => r.method === "remote" && r.params.generation === "two" && (r.params.request as DesktopRequest)?.method === "bootstrap"));
 			await page.evaluate(state => window.fixture.emit({ type: "remote-frame", target: state.target, generation: state.generation, frame: { type: "fatal", error: "stale generation" } }), state);
 			await page.waitForFunction(() => document.querySelector(".sidebar-location-host") && !document.querySelector(".remote-stale-banner"));
@@ -602,6 +603,7 @@ suite("mounted SSH workspace", () => {
 			const first = requests.findIndex(r => r.method === "remote" && r.params.generation === "one");
 			expect(first).toBeGreaterThanOrEqual(0);
 			expect(requests.slice(first).filter(r => r.method === "bootstrap")).toEqual([]);
+			expect(requests.filter(r => r.method === "remote" && r.params.action === "request").every(r => r.params.target === target)).toBe(true);
 			expect(await page.evaluate(() => document.body.innerText)).not.toContain("stale generation");
 		} finally {
 			await closeFixture(context, page);

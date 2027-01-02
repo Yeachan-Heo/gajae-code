@@ -13,7 +13,7 @@ import { createFrameWriter, createWritableFrameSink } from "./frame-writer";
 import { DesktopHost, desktopDataDir, UnsavedSessionShutdownError } from "./host";
 import { registerDesktopProcessShutdown } from "./process-lifecycle";
 import type { DesktopFrame, DesktopRequest } from "./protocol";
-import { RemoteManager } from "./remote/manager";
+import { RemotePool } from "./remote/pool";
 import { serveProtocol } from "./transport";
 
 export { runRemoteConnect, runRemoteDaemon } from "./remote/daemon";
@@ -63,7 +63,7 @@ export async function main(): Promise<void> {
 		// A broker the Host starts gets the user's environment, not the Host's sanitized one.
 		setBrokerLaunchEnvironment(desktopBrokerEnvironment);
 		const host = new DesktopHost({ emit, remoteControl: true, dataDir: instance.dataDir });
-		const remote = new RemoteManager(instance.dataDir, emit);
+		const remote = new RemotePool(instance.dataDir, emit);
 		const close = async () => {
 			await remote.close();
 			await host.close();

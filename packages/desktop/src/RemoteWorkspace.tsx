@@ -75,20 +75,32 @@ export function useWorkspace(): WorkspaceRuntime {
 	return useContext(WorkspaceContext);
 }
 
-function isRemoteStatus(value: unknown): value is RemoteStatus {
+function isRemoteStatus(value: unknown, allowPeers = true): value is RemoteStatus {
 	if (!value || typeof value !== "object") return false;
-	const state = value as Partial<RemoteStatus>;
-	return (
-		typeof state.target === "string" &&
-		typeof state.generation === "string" &&
-		(state.status === "offline" ||
-			state.status === "connecting" ||
-			state.status === "connected" ||
-			state.status === "error") &&
-		Array.isArray(state.aliases) &&
-		typeof state.autoReconnect === "boolean" &&
-		Array.isArray(state.unknown)
-	);
+	const state = value as Partial<RemoteStatus> & { peers?: unknown };
+	if (
+		typeof state.target !== "string" ||
+		typeof state.generation !== "string" ||
+		(state.status !== "offline" &&
+			state.status !== "connecting" &&
+			state.status !== "connected" &&
+			state.status !== "error") ||
+		!Array.isArray(state.aliases) ||
+		typeof state.autoReconnect !== "boolean" ||
+		!Array.isArray(state.unknown)
+	)
+		return false;
+	if (state.peers !== undefined) {
+		if (!allowPeers || !Array.isArray(state.peers)) return false;
+		for (const peer of state.peers) if (!isRemoteStatus(peer, false)) return false;
+	}
+	return true;
+}
+
+function statusForTarget(state: RemoteStatus | null, target: string): RemoteStatus | null {
+	if (!state || !target) return null;
+	if (state.target === target) return state;
+	return state.peers?.find(peer => peer.target === target) ?? null;
 }
 
 export function RemoteWorkspace({ children }: { children: ReactNode }) {
@@ -113,7 +125,7 @@ export function RemoteWorkspace({ children }: { children: ReactNode }) {
 		let stop: (() => void) | undefined;
 		try {
 			void observeRemote(next => {
-				if (alive) setStatus(next);
+				if (alive && isRemoteStatus(next)) setStatus(next);
 			})
 				.then(unlisten => {
 					if (alive) stop = unlisten;
@@ -130,12 +142,13 @@ export function RemoteWorkspace({ children }: { children: ReactNode }) {
 	}, []);
 
 	useEffect(() => {
-		if (status?.status !== "connected") return;
-		setActive(current =>
-			current.kind === "remote" && current.target === status.target && current.generation !== status.generation
-				? { kind: "remote", target: current.target, generation: status.generation }
-				: current,
-		);
+		setActive(current => {
+			if (current.kind !== "remote") return current;
+			const live = statusForTarget(status, current.target);
+			return live?.status === "connected" && live.generation !== current.generation
+				? { kind: "remote", target: current.target, generation: live.generation }
+				: current;
+		});
 	}, [status]);
 
 	const activeTarget = active.kind === "remote" ? active.target : "";
@@ -146,13 +159,12 @@ export function RemoteWorkspace({ children }: { children: ReactNode }) {
 		const client = remoteClient(activeTarget, activeGeneration);
 		const current = () => {
 			const now = activeRef.current;
-			const live = statusRef.current;
+			const live = statusForTarget(statusRef.current, activeTarget);
 			return (
 				now.kind === "remote" &&
 				now.target === activeTarget &&
 				now.generation === activeGeneration &&
-				live?.target === activeTarget &&
-				live.generation === activeGeneration &&
+				live?.generation === activeGeneration &&
 				live.status === "connected"
 			);
 		};
@@ -199,9 +211,9 @@ export function RemoteWorkspace({ children }: { children: ReactNode }) {
 				closeConnections();
 				return;
 			}
-			const current = statusRef.current;
-			if (!current || current.target !== target || current.status !== "connected") return;
-			setActive({ kind: "remote", target, generation: current.generation });
+			const live = statusForTarget(statusRef.current, target);
+			if (live?.status !== "connected") return;
+			setActive({ kind: "remote", target, generation: live.generation });
 
 			closeConnections();
 		},
@@ -221,9 +233,6 @@ export function RemoteWorkspace({ children }: { children: ReactNode }) {
 			(origin?.target !== statusRef.current?.target || origin?.generation !== statusRef.current?.generation)
 		)
 			throw new Error("Remote workspace changed");
-		if (action === "status" || action === "connect" || action === "disconnect" || action === "acknowledge") {
-			if (isRemoteStatus(value)) setStatus(value);
-		}
 		return value;
 	}, []);
 
@@ -244,7 +253,7 @@ export function RemoteWorkspace({ children }: { children: ReactNode }) {
 		[status, connectionsOpen, closeConnections],
 	);
 
-	const activeStatus = active.kind === "remote" && status && status.target === active.target ? status : null;
+	const activeStatus = activeKind === "remote" ? statusForTarget(status, activeTarget) : null;
 	const linked =
 		activeKind === "local"
 			? true

@@ -5,23 +5,20 @@ import * as path from "node:path";
 import { Duplex } from "node:stream";
 import type { DesktopFrame, RemoteStatus } from "../src/protocol";
 import { RemoteManager } from "../src/remote/manager";
+import { RemotePool } from "../src/remote/pool";
 
 type ResponseFrame = Extract<DesktopFrame, { type: "response" }>;
 
 const target = "snowy@example-host";
 const directories: string[] = [];
-const managers: RemoteManager[] = [];
+const managers: (RemoteManager | RemotePool)[] = [];
 let sequence = 0;
-
-function delay(milliseconds: number): Promise<void> {
-	return new Promise(resolve => setTimeout(resolve, milliseconds));
-}
 
 async function waitFor(condition: () => boolean, timeoutMs = 2000): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
 	while (!condition()) {
 		if (Date.now() > deadline) throw new Error("Timed out waiting for test condition");
-		await delay(5);
+		await Bun.sleep(5);
 	}
 }
 
@@ -94,7 +91,7 @@ async function tempDirectory(): Promise<string> {
 }
 
 async function call(
-	manager: RemoteManager,
+	manager: RemoteManager | RemotePool,
 	frames: DesktopFrame[],
 	params: Record<string, unknown>,
 ): Promise<ResponseFrame> {
@@ -121,6 +118,88 @@ async function connectRemote(
 afterEach(async () => {
 	for (const manager of managers.splice(0)) await manager.close();
 	for (const directory of directories.splice(0)) await fs.rm(directory, { recursive: true, force: true });
+});
+
+test("two live targets keep independent writes and receipts across inspection, disconnect and restart", async () => {
+	const remotes: FakeRemote[] = [];
+	const directory = await tempDirectory();
+	const frames: DesktopFrame[] = [];
+	const open = () => {
+		const pool = new RemotePool(directory, frame => frames.push(frame), openDial(remotes));
+		managers.push(pool);
+		return pool;
+	};
+	let pool = open();
+	const status = async (action: string, params: Record<string, unknown> = {}) =>
+		resultStatus(await call(pool, frames, { action, ...params }));
+	const a = await status("connect", { target, autoReconnect: false });
+	const b = await status("connect", { target: "other", autoReconnect: false });
+	expect(b.peers?.[0]).toMatchObject({ target, status: "connected", generation: a.generation });
+	const request = { id: "same", method: "session.create", params: { projectId: "test" } };
+	const writes = [a, b].map(({ target, generation }) =>
+		call(pool, frames, { action: "request", target, generation, request }),
+	);
+	await waitFor(() => remotes.every(link => link.received.length === 1));
+	remotes[1]!.send({ type: "response", id: "same", ok: true, result: "from B" });
+	expect(await writes[1]).toMatchObject({ ok: true, result: { result: "from B" } });
+	expect(await call(pool, frames, { action: "disconnect", target, generation: b.generation })).toMatchObject({
+		ok: false,
+	});
+	await status("disconnect", { target, generation: a.generation });
+	expect(await writes[0]).toMatchObject({ ok: true, result: { deliveryDisposition: "unknown" } });
+	expect((await status("status")).status).toBe("connected");
+	expect(remotes[1]!.destroyed).toBe(false);
+	await pool.close();
+	pool = open();
+	const restored = await status("inspect", { target });
+	expect(restored.unknown).toEqual([{ id: "same", method: "session.create" }]);
+	expect(restored.peers?.[0]?.unknown).toEqual([]);
+	expect(remotes).toHaveLength(2);
+});
+
+test("media bytes and host-issued upload IDs stay on the original connection when inspecting another host", async () => {
+	const frames: DesktopFrame[] = [];
+	const links: FakeRemote[] = [];
+	const pool = new RemotePool(await tempDirectory(), frame => frames.push(frame), openDial(links));
+	managers.push(pool);
+	const a = resultStatus(await call(pool, frames, { action: "connect", target, autoReconnect: false }));
+	const data = Buffer.alloc(512 * 1024, 91).toString("base64");
+	const upload = (id: string, offset: number, uploadId?: string) =>
+		call(pool, frames, {
+			action: "request",
+			target,
+			generation: a.generation,
+			request: {
+				id,
+				method: "media.upload",
+				params: {
+					sessionId: "chat",
+					writerId: "writer",
+					sessionGeneration: 3,
+					name: "sample.webm",
+					kind: "video",
+					size: 1024 * 1024,
+					offset,
+					data,
+					uploadId,
+				},
+			},
+		});
+	const first = upload("first", 0);
+	await waitFor(() => links[0]?.received.length === 1);
+	const id = crypto.randomUUID();
+	links[0]!.send({ type: "response", id: "first", ok: true, result: { uploadId: id } });
+	expect(await first).toMatchObject({ ok: true, result: { ok: true, result: { uploadId: id } } });
+	await call(pool, frames, { action: "connect", target: "another", autoReconnect: false });
+	const second = upload("second", 512 * 1024, id);
+	await waitFor(() => links[0]?.received.length === 2);
+	const chunk = JSON.parse(links[0]!.received[1]!);
+	expect(chunk.params.uploadId).toBe(id);
+	expect(chunk.params.offset).toBe(512 * 1024);
+	expect(chunk.params.data === data).toBe(true);
+	expect(links[1]!.received).toEqual([]);
+	links[0]!.send({ type: "response", id: "second", ok: true, result: { uploadId: id } });
+	expect(await second).toMatchObject({ ok: true, result: { ok: true, result: { uploadId: id } } });
 });
 
 test("a lost session.create acknowledgement settles unknown and stays visible until acknowledged", async () => {
