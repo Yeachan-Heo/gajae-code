@@ -2,6 +2,7 @@ import * as crypto from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import * as piNatives from "@gajae-code/natives";
 import { isEnoent } from "@gajae-code/utils/fs-error";
 import { FileLockAcquireError, withFileLock } from "../config/file-lock";
 
@@ -145,7 +146,8 @@ function isOpaqueIdentifier(value: unknown): value is string {
 		typeof value === "string" &&
 		value.length > 0 &&
 		value.length <= HANDOFF_JOURNAL_MAX_IDENTIFIER_LENGTH &&
-		!CONTROL_CHARACTER_PATTERN.test(value)
+		!CONTROL_CHARACTER_PATTERN.test(value) &&
+		value.isWellFormed()
 	);
 }
 
@@ -166,7 +168,7 @@ function isWorktreeIdentifier(value: unknown): value is string {
 }
 
 function isReviewedDigest(value: unknown): value is string {
-	return typeof value === "string" && REVIEWED_DIGEST_PATTERN.test(value);
+	return typeof value === "string" && value.length === 64 && REVIEWED_DIGEST_PATTERN.test(value);
 }
 
 function isHandoffJournalState(value: unknown): value is HandoffJournalState {
@@ -315,7 +317,13 @@ function successRank(state: HandoffJournalState): number | undefined {
 }
 
 async function syncDirectory(directory: string): Promise<void> {
-	if (process.platform === "win32") return;
+	if (process.platform === "win32") {
+		const result = piNatives.flushDirectoryEntryPath(directory);
+		if (!result.ok) {
+			throw new Error(`handoff journal directory durability barrier failed: ${result.code ?? "io_error"}`);
+		}
+		return;
+	}
 	const handle = await fs.open(directory, fsSync.constants.O_RDONLY);
 	try {
 		await handle.sync();
@@ -342,7 +350,8 @@ async function syncDirectory(directory: string): Promise<void> {
  *
  * Mutations acquire a cross-process lock per transfer, validate the current
  * receipt, fsync a private temporary file, atomically rename it into place, and
- * fsync the directory. Reads are lock-free and observe only complete receipt
+ * flush the directory entry (POSIX directory fsync or the native Windows
+ * directory-entry barrier). Reads are lock-free and observe only complete receipt
  * files; malformed, foreign, or oversized files fail closed as corrupt rather
  * than being treated as absent. No credentials or payloads are accepted or
  * stored, and no network, content, or worktree operation is performed here.

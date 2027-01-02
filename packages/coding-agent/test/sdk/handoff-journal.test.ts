@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";
+import * as native from "@gajae-code/natives";
 import { safeRm } from "../../../../scripts/safe-cleanup";
 import {
 	HANDOFF_JOURNAL_MAX_RECEIPT_BYTES,
@@ -80,6 +81,10 @@ describe("HandoffJournal", () => {
 		await expectCode(() => journal.prepare(makeBindings({ reviewedDigest: "A".repeat(64) })), "invalid_input");
 		await expectCode(() => journal.prepare(makeBindings({ reviewedDigest: "a".repeat(63) })), "invalid_input");
 		await expectCode(
+			() => journal.prepare(makeBindings({ reviewedDigest: `${REVIEWED_DIGEST}\n` })),
+			"invalid_input",
+		);
+		await expectCode(
 			() => journal.prepare(makeBindings({ destinationWorktreeId: "/tmp/worktree" })),
 			"invalid_input",
 		);
@@ -138,6 +143,33 @@ describe("HandoffJournal", () => {
 			expect((await fs.stat(receiptFile)).mode & 0o777).toBe(0o600);
 			expect((await fs.stat(directory)).mode & 0o777).toBe(0o700);
 		}
+	});
+
+	it("rejects unpaired UTF-16 surrogates in identifiers without aliasing U+FFFD", async () => {
+		const { directory, journal } = await makeJournal();
+		const identifierFields = [
+			"transferId",
+			"sourceId",
+			"targetId",
+			"destinationWorktreeId",
+			"destinationSessionId",
+		] as const;
+		for (const field of identifierFields) {
+			for (const value of ["\ud800", "\udc00", "\ud800x"]) {
+				await expectCode(() => journal.prepare(Object.assign(makeBindings(), { [field]: value })), "invalid_input");
+			}
+		}
+		await expectCode(() => journal.read("\ud800"), "invalid_input");
+		await expectCode(() => journal.beginApplying("\ud800"), "invalid_input");
+		expect(await journal.list()).toEqual([]);
+		expect(await fs.stat(directory).catch(() => undefined)).toBeUndefined();
+
+		const replacement = await journal.prepare(makeBindings({ transferId: "\ufffd" }));
+		expect(replacement.kind).toBe("created");
+		const paired = await journal.prepare(makeBindings({ transferId: "transfer-\ud83d\ude00" }));
+		expect(paired.kind).toBe("created");
+		expect(await journal.read("\ufffd")).toEqual(replacement.receipt);
+		expect(await receiptFileNames(directory)).toHaveLength(2);
 	});
 
 	it("enforces the success chain and treats repeated attempts as idempotent duplicates", async () => {
@@ -315,6 +347,24 @@ describe("HandoffJournal", () => {
 		await Bun.write(receiptFile, `${JSON.stringify({ ...originalRecord, transferId: "foreign-transfer" })}\n`);
 		await expectCode(() => journal.read(input.transferId), "corrupt_receipt");
 
+		for (const field of [
+			"transferId",
+			"sourceId",
+			"targetId",
+			"destinationWorktreeId",
+			"destinationSessionId",
+		] as const) {
+			await Bun.write(receiptFile, `${JSON.stringify({ ...originalRecord, [field]: "\ud800" })}\n`);
+			await expectCode(() => journal.read(input.transferId), "corrupt_receipt");
+			await expectCode(() => journal.list(), "corrupt_receipt");
+			await expectCode(() => journal.prepare(input), "corrupt_receipt");
+		}
+		await Bun.write(
+			receiptFile,
+			`${JSON.stringify({ ...originalRecord, reviewedDigest: `${REVIEWED_DIGEST}\n` })}\n`,
+		);
+		await expectCode(() => journal.read(input.transferId), "corrupt_receipt");
+
 		await Bun.write(receiptFile, "x".repeat(HANDOFF_JOURNAL_MAX_RECEIPT_BYTES + 1));
 		await expectCode(() => journal.read(input.transferId), "corrupt_receipt");
 		await expectCode(() => journal.list(), "corrupt_receipt");
@@ -334,6 +384,52 @@ describe("HandoffJournal", () => {
 		expect(applies.filter(result => result.kind === "duplicate")).toHaveLength(7);
 		for (const result of applies) expect(result.receipt).toMatchObject({ state: "applying", revision: 2 });
 		expect((await journal.read(input.transferId))?.revision).toBe(2);
+	});
+
+	it("uses the native Windows directory-entry barrier for durable receipt mutations", async () => {
+		const { directory, journal } = await makeJournal();
+		const input = makeBindings({ transferId: "transfer-windows-barrier" });
+		const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+		const events: string[] = [];
+		const barrierSpy = spyOn(native, "flushDirectoryEntryPath").mockImplementation(target => {
+			events.push(target === directory ? "barrier:receipt" : "barrier:parent");
+			return { ok: true };
+		});
+		const realRename = fs.rename.bind(fs);
+		const renameSpy = spyOn(fs, "rename").mockImplementation(async (from, to) => {
+			events.push("rename");
+			return await realRename(from, to);
+		});
+		try {
+			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+			const prepared = await journal.prepare(input);
+			expect(prepared.kind).toBe("created");
+			expect(events).toEqual(["barrier:parent", "rename", "barrier:receipt"]);
+			expect(barrierSpy).toHaveBeenCalledWith(directory);
+		} finally {
+			if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
+			renameSpy.mockRestore();
+			barrierSpy.mockRestore();
+		}
+	});
+
+	it("reports a failed native Windows directory-entry barrier as write_uncertain", async () => {
+		const { directory, journal } = await makeJournal();
+		const input = makeBindings({ transferId: "transfer-windows-barrier-fail" });
+		await journal.prepare(input);
+		const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+		const barrierSpy = spyOn(native, "flushDirectoryEntryPath").mockReturnValue({
+			ok: false,
+			code: "injected_barrier_failure",
+		});
+		try {
+			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+			await expectCode(() => journal.beginApplying(input.transferId), "write_uncertain");
+			expect(barrierSpy).toHaveBeenCalledWith(directory);
+		} finally {
+			if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
+			barrierSpy.mockRestore();
+		}
 	});
 
 	const moduleUrl = url.pathToFileURL(path.join(import.meta.dir, "../../src/sdk/handoff-journal.ts")).href;
