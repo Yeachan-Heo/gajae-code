@@ -75,13 +75,20 @@ export type TranscriptViewState = {
 	followingTail: boolean;
 };
 
+export type TranscriptViewerPerfCountersSnapshot = {
+	layoutCacheHits: number;
+	layoutCacheMisses: number;
+	refreshRuns: number;
+	rebuildRuns: number;
+};
+
 export const __transcriptViewerPerfCounters = {
 	enabled: false,
 	layoutCacheHits: 0,
 	layoutCacheMisses: 0,
 	refreshRuns: 0,
 	rebuildRuns: 0,
-	snapshot() {
+	snapshot(): TranscriptViewerPerfCountersSnapshot {
 		return {
 			layoutCacheHits: this.layoutCacheHits,
 			layoutCacheMisses: this.layoutCacheMisses,
@@ -114,7 +121,8 @@ export class TranscriptViewerOverlay extends Container {
 	#selected = 0;
 	#scrollOffset = 0;
 	#viewportHeight = 20;
-	#lines: string[] = [];
+	#lineChunks: string[][] = [];
+	#lineCount = 0;
 	#fullscreen = false;
 	#mdTheme: MarkdownTheme = getMarkdownTheme();
 	#width = 80;
@@ -124,7 +132,14 @@ export class TranscriptViewerOverlay extends Container {
 	#skipFollowTailOnce = false;
 	#followTailActive = false;
 	#layoutCache = new Map<string, Map<string, string[]>>();
+	#richLayoutCache = new Map<
+		string,
+		Array<{ width: number; expanded: boolean; raw: boolean; version: string; lines: string[] }>
+	>();
 	#embedded = false;
+	#layoutGeneration = 0;
+	#lastRebuildLayoutGeneration = -1;
+	#lastRebuildFullscreen = false;
 
 	constructor(options: TranscriptViewerOverlayOptions) {
 		super();
@@ -151,7 +166,7 @@ export class TranscriptViewerOverlay extends Container {
 			this.#followTailActive = false;
 			this.#followTailPending = false;
 		}
-		const maxScroll = Math.max(0, this.#lines.length - this.#viewportHeight);
+		const maxScroll = Math.max(0, this.#lineCount - this.#viewportHeight);
 		const next = Math.max(0, Math.min(this.#scrollOffset + lines, maxScroll));
 		if (next === this.#scrollOffset) return;
 		this.#scrollOffset = next;
@@ -207,12 +222,14 @@ export class TranscriptViewerOverlay extends Container {
 		if (__transcriptViewerPerfCounters.enabled) __transcriptViewerPerfCounters.refreshRuns++;
 		// Incremental sources explicitly invalidate same-id payload patches before requesting a
 		// preserving refresh. Other source changes conservatively drop all layout variants.
-		if (!preserveLayoutCache) this.#layoutCache.clear();
+		if (!preserveLayoutCache) this.#clearLayoutCache();
+		const previousEntries = this.#entries;
 		const previous = this.selectedEntryId;
 		const previousPosition = this.#selected;
 		const reconciledPrevious = previous ? (identityMap?.get(previous) ?? previous) : undefined;
 		const wasAtTail = this.#selected >= this.#entries.length - 1;
-		this.#entries = this.#options.getEntries();
+		const nextEntries = this.#options.getEntries();
+		this.#entries = nextEntries;
 		for (const entry of this.#entries) {
 			if (!this.#foldSeen.has(entry.id)) {
 				this.#foldSeen.add(entry.id);
@@ -235,18 +252,38 @@ export class TranscriptViewerOverlay extends Container {
 		const selectionDisplaced = this.#selected !== previousPosition || this.selectedEntryId !== previous;
 		const wasInitialized = this.#initialized;
 		this.#initialized = true;
-		this.#rebuild();
+		let reusePrefixCount = 0;
+		if (
+			preserveLayoutCache &&
+			this.#layoutGeneration === this.#lastRebuildLayoutGeneration &&
+			!this.#lastRebuildFullscreen &&
+			!this.#fullscreen &&
+			previousEntries.length > 0 &&
+			nextEntries.length > 0
+		) {
+			const limit = Math.min(previousEntries.length, nextEntries.length, this.#lineChunks.length);
+			while (reusePrefixCount < limit) {
+				const entry = nextEntries[reusePrefixCount];
+				if (previousEntries[reusePrefixCount] !== entry || !entry?.renderMainLines) break;
+				reusePrefixCount++;
+			}
+		}
+		this.#rebuild(reusePrefixCount);
 		if (wasInitialized && selectionDisplaced) this.#revealSelected();
 	}
 	invalidateLayoutEntries(entryIds: readonly string[]): void {
-		for (const id of entryIds) this.#layoutCache.delete(id);
+		if (entryIds.length > 0) this.#layoutGeneration++;
+		for (const id of entryIds) {
+			this.#layoutCache.delete(id);
+			this.#richLayoutCache.delete(id);
+		}
 	}
 	override render(width: number): string[] {
 		this.#embedded = false;
 		const nextWidth = Math.max(1, width);
 		const widthChanged = nextWidth !== this.#width;
 		this.#width = nextWidth;
-		if (widthChanged) this.#layoutCache.clear();
+		if (widthChanged) this.#clearLayoutCache();
 		if (widthChanged || getMarkdownTheme() !== this.#mdTheme) this.#rebuild();
 		const defaultHeader = this.#fullscreen
 			? [theme.fg("accent", "Transcript block")]
@@ -267,19 +304,19 @@ export class TranscriptViewerOverlay extends Container {
 				];
 		const footer = this.#fullscreen ? [] : (this.#options.getFooterLines?.() ?? []).map(sanitizeText).filter(Boolean);
 		const available = (process.stdout.rows || 40) - header.length - footer.length - defaultFooter.length - 5;
-		const showRange = !this.#fullscreen && this.#lines.length > Math.max(5, available);
+		const showRange = !this.#fullscreen && this.#lineCount > Math.max(5, available);
 		this.#viewportHeight = Math.max(5, available - Number(showRange));
 		this.#contentOrigin = header.length + 2;
-		const maxScroll = Math.max(0, this.#lines.length - this.#viewportHeight);
+		const maxScroll = Math.max(0, this.#lineCount - this.#viewportHeight);
 		if (this.#followTailPending || this.#followTailActive) {
 			this.#scrollOffset = maxScroll;
 			this.#followTailPending = false;
 		}
 		this.#scrollOffset = Math.max(0, Math.min(this.#scrollOffset, maxScroll));
-		const visible = this.#lines.slice(this.#scrollOffset, this.#scrollOffset + this.#viewportHeight);
+		const visible = this.#sliceLines(this.#scrollOffset, this.#viewportHeight);
 		if (showRange)
 			footer.push(
-				theme.fg("dim", `[${this.#scrollOffset + 1}-${this.#scrollOffset + visible.length}/${this.#lines.length}]`),
+				theme.fg("dim", `[${this.#scrollOffset + 1}-${this.#scrollOffset + visible.length}/${this.#lineCount}]`),
 			);
 		footer.push(...defaultFooter);
 		const lines = [
@@ -299,20 +336,20 @@ export class TranscriptViewerOverlay extends Container {
 		const nextWidth = Math.max(1, width);
 		const widthChanged = nextWidth !== this.#width;
 		this.#width = nextWidth;
-		if (widthChanged) this.#layoutCache.clear();
+		if (widthChanged) this.#clearLayoutCache();
 		if (widthChanged || getMarkdownTheme() !== this.#mdTheme) this.#rebuild();
 		this.#viewportHeight = Math.max(1, viewportHeight);
 		this.#contentOrigin = Math.max(0, contentOrigin);
-		const maxScroll = Math.max(0, this.#lines.length - this.#viewportHeight);
+		const maxScroll = Math.max(0, this.#lineCount - this.#viewportHeight);
 		if (this.#followTailPending || this.#followTailActive) {
 			this.#scrollOffset = maxScroll;
 			this.#followTailPending = false;
 		}
 		this.#scrollOffset = Math.max(0, Math.min(this.#scrollOffset, maxScroll));
-		const visible = this.#lines.slice(this.#scrollOffset, this.#scrollOffset + this.#viewportHeight);
+		const visible = this.#sliceLines(this.#scrollOffset, this.#viewportHeight);
 		const range =
-			this.#lines.length > this.#viewportHeight
-				? `[${this.#scrollOffset + 1}-${this.#scrollOffset + visible.length}/${this.#lines.length}]`
+			this.#lineCount > this.#viewportHeight
+				? `[${this.#scrollOffset + 1}-${this.#scrollOffset + visible.length}/${this.#lineCount}]`
 				: undefined;
 		return { lines: visible.map(line => truncateToWidth(line, this.#width)), range };
 	}
@@ -375,7 +412,7 @@ export class TranscriptViewerOverlay extends Container {
 			this.#followTailPending = true;
 			this.#selected = Math.max(0, count - 1);
 			this.#rebuild();
-			this.#scrollOffset = this.#lines.length;
+			this.#scrollOffset = this.#lineCount;
 			this.#requestRender();
 			return;
 		}
@@ -493,53 +530,150 @@ export class TranscriptViewerOverlay extends Container {
 	#requestRender(): void {
 		this.#options.requestRender?.();
 	}
-	#rebuild(): void {
+	#clearLayoutCache(): void {
+		this.#layoutGeneration++;
+		this.#layoutCache.clear();
+		this.#richLayoutCache.clear();
+	}
+	refreshWhenEntriesChanged(preserveLayoutCache: boolean): void {
+		if (this.#options.getEntries() === this.#entries) return;
+		this.refresh(undefined, preserveLayoutCache);
+	}
+	#rebuild(reusePrefixCount = 0): void {
 		if (__transcriptViewerPerfCounters.enabled) __transcriptViewerPerfCounters.rebuildRuns++;
 		// Theme is tracked by reference outside the variant key; a reference change clears
 		// the whole cache so plain and markdown layouts pick up new markdown colors.
 		const currentMdTheme = getMarkdownTheme();
-		if (currentMdTheme !== this.#mdTheme) {
+		const themeChanged = currentMdTheme !== this.#mdTheme;
+		if (themeChanged) {
 			this.#mdTheme = currentMdTheme;
-			this.#layoutCache.clear();
+			this.#clearLayoutCache();
 		}
-		const lines: string[] = [];
-		this.#renderedEntries = [];
+		const chunks = this.#lineChunks;
+		const renderedEntries = this.#renderedEntries;
 		const display = this.#fullscreen ? this.#entries.slice(this.#selected, this.#selected + 1) : this.#entries;
 		const contentWidth = Math.max(1, this.#width - INDENT.length - 1);
-		for (const entry of display) {
-			const start = lines.length;
-			const entryLines = this.#renderEntryLines(entry, contentWidth);
-			lines.push(...entryLines);
-			// Cumulative positions are recomputed from cached line lengths on every rebuild
-			// so PR2c can later separate virtual coordinates from materialized lines.
-			this.#renderedEntries.push({ lineStart: start, lineCount: entryLines.length });
+		const selectedId = this.#entries[this.#selected]?.id;
+		const fullscreen = this.#fullscreen;
+		const expandedEmpty = this.#expanded.size === 0;
+		const rawEmpty = this.#raw.size === 0;
+		const effectiveReusePrefixCount = themeChanged ? 0 : reusePrefixCount;
+		const reuseCount = Math.min(effectiveReusePrefixCount, display.length, chunks.length, renderedEntries.length);
+		let total = 0;
+		let chunkIndex = reuseCount;
+		if (reuseCount > 0) {
+			const lastReused = renderedEntries[reuseCount - 1]!;
+			total = lastReused.lineStart + lastReused.lineCount;
+			if (__transcriptViewerPerfCounters.enabled) __transcriptViewerPerfCounters.layoutCacheHits += reuseCount;
 		}
-		this.#lines = lines.length
-			? lines
-			: [this.#options.getEmptyText?.() ?? theme.fg("dim", "No transcript entries yet.")];
+		for (let index = reuseCount; index < display.length; index++) {
+			const entry = display[index]!;
+			const start = total;
+			const entryLines = this.#renderEntryLines(
+				entry,
+				contentWidth,
+				selectedId,
+				fullscreen,
+				expandedEmpty,
+				rawEmpty,
+			);
+			if (chunkIndex < chunks.length) chunks[chunkIndex] = entryLines;
+			else chunks.push(entryLines);
+			const existing = renderedEntries[chunkIndex];
+			if (existing) {
+				existing.lineStart = start;
+				existing.lineCount = entryLines.length;
+			} else {
+				renderedEntries.push({ lineStart: start, lineCount: entryLines.length });
+			}
+			chunkIndex++;
+			total += entryLines.length;
+		}
+		if (total === 0) {
+			chunks.length = 1;
+			chunks[0] = [this.#options.getEmptyText?.() ?? theme.fg("dim", "No transcript entries yet.")];
+			renderedEntries.length = 0;
+			this.#lineCount = 1;
+		} else {
+			chunks.length = chunkIndex;
+			renderedEntries.length = chunkIndex;
+			this.#lineCount = total;
+		}
+		this.#lastRebuildLayoutGeneration = this.#layoutGeneration;
+		this.#lastRebuildFullscreen = this.#fullscreen;
 	}
-	#renderEntryLines(entry: TranscriptViewerEntry, contentWidth: number): string[] {
-		const selected = entry.id === this.selectedEntryId;
-		const expanded = this.#fullscreen || this.#expanded.has(entry.id);
-		const raw = this.#raw.has(entry.id);
+	#sliceLines(offset: number, count: number): string[] {
+		const start = Math.max(0, Math.min(offset, this.#lineCount));
+		const end = Math.min(this.#lineCount, start + count);
+		const out: string[] = [];
+		if (start >= end) return out;
+		if (this.#renderedEntries.length === 0) {
+			const chunk = this.#lineChunks[0] ?? [];
+			for (let index = start; index < end; index++) out.push(chunk[index] ?? "");
+			return out;
+		}
+		let low = 0;
+		let high = this.#renderedEntries.length - 1;
+		let index = 0;
+		while (low <= high) {
+			const mid = (low + high) >> 1;
+			if (this.#renderedEntries[mid]!.lineStart <= start) {
+				index = mid;
+				low = mid + 1;
+			} else {
+				high = mid - 1;
+			}
+		}
+		let position = this.#renderedEntries[index]!.lineStart;
+		for (let chunkIndex = index; chunkIndex < this.#lineChunks.length && position < end; chunkIndex++) {
+			const chunk = this.#lineChunks[chunkIndex]!;
+			const chunkStart = position;
+			position += chunk.length;
+			if (position <= start) continue;
+			const from = Math.max(0, start - chunkStart);
+			for (let lineIndex = from; lineIndex < chunk.length && out.length < end - start; lineIndex++) {
+				out.push(chunk[lineIndex]!);
+			}
+		}
+		return out;
+	}
+	#renderEntryLines(
+		entry: TranscriptViewerEntry,
+		contentWidth: number,
+		selectedId: string | undefined,
+		fullscreen: boolean,
+		expandedEmpty: boolean,
+		rawEmpty: boolean,
+	): string[] {
+		const expanded = fullscreen || (!expandedEmpty && this.#expanded.has(entry.id));
+		const raw = rawEmpty ? false : this.#raw.has(entry.id);
 		if (entry.renderMainLines) {
 			const richWidth = this.#embedded ? this.#width : Math.max(1, this.#width - 1);
-			const richKey = `main|${expanded ? 1 : 0}|${raw ? 1 : 0}|${entry.renderMainVersion ?? ""}|${richWidth}`;
-			let richVariants = this.#layoutCache.get(entry.id);
-			const richCached = richVariants?.get(richKey);
-			if (richCached) {
-				if (__transcriptViewerPerfCounters.enabled) __transcriptViewerPerfCounters.layoutCacheHits++;
-				return richCached;
+			const version = entry.renderMainVersion ?? "";
+			let variants = this.#richLayoutCache.get(entry.id);
+			if (variants) {
+				for (const variant of variants) {
+					if (
+						variant.width === richWidth &&
+						variant.expanded === expanded &&
+						variant.raw === raw &&
+						variant.version === version
+					) {
+						if (__transcriptViewerPerfCounters.enabled) __transcriptViewerPerfCounters.layoutCacheHits++;
+						return variant.lines;
+					}
+				}
 			}
 			if (__transcriptViewerPerfCounters.enabled) __transcriptViewerPerfCounters.layoutCacheMisses++;
 			const richLines = entry.renderMainLines(richWidth, expanded, raw);
-			if (!richVariants) {
-				richVariants = new Map();
-				this.#layoutCache.set(entry.id, richVariants);
+			if (!variants) {
+				variants = [];
+				this.#richLayoutCache.set(entry.id, variants);
 			}
-			richVariants.set(richKey, richLines);
+			variants.push({ width: richWidth, expanded, raw, version, lines: richLines });
 			return richLines;
 		}
+		const selected = entry.id === selectedId;
 		const variantKey = `${expanded ? 1 : 0}|${raw ? 1 : 0}|${selected ? 1 : 0}|${contentWidth}`;
 		let variants = this.#layoutCache.get(entry.id);
 		if (variants) {
