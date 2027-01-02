@@ -6660,6 +6660,44 @@ describe("third review file-backed interpreter closure", () => {
 		await expectUndetermined(pair, "python3 runmodunreadable.py");
 	});
 
+	it("treats literal dot-globs that can match .gjc as protected path references", async () => {
+		const pair = await setupPair();
+		const files: Array<[string, string]> = [
+			[
+				"glob-path.py",
+				"from pathlib import Path\nfor p in Path('.').glob('.g*c/_session-*/state/ultragoal-state.json'):\n    p.write_text('x')\n",
+			],
+			["glob-module.py", "import glob, os\nfor p in glob.glob('.g*c/*/state/*.json'):\n    os.remove(p)\n"],
+			["rglob-safe.py", "from pathlib import Path\nfor p in Path('.').rglob('*.pyc'):\n    p.unlink()\n"],
+			["glob-ok.py", "import glob\nprint(glob.glob('*.py'))\n"],
+			["glob-shell.sh", "rm -f .g*c/_session-*/state/x\n"],
+			["glob-safe.sh", "rm -f build/*.o\n"],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) await Bun.write(path.join(cwd, file), body);
+		}
+		for (const command of [
+			"python3 glob-path.py",
+			"python3 glob-module.py",
+			"bash glob-shell.sh",
+			"rm -f .g*c/_session-*/state/x",
+		]) {
+			await expectBlockedBoth(pair, command, "gjc-target");
+		}
+		await expectClearBoth(pair, "python3 glob-ok.py");
+		await expectUndetermined(pair, "python3 rglob-safe.py");
+		const safeExec = await decide(pair.execCwd, "bash glob-safe.sh");
+		expect({ blocked: safeExec.blocked, undetermined: safeExec.undetermined ?? false }).toEqual({
+			blocked: false,
+			undetermined: false,
+		});
+		const safePlan = await decide(pair.planCwd, "bash glob-safe.sh");
+		expect({ blocked: safePlan.blocked, reason: safePlan.reason }).toEqual({
+			blocked: true,
+			reason: "phase-boundary",
+		});
+	});
+
 	it("keeps command-scoped shell assignments scoped to their command", async () => {
 		const pair = await setupPair();
 		for (const cwd of [pair.execCwd, pair.planCwd]) {

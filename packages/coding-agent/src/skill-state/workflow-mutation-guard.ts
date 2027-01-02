@@ -6093,6 +6093,11 @@ function extractBashTargets(
 	collectFindMutationWrites(heredoc.masked, targets, depth, perlStartupConfigured);
 	collectArchiveExtractionWrites(heredoc.masked, targets);
 	collectDownloaderWrites(heredoc.masked, targets);
+	for (const shellPath of [...targets.paths, ...(targets.recursivePaths ?? []), ...(targets.aliasSources ?? [])]) {
+		if (!pathHasGjcMatchingGlobSegment(shellPath)) continue;
+		addPathReference(targets, shellPath);
+		targets.unresolved = true;
+	}
 	if (followShellLoads) {
 		collectFileBackedShellLoads(command, targets, depth, perlStartupConfigured, cwdForCommand, envLiterals);
 		collectFileBackedShellPrograms(heredoc.masked, targets, depth, perlStartupConfigured, cwdForMasked, envLiterals);
@@ -7802,6 +7807,18 @@ function interpreterReceiverExpression(code: string, masked: string, dotIndex: n
 	return raw.length > 0 ? raw : null;
 }
 
+function collectPythonGlobGjcReferences(code: string, targets: ExtractedTargets): void {
+	const masked = maskInterpreterExecutableCode(code, "py");
+	for (const match of masked.matchAll(/\b(?:rglob|glob|iglob)\s*\(/g)) {
+		const openParen = (match.index ?? 0) + match[0].lastIndexOf("(");
+		const argument = readArg(code, openParen + 1);
+		if (!argument) continue;
+		const literal = simpleLiteral(argument.raw);
+		if (literal === null) continue;
+		if (pathHasGjcMatchingGlobSegment(literal)) addPathReference(targets, literal);
+	}
+}
+
 /** Calls inside strings or comments are skipped. A non-literal write path fails closed. */
 function scanInterpreterWrites(
 	code: string,
@@ -7812,6 +7829,7 @@ function scanInterpreterWrites(
 ): void {
 	let index = 0;
 	const recognizedPathMethodIndexes = new Set<number>();
+	if (language === "py") collectPythonGlobGjcReferences(code, targets);
 	const pythonAliases = language === "py" ? collectPythonFileImportAliases(code) : undefined;
 	const bunShellBindings = language === "js" ? collectJavaScriptShellTemplateBindings(code) : new Set<string>();
 	const assignments = collectSimpleInterpreterAssignments(code, language);
@@ -8418,8 +8436,105 @@ async function isAgentWritableGjcSkillPath(cwd: string, rawPath: string, segment
 	return hasUnsharedFileTarget(cwd, rawPath);
 }
 
+function globPatternMatchesLiteral(pattern: string, value: string): boolean {
+	const memo = new Map<number, boolean>();
+	const keyOf = (patternIndex: number, valueIndex: number): number => patternIndex * 10000 + valueIndex;
+	const matchFrom = (patternIndex: number, valueIndex: number): boolean => {
+		const key = keyOf(patternIndex, valueIndex);
+		const cached = memo.get(key);
+		if (cached !== undefined) return cached;
+		let patternCursor = patternIndex;
+		let valueCursor = valueIndex;
+		while (patternCursor < pattern.length) {
+			const patternCharacter = pattern[patternCursor]!;
+			if (patternCharacter === "*") {
+				while (pattern[patternCursor + 1] === "*") patternCursor += 1;
+				if (patternCursor === pattern.length - 1) {
+					memo.set(key, true);
+					return true;
+				}
+				for (let skip = 0; valueCursor + skip <= value.length; skip++) {
+					if (matchFrom(patternCursor + 1, valueCursor + skip)) {
+						memo.set(key, true);
+						return true;
+					}
+				}
+				memo.set(key, false);
+				return false;
+			}
+			if (valueCursor >= value.length) {
+				memo.set(key, false);
+				return false;
+			}
+			const valueCharacter = value[valueCursor]!;
+			if (patternCharacter === "?") {
+				patternCursor += 1;
+				valueCursor += 1;
+				continue;
+			}
+			if (patternCharacter === "[") {
+				const close = pattern.indexOf("]", patternCursor + 1);
+				if (close === -1) {
+					memo.set(key, false);
+					return false;
+				}
+				let classIndex = patternCursor + 1;
+				let negated = false;
+				if (pattern[classIndex] === "!" || pattern[classIndex] === "^") {
+					negated = true;
+					classIndex += 1;
+				}
+				let matched = false;
+				while (classIndex < close) {
+					if (classIndex + 2 < close && pattern[classIndex + 1] === "-") {
+						const low = pattern[classIndex]!;
+						const high = pattern[classIndex + 2]!;
+						if (valueCharacter >= low && valueCharacter <= high) matched = true;
+						classIndex += 3;
+					} else {
+						if (pattern[classIndex] === valueCharacter) matched = true;
+						classIndex += 1;
+					}
+				}
+				if (negated ? matched : !matched) {
+					memo.set(key, false);
+					return false;
+				}
+				patternCursor = close + 1;
+				valueCursor += 1;
+				continue;
+			}
+			if (patternCharacter !== valueCharacter) {
+				memo.set(key, false);
+				return false;
+			}
+			patternCursor += 1;
+			valueCursor += 1;
+		}
+		const result = valueCursor === value.length;
+		memo.set(key, result);
+		return result;
+	};
+	return matchFrom(0, 0);
+}
+
+/** A literal glob segment starting with `.` that can expand to the `.gjc` name. */
+function globSegmentMatchesGjc(segment: string): boolean {
+	if (!segment.startsWith(".")) return false;
+	if (!segment.includes("*") && !segment.includes("?") && !segment.includes("[")) return false;
+	return globPatternMatchesLiteral(segment, ".gjc");
+}
+
+function pathHasGjcMatchingGlobSegment(rawPath: string): boolean {
+	return rawPath
+		.replace(/\\/g, "/")
+		.split("/")
+		.some(segment => globSegmentMatchesGjc(segment));
+}
+
 async function isBlockedGjcPath(cwd: string, rawPath: string): Promise<boolean> {
 	let segments = relativeGjcSegments(cwd, rawPath);
+	if (segments?.some(segment => globSegmentMatchesGjc(segment))) return true;
 	if (segments?.[0] !== ".gjc") segments = await canonicalGjcSegments(cwd, rawPath);
 	if (segments?.[0] !== ".gjc") return false;
 	return !(await isAgentWritableGjcSkillPath(cwd, rawPath, segments));
