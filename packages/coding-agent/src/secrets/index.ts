@@ -21,6 +21,7 @@ export {
 	MAX_SECRET_CONTENT_BYTES,
 	MAX_SECRETS_ENTRY_COUNT,
 	MAX_SECRETS_FILE_BYTES,
+	maskMultilineSecretFragments,
 	plainSecretVariants,
 } from "./plain-secrets";
 export {

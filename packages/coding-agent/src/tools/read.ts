@@ -39,6 +39,7 @@ import {
 	DEFAULT_MAX_LINES,
 	formatMiddleElisionMarker,
 	hasActivePlainSecrets,
+	maskActiveMultilineSecretFragments,
 	partialPreviewMustBeSuppressed,
 	truncateHead,
 	truncateHeadBytes,
@@ -283,14 +284,17 @@ function clipPartialLineForColumns(
 	maxColumns: number,
 	retain: "first" | "last",
 	sourceContext?: SecretSourceContext,
+	rawPreview = false,
 ): { text: string; bytes: number; clipped: boolean; columnClipped: boolean } {
 	const columnClipped = maxColumns > 0 && content.length > maxColumns;
+	const options = { maskMultilineSecretFragments: !rawPreview };
 	if (retain === "last") {
 		const truncated = truncateTextTailWithSecretAwareness(
 			content,
 			maxColumns > 0 ? maxColumns : content.length,
 			undefined,
 			sourceContext,
+			options,
 		);
 		return {
 			text: truncated.text,
@@ -304,6 +308,7 @@ function clipPartialLineForColumns(
 		maxColumns > 0 ? maxColumns : content.length,
 		undefined,
 		sourceContext,
+		options,
 	);
 	const shown = truncated.wasTruncated ? truncated.text.slice(0, -1) : truncated.text;
 	return {
@@ -359,6 +364,7 @@ function sanitizeWindowPartialSecrets(
 	lineOffset: number,
 	maxColumns: number,
 	cache?: { starts?: number[] },
+	rawPreview = false,
 ): ReadWindow {
 	if (!hasActivePlainSecrets()) return window;
 	const sanitizeSegment = (segment: ReadSegment | undefined, retain: "first" | "last"): ReadSegment | undefined => {
@@ -372,7 +378,7 @@ function sanitizeWindowPartialSecrets(
 			cache,
 		);
 		if (!sourceContext) return segment;
-		const clipped = clipPartialLineForColumns(segment.content, maxColumns, retain, sourceContext);
+		const clipped = clipPartialLineForColumns(segment.content, maxColumns, retain, sourceContext, rawPreview);
 		if (!clipped.clipped) return segment;
 		return { ...segment, content: clipped.text, bytes: clipped.bytes };
 	};
@@ -1903,6 +1909,45 @@ function isVideoTranscriptSelector(selector: string | undefined): boolean {
 	return selector === "transcript" || selector?.endsWith(":transcript") === true;
 }
 
+/**
+ * Mask line fragments of configured multi-line plain secrets that survive a
+ * line/column cut. Whole-value masking cannot recognize a fragment whose
+ * other lines were omitted, so mask it before the output leaves read.
+ */
+function maskReadResultSecretFragments(
+	result: AgentToolResult<ReadToolDetails>,
+	rawRequested: boolean,
+): AgentToolResult<ReadToolDetails> {
+	if (!hasActivePlainSecrets() || rawRequested) return result;
+	let changed = false;
+	const mask = (text: string): string => {
+		const masked = maskActiveMultilineSecretFragments(text);
+		if (masked !== text) changed = true;
+		return masked;
+	};
+	const content = result.content.map(block => (block.type === "text" ? { ...block, text: mask(block.text) } : block));
+	const details = result.details;
+	let maskedDetails = details;
+	if (details) {
+		const nextDetails: ReadToolDetails = { ...details };
+		if (details.displayContent) {
+			const text = mask(details.displayContent.text);
+			if (text !== details.displayContent.text) {
+				nextDetails.displayContent = { ...details.displayContent, text };
+			}
+		}
+		if (details.truncation?.content !== undefined) {
+			const text = mask(details.truncation.content);
+			if (text !== details.truncation.content) {
+				nextDetails.truncation = { ...details.truncation, content: text };
+			}
+		}
+		if (changed) maskedDetails = nextDetails;
+	}
+	if (!changed) return result;
+	return { ...result, content, details: maskedDetails };
+}
+
 function formatAudioClipSeconds(seconds: number): string {
 	return `${Number(seconds.toFixed(2))}s`;
 }
@@ -2340,6 +2385,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			allLines,
 			receipt ? 0 : rangeStart,
 			maxColumns,
+			undefined,
+			options.raw === true,
 		);
 		// A directional head window cannot render anything when its first source line
 		// exceeds the byte budget. Fall back to the historical head truncator so ACP
@@ -2413,7 +2460,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				if (snippet.text.length > 0) {
 					const sourceContext = partialLineSourceContext(text, allLines, startLine, snippet.text, "first");
 					if (sourceContext) {
-						const clipped = clipPartialLineForColumns(snippet.text, 0, "first", sourceContext);
+						const clipped = clipPartialLineForColumns(
+							snippet.text,
+							0,
+							"first",
+							sourceContext,
+							options.raw === true,
+						);
 						if (clipped.clipped) snippet = { text: clipped.text, bytes: clipped.bytes };
 					}
 				}
@@ -2656,6 +2709,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 							columnLimit,
 							isTail ? "last" : "first",
 							sourceContext,
+							options.raw,
 						);
 						if (clipped.columnClipped) columnTruncated = maxColumns;
 						renderContent = clipped.text;
@@ -2922,7 +2976,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					: undefined;
 				const columnLimit = rawSelector ? 0 : maxColumns;
 				if (columnLimit > 0 || sourceContext !== undefined) {
-					const clipped = clipPartialLineForColumns(previewText, columnLimit, "first", sourceContext);
+					const clipped = clipPartialLineForColumns(previewText, columnLimit, "first", sourceContext, rawSelector);
 					if (clipped.columnClipped) columnTruncated = maxColumns;
 					if (clipped.clipped) {
 						previewText = clipped.text;
@@ -3747,12 +3801,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		_toolContext?: AgentToolContext,
 	): Promise<AgentToolResult<ReadToolDetails>> {
 		const boundary = this.session.credentialBoundary;
-		if (!boundary || getActiveCredentialBoundary()) {
-			return this.#execute(_toolCallId, params, signal, _onUpdate, _toolContext);
-		}
-		return runWithCredentialBoundary(boundary, () =>
-			this.#execute(_toolCallId, params, signal, _onUpdate, _toolContext),
-		);
+		const routeState = { raw: false };
+		const result =
+			!boundary || getActiveCredentialBoundary()
+				? await this.#execute(_toolCallId, params, signal, _onUpdate, _toolContext, routeState)
+				: await runWithCredentialBoundary(boundary, () =>
+						this.#execute(_toolCallId, params, signal, _onUpdate, _toolContext, routeState),
+					);
+		return maskReadResultSecretFragments(result, routeState.raw);
 	}
 
 	async #execute(
@@ -3761,6 +3817,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<ReadToolDetails>,
 		_toolContext?: AgentToolContext,
+		routeState: { raw: boolean } = { raw: false },
 	): Promise<AgentToolResult<ReadToolDetails>> {
 		let { path: readPath } = params;
 		const urlReadsDisabled = !this.session.settings.get("fetch.enabled");
@@ -3799,6 +3856,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 		const parsedUrlTarget = parseReadUrlTarget(readPath);
 		if (parsedUrlTarget) {
+			routeState.raw = parsedUrlTarget.raw === true;
 			if (params.transcriptLanguage != null) throw new ToolError(languageError);
 			if (!this.session.settings.get("fetch.enabled")) {
 				throw new ToolError("URL reads are disabled by settings.");
@@ -3901,6 +3959,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				activeSkillNames: getActiveSkills().map(skill => skill.name),
 			});
 			const parsed = parseSel(internalTarget.sel);
+			routeState.raw = isRawSelector(parsed);
 			if (internalTarget.sel !== undefined && parsed.kind === "none") {
 				throw new ToolError(`Invalid internal URL selector "${internalTarget.sel}".`);
 			}
@@ -3918,6 +3977,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			}
 			const archiveSubPath = splitPathAndSel(archivePath.archiveSubPath);
 			const archiveParsed = parseSel(archiveSubPath.sel);
+			routeState.raw = isRawSelector(archiveParsed);
 			return this.#readArchive(
 				readPath,
 				archiveParsed,
@@ -3937,6 +3997,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		const localTarget = mediaTarget ?? splitPathAndSel(readPath);
 		const localReadPath = localTarget.path;
 		const parsed = parseSel(mediaTarget ? undefined : localTarget.sel);
+		routeState.raw = !mediaTarget && isRawSelector(parsed);
 
 		await assertLocalOnlyReadPathsResolved([localReadPath], this.session.cwd, !urlReadsDisabled);
 		let absolutePath = resolveReadPath(localReadPath, this.session.cwd);
@@ -4402,6 +4463,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 								secretSourceText.split("\n"),
 								0,
 								directionalMaxColumns,
+								undefined,
+								rawSelector,
 							);
 						}
 						const metadataWindow = rebaseWindow(window, -startLine);
@@ -4499,6 +4562,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						// view — column truncation surfaces separately via `.limits()`.
 
 						const maxColumns = resolveOutputMaxColumns(this.session.settings);
+						// Keep the raw source lines for conflict registration: secret masking
+						// must not rewrite the text later used to resolve the conflict.
+						const rawCollectedLinesForConflicts = collectedLines.slice();
 						if (!rawSelector && maxColumns > 0) {
 							const clipped = truncateTextWithSecretAwareness(collectedLines.join("\n"), maxColumns);
 							if (clipped.wasTruncated) {
@@ -4535,6 +4601,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 									0,
 									"first",
 									sourceContext,
+									rawSelector,
 								);
 								if (clipped.clipped) {
 									effectiveFirstLinePreview = { text: clipped.text, bytes: clipped.bytes };
@@ -4648,7 +4715,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						}
 
 						if (!firstLineExceedsLimit && collectedLines.length > 0) {
-							const blocks = scanConflictLines(collectedLines, startLineDisplay);
+							const blocks = scanConflictLines(rawCollectedLinesForConflicts, startLineDisplay);
 							if (blocks.length > 0) {
 								const history = getConflictHistory(this.session);
 								const displayPathForWarning = formatPathRelativeToCwd(absolutePath, this.session.cwd);
