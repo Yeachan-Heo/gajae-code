@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, test } from "bun:test";
+import { beforeAll, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -29,6 +29,61 @@ function record(id: string, parentId: string | null, message: Record<string, unk
 		timestamp: new Date().toISOString(),
 		message,
 	})}\n`;
+}
+
+function rawRecord(recordBody: Record<string, unknown>): string {
+	return `${JSON.stringify(recordBody)}\n`;
+}
+
+function ircRecords(parentId: string): { content: string; lastId: string; marker: string } {
+	const records = [
+		rawRecord({
+			type: "message",
+			id: "irc-call",
+			parentId,
+			timestamp: "2025-01-01T00:00:02.000Z",
+			message: {
+				role: "assistant",
+				content: [
+					{ type: "toolCall", id: "irc-1", name: "irc", arguments: { op: "send", to: "peer", message: "hi" } },
+				],
+				timestamp: 2,
+			},
+		}),
+		rawRecord({
+			type: "message",
+			id: "irc-result",
+			parentId: "irc-call",
+			timestamp: "2025-01-01T00:00:03.000Z",
+			message: {
+				role: "toolResult",
+				toolCallId: "irc-1",
+				toolName: "irc",
+				content: [{ type: "text", text: "sent" }],
+				isError: false,
+				timestamp: 3,
+			},
+		}),
+		rawRecord({
+			type: "custom_message",
+			id: "irc-incoming",
+			parentId: "irc-result",
+			timestamp: "2025-01-01T00:00:04.000Z",
+			customType: "irc:incoming",
+			content: "hello",
+			display: true,
+			attribution: "agent",
+			details: { observationId: "obs-1", from: "peer", message: "hello", toolCallId: "irc-1" },
+		}),
+		rawRecord({
+			type: "message",
+			id: "irc-end",
+			parentId: "irc-incoming",
+			timestamp: "2025-01-01T00:00:05.000Z",
+			message: { role: "user", content: "IRC-END-MARKER", timestamp: 5 },
+		}),
+	].join("");
+	return { content: records, lastId: "irc-end", marker: "IRC-END-MARKER" };
 }
 
 function buildTranscript(): { content: string; lastId: string } {
@@ -70,7 +125,10 @@ function buildTranscript(): { content: string; lastId: string } {
 	return { content, lastId: parentId! };
 }
 
-function makeOverlay(session: ObservableSession): SessionObserverOverlayComponent {
+function makeOverlay(
+	session: ObservableSession,
+	options: { deferTranscriptLoad?: boolean; requestRender?: () => void } = {},
+): SessionObserverOverlayComponent {
 	const registry = {
 		getSessions: () => [session],
 		onChange: () => () => {},
@@ -78,8 +136,9 @@ function makeOverlay(session: ObservableSession): SessionObserverOverlayComponen
 		getActiveSubagentCount: () => 1,
 	} as unknown as SessionObserverRegistry;
 	return new SessionObserverOverlayComponent(registry, () => {}, ["ctrl+s"], {
-		deferTranscriptLoad: true,
+		deferTranscriptLoad: options.deferTranscriptLoad ?? true,
 		initialKey: "Task:observed",
+		requestRender: options.requestRender ?? (() => {}),
 		render: {
 			cwd: "/repo",
 			hideThinkingBlock: false,
@@ -293,6 +352,61 @@ describe("Agent Hub transcript hot path counters", () => {
 		} finally {
 			setThemeInstance(original);
 			disableCounters();
+		}
+	});
+
+	test("repaint requested during an incremental prefix extension is deferred and not lost", async () => {
+		const { file, lastId, cleanup } = await tempSession();
+		const session = observedSession(file);
+		let renderRequests = 0;
+		const overlay = makeOverlay(session, {
+			deferTranscriptLoad: false,
+			requestRender: () => {
+				renderRequests++;
+			},
+		});
+		const originalRefresh = SessionObserverOverlayComponent.prototype.refresh;
+		let refreshDepth = 0;
+		let maxRefreshDepth = 0;
+		let refreshCalls = 0;
+		const refreshSpy = spyOn(SessionObserverOverlayComponent.prototype, "refresh").mockImplementation(function (
+			this: SessionObserverOverlayComponent,
+			...args: Parameters<typeof originalRefresh>
+		) {
+			refreshDepth++;
+			refreshCalls++;
+			maxRefreshDepth = Math.max(maxRefreshDepth, refreshDepth);
+			try {
+				return originalRefresh.apply(this, args);
+			} finally {
+				refreshDepth--;
+			}
+		});
+		try {
+			overlay.refreshFromRegistry();
+			await waitFor(() => overlay.renderHubDetail(120, 40).join("\n").includes("END-MARKER"));
+			enableCounters();
+			const appended = ircRecords(lastId);
+			await fs.appendFile(file, appended.content);
+			const renderRequestsBefore = renderRequests;
+			const refreshCallsBefore = refreshCalls;
+			overlay.refreshFromRegistry();
+			const renderRequestsDuringRefresh = renderRequests;
+			await waitFor(() => renderRequests > renderRequestsBefore);
+			const output = overlay.renderHubDetail(120, 40).join("\n");
+			const pathCounters = __sessionObserverPathCounters.snapshot();
+			expect(pathCounters.richPrefixExtensions).toBe(1);
+			expect(pathCounters.richPrefixBuilds).toBe(0);
+			expect(maxRefreshDepth).toBe(1);
+			expect(refreshCalls).toBe(refreshCallsBefore + 1);
+			expect(renderRequestsDuringRefresh).toBe(renderRequestsBefore);
+			expect(renderRequests).toBe(renderRequestsBefore + 1);
+			expect(output).toContain(appended.marker);
+		} finally {
+			refreshSpy.mockRestore();
+			disableCounters();
+			overlay.dispose();
+			await cleanup();
 		}
 	});
 
