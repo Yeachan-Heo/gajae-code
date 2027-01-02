@@ -156,13 +156,28 @@ export function piTruncation(toolResult: ToolResultMessage): PiTruncation | unde
 	const truncation = direct !== undefined ? direct : bagValue(bagValue(toolResult.details, "meta"), "truncation");
 	if (truncation === undefined || truncation === null) return undefined;
 	// `TruncationResult` gates on its flag; `TruncationMeta` has none and is
-	// only ever attached when output was actually trimmed.
+	// only ever attached for real trimming unless it is a body-owned save-failure
+	// record, which carries equal totals and no elided content.
 	const flag = bagValue(truncation, "truncated");
 	if (flag !== undefined && flag !== true) return undefined;
 	const truncatedBy = bagValue(truncation, "truncatedBy");
 	const totalLines = bagValue(truncation, "totalLines");
 	const outputLines = bagValue(truncation, "outputLines");
+	const totalBytes = bagValue(truncation, "totalBytes");
 	const outputBytes = bagValue(truncation, "outputBytes");
+	if (flag === undefined && bagValue(truncation, "noticeOwner") === "body") {
+		const multiRange = bagValue(truncation, "multiRange") === true;
+		const hasElision =
+			multiRange ||
+			(typeof totalLines === "number" && typeof outputLines === "number" && totalLines > outputLines) ||
+			(typeof totalBytes === "number" && typeof outputBytes === "number" && totalBytes > outputBytes) ||
+			positiveCount(bagValue(truncation, "elidedLines")) !== undefined ||
+			positiveCount(bagValue(truncation, "elidedBytes")) !== undefined ||
+			positiveCount(bagValue(truncation, "artifactTruncatedBytes")) !== undefined ||
+			bagValue(truncation, "nextOffset") !== undefined ||
+			bagValue(truncation, "partialLine") !== undefined;
+		if (!hasElision) return undefined;
+	}
 	return create(PiTruncationSchema, {
 		truncated: true,
 		truncatedBy: typeof truncatedBy === "string" ? truncatedBy : "",

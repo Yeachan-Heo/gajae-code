@@ -43,7 +43,7 @@ import { createFileRecorder, formatResultPath } from "./file-recorder";
 import { formatGroupedFiles } from "./grouped-file-output";
 import { renderGroupedFileTree } from "./grouped-file-tree";
 import { formatMatchLine } from "./match-line-format";
-import { formatFullOutputReference, type OutputMeta } from "./output-meta";
+import { formatFullOutputReference, hasTruncatedOutput, type OutputMeta } from "./output-meta";
 import {
 	assertLocalOnlyReadPaths,
 	assertLocalOnlyReadPathsResolved,
@@ -1042,7 +1042,8 @@ export const searchToolRenderer = {
 
 		const matchCount = details?.matchCount ?? 0;
 		const fileCount = details?.fileCount ?? 0;
-		const truncation = details?.meta?.truncation;
+		const metaTruncation = details?.meta?.truncation;
+		const truncation = hasTruncatedOutput(metaTruncation) ? metaTruncation : undefined;
 		const limits = details?.meta?.limits;
 		const truncated = Boolean(details?.truncated || truncation || limits?.columnTruncated);
 

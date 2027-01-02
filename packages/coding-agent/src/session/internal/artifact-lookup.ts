@@ -4,6 +4,9 @@ import { artifactFileId } from "../artifact-filename";
 /** Claim content is a single payload filename; larger content is malformed. */
 export const MAX_ARTIFACT_CLAIM_BYTES = 4096;
 
+/** A payload filename longer than NAME_MAX cannot exist on mainstream filesystems. */
+export const MAX_ARTIFACT_FILENAME_BYTES = 255;
+
 export type ParsedArtifactClaim = { kind: "empty" } | { kind: "named"; filename: string } | { kind: "invalid" };
 
 export function parseArtifactClaimBytes(bytes: Uint8Array, id: string): ParsedArtifactClaim {
@@ -16,6 +19,7 @@ export function parseArtifactClaimBytes(bytes: Uint8Array, id: string): ParsedAr
 		return { kind: "invalid" };
 	}
 	if (!/^[a-zA-Z0-9_.-]+$/.test(text)) return { kind: "invalid" };
+	if (Buffer.byteLength(text, "utf8") > MAX_ARTIFACT_FILENAME_BYTES) return { kind: "invalid" };
 	if (artifactFileId(text) !== id) return { kind: "invalid" };
 	return { kind: "named", filename: text };
 }
@@ -99,7 +103,7 @@ export class LegacyArtifactMap {
 	}
 
 	get(id: string): LegacyArtifactEntry | undefined {
-		if (this.#count === 0) return undefined;
+		if (this.#count === 0 || Buffer.byteLength(id, "utf8") > MAX_ARTIFACT_FILENAME_BYTES - 1) return undefined;
 		const target = Buffer.from(id, "utf8");
 		let low = 0;
 		let high = this.#count - 1;
@@ -198,8 +202,18 @@ function needsCachedRefresh(
  * shows it may be stale.
  */
 export async function resolveArtifactById<T>(id: string, access: ArtifactLookupAccess<T>): Promise<T | null> {
+	if (Buffer.byteLength(id, "utf8") > MAX_ARTIFACT_FILENAME_BYTES - 1) return null;
 	const claim = access.readClaim(id);
-	if (claim.kind === "named") return access.verifyLeaf(claim.filename) ?? access.listDirect(id);
+	if (claim.kind === "named") {
+		try {
+			return access.verifyLeaf(claim.filename) ?? access.listDirect(id);
+		} catch (error) {
+			// A directory deep enough to push the joined path past PATH_MAX still lists on dev when
+			// the named payload is missing; an existing payload keeps the same path error below.
+			if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENAMETOOLONG") throw error;
+			return access.listDirect(id);
+		}
+	}
 	if (claim.kind === "invalid") return access.listDirect(id);
 
 	let fresh = await access.ensureLegacyState(false);

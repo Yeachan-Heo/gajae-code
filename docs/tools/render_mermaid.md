@@ -38,6 +38,7 @@ The tool returns a single text content block:
 `details` may include:
 
 - `artifactId?: string`
+- `meta?: OutputMeta` with `artifactFailureDiagnostic` when the artifact save failed or timed out
 
 No image path, SVG, PNG, or binary payload is returned. Stored artifacts are plain text `.log` files; artifact filenames are allocated as `<id>.render_mermaid.log` by `packages/coding-agent/src/session/artifacts.ts`.
 
@@ -46,9 +47,9 @@ No image path, SVG, PNG, or binary payload is returned. Stored artifacts are pla
 2. `sanitizeRenderConfig()` normalizes `paddingX`, `paddingY`, and `boxBorderPadding` to non-negative integers; `useAscii` is passed through.
 3. The tool calls `renderMermaidAscii()` from `@gajae-code/utils`.
 4. `packages/utils/src/mermaid-ascii.ts` calls `renderMermaidAscii()` from `@gajae-code/natives` on first use.
-5. The tool optionally asks the session for an artifact slot with `allocateOutputArtifact("render_mermaid")`.
-6. If a path is returned, `Bun.write()` persists the full rendered text to that file.
-7. The tool returns the rendered text, plus an `artifact://` line and `details.artifactId` when persistence succeeded.
+5. The tool optionally asks the session for an artifact slot with `allocateOutputArtifact("render_mermaid")` inside the shared bounded artifact operation.
+6. If a path and id are returned, `publishExplicitArtifactText()` persists the full rendered text to that file.
+7. The tool returns the rendered text, plus an `artifact://` line and `details.artifactId` when persistence succeeded. When allocation or publication fails or exceeds the one-second save limit, it returns the rendered text with an `Artifact storage failed: ...` notice, no artifact link, and `details.meta.truncation.artifactFailureDiagnostic`.
 
 ## Modes / Variants
 - Default render: Unicode box-drawing output when `config.useAscii` is omitted or false.
@@ -58,14 +59,14 @@ No image path, SVG, PNG, or binary payload is returned. Stored artifacts are pla
 
 ## Side Effects
 - Filesystem
-  - May write one session artifact via `Bun.write()`.
+  - May publish one session artifact through `publishExplicitArtifactText()`.
   - Artifact filename format is `<id>.render_mermaid.log`.
 - Session state (transcript, memory, jobs, checkpoints, registries)
   - Consumes the session artifact allocator hook.
   - Returns `details.artifactId` only for an artifact it wrote.
 
 ## Limits & Caps
-- No tool-local timeout, retry, truncation, or streaming path.
+- No tool-local retry, truncation, or streaming path; artifact allocation and publication are bounded by the shared one-second/eight-operation artifact save limit.
 - Numeric config fields are quantized to integers with `Math.floor()` and clamped to `0` minimum in `sanitizeRenderConfig()`.
 - Renderer implementation is vendored under `crates/pi-natives/src/mermaid/` from the pinned upstream source revision; accepted output differences are recorded in the native golden ledger.
 - The tool is registered as discoverable and gated by `renderMermaid.enabled` in `packages/coding-agent/src/tools/descriptors.ts`.
@@ -73,8 +74,8 @@ No image path, SVG, PNG, or binary payload is returned. Stored artifacts are pla
 ## Errors
 - `renderMermaidAscii()` is not wrapped in a local `try/catch`; renderer exceptions propagate out of `execute()`.
 - Invalid Mermaid syntax therefore fails the tool call rather than returning partial output.
-- Artifact allocation failures propagate from the SDK hook in `packages/coding-agent/src/sdk/session.ts` and fail the call.
-- Artifact write failures from `Bun.write()` are not caught in the tool and will fail the call.
+- Artifact allocation failures no longer fail the call: the tool catches them and returns the diagram with the generic `Artifact storage failed: ...` notice and no artifact link.
+- Artifact write failures and saves that exceed the one-second limit are caught the same way and are not retried.
 
 ## Notes
 - The tool summary string says `Render a Mermaid diagram to an image`, but the implementation and prompt both produce text, not images.

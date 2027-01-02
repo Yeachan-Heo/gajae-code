@@ -2,17 +2,23 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { AgentTool, AgentToolContext } from "@gajae-code/agent-core";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
 import {
 	executeReadUrl,
 	loadReadUrlCacheEntry,
 	READ_URL_CACHE_MAX_KEYS,
+	type ReadUrlToolDetails,
 	readUrlCacheTestHooks,
+	renderReadUrlResult,
 } from "@gajae-code/coding-agent/tools/fetch";
+import { wrapToolWithMetaNotice } from "@gajae-code/coding-agent/tools/output-meta";
+import { ReadTool } from "@gajae-code/coding-agent/tools/read";
 import * as scrapers from "@gajae-code/coding-agent/web/scrapers/types";
-import { Snowflake } from "@gajae-code/utils";
+import { Snowflake, withTimeout } from "@gajae-code/utils";
 import * as urlGuard from "../../src/web/insane/url-guard";
+import { loadTestTheme } from "../helpers/test-theme";
 
 describe("read-URL cache bound", () => {
 	let testDir: string;
@@ -298,5 +304,228 @@ describe("read-URL cache bound", () => {
 		expect(loadPageSpy).toHaveBeenCalledTimes(2);
 		expect(repeated.details?.meta?.truncation?.artifactId).toBe(refetchedArtifactId);
 		expect(allocations).toHaveLength(2);
+	});
+
+	function wrappedReadUrl(session: ToolSession, url: string) {
+		const tool = wrapToolWithMetaNotice({
+			name: "read",
+			description: "",
+			parameters: {},
+			execute: () => executeReadUrl(session, { path: url }),
+		} as unknown as AgentTool);
+		return tool.execute("call", {}, undefined, undefined, { settings: session.settings } as AgentToolContext);
+	}
+
+	function stubLongPage(_url: string): string {
+		const content = Array.from({ length: 400 }, (_, index) => `line-${index} ${"x".repeat(60)} MARKER`).join("\n");
+		vi.spyOn(scrapers, "loadPage").mockImplementation(async requestedUrl => ({
+			ok: true,
+			status: 200,
+			contentType: "text/plain",
+			finalUrl: requestedUrl,
+			content,
+		}));
+		return content;
+	}
+
+	it("bounds a read-URL artifact save that never settles and caps the excerpt", async () => {
+		const session = createSession({ id: "stalled-url" });
+		const artifactPath = path.join(testDir, "stalled-artifact.log");
+		const stalled = Promise.withResolvers<{ id?: string; path?: string }>();
+		const allocateOutputArtifact = vi.fn(() => stalled.promise);
+		session.allocateOutputArtifact = allocateOutputArtifact;
+		const url = "https://example.com/stalled-page";
+		stubLongPage(url);
+		const run = wrappedReadUrl(session, url);
+		try {
+			const begin = Date.now();
+			const result = await withTimeout(run, 3_000, "read-URL artifact save blocked");
+			expect(Date.now() - begin).toBeGreaterThanOrEqual(900);
+			expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+			expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(12 * 1024);
+			expect(text).toContain(
+				"Artifact storage failed: save timed out after 1000ms; no artifact reference is available",
+			);
+			expect(text).toContain("Showing");
+			expect(text).not.toContain("artifact://");
+			const truncation = result.details?.meta?.truncation;
+			expect(truncation?.artifactId).toBeUndefined();
+			expect(truncation?.artifactFailureDiagnostic).toBe(
+				"save timed out after 1000ms; no artifact reference is available",
+			);
+		} finally {
+			stalled.resolve({ id: "late", path: artifactPath });
+			await run.catch(() => undefined);
+			await Bun.sleep(1);
+		}
+	});
+
+	it("reports a failed read-URL artifact save without private details", async () => {
+		const session = createSession({ id: "failed-url" });
+		const allocateOutputArtifact = vi.fn(async () => {
+			throw new Error("/private/session artifact://bogus");
+		});
+		session.allocateOutputArtifact = allocateOutputArtifact;
+		const url = "https://example.com/failed-page";
+		const content = stubLongPage(url);
+		const result = await wrappedReadUrl(session, url);
+		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+		expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+		expect(text).toContain("Artifact storage failed: no artifact reference is available");
+		expect(text).not.toContain("artifact://");
+		expect(text).not.toContain("/private/session");
+		expect(JSON.stringify(result)).not.toContain("/private/session");
+		expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
+		expect(result.details?.meta?.truncation?.artifactFailureDiagnostic).toBe("no artifact reference is available");
+		expect(content.length).toBeGreaterThan(12 * 1024);
+	});
+
+	it("does not link a read-URL save that finishes late after the session was switched", async () => {
+		const session = createSession({ id: "late-url" });
+		let sessionFile = path.join(testDir, "late-owner.jsonl");
+		let identityGeneration = 1;
+		session.getSessionFile = () => sessionFile;
+		session.getSessionId = () => "late-owner";
+		session.getSessionIdentityGeneration = () => identityGeneration;
+		const artifactPath = path.join(testDir, "late-page.read.log");
+		const stalled = Promise.withResolvers<{ id?: string; path?: string }>();
+		const allocateOutputArtifact = vi.fn(() => stalled.promise);
+		session.allocateOutputArtifact = allocateOutputArtifact;
+		const url = "https://example.com/late-page";
+		stubLongPage(url);
+		const run = executeReadUrl(session, { path: url });
+		try {
+			const result = await withTimeout(run, 3_000, "read-URL late artifact save blocked");
+			const snapshot = JSON.stringify(result);
+			expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+			expect(result.details?.meta?.truncation?.artifactFailureDiagnostic).toBe(
+				"save timed out after 1000ms; no artifact reference is available",
+			);
+
+			sessionFile = path.join(testDir, "late-owner-next.jsonl");
+			identityGeneration += 1;
+			stalled.resolve({ id: "late", path: artifactPath });
+			await Bun.sleep(1);
+			expect(JSON.stringify(result)).toBe(snapshot);
+			expect(JSON.stringify(result)).not.toContain("artifact://");
+			await expect(fs.lstat(artifactPath)).rejects.toMatchObject({ code: "ENOENT" });
+		} finally {
+			stalled.resolve({ id: "late", path: artifactPath });
+			await run.catch(() => undefined);
+			await Bun.sleep(1);
+		}
+	});
+
+	it("still saves and links a normal read-URL artifact", async () => {
+		const session = createSession({ id: "normal-url" });
+		const artifactPath = path.join(testDir, "normal-page.read.log");
+		const allocateOutputArtifact = vi.fn(async () => ({ id: "normal-id", path: artifactPath }));
+		session.allocateOutputArtifact = allocateOutputArtifact;
+		const url = "https://example.com/normal-page";
+		const content = stubLongPage(url);
+		try {
+			const result = await executeReadUrl(session, { path: url });
+			expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+			expect(result.details?.meta?.truncation?.artifactId).toBe("normal-id");
+			expect(result.details?.meta?.truncation?.artifactFailureDiagnostic).toBeUndefined();
+			expect(await Bun.file(artifactPath).text()).toContain("MARKER");
+			expect(content.length).toBeGreaterThan(12 * 1024);
+		} finally {
+			await fs.rm(artifactPath, { force: true });
+		}
+	});
+
+	it("reports a failed read-URL page artifact save without private details", async () => {
+		const session = createSession({ id: "page-fail" });
+		const allocateOutputArtifact = vi.fn(async () => {
+			throw new Error("/private/session artifact://bogus");
+		});
+		session.allocateOutputArtifact = allocateOutputArtifact;
+		stubLongPage("https://example.com/page-fail");
+		const tool = wrapToolWithMetaNotice(new ReadTool(session));
+		const result = await tool.execute("call", { path: "https://example.com/page-fail:1-20" }, undefined, undefined, {
+			settings: session.settings,
+		} as AgentToolContext);
+		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+		expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+		expect(text).toContain("Artifact storage failed: no artifact reference is available");
+		expect(text).not.toContain("/private/session");
+		expect(text).not.toContain("artifact://");
+		expect(result.details?.meta?.truncation?.artifactFailureDiagnostic).toBe("no artifact reference is available");
+		expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
+	});
+
+	it("bounds a read-URL save for a port-bearing URL with a line selector", async () => {
+		const session = createSession({ id: "port-selector-stalled" });
+		const artifactPath = path.join(testDir, "port-selector.log");
+		const stalled = Promise.withResolvers<{ id?: string; path?: string }>();
+		const allocateOutputArtifact = vi.fn(() => stalled.promise);
+		session.allocateOutputArtifact = allocateOutputArtifact;
+		const pageUrl = "https://example.com:8080/page";
+		stubLongPage(pageUrl);
+		const tool = wrapToolWithMetaNotice(new ReadTool(session));
+		try {
+			const begin = Date.now();
+			const result = await withTimeout(
+				tool.execute("call", { path: `${pageUrl}:1-20` }, undefined, undefined, {
+					settings: session.settings,
+				} as AgentToolContext),
+				3_000,
+				"read-URL port selector artifact save blocked",
+			);
+			expect(Date.now() - begin).toBeGreaterThanOrEqual(900);
+			expect(scrapers.loadPage).toHaveBeenCalledWith(pageUrl, expect.anything());
+			expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+			expect(text).toContain(
+				"Artifact storage failed: save timed out after 1000ms; no artifact reference is available",
+			);
+			expect(text).not.toContain("artifact://");
+			expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
+			expect(result.details?.meta?.truncation?.artifactFailureDiagnostic).toBe(
+				"save timed out after 1000ms; no artifact reference is available",
+			);
+		} finally {
+			stalled.resolve({ id: "late", path: artifactPath });
+			await Bun.sleep(1);
+		}
+	});
+
+	it("does not report a complete port-bearing URL selector as truncated when its save fails", async () => {
+		const session = createSession({ id: "port-selector-short-fail" });
+		const allocateOutputArtifact = vi.fn(async () => {
+			throw new Error("/private/session artifact://bogus");
+		});
+		session.allocateOutputArtifact = allocateOutputArtifact;
+		const pageUrl = "https://example.com:8080/page";
+		const loadPageSpy = vi.spyOn(scrapers, "loadPage").mockImplementation(async requestedUrl => ({
+			ok: true,
+			status: 200,
+			contentType: "text/plain",
+			finalUrl: requestedUrl,
+			content: ["line-0", "line-1", "line-2"].join("\n"),
+		}));
+		const tool = wrapToolWithMetaNotice(new ReadTool(session));
+		const result = await tool.execute("call", { path: `${pageUrl}:1` }, undefined, undefined, {
+			settings: session.settings,
+		} as AgentToolContext);
+		expect(loadPageSpy).toHaveBeenCalledWith(pageUrl, expect.anything());
+		expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+		expect(text).toContain("Artifact storage failed: no artifact reference is available");
+		expect(text).not.toContain("artifact://");
+		const urlDetails = result.details as ReadUrlToolDetails | undefined;
+		expect(urlDetails?.truncated).toBe(false);
+		expect(urlDetails?.meta?.truncation?.artifactFailureDiagnostic).toBe("no artifact reference is available");
+		const rendered = renderReadUrlResult(
+			result as Parameters<typeof renderReadUrlResult>[0],
+			{ expanded: false, isPartial: false },
+			await loadTestTheme(),
+		)
+			.render(120)
+			.map(line => Bun.stripANSI(line))
+			.join("\n");
+		expect(rendered).not.toContain("Output truncated");
 	});
 });
