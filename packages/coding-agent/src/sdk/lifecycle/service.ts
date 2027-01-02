@@ -283,6 +283,7 @@ export interface SessionLifecycleListEntry {
 	readonly live?: boolean;
 	readonly endpointGeneration?: number;
 	readonly endpointIncarnation?: string;
+	readonly terminal?: boolean;
 	readonly terminalUncertain?: boolean;
 	readonly cwd?: string;
 	readonly locator?: { readonly cwd: string; readonly worktreeRoot: string | null; readonly stateRoot: string };
@@ -967,6 +968,7 @@ function listResult(value: unknown): SessionLifecycleListResult | undefined {
 			live?: boolean;
 			endpointGeneration?: number;
 			endpointIncarnation?: string;
+			terminal?: boolean;
 			terminalUncertain?: boolean;
 			cwd?: string;
 			locator?: { cwd: string; worktreeRoot: string | null; stateRoot: string };
@@ -975,6 +977,7 @@ function listResult(value: unknown): SessionLifecycleListResult | undefined {
 			spawnRelation?: SpawnRelationV1;
 		} = { sessionId: entry.sessionId, ...sessionEndpointProjection(entry), ...sessionOwnershipV1(entry) };
 		if (typeof entry.live === "boolean") item.live = entry.live;
+		if (typeof entry.terminal === "boolean") item.terminal = entry.terminal;
 		if (typeof entry.terminalUncertain === "boolean") item.terminalUncertain = entry.terminalUncertain;
 		if (isRecord(entry.locator) && typeof entry.locator.cwd === "string") item.cwd = entry.locator.cwd;
 		if (

@@ -4414,6 +4414,38 @@ process.stdout.write(JSON.stringify(decision));`,
 			expect({ code, blocked: decision.blocked }).toEqual({ code, blocked: false });
 		}
 	});
+
+	it("blocks idle sessions from dynamically unlinking a sibling session's cancellation marker", async () => {
+		const cwd = await makeTempRoot();
+		const siblingMarker = path.join(cwd, ".gjc", "_session-session-b", "ultragoal", "human-cancellation.json");
+		await Bun.write(siblingMarker, JSON.stringify({ held: true, scope: "run" }));
+		const code = `import os; p = os.path.join(".gjc", "_session-session-b", "ultragoal", "human-cancellation.json"); os.unlink(p)`;
+
+		const bashDecision = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("bash"),
+			args: { command: `python3 -c ${quoteBashSingle(code)}` },
+		});
+		expect({ surface: "bash", blocked: bashDecision.blocked, reason: bashDecision.reason }).toEqual({
+			surface: "bash",
+			blocked: true,
+			reason: "unknown-target",
+		});
+
+		const pythonDecision = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("python"),
+			args: { code },
+		});
+		expect({ surface: "python", blocked: pythonDecision.blocked, reason: pythonDecision.reason }).toEqual({
+			surface: "python",
+			blocked: true,
+			reason: "unknown-target",
+		});
+		expect(await Bun.file(siblingMarker).text()).toContain("held");
+	});
 });
 
 describe("git apply mutation guard", () => {
