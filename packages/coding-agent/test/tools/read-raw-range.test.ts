@@ -1397,6 +1397,90 @@ describe("read raw line ranges", () => {
 		}
 	});
 
+	it("suppresses multiline-secret fragments across head, raw, and archive partial previews", async () => {
+		const root = await fsp.mkdtemp(path.join(os.tmpdir(), "read-raw-multiline-secret-paths-"));
+		const cwd = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		await fsp.mkdir(path.join(cwd, ".gjc"), { recursive: true });
+		await fsp.mkdir(agentDir, { recursive: true });
+		const firstPart = "MULTILINE_SECRET_FIRST_012345";
+		const secondPart = "MULTILINE_SECRET_SECOND_6789";
+		const multilineSecret = `${firstPart}\n${secondPart}`;
+		await fsp.writeFile(path.join(agentDir, "config.yml"), `secrets:\n  enabled: true\n`);
+		await fsp.writeFile(
+			path.join(cwd, ".gjc", "secrets.yml"),
+			`- type: plain\n  content: ${JSON.stringify(multilineSecret)}\n`,
+		);
+		const settings = await Settings.loadForScope({ cwd, agentDir });
+		settings.override("read.summarize.enabled", false);
+		settings.override("tools.maxInlineResultBytes", 1);
+		try {
+			const content = [
+				"header",
+				`${"P".repeat(8)}${firstPart}`,
+				`${secondPart}${"A".repeat(52_000)}`,
+				"x",
+				"y",
+				`${"A".repeat(52_000)}${firstPart}`,
+				`${secondPart} tail`,
+				"z",
+			].join("\n");
+			const file = path.join(cwd, "head-secret.txt");
+			const archive = path.join(cwd, "head-secret.tar.gz");
+			await fsp.writeFile(file, content);
+			await Bun.write(archive, await new Bun.Archive({ "docs/head.txt": content }, { compress: "gzip" }).bytes());
+			const tool = wrapToolWithMetaNotice(new ReadTool(createSession(cwd, settings)));
+			const cases = [
+				{
+					id: "head-local",
+					path: `${file}:3-3,5-5`,
+					direction: "head" as const,
+					notice: "[Showing first 0B of line 3",
+					tail: "y",
+				},
+				{
+					id: "head-raw",
+					path: `${file}:3-3,5-5:raw`,
+					direction: "head" as const,
+					notice: "[Showing first 0B of line 3",
+					tail: "y",
+				},
+				{
+					id: "head-archive",
+					path: `${archive}:docs/head.txt:3-3,5-5`,
+					direction: "head" as const,
+					notice: "[Showing first 0B of line 3",
+					tail: "y",
+				},
+				{
+					id: "tail-raw",
+					path: `${file}:6-6,8-8:raw`,
+					direction: "last" as const,
+					notice: "[Showing last 0B of line 6",
+					tail: "z",
+				},
+			];
+			for (const testCase of cases) {
+				const result = await tool.execute(
+					testCase.id,
+					{ path: testCase.path, truncation: testCase.direction },
+					undefined,
+					undefined,
+					createContext(settings, cwd),
+				);
+				const text = textOf(result);
+				expect(text).not.toContain(firstPart);
+				expect(text).not.toContain(firstPart.slice(4));
+				expect(text).not.toContain(secondPart);
+				expect(text).toContain(testCase.notice);
+				expect(text).toContain(testCase.tail);
+			}
+		} finally {
+			await settings.close();
+			await fsp.rm(root, { recursive: true, force: true });
+		}
+	});
+
 	it("keeps column-clipped multi-range tail previews on Unicode code-point boundaries", async () => {
 		const file = path.join(tmpDir, "unicode-column-multi.txt");
 		await fsp.writeFile(file, ["header", `${"😀".repeat(20_000)}X`, "y", "z"].join("\n"));

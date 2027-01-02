@@ -632,8 +632,8 @@ export function truncateLine(
 	return { text: `${line.slice(0, maxChars)}…`, wasTruncated: true };
 }
 
-/** Surrounding source coordinates for a single-line tail preview. */
-export interface TailSecretSourceContext {
+/** Surrounding source coordinates for a single-line preview. */
+export interface SecretSourceContext {
 	/** Full source text containing the preview. */
 	sourceText: string;
 	/** Character offset of the preview's first character within `sourceText`. */
@@ -665,7 +665,7 @@ function truncateSingleLineTailWithSecretContext(
 	line: string,
 	maxChars: number,
 	activeSecrets: readonly string[] | undefined,
-	sourceContext: TailSecretSourceContext,
+	sourceContext: SecretSourceContext,
 ): { text: string; wasTruncated: boolean } {
 	let start = line.length > maxChars ? line.length - maxChars : 0;
 	const columnTruncated = start > 0;
@@ -727,7 +727,7 @@ export function truncateTextTailWithSecretAwareness(
 	text: string,
 	maxChars: number = DEFAULT_MAX_COLUMN,
 	secrets?: readonly string[],
-	sourceContext?: TailSecretSourceContext,
+	sourceContext?: SecretSourceContext,
 ): { text: string; wasTruncated: boolean } {
 	const activeSecrets = secrets ?? activePlainSecrets();
 	if (sourceContext && !text.includes(NL)) {
@@ -766,13 +766,67 @@ export function truncateTextTailWithSecretAwareness(
 	return { text: truncated.join(NL), wasTruncated };
 }
 
+function truncateSingleLineHeadWithSecretContext(
+	line: string,
+	maxChars: number,
+	activeSecrets: readonly string[] | undefined,
+	sourceContext: SecretSourceContext,
+): { text: string; wasTruncated: boolean } {
+	let end = Math.min(line.length, maxChars);
+	const columnTruncated = line.length > maxChars;
+	const usableSecrets = activeSecrets?.filter(secret => secret.length > 0) ?? [];
+	let secretTrimmed = false;
+	if (usableSecrets.length > 0 && end > 0) {
+		const maxSecretChars = usableSecrets.reduce((max, secret) => Math.max(max, secret.length), 0);
+		const absStart = sourceContext.contentStart;
+		let changed = true;
+		while (changed && end > 0) {
+			changed = false;
+			const absEnd = absStart + end;
+			const windowStart = Math.max(0, absStart - maxSecretChars + 1);
+			const windowEnd = Math.min(sourceContext.sourceText.length, absEnd + maxSecretChars);
+			const region = sourceContext.sourceText.slice(windowStart, windowEnd);
+			for (const secret of usableSecrets) {
+				let found = region.indexOf(secret);
+				while (found !== -1) {
+					const occurrenceStart = windowStart + found;
+					const occurrenceEnd = occurrenceStart + secret.length;
+					if (occurrenceEnd > absStart && occurrenceStart < absEnd) {
+						const completeInPreview = occurrenceStart >= absStart && occurrenceEnd <= absEnd;
+						if (!completeInPreview) {
+							const nextEnd = Math.min(end, Math.max(0, occurrenceStart - absStart));
+							if (nextEnd < end) {
+								end = nextEnd;
+								secretTrimmed = true;
+								changed = true;
+								break;
+							}
+						}
+					}
+					found = region.indexOf(secret, found + 1);
+				}
+				if (changed) break;
+			}
+		}
+	}
+	if (end === 0) {
+		return { text: "", wasTruncated: columnTruncated || secretTrimmed };
+	}
+	if (!columnTruncated && !secretTrimmed) return { text: line, wasTruncated: false };
+	return { text: `${line.slice(0, end)}${ELLIPSIS}`, wasTruncated: true };
+}
+
 export function truncateTextWithSecretAwareness(
 	text: string,
 	maxChars: number = DEFAULT_MAX_COLUMN,
 	secrets?: readonly string[],
+	sourceContext?: SecretSourceContext,
 ): { text: string; wasTruncated: boolean } {
-	const lines = text.split(NL);
 	const activeSecrets = secrets ?? activePlainSecrets();
+	if (sourceContext && !text.includes(NL)) {
+		return truncateSingleLineHeadWithSecretContext(text, maxChars, activeSecrets, sourceContext);
+	}
+	const lines = text.split(NL);
 	if (!activeSecrets?.some(secret => secret.length > 0)) {
 		let wasTruncated = false;
 		const truncated = lines.map(line => {
