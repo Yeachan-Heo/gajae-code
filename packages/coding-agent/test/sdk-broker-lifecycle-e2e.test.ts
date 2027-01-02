@@ -7750,20 +7750,35 @@ test("broker records terminal uncertainty when SIGKILL re-verification fails aft
 			pid: child.pid,
 			endpointMtimeMs: (await fs.stat(endpoint)).mtimeMs,
 		});
+		let signalRootCalls = 0;
 		signalRootSpy = vi.spyOn(native.Process.prototype, "signalRoot").mockImplementation((signal: number) => {
+			signalRootCalls += 1;
 			if (signal === os.constants.signals.SIGTERM)
 				writeFileSync(marker, JSON.stringify({ pid: child.pid, effectMarker: "fixture", incarnation: "replaced" }));
 			return true;
 		});
+		const isTerminatingSignal = (signal: NodeJS.Signals | number | undefined): boolean =>
+			signal === "SIGTERM" ||
+			signal === "SIGKILL" ||
+			signal === os.constants.signals.SIGTERM ||
+			signal === os.constants.signals.SIGKILL;
 		process.kill = ((pid: number, signal?: NodeJS.Signals | number) => {
-			if (signal === "SIGTERM")
-				writeFileSync(marker, JSON.stringify({ pid: child.pid, effectMarker: "fixture", incarnation: "replaced" }));
+			if (isTerminatingSignal(signal)) {
+				if (process.platform !== "darwin") throw new Error("Test requires identity-bound signal delivery");
+				if (signal === "SIGTERM" || signal === os.constants.signals.SIGTERM)
+					writeFileSync(
+						marker,
+						JSON.stringify({ pid: child.pid, effectMarker: "fixture", incarnation: "replaced" }),
+					);
+				return undefined;
+			}
 			return signal === 0 || signal === undefined ? originalKill(pid, signal) : undefined;
 		}) as typeof process.kill;
 		expect(await broker.handleRequest("session.close", { sessionId }, "unkillable-close")).toMatchObject({
 			ok: false,
 			error: { code: "terminal_uncertain" },
 		});
+		if (process.platform !== "darwin") expect(signalRootCalls).toBe(1);
 		expect(await fs.readFile(endpoint, "utf8")).toContain("unreachable");
 		expect(await fs.readFile(marker, "utf8")).toContain('"fixture"');
 		expect(await broker.handleRequest("session.list", {})).toMatchObject({
