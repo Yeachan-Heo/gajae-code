@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from "bun:test";
 import { getBundledModel, type Model } from "@gajae-code/ai";
+import type { ModelProfileDefinition } from "@gajae-code/coding-agent/config/model-profiles";
 import type { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import {
@@ -186,6 +187,7 @@ async function browser(
 	rows = 26,
 	columns = 110,
 	extraProviders = 0,
+	profiles: ReadonlyMap<string, ModelProfileDefinition> = new Map(),
 ): Promise<BrowserFixture> {
 	const base = reasoning ? getBundledModel("openai", "o3") : getBundledModel("openai", "gpt-4o");
 	const models = ["alpha", "beta"].map(provider => ({
@@ -225,7 +227,8 @@ async function browser(
 		getAll: () => models,
 		getAvailable: () => models,
 		getError: () => undefined,
-		getModelProfiles: () => new Map(),
+		getModelProfiles: () => profiles,
+		getModelProfile: (name: string) => profiles.get(name),
 		getCanonicalModelSelections: () => [],
 		getDiscoverableProviders: () => [],
 		hasConfiguredProviderAuth: () => true,
@@ -751,14 +754,47 @@ test("printable input on the focused Browse rail starts global search across all
 	expect(railCursorLabels(space.raw())).toEqual(["Roles"]);
 	expect(space.render(110)).toContain("Models · Roles");
 
-	const presets = await browser(false);
-	presets.press(KEY.left, KEY.down);
+	const profile: ModelProfileDefinition = {
+		name: "alpha-profile",
+		displayName: "Alpha Profile",
+		requiredProviders: ["alpha"],
+		modelMapping: { default: "alpha/shared" },
+		source: "registry",
+	};
+	const presets = await browser(false, false, 0, 26, 110, 0, new Map([[profile.name, profile]]));
+	presets.press(KEY.left, KEY.down, KEY.right);
+	presets.press("\r");
+	presets.press(KEY.left);
 	expect(railCursorLabels(presets.raw())).toEqual(["Presets"]);
-	presets.press("o");
+	presets.press("d");
 	const presetsRender = presets.render(110);
 	expect(presetsRender).toContain("Models · All models");
-	expect(presetsRender).toContain("Orchid");
+	expect(presetsRender).toContain("> d");
+	expect(presets.selections).toEqual([]);
 	expect(railCursorLabels(presets.raw())).toEqual([]);
+
+	const canonical = await browser(false);
+	canonical.press(KEY.left);
+	for (let step = 0; step < 4; step++) canonical.press("\t");
+	expect(railCursorLabels(canonical.raw())).toEqual(["Canonical"]);
+	canonical.press("o");
+	const canonicalRender = canonical.render(110);
+	expect(canonicalRender).toContain("Models · All models");
+	expect(canonicalRender).toContain("> o");
+	expect(railCursorLabels(canonical.raw())).toEqual([]);
+
+	const provider = await browser(false);
+	provider.press(KEY.left);
+	for (let step = 0; step < 5; step++) provider.press("\t");
+	expect(railCursorLabels(provider.raw())).toEqual(["ALPHA"]);
+	provider.press("o");
+	const providerRender = provider.render(110);
+	expect(providerRender).toContain("Models · All models");
+	expect(providerRender).toContain("> o");
+	expect(railCursorLabels(provider.raw())).toEqual([]);
+	provider.press(KEY.backspace);
+	expect(provider.render(110)).toContain("Models · ALPHA");
+	expect(provider.selections).toEqual([]);
 });
 
 test("Tab and Shift+Tab follow visible Browse order, including presets and providers", async () => {

@@ -4932,7 +4932,23 @@ export class ModelSelectorComponent extends Container {
 		if (printableText !== undefined && !isSpace) {
 			// Typing always searches all models, even while the wide Browse rail has focus.
 			this.#browseFocused = false;
-			return false;
+			if (this.#viewMode === "presets") {
+				this.#switchToModelMode(printableText);
+				return true;
+			}
+			if (this.#viewMode !== "models") return true;
+			if (this.#isScopedGlobalSearchTab()) {
+				const originTabId = this.#getActiveTabId();
+				this.#searchInput.handleInput(keyData);
+				const value = this.#searchInput.getValue();
+				this.#beginScopedGlobalSearch(originTabId);
+				this.#filterModels(value);
+				return true;
+			}
+			this.#openAllModels();
+			this.#searchInput.handleInput(keyData);
+			this.#filterModels(this.#searchInput.getValue());
+			return true;
 		}
 		return true;
 	}
