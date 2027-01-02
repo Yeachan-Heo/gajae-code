@@ -35,6 +35,7 @@ import {
 	inlineGoalCancellationEvidenceExists,
 	inlineGoalCancellationPath,
 	isUltragoalRunHeld,
+	markHumanCancellationMarkerPublished,
 	markStoppedHistoryMarkerPublished,
 	readPublicationGeneration,
 	readStoppedHistoryMarker,
@@ -6413,6 +6414,153 @@ describe("human-authoritative Ultragoal stop", () => {
 					} catch {}
 				}
 				expect(unverifiedHasIndex).toBe(false);
+			});
+		} finally {
+			if (previousConfigDir === undefined) delete process.env.GJC_CONFIG_DIR;
+			else process.env.GJC_CONFIG_DIR = previousConfigDir;
+			if (previousAgentDir === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+			else process.env.GJC_CODING_AGENT_DIR = previousAgentDir;
+			if (previousPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previousPiAgentDir;
+			resetAgentDirFromEnvironment();
+			agentDir.removeSync();
+			cwd.removeSync();
+		}
+	});
+
+	test("indexed and legacy current stop receipts survive lost workspace markers and an unusable recovery key", async () => {
+		const previousConfigDir = process.env.GJC_CONFIG_DIR;
+		const previousAgentDir = process.env.GJC_CODING_AGENT_DIR;
+		const previousPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const agentDir = TempDir.createSync("@gjc-indexed-recovery-agent-");
+		const cwd = TempDir.createSync("@gjc-indexed-recovery-cwd-");
+		try {
+			await withTempHome(async () => {
+				delete process.env.GJC_CONFIG_DIR;
+				delete process.env.PI_CODING_AGENT_DIR;
+				process.env.GJC_CODING_AGENT_DIR = agentDir.path();
+				resetAgentDirFromEnvironment();
+				const root = cwd.path();
+				const recoveryDirs = [
+					path.join(getAgentDir(), "ultragoal-stop-recovery"),
+					path.join(getTrustedHomeDir(), ".gjc-ultragoal-stop-recovery"),
+				];
+				const existingRecoveryDirs = async (): Promise<string[]> => {
+					const found: string[] = [];
+					for (const directory of recoveryDirs) {
+						try {
+							await fs.readdir(directory);
+							found.push(directory);
+						} catch {}
+					}
+					return found;
+				};
+				const publishHuman = async (sessionId: string, stopGeneration: string) => {
+					const marker = await createHumanCancellationMarker(root, sessionId, undefined, stopGeneration);
+					await fs.mkdir(path.dirname(humanCancellationPath(root, sessionId)), { recursive: true });
+					await Bun.write(humanCancellationPath(root, sessionId), `${JSON.stringify(marker)}\n`);
+					await markHumanCancellationMarkerPublished(root, sessionId, marker);
+					return marker;
+				};
+				const publishStopped = async (sessionId: string, stopGeneration: string) => {
+					const marker = await createStoppedHistoryMarker(root, sessionId, "stopped", [stopGeneration]);
+					await Bun.write(stoppedHistoryFencePath(root, sessionId), `${JSON.stringify(marker)}\n`);
+					await markStoppedHistoryMarkerPublished(root, sessionId, marker);
+					return marker;
+				};
+				const removeKeys = async (): Promise<void> => {
+					for (const directory of recoveryDirs) {
+						await fs.rm(path.join(directory, "recovery.secret"), { force: true });
+					}
+				};
+				const writeMalformedKeys = async (): Promise<void> => {
+					for (const directory of await existingRecoveryDirs()) {
+						await Bun.write(path.join(directory, "recovery.secret"), "not-a-valid-recovery-key\n");
+					}
+				};
+
+				const indexedSession = "indexed-key-session";
+				const indexedStop = "indexed-stop-generation";
+				await publishHuman(indexedSession, indexedStop);
+				await publishStopped(indexedSession, indexedStop);
+				const savedKeys = new Map<string, string>();
+				for (const directory of await existingRecoveryDirs()) {
+					const key = await Bun.file(path.join(directory, "recovery.secret"))
+						.text()
+						.catch(() => "");
+					if (key.trim()) savedKeys.set(directory, key.trim());
+				}
+				// Both workspace stop markers are lost together with the recovery key.
+				await fs.rm(humanCancellationPath(root, indexedSession), { force: true });
+				await fs.rm(stoppedHistoryFencePath(root, indexedSession), { force: true });
+				await removeKeys();
+				expect(await isUltragoalRunHeld(root, indexedSession)).toBe(true);
+				expect(await readStoppedHistoryState(root, indexedSession)).toBe("stopped");
+				await writeMalformedKeys();
+				expect(await isUltragoalRunHeld(root, indexedSession)).toBe(true);
+				expect(await readStoppedHistoryState(root, indexedSession)).toBe("stopped");
+				// A wrong HMAC under a valid recovery key is still rejected.
+				for (const directory of recoveryDirs) {
+					const key = savedKeys.get(directory) ?? "ab".repeat(32);
+					await Bun.write(path.join(directory, "recovery.secret"), `${key}\n`);
+				}
+				for (const directory of await existingRecoveryDirs()) {
+					for (const entry of await fs.readdir(directory)) {
+						if (!entry.endsWith(".json")) continue;
+						const file = path.join(directory, entry);
+						const raw = JSON.parse(await Bun.file(file).text()) as Record<string, unknown>;
+						await Bun.write(file, `${JSON.stringify({ ...raw, hmac: "0".repeat(64) })}\n`);
+					}
+				}
+				expect(await isUltragoalRunHeld(root, indexedSession)).toBe(false);
+				expect(await readStoppedHistoryState(root, indexedSession)).toBe("absent");
+
+				// Without the index, the legacy reader must also find a current-format receipt.
+				for (const directory of recoveryDirs) {
+					const key = savedKeys.get(directory) ?? "ab".repeat(32);
+					await Bun.write(path.join(directory, "recovery.secret"), `${key}\n`);
+				}
+				const legacySession = "legacy-current-session";
+				const legacyStop = "legacy-current-stop";
+				await publishHuman(legacySession, legacyStop);
+				await publishStopped(legacySession, legacyStop);
+				await fs.mkdir(sessionUltragoalDir(root, legacySession), { recursive: true });
+				await Bun.write(
+					path.join(sessionUltragoalDir(root, legacySession), "ledger.jsonl"),
+					`${JSON.stringify({ event: "human_cancelled", stopGeneration: legacyStop })}\n`,
+				);
+				await fs.rm(humanCancellationPath(root, legacySession), { force: true });
+				await fs.rm(stoppedHistoryFencePath(root, legacySession), { force: true });
+				for (const directory of await existingRecoveryDirs()) {
+					for (const entry of await fs.readdir(directory)) {
+						if (entry.startsWith("index-") && entry.endsWith(".txt")) {
+							await fs.rm(path.join(directory, entry), { force: true });
+						}
+					}
+				}
+				await removeKeys();
+				expect(await isUltragoalRunHeld(root, legacySession)).toBe(true);
+				expect(await readStoppedHistoryState(root, legacySession)).toBe("stopped");
+				await writeMalformedKeys();
+				expect(await isUltragoalRunHeld(root, legacySession)).toBe(true);
+
+				// A genuine resume in the same missing-key/lost-marker state is not undone.
+				for (const directory of recoveryDirs) {
+					const key = savedKeys.get(directory) ?? "ab".repeat(32);
+					await Bun.write(path.join(directory, "recovery.secret"), `${key}\n`);
+				}
+				const resumedSession = "resumed-current-session";
+				const resumedStop = "resumed-current-stop";
+				const stopped = await createStoppedHistoryMarker(root, resumedSession, "stopped", [resumedStop]);
+				await markStoppedHistoryMarkerPublished(root, resumedSession, stopped);
+				const resumed = await createStoppedHistoryMarker(root, resumedSession, "resumed", [resumedStop]);
+				await markStoppedHistoryMarkerPublished(root, resumedSession, resumed);
+				await removeKeys();
+				expect(await readStoppedHistoryState(root, resumedSession)).toBe("resumed");
+				expect(await resumedHistorySupersededByStop(root, resumedSession)).toBe(false);
+				await writeMalformedKeys();
+				expect(await readStoppedHistoryState(root, resumedSession)).toBe("resumed");
+				expect(await resumedHistorySupersededByStop(root, resumedSession)).toBe(false);
 			});
 		} finally {
 			if (previousConfigDir === undefined) delete process.env.GJC_CONFIG_DIR;

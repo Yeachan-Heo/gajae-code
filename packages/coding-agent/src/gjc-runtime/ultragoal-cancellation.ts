@@ -137,6 +137,14 @@ async function readRegularUtf8File(file: string): Promise<string | undefined> {
 	}
 }
 
+function isCurrentUserOwnedRegularFile(stat: fsSync.Stats | undefined): stat is fsSync.Stats {
+	return (
+		stat?.isFile() === true &&
+		!stat.isSymbolicLink() &&
+		(process.platform === "win32" || typeof process.getuid !== "function" || stat.uid === process.getuid())
+	);
+}
+
 async function readStopRecoveryKey(file: string, retries = 0): Promise<string | undefined> {
 	for (let attempt = 0; attempt <= retries; attempt++) {
 		const raw = (await readRegularUtf8File(file))?.trim();
@@ -731,7 +739,7 @@ async function readIndexedHostRecoveredReceiptPayloads(
 			const entry = `${expectedEntryDigest}.json`;
 			const file = path.join(directory, entry);
 			const published = await fs.lstat(file).catch(() => undefined);
-			if (!published?.isFile()) continue;
+			if (!isCurrentUserOwnedRegularFile(published)) continue;
 			const rawText = await readRegularUtf8File(file);
 			if (rawText === undefined) continue;
 			let parsed: unknown;
@@ -758,9 +766,13 @@ async function readIndexedHostRecoveredReceiptPayloads(
 			}
 			const expectedDigest = stopRecoveryDigest(domain, payload, hostAuth, keyId);
 			if (digest !== expectedDigest || entry !== `${expectedDigest}.json`) continue;
-			if (!usableKey) continue;
-			const expectedHmac = stopRecoveryHmac(usableKey, domain, payload, hostAuth, keyId);
-			if (hmac !== expectedHmac) continue;
+			// Mirror hasStopRecoveryReceipt: without a usable recovery key the matching
+			// digest, filename, domain, owner, type, cwd identity, and session are
+			// authoritative; a wrong HMAC under a usable key is still rejected.
+			if (usableKey) {
+				const expectedHmac = stopRecoveryHmac(usableKey, domain, payload, hostAuth, keyId);
+				if (hmac !== expectedHmac) continue;
+			}
 			let parts: unknown;
 			try {
 				parts = JSON.parse(payload);
@@ -769,7 +781,7 @@ async function readIndexedHostRecoveredReceiptPayloads(
 			}
 			if (!Array.isArray(parts) || parts.length < 3 || parts[1] !== identity || parts[2] !== sessionId) continue;
 			const stat = await fs.lstat(file).catch(() => undefined);
-			if (!stat?.isFile()) continue;
+			if (!isCurrentUserOwnedRegularFile(stat)) continue;
 			results.push({ parts, mtimeMs: stat.mtimeMs });
 		}
 	}
@@ -777,6 +789,7 @@ async function readIndexedHostRecoveredReceiptPayloads(
 }
 
 const MAX_LEGACY_RECOVERY_RECEIPT_BYTES = 384;
+const MAX_STOP_RECOVERY_RECEIPT_BYTES = 64 * 1024;
 const MAX_LEGACY_CANDIDATE_VALUES = 64;
 const MAX_LEGACY_CANDIDATE_PAYLOADS = 256;
 const MAX_LEGACY_CANDIDATE_FILE_BYTES = 256 * 1024;
@@ -920,14 +933,12 @@ async function readLegacyStopRecoveryReceipt(
 	digest: string,
 	domain: string,
 	usableKey: string | undefined,
+	expected: { payload: string; hostAuth: string; keyId: unknown },
 ): Promise<LegacyStopRecoveryReceipt | undefined> {
 	const file = path.join(directory, `${digest}.json`);
 	const stat = await fs.lstat(file).catch(() => undefined);
-	if (!stat?.isFile() || stat.isSymbolicLink()) return undefined;
-	if (process.platform !== "win32" && typeof process.getuid === "function" && stat.uid !== process.getuid()) {
-		return undefined;
-	}
-	if (stat.size > MAX_LEGACY_RECOVERY_RECEIPT_BYTES) return undefined;
+	if (!isCurrentUserOwnedRegularFile(stat)) return undefined;
+	if (stat.size > MAX_STOP_RECOVERY_RECEIPT_BYTES) return undefined;
 	const raw = await readRegularUtf8File(file);
 	if (!raw) return undefined;
 	let parsed: unknown;
@@ -939,8 +950,18 @@ async function readLegacyStopRecoveryReceipt(
 	if (!isRecord(parsed) || parsed.version !== 1 || parsed.digest !== digest || parsed.domain !== domain)
 		return undefined;
 	if (typeof parsed.hmac !== "string" || !HOST_AUTH_PATTERN.test(parsed.hmac)) return undefined;
-	// The base receipt format is exactly version, digest, domain, and HMAC.
-	if ("payload" in parsed || "hostAuth" in parsed || "hostAuthKeyId" in parsed) return undefined;
+	const hasCurrentFields = "payload" in parsed || "hostAuth" in parsed || "hostAuthKeyId" in parsed;
+	if (hasCurrentFields) {
+		// Current-format receipts carry their payload and host envelope; match them
+		// against the candidate envelope so a payload-bearing receipt remains
+		// discoverable when its index or key is unavailable.
+		if (!("payload" in parsed) || !("hostAuth" in parsed) || !("hostAuthKeyId" in parsed)) return undefined;
+		if (parsed.payload !== expected.payload || parsed.hostAuth !== expected.hostAuth) return undefined;
+		const parsedKeyId = parsed.hostAuthKeyId === null ? undefined : parsed.hostAuthKeyId;
+		if (parsedKeyId !== expected.keyId) return undefined;
+	} else if (stat.size > MAX_LEGACY_RECOVERY_RECEIPT_BYTES) {
+		return undefined;
+	}
 	return { digest, hmac: parsed.hmac, ...(usableKey ? { usableKey } : {}), mtimeMs: stat.mtimeMs };
 }
 
@@ -1036,7 +1057,11 @@ async function readLegacyStopRecoveredReceiptPayloads(
 		const digest = stopRecoveryDigest(domain, payload, envelope.hostAuth, envelope.hostAuthKeyId);
 		let matched: LegacyStopRecoveryReceipt | undefined;
 		for (const { directory, usableKey } of directories) {
-			const receipt = await readLegacyStopRecoveryReceipt(directory, digest, domain, usableKey);
+			const receipt = await readLegacyStopRecoveryReceipt(directory, digest, domain, usableKey, {
+				payload,
+				hostAuth: envelope.hostAuth,
+				keyId: envelope.hostAuthKeyId,
+			});
 			if (!receipt) continue;
 			if (receipt.usableKey) {
 				const expected = stopRecoveryHmac(
