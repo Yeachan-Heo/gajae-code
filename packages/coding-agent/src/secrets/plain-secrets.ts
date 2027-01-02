@@ -96,7 +96,28 @@ function findRedactedMarkerRanges(text: string): TextRange[] {
 	return ranges;
 }
 
-function overlapsProtectedRange(start: number, end: number, ranges: readonly TextRange[]): boolean {
+function isWhollyContainedInProtectedRange(start: number, end: number, ranges: readonly TextRange[]): boolean {
+	if (ranges.length === 0) return false;
+	let low = 0;
+	let high = ranges.length;
+	while (low < high) {
+		const mid = (low + high) >>> 1;
+		if (ranges[mid]!.start <= start) low = mid + 1;
+		else high = mid;
+	}
+	const range = ranges[low - 1];
+	return range !== undefined && start >= range.start && end <= range.end;
+}
+
+/** Bound for incremental fragment-range merging; past this, fail closed. */
+const MAX_FRAGMENT_MATCH_WORK = 100_000;
+
+function addMergedRange(ranges: TextRange[], start: number, end: number): void {
+	const last = ranges[ranges.length - 1];
+	if (!last || start >= last.end) {
+		ranges.push({ start, end });
+		return;
+	}
 	let low = 0;
 	let high = ranges.length;
 	while (low < high) {
@@ -104,7 +125,25 @@ function overlapsProtectedRange(start: number, end: number, ranges: readonly Tex
 		if (ranges[mid]!.end <= start) low = mid + 1;
 		else high = mid;
 	}
-	return low < ranges.length && ranges[low]!.start < end;
+	const index = low;
+	const current = ranges[index];
+	if (!current) {
+		ranges.push({ start, end });
+		return;
+	}
+	if (end <= current.start) {
+		ranges.splice(index, 0, { start, end });
+		return;
+	}
+	const mergedStart = Math.min(start, current.start);
+	let mergedEnd = Math.max(end, current.end);
+	let next = index + 1;
+	while (next < ranges.length && ranges[next]!.start < mergedEnd) {
+		mergedEnd = Math.max(mergedEnd, ranges[next]!.end);
+		next++;
+	}
+	ranges[index] = { start: mergedStart, end: mergedEnd };
+	if (next > index + 1) ranges.splice(index + 1, next - (index + 1));
 }
 
 /**
@@ -113,8 +152,9 @@ function overlapsProtectedRange(start: number, end: number, ranges: readonly Tex
  * lines were cut away, so mask those fragments fail-closed. Every occurrence
  * is located in the original text and overlapping ranges are merged so a
  * later-starting fragment cannot survive because an earlier match consumed
- * its start. Existing replacement markers are left intact so repeated masking
- * passes stay idempotent and cannot expand output again.
+ * its start. Only matches wholly contained in an existing replacement marker
+ * are exempt, so literal `[REDACTED]` source text cannot suppress masking of a
+ * fragment that overlaps it while repeated masking passes stay idempotent.
  */
 export function maskMultilineSecretFragments(text: string, contents: readonly string[]): string {
 	if (text.length === 0 || !contents.some(content => MULTILINE_BREAK_RE.test(content))) return text;
@@ -123,28 +163,21 @@ export function maskMultilineSecretFragments(text: string, contents: readonly st
 	const present = fragments.filter(fragment => text.includes(fragment));
 	if (present.length === 0) return text;
 	const protectedRanges = text.includes(REDACTED_MARKER) ? findRedactedMarkerRanges(text) : [];
-	const matches: TextRange[] = [];
+	const merged: TextRange[] = [];
+	let work = 0;
 	for (const fragment of present) {
 		let index = text.indexOf(fragment);
 		while (index !== -1) {
+			work++;
+			if (work > MAX_FRAGMENT_MATCH_WORK) return REDACTED_MARKER;
 			const end = index + fragment.length;
-			if (protectedRanges.length === 0 || !overlapsProtectedRange(index, end, protectedRanges)) {
-				matches.push({ start: index, end });
+			if (protectedRanges.length === 0 || !isWhollyContainedInProtectedRange(index, end, protectedRanges)) {
+				addMergedRange(merged, index, end);
 			}
 			index = text.indexOf(fragment, index + 1);
 		}
 	}
-	if (matches.length === 0) return text;
-	matches.sort((a, b) => a.start - b.start || a.end - b.end);
-	const merged: TextRange[] = [];
-	for (const range of matches) {
-		const last = merged[merged.length - 1];
-		if (last && range.start < last.end) {
-			if (range.end > last.end) last.end = range.end;
-			continue;
-		}
-		merged.push({ ...range });
-	}
+	if (merged.length === 0) return text;
 	let output = "";
 	let cursor = 0;
 	for (const range of merged) {

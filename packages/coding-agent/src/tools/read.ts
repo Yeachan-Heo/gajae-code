@@ -284,14 +284,17 @@ function clipPartialLineForColumns(
 	maxColumns: number,
 	retain: "first" | "last",
 	sourceContext?: SecretSourceContext,
+	rawPreview = false,
 ): { text: string; bytes: number; clipped: boolean; columnClipped: boolean } {
 	const columnClipped = maxColumns > 0 && content.length > maxColumns;
+	const options = { maskMultilineSecretFragments: !rawPreview };
 	if (retain === "last") {
 		const truncated = truncateTextTailWithSecretAwareness(
 			content,
 			maxColumns > 0 ? maxColumns : content.length,
 			undefined,
 			sourceContext,
+			options,
 		);
 		return {
 			text: truncated.text,
@@ -305,6 +308,7 @@ function clipPartialLineForColumns(
 		maxColumns > 0 ? maxColumns : content.length,
 		undefined,
 		sourceContext,
+		options,
 	);
 	const shown = truncated.wasTruncated ? truncated.text.slice(0, -1) : truncated.text;
 	return {
@@ -360,6 +364,7 @@ function sanitizeWindowPartialSecrets(
 	lineOffset: number,
 	maxColumns: number,
 	cache?: { starts?: number[] },
+	rawPreview = false,
 ): ReadWindow {
 	if (!hasActivePlainSecrets()) return window;
 	const sanitizeSegment = (segment: ReadSegment | undefined, retain: "first" | "last"): ReadSegment | undefined => {
@@ -373,7 +378,7 @@ function sanitizeWindowPartialSecrets(
 			cache,
 		);
 		if (!sourceContext) return segment;
-		const clipped = clipPartialLineForColumns(segment.content, maxColumns, retain, sourceContext);
+		const clipped = clipPartialLineForColumns(segment.content, maxColumns, retain, sourceContext, rawPreview);
 		if (!clipped.clipped) return segment;
 		return { ...segment, content: clipped.text, bytes: clipped.bytes };
 	};
@@ -2380,6 +2385,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			allLines,
 			receipt ? 0 : rangeStart,
 			maxColumns,
+			undefined,
+			options.raw === true,
 		);
 		// A directional head window cannot render anything when its first source line
 		// exceeds the byte budget. Fall back to the historical head truncator so ACP
@@ -2453,7 +2460,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				if (snippet.text.length > 0) {
 					const sourceContext = partialLineSourceContext(text, allLines, startLine, snippet.text, "first");
 					if (sourceContext) {
-						const clipped = clipPartialLineForColumns(snippet.text, 0, "first", sourceContext);
+						const clipped = clipPartialLineForColumns(
+							snippet.text,
+							0,
+							"first",
+							sourceContext,
+							options.raw === true,
+						);
 						if (clipped.clipped) snippet = { text: clipped.text, bytes: clipped.bytes };
 					}
 				}
@@ -2696,6 +2709,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 							columnLimit,
 							isTail ? "last" : "first",
 							sourceContext,
+							options.raw,
 						);
 						if (clipped.columnClipped) columnTruncated = maxColumns;
 						renderContent = clipped.text;
@@ -2962,7 +2976,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					: undefined;
 				const columnLimit = rawSelector ? 0 : maxColumns;
 				if (columnLimit > 0 || sourceContext !== undefined) {
-					const clipped = clipPartialLineForColumns(previewText, columnLimit, "first", sourceContext);
+					const clipped = clipPartialLineForColumns(previewText, columnLimit, "first", sourceContext, rawSelector);
 					if (clipped.columnClipped) columnTruncated = maxColumns;
 					if (clipped.clipped) {
 						previewText = clipped.text;
@@ -4449,6 +4463,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 								secretSourceText.split("\n"),
 								0,
 								directionalMaxColumns,
+								undefined,
+								rawSelector,
 							);
 						}
 						const metadataWindow = rebaseWindow(window, -startLine);
@@ -4585,6 +4601,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 									0,
 									"first",
 									sourceContext,
+									rawSelector,
 								);
 								if (clipped.clipped) {
 									effectiveFirstLinePreview = { text: clipped.text, bytes: clipped.bytes };

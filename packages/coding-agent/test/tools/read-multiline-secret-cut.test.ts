@@ -490,9 +490,119 @@ describe("read multiline secret cut fragments", () => {
 		expect(result.details?.meta?.truncation).toBeDefined();
 		expect(result.details?.meta?.truncation?.truncatedBy).toBe("bytes");
 		expect(result.details?.meta?.truncation?.artifactId).toBeDefined();
+		const artifactText = await fsp.readFile(path.join(cwd, "artifacts", "artifact-1.read.log"), "utf-8");
+		expect(artifactText).not.toContain("x");
+		expect(artifactText).toContain("[REDACTED]");
 
 		const once = maskMultilineSecretFragments("R".repeat(3), ["R\nbullet"]);
 		expect(once).toBe("[REDACTED][REDACTED][REDACTED]");
 		expect(maskMultilineSecretFragments(once, ["R\nbullet"])).toBe(once);
+	});
+
+	it("masks a fragment overlapping literal [REDACTED] source text", async () => {
+		const fragment = "PRE[REDACTED]POST";
+		const secret = `${fragment}\nMLOTHERPART-9999`;
+		const { cwd, settings } = await secretSettings(root, { secret });
+		trackSettings(settings);
+		const file = path.join(cwd, "literal-marker.txt");
+		await fsp.writeFile(file, `${fragment}\nkeeping-only-this-line`);
+		const tool = wrapToolWithMetaNotice(new ReadTool(createSession(cwd, settings)));
+
+		expect(maskMultilineSecretFragments(fragment, [secret])).toBe("[REDACTED]");
+
+		const result = await tool.execute(
+			"literal-marker-line1",
+			{ path: `${file}:1-1` },
+			undefined,
+			undefined,
+			createContext(settings, cwd),
+		);
+		const text = textOf(result);
+		expect(text).not.toContain("PRE");
+		expect(text).not.toContain("POST");
+		expect(text).toContain("[REDACTED]");
+	});
+
+	it("fails closed when overlapping secret fragments exceed the match work cap", () => {
+		const lines = Array.from({ length: 126 }, (_, index) => "A".repeat(index + 1));
+		const secret = lines.join("\n");
+		expect(secret.length).toBe(8_126);
+		const masked = maskMultilineSecretFragments("A".repeat(50_000), [secret]);
+		expect(masked).toBe("[REDACTED]");
+	});
+
+	it("keeps raw multi-range oversized-line previews verbatim", async () => {
+		const { cwd, settings } = await secretSettings(root);
+		trackSettings(settings);
+		settings.override("tools.maxInlineResultBytes", 1_000_000);
+		const file = path.join(cwd, "raw-preview.txt");
+		const oversized = `${SECOND_PART}${"f".repeat(60_000)}`;
+		await fsp.writeFile(file, `ordinary\n${oversized}\nthird\nfourth\n`);
+		const tool = wrapToolWithMetaNotice(new ReadTool(createSession(cwd, settings)));
+		const result = await tool.execute(
+			"raw-multi-range-preview",
+			{ path: `${file}:2-2,4-4:raw` },
+			undefined,
+			undefined,
+			createContext(settings, cwd),
+		);
+		const text = textOf(result);
+		expect(text).toContain(SECOND_PART);
+		expect(text).toContain("f".repeat(1024));
+	});
+
+	it("masks long secret fragments clipped by SQLite multi-row cells", async () => {
+		const longFirstLine = "Q".repeat(60);
+		const secret = `${longFirstLine}\nMLSECONDLINE-8888`;
+		const { cwd, settings } = await secretSettings(root, { secret });
+		trackSettings(settings);
+		const dbPath = path.join(cwd, "clipped-cells.sqlite");
+		const db = new Database(dbPath, { create: true, strict: true });
+		try {
+			db.run("CREATE TABLE items (id INTEGER PRIMARY KEY, value TEXT)");
+			const insert = db.prepare("INSERT INTO items (id, value) VALUES (?, ?)");
+			insert.run(1, secret);
+			insert.run(2, secret);
+		} finally {
+			db.close();
+		}
+		const tool = wrapToolWithMetaNotice(new ReadTool(createSession(cwd, settings)));
+		const result = await tool.execute(
+			"sqlite-clipped-cells",
+			{ path: `${dbPath}:items?limit=10` },
+			undefined,
+			undefined,
+			createContext(settings, cwd),
+		);
+		const text = textOf(result);
+		expect(text).not.toContain("Q".repeat(8));
+		expect(text).not.toContain("MLSECONDLINE-8888");
+		expect(text).toContain("[REDACTED]");
+	});
+
+	it("re-bounds per-line output after fragment masking expands a line", async () => {
+		const { cwd, settings } = await secretSettings(root, { secret: "x\nother" });
+		trackSettings(settings);
+		const file = path.join(cwd, "expanded-line.txt");
+		await fsp.writeFile(file, "x".repeat(768));
+		const tool = wrapToolWithMetaNotice(new ReadTool(createSession(cwd, settings)));
+		const result = await tool.execute(
+			"expanded-line",
+			{ path: file },
+			undefined,
+			undefined,
+			createContext(settings, cwd),
+		);
+		const text = textOf(result);
+		expect(text).not.toContain("x");
+		expect(text).toContain("…");
+		expect(Math.max(...text.split("\n").map(line => line.length))).toBeLessThanOrEqual(800);
+		expect(result.details?.meta?.limits?.columnTruncated).toMatchObject({ maxColumn: 768 });
+
+		runWithOutputRedaction(["x\nother"], () => {
+			const direct = truncateTextWithSecretAwareness("x".repeat(768), 768);
+			expect(direct.wasTruncated).toBe(true);
+			expect(direct.text.length).toBeLessThanOrEqual(769);
+		});
 	});
 });

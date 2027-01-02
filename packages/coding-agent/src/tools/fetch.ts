@@ -16,8 +16,10 @@ import { escapeUntrustedContent, wrapUntrustedContent } from "../session/message
 import {
 	artifactSaveFailureText,
 	awaitBoundedArtifactOperation,
+	DEFAULT_ARTIFACT_MAX_BYTES,
 	DEFAULT_MAX_BYTES,
 	maskActiveMultilineSecretFragments,
+	maskActiveSecretsForArtifact,
 	type TruncationDirection,
 	type TruncationResult,
 	truncateContent,
@@ -1674,18 +1676,38 @@ export async function publishExplicitArtifactText(
 	}
 }
 
+function prepareReadUrlArtifactOutput(
+	output: string,
+	raw: boolean,
+): { status: "ready"; text: string } | { status: "failed"; diagnostic: string } {
+	if (raw) return { status: "ready", text: output };
+	const fragmentMasked = maskActiveMultilineSecretFragments(output);
+	const masked = maskActiveSecretsForArtifact(fragmentMasked);
+	if (masked.status === "failed") return masked;
+	if (masked.content !== output && Buffer.byteLength(masked.content, "utf-8") > DEFAULT_ARTIFACT_MAX_BYTES) {
+		return {
+			status: "failed",
+			diagnostic: "artifact withheld because secret-masked output exceeds the artifact size limit",
+		};
+	}
+	return { status: "ready", text: masked.content };
+}
+
 async function persistReadUrlArtifact(
 	session: ToolSession,
 	output: string,
 	assertOwner: () => void,
+	raw: boolean,
 ): Promise<{ artifactId?: string; failure?: string }> {
+	const prepared = prepareReadUrlArtifactOutput(output, raw);
+	if (prepared.status === "failed") return { failure: prepared.diagnostic };
 	try {
 		const outcome = await awaitBoundedArtifactOperation(async () => {
 			assertOwner();
 			const { path: artifactPath, id } = (await session.allocateOutputArtifact?.("read")) ?? {};
 			assertOwner();
 			if (!artifactPath) return undefined;
-			await publishExplicitArtifactText(artifactPath, wrapUntrustedContent(output), assertOwner);
+			await publishExplicitArtifactText(artifactPath, wrapUntrustedContent(prepared.text), assertOwner);
 			assertOwner();
 			return id;
 		}, "publication");
@@ -1702,9 +1724,10 @@ async function ensureReadUrlCacheArtifact(
 	session: ToolSession,
 	entry: ReadUrlCacheEntry,
 	assertOwner: () => void,
+	raw: boolean,
 ): Promise<ReadUrlCacheEntry> {
 	if (entry.artifactId || entry.artifactFailureDiagnostic) return entry;
-	const persisted = await persistReadUrlArtifact(session, entry.output, assertOwner);
+	const persisted = await persistReadUrlArtifact(session, entry.output, assertOwner, raw);
 	if (persisted.artifactId) return { ...entry, artifactId: persisted.artifactId };
 	if (persisted.failure) return { ...entry, artifactFailureDiagnostic: persisted.failure };
 	return entry;
@@ -1753,7 +1776,7 @@ async function buildReadUrlCacheEntry(
 	options.assertOwner();
 	const built = buildUrlReadOutput(result, result.content);
 	const persisted = options.ensureArtifact
-		? await persistReadUrlArtifact(session, built.output, options.assertOwner)
+		? await persistReadUrlArtifact(session, built.output, options.assertOwner, raw)
 		: undefined;
 
 	return {
@@ -1792,7 +1815,7 @@ export async function loadReadUrlCacheEntry(
 		cached.identityGeneration === session.getSessionIdentityGeneration?.()
 	) {
 		const prepared = options.ensureArtifact
-			? await ensureReadUrlCacheArtifact(session, cached.entry, assertOwner)
+			? await ensureReadUrlCacheArtifact(session, cached.entry, assertOwner, raw)
 			: cached.entry;
 		assertOwner();
 		const materialized = await materializeReadUrlCacheEntry(session, prepared);
@@ -1928,7 +1951,7 @@ export async function executeReadUrl(
 	const partialTailLine = partialTailOrigin(truncationInput, truncation, effectiveDirection);
 	const needsArtifact = truncation.truncated;
 	if (needsArtifact && !cacheEntry.artifactId && !cacheEntry.artifactFailureDiagnostic) {
-		cacheEntry = await ensureReadUrlCacheArtifact(session, cacheEntry, assertOwner);
+		cacheEntry = await ensureReadUrlCacheArtifact(session, cacheEntry, assertOwner, params.raw ?? false);
 		assertOwner();
 		cacheReadUrlEntry(session, params.path, params.raw ?? false, cacheEntry);
 	}

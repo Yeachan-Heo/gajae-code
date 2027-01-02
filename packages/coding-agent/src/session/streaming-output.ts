@@ -927,6 +927,44 @@ function truncateSingleLineTailWithSecretContext(
 	return { text: line.slice(start), wasTruncated: columnTruncated || secretTrimmed };
 }
 
+export interface SecretAwareTextTruncationOptions {
+	/** Set false for raw previews that must skip fragment replacement. */
+	maskMultilineSecretFragments?: boolean;
+}
+
+function finalizeSecretAwareTextTruncation(
+	text: string,
+	maxChars: number,
+	secrets: readonly string[] | undefined,
+	wasTruncated: boolean,
+	options: SecretAwareTextTruncationOptions,
+	retain: "first" | "last" = "first",
+): { text: string; wasTruncated: boolean } {
+	if (options.maskMultilineSecretFragments === false) return { text, wasTruncated };
+	const masked = maskSecretsForText(text, secrets);
+	if (masked === text) return { text, wasTruncated };
+	const originalLines = text.split(NL);
+	const maskedLines = masked.split(NL);
+	let bounded = false;
+	const boundedLines = maskedLines.map((line, index) => {
+		const originalLength = originalLines[index]?.length ?? 0;
+		if (retain === "last") {
+			if (line.length <= maxChars || line.length <= originalLength) return line;
+			bounded = true;
+			return line.slice(Math.max(0, line.length - maxChars));
+		}
+		if (line.length > maxChars + ELLIPSIS.length || (line.length > maxChars && line.length > originalLength)) {
+			bounded = true;
+			return truncateLine(line, maxChars).text;
+		}
+		return line;
+	});
+	return {
+		text: bounded ? boundedLines.join(NL) : masked,
+		wasTruncated: wasTruncated || bounded,
+	};
+}
+
 /**
  * Truncate each line to max characters without leaving a configured plain-secret
  * prefix in the retained text. Prior uncapped lines remain in scope because a
@@ -939,11 +977,19 @@ export function truncateTextTailWithSecretAwareness(
 	maxChars: number = DEFAULT_MAX_COLUMN,
 	secrets?: readonly string[],
 	sourceContext?: SecretSourceContext,
+	options: SecretAwareTextTruncationOptions = {},
 ): { text: string; wasTruncated: boolean } {
 	const activeSecrets = secrets ?? activePlainSecrets();
 	if (sourceContext && !text.includes(NL)) {
 		const result = truncateSingleLineTailWithSecretContext(text, maxChars, activeSecrets, sourceContext);
-		return { ...result, text: maskSecretsForText(result.text, activeSecrets) };
+		return finalizeSecretAwareTextTruncation(
+			result.text,
+			maxChars,
+			activeSecrets,
+			result.wasTruncated,
+			options,
+			"last",
+		);
 	}
 	const lines = text.split(NL);
 	let wasTruncated = false;
@@ -976,7 +1022,7 @@ export function truncateTextTailWithSecretAwareness(
 		}
 		return line.slice(start);
 	});
-	return { text: maskSecretsForText(truncated.join(NL), activeSecrets), wasTruncated };
+	return finalizeSecretAwareTextTruncation(truncated.join(NL), maxChars, activeSecrets, wasTruncated, options, "last");
 }
 
 function maskSecretsForText(text: string, secrets: readonly string[] | undefined): string {
@@ -1043,11 +1089,12 @@ export function truncateTextWithSecretAwareness(
 	maxChars: number = DEFAULT_MAX_COLUMN,
 	secrets?: readonly string[],
 	sourceContext?: SecretSourceContext,
+	options: SecretAwareTextTruncationOptions = {},
 ): { text: string; wasTruncated: boolean } {
 	const activeSecrets = secrets ?? activePlainSecrets();
 	if (sourceContext && !text.includes(NL)) {
 		const result = truncateSingleLineHeadWithSecretContext(text, maxChars, activeSecrets, sourceContext);
-		return { ...result, text: maskSecretsForText(result.text, activeSecrets) };
+		return finalizeSecretAwareTextTruncation(result.text, maxChars, activeSecrets, result.wasTruncated, options);
 	}
 	const lines = text.split(NL);
 	const targets = columnSecretTargets(activeSecrets);
@@ -1058,7 +1105,7 @@ export function truncateTextWithSecretAwareness(
 			wasTruncated ||= result.wasTruncated;
 			return result.text;
 		});
-		return { text: maskSecretsForText(truncated.join(NL), activeSecrets), wasTruncated };
+		return finalizeSecretAwareTextTruncation(truncated.join(NL), maxChars, activeSecrets, wasTruncated, options);
 	}
 
 	const contextChars = targets.reduce((max, secret) => Math.max(max, secret.length), 0);
@@ -1103,7 +1150,7 @@ export function truncateTextWithSecretAwareness(
 		outputParts.push(line.slice(0, keptChars), ELLIPSIS, newline);
 		context = "";
 	}
-	return { text: maskSecretsForText(outputParts.join(""), activeSecrets), wasTruncated };
+	return finalizeSecretAwareTextTruncation(outputParts.join(""), maxChars, activeSecrets, wasTruncated, options);
 }
 
 // =============================================================================

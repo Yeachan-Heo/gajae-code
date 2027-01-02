@@ -1,5 +1,5 @@
 import type { Database, SQLQueryBindings } from "bun:sqlite";
-import { DEFAULT_MAX_BYTES, truncateHeadBytes } from "../session/streaming-output";
+import { DEFAULT_MAX_BYTES, maskActiveMultilineSecretFragments, truncateHeadBytes } from "../session/streaming-output";
 import { getActiveWorkspaceConfinement, peekFileInsideActiveWorkspace } from "./path-utils";
 import { formatBytes, replaceTabs, truncateToWidth } from "./render-utils";
 import { ToolError } from "./tool-errors";
@@ -75,7 +75,7 @@ function quoteSqliteIdentifier(identifier: string): string {
 }
 
 function sanitizeCell(value: string): string {
-	return replaceTabs(value).replaceAll(/\r?\n/g, "\\n");
+	return maskActiveMultilineSecretFragments(replaceTabs(value).replaceAll(/\r?\n/g, "\\n"));
 }
 
 function stringifySqliteValue(value: unknown): string {
@@ -810,7 +810,8 @@ function renderRecord(entries: Array<[string, unknown]>): string {
 	let totalBytes = 0;
 	let truncated = false;
 	for (const [index, [column, value]] of entries.entries()) {
-		for (const piece of [`${index === 0 ? "" : "\n"}${column}: `, stringifySqliteValue(value)]) {
+		const maskedValue = maskActiveMultilineSecretFragments(stringifySqliteValue(value));
+		for (const piece of [`${index === 0 ? "" : "\n"}${column}: `, maskedValue]) {
 			const pieceBytes = recordPieceBytes(piece, tab);
 			totalBytes += pieceBytes;
 			if (truncated) continue;
