@@ -205,6 +205,7 @@ export class LegacyArtifactGcFence {
 		return this.#removed?.transcript === transcript && util.isDeepStrictEqual(this.#removed.directory, directory);
 	}
 	#replaying = false;
+	#artifactsRemoved = false;
 	#retirementPending = false;
 	#reserved = false;
 	#reservations?: ReadonlyMap<string, string>;
@@ -361,10 +362,11 @@ export class LegacyArtifactGcFence {
 		return this.#retirementPending;
 	}
 
-	beginPreparedReplay(plan: ManagedGcArtifactPlan | undefined): void {
+	beginPreparedReplay(plan: ManagedGcArtifactPlan | undefined, artifactsRemoved = false): void {
 		this.protectRetirementFiles();
 		this.#replaying = true;
 		this.#plan = plan;
+		this.#artifactsRemoved = artifactsRemoved;
 	}
 
 	checkDirectory(root: fs.BigIntStats): Refusal | undefined {
@@ -397,6 +399,7 @@ export class LegacyArtifactGcFence {
 				!managed &&
 				planned &&
 				transcriptPath &&
+				!this.#artifactsRemoved &&
 				!this.removedPlan(transcriptPath, planned) &&
 				name !== path.basename(transcriptPath, ".jsonl")
 			) {
