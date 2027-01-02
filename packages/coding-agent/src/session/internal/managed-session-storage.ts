@@ -3481,6 +3481,10 @@ export class ManagedSessionDescendantStore {
 		if (this.#access === "read-only") throw new Error("managed_store_read_only");
 	}
 
+	hasRetainedAuthority(): boolean {
+		return this.#authority !== undefined;
+	}
+
 	#beforeMutation(): void {
 		this.#assertWritable();
 		this.#assertBound();
