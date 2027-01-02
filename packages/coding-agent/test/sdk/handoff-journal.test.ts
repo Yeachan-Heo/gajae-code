@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -371,6 +372,96 @@ describe("HandoffJournal", () => {
 		await Bun.write(receiptFile, "x".repeat(HANDOFF_JOURNAL_MAX_RECEIPT_BYTES + 1));
 		await expectCode(() => journal.read(input.transferId), "corrupt_receipt");
 		await expectCode(() => journal.list(), "corrupt_receipt");
+	});
+
+	it("removes stale per-transfer staging siblings and preserves unrelated files before writing", async () => {
+		const { directory, journal } = await makeJournal();
+		const input = makeBindings({ transferId: "transfer-staging-cleanup" });
+		const receiptFileName = `${crypto.createHash("sha256").update(input.transferId, "utf8").digest("hex")}.json`;
+		const otherReceiptFileName = `${crypto
+			.createHash("sha256")
+			.update("transfer-staging-other", "utf8")
+			.digest("hex")}.json`;
+		await fs.mkdir(directory, { mode: 0o700 });
+
+		const staleNames = Array.from(
+			{ length: 4 },
+			(_, index) => `${receiptFileName}.${1000 + index}.${crypto.randomUUID()}.tmp`,
+		);
+		const preservedNames = [
+			"unrelated.txt",
+			`${receiptFileName}.${process.pid}.not-a-uuid.tmp`,
+			`${receiptFileName}.not-a-pid.${crypto.randomUUID()}.tmp`,
+			`${receiptFileName}.${process.pid}.${crypto.randomUUID()}.tmp.bak`,
+			`${otherReceiptFileName}.${process.pid}.${crypto.randomUUID()}.tmp`,
+		];
+		for (const name of staleNames) await Bun.write(path.join(directory, name), "stale staged receipt");
+		for (const name of preservedNames) await Bun.write(path.join(directory, name), `keep:${name}`);
+
+		const prepared = await journal.prepare(input);
+		expect(prepared.kind).toBe("created");
+		for (const name of staleNames) {
+			expect(await fs.stat(path.join(directory, name)).catch(() => undefined)).toBeUndefined();
+		}
+		for (const name of preservedNames) {
+			expect(await Bun.file(path.join(directory, name)).text()).toBe(`keep:${name}`);
+		}
+
+		const repeatedStaleNames = Array.from(
+			{ length: 3 },
+			(_, index) => `${receiptFileName}.${2000 + index}.${crypto.randomUUID()}.tmp`,
+		);
+		for (const name of repeatedStaleNames) await Bun.write(path.join(directory, name), "killed writer");
+		const applying = await journal.beginApplying(input.transferId);
+		expect(applying.kind).toBe("transitioned");
+		expect(applying.receipt).toMatchObject({ state: "applying", revision: 2 });
+		for (const name of repeatedStaleNames) {
+			expect(await fs.stat(path.join(directory, name)).catch(() => undefined)).toBeUndefined();
+		}
+		for (const name of preservedNames) {
+			expect(await Bun.file(path.join(directory, name)).text()).toBe(`keep:${name}`);
+		}
+		expect(await journal.list()).toEqual([applying.receipt]);
+	});
+
+	it("refuses unsafe symlinked or multiply linked staging siblings without deleting them", async () => {
+		const { directory, journal } = await makeJournal();
+		const input = makeBindings({ transferId: "transfer-staging-unsafe" });
+		const prepared = await journal.prepare(input);
+		const [receiptFileName] = await receiptFileNames(directory);
+		expect(receiptFileName).toBeDefined();
+		const root = path.dirname(directory);
+		const safeStalePath = path.join(directory, `${receiptFileName}.${process.pid}.${crypto.randomUUID()}.tmp`);
+		await Bun.write(safeStalePath, "safe stale");
+
+		const hardLinkSource = path.join(root, "hardlink-source");
+		const hardLinkStaging = path.join(directory, `${receiptFileName}.${process.pid}.${crypto.randomUUID()}.tmp`);
+		await Bun.write(hardLinkSource, "shared content");
+		await fs.link(hardLinkSource, hardLinkStaging);
+		await expectCode(() => journal.beginApplying(input.transferId), "corrupt_receipt");
+		expect((await fs.lstat(hardLinkStaging)).nlink).toBe(2);
+		expect(await Bun.file(safeStalePath).text()).toBe("safe stale");
+		expect(await Bun.file(hardLinkSource).text()).toBe("shared content");
+		expect(await journal.read(input.transferId)).toEqual(prepared.receipt);
+		await fs.unlink(hardLinkStaging);
+
+		if (process.platform !== "win32") {
+			const symlinkTarget = path.join(root, "symlink-target");
+			const symlinkStaging = path.join(directory, `${receiptFileName}.${process.pid}.${crypto.randomUUID()}.tmp`);
+			await Bun.write(symlinkTarget, "symlink target");
+			await fs.symlink(symlinkTarget, symlinkStaging, "file");
+			await expectCode(() => journal.beginApplying(input.transferId), "corrupt_receipt");
+			expect((await fs.lstat(symlinkStaging)).isSymbolicLink()).toBe(true);
+			expect(await Bun.file(safeStalePath).text()).toBe("safe stale");
+			expect(await Bun.file(symlinkTarget).text()).toBe("symlink target");
+			expect(await journal.read(input.transferId)).toEqual(prepared.receipt);
+			await fs.unlink(symlinkStaging);
+		}
+
+		const applying = await journal.beginApplying(input.transferId);
+		expect(applying.kind).toBe("transitioned");
+		expect(await fs.stat(safeStalePath).catch(() => undefined)).toBeUndefined();
+		expect(await fs.stat(hardLinkSource).catch(() => undefined)).toBeDefined();
 	});
 
 	it("serializes concurrent attempts within one process", async () => {

@@ -142,6 +142,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function isSingleLinkRegularFile(stat: fsSync.Stats): boolean {
+	return stat.isFile() && !stat.isSymbolicLink() && stat.nlink === 1;
+}
+
+/** Matches only `${receiptFileName}.${pid}.${uuid}.tmp` staging siblings for one transfer. */
+function receiptStagingPattern(receiptFileName: string): RegExp {
+	const escaped = receiptFileName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	return new RegExp(`^${escaped}\\.[1-9]\\d*\\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.tmp$`);
+}
+
 function isOpaqueIdentifier(value: unknown): value is string {
 	return (
 		typeof value === "string" &&
@@ -352,8 +362,9 @@ async function syncDirectory(directory: string): Promise<void> {
  * Mutations require the pre-existing real parent directory, create only the
  * final journal directory, and flush the parent directory entry on every
  * mutation before acquiring a cross-process lock per transfer. After validating
- * the current receipt, each mutation fsyncs a private temporary file, atomically
- * renames it into place, and flushes the journal directory entry (POSIX
+ * the current receipt and removing stale per-transfer staging siblings under that
+ * lock, each mutation fsyncs a private temporary file, atomically renames it into
+ * place, and flushes the journal directory entry (POSIX
  * directory fsync or the native Windows directory-entry barrier). Reads are
  * lock-free and observe only complete receipt files; malformed, foreign, or
  * oversized files fail closed as corrupt rather than being treated as absent. No
@@ -545,7 +556,7 @@ export class HandoffJournal {
 			if (isEnoent(error)) return undefined;
 			throw new HandoffJournalError("io_failed", error);
 		}
-		if (!stat.isFile() || stat.isSymbolicLink()) throw new HandoffJournalError("corrupt_receipt");
+		if (!isSingleLinkRegularFile(stat)) throw new HandoffJournalError("corrupt_receipt");
 		if (stat.size > HANDOFF_JOURNAL_MAX_RECEIPT_BYTES) throw new HandoffJournalError("corrupt_receipt");
 		let raw: string;
 		try {
@@ -575,7 +586,45 @@ export class HandoffJournal {
 		return { receipt, raw };
 	}
 
+	/**
+	 * The per-transfer lock is held here, so every matching staging sibling belongs
+	 * to an interrupted writer. Validate all candidates before unlinking any of them.
+	 */
+	async #removeStaleStagingFiles(file: string): Promise<void> {
+		const pattern = receiptStagingPattern(path.basename(file));
+		let entries: string[];
+		try {
+			entries = await fs.readdir(this.#directory);
+		} catch (error) {
+			if (isEnoent(error)) return;
+			throw new HandoffJournalError("io_failed", error);
+		}
+		const stale: string[] = [];
+		for (const entry of entries) {
+			if (!pattern.test(entry)) continue;
+			const candidate = path.join(this.#directory, entry);
+			let stat: fsSync.Stats;
+			try {
+				stat = await fs.lstat(candidate);
+			} catch (error) {
+				if (isEnoent(error)) continue;
+				throw new HandoffJournalError("io_failed", error);
+			}
+			if (!isSingleLinkRegularFile(stat)) throw new HandoffJournalError("corrupt_receipt");
+			stale.push(candidate);
+		}
+		for (const candidate of stale) {
+			try {
+				await fs.unlink(candidate);
+			} catch (error) {
+				if (isEnoent(error)) continue;
+				throw new HandoffJournalError("io_failed", error);
+			}
+		}
+	}
+
 	async #writeReceipt(file: string, receipt: HandoffJournalReceipt, previousRaw: string | undefined): Promise<void> {
+		await this.#removeStaleStagingFiles(file);
 		const content = serializeReceipt(receipt);
 		const temp = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
 		let published = false;
