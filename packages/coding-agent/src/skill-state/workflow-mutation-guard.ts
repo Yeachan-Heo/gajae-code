@@ -3624,11 +3624,6 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 		`(?<![\\w$])(?:${escapeList(sysAliases)})(?:\\s*\\.\\s*(?:stdout|stderr|write)(?![\\w$])|\\s*\\[\\s*["'](?:stdout|stderr|write)["']\\s*\\])${chain}${annotation}\\s*${assignment}`,
 	);
 	const streamRoots = streamAliases.size > 0 ? escapeList(streamAliases) : undefined;
-	const streamAliasSource = streamRoots ? `${escapeList(sysAliases)}|${streamRoots}` : escapeList(sysAliases);
-	// Reflectively deleting from a stream only compromises provenance when the
-	// receiver is a proven `sys` or stream alias; an unrelated object with an
-	// attribute named `stdout`/`stderr`/`write` must not trigger the guard.
-	const delattrStreamTarget = new RegExp(`(?:^|[^\\w])delattr\\s*\\(\\s*(?:${streamAliasSource})\\b`);
 	// A `del` statement compromises stream provenance only when it removes a
 	// proven stream binding: a stream alias itself, or a `sys` module target that
 	// resolves to `stdout`/`stderr`. Deleting unrelated state rooted in `sys`
@@ -3652,6 +3647,37 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 		return -1;
 	};
 	type DeletedTargetAccess = { kind: "attr" | "key"; name: string | undefined };
+	const parseDeletedTarget = (raw: string): { root: string; accesses: DeletedTargetAccess[] } | undefined => {
+		const value = raw.trim();
+		const root = /^([A-Za-z_]\w*)/.exec(value);
+		if (!root) return undefined;
+		const accesses: DeletedTargetAccess[] = [];
+		let cursor = root[0].length;
+		for (;;) {
+			while (value[cursor] === " " || value[cursor] === "\t") cursor += 1;
+			const character = value[cursor];
+			if (character === ".") {
+				cursor += 1;
+				while (value[cursor] === " " || value[cursor] === "\t") cursor += 1;
+				const attribute = /^[A-Za-z_]\w*/.exec(value.slice(cursor));
+				if (!attribute) break;
+				accesses.push({ kind: "attr", name: attribute[0] });
+				cursor += attribute[0].length;
+				continue;
+			}
+			if (character === "[") {
+				const close = matchingClose(value, cursor);
+				if (close < 0) break;
+				const content = value.slice(cursor + 1, close).trim();
+				const literal = /^(["'])([A-Za-z_]\w*)\1$/.exec(content);
+				accesses.push({ kind: "key", name: literal?.[2] });
+				cursor = close + 1;
+				continue;
+			}
+			break;
+		}
+		return { root: root[1]!, accesses };
+	};
 	const deletionTargets = (statement: string): Array<{ root: string; accesses: DeletedTargetAccess[] }> => {
 		const targets: Array<{ root: string; accesses: DeletedTargetAccess[] }> = [];
 		const visitTargetList = (source: string): void => {
@@ -3677,34 +3703,8 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 					return;
 				}
 			}
-			const root = /^([A-Za-z_]\w*)/.exec(value);
-			if (!root) return;
-			const accesses: DeletedTargetAccess[] = [];
-			let cursor = root[0].length;
-			for (;;) {
-				while (value[cursor] === " " || value[cursor] === "\t") cursor += 1;
-				const character = value[cursor];
-				if (character === ".") {
-					cursor += 1;
-					while (value[cursor] === " " || value[cursor] === "\t") cursor += 1;
-					const attribute = /^[A-Za-z_]\w*/.exec(value.slice(cursor));
-					if (!attribute) break;
-					accesses.push({ kind: "attr", name: attribute[0] });
-					cursor += attribute[0].length;
-					continue;
-				}
-				if (character === "[") {
-					const close = matchingClose(value, cursor);
-					if (close < 0) break;
-					const content = value.slice(cursor + 1, close).trim();
-					const literal = /^(["'])([A-Za-z_]\w*)\1$/.exec(content);
-					accesses.push({ kind: "key", name: literal?.[2] });
-					cursor = close + 1;
-					continue;
-				}
-				break;
-			}
-			targets.push({ root: root[1]!, accesses });
+			const parsed = parseDeletedTarget(value);
+			if (parsed) targets.push(parsed);
 		};
 		visitTargetList(statement);
 		return targets;
@@ -3721,6 +3721,87 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 			return second.name === undefined || second.name === "stdout" || second.name === "stderr";
 		}
 		return first.name === undefined || first.name === "stdout" || first.name === "stderr";
+	};
+	const pythonCallArguments = (source: string, openAt: number, closeAt: number): string[] => {
+		const args: string[] = [];
+		let depth = 0;
+		let start = openAt + 1;
+		for (let index = openAt + 1; index < closeAt; ) {
+			const next = skipNoise(source, index, "py");
+			if (next !== index) {
+				index = next;
+				continue;
+			}
+			const character = source[index];
+			if (character === "(" || character === "[" || character === "{") depth += 1;
+			else if (character === ")" || character === "]" || character === "}") depth -= 1;
+			else if (character === "," && depth === 0) {
+				args.push(source.slice(start, index));
+				start = index + 1;
+			}
+			index += 1;
+		}
+		args.push(source.slice(start, closeAt));
+		return args;
+	};
+	const cleanPythonArg = (raw: string): string => {
+		let result = "";
+		for (let index = 0; index < raw.length; ) {
+			const next = skipNoise(raw, index, "py");
+			if (next !== index) {
+				// Keep string literals for attribute inspection; drop comments.
+				result += raw[index] === "#" ? " " : raw.slice(index, next);
+				index = next;
+				continue;
+			}
+			result += raw[index] ?? "";
+			index += 1;
+		}
+		return result.trim();
+	};
+	// `delattr(obj, "name")` is equivalent to deleting `obj.name`; evaluate it
+	// against the same stream-provenance rules as a `del` target instead of
+	// treating every receiver rooted at `sys` as a stream mutation.
+	const delattrCompromisesStream = (source: string): boolean => {
+		for (let index = 0; index < source.length; ) {
+			const next = skipNoise(source, index, "py");
+			if (next !== index) {
+				index = next;
+				continue;
+			}
+			const identifier = /^([A-Za-z_]\w*)/.exec(source.slice(index));
+			if (!identifier) {
+				index += 1;
+				continue;
+			}
+			const name = identifier[0];
+			if (name !== "delattr") {
+				index += name.length;
+				continue;
+			}
+			let openAt = index + name.length;
+			while (/\s/.test(source[openAt] ?? "")) openAt += 1;
+			if (source[openAt] !== "(") {
+				index += name.length;
+				continue;
+			}
+			const closeAt = pythonClosingParen(source, openAt);
+			if (closeAt < 0) return true;
+			const args = pythonCallArguments(source, openAt, closeAt);
+			const receiverRaw = cleanPythonArg(args[0] ?? "");
+			const receiver = parseDeletedTarget(collapsePythonReferenceParens(receiverRaw));
+			if (receiver) {
+				const attributeRaw = args.length >= 2 ? cleanPythonArg(args[1] ?? "") : "";
+				const literal = simpleLiteral(attributeRaw);
+				const attribute: DeletedTargetAccess =
+					literal === null ? { kind: "key", name: undefined } : { kind: "attr", name: literal };
+				if (deletedTargetCompromisesStream(receiver.root, [...receiver.accesses, attribute])) {
+					return true;
+				}
+			}
+			index += name.length;
+		}
+		return false;
 	};
 	for (const statement of code.matchAll(/(?:^|[^\w$])del\s+([^;\n]*)/g)) {
 		for (const target of deletionTargets(statement[1] ?? "")) {
@@ -3761,7 +3842,7 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 		sysStreamMutation.test(code) ||
 		(streamObjectMutation?.test(code) ?? false) ||
 		sysIsRebound() ||
-		delattrStreamTarget.test(code)
+		delattrCompromisesStream(script)
 	) {
 		compromised = true;
 	}

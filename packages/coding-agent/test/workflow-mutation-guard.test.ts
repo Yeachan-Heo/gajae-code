@@ -5077,6 +5077,63 @@ print(config)'`,
 		}
 	});
 
+	it("checks the deleted attribute for sys-module delattr calls", async () => {
+		const cwd = await makeTempRoot();
+		const readOnlyCode = [
+			"import sys",
+			"sys.tracebacklimit = 0",
+			'delattr(sys, "tracebacklimit")',
+			'print("ok")',
+		].join("\n");
+		for (const command of [
+			`python3 -c '${readOnlyCode}'`,
+			`python3 -c 'import sys; sys.tracebacklimit = 0; delattr(sys, "tracebacklimit"); print("ok")'`,
+			`python3 -c 'import sys as s; sys.tracebacklimit = 0; delattr(s, "tracebacklimit"); print("ok")'`,
+		]) {
+			const bashDecision = await decideBash(cwd, command);
+			expect({ command, blocked: bashDecision.blocked }).toEqual({ command, blocked: false });
+		}
+		const toolDecision = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("python"),
+			args: { code: readOnlyCode },
+		});
+		expect({ code: readOnlyCode, blocked: toolDecision.blocked }).toEqual({
+			code: readOnlyCode,
+			blocked: false,
+		});
+
+		await writeActiveSkill(cwd, "ralplan", "planner");
+		const planningCommand = `python3 -c '${readOnlyCode}'`;
+		const planningBash = await decideBash(cwd, planningCommand);
+		expect({ command: planningCommand, blocked: planningBash.blocked }).toEqual({
+			command: planningCommand,
+			blocked: false,
+		});
+		const planningTool = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("python"),
+			args: { code: readOnlyCode },
+		});
+		expect({ code: readOnlyCode, blocked: planningTool.blocked }).toEqual({
+			code: readOnlyCode,
+			blocked: false,
+		});
+
+		for (const command of [
+			`python3 -c 'import sys; delattr(sys, "stdout"); sys.stdout.write("x")'`,
+			`python3 -c 'import sys; delattr(sys, "stderr"); print("x")'`,
+			`python3 -c 'import sys; delattr(sys, "__dict__"); print("x")'`,
+			`python3 -c 'import sys; key = "stdout"; delattr(sys, key); print("x")'`,
+			`python3 -c 'import sys; delattr(sys.stdout, "write"); sys.stdout.write("x")'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+		}
+	});
+
 	it("restricts Python deletion checks to proven sys and stream aliases", async () => {
 		const cwd = await makeTempRoot();
 		const readOnlyCode = [
