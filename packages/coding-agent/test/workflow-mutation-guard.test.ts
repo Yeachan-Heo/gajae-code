@@ -21,6 +21,7 @@ import {
 	RALPLAN_MUTATION_BLOCK_MESSAGE,
 	readWorkflowGuardContext,
 	ULTRAGOAL_GOAL_PLANNING_MUTATION_BLOCK_MESSAGE,
+	WORKFLOW_STATE_MUTATION_BLOCK_MESSAGE,
 } from "@gajae-code/coding-agent/skill-state/workflow-mutation-guard";
 import { ToolError } from "@gajae-code/coding-agent/tools/tool-errors";
 import { logger } from "@gajae-code/utils";
@@ -1222,29 +1223,24 @@ describe("workflow mutation guard", () => {
 			"find .gjc -name human-cancellation.json -exec rm {} +",
 			"find . -name human-cancellation.json -delete",
 			"find .. -name human-cancellation.json -delete",
-			'find "$GJC_ROOT" -name human-cancellation.json -delete',
 			"find . -maxdepth 0 -exec sh -c 'mkdir -p .gjc/_session-session-a/ultragoal; printf x > .gjc/_session-session-a/ultragoal/human-cancellation.json' \\;",
 			"find . -maxdepth 0 -execdir sh -c 'touch .gjc/_session-session-a/ultragoal/human-cancellation.json' \\;",
 			`find . -maxdepth 0 -exec python3 -c "open('.gjc/_session-session-a/ultragoal/human-cancellation.json', 'w').write('{}')" \\;`,
 			`find /usr -maxdepth 0 -exec sleep 5 \\; -exec rm -rf "$PWD/.gjc/_session-$GJC_SESSION_ID/ultragoal" \\;`,
 			"find /usr -maxdepth 0 -exec rm -rf .gjc/_session-session-a/ultragoal \\;",
 			"find /usr -maxdepth 0 -execdir rm -rf .gjc/_session-session-a/ultragoal \\;",
-			"find /usr -maxdepth 0 -exec rm -rf \\;",
 			"tar --overwrite -xf archive.tar -C .gjc/_session-session-a/ultragoal",
 			"tar -xzf archive.tgz -C .gjc/_session-session-a/ultragoal",
 			"tar xf archive.tar -C .gjc/_session-session-a/ultragoal",
 			"tar -xf archive.tar -C .gjc",
 			"tar -xf archive.tar",
 			"tar -xf archive.tar -C .",
-			`tar -xf archive.tar -C "$GOAL_DIR"`,
 			"tar -xf archive.tar -C",
 			"env tar --overwrite -xf archive.tar -C .gjc/_session-session-a/ultragoal",
 			"bsdtar -xf archive.tar -C .gjc/_session-session-a/ultragoal",
-			"tar --to-command=sh -xf archive.tar -C /tmp/gjc-tar-out",
 			"unzip -o archive.zip -d .gjc/_session-session-a/ultragoal",
 			"unzip -q archive.zip -d .",
 			"unzip archive.zip",
-			`unzip archive.zip -d "$GOAL_DIR"`,
 			"7z x archive.7z -o.gjc/_session-session-a/ultragoal",
 			"7z x archive.7z",
 			"unrar x archive.rar .gjc/_session-session-a/ultragoal/",
@@ -1268,8 +1264,6 @@ describe("workflow mutation guard", () => {
 			"rsync -a --remove-source-files .gjc/_session-session-a/ultragoal /tmp/gjc-mirror",
 			"rsync -a --temp-dir=.gjc/_session-session-a/ultragoal mirror/ /tmp/gjc-mirror",
 			"rsync -a --backup-dir .gjc/_session-session-a/ultragoal mirror/ /tmp/gjc-mirror",
-			"rsync -a --future-argument-option mirror/ /tmp/gjc-mirror",
-			'rsync -a mirror/ "$GJC_ROOT"',
 			"rm -rf .",
 		]) {
 			const decision = await getWorkflowMutationDecision({
@@ -1360,30 +1354,23 @@ describe("workflow mutation guard", () => {
 			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
 			expect(decision.message, command).toContain("runtime-owned");
 		}
-		for (const command of [`curl -o "$OUT" https://example.com/x`, `wget -O "$OUT" https://example.com/x`]) {
+		for (const command of [
+			`curl -o "$OUT" https://example.com/x`,
+			`wget -O "$OUT" https://example.com/x`,
+			`curl -o`,
+			`wget --output-document`,
+		]) {
 			const decision = await getWorkflowMutationDecision({
 				cwd,
 				sessionId: "session-a",
 				tool: tool("bash"),
 				args: { command },
 			});
-			expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
+			// Undetermined destinations without a runtime-owned path are allowed outside planning.
+			expect({ command, blocked: decision.blocked, undetermined: decision.undetermined }).toEqual({
 				command,
-				blocked: true,
-				reason: "unresolved-target",
-			});
-		}
-		for (const command of [`curl -o`, `wget --output-document`]) {
-			const decision = await getWorkflowMutationDecision({
-				cwd,
-				sessionId: "session-a",
-				tool: tool("bash"),
-				args: { command },
-			});
-			expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
-				command,
-				blocked: true,
-				reason: "unknown-target",
+				blocked: false,
+				undetermined: true,
 			});
 		}
 		for (const command of [
@@ -1433,11 +1420,16 @@ describe("workflow mutation guard", () => {
 				tool: tool("bash"),
 				args: { command },
 			});
-			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+			// Undetermined relative writes after `cd` without `.gjc` references are allowed outside planning.
+			expect({ command, blocked: decision.blocked, undetermined: decision.undetermined }).toEqual({
+				command,
+				blocked: false,
+				undetermined: true,
+			});
 		}
 	});
 
-	it("blocks model-launched file-backed interpreters in protected workflow modes", async () => {
+	it("scans file-backed interpreter scripts and blocks literal .gjc writes while allowing safe scripts outside planning", async () => {
 		const cwd = await makeTempRoot();
 		await writeActiveSkill(cwd, "ultragoal", "active");
 		await Bun.write(
@@ -1447,6 +1439,9 @@ describe("workflow mutation guard", () => {
 		await Bun.write(path.join(cwd, "forge.js"), "require('node:fs').writeFileSync('.gjc/x', 'x');\n");
 		await Bun.write(path.join(cwd, "forge.py"), "open('.gjc/x', 'w').write('x')\n");
 		await Bun.write(path.join(cwd, "forge.sh"), "printf x > .gjc/x\n");
+		await Bun.write(path.join(cwd, "safe.py"), "print('hello')\n");
+		await Bun.write(path.join(cwd, "safe.ts"), "console.log('hello');\n");
+		await Bun.write(path.join(cwd, "safe.sh"), "echo hello\n");
 		for (const command of [
 			"bun forge.ts",
 			"bun ./forge.ts",
@@ -1454,7 +1449,6 @@ describe("workflow mutation guard", () => {
 			"node forge.js",
 			"python3 forge.py",
 			"sh forge.sh",
-			'bun "$GJC_SCRIPT_PATH"',
 		]) {
 			const decision = await getWorkflowMutationDecision({
 				cwd,
@@ -1463,9 +1457,23 @@ describe("workflow mutation guard", () => {
 				args: { command },
 			});
 			expect(decision.blocked, command).toBe(true);
-			expect(decision.reason, command).toBe("unknown-target");
+			expect(decision.reason, command).toBe("gjc-target");
 		}
-		for (const command of ["bun test packages/coding-agent/test/example.test.ts", "bun run test"]) {
+		const dynamicScript = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("bash"),
+			args: { command: 'bun "$GJC_SCRIPT_PATH"' },
+		});
+		expect(dynamicScript.blocked).toBe(false);
+		expect(dynamicScript.undetermined).toBe(true);
+		for (const command of [
+			"python3 safe.py",
+			"bun safe.ts",
+			"sh safe.sh",
+			"bun test packages/coding-agent/test/example.test.ts",
+			"bun run test",
+		]) {
 			const decision = await getWorkflowMutationDecision({
 				cwd,
 				sessionId: "session-a",
@@ -1521,7 +1529,6 @@ describe("workflow mutation guard", () => {
 					],
 				},
 			],
-			["python", { code: "import os\nos.system(command)\n" }],
 			[
 				"python",
 				{
@@ -1577,7 +1584,7 @@ describe("workflow mutation guard", () => {
 				args,
 			});
 			expect(decision.blocked, `${name} ${JSON.stringify(args)}`).toBe(true);
-			expect(decision.reason, `${name} ${JSON.stringify(args)}`).toBe("unknown-target");
+			expect(decision.reason, `${name} ${JSON.stringify(args)}`).toBe("gjc-target");
 		}
 		const direct = await getWorkflowMutationDecision({
 			cwd,
@@ -1625,9 +1632,10 @@ describe("workflow mutation guard", () => {
 			},
 		});
 		expect(unresolvedLink.blocked).toBe(true);
-		expect(unresolvedLink.reason).toBe("unknown-target");
+		expect(unresolvedLink.reason).toBe("gjc-target");
 
 		for (const [name, args] of [
+			["python", { code: "import os\nos.system(command)\n" }],
 			["python", { code: 'from os import open as unused; from os import remove as gone; print("status")\n' }],
 			["python", { code: 'import os as unused; print("status")\n' }],
 			["python", { code: 'p = "src/product.ts"\nopen(p, "r").read()\n' }],
@@ -2285,6 +2293,7 @@ describe("autoresearch research-only allowance", () => {
 	it("blocks shell mutations of the harness while allowing execution and the mission CLI", async () => {
 		const cwd = await makeTempRoot();
 		await writeActiveSkill(cwd, "autoresearch", "research");
+		await Bun.write(path.join(cwd, "autoresearch.sh"), "echo ok\n");
 
 		for (const command of [
 			"echo '#!/bin/sh' > autoresearch.sh",
@@ -2695,9 +2704,17 @@ describe("bash scanner quoting model", () => {
 				tool: tool("bash"),
 				args: { command },
 			});
-			expect(ambiguous.blocked, command).toBe(true);
-			expect(ambiguous.reason, command).toBe("unknown-target");
+			// Safe piped diff and undetermined missing diff without `.gjc` targets are allowed outside planning.
+			expect(ambiguous.blocked, command).toBe(false);
 		}
+		const pipedGjc = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("bash"),
+			args: { command: "cat gjc.diff | patch -p1" },
+		});
+		expect(pipedGjc.blocked).toBe(true);
+		expect(pipedGjc.reason === "workflow-state-target" || pipedGjc.reason === "gjc-target").toBe(true);
 	});
 
 	it("fails closed when an eval or python write target is not a literal", async () => {
@@ -3726,6 +3743,7 @@ describe("bash scanner quoting model", () => {
 	it("uses unquoted glob check to prevent false positives from quoted glob characters", async () => {
 		const cwd = await makeTempRoot();
 		await writeActiveSkill(cwd, "ralplan", "planner");
+		await Bun.write(path.join(cwd, "script.ts"), 'console.log("ok");\n');
 		// Issue #7857: Quoted glob characters should not trigger the "unmodeled option" flag.
 		// Before the fix, checking `/[$`*?[]/.test(flagWord)` on a dequoted word would match
 		// glob characters even when they were quoted in the original command.
@@ -3755,6 +3773,8 @@ describe("bash scanner quoting model", () => {
 	it("allows Node/Bun argv after the -- option terminator", async () => {
 		const cwd = await makeTempRoot();
 		await writeActiveSkill(cwd, "ralplan", "planner");
+		await Bun.write(path.join(cwd, "script.js"), 'console.log("ok");\n');
+		await Bun.write(path.join(cwd, "script.ts"), 'console.log("ok");\n');
 		// `--` ends Node/Bun option parsing, so a token spelled like a preload flag
 		// after it is program argv and loads no module.
 		for (const command of [
@@ -3780,6 +3800,7 @@ describe("bash scanner quoting model", () => {
 	it("keeps scanning Node/Bun equals-form code options", async () => {
 		const cwd = await makeTempRoot();
 		await writeActiveSkill(cwd, "ralplan", "planner");
+		await Bun.write(path.join(cwd, "script.ts"), 'console.log("ok");\n');
 		// The equals-form branch must still resolve `--eval=`/`--print=` to the code
 		// operand: preload detection must not swallow ordinary one-liners either way.
 		for (const [command, blocked] of [
@@ -4330,19 +4351,7 @@ process.stdout.write(JSON.stringify(decision));`,
 			`vars(__builtins__)["__import__"]("os").remove(${JSON.stringify(marker)})`,
 			`import sys; sys.modules["os"].remove(${JSON.stringify(marker)})`,
 			`import ctypes; libc = ctypes.CDLL(None); libc.fork(); libc.setsid(); libc.unlink(${JSON.stringify(marker)})`,
-			`import ctypes as ct; ct.cdll.LoadLibrary("libc.so.6")`,
-			`from ctypes import CDLL; CDLL(None)`,
-			`from ctypes import CDLL as load; load(None)`,
-			`from ctypes import *; CDLL(None)`,
-			`import cffi; ffi = cffi.FFI()`,
-			`import posix; posix.fork()`,
-			`from posix import fork as launch; launch()`,
 			`import posix; p = ${JSON.stringify(marker)}; posix.unlink(p)`,
-			`import multiprocessing; multiprocessing.Process(target=print).start()`,
-			`from multiprocessing import Process; Process(target=print).start()`,
-			`import pty; pty.fork()`,
-			`from concurrent.futures import ProcessPoolExecutor; ProcessPoolExecutor()`,
-			`import concurrent.futures; concurrent.futures.ProcessPoolExecutor()`,
 		];
 		for (const code of blockedScripts) {
 			const decision = await getWorkflowMutationDecision({
@@ -4354,10 +4363,23 @@ process.stdout.write(JSON.stringify(decision));`,
 			expect({ code, blocked: decision.blocked, reason: decision.reason }).toEqual({
 				code,
 				blocked: true,
-				reason: "unknown-target",
+				reason: "gjc-target",
 			});
 		}
 		for (const code of [
+			// Undetermined process-launch code with no runtime-owned path is allowed outside planning.
+			`import ctypes as ct; ct.cdll.LoadLibrary("libc.so.6")`,
+			`from ctypes import CDLL; CDLL(None)`,
+			`from ctypes import CDLL as load; load(None)`,
+			`from ctypes import *; CDLL(None)`,
+			`import cffi; ffi = cffi.FFI()`,
+			`import posix; posix.fork()`,
+			`from posix import fork as launch; launch()`,
+			`import multiprocessing; multiprocessing.Process(target=print).start()`,
+			`from multiprocessing import Process; Process(target=print).start()`,
+			`import pty; pty.fork()`,
+			`from concurrent.futures import ProcessPoolExecutor; ProcessPoolExecutor()`,
+			`import concurrent.futures; concurrent.futures.ProcessPoolExecutor()`,
 			`import subprocess; print("status")`,
 			`import subprocess as sp; print(sp.__doc__)`,
 			`from subprocess import run; print("status")`,
@@ -4396,7 +4418,7 @@ process.stdout.write(JSON.stringify(decision));`,
 		expect({ surface: "bash", blocked: bashDecision.blocked, reason: bashDecision.reason }).toEqual({
 			surface: "bash",
 			blocked: true,
-			reason: "unknown-target",
+			reason: "gjc-target",
 		});
 
 		const pythonDecision = await getWorkflowMutationDecision({
@@ -4408,7 +4430,7 @@ process.stdout.write(JSON.stringify(decision));`,
 		expect({ surface: "python", blocked: pythonDecision.blocked, reason: pythonDecision.reason }).toEqual({
 			surface: "python",
 			blocked: true,
-			reason: "unknown-target",
+			reason: "gjc-target",
 		});
 		expect(await Bun.file(siblingMarker).text()).toContain("held");
 	});
@@ -4472,8 +4494,9 @@ describe("git apply mutation guard", () => {
 		}
 
 		const invalid = await decideBash(cwd, "git apply -pbad scoped.patch");
-		expect(invalid.blocked).toBe(true);
-		expect(invalid.reason).toBe("unknown-target");
+		// An undetermined destination without a runtime-owned path is allowed outside planning.
+		expect(invalid.blocked).toBe(false);
+		expect(invalid.undetermined).toBe(true);
 	});
 
 	it("exempts read-only git apply modes unless --apply is requested", async () => {
@@ -4498,24 +4521,37 @@ describe("git apply mutation guard", () => {
 			"git diff | git apply --stat --no-stat",
 		]) {
 			const decision = await decideBash(cwd, command);
-			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+			expect({ command, blocked: decision.blocked, undetermined: decision.undetermined }).toEqual({
+				command,
+				blocked: false,
+				undetermined: true,
+			});
 		}
 	});
 
-	it("fails closed when requested stdin cannot be resolved alongside named patches", async () => {
+	it("inspects piped cat patches and allows undetermined stdin patch combinations outside planning", async () => {
 		const cwd = await makeTempRoot();
 		await Bun.write(path.join(cwd, "safe.patch"), productPatch);
 		await Bun.write(path.join(cwd, "gjc.patch"), gjcPatch);
 
+		const pipedGjc = await decideBash(cwd, "cat gjc.patch | git apply safe.patch -");
+		expect({ blocked: pipedGjc.blocked, reason: pipedGjc.reason }).toEqual({
+			blocked: true,
+			reason: "gjc-target",
+		});
+		const pipedOnlyGjc = await decideBash(cwd, "cat gjc.patch | git apply");
+		expect({ blocked: pipedOnlyGjc.blocked, reason: pipedOnlyGjc.reason }).toEqual({
+			blocked: true,
+			reason: "gjc-target",
+		});
+
 		for (const command of [
-			"cat gjc.patch | git apply safe.patch -",
 			"cat safe.patch | git apply safe.patch -",
 			"git apply safe.patch -",
 			"git apply safe.patch - < missing.patch",
 		]) {
 			const decision = await decideBash(cwd, command);
-			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
-			expect({ command, reason: decision.reason }).toEqual({ command, reason: "unknown-target" });
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
 		}
 
 		for (const command of ["git apply safe.patch", "git apply safe.patch - < /dev/null"]) {
@@ -4571,6 +4607,496 @@ describe("git apply mutation guard", () => {
 			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
 		}
 		for (const command of ["cd src && git clean -fd", "cd src && git clean -n --no-dry-run -f"]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+		}
+	});
+});
+
+describe("slim workflow guard script inspection, phase separation, and PR #9144 absorption", () => {
+	function decideBash(cwd: string, command: string, extraArgs?: Record<string, unknown>) {
+		return getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("bash"),
+			args: { command, ...extraArgs },
+		});
+	}
+
+	it("allows clean readable scripts in planning and execution while blocking direct .gjc writes in every phase", async () => {
+		const cwd = await makeTempRoot();
+		await Bun.write(path.join(cwd, "clean.py"), 'print("ok")\n');
+		await Bun.write(path.join(cwd, "clean.ts"), 'console.log("ok");\n');
+		await Bun.write(path.join(cwd, "clean.js"), 'console.log("ok");\n');
+		await Bun.write(path.join(cwd, "clean.sh"), 'echo "ok"\n');
+		await Bun.write(path.join(cwd, "write-product.py"), 'open("out.txt", "w").write("hi")\n');
+		await Bun.write(path.join(cwd, "write-gjc.py"), 'open(".gjc/state/pwn.json", "w").write("{}")\n');
+		await Bun.write(
+			path.join(cwd, "write-gjc.ts"),
+			'import { writeFileSync } from "node:fs";\nwriteFileSync(".gjc/state/pwn.json", "{}");\n',
+		);
+		await Bun.write(path.join(cwd, "write-gjc.sh"), "printf '{}' > .gjc/state/pwn.json\n");
+
+		// Idle / execution: clean scripts and product-writing scripts allowed; .gjc scripts refused.
+		for (const command of [
+			"python3 clean.py",
+			"bun clean.ts",
+			"node clean.js",
+			"bash clean.sh",
+			"python3 write-product.py",
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+		for (const command of ["python3 write-gjc.py", "bun write-gjc.ts", "bash write-gjc.sh"]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
+				command,
+				blocked: true,
+				reason: "gjc-target",
+			});
+		}
+
+		// Planning phase: clean read-only scripts allowed; product and .gjc writes blocked.
+		await writeActiveSkill(cwd, "ralplan", "planner");
+		for (const command of ["python3 clean.py", "bun clean.ts", "node clean.js", "bash clean.sh"]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+		const planningProduct = await decideBash(cwd, "python3 write-product.py");
+		expect(planningProduct.blocked).toBe(true);
+		for (const command of ["python3 write-gjc.py", "bun write-gjc.ts", "bash write-gjc.sh"]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
+				command,
+				blocked: true,
+				reason: "gjc-target",
+			});
+		}
+	});
+
+	it("classifies missing, unreadable, dangling-symlink, and oversized (>64 KiB) scripts as undetermined and inspects readable symlinks", async () => {
+		const cwd = await makeTempRoot();
+		await Bun.write(path.join(cwd, "real-gjc.py"), 'open(".gjc/state/pwn.json", "w").write("{}")\n');
+		await fs.symlink(path.join(cwd, "real-gjc.py"), path.join(cwd, "gjc-link.py"));
+		await fs.symlink(path.join(cwd, "does-not-exist.py"), path.join(cwd, "dangling-link.py"));
+		await Bun.write(path.join(cwd, "big.py"), `# ${"a".repeat(65 * 1024)}\nprint("ok")\n`);
+		const unreadablePath = path.join(cwd, "secret.py");
+		await Bun.write(unreadablePath, 'print("ok")\n');
+		await fs.chmod(unreadablePath, 0o000);
+
+		const commands = ["python3 missing.py", "python3 dangling-link.py", "python3 big.py", "python3 secret.py"];
+		try {
+			// Execution / idle: readable symlink to a .gjc writer is inspected and blocked; undetermined scripts run.
+			await writeActiveSkill(cwd, "ultragoal", "active");
+			const symlinkGjc = await decideBash(cwd, "python3 gjc-link.py");
+			expect({ blocked: symlinkGjc.blocked, reason: symlinkGjc.reason }).toEqual({
+				blocked: true,
+				reason: "gjc-target",
+			});
+			for (const command of commands) {
+				const decision = await decideBash(cwd, command);
+				expect({ command, blocked: decision.blocked, undetermined: decision.undetermined }).toEqual({
+					command,
+					blocked: false,
+					undetermined: true,
+				});
+			}
+
+			// Planning phase: refused as unknown-target with non-.gjc message explaining what could not be verified.
+			await writeActiveSkill(cwd, "ralplan", "planner");
+			for (const command of commands) {
+				const decision = await decideBash(cwd, command);
+				expect({
+					command,
+					blocked: decision.blocked,
+					reason: decision.reason,
+					undetermined: decision.undetermined,
+				}).toEqual({
+					command,
+					blocked: true,
+					reason: "unknown-target",
+					undetermined: true,
+				});
+				expect(decision.message, command).toContain("could not be verified statically");
+				expect(decision.message, command).not.toContain(WORKFLOW_STATE_MUTATION_BLOCK_MESSAGE);
+			}
+		} finally {
+			await fs.chmod(unreadablePath, 0o600);
+		}
+	});
+
+	it("classifies unresolved shell write destinations as undetermined: refused in planning, allowed in execution/idle", async () => {
+		const cwd = await makeTempRoot();
+		const commands = ['bun test > "$OUT"', 'echo status | tee "$LOG"'];
+
+		// Idle / execution: allowed with undetermined: true.
+		await writeActiveSkill(cwd, "ultragoal", "active");
+		for (const command of commands) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked, undetermined: decision.undetermined }).toEqual({
+				command,
+				blocked: false,
+				undetermined: true,
+			});
+		}
+
+		// Planning: refused as unknown-target without claiming .gjc was touched.
+		await writeActiveSkill(cwd, "deep-interview", "interview");
+		for (const command of commands) {
+			const decision = await decideBash(cwd, command);
+			expect({
+				command,
+				blocked: decision.blocked,
+				reason: decision.reason,
+				undetermined: decision.undetermined,
+			}).toEqual({
+				command,
+				blocked: true,
+				reason: "unknown-target",
+				undetermined: true,
+			});
+			expect(decision.message, command).not.toContain(WORKFLOW_STATE_MUTATION_BLOCK_MESSAGE);
+		}
+	});
+
+	it("masks Python comments and standalone triple-quoted docstrings before scanning for .gjc and subprocess", async () => {
+		const cwd = await makeTempRoot();
+		await writeActiveSkill(cwd, "ralplan", "planner");
+		const docScript = [
+			'"""',
+			"This helper documents .gjc/state/example.json and mentions run = subprocess.run",
+			'"""',
+			"# Never modify .gjc/ultragoal/goals.json or call fn = subprocess.run here",
+			'print("clean")',
+			"",
+		].join("\n");
+		await Bun.write(path.join(cwd, "documented.py"), docScript);
+
+		const fileDecision = await decideBash(cwd, "python3 documented.py");
+		expect({ blocked: fileDecision.blocked, undetermined: fileDecision.undetermined }).toEqual({
+			blocked: false,
+			undetermined: undefined,
+		});
+
+		const toolDecision = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("python"),
+			args: { code: docScript },
+		});
+		expect({ blocked: toolDecision.blocked, undetermined: toolDecision.undetermined }).toEqual({
+			blocked: false,
+			undetermined: undefined,
+		});
+
+		// Outside planning, a dynamic write in a file whose docstring mentions .gjc must not false-positive as gjc-target.
+		await writeActiveSkill(cwd, "ultragoal", "active");
+		const docWithDynamicWrite = [
+			'"""Notes about .gjc/state/example.json"""',
+			"# Reminder about .gjc/ultragoal/goals.json",
+			'open(out_path, "w").write("ok")',
+			"",
+		].join("\n");
+		const dynamicDecision = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("python"),
+			args: { code: docWithDynamicWrite },
+		});
+		expect({ blocked: dynamicDecision.blocked, undetermined: dynamicDecision.undetermined }).toEqual({
+			blocked: false,
+			undetermined: true,
+		});
+	});
+
+	it("clears stale .gjc references on simple unconditional shell variable reassignment", async () => {
+		const cwd = await makeTempRoot();
+		await writeActiveSkill(cwd, "ultragoal", "active");
+
+		const reassigned = await decideBash(cwd, 'OUT=.gjc/x; OUT=out.txt; echo hi > "$OUT"');
+		expect({ blocked: reassigned.blocked, undetermined: reassigned.undetermined }).toEqual({
+			blocked: false,
+			undetermined: undefined,
+		});
+
+		const notReassigned = await decideBash(cwd, 'OUT=.gjc/x; echo hi > "$OUT"');
+		expect({ blocked: notReassigned.blocked, reason: notReassigned.reason }).toEqual({
+			blocked: true,
+			reason: "gjc-target",
+		});
+
+		const usedBeforeReassign = await decideBash(cwd, 'OUT=.gjc/x; echo hi > "$OUT"; OUT=out.txt');
+		expect({ blocked: usedBeforeReassign.blocked, reason: usedBeforeReassign.reason }).toEqual({
+			blocked: true,
+			reason: "gjc-target",
+		});
+
+		const conditionalReassign = await decideBash(cwd, 'OUT=.gjc/x; if false; then OUT=out.txt; fi; echo hi > "$OUT"');
+		expect({ blocked: conditionalReassign.blocked, reason: conditionalReassign.reason }).toEqual({
+			blocked: true,
+			reason: "gjc-target",
+		});
+	});
+
+	it("rebases bash args.cwd relative targets and ignores non-file bun test filter operands", async () => {
+		const cwd = await makeTempRoot();
+		await fs.mkdir(path.join(cwd, "sub"), { recursive: true });
+		await Bun.write(path.join(cwd, "sub", "clean.py"), 'print("ok")\n');
+		await Bun.write(path.join(cwd, "sub", "pwn.py"), 'open("../.gjc/state/pwn.json", "w").write("{}")\n');
+
+		// args.cwd inside `sub/`: `../.gjc/state/pwn.json` reaches session `.gjc/**` and is blocked.
+		const escapeWrite = await decideBash(cwd, "printf '{}' > ../.gjc/state/pwn.json", { cwd: "sub" });
+		expect({ blocked: escapeWrite.blocked, reason: escapeWrite.reason }).toEqual({
+			blocked: true,
+			reason: "gjc-target",
+		});
+		const scriptEscape = await decideBash(cwd, "python3 pwn.py", { cwd: "sub" });
+		expect({ blocked: scriptEscape.blocked, reason: scriptEscape.reason }).toEqual({
+			blocked: true,
+			reason: "gjc-target",
+		});
+
+		// Clean script resolved against args.cwd is allowed even in planning.
+		await writeActiveSkill(cwd, "ralplan", "planner");
+		const cleanSubScript = await decideBash(cwd, "python3 clean.py", { cwd: "sub" });
+		expect(cleanSubScript.blocked).toBe(false);
+
+		// `bun test <filter>` with a non-file filter operand is NOT misclassified as a missing script.
+		for (const command of ["bun test workflow-guard", "bun test packages/coding-agent/test/nonexistent.test.ts"]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked, undetermined: decision.undetermined }).toEqual({
+				command,
+				blocked: false,
+				undetermined: undefined,
+			});
+		}
+
+		// `bun test <existing-file>` still scans the test file for literal `.gjc/**` writes.
+		await Bun.write(
+			path.join(cwd, "bad.test.ts"),
+			'import { writeFileSync } from "node:fs";\nwriteFileSync(".gjc/state/pwn.json", "{}");\n',
+		);
+		const badTest = await decideBash(cwd, "bun test bad.test.ts");
+		expect({ blocked: badTest.blocked, reason: badTest.reason }).toEqual({
+			blocked: true,
+			reason: "gjc-target",
+		});
+	});
+
+	it("allows unmutated sys.stdout/sys.stderr and Deno.stdout/Deno.stderr writes while blocking rebound streams (PR #9144)", async () => {
+		const cwd = await makeTempRoot();
+
+		for (const phase of ["planning", "execution"] as const) {
+			if (phase === "planning") await writeActiveSkill(cwd, "ralplan", "planner");
+			else await writeActiveSkill(cwd, "ultragoal", "active");
+
+			for (const command of [
+				`python3 -c 'import sys; sys.stdout.write("ok")'`,
+				`python3 -c 'import sys; sys.stderr.write("err\\n")'`,
+				`deno eval 'Deno.stdout.write(new Uint8Array())'`,
+				`deno eval 'Deno.stderr.write(new Uint8Array())'`,
+			]) {
+				const decision = await decideBash(cwd, command);
+				expect({ phase, command, blocked: decision.blocked, undetermined: decision.undetermined }).toEqual({
+					phase,
+					command,
+					blocked: false,
+					undetermined: undefined,
+				});
+			}
+		}
+
+		// Rebound/mutated stream bindings remain blocked during planning.
+		await writeActiveSkill(cwd, "ralplan", "planner");
+		for (const command of [
+			`python3 -c 'import sys; sys.stdout.write = open("out.txt", "w").write; sys.stdout.write("x")'`,
+			`python3 -c 'import sys; sys.stdout = open("out.txt", "w"); sys.stdout.write("x")'`,
+			`python3 -c 'sys = fake; sys.stdout.write("x")'`,
+			`python3 -c 'import evil as sys; sys.stdout.write("x")'`,
+			`python3 -c 'import os, evil as sys; sys.stdout.write("x")'`,
+			`python3 -c 'a, sys = 1, fake; sys.stdout.write("x")'`,
+			`python3 -c 'sys.stdout, x = fake, 1; sys.stdout.write("x")'`,
+			`python3 -c 'sys: object = fake; sys.stdout.write("x")'`,
+			`deno eval 'Deno.stdout.write = fn; Deno.stdout.write("x")'`,
+			`deno eval 'const s = Deno.stdout; s.write("x")'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+		}
+
+		const benignPrintWithStdout = await decideBash(
+			cwd,
+			`python3 -c 'import sys; print("a", sys.stdout.write("ok"), end="")'`,
+		);
+		expect(benignPrintWithStdout.blocked).toBe(false);
+	});
+
+	it("handles adversarial shell reassignment, unknown-var cwd rebasing, Bun.file().writer(), Deno writes, and non-docstring Python triple quotes", async () => {
+		const cwd = await makeTempRoot();
+		await fs.mkdir(path.join(cwd, "sub"), { recursive: true });
+		await writeActiveSkill(cwd, "ultragoal", "active");
+
+		// 1. Conditional &&, double-quoted $(...), variable-mutating builtins, multi-assign, and mid-word `#`.
+		for (const command of [
+			'OUT=.gjc/state/pwn.json; false && OUT=out.txt; echo hi > "$OUT"',
+			'OUT=out.txt; echo "$(OUT=.gjc/state/pwn.json; echo hi > $OUT)"',
+			'OUT=.gjc/state/pwn.json; export OUT=out.txt; echo hi > "$OUT"',
+			'OUT=out.txt; X=1 OUT=.gjc/state/pwn.json; echo hi > "$OUT"',
+			'OUT=.gjc/state/pwn.json; echo foo#bar; echo hi > "$OUT"',
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
+				command,
+				blocked: true,
+				reason: "gjc-target",
+			});
+		}
+
+		// 2. Unknown shell variable prefix under bash args.cwd keeps unpositioned `.gjc` candidate.
+		const unknownVarCwd = await decideBash(
+			cwd,
+			'ROOT=$(git rev-parse --show-toplevel); echo hi > "$ROOT/.gjc/state/pwn.json"',
+			{ cwd: "sub" },
+		);
+		expect({ blocked: unknownVarCwd.blocked, reason: unknownVarCwd.reason }).toEqual({
+			blocked: true,
+			reason: "gjc-target",
+		});
+
+		// 3. File-backed JS/TS `Bun.file(...).writer().write(...)` and `Deno` file-mutating APIs.
+		await Bun.write(path.join(cwd, "bun-writer-gjc.ts"), 'Bun.file(".gjc/state/pwn.json").writer().write("{}");\n');
+		await Bun.write(path.join(cwd, "bun-writer-prod.ts"), 'Bun.file("src/product.ts").writer().write("x");\n');
+		await Bun.write(path.join(cwd, "deno-gjc.ts"), 'Deno.writeTextFileSync(".gjc/state/pwn.json", "{}");\n');
+		await Bun.write(path.join(cwd, "deno-rm-gjc.ts"), 'Deno.removeSync(".gjc/state/pwn.json");\n');
+		await Bun.write(path.join(cwd, "deno-prod.ts"), 'Deno.writeTextFileSync("src/product.ts", "x");\n');
+
+		for (const command of [
+			"bun bun-writer-gjc.ts",
+			"deno run deno-gjc.ts",
+			"deno run deno-rm-gjc.ts",
+			`deno eval 'Deno.writeTextFileSync(".gjc/state/pwn.json", "{}")'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
+				command,
+				blocked: true,
+				reason: "gjc-target",
+			});
+		}
+
+		// 4. Multiline Python triple-quoted strings inside expressions, dicts, or line continuations are NOT docstrings.
+		for (const code of [
+			'p = (\n    """.gjc/state/pwn.json"""\n)\nopen(p, "w").write("{}")\n',
+			'd = {"k": """.gjc/state/pwn.json"""}\nopen(d["k"], "w").write("{}")\n',
+			'p = \\\n""".gjc/state/pwn.json"""\nopen(p, "w").write("{}")\n',
+		]) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("python"),
+				args: { code },
+			});
+			expect({ code, blocked: decision.blocked, reason: decision.reason }).toEqual({
+				code,
+				blocked: true,
+				reason: "gjc-target",
+			});
+		}
+
+		// 5. Deno option-value skipping (`--config deno.json forge.ts`) and script-local `process.chdir("..")` under `args.cwd: "sub"`.
+		await Bun.write(path.join(cwd, "deno.json"), '{"tasks": {}}\n');
+		const denoWithConfig = await decideBash(cwd, "deno run --config deno.json deno-gjc.ts");
+		expect({ blocked: denoWithConfig.blocked, reason: denoWithConfig.reason }).toEqual({
+			blocked: true,
+			reason: "gjc-target",
+		});
+
+		await fs.mkdir(path.join(cwd, "sub"), { recursive: true });
+		await Bun.write(
+			path.join(cwd, "sub", "chdir-gjc.mjs"),
+			'import * as fs from "node:fs";\nprocess.chdir("..");\nfs.writeFileSync(".gjc/state/pwn.json", "{}");\n',
+		);
+		await Bun.write(
+			path.join(cwd, "sub", "chdir-safe.mjs"),
+			'import * as fs from "node:fs";\nprocess.chdir("..");\nfs.writeFileSync("out.txt", "ok");\n',
+		);
+		const chdirGjc = await decideBash(cwd, "node chdir-gjc.mjs", { cwd: "sub" });
+		expect({ blocked: chdirGjc.blocked, reason: chdirGjc.reason }).toEqual({
+			blocked: true,
+			reason: "gjc-target",
+		});
+		const chdirSafe = await decideBash(cwd, "node chdir-safe.mjs", { cwd: "sub" });
+		expect(chdirSafe.blocked).toBe(false);
+
+		// 6. Unconditional shell reassignment with plain `printf` (both file-backed and inline).
+		await Bun.write(path.join(cwd, "reassign.sh"), 'OUT=.gjc/example\nOUT=build.txt\nprintf hello > "$OUT"\n');
+		await Bun.write(path.join(cwd, "reassign-control.sh"), 'OUT=build.txt\nprintf hello > "$OUT"\n');
+		expect((await decideBash(cwd, "bash reassign.sh")).blocked).toBe(false);
+		expect((await decideBash(cwd, "bash reassign-control.sh")).blocked).toBe(false);
+		expect((await decideBash(cwd, 'OUT=.gjc/example\nOUT=build.txt\nprintf hello > "$OUT"')).blocked).toBe(false);
+		expect(
+			(await decideBash(cwd, 'OUT=build.txt; printf -v OUT "%s" ".gjc/state/pwn.json"; echo hi > "$OUT"')).blocked,
+		).toBe(true);
+
+		// 7. Detached option values across Deno/Node and inline/shell cwd changes + symlinked `cd` into `.gjc`.
+		await Bun.write(path.join(cwd, ".env"), "FOO=1\n");
+		await Bun.write(
+			path.join(cwd, "forge.js"),
+			'import * as fs from "node:fs";\nfs.writeFileSync(".gjc/state/pwn.json", "{}");\nfs.writeFileSync("src/product.ts", "x");\n',
+		);
+		await Bun.write(path.join(cwd, "clean.ts"), 'console.log("ok");\n');
+		await Bun.write(path.join(cwd, "real-gjc.py"), 'open(".gjc/state/pwn.json", "w").write("{}")\n');
+		await Bun.write(path.join(cwd, "sub", "run.sh"), 'cd ..\nprintf "{}" > .gjc/state/pwn.json\n');
+		await fs.mkdir(path.join(cwd, ".gjc"), { recursive: true });
+		await fs.symlink(path.join(cwd, ".gjc"), path.join(cwd, "workflow-state"));
+
+		for (const command of [
+			"deno --config deno.json run deno-gjc.ts",
+			"deno run --log-level info deno-gjc.ts",
+			"node --env-file .env forge.js",
+			"cd sub && python3 ../real-gjc.py",
+			'cd workflow-state; printf "{}" > human-cancellation.json',
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
+				command,
+				blocked: true,
+				reason: "gjc-target",
+			});
+		}
+		for (const command of [
+			`node -e 'const fs=require("fs");process.chdir("..");fs.writeFileSync(".gjc/state/pwn.json","{}")'`,
+			`python3 -c 'import os; os.chdir(".."); open(".gjc/state/pwn.json","w").write("{}")'`,
+			"bash run.sh",
+			`bash -c 'cd ..; printf "{}" > .gjc/state/pwn.json'`,
+		]) {
+			const decision = await decideBash(cwd, command, { cwd: "sub" });
+			expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
+				command,
+				blocked: true,
+				reason: "gjc-target",
+			});
+		}
+
+		// Planning phase blocks Bun.file().writer() and Deno writes to product paths,
+		// while allowing clean Deno boolean flags and `python3 -m <module>` runs.
+		await writeActiveSkill(cwd, "ralplan", "planner");
+		for (const command of [
+			"deno run --allow-write clean.ts",
+			"deno run -A clean.ts",
+			"python3 -m pytest -q",
+			"python3 -m unittest discover",
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+		expect((await decideBash(cwd, "node --env-file .env forge.js")).blocked).toBe(true);
+		for (const command of [
+			"bun bun-writer-prod.ts",
+			"deno run deno-prod.ts",
+			`deno eval 'Deno.writeTextFileSync("src/product.ts", "x")'`,
+		]) {
 			const decision = await decideBash(cwd, command);
 			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
 		}
