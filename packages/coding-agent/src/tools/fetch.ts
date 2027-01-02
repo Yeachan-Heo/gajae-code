@@ -175,9 +175,9 @@ export function isReadableUrlPath(value: string): boolean {
 // A trailing `:range:raw` / `:raw:range` wins over a literal colon in the URL path, query, or
 // fragment; encode literal colon tails (for example `%3A1`) when they would otherwise parse.
 // A trailing `:raw` may follow a query or fragment, and range/compound selectors are peeled
-// after query/fragment trailing data too. A bare numeric suffix on an explicit-scheme host
-// is a URL port unless that host already has a port; scheme-less `www.` hosts keep historical
-// selector parsing, and a literal `:<digits>` path tail before `:raw` is preserved.
+// after query/fragment trailing data too. Bare numeric suffixes follow the historical
+// selector precedence (so append `/` before `:N` when the colon is a URL port), and a literal
+// `:<digits>` path tail before `:raw` is preserved.
 const URL_LINE_RANGE_CHUNK_RE = /^(\d+)(?:([-+])(\d+))?$/;
 
 export interface UrlLineRange {
@@ -321,35 +321,8 @@ function isAfterUrlQueryOrFragment(readPath: string, colonIndex: number): boolea
 	return boundary !== -1 && colonIndex > boundary;
 }
 
-/** True when a numeric range suffix lies inside an explicit scheme's host:port authority. */
-function isInUrlAuthorityWithScheme(readPath: string, colonIndex: number): boolean {
-	const schemeMatch = URL_SCHEME_PREFIX_RE.exec(readPath);
-	if (!schemeMatch) return false;
-	const authorityStart = schemeMatch[0].length;
-	const terminator = readPath.slice(authorityStart).search(/[/?#]/);
-	const authorityEnd = terminator === -1 ? readPath.length : authorityStart + terminator;
-	return colonIndex > authorityStart && colonIndex < authorityEnd;
-}
-
 function isBareNumericLineSelector(selector: string): boolean {
 	return /^\d+$/.test(selector);
-}
-
-/** True when the explicit-scheme base URL already contains a host:port authority. */
-function hasAuthorityPort(basePath: string): boolean {
-	const schemeMatch = URL_SCHEME_PREFIX_RE.exec(basePath);
-	if (!schemeMatch) return false;
-	const authorityStart = schemeMatch[0].length;
-	const terminator = basePath.slice(authorityStart).search(/[/?#]/);
-	const authorityEnd = terminator === -1 ? basePath.length : authorityStart + terminator;
-	const authority = basePath.slice(authorityStart, authorityEnd);
-	const atIndex = authority.lastIndexOf("@");
-	const hostPort = atIndex === -1 ? authority : authority.slice(atIndex + 1);
-	if (hostPort.startsWith("[")) {
-		const close = hostPort.indexOf("]");
-		return close !== -1 && hostPort[close + 1] === ":" && /^\d+$/.test(hostPort.slice(close + 2));
-	}
-	return /:\d+$/.test(hostPort);
 }
 
 /** Only colons inside the URL pathname are eligible for inner compound-selector peeling. */
@@ -378,15 +351,6 @@ function tryExtractEmbeddedUrlSelector(readPath: string): { path: string; sel?: 
 	let basePath = readPath.slice(0, lastColonIndex);
 	let selector = candidateSelector;
 	const baseValid = isReadableUrl(basePath);
-	if (
-		candidateKind === "range" &&
-		baseValid &&
-		isBareNumericLineSelector(candidateSelector) &&
-		isInUrlAuthorityWithScheme(readPath, lastColonIndex) &&
-		!hasAuthorityPort(basePath)
-	) {
-		return null;
-	}
 	const innerColonIndex = basePath.lastIndexOf(":");
 	if (innerColonIndex > 0) {
 		const innerSelector = basePath.slice(innerColonIndex + 1);

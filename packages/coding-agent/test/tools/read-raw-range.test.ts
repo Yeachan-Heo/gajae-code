@@ -8,7 +8,7 @@ import { InternalUrlRouter } from "@gajae-code/coding-agent/internal-urls";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
 import { parseReadUrlTarget } from "@gajae-code/coding-agent/tools/fetch";
-import { wrapToolWithMetaNotice } from "@gajae-code/coding-agent/tools/output-meta";
+import { formatTruncationMetaNotice, wrapToolWithMetaNotice } from "@gajae-code/coding-agent/tools/output-meta";
 import type { ReadToolDetails } from "@gajae-code/coding-agent/tools/read";
 import { ReadTool } from "@gajae-code/coding-agent/tools/read";
 import * as markit from "@gajae-code/coding-agent/utils/markit";
@@ -160,10 +160,11 @@ describe("read raw line ranges", () => {
 		);
 	});
 
-	it("keeps in-memory bounded raw head metadata on the selected range", async () => {
+	it("keeps in-memory bounded raw head metadata aligned with full source totals", async () => {
 		const archive = path.join(tmpDir, "oversized.tar.gz");
 		const lines = ["line 1", "line 2", "A".repeat(100_000), "line 4", "line 5", "line 6"];
 		const content = lines.join("\n");
+		const contentBytes = Buffer.byteLength(content);
 		await Bun.write(archive, await new Bun.Archive({ "docs/poem.txt": content }, { compress: "gzip" }).bytes());
 		const tool = new ReadTool(createSession(tmpDir));
 
@@ -175,12 +176,13 @@ describe("read raw line ranges", () => {
 		expect(onOversized.details?.meta?.truncation).toMatchObject({
 			direction: "head",
 			truncatedBy: "bytes",
-			totalLines: 3,
-			totalBytes: Buffer.byteLength(lines.slice(2, 5).join("\n")),
+			totalLines: 6,
+			totalBytes: contentBytes,
 			outputLines: 1,
 			outputBytes: 51_200,
 			maxBytes: 51_200,
 			shownRange: { start: 3, end: 3 },
+			nextOffset: 4,
 		});
 
 		const beforeOversized = await tool.execute("archive-cap-before", {
@@ -190,7 +192,8 @@ describe("read raw line ranges", () => {
 		expect(textOf(beforeOversized)).toBe("line 2");
 		expect(beforeOversized.details?.meta?.truncation).toMatchObject({
 			direction: "head",
-			totalLines: 4,
+			totalLines: 6,
+			totalBytes: contentBytes,
 			outputLines: 1,
 			outputBytes: 6,
 			maxBytes: 51_200,
@@ -210,7 +213,7 @@ describe("read raw line ranges", () => {
 			);
 			const wrappedText = textOf(wrappedResult);
 			expect(wrappedText).toContain("line 2");
-			expect(wrappedText).toContain("50.0KB limit");
+			expect(wrappedText).toContain("Showing lines 2-2 of 6 (50.0KB limit)");
 			expect(wrappedText).not.toContain("6B limit");
 		} finally {
 			await settings.close();
@@ -231,12 +234,116 @@ describe("read raw line ranges", () => {
 			expect(textOf(internalResult)).toBe("A".repeat(51_200));
 			expect(internalResult.details?.meta?.truncation).toMatchObject({
 				direction: "head",
-				totalLines: 3,
+				totalLines: 6,
+				totalBytes: contentBytes,
 				outputLines: 1,
 				outputBytes: 51_200,
 				maxBytes: 51_200,
 				shownRange: { start: 3, end: 3 },
 				nextOffset: 4,
+			});
+		} finally {
+			resolveSpy.mockRestore();
+		}
+	});
+
+	it("keeps bounded raw head cap notices coherent for late ranges", async () => {
+		const lines = Array.from({ length: 20 }, (_, index) =>
+			index === 9 ? "A".repeat(3 * 1024 * 1024) : `line ${index + 1}`,
+		);
+		const content = lines.join("\n");
+		const contentBytes = Buffer.byteLength(content);
+		const file = path.join(tmpDir, "late-range.txt");
+		await fsp.writeFile(file, content);
+		const fileBytes = (await fsp.stat(file)).size;
+		const archive = path.join(tmpDir, "late-range.tar.gz");
+		await Bun.write(archive, await new Bun.Archive({ "docs/x.txt": content }, { compress: "gzip" }).bytes());
+		const tool = new ReadTool(createSession(tmpDir));
+
+		const local = await tool.execute("late-local", { path: `${file}:10-12:raw`, truncation: "head" });
+		expect(textOf(local)).toContain("Raw read capped at 2.0MB of 3.0MB");
+		const localMeta = local.details?.meta?.truncation;
+		expect(localMeta).toMatchObject({
+			direction: "head",
+			totalLines: 20,
+			totalBytes: fileBytes,
+			outputLines: 1,
+			outputBytes: 2 * 1024 * 1024,
+			maxBytes: 2 * 1024 * 1024,
+			shownRange: { start: 10, end: 10 },
+			nextOffset: 11,
+		});
+		expect(formatTruncationMetaNotice(localMeta!)).toBe(
+			"Showing lines 10-10 of 20 (2.0MB limit). Use :11 to continue",
+		);
+
+		const archiveResult = await tool.execute("late-archive", {
+			path: `${archive}:docs/x.txt:10-12:raw`,
+			truncation: "head",
+		});
+		const archiveMeta = archiveResult.details?.meta?.truncation;
+		expect(archiveMeta).toMatchObject({
+			direction: "head",
+			totalLines: 20,
+			totalBytes: contentBytes,
+			outputLines: 1,
+			outputBytes: 51_200,
+			maxBytes: 51_200,
+			shownRange: { start: 10, end: 10 },
+			nextOffset: 11,
+		});
+		expect(formatTruncationMetaNotice(archiveMeta!)).toBe(
+			"Showing lines 10-10 of 20 (50.0KB limit). Use :11 to continue",
+		);
+
+		const settings = Settings.isolated({
+			"read.summarize.enabled": false,
+			"tools.artifactSpillThreshold": 4096,
+			"tools.maxInlineResultBytes": 4096,
+		});
+		try {
+			const wrapped = wrapToolWithMetaNotice(new ReadTool(createSession(tmpDir, settings)));
+			const wrappedResult = await wrapped.execute(
+				"late-local-wrapped",
+				{ path: `${file}:10-12:raw`, truncation: "head" },
+				undefined,
+				undefined,
+				createContext(settings, tmpDir),
+			);
+			const wrappedText = textOf(wrappedResult);
+			expect(wrappedText).toContain("Showing lines 10-10 of 20 (2.0MB limit). Use :11 to continue");
+			expect(wrappedText).not.toContain("10-10 of 3");
+
+			const wrappedArchive = await wrapped.execute(
+				"late-archive-wrapped",
+				{ path: `${archive}:docs/x.txt:10-12:raw`, truncation: "head" },
+				undefined,
+				undefined,
+				createContext(settings, tmpDir),
+			);
+			expect(textOf(wrappedArchive)).toContain("Showing lines 10-10 of 20 (50.0KB limit). Use :11 to continue");
+		} finally {
+			await settings.close();
+		}
+
+		const router = InternalUrlRouter.instance();
+		const resolveSpy = vi.spyOn(router, "resolve").mockResolvedValue({
+			url: "artifact://4",
+			sourcePath: path.join(tmpDir, "artifacts", "4.bash.log"),
+			content,
+			contentType: "text/plain",
+		});
+		try {
+			const internal = await tool.execute("late-internal", { path: "artifact://4:10-12:raw", truncation: "head" });
+			expect(internal.details?.meta?.truncation).toMatchObject({
+				direction: "head",
+				totalLines: 20,
+				totalBytes: contentBytes,
+				outputLines: 1,
+				outputBytes: 51_200,
+				maxBytes: 51_200,
+				shownRange: { start: 10, end: 10 },
+				nextOffset: 11,
 			});
 		} finally {
 			resolveSpy.mockRestore();
@@ -451,8 +558,9 @@ describe("read raw line ranges", () => {
 			limit: 2,
 		});
 		expect(parseReadUrlTarget("https://example.com:8080")).toEqual({
-			path: "https://example.com:8080",
+			path: "https://example.com",
 			raw: false,
+			offset: 8080,
 		});
 		expect(parseReadUrlTarget("www.example.com:8080:raw")).toEqual({
 			path: "www.example.com:8080",
@@ -465,12 +573,14 @@ describe("read raw line ranges", () => {
 			limit: 2,
 		});
 		expect(parseReadUrlTarget("https://[2606:4700:4700::1111]:8443")).toEqual({
-			path: "https://[2606:4700:4700::1111]:8443",
+			path: "https://[2606:4700:4700::1111]",
 			raw: false,
+			offset: 8443,
 		});
 		expect(parseReadUrlTarget("https://user:pass@localhost:3000")).toEqual({
-			path: "https://user:pass@localhost:3000",
+			path: "https://user:pass@localhost",
 			raw: false,
+			offset: 3000,
 		});
 		expect(parseReadUrlTarget("https://example.com/page?x=1:5-8")).toEqual({
 			path: "https://example.com/page?x=1",
@@ -719,6 +829,7 @@ describe("read raw line ranges", () => {
 			"B".repeat(500_000),
 		];
 		await fsp.writeFile(file, lines.join("\n"));
+		const fileBytes = (await fsp.stat(file)).size;
 		const tool = new ReadTool(createSession(tmpDir));
 
 		const beforeOversized = await tool.execute("bounded-cap-before", { path: `${file}:1-5:raw` });
@@ -727,7 +838,8 @@ describe("read raw line ranges", () => {
 		expect(beforeMeta).toMatchObject({
 			direction: "head",
 			truncatedBy: "bytes",
-			totalLines: 5,
+			totalLines: 10,
+			totalBytes: fileBytes,
 			outputLines: 2,
 			shownRange: { start: 1, end: 2 },
 			nextOffset: 3,
@@ -741,10 +853,12 @@ describe("read raw line ranges", () => {
 		expect(oversizedMeta).toMatchObject({
 			direction: "head",
 			truncatedBy: "bytes",
-			totalLines: 3,
+			totalLines: 10,
+			totalBytes: fileBytes,
 			outputLines: 1,
 			outputBytes: 2 * 1024 * 1024,
 			shownRange: { start: 3, end: 3 },
+			nextOffset: 4,
 			maxBytes: 2 * 1024 * 1024,
 		});
 
