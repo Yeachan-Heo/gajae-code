@@ -1528,13 +1528,14 @@ function collectArchiveExtractionWrites(
 	command: string,
 	targets: ExtractedTargets,
 	onTargetPath?: (rawPath: string, position: number) => void,
+	mapTargetPath?: (rawPath: string, position: number) => string,
 ): void {
 	for (const match of command.matchAll(BASH_ARCHIVE_COMMAND_RE)) {
 		const matchIndex = match.index ?? 0;
 		if (!shellSyntaxPosition(command, matchIndex)) continue;
 		const before = snapshotTargetPathCounts(targets);
 		extractArchiveExtractionTargets((match[1] ?? "").toLowerCase(), match[2] ?? "", targets);
-		recordAddedTargetGlobPaths(targets, before, matchIndex, onTargetPath);
+		recordAddedTargetGlobPaths(targets, before, matchIndex, onTargetPath, mapTargetPath);
 	}
 }
 
@@ -1615,13 +1616,14 @@ function collectDownloaderWrites(
 	command: string,
 	targets: ExtractedTargets,
 	onTargetPath?: (rawPath: string, position: number) => void,
+	mapTargetPath?: (rawPath: string, position: number) => string,
 ): void {
 	for (const match of command.matchAll(BASH_DOWNLOADER_COMMAND_RE)) {
 		const matchIndex = match.index ?? 0;
 		if (!shellSyntaxPosition(command, matchIndex)) continue;
 		const before = snapshotTargetPathCounts(targets);
 		extractDownloaderTargets((match[1] ?? "").toLowerCase(), match[2] ?? "", targets);
-		recordAddedTargetGlobPaths(targets, before, matchIndex, onTargetPath);
+		recordAddedTargetGlobPaths(targets, before, matchIndex, onTargetPath, mapTargetPath);
 	}
 }
 
@@ -3319,13 +3321,14 @@ function collectFindMutationWrites(
 	depth: number,
 	perlStartupConfigured: boolean,
 	onTargetPath?: (rawPath: string, position: number) => void,
+	mapTargetPath?: (rawPath: string, position: number) => string,
 ): void {
 	for (const match of command.matchAll(BASH_FIND_COMMAND_RE)) {
 		const matchIndex = match.index ?? 0;
 		if (!shellSyntaxPosition(command, matchIndex)) continue;
 		const before = snapshotTargetPathCounts(targets);
 		extractFindMutationTargets(match[1] ?? "", targets, depth, perlStartupConfigured);
-		recordAddedTargetGlobPaths(targets, before, matchIndex, onTargetPath);
+		recordAddedTargetGlobPaths(targets, before, matchIndex, onTargetPath, mapTargetPath);
 	}
 }
 
@@ -4421,6 +4424,7 @@ function collectSedScriptWrites(
 	command: string,
 	targets: ExtractedTargets,
 	onTargetPath?: (rawPath: string, position: number) => void,
+	mapTargetPath?: (rawPath: string, position: number) => string,
 ): void {
 	for (const match of command.matchAll(BASH_SED_COMMAND_RE)) {
 		const matchIndex = match.index ?? 0;
@@ -4439,7 +4443,7 @@ function collectSedScriptWrites(
 			if (writePath && !isDeviceSinkPath(writePath)) addPath(targets, writePath);
 			else if (!writePath) targets.unknown = true;
 		}
-		recordAddedTargetGlobPaths(targets, before, matchIndex, onTargetPath);
+		recordAddedTargetGlobPaths(targets, before, matchIndex, onTargetPath, mapTargetPath);
 	}
 }
 
@@ -5022,6 +5026,7 @@ function collectAwkProgramWrites(
 	command: string,
 	targets: ExtractedTargets,
 	onTargetPath?: (rawPath: string, position: number) => void,
+	mapTargetPath?: (rawPath: string, position: number) => string,
 ): void {
 	for (const match of command.matchAll(BASH_AWK_COMMAND_RE)) {
 		const matchIndex = match.index ?? 0;
@@ -5048,7 +5053,7 @@ function collectAwkProgramWrites(
 				if (!isDeviceSinkPath(destination)) addPath(targets, destination);
 			}
 		}
-		recordAddedTargetGlobPaths(targets, before, matchIndex, onTargetPath);
+		recordAddedTargetGlobPaths(targets, before, matchIndex, onTargetPath, mapTargetPath);
 	}
 }
 
@@ -5935,6 +5940,31 @@ function extractBashTargets(
 	const shellGlobContext: ShellGlobPathContext = { cwdAt: cwdForMasked, pwdState: shellPwdState };
 	const recordGlobPathAt = (rawPath: string, position: number): void =>
 		recordShellGlobPath(targets, rawPath, position, shellGlobContext);
+	const normalizeTargetPathAt = (rawPath: string, position: number): string => {
+		if (!rawPath || path.isAbsolute(rawPath)) return rawPath;
+		const positionCwd = cwdForMasked(position);
+		if (
+			positionCwd === cwd ||
+			(positionCwd === null && cwd === null) ||
+			(positionCwd === undefined && cwd === undefined)
+		)
+			return rawPath;
+		if (positionCwd === null || positionCwd === undefined) {
+			targets.explicitMutation = true;
+			targets.unresolved = true;
+			addUndeterminedDetail(targets, "A command target could not be resolved against the shell working directory.");
+			return rawPath;
+		}
+		const resolved = resolveRawPath(positionCwd, rawPath);
+		if (resolved.unknown || !resolved.absolutePath) {
+			targets.explicitMutation = true;
+			targets.unresolved = true;
+			addUndeterminedDetail(targets, "A command target could not be resolved against the shell working directory.");
+			return rawPath;
+		}
+		if (typeof cwd === "string") return path.relative(cwd, resolved.absolutePath) || ".";
+		return resolved.absolutePath;
+	};
 	if (followShellLoads) collectFileBackedShellPathReferences(heredoc.masked, targets);
 	else collectGjcPathReferences(stripShellCommentNoise(heredoc.masked), targets);
 	const scanned = maskQuotedSpans(heredoc.masked);
@@ -6030,7 +6060,7 @@ function extractBashTargets(
 			targets.unknown = true;
 		} else if (!isDeviceSinkPath(cleaned)) {
 			targets.explicitMutation = true;
-			addPath(targets, cleaned);
+			addPath(targets, normalizeTargetPathAt(cleaned, match.index ?? 0));
 			recordGlobPathAt(cleaned, match.index ?? 0);
 		}
 	}
@@ -6054,7 +6084,7 @@ function extractBashTargets(
 				targets.unknown = true;
 			} else if (!isDeviceSinkPath(outputPath)) {
 				targets.explicitMutation = true;
-				addPath(targets, outputPath);
+				addPath(targets, normalizeTargetPathAt(outputPath, match.index ?? 0));
 				recordGlobPathAt(outputPath, match.index ?? 0);
 			}
 		}
@@ -6067,7 +6097,7 @@ function extractBashTargets(
 		const target = [...parts].reverse().find(part => part && !part.startsWith("-"));
 		if (target) {
 			if (hasUnresolvedShellExpansion(target)) targets.unresolved = true;
-			addPath(targets, target);
+			addPath(targets, normalizeTargetPathAt(target, match.index ?? 0));
 			recordGlobPathAt(target, match.index ?? 0);
 		} else targets.unknown = true;
 	}
@@ -6085,7 +6115,7 @@ function extractBashTargets(
 			targets.unknown = true;
 		} else if (!isDeviceSinkPath(cleaned)) {
 			targets.explicitMutation = true;
-			addPath(targets, cleaned);
+			addPath(targets, normalizeTargetPathAt(cleaned, match.index ?? 0));
 			recordGlobPathAt(cleaned, match.index ?? 0);
 		}
 	}
@@ -6107,8 +6137,9 @@ function extractBashTargets(
 				const cleaned = cleanShellWord(writePath);
 				if (!cleaned) targets.unknown = true;
 				else {
-					addPath(targets, cleaned);
-					addRecursivePath(targets, cleaned);
+					const normalized = normalizeTargetPathAt(cleaned, match.index ?? 0);
+					addPath(targets, normalized);
+					addRecursivePath(targets, normalized);
 					recordGlobPathAt(cleaned, match.index ?? 0);
 				}
 			}
@@ -6118,8 +6149,9 @@ function extractBashTargets(
 				const cleanedDestination = cleanShellWord(destination);
 				if (!cleanedDestination) targets.unknown = true;
 				else {
-					addPath(targets, cleanedDestination);
-					addRecursivePath(targets, cleanedDestination);
+					const normalized = normalizeTargetPathAt(cleanedDestination, match.index ?? 0);
+					addPath(targets, normalized);
+					addRecursivePath(targets, normalized);
 					recordGlobPathAt(cleanedDestination, match.index ?? 0);
 				}
 				if (plan.removeSourceFiles) {
@@ -6128,8 +6160,9 @@ function extractBashTargets(
 						const cleanedSource = cleanShellWord(source);
 						if (!cleanedSource) targets.unknown = true;
 						else {
-							addPath(targets, cleanedSource);
-							addRecursivePath(targets, cleanedSource);
+							const normalized = normalizeTargetPathAt(cleanedSource, match.index ?? 0);
+							addPath(targets, normalized);
+							addRecursivePath(targets, normalized);
 							recordGlobPathAt(cleanedSource, match.index ?? 0);
 						}
 					}
@@ -6162,7 +6195,7 @@ function extractBashTargets(
 			const cleaned = cleanShellWord(part);
 			if (!cleaned || cleaned.startsWith("-") || /^\d*[<>]/.test(cleaned)) continue;
 			if (hasUnresolvedShellExpansion(part)) targets.unresolved = true;
-			addAliasSource(targets, cleaned);
+			addAliasSource(targets, normalizeTargetPathAt(cleaned, match.index ?? 0));
 			recordGlobPathAt(cleaned, match.index ?? 0);
 		}
 		const recursiveRemoval =
@@ -6179,8 +6212,9 @@ function extractBashTargets(
 			// not argument paths; their targets are captured by the redirect scanners.
 			if (/^\d*[<>]/.test(cleaned)) continue;
 			if (hasUnresolvedShellExpansion(part)) targets.unresolved = true;
-			addPath(targets, cleaned);
-			if (recursiveRemoval) addRecursivePath(targets, cleaned);
+			const normalized = normalizeTargetPathAt(cleaned, match.index ?? 0);
+			addPath(targets, normalized);
+			if (recursiveRemoval) addRecursivePath(targets, normalized);
 			recordGlobPathAt(cleaned, match.index ?? 0);
 			extractedTarget = true;
 		}
@@ -6189,9 +6223,16 @@ function extractBashTargets(
 		// fail closed rather than allowing a targetless mutation through planning.
 		if (!extractedTarget) targets.unknown = true;
 	}
-	collectFindMutationWrites(heredoc.masked, targets, depth, perlStartupConfigured, recordGlobPathAt);
-	collectArchiveExtractionWrites(heredoc.masked, targets, recordGlobPathAt);
-	collectDownloaderWrites(heredoc.masked, targets, recordGlobPathAt);
+	collectFindMutationWrites(
+		heredoc.masked,
+		targets,
+		depth,
+		perlStartupConfigured,
+		recordGlobPathAt,
+		normalizeTargetPathAt,
+	);
+	collectArchiveExtractionWrites(heredoc.masked, targets, recordGlobPathAt, normalizeTargetPathAt);
+	collectDownloaderWrites(heredoc.masked, targets, recordGlobPathAt, normalizeTargetPathAt);
 	if (followShellLoads) {
 		collectFileBackedShellLoads(command, targets, depth, perlStartupConfigured, cwdForCommand, envLiterals);
 		collectFileBackedShellPrograms(heredoc.masked, targets, depth, perlStartupConfigured, cwdForMasked, envLiterals);
@@ -6210,8 +6251,8 @@ function extractBashTargets(
 		rawEnv,
 		shellPwdState,
 	);
-	collectSedScriptWrites(heredoc.masked, targets, recordGlobPathAt);
-	collectAwkProgramWrites(heredoc.masked, targets, recordGlobPathAt);
+	collectSedScriptWrites(heredoc.masked, targets, recordGlobPathAt, normalizeTargetPathAt);
+	collectAwkProgramWrites(heredoc.masked, targets, recordGlobPathAt, normalizeTargetPathAt);
 	if (typeof cwd === "string") extractGitNonApplyMutationTargets(scanned.dequoted, cwd, targets);
 	return targets;
 }
@@ -9066,22 +9107,20 @@ function recordAddedTargetGlobPaths(
 	before: TargetPathSnapshot,
 	position: number,
 	onTargetPath?: (rawPath: string, position: number) => void,
+	mapTargetPath?: (rawPath: string, position: number) => string,
 ): void {
-	if (!onTargetPath) return;
-	for (let index = before.paths; index < targets.paths.length; index++) {
-		const rawPath = targets.paths[index];
-		if (rawPath !== undefined) onTargetPath(rawPath, position);
-	}
-	const recursivePaths = targets.recursivePaths ?? [];
-	for (let index = before.recursivePaths; index < recursivePaths.length; index++) {
-		const rawPath = recursivePaths[index];
-		if (rawPath !== undefined) onTargetPath(rawPath, position);
-	}
-	const aliasSources = targets.aliasSources ?? [];
-	for (let index = before.aliasSources; index < aliasSources.length; index++) {
-		const rawPath = aliasSources[index];
-		if (rawPath !== undefined) onTargetPath(rawPath, position);
-	}
+	const process = (list: string[], start: number): void => {
+		for (let index = start; index < list.length; index++) {
+			const rawPath = list[index];
+			if (rawPath === undefined) continue;
+			onTargetPath?.(rawPath, position);
+			const mapped = mapTargetPath?.(rawPath, position);
+			if (mapped !== undefined) list[index] = mapped;
+		}
+	};
+	process(targets.paths, before.paths);
+	if (targets.recursivePaths) process(targets.recursivePaths, before.recursivePaths);
+	if (targets.aliasSources) process(targets.aliasSources, before.aliasSources);
 }
 
 async function isBlockedGjcPath(cwd: string, rawPath: string): Promise<boolean> {
@@ -13392,6 +13431,69 @@ async function decideWorkflowMutationPolicy(input: WorkflowMutationPolicyInput):
 	};
 }
 
+function resolveBashEffectiveCwd(cwd: string, args: unknown): string | null {
+	const rawCwd = getRecord(args)?.cwd;
+	if (rawCwd === undefined || rawCwd === null) return cwd;
+	if (typeof rawCwd !== "string") return null;
+	if (!rawCwd) return cwd;
+	try {
+		return resolveToCwd(rawCwd, cwd);
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Shell extraction runs with the shell's effective cwd (`args.cwd`), but policy
+ * checks, allowlists, and workflow state stay rooted at the session cwd. Re-express
+ * relative shell targets against the session cwd before policy sees them.
+ */
+function rebaseShellTargetPaths(targets: ExtractedTargets, shellCwd: string | null, sessionCwd: string): void {
+	if (shellCwd === sessionCwd) return;
+	const expandCwdTokens = (value: string): string =>
+		shellCwd === null
+			? value
+			: value
+					.replace(/\$(?:\{PWD\}|PWD\b)/g, shellCwd)
+					.replace(/\$\(\s*pwd\s*\)/g, shellCwd)
+					.replace(/`\s*pwd\s*`/g, shellCwd);
+	let unknownRelative = false;
+	const mapPath = (rawPath: string): string => {
+		if (!rawPath || path.isAbsolute(rawPath)) return rawPath;
+		if (shellCwd === null) {
+			unknownRelative = true;
+			return rawPath;
+		}
+		const resolved = resolveRawPath(shellCwd, expandCwdTokens(rawPath));
+		if (resolved.unknown || !resolved.absolutePath) {
+			unknownRelative = true;
+			return rawPath;
+		}
+		return path.relative(sessionCwd, resolved.absolutePath) || ".";
+	};
+	targets.paths = targets.paths.map(mapPath);
+	if (targets.recursivePaths) targets.recursivePaths = targets.recursivePaths.map(mapPath);
+	if (targets.aliasSources) targets.aliasSources = targets.aliasSources.map(mapPath);
+	if (targets.pathReferences) {
+		targets.pathReferences = targets.pathReferences.map(reference => {
+			const normalized = normalizeGjcReferencePath(reference) ?? reference;
+			if (path.isAbsolute(normalized)) return reference;
+			if (shellCwd === null) {
+				unknownRelative = true;
+				return reference;
+			}
+			const resolved = resolveRawPath(shellCwd, expandCwdTokens(normalized));
+			if (resolved.unknown || !resolved.absolutePath) return reference;
+			return path.relative(sessionCwd, resolved.absolutePath) || ".";
+		});
+	}
+	if (unknownRelative) {
+		targets.explicitMutation = true;
+		targets.unresolved = true;
+		addUndeterminedDetail(targets, "A command target could not be resolved against the command working directory.");
+	}
+}
+
 async function recordBlockedWorkflowMutation(input: {
 	cwd: string;
 	sessionId?: string | null;
@@ -13416,13 +13518,18 @@ export async function getWorkflowMutationDecision(
 ): Promise<WorkflowMutationDecision> {
 	if (!BLOCKED_TOOL_NAMES.has(input.tool.name)) return { blocked: false, targets: [] };
 	const envLiterals = shellEnvLiterals(getRecord(input.args)?.env);
-	const targets = extractTargets(input.tool, input.args, input.cwd);
+	const shellCwd = input.tool.name === "bash" ? resolveBashEffectiveCwd(input.cwd, input.args) : undefined;
+	const targets =
+		input.tool.name === "bash"
+			? extractBashTargets(input.args, 0, false, shellCwd)
+			: extractTargets(input.tool, input.args, input.cwd);
 	if (input.tool.name === "bash") {
 		const command = safeString(getRecord(input.args)?.command);
+		const patchCwd: string = shellCwd === null || shellCwd === undefined ? input.cwd : shellCwd;
 		if (command.trim()) {
 			const heredoc = maskHeredocBodies(command);
 			const scanned = maskQuotedSpans(heredoc.masked);
-			await collectPatchApplicationWrites(command, scanned.dequoted, scanned.masked, input.cwd, targets);
+			await collectPatchApplicationWrites(command, scanned.dequoted, scanned.masked, patchCwd, targets);
 			const seenNestedCommands = new Set<string>();
 			for (const nestedCommand of targets.nestedCommands ?? []) {
 				if (!nestedCommand.trim() || seenNestedCommands.has(nestedCommand)) continue;
@@ -13433,7 +13540,7 @@ export async function getWorkflowMutationDecision(
 					nestedCommand,
 					nestedScanned.dequoted,
 					nestedScanned.masked,
-					input.cwd,
+					patchCwd,
 					targets,
 				);
 			}
@@ -13446,6 +13553,9 @@ export async function getWorkflowMutationDecision(
 			envLiterals,
 		);
 		mergeExtractedTargets(targets, scriptTargets);
+	}
+	if (input.tool.name === "bash" && shellCwd !== undefined) {
+		rebaseShellTargetPaths(targets, shellCwd, input.cwd);
 	}
 	const guardContext =
 		input.guardContext ??

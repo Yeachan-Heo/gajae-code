@@ -2407,6 +2407,88 @@ describe("workflow mutation guard", () => {
 		});
 	});
 
+	it("anchors shell targets at the Bash cwd while keeping workflow state rooted at the session cwd", async () => {
+		const execCwd = await makeTempRoot();
+		await writeActiveSkill(execCwd, "ultragoal", "executing");
+		const planCwd = await makeTempRoot();
+		await writeActiveSkill(planCwd, "ralplan", "planner");
+		for (const cwd of [execCwd, planCwd]) {
+			await fs.mkdir(path.join(cwd, ".gjc", "state"), { recursive: true });
+			await fs.mkdir(path.join(cwd, "wr"), { recursive: true });
+			await fs.mkdir(path.join(cwd, "tt2"), { recursive: true });
+			await Bun.write(path.join(cwd, ".gjc", "state", "x"), "x");
+			await Bun.write(path.join(cwd, "wr", "a.txt"), "a");
+			await Bun.write(
+				path.join(cwd, "wr", "only.py"),
+				"from pathlib import Path\nPath('.gjc/out.txt').write_text('x')\n",
+			);
+			await Bun.write(
+				path.join(cwd, "wr", "up.py"),
+				"from pathlib import Path\nPath('../.gjc/state/x').write_text('x')\n",
+			);
+			await Bun.write(
+				path.join(cwd, "wr", "check.py"),
+				"from pathlib import Path\nPath('out.txt').write_text('x')\n",
+			);
+			await Bun.write(
+				path.join(cwd, "tt2", "a.test.ts"),
+				"import * as fs from 'node:fs';\nfs.writeFileSync('../.gjc/state/x', 'x');\n",
+			);
+		}
+		const decide = (cwd: string, command: string, extra: Record<string, unknown> = {}) =>
+			getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("bash"),
+				args: { command, ...extra },
+			});
+		for (const [command, commandCwd] of [
+			["rm -rf state", ".gjc"],
+			["rm -f ../.gjc/state/x", "wr"],
+			["cd .. && rm -rf .gjc", "wr"],
+			["python3 up.py", "wr"],
+		] as Array<[string, string]>) {
+			for (const cwd of [execCwd, planCwd]) {
+				const decision = await decide(cwd, command, { cwd: commandCwd });
+				expect({ command, cwd: commandCwd, blocked: decision.blocked, reason: decision.reason }).toEqual({
+					command,
+					cwd: commandCwd,
+					blocked: true,
+					reason: "gjc-target",
+				});
+			}
+		}
+		for (const cwd of [execCwd, planCwd]) {
+			const bunTest = await decide(cwd, "bun test ./a.test.ts", { cwd: "tt2" });
+			expect({ blocked: bunTest.blocked, reason: bunTest.reason }).toEqual({
+				blocked: true,
+				reason: "gjc-target",
+			});
+		}
+		for (const command of ["python3 only.py", "python3 check.py", "rm -f a.txt", "rm -rf .*"]) {
+			const execDecision = await decide(execCwd, command, { cwd: "wr" });
+			expect({ command, blocked: execDecision.blocked }).toEqual({ command, blocked: false });
+			const planDecision = await decide(planCwd, command, { cwd: "wr" });
+			expect({ command, blocked: planDecision.blocked, reason: planDecision.reason }).toEqual({
+				command,
+				blocked: true,
+				reason: "phase-boundary",
+			});
+		}
+		const tempDecision = await decide(execCwd, "echo x > /tmp/gjc-guard-cwd-probe", { cwd: "wr" });
+		expect(tempDecision.blocked).toBe(false);
+		const unknownExec = await decide(execCwd, "rm -f a.txt", { cwd: "local://example/root" });
+		expect({ blocked: unknownExec.blocked, undetermined: unknownExec.undetermined }).toEqual({
+			blocked: false,
+			undetermined: true,
+		});
+		const unknownPlan = await decide(planCwd, "rm -f a.txt", { cwd: "local://example/root" });
+		expect({ blocked: unknownPlan.blocked, reason: unknownPlan.reason }).toEqual({
+			blocked: true,
+			reason: "unknown-target",
+		});
+	});
+
 	it("uses literal tool env as initial shell variables with statement-order overrides", async () => {
 		const execCwd = await makeTempRoot();
 		await writeActiveSkill(execCwd, "ultragoal", "active");
