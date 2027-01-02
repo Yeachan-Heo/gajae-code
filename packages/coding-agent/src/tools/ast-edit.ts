@@ -9,7 +9,10 @@ import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import type { Theme } from "../modes/theme/theme";
 import astEditDescription from "../prompts/tools/ast-edit.md" with { type: "text" };
 import { wrapUntrustedContent } from "../session/messages";
-import { assertWorkflowMutationRawPathsAllowed } from "../skill-state/workflow-mutation-guard";
+import {
+	assertWorkflowMutationRawPathsAllowed,
+	getActiveHumanApprovedWorkflowOverride,
+} from "../skill-state/workflow-mutation-guard";
 import { Ellipsis, renderStatusLine, truncateToWidth } from "../tui";
 import type { ToolSession } from ".";
 import {
@@ -383,6 +386,17 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 				const previewReplacementPlural = result.totalReplacements !== 1 ? "s" : "";
 				const previewFilePlural = result.filesTouched !== 1 ? "s" : "";
 				const previewedFiles = fileList;
+				const previewCwd = path.resolve(this.session.cwd);
+				const previewSessionId = this.session.getSessionId?.() ?? undefined;
+				const activeOverride = getActiveHumanApprovedWorkflowOverride();
+				const hasMatchingHumanOverride =
+					activeOverride !== undefined &&
+					activeOverride.toolName === this.name &&
+					path.resolve(activeOverride.cwd) === previewCwd &&
+					activeOverride.sessionId === previewSessionId;
+				let approvedApplyPaths = hasMatchingHumanOverride
+					? new Set(await resolveAstEditPreviewWritePaths(this.session.cwd, previewedFiles))
+					: undefined;
 				queueResolveHandler(this.session, {
 					label: `AST Edit: ${result.totalReplacements} replacement${previewReplacementPlural} in ${result.filesTouched} file${previewFilePlural}`,
 					sourceToolName: this.name,
@@ -390,10 +404,19 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 						for (const filePath of previewedFiles) {
 							enforcePlanModeWrite(this.session, filePath, { op: "update" });
 						}
+						const applySessionId = this.session.getSessionId?.() ?? undefined;
+						const humanApprovedPaths =
+							approvedApplyPaths &&
+							path.resolve(this.session.cwd) === previewCwd &&
+							applySessionId === previewSessionId
+								? approvedApplyPaths
+								: undefined;
+						approvedApplyPaths = undefined;
 						await assertWorkflowMutationRawPathsAllowed({
 							cwd: this.session.cwd,
-							sessionId: this.session.getSessionId?.() ?? undefined,
+							sessionId: applySessionId,
 							rawPaths: await resolveAstEditPreviewWritePaths(this.session.cwd, previewedFiles),
+							humanApprovedPaths,
 						});
 						for (const filePath of previewedFiles) {
 							await assertEditableFile(resolvePlanPath(this.session, filePath), filePath, this.session.settings);

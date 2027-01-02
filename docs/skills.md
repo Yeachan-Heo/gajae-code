@@ -115,11 +115,25 @@ cp my-skill/SKILL.md ~/.gjc/agent/skills/my-skill/SKILL.md
 Start a new session and invoke the skill with `/skill:my-skill`, or let the
 model discover it with the `skill_discovery` tool.
 
-The agent's file tools (`write`, `edit`, `ast_edit`, `python`/`eval`) may create
-and edit files under `.gjc/skills/<name>/` outside planning phases; the rest of
-`.gjc/**` (and the `.gjc/skills` directory itself) stays runtime-owned. A path
-whose real target (after symlinks or hardlinks) leaves the skills root for other
-`.gjc` state is still refused.
+The agent's mutation tools (`write`, `edit`, `ast_edit`, `bash`, `python`/`eval`)
+may create and edit user-authored project definitions under
+`.gjc/{skills,agents,rules,commands,prompts,instructions,hooks,extensions,tools}/**`
+and user-authored project config files directly under `.gjc/` (`RULES.md`,
+`AGENTS.md`, `SYSTEM.md`, `settings.json`, `config.yml`, `mcp.json`, `.mcp.json`,
+`lsp.json`, `.lsp.json`, `lsp.yaml`, `lsp.yml`, `ssh.json`) outside active
+planning phases. The root directories themselves (such as `.gjc/skills` or
+`.gjc/agents`) and all runtime-owned subtrees (`.gjc/state/**`, `.gjc/ultragoal/**`,
+`.gjc/autoresearch/**`, `.gjc/runtime/**`, `.gjc/_session-*/**`, `.gjc/specs/**`,
+`.gjc/plans/**`, `.gjc/secrets.yml`, `.gjc/plugins/**`, `.gjc/plugin-overrides.json`,
+`.gjc/logs/**`, `.gjc/python-env/**`, `.gjc/managed-task-*/**`) stay default-denied.
+Leaf symlinks, dangling symlinks, hardlinks, and symlink redirections into any
+other `.gjc/**` subtree are refused.
+
+In an attended interactive TUI session (top-level session, outside headless/SDK/
+subagent/confined runs, and outside active Ultragoal, inline goal, or autoresearch
+runs), blocked workflow-guard mutations offer a one-shot human confirmation prompt
+(`No — keep blocked` / `Yes — allow once`, default `No`, never cached). All
+unattended and autonomous execution surfaces remain fail-closed.
 
 ## Trust and disable
 

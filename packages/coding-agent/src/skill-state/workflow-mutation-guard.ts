@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -412,8 +413,38 @@ export interface WorkflowMutationDecision {
 	targets: string[];
 	reason?: string;
 	command?: string;
+	planningSkill?: CanonicalGjcWorkflowSkill;
 	undetermined?: boolean;
 	undeterminedDetail?: string;
+}
+
+export interface HumanWorkflowMutationOverrideGrant {
+	cwd: string;
+	sessionId?: string;
+	toolName: string;
+	approvedPaths?: ReadonlySet<string>;
+}
+
+const humanApprovedWorkflowOverrideStorage = new AsyncLocalStorage<HumanWorkflowMutationOverrideGrant>();
+
+export function runWithHumanApprovedWorkflowOverride<T>(grant: HumanWorkflowMutationOverrideGrant, fn: () => T): T {
+	return humanApprovedWorkflowOverrideStorage.run(grant, fn);
+}
+
+export function getActiveHumanApprovedWorkflowOverride(): HumanWorkflowMutationOverrideGrant | undefined {
+	return humanApprovedWorkflowOverrideStorage.getStore();
+}
+
+function matchesHumanWorkflowOverrideGrant(
+	grant: HumanWorkflowMutationOverrideGrant | undefined,
+	input: { cwd: string; sessionId?: string; toolName: string },
+): boolean {
+	if (!grant) return false;
+	return (
+		path.resolve(grant.cwd) === path.resolve(input.cwd) &&
+		grant.sessionId === input.sessionId &&
+		grant.toolName === input.toolName
+	);
 }
 
 export interface WorkflowGuardContext {
@@ -6482,13 +6513,21 @@ async function canonicalGjcSegments(cwd: string, rawPath: string): Promise<strin
 	return relativeGjcSegmentsFromRoot(realCwd, realTarget);
 }
 
+function isGjcDirSegment(segment: string | undefined): boolean {
+	if (!segment) return false;
+	if (process.platform === "darwin" || process.platform === "win32") {
+		return segment.toLowerCase() === ".gjc";
+	}
+	return segment === ".gjc";
+}
+
 function blockedWorkflowStateSkill(cwd: string, rawPath: string): CanonicalGjcWorkflowSkill | null {
 	const segments = relativeGjcSegments(cwd, rawPath);
-	if (segments?.[0] !== ".gjc") return null;
-	const generatedRoot = segments[1]?.startsWith(GJC_SESSION_PREFIX) ? segments[2] : segments[1];
+	if (!isGjcDirSegment(segments?.[0])) return null;
+	const generatedRoot = segments?.[1]?.startsWith(GJC_SESSION_PREFIX) ? segments[2] : segments?.[1];
 	if (generatedRoot === "specs" || generatedRoot === "plans") return null;
 	if (generatedRoot !== "state") return null;
-	const fileName = segments.at(-1) ?? "";
+	const fileName = segments?.at(-1) ?? "";
 	for (const skillName of ["deep-interview", "ralplan", "ultragoal"] as const) {
 		if (fileName === workflowModeStateFileName(skillName)) return skillName;
 	}
@@ -6513,50 +6552,133 @@ function planningSessionDirName(sessionId: string | null | undefined): string | 
 /** Specs and plans are planning-writable. A `_session-` directory must be this session's encoded name. */
 function isAllowlistedPath(cwd: string, rawPath: string, sessionId?: string | null): boolean {
 	const segments = relativeGjcSegments(cwd, rawPath);
-	if (segments?.[0] !== ".gjc") return false;
-	const head = segments[1];
+	if (!isGjcDirSegment(segments?.[0])) return false;
+	const head = segments?.[1];
 	if (head?.startsWith(GJC_SESSION_PREFIX)) {
 		const bound = planningSessionDirName(sessionId);
 		if (!bound || head !== bound) return false;
-		return segments[2] === "specs" || segments[2] === "plans";
+		return segments?.[2] === "specs" || segments?.[2] === "plans";
 	}
 	return head === "specs" || head === "plans";
 }
+
+/** User-authored project definition directories under `.gjc/<dir>/**` (children only; root dir stays blocked). */
+const USER_AUTHORED_GJC_DIRS = new Set([
+	"skills",
+	"agents",
+	"rules",
+	"commands",
+	"prompts",
+	"instructions",
+	"hooks",
+	"extensions",
+	"tools",
+]);
+
+/** User-authored project config and instruction root files directly under `.gjc/<file>`. */
+const USER_AUTHORED_GJC_ROOT_FILES = new Set([
+	"RULES.md",
+	"AGENTS.md",
+	"SYSTEM.md",
+	"settings.json",
+	"config.yml",
+	"mcp.json",
+	".mcp.json",
+	"lsp.json",
+	".lsp.json",
+	"lsp.yaml",
+	"lsp.yml",
+	"ssh.json",
+]);
+
 /**
- * Project skills (`.gjc/skills/<name>/...`) are user-authored definitions that skill
- * discovery reads and no `gjc` CLI writes, so agent file tools may edit them. The
- * `.gjc/skills` directory itself and every other `.gjc/**` path stay runtime-owned.
- * Segments are already lexically normalized, so `.gjc/skills/../state/x` is `.gjc/state/x`.
- * The real target must also stay inside the real skills root and outside every other
- * real `.gjc/**` location, so a symlink (including a symlinked `.gjc/skills`) or a
- * hardlink cannot redirect the write into workflow state.
+ * User-authored project definitions (`.gjc/<USER_AUTHORED_GJC_DIRS>/**`) and project
+ * config/instruction files (`.gjc/<USER_AUTHORED_GJC_ROOT_FILES>`) are agent-writable
+ * outside planning phases. The root directories themselves (e.g. `.gjc/skills`, `.gjc/agents`)
+ * and every other `.gjc/**` path (runtime state, sessions, logs, plugins, secrets, etc.)
+ * stay runtime-owned and default-denied.
+ *
+ * Segments are already lexically normalized, so `.gjc/skills/../state/x` resolves to
+ * `.gjc/state/x`. Existing leaf symlinks, dangling symlinks, hardlinks (`nlink > 1`),
+ * directories masquerading as root config files, and symlink redirections into any other
+ * `.gjc/**` subtree are refused.
  */
-async function isAgentWritableGjcSkillPath(cwd: string, rawPath: string, segments: string[]): Promise<boolean> {
-	if (segments[0] !== ".gjc" || segments[1] !== "skills" || segments.length < 3) return false;
+async function isAgentWritableGjcUserPath(cwd: string, rawPath: string, segments: string[]): Promise<boolean> {
+	if (!isGjcDirSegment(segments[0])) return false;
+	const entry = segments[1];
+	if (!entry) return false;
+	const isAllowedDirChild = segments.length >= 3 && USER_AUTHORED_GJC_DIRS.has(entry);
+	const isAllowedRootFile = segments.length === 2 && USER_AUTHORED_GJC_ROOT_FILES.has(entry);
+	if (!isAllowedDirChild && !isAllowedRootFile) return false;
+
 	const { absolutePath, unknown } = resolveRawPath(cwd, rawPath);
 	if (unknown || !absolutePath) return false;
+
 	const gjcRoot = path.join(path.resolve(cwd), ".gjc");
-	const [realGjcRoot, realSkillsRoot, realTarget] = await Promise.all([
+	const dirRoot = path.join(gjcRoot, entry);
+
+	if (!getActiveWorkspaceConfinement()) {
+		try {
+			const stat = await fs.lstat(absolutePath);
+			if (stat.isSymbolicLink()) return false;
+			if (isAllowedRootFile && !stat.isFile()) return false;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+		}
+		// Reject dangling ancestor symlinks strictly beneath `.gjc/<entry>` while still
+		// permitting a root-dir symlink such as `.gjc/skills -> ../.agents/skills`.
+		if (isAllowedDirChild) {
+			let current = path.dirname(absolutePath);
+			while (current !== dirRoot && isPathWithin(dirRoot, current)) {
+				try {
+					const ancestorStat = await fs.lstat(current);
+					if (ancestorStat.isSymbolicLink()) {
+						try {
+							await fs.realpath(current);
+						} catch {
+							return false;
+						}
+					}
+				} catch (error) {
+					if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+				}
+				const parent = path.dirname(current);
+				if (parent === current) break;
+				current = parent;
+			}
+		}
+	}
+
+	if (isAllowedDirChild) {
+		const [realGjcRoot, realDirRoot, realTarget] = await Promise.all([
+			canonicalizeForContainment(gjcRoot),
+			canonicalizeForContainment(dirRoot),
+			canonicalizeForContainment(absolutePath),
+		]);
+		if (realTarget === realDirRoot || !isPathWithin(realDirRoot, realTarget)) return false;
+		const realGjcSubdir = path.join(realGjcRoot, entry);
+		if (
+			isPathWithin(realGjcRoot, realTarget) &&
+			(realTarget === realGjcSubdir || !isPathWithin(realGjcSubdir, realTarget))
+		) {
+			return false;
+		}
+		return hasUnsharedFileTarget(cwd, rawPath);
+	}
+
+	const [realGjcRoot, realTarget] = await Promise.all([
 		canonicalizeForContainment(gjcRoot),
-		canonicalizeForContainment(path.join(gjcRoot, "skills")),
 		canonicalizeForContainment(absolutePath),
 	]);
-	if (realTarget === realSkillsRoot || !isPathWithin(realSkillsRoot, realTarget)) return false;
-	const realGjcSkillsDir = path.join(realGjcRoot, "skills");
-	if (
-		isPathWithin(realGjcRoot, realTarget) &&
-		(realTarget === realGjcSkillsDir || !isPathWithin(realGjcSkillsDir, realTarget))
-	) {
-		return false;
-	}
+	if (realTarget !== path.join(realGjcRoot, entry)) return false;
 	return hasUnsharedFileTarget(cwd, rawPath);
 }
 
 async function isBlockedGjcPath(cwd: string, rawPath: string): Promise<boolean> {
 	let segments = relativeGjcSegments(cwd, rawPath);
-	if (segments?.[0] !== ".gjc") segments = await canonicalGjcSegments(cwd, rawPath);
-	if (segments?.[0] !== ".gjc") return false;
-	return !(await isAgentWritableGjcSkillPath(cwd, rawPath, segments));
+	if (!isGjcDirSegment(segments?.[0])) segments = await canonicalGjcSegments(cwd, rawPath);
+	if (!segments || !isGjcDirSegment(segments[0])) return false;
+	return !(await isAgentWritableGjcUserPath(cwd, rawPath, segments));
 }
 
 async function recursivePathCanReachBlockedGjc(cwd: string, rawPath: string): Promise<boolean> {
@@ -6986,20 +7108,20 @@ async function planningBlockedTargets(
 	}
 	return blocked;
 }
-export async function assertWorkflowMutationRawPathsAllowed(input: {
+export async function getWorkflowMutationRawPathsDecision(input: {
 	cwd: string;
 	sessionId?: string;
 	threadId?: string;
 	rawPaths: string[];
 	forceOverride?: boolean;
 	guardContext?: WorkflowGuardContext;
-}): Promise<void> {
+}): Promise<WorkflowMutationDecision> {
 	const targets: ExtractedTargets = { paths: input.rawPaths, unknown: input.rawPaths.length === 0 };
 	const guardContext =
 		input.guardContext ??
 		(await readWorkflowGuardContext(input.cwd, { sessionId: input.sessionId, threadId: input.threadId }));
 	const planning = await getActivePlanningSkill(input.cwd, input.sessionId, input.threadId, guardContext);
-	const decision = await decideWorkflowMutationPolicy({
+	return await decideWorkflowMutationPolicy({
 		cwd: input.cwd,
 		toolName: "workflow-raw-paths",
 		targets,
@@ -7008,16 +7130,38 @@ export async function assertWorkflowMutationRawPathsAllowed(input: {
 		forceOverride: input.forceOverride,
 		enforceWorkflowState: true,
 	});
+}
+
+export async function assertWorkflowMutationRawPathsAllowed(input: {
+	cwd: string;
+	sessionId?: string;
+	threadId?: string;
+	rawPaths: string[];
+	forceOverride?: boolean;
+	guardContext?: WorkflowGuardContext;
+	humanApprovedPaths?: ReadonlySet<string>;
+}): Promise<void> {
+	if (
+		input.humanApprovedPaths &&
+		input.humanApprovedPaths.size > 0 &&
+		input.rawPaths.length > 0 &&
+		input.rawPaths.every(rawPath => rawPath.length > 0 && input.humanApprovedPaths!.has(rawPath))
+	) {
+		return;
+	}
+	const guardContext =
+		input.guardContext ??
+		(await readWorkflowGuardContext(input.cwd, { sessionId: input.sessionId, threadId: input.threadId }));
+	const decision = await getWorkflowMutationRawPathsDecision({ ...input, guardContext });
 	if (!decision.blocked) return;
-	const recorded = await recordBlockedWorkflowMutation({
+	await throwBlockedWorkflowMutationDecision({
 		cwd: input.cwd,
 		sessionId: guardContext.sessionId ?? input.sessionId,
 		tool: "workflow-raw-paths",
-		reason: decision.reason ?? "gjc-target",
+		decision: { ...decision, reason: decision.reason ?? "gjc-target" },
 		guardContext,
+		fallbackMessage: WORKFLOW_STATE_MUTATION_BLOCK_MESSAGE,
 	});
-	const message = decision.message ?? WORKFLOW_STATE_MUTATION_BLOCK_MESSAGE;
-	throw new ToolError(blockedWorkflowMutationMessage(message, recorded));
 }
 
 function isUndeterminedMutation(toolName: string, targets: ExtractedTargets): boolean {
@@ -7047,6 +7191,7 @@ function protectedGjcDecision(input: {
 		targets: input.blockedPaths.length > 0 ? [...input.blockedPaths] : input.targets.paths,
 		reason: stateSkill ? "workflow-state-target" : "gjc-target",
 		...(command ? { command } : {}),
+		...(input.planning ? { planningSkill: input.planning.skill } : {}),
 	};
 }
 
@@ -7107,6 +7252,7 @@ async function decideWorkflowMutationPolicy(input: WorkflowMutationPolicyInput):
 			message: `${planningPhaseBlockMessage(planning.skill)}\n${undeterminedDetail} ${GUARD_REFUSAL_RESOLVABLE_NOTE}`,
 			targets: targets.paths,
 			reason: "unknown-target",
+			planningSkill: planning.skill,
 			...undeterminedFields,
 		};
 	}
@@ -7158,6 +7304,7 @@ async function decideWorkflowMutationPolicy(input: WorkflowMutationPolicyInput):
 		reason: allTargetsAllowlisted(cwd, targets, guardContext.sessionId)
 			? "handoff-artifact-tool-target"
 			: "phase-boundary",
+		planningSkill: planning.skill,
 	};
 }
 
@@ -7382,20 +7529,46 @@ export async function getWorkflowMutationDecision(
 	});
 }
 
+export async function throwBlockedWorkflowMutationDecision(input: {
+	cwd: string;
+	sessionId?: string | null;
+	tool: string;
+	decision: WorkflowMutationDecision;
+	guardContext?: WorkflowGuardContext;
+	fallbackMessage?: string;
+}): Promise<never> {
+	const recorded = await recordBlockedWorkflowMutation({
+		cwd: input.cwd,
+		sessionId: input.guardContext?.sessionId ?? input.sessionId,
+		tool: input.tool,
+		reason: input.decision.reason,
+		guardContext: input.guardContext,
+	});
+	const message = input.decision.message ?? input.fallbackMessage ?? DEEP_INTERVIEW_MUTATION_BLOCK_MESSAGE;
+	throw new ToolError(blockedWorkflowMutationMessage(message, recorded));
+}
+
 export async function assertWorkflowMutationAllowed(input: WorkflowMutationGuardInput): Promise<void> {
+	if (
+		matchesHumanWorkflowOverrideGrant(getActiveHumanApprovedWorkflowOverride(), {
+			cwd: input.cwd,
+			sessionId: input.sessionId,
+			toolName: input.tool.name,
+		})
+	) {
+		return;
+	}
 	const guardContext =
 		input.guardContext ??
 		(await readWorkflowGuardContext(input.cwd, { sessionId: input.sessionId, threadId: input.threadId }));
 	const decision = await getWorkflowMutationDecision({ ...input, guardContext });
 	if (decision.blocked) {
-		const recorded = await recordBlockedWorkflowMutation({
+		await throwBlockedWorkflowMutationDecision({
 			cwd: input.cwd,
 			sessionId: guardContext.sessionId ?? input.sessionId,
 			tool: input.tool.name,
-			reason: decision.reason,
+			decision,
 			guardContext,
 		});
-		const message = decision.message ?? DEEP_INTERVIEW_MUTATION_BLOCK_MESSAGE;
-		throw new ToolError(blockedWorkflowMutationMessage(message, recorded));
 	}
 }

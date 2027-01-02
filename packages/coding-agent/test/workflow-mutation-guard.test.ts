@@ -5101,4 +5101,224 @@ describe("slim workflow guard script inspection, phase separation, and PR #9144 
 			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
 		}
 	});
+
+	it("allows all 9 user-authored .gjc definition dirs and 12 root config files outside planning phases", async () => {
+		const cwd = await makeTempRoot();
+		const userDirs = [
+			"skills",
+			"agents",
+			"rules",
+			"commands",
+			"prompts",
+			"instructions",
+			"hooks",
+			"extensions",
+			"tools",
+		] as const;
+		const userRootFiles = [
+			"RULES.md",
+			"AGENTS.md",
+			"SYSTEM.md",
+			"settings.json",
+			"config.yml",
+			"mcp.json",
+			".mcp.json",
+			"lsp.json",
+			".lsp.json",
+			"lsp.yaml",
+			"lsp.yml",
+			"ssh.json",
+		] as const;
+
+		for (const dir of userDirs) {
+			const childPath = `.gjc/${dir}/custom/item.md`;
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("write"),
+				args: { path: childPath, content: "ok" },
+			});
+			expect({ childPath, blocked: decision.blocked }).toEqual({ childPath, blocked: false });
+			await assertWorkflowMutationRawPathsAllowed({ cwd, rawPaths: [childPath] });
+
+			// Root directories themselves stay blocked.
+			for (const rootVariant of [`.gjc/${dir}`, `.gjc/${dir}/`, `.gjc/${dir}/.`, `.gjc/${dir}/child/..`]) {
+				const rootDecision = await getWorkflowMutationDecision({
+					cwd,
+					sessionId: "session-a",
+					tool: tool("write"),
+					args: { path: rootVariant, content: "x" },
+				});
+				expect({ rootVariant, blocked: rootDecision.blocked }).toEqual({ rootVariant, blocked: true });
+				expect(rootDecision.message).toContain("runtime-owned");
+			}
+		}
+
+		for (const rootFile of userRootFiles) {
+			const rawPath = `.gjc/${rootFile}`;
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("write"),
+				args: { path: rawPath, content: "ok" },
+			});
+			expect({ rawPath, blocked: decision.blocked }).toEqual({ rawPath, blocked: false });
+			await assertWorkflowMutationRawPathsAllowed({ cwd, rawPaths: [rawPath] });
+		}
+	});
+
+	it("keeps all runtime-owned .gjc subtrees and files strictly blocked", async () => {
+		const cwd = await makeTempRoot();
+		const blockedPaths = [
+			".gjc/state/skill-active-state.json",
+			".gjc/ultragoal/goals.json",
+			".gjc/autoresearch/state.json",
+			".gjc/runtime/session.json",
+			".gjc/_session-session-a/state/ralplan-state.json",
+			".gjc/_session-session-a/agents/foo.md",
+			".gjc/specs/spec.md",
+			".gjc/plans/plan.md",
+			".gjc/secrets.yml",
+			".gjc/plugins/installed.json",
+			".gjc/plugin-overrides.json",
+			".gjc/logs/run.log",
+			".gjc/python-env/pyvenv.cfg",
+			".gjc/managed-task-123/state.json",
+			".gjc/settings.json/nested.json",
+		];
+		for (const rawPath of blockedPaths) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("write"),
+				args: { path: rawPath, content: "x" },
+			});
+			expect({ rawPath, blocked: decision.blocked }).toEqual({ rawPath, blocked: true });
+			expect(decision.message).toContain("runtime-owned");
+			await expect(
+				assertWorkflowMutationRawPathsAllowed({ cwd, rawPaths: [rawPath], forceOverride: true }),
+			).rejects.toBeInstanceOf(ToolError);
+		}
+	});
+
+	it("blocks leaf symlinks, dangling symlinks, directory masquerading, cross-subtree symlinks, and hardlinks under user-authored .gjc paths", async () => {
+		const cwd = await makeTempRoot();
+		const stateDir = path.join(cwd, ".gjc", "state");
+		const agentsDir = path.join(cwd, ".gjc", "agents");
+		const rulesDir = path.join(cwd, ".gjc", "rules");
+		await fs.mkdir(stateDir, { recursive: true });
+		await fs.mkdir(path.join(agentsDir, "real"), { recursive: true });
+		await fs.mkdir(rulesDir, { recursive: true });
+
+		const stateFile = path.join(stateDir, "skill-active-state.json");
+		await Bun.write(stateFile, "{}\n");
+
+		// 1. Existing directory masquerading as an allowlisted root file (.gjc/settings.json/)
+		await fs.mkdir(path.join(cwd, ".gjc", "settings.json"));
+		// 2. Live leaf symlink at allowlisted root file (.gjc/config.yml -> state/skill-active-state.json)
+		await fs.symlink("state/skill-active-state.json", path.join(cwd, ".gjc", "config.yml"));
+		// 3. Dangling leaf symlink at allowlisted root file (.gjc/mcp.json -> state/nonexistent.json)
+		await fs.symlink("state/nonexistent.json", path.join(cwd, ".gjc", "mcp.json"));
+		// 4. Hardlink at allowlisted root file (.gjc/lsp.json -> state/skill-active-state.json)
+		await fs.link(stateFile, path.join(cwd, ".gjc", "lsp.json"));
+		// 5. Dangling leaf symlink inside allowlisted dir
+		await fs.symlink("../../state/nonexistent.json", path.join(agentsDir, "real", "dangling-leaf.md"));
+		// 6. Dangling ancestor symlink inside allowlisted dir
+		await fs.symlink("../state/nonexistent-subdir", path.join(agentsDir, "dangling-dir"));
+		// 7. Live leaf symlink inside allowlisted dir even pointing to another file outside .gjc
+		const outside = path.join(cwd, "README.md");
+		await Bun.write(outside, "# readme\n");
+		await fs.symlink(outside, path.join(agentsDir, "real", "outside-leaf.md"));
+		// 8. Hardlink inside allowlisted dir
+		await fs.link(stateFile, path.join(rulesDir, "hardlinked.md"));
+		// 9. Root dir symlink redirecting into another .gjc subtree (.gjc/hooks -> agents)
+		await fs.symlink("agents", path.join(cwd, ".gjc", "hooks"));
+		// 10. Root dir symlink to external shared dir (.gjc/prompts -> ../.agents/prompts) stays allowed
+		await fs.mkdir(path.join(cwd, ".agents", "prompts"), { recursive: true });
+		await fs.symlink("../.agents/prompts", path.join(cwd, ".gjc", "prompts"));
+
+		for (const rawPath of [
+			".gjc/settings.json",
+			".gjc/config.yml",
+			".gjc/mcp.json",
+			".gjc/lsp.json",
+			".gjc/agents/real/dangling-leaf.md",
+			".gjc/agents/dangling-dir/item.md",
+			".gjc/agents/real/outside-leaf.md",
+			".gjc/rules/hardlinked.md",
+			".gjc/hooks/real/agent.md",
+		]) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("write"),
+				args: { path: rawPath, content: "x" },
+			});
+			expect({ rawPath, blocked: decision.blocked }).toEqual({ rawPath, blocked: true });
+			expect(decision.message).toContain("runtime-owned");
+		}
+
+		// External shared root symlink remains writable.
+		const externalRootLinkDecision = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("write"),
+			args: { path: ".gjc/prompts/system/greet.md", content: "hi" },
+		});
+		expect(externalRootLinkDecision.blocked).toBe(false);
+	});
+
+	it("blocks uppercase .GJC paths on case-insensitive platforms (macOS/Windows)", async () => {
+		if (process.platform !== "darwin" && process.platform !== "win32") return;
+		const cwd = await makeTempRoot();
+		for (const rawPath of [
+			".GJC/state/ralplan-state.json",
+			".Gjc/secrets.yml",
+			".GJC/ultragoal/goals.json",
+			".GJC/skills",
+		]) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("write"),
+				args: { path: rawPath, content: "x" },
+			});
+			expect({ rawPath, blocked: decision.blocked }).toEqual({ rawPath, blocked: true });
+			expect(decision.message).toContain("runtime-owned");
+		}
+		const stateDecision = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("write"),
+			args: { path: ".GJC/state/ralplan-state.json", content: "x" },
+		});
+		expect(stateDecision.reason).toBe("workflow-state-target");
+	});
+
+	it("blocks user-authored .gjc dirs and root config files during active planning phases with planningSkill set", async () => {
+		for (const [skill, phase] of [
+			["deep-interview", "interviewing"],
+			["ralplan", "planner"],
+			["autoresearch", "experimenting"],
+			["ultragoal", "goal-planning"],
+		] as const) {
+			const cwd = await makeTempRoot();
+			await writeActiveSkill(cwd, skill, phase);
+			for (const rawPath of [".gjc/agents/custom/helper.md", ".gjc/settings.json", ".gjc/RULES.md"]) {
+				const decision = await getWorkflowMutationDecision({
+					cwd,
+					sessionId: "session-a",
+					tool: tool("write"),
+					args: { path: rawPath, content: "x" },
+				});
+				expect({ skill, rawPath, blocked: decision.blocked, reason: decision.reason }).toEqual({
+					skill,
+					rawPath,
+					blocked: true,
+					reason: "phase-boundary",
+				});
+				expect(decision.planningSkill).toBe(skill);
+			}
+		}
+	});
 });

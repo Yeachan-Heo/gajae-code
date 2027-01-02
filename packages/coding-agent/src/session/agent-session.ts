@@ -284,6 +284,7 @@ export interface ForkContextSeedOptions {
 import type { AuthCredentialSelector } from "@gajae-code/ai/core";
 import { isFoundryEnabled } from "@gajae-code/ai/utils/foundry";
 import type { PowerAssertion } from "@gajae-code/natives";
+import { replaceTabs, truncateToWidth } from "@gajae-code/tui";
 import {
 	$pickCredentialEnv,
 	$pickenv,
@@ -573,6 +574,7 @@ import {
 	resumedHistorySupersededByStop,
 	stoppedHistoryFenceExists,
 } from "../gjc-runtime/ultragoal-cancellation";
+import { isUltragoalAskBlocked } from "../gjc-runtime/ultragoal-guard";
 import {
 	cancelUltragoalRun,
 	clearStoppedHistoryFence,
@@ -673,10 +675,18 @@ import {
 	syncSkillActiveState,
 } from "../skill-state/active-state";
 import {
-	assertWorkflowMutationAllowed,
-	assertWorkflowMutationRawPathsAllowed,
+	DEEP_INTERVIEW_MUTATION_BLOCK_MESSAGE,
+	getWorkflowMutationDecision,
+	getWorkflowMutationRawPathsDecision,
+	type HumanWorkflowMutationOverrideGrant,
 	isWorkflowMutationTool,
+	readWorkflowGuardContext,
 	resolveCurrentWorkflowEntry,
+	runWithHumanApprovedWorkflowOverride,
+	throwBlockedWorkflowMutationDecision,
+	WORKFLOW_STATE_MUTATION_BLOCK_MESSAGE,
+	type WorkflowGuardContext,
+	type WorkflowMutationDecision,
 } from "../skill-state/workflow-mutation-guard";
 import {
 	createOutboundRedactorFromSnapshot,
@@ -746,6 +756,7 @@ import { extractFileMentions, generateFileMentionMessages } from "../utils/file-
 import { lexicalPathLocationsEqual, pathContainsPath } from "../utils/path-containment";
 import { generateSessionRecap, selectRecapModel } from "../utils/recap-generator";
 import { invalidateSessionTitleGeneration } from "../utils/session-title-generation";
+import { shortenPath } from "../utils/shorten-path";
 import * as titleGenerator from "../utils/title-generator";
 import { buildNamedToolChoice, buildNamedToolChoiceResult } from "../utils/tool-choice";
 import { prepareVideoPreview } from "../utils/video-read";
@@ -2997,23 +3008,93 @@ function getPermissionIntent(
  * would otherwise be neutral temp scratch. A `.gjc` program stays blocked
  * outside planning too. Inspection actions stay allowed.
  */
-async function assertDebugExecutionMutationAllowed(input: {
+const WORKFLOW_OVERRIDE_DENY_OPTION = "No — keep blocked";
+const WORKFLOW_OVERRIDE_ALLOW_ONCE_OPTION = "Yes — allow once";
+const WORKFLOW_OVERRIDE_PROMPT_LINE_WIDTH = 100;
+const WORKFLOW_OVERRIDE_MAX_TARGETS = 5;
+
+function sanitizeWorkflowOverridePromptLine(text: string): string {
+	const withoutAnsi = text.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "");
+	const singleLine = replaceTabs(withoutAnsi)
+		.replace(/[\r\n\u0000-\u001f\u007f]+/g, " ")
+		.trim();
+	return truncateToWidth(singleLine, WORKFLOW_OVERRIDE_PROMPT_LINE_WIDTH);
+}
+
+function formatWorkflowOverrideConfirmPrompt(
+	decision: WorkflowMutationDecision,
+	toolName: string,
+	cwd: string,
+): string {
+	const lines: string[] = [];
+	const safeTool = sanitizeWorkflowOverridePromptLine(toolName);
+	const header = decision.planningSkill
+		? `Workflow guard blocked \`${safeTool}\` during ${sanitizeWorkflowOverridePromptLine(decision.planningSkill)}`
+		: `Workflow guard blocked \`${safeTool}\` (${sanitizeWorkflowOverridePromptLine(decision.reason ?? "protected path")})`;
+	lines.push(sanitizeWorkflowOverridePromptLine(header));
+
+	const targets = decision.targets.filter(target => target.trim().length > 0);
+	if (targets.length > 0) {
+		const resolvedCwd = path.resolve(cwd);
+		const formattedTargets = targets.slice(0, WORKFLOW_OVERRIDE_MAX_TARGETS).map(target => {
+			const resolved = path.isAbsolute(target) ? target : path.resolve(resolvedCwd, target);
+			const rel = path.relative(resolvedCwd, resolved);
+			const display =
+				rel && !rel.startsWith("..") && !path.isAbsolute(rel) ? rel.replace(/\\/g, "/") : shortenPath(resolved);
+			return sanitizeWorkflowOverridePromptLine(display);
+		});
+		const overflow =
+			targets.length > WORKFLOW_OVERRIDE_MAX_TARGETS
+				? ` (+${targets.length - WORKFLOW_OVERRIDE_MAX_TARGETS} more)`
+				: "";
+		lines.push(sanitizeWorkflowOverridePromptLine(`Target: ${formattedTargets.join(", ")}${overflow}`));
+	}
+
+	if (decision.message) {
+		const firstLine = decision.message.split(/\r?\n/, 1)[0] ?? "";
+		if (firstLine.trim().length > 0) {
+			lines.push(sanitizeWorkflowOverridePromptLine(firstLine));
+		}
+	}
+
+	lines.push("Allow this single blocked operation once?");
+	return lines.join("\n");
+}
+
+async function raceWithAbortSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+	if (signal.aborted) {
+		throw new ToolAbortError("Workflow override confirmation cancelled");
+	}
+	const { promise: abortPromise, reject: rejectAbort } = Promise.withResolvers<never>();
+	const onAbort = () => rejectAbort(new ToolAbortError("Workflow override confirmation cancelled"));
+	signal.addEventListener("abort", onAbort, { once: true });
+	promise.catch(() => undefined);
+	try {
+		return await Promise.race([promise, abortPromise]);
+	} finally {
+		signal.removeEventListener("abort", onAbort);
+	}
+}
+
+async function getDebugExecutionMutationDecision(input: {
 	cwd: string;
 	sessionId?: string;
 	args: unknown;
-}): Promise<void> {
+	guardContext?: WorkflowGuardContext;
+}): Promise<WorkflowMutationDecision> {
 	const record =
 		input.args && typeof input.args === "object" && !Array.isArray(input.args)
 			? (input.args as Record<string, unknown>)
 			: undefined;
 	const action = record && typeof record.action === "string" ? record.action : undefined;
-	if (action !== "launch" && action !== "attach") return;
+	if (action !== "launch" && action !== "attach") return { blocked: false, targets: [] };
 	const program =
 		record && typeof record.program === "string" && record.program.length > 0 ? record.program : undefined;
-	await assertWorkflowMutationRawPathsAllowed({
+	return await getWorkflowMutationRawPathsDecision({
 		cwd: input.cwd,
 		sessionId: input.sessionId,
 		rawPaths: program ? ["", program] : [""],
+		guardContext: input.guardContext,
 	});
 }
 
@@ -5334,6 +5415,8 @@ export class AgentSession {
 	 * without a reverse permission provider (TUI, print/headless) run guarded tools; ACP/SDK set this explicitly. */
 	#sdkPermissionMode: "prompt" | "allow" | "deny" = "allow";
 	#permissionEpoch = new AbortController();
+	/** Serializes interactive human-confirmation override prompts across concurrent tool calls. */
+	#workflowOverrideConfirmTail: Promise<void> = Promise.resolve();
 	/** Permission provider registered by a live SDK reverse lease. */
 	#sdkPermissionProvider:
 		| ((
@@ -19603,6 +19686,109 @@ export class AgentSession {
 	}
 
 	/**
+	 * Fail-closed eligibility check for offering a one-shot human confirmation override
+	 * when the workflow mutation guard blocks a tool call. Only top-level attended TUI
+	 * sessions outside autonomous/confined/research runs may prompt.
+	 */
+	async #canPromptWorkflowMutationOverride(
+		decision: WorkflowMutationDecision,
+		cwd: string,
+		sessionId: string | undefined,
+		ctx: AgentToolContext | undefined,
+	): Promise<boolean> {
+		if (ctx?.hasUI !== true || typeof ctx.ui?.select !== "function") return false;
+		if (
+			this.taskDepth !== 0 ||
+			this.#inheritedContext ||
+			this.isSdkRunActive ||
+			this.sessionManager.isFilesystemConfined()
+		) {
+			return false;
+		}
+		if (decision.planningSkill === "autoresearch") return false;
+		const goal = this.getGoalModeState()?.goal;
+		if (goal && goal.status !== "complete" && goal.status !== "dropped" && goal.status !== "paused") {
+			return false;
+		}
+		if (sessionId) {
+			try {
+				const ug = await isUltragoalAskBlocked(cwd, { sessionId });
+				if (ug.active) {
+					if (ug.source === "durable_state_unreadable" || !(await isUltragoalRunHeld(cwd, sessionId))) {
+						return false;
+					}
+				}
+			} catch {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * Prompt the human in an attended TUI session for a single-call override of a
+	 * workflow-guard block. Prompts are serialized, default to "No", and are never cached.
+	 */
+	async #confirmWorkflowMutationOverride(
+		decision: WorkflowMutationDecision,
+		params: {
+			toolName: string;
+			cwd: string;
+			ctx: AgentToolContext | undefined;
+			signal?: AbortSignal;
+			assertOwner: () => void;
+		},
+	): Promise<boolean> {
+		const signals: AbortSignal[] = [this.#permissionEpoch.signal, this.#disposeAbortController.signal];
+		if (params.signal) signals.push(params.signal);
+		const confirmSignal = AbortSignal.any(signals);
+		if (confirmSignal.aborted) {
+			throw new ToolAbortError("Workflow override confirmation cancelled");
+		}
+
+		const waitForPrevious = this.#workflowOverrideConfirmTail;
+		const { promise: releasePromise, resolve: release } = Promise.withResolvers<void>();
+		this.#workflowOverrideConfirmTail = waitForPrevious.then(() => releasePromise);
+
+		try {
+			await raceWithAbortSignal(waitForPrevious, confirmSignal);
+			if (confirmSignal.aborted) {
+				throw new ToolAbortError("Workflow override confirmation cancelled");
+			}
+			params.assertOwner();
+
+			const select = params.ctx?.ui?.select;
+			if (params.ctx?.hasUI !== true || typeof select !== "function") {
+				return false;
+			}
+
+			const promptText = formatWorkflowOverrideConfirmPrompt(decision, params.toolName, params.cwd);
+			const choice = await raceWithAbortSignal(
+				select(promptText, [WORKFLOW_OVERRIDE_DENY_OPTION, WORKFLOW_OVERRIDE_ALLOW_ONCE_OPTION], {
+					signal: confirmSignal,
+					initialIndex: 0,
+				}),
+				confirmSignal,
+			);
+			if (confirmSignal.aborted) {
+				throw new ToolAbortError("Workflow override confirmation cancelled");
+			}
+			params.assertOwner();
+
+			const approved = choice === WORKFLOW_OVERRIDE_ALLOW_ONCE_OPTION;
+			logger.debug("workflow mutation guard human override confirmation", {
+				tool: params.toolName,
+				reason: decision.reason ?? "blocked",
+				planningSkill: decision.planningSkill,
+				approved,
+				targets: decision.targets.slice(0, WORKFLOW_OVERRIDE_MAX_TARGETS),
+			});
+			return approved;
+		} finally {
+			release();
+		}
+	}
+
 	/** Wrap a tool with the workflow mutation guard before permissions or execution. */
 	#wrapToolForWorkflowMutationGuard<T extends AgentTool>(tool: T): T {
 		if (!isWorkflowMutationTool(tool.name) && tool.name !== "debug") return tool;
@@ -19614,29 +19800,70 @@ export class AgentSession {
 					args: unknown,
 					signal: AbortSignal | undefined,
 					onUpdate: never,
-					ctx: never,
+					ctx: AgentToolContext | undefined,
 				) => {
 					const assertOwner = this.#captureDispatchOwner();
 					const owner = this.#toolSessionManager;
-					if (target.name === "debug") {
-						await assertDebugExecutionMutationAllowed({
-							cwd: owner.getCwd(),
-							sessionId: owner.getSessionId(),
-							args,
-						});
-					} else {
-						await assertWorkflowMutationAllowed({
-							cwd: owner.getCwd(),
-							sessionId: owner.getSessionId(),
-							tool: target,
-							args,
-						});
+					const cwd = owner.getCwd();
+					const sessionId = owner.getSessionId();
+					const guardContext = await readWorkflowGuardContext(cwd, { sessionId });
+					const decision =
+						target.name === "debug"
+							? await getDebugExecutionMutationDecision({ cwd, sessionId, args, guardContext })
+							: await getWorkflowMutationDecision({ cwd, sessionId, tool: target, args, guardContext });
+
+					let humanOverrideGrant: HumanWorkflowMutationOverrideGrant | undefined;
+					if (decision.blocked) {
+						const canPrompt = await this.#canPromptWorkflowMutationOverride(
+							decision,
+							cwd,
+							guardContext.sessionId ?? sessionId,
+							ctx,
+						);
+						if (canPrompt) {
+							const approved = await this.#confirmWorkflowMutationOverride(decision, {
+								toolName: target.name,
+								cwd,
+								ctx,
+								signal,
+								assertOwner,
+							});
+							if (approved) {
+								humanOverrideGrant = {
+									cwd,
+									sessionId,
+									toolName: target.name,
+								};
+							}
+						}
+						if (!humanOverrideGrant) {
+							await throwBlockedWorkflowMutationDecision({
+								cwd,
+								sessionId,
+								tool: target.name === "debug" ? "workflow-raw-paths" : target.name,
+								decision:
+									target.name === "debug"
+										? { ...decision, reason: decision.reason ?? "gjc-target" }
+										: decision,
+								guardContext,
+								fallbackMessage:
+									target.name === "debug"
+										? WORKFLOW_STATE_MUTATION_BLOCK_MESSAGE
+										: DEEP_INTERVIEW_MUTATION_BLOCK_MESSAGE,
+							});
+						}
 					}
+
 					// These guards can await; do not start the tool if the call was cancelled.
 					// Permission-required tools let the permission wrapper report its own
 					// cancellation reason just inside this guard.
 					if (signal?.aborted && !PERMISSION_REQUIRED_TOOLS.has(target.name)) throw new ToolAbortError();
 					assertOwner();
+					if (humanOverrideGrant) {
+						return await runWithHumanApprovedWorkflowOverride(humanOverrideGrant, () =>
+							target.execute(toolCallId, args as never, signal, onUpdate, ctx),
+						);
+					}
 					return await target.execute(toolCallId, args as never, signal, onUpdate, ctx);
 				};
 			},
@@ -19652,7 +19879,7 @@ export class AgentSession {
 		// state is deliberately absent: the Ultragoal ask guard binds to the caller
 		// session id alone, so a skill transition does not change any wrapper.
 		return [
-			"workflow-mutation-v1",
+			"workflow-mutation-v2",
 			"ultragoal-ask-v2",
 			`acp=${acpEnabled ? "on" : "off"}:sdk=${sdkEnabled ? "on" : "off"}:${this.#acpPermissionWrapperVersion}`,
 		].join("|");
