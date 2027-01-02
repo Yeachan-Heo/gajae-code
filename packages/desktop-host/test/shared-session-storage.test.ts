@@ -219,6 +219,23 @@ async function readCatalog(dataDir: string): Promise<SharedCatalog> {
 	return Bun.file(path.join(dataDir, "catalog.json")).json();
 }
 
+async function jsonlFiles(root: string): Promise<string[]> {
+	const files: string[] = [];
+	const walk = async (directory: string): Promise<void> => {
+		const entries = await fs.readdir(directory, { withFileTypes: true }).catch(error => {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+			throw error;
+		});
+		for (const entry of entries) {
+			const full = path.join(directory, entry.name);
+			if (entry.isDirectory()) await walk(full);
+			else if (entry.isFile() && entry.name.endsWith(".jsonl")) files.push(full);
+		}
+	};
+	await walk(root);
+	return files.sort();
+}
+
 async function controlledFixture(handler?: (signal?: AbortSignal) => Promise<void>) {
 	process.env.GJC_NO_TITLE = "1";
 	const api = `desktop-exact-view-${crypto.randomUUID()}`;
@@ -2161,9 +2178,10 @@ test("a missing private transcript cannot authorize cleanup or a replacement on 
 	expect(h.snapshot().sessions.some(row => row.id === sessionId)).toBe(true);
 });
 
-test("a creation interrupted before its transcript was recorded still loads", async () => {
+test("a creation interrupted before its transcript was recorded stays unplaced without creating a transcript", async () => {
 	const h = await fixture();
 	const project = await h.call<DesktopProject>("project.open", { path: h.projectDir });
+	const interruptedId = crypto.randomUUID();
 	// A crash between the catalog write and the transcript commit leaves this row behind.
 	await Bun.write(
 		path.join(h.dataDir, "catalog.json"),
@@ -2171,19 +2189,126 @@ test("a creation interrupted before its transcript was recorded still loads", as
 			version: 1,
 			projects: [{ id: project.id, name: "project", path: h.projectDir }],
 			sessions: [
-				{ id: crypto.randomUUID(), projectId: project.id, title: "Interrupted", starred: false, scope: "managed" },
+				{ id: interruptedId, projectId: project.id, title: "Interrupted", starred: false, scope: "managed" },
 			],
 		}),
 	);
 	await h.restart();
 	const reopened = await h.call<DesktopProject>("project.open", { path: h.projectDir });
 	expect(reopened.id).toBe(project.id);
+	expect(h.snapshot().sessions.find(item => item.id === interruptedId)?.connection).toEqual({
+		state: "unavailable",
+		reason: "missing",
+	});
+	const managedBefore = await jsonlFiles(path.join(h.agentDir, "sessions"));
+	const privateBefore = await jsonlFiles(path.join(h.dataDir, "sessions"));
+	await expect(h.call("session.select", { sessionId: interruptedId })).rejects.toThrow(
+		"its transcript was not found in the shared conversation store",
+	);
+	// Opening the interrupted row must not create a private or a fresh managed transcript.
+	expect(await jsonlFiles(path.join(h.agentDir, "sessions"))).toEqual(managedBefore);
+	expect(await jsonlFiles(path.join(h.dataDir, "sessions"))).toEqual(privateBefore);
 	const created = await h.call<DesktopSession>("session.create", { projectId: project.id });
-	const after: { sessions: Array<{ id: string; scope?: string; file?: string }> } = await Bun.file(
+	const after: { sessions: Array<{ id: string; scope?: string; managed?: true; file?: string }> } = await Bun.file(
 		path.join(h.dataDir, "catalog.json"),
 	).json();
-	expect(after.sessions.find(item => item.id !== created.id)?.scope).toBeUndefined();
+	expect(after.sessions.find(item => item.id === interruptedId)).toMatchObject({ managed: true });
+	expect(after.sessions.find(item => item.id === interruptedId)?.scope).toBeUndefined();
+	expect(after.sessions.find(item => item.id === interruptedId)?.file).toBeUndefined();
 	expect(after.sessions.find(item => item.id === created.id)?.scope).toBe("managed");
+});
+
+test("a managed row interrupted before its transcript was recorded reconciles to its original managed transcript", async () => {
+	const h = await fixture();
+	const project = await h.call<DesktopProject>("project.open", { path: h.projectDir });
+	const original = h.track(
+		SessionManager.create(h.projectDir, SessionManager.managedDestination(h.projectDir, h.agentDir)),
+	);
+	original.appendMessage({
+		role: "user",
+		content: [{ type: "text", text: "recorded in the managed store" }],
+		timestamp: Date.now(),
+	});
+	await original.ensureOnDisk();
+	await original.flush();
+	const sessionId = original.getSessionId();
+	const originalFile = original.getSessionFile();
+	if (!originalFile) throw new Error("Expected managed transcript");
+	await original.closeStrict();
+	const legacyId = crypto.randomUUID();
+	await Bun.write(
+		path.join(h.dataDir, "catalog.json"),
+		JSON.stringify({
+			version: 1,
+			projects: [{ id: project.id, name: "project", path: h.projectDir }],
+			sessions: [
+				{
+					id: legacyId,
+					projectId: project.id,
+					title: "Interrupted managed",
+					starred: false,
+					scope: "managed",
+					sessionId,
+				},
+			],
+		}),
+	);
+	await h.restart();
+	await h.call("project.open", { path: h.projectDir });
+	const managedBefore = await jsonlFiles(path.join(h.agentDir, "sessions"));
+	const privateBefore = await jsonlFiles(path.join(h.dataDir, "sessions"));
+	await h.call("session.select", { sessionId: legacyId });
+	const history = await h.call<DesktopHistory>("history.get", { sessionId: legacyId });
+	expect(JSON.stringify(history.messages)).toContain("recorded in the managed store");
+	expect(await jsonlFiles(path.join(h.agentDir, "sessions"))).toEqual(managedBefore);
+	expect(await jsonlFiles(path.join(h.dataDir, "sessions"))).toEqual(privateBefore);
+	expect(await Bun.file(originalFile).text()).toContain("recorded in the managed store");
+	const catalog: {
+		sessions: Array<{ id: string; scope?: string; managed?: true; file?: string; sessionId?: string }>;
+	} = await Bun.file(path.join(h.dataDir, "catalog.json")).json();
+	const row = catalog.sessions.find(item => item.id === legacyId);
+	expect(row).toMatchObject({
+		scope: "managed",
+		sessionId,
+		file: path.relative(path.join(h.agentDir, "sessions"), originalFile),
+	});
+	expect(row?.managed).toBeUndefined();
+});
+
+test("a private creation interrupted before its transcript was recorded still opens in the private store", async () => {
+	const h = await fixture();
+	const project = await h.call<DesktopProject>("project.open", { path: h.projectDir });
+	const legacyId = crypto.randomUUID();
+	const desktopId = crypto.randomUUID();
+	await Bun.write(
+		path.join(h.dataDir, "catalog.json"),
+		JSON.stringify({
+			version: 1,
+			projects: [{ id: project.id, name: "project", path: h.projectDir }],
+			sessions: [
+				{ id: legacyId, projectId: project.id, title: "Private without scope", starred: false },
+				{ id: desktopId, projectId: project.id, title: "Desktop without file", starred: false, scope: "desktop" },
+			],
+		}),
+	);
+	await h.restart();
+	await h.call("project.open", { path: h.projectDir });
+	const managedBefore = await jsonlFiles(path.join(h.agentDir, "sessions"));
+	for (const sessionId of [legacyId, desktopId])
+		expect((await h.call<DesktopSession>("session.select", { sessionId })).connection).toEqual({
+			state: "connected",
+		});
+	expect(await jsonlFiles(path.join(h.agentDir, "sessions"))).toEqual(managedBefore);
+	const catalog: { sessions: Array<{ id: string; scope?: string; managed?: true; file?: string }> } = await Bun.file(
+		path.join(h.dataDir, "catalog.json"),
+	).json();
+	for (const sessionId of [legacyId, desktopId]) {
+		const row = catalog.sessions.find(item => item.id === sessionId);
+		expect(row).toMatchObject({ scope: "desktop" });
+		expect(row?.managed).toBeUndefined();
+		if (!row?.file) throw new Error("Expected a persisted private transcript");
+		expect(await Bun.file(path.join(h.dataDir, "sessions", row.file)).exists()).toBe(true);
+	}
 });
 
 test("deleting a stale released row preserves a replacement transcript at its path", async () => {

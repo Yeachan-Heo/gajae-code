@@ -1240,7 +1240,13 @@ export class DesktopHost {
 					this.#sessionPath(session.file, session.scope);
 				} else {
 					// A creation interrupted before its transcript was recorded leaves a scope
-					// with no file. Drop the scope instead of failing the whole catalog.
+					// with no file. Private rows keep the private-store default. A managed row
+					// cannot open without its file: opening it as a new session would create a
+					// transcript (in the private store once its scope is dropped, or a fresh
+					// managed one). Keep it as an unplaced managed reference so discovery can
+					// resolve its SDK identity to the existing transcript, and otherwise fail
+					// closed without creating one.
+					if (session.scope === "managed") session.managed = true;
 					session.scope = undefined;
 				}
 				if (item.view !== undefined) {
