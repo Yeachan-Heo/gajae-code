@@ -9,7 +9,7 @@ import {
 	signHostEvidenceEnvelope,
 	verifyHostEvidenceStatus,
 } from "../config/machine-identity";
-import { sessionStateDir, sessionUltragoalDir } from "./session-layout";
+import { gjcRoot, sessionIdFromDirName, sessionStateDir, sessionUltragoalDir } from "./session-layout";
 
 export function humanCancellationPath(cwd: string, sessionId: string): string {
 	return path.join(sessionUltragoalDir(cwd, sessionId), "human-cancellation.json");
@@ -1560,5 +1560,49 @@ export async function cancellationEvidenceExists(file: string): Promise<boolean>
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
 		// An unreadable state directory cannot establish that it is safe to continue.
 		return true;
+	}
+}
+
+const MAX_PROJECT_STOP_MARKER_SESSIONS = 1024;
+
+/**
+ * Proactively verify a project's existing session stop markers through the
+ * authenticated readers. Reading an old-format marker while it still exists
+ * migrates its legacy host receipt to the payload-bearing indexed form, so a
+ * sibling session deleting the workspace marker cannot lose the stop.
+ *
+ * Bounded and best effort: one scan per project per process, and errors never
+ * change any mutation decision.
+ */
+export async function migrateLegacyStopMarkersForProject(cwd: string): Promise<void> {
+	let dirents: { name: string; isDirectory(): boolean }[];
+	try {
+		dirents = await fs.readdir(gjcRoot(cwd), { withFileTypes: true });
+	} catch {
+		return;
+	}
+	let scanned = 0;
+	for (const entry of dirents) {
+		if (!entry.isDirectory()) continue;
+		const sessionId = sessionIdFromDirName(entry.name);
+		if (!sessionId) continue;
+		if (scanned >= MAX_PROJECT_STOP_MARKER_SESSIONS) break;
+		scanned += 1;
+		try {
+			let names: string[];
+			try {
+				names = await fs.readdir(sessionUltragoalDir(cwd, sessionId));
+			} catch {
+				continue;
+			}
+			if (names.includes("human-cancellation.json")) {
+				await readAuthenticatedHumanMarker(cwd, sessionId).catch(() => undefined);
+			}
+			if (names.includes("stopped-history.json")) {
+				await readAuthenticatedStoppedHistoryFence(cwd, sessionId).catch(() => undefined);
+			}
+		} catch {
+			// Stop-marker migration is best effort and never changes a decision.
+		}
 	}
 }

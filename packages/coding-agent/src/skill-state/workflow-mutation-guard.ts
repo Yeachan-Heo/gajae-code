@@ -13697,6 +13697,22 @@ interface WorkflowMutationPolicyInput {
 	enforceWorkflowState?: boolean;
 }
 
+const migratedStopMarkersByProject = new Map<string, Promise<void>>();
+
+async function migrateLegacyStopMarkersForProjectOnce(cwd: string): Promise<void> {
+	const key = path.resolve(cwd);
+	let run = migratedStopMarkersByProject.get(key);
+	if (!run) {
+		run = migrateLegacyStopMarkersForProject(cwd).catch(() => undefined);
+		migratedStopMarkersByProject.set(key, run);
+	}
+	try {
+		await run;
+	} catch {
+		// Migration errors never change the mutation decision.
+	}
+}
+
 /** One policy function decides protected / undetermined / clear for every workflow phase. */
 async function decideWorkflowMutationPolicy(input: WorkflowMutationPolicyInput): Promise<WorkflowMutationDecision> {
 	const { cwd, toolName, targets, planning, guardContext } = input;
@@ -13743,7 +13759,10 @@ async function decideWorkflowMutationPolicy(input: WorkflowMutationPolicyInput):
 	}
 
 	if (undetermined) {
-		if (!planning || input.forceOverride) return { blocked: false, targets: targets.paths, ...undeterminedFields };
+		if (!planning || input.forceOverride) {
+			await migrateLegacyStopMarkersForProjectOnce(cwd);
+			return { blocked: false, targets: targets.paths, ...undeterminedFields };
+		}
 		return {
 			blocked: true,
 			message: `${planningPhaseBlockMessage(planning.skill)}\n${undeterminedDetail} ${GUARD_REFUSAL_RESOLVABLE_NOTE}`,

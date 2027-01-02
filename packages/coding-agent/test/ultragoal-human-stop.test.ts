@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { Agent } from "@gajae-code/agent-core";
+import { Agent, type AgentTool } from "@gajae-code/agent-core";
 import type { ToolResultMessage } from "@gajae-code/ai";
 import { getBundledModel } from "@gajae-code/ai/models";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
@@ -6072,6 +6072,85 @@ describe("human-authoritative Ultragoal stop", () => {
 			agentDir.removeSync();
 			cwd.removeSync();
 			otherCwd.removeSync();
+		}
+	});
+
+	test("proactively migrates an old interrupted stop before a sibling removes its workspace marker", async () => {
+		const previousConfigDir = process.env.GJC_CONFIG_DIR;
+		const previousAgentDir = process.env.GJC_CODING_AGENT_DIR;
+		const previousPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const agentDir = TempDir.createSync("@gjc-legacy-proactive-agent-");
+		const cwd = TempDir.createSync("@gjc-legacy-proactive-cwd-");
+		try {
+			await withTempHome(async () => {
+				delete process.env.GJC_CONFIG_DIR;
+				delete process.env.PI_CODING_AGENT_DIR;
+				process.env.GJC_CODING_AGENT_DIR = agentDir.path();
+				resetAgentDirFromEnvironment();
+				const root = cwd.path();
+				const sessionId = "legacy-interrupted-stop";
+				const stopGeneration = "legacy-interrupted-generation";
+				const recoveryDirs = [
+					path.join(getAgentDir(), "ultragoal-stop-recovery"),
+					path.join(getTrustedHomeDir(), ".gjc-ultragoal-stop-recovery"),
+				];
+				const downgradeReceipts = async (): Promise<void> => {
+					for (const directory of recoveryDirs) {
+						try {
+							for (const entry of await fs.readdir(directory)) {
+								const file = path.join(directory, entry);
+								if (entry.startsWith("index-") && entry.endsWith(".txt")) {
+									await fs.rm(file, { force: true });
+									continue;
+								}
+								if (!entry.endsWith(".json")) continue;
+								const raw = JSON.parse(await Bun.file(file).text()) as Record<string, unknown>;
+								await Bun.write(
+									file,
+									`${JSON.stringify({ version: 1, digest: raw.digest, domain: raw.domain, hmac: raw.hmac })}\n`,
+								);
+							}
+						} catch {}
+					}
+				};
+				const marker = await createHumanCancellationMarker(root, sessionId, undefined, stopGeneration);
+				await fs.mkdir(path.dirname(humanCancellationPath(root, sessionId)), { recursive: true });
+				await Bun.write(humanCancellationPath(root, sessionId), `${JSON.stringify(marker)}\n`);
+				await downgradeReceipts();
+
+				const bashTool = {
+					name: "bash",
+					label: "bash",
+					description: "bash",
+					parameters: {} as never,
+					execute: async () => ({ content: [{ type: "text" as const, text: "ok" }] }),
+				} as AgentTool;
+				const decision = await getWorkflowMutationDecision({
+					cwd: root,
+					sessionId: "sibling-session",
+					tool: bashTool,
+					args: { command: 'D=$(mktemp -d); rm -rf "$D"' },
+				});
+				expect({ blocked: decision.blocked, undetermined: decision.undetermined }).toEqual({
+					blocked: false,
+					undetermined: true,
+				});
+
+				// The sibling removes the stopped session's workspace marker before that
+				// session is read directly; the migrated indexed receipt must keep the hold.
+				await fs.rm(humanCancellationPath(root, sessionId), { force: true });
+				expect(await isUltragoalRunHeld(root, sessionId)).toBe(true);
+			});
+		} finally {
+			if (previousConfigDir === undefined) delete process.env.GJC_CONFIG_DIR;
+			else process.env.GJC_CONFIG_DIR = previousConfigDir;
+			if (previousAgentDir === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+			else process.env.GJC_CODING_AGENT_DIR = previousAgentDir;
+			if (previousPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previousPiAgentDir;
+			resetAgentDirFromEnvironment();
+			agentDir.removeSync();
+			cwd.removeSync();
 		}
 	});
 
