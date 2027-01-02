@@ -4463,6 +4463,31 @@ function hasManagedGcRetirementJournalWithoutWorkspace(
 					target,
 				);
 				protectedTranscripts?.push(prepared);
+				const artifactsName = `${MANAGED_GC_RETIREMENT_PREFIX}${key}-artifacts_removed.json`;
+				let artifactsRemoved = false;
+				if (names.includes(artifactsName)) {
+					const snapshot = readManagedGcReceiptSnapshot(
+						store,
+						`${MANAGED_GC_RETIREMENT_RECEIPTS}/${artifactsName}`,
+						history,
+					);
+					if (!snapshot) throw new Error("task_artifact_owner_continuation_state_missing");
+					let value: unknown;
+					try {
+						value = JSON.parse(snapshot.bytes.toString("utf8"));
+					} catch {
+						throw new Error("task_artifact_owner_continuation_corrupt");
+					}
+					const receipt = parseManagedGcRetirementReceipt(
+						value,
+						scopeDigest(scope.platform, scope.canonicalCwd),
+						context,
+						target,
+					);
+					if (receipt.state !== "artifacts_removed")
+						throw new Error("task_artifact_owner_continuation_state_missing");
+					artifactsRemoved = true;
+				}
 				if (
 					names.some(name => name.endsWith("-owner_retired.json")) &&
 					!fs.lstatSync(header.transcriptPath, { throwIfNoEntry: false })
@@ -4480,7 +4505,10 @@ function hasManagedGcRetirementJournalWithoutWorkspace(
 					);
 					if (terminal.receipt?.state === "owner_retired") continue;
 				}
-				rememberReservation(reservations, scope, prepared);
+				// Only a prepared journal still protects an artifact tree that may
+				// have moved. Every later state records proven artifact removal, so
+				// its inode is free to be reused by an unrelated directory.
+				if (!artifactsRemoved) rememberReservation(reservations, scope, prepared);
 			}
 			const finalNames = readNames();
 			if (

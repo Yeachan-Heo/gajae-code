@@ -2546,6 +2546,60 @@ describe("owner-aware disk session retirement", () => {
 		}
 	});
 
+	it("journal boundary: missing-workspace discovery does not reserve an artifacts_removed root inode", async () => {
+		const fixture = makeFixture(5);
+		const sibling = fixture.transcriptPath.slice(0, -6);
+		fs.mkdirSync(sibling, { mode: 0o700 });
+		await Bun.write(path.join(sibling, "3.bash.log"), "old output", { mode: 0o600 });
+		const target = bindManagedGcSessionRetirementTarget(fixture.scope, fixture.transcriptPath);
+		const evidence = captureTaskArtifactOwnerDeletionEvidence(
+			taskArtifactOwnerStorageContextForScope(fixture.scope),
+			fixture.sessionId,
+			fixture.locator,
+		);
+		if (!evidence) throw new Error("fixture_owner_evidence_missing");
+		const artifactPlan = captureGcArtifactPlan(
+			fixture.transcriptPath,
+			`.gjc-delete-gc-${crypto.randomUUID()}-artifacts`,
+		);
+		const prepared = await publishManagedGcSessionRetirementReceipt(fixture.scope, {
+			...target,
+			state: "prepared",
+			artifactPlan,
+			taskArtifactOwnerDeletionEvidence: evidence,
+		});
+		expect(prepared.state).toBe("prepared");
+		const removal = new LegacyArtifactGcFence();
+		removal.beginPreparedReplay(artifactPlan);
+		const original = fs.lstatSync(sibling, { bigint: true });
+		fs.rmSync(sibling, { recursive: true });
+		removal.recordRemoval(fixture.transcriptPath, original);
+		const removed = await publishManagedGcSessionRetirementReceipt(
+			fixture.scope,
+			{
+				...target,
+				state: "artifacts_removed",
+				taskArtifactOwnerDeletionEvidence: evidence,
+				artifactsRemoved: true,
+			},
+			removal,
+		);
+		expect(removed.state).toBe("artifacts_removed");
+		fs.unlinkSync(fixture.transcriptPath);
+		fs.rmdirSync(fixture.cwd);
+		let reservations: ReadonlyMap<string, string> | undefined;
+		await expect(
+			discoverManagedGcSessionRetirementReceipts({
+				agentDir: fixture.agentDir,
+				sessionsRoot: fixture.sessionsRoot,
+				onReservations: index => {
+					reservations = index;
+				},
+			}),
+		).rejects.toThrow("managed_gc_scope_authority_mismatch");
+		expect(reservations).toBeDefined();
+		expect([...(reservations ?? new Map())]).toEqual([]);
+	});
 	it("journal boundary: keeps a verified sibling scope's owner-free retirement and per-file cleanup working when another scope fails discovery", async () => {
 		const fixture = makeFixture();
 		const cwdB = path.join(fixture.root, "workspace-b");
