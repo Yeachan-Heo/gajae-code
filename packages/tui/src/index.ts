@@ -3,6 +3,8 @@
 export * from "./animation-scheduler";
 // Autocomplete support
 export * from "./autocomplete";
+// Bracketed paste framing helpers
+export * from "./bracketed-paste";
 // Components
 export * from "./components/box";
 export * from "./components/cancellable-loader";

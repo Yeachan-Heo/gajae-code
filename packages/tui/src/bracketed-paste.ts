@@ -4,6 +4,16 @@ const PASTE_END = "\x1b[201~";
 export const BRACKETED_PASTE_FRAME_TIMEOUT_MS = 1_000;
 export const BRACKETED_PASTE_FRAME_MAX_BYTES = 1024 * 1024;
 
+/**
+ * Whether data begins a bracketed-paste frame, either as a complete start
+ * marker or as the trailing fragment of a split marker. A lone ESC is the
+ * Escape key, not a paste prefix.
+ */
+export function isBracketedPasteStart(data: string): boolean {
+	if (data === "\x1b") return false;
+	return data.includes(PASTE_START) || partialStartSuffixLength(data) > 0;
+}
+
 export type PasteResult =
 	| { handled: false }
 	| { handled: true; leading: string; pasteContent?: string; remaining: string };

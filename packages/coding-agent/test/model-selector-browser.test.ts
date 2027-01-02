@@ -24,6 +24,13 @@ const KEY = {
 	space: " ",
 } as const;
 
+const PASTE_START = "\x1b[200~";
+const PASTE_END = "\x1b[201~";
+
+function bracketedPaste(text: string): string {
+	return `${PASTE_START}${text}${PASTE_END}`;
+}
+
 const MODEL_CURSOR = "›";
 const BIDI_RE = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/u;
 
@@ -1036,6 +1043,119 @@ test("Space on the focused Browse rail never starts search for any destination",
 		expect(railCursorLabels(b.raw())).toEqual([destination]);
 		expect(b.render(110)).toBe(before);
 	}
+});
+
+test("focused Browse rail paste searches from Provider, Recent, and Presets rails and preserves the role edit target", async () => {
+	for (const destination of ["BETA", "Recent", "Presets"] as const) {
+		const b = await setupRailMatrixState("assignment");
+		const storage = destination === "Recent" ? recentUsageOrderSpy(b) : undefined;
+		try {
+			focusRailDestination(b, destination);
+			b.press(bracketedPaste("shared"));
+			expect(b.selector.getSearchInput().getValue()).toBe("shared");
+			expect(b.render(110)).toContain("> shared");
+			expect(b.render(110)).toContain("Assign EXECUTOR · primary model");
+			if (destination !== "Presets") {
+				expect(selectedContentLine(b)).toContain("beta/shared");
+				for (let i = 0; i < "shared".length; i++) b.press(KEY.backspace);
+				expect(b.selector.getSearchInput().getValue()).toBe("");
+				expect(b.render(110)).toContain("Assign EXECUTOR · primary model");
+				expect(contentLines(b.raw(110)).map(line => line.trim())).toContain(destination);
+				if (destination === "BETA") expect(contentLines(b.raw(110)).join("\n")).not.toContain("Orchid");
+			} else {
+				for (let i = 0; i < "shared".length; i++) b.press(KEY.backspace);
+				expect(b.selector.getSearchInput().getValue()).toBe("");
+				expect(b.render(110)).toContain("Assign EXECUTOR · primary model");
+			}
+			expect(b.selections).toEqual([]);
+			b.press("\r", "\r");
+			await waitFor(() => b.selections.length > 0);
+			expect(b.selections.at(-1)).toMatchObject({ kind: "assignment", role: "executor" });
+		} finally {
+			storage?.mockRestore();
+		}
+	}
+});
+
+test("focused Browse rail paste split across input chunks matches a single paste", async () => {
+	const b = await browser(false);
+	focusRailDestination(b, "All models");
+	b.press("\x1b[20", "0~sha");
+	expect(b.selector.getSearchInput().getValue()).toBe("");
+	b.press("red\x1b[20");
+	expect(b.selector.getSearchInput().getValue()).toBe("");
+	b.press("1~");
+	expect(b.selector.getSearchInput().getValue()).toBe("shared");
+	expect(b.render(110)).toContain("> shared");
+	expect(b.selections).toEqual([]);
+});
+
+test("focused Browse rail split paste with newlines and spaces never triggers Enter, Space, or shortcuts", async () => {
+	const b = await browser(false, false, 1);
+	focusRailDestination(b, "All models");
+	b.press(`${PASTE_START}sha`);
+	b.press("\n");
+	b.press("red");
+	b.press(" ");
+	b.press(`extra${PASTE_END}`);
+	expect(b.selector.getSearchInput().getValue()).toBe("shared extra");
+	expect(b.render(110)).toContain("> shared extra");
+	expect(b.selections).toEqual([]);
+	expect(b.cancelled()).toBe(0);
+	expect(b.render(110)).not.toContain("Assign ");
+	expect(b.settings.getModelRole("default")).toBe("alpha/shared");
+	b.press("\r");
+	expect(b.selections).toEqual([]);
+});
+
+test("paste containing newlines and spaces matches the focused search field result", async () => {
+	const frame = bracketedPaste("Extra\n model");
+	const direct = await browser(false, false, 2);
+	switchToCategory(direct, "All models");
+	direct.press(frame);
+	const rail = await browser(false, false, 2);
+	focusRailDestination(rail, "All models");
+	rail.press(frame);
+	expect(direct.selector.getSearchInput().getValue()).toBe("Extra model");
+	expect(rail.selector.getSearchInput().getValue()).toBe(direct.selector.getSearchInput().getValue());
+	expect(selectedContentLine(rail)).toBe(selectedContentLine(direct));
+});
+
+test("focused Browse rail paste of a space starts search instead of acting as the Space key", async () => {
+	const b = await browser(false);
+	focusRailDestination(b, "All models");
+	b.press(bracketedPaste(" "));
+	expect(b.selector.getSearchInput().getValue()).toBe(" ");
+	b.press(KEY.backspace);
+	expect(b.selector.getSearchInput().getValue()).toBe("");
+});
+
+test("bracketed paste on the Roles tab and narrow Presets landing starts search like typing", async () => {
+	const roles = await browser(false);
+	roles.press(bracketedPaste("shared"));
+	expect(roles.selector.getSearchInput().getValue()).toBe("shared");
+	expect(roles.render(110)).toContain("> shared");
+
+	const narrow = await browser(false, false, 0, 26, 60);
+	narrow.press("\t");
+	expectNarrowCategory(narrow, "Presets");
+	narrow.press(bracketedPaste("shared"));
+	expect(narrow.selector.getSearchInput().getValue()).toBe("shared");
+	expect(narrow.render(60)).toContain("> shared");
+});
+
+test("focused Browse rail non-paste keys keep existing behavior", async () => {
+	const b = await browser(false);
+	focusRailDestination(b, "All models");
+	for (const key of [KEY.altLeft, KEY.altRight, KEY.shiftUp, KEY.shiftDown, KEY.backspace]) {
+		const before = b.render(110);
+		b.press(key);
+		expect(b.selector.getSearchInput().getValue()).toBe("");
+		expect(railCursorLabels(b.raw())).toEqual(["All models"]);
+		expect(b.render(110)).toBe(before);
+	}
+	b.press(..."shared");
+	expect(b.selector.getSearchInput().getValue()).toBe("shared");
 });
 
 test("Tab and Shift+Tab follow visible Browse order, including presets and providers", async () => {
