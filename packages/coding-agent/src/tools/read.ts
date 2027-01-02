@@ -2503,6 +2503,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		outputText: string;
 		contentLineCount: number;
 		columnTruncated: number;
+		hasPartialSegment: boolean;
 		truncationMeta?: TruncationMeta;
 		bridgeResult?: AgentToolResult<ReadToolDetails>;
 	}> {
@@ -2525,7 +2526,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					const firstText = bridgeResult.content.find((c): c is TextContent => c.type === "text");
 					if (firstText) firstText.text = `${notice}\n${firstText.text}`;
 				}
-				return { outputText: "", contentLineCount: 0, columnTruncated: 0, bridgeResult };
+				return { outputText: "", contentLineCount: 0, columnTruncated: 0, hasPartialSegment: false, bridgeResult };
 			} catch (error) {
 				if (isClientAuthorityDenial(error)) throw error;
 				logger.warn("ACP fs readTextFile failed; falling back to disk", { path: absolutePath, error });
@@ -2550,7 +2551,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				const notice = `[Path '${suffixResolution.from}' not found; resolved to '${suffixResolution.to}' via suffix match]`;
 				firstText.text = `${notice}\n${firstText.text}`;
 			}
-			return { outputText: "", contentLineCount: 0, columnTruncated: 0, bridgeResult: result };
+			return {
+				outputText: "",
+				contentLineCount: 0,
+				columnTruncated: 0,
+				hasPartialSegment: false,
+				bridgeResult: result,
+			};
 		}
 
 		const shouldAddLineNumbers = rawSelector ? false : displayMode.lineNumbers;
@@ -2563,6 +2570,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		let contentLineCount = 0;
 		let outputLines = 0;
 		let outputBytes = 0;
+		let hasPartialSegment = false;
 		let totalFileLines = 0;
 
 		for (const range of ranges) {
@@ -2612,6 +2620,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			const usePartialHead =
 				capped && collectedLines.length === 0 && firstLinePreview !== undefined && firstLinePreview.bytes > 0;
 			if (usePartialHead) {
+				hasPartialSegment = true;
 				let previewText = firstLinePreview.text;
 				if (!rawSelector && maxColumns > 0) {
 					const clipped = truncateTextWithSecretAwareness(previewText, maxColumns);
@@ -2686,7 +2695,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			outputLines,
 			outputBytes,
 		);
-		return { outputText, contentLineCount, columnTruncated, truncationMeta };
+		return { outputText, contentLineCount, columnTruncated, hasPartialSegment, truncationMeta };
 	}
 
 	async #readArchiveDirectory(
@@ -3942,7 +3951,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					if (multiResult.bridgeResult) return multiResult.bridgeResult;
 					content = [{ type: "text", text: multiResult.outputText }];
 					sourcePath = absolutePath;
-					details = { spillEligible: multiResult.contentLineCount > 0 };
+					details = { spillEligible: multiResult.contentLineCount > 0 && !multiResult.hasPartialSegment };
 					if (multiResult.columnTruncated > 0) {
 						columnTruncated = multiResult.columnTruncated;
 					}

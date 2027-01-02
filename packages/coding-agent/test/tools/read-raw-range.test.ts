@@ -13,7 +13,6 @@ import type { ReadToolDetails } from "@gajae-code/coding-agent/tools/read";
 import { ReadTool } from "@gajae-code/coding-agent/tools/read";
 import * as markit from "@gajae-code/coding-agent/utils/markit";
 import * as scrapers from "@gajae-code/coding-agent/web/scrapers/types";
-import { truncateHeadBytes, truncateTailBytes } from "../../src/session/streaming-output";
 
 function textOf(result: AgentToolResult<ReadToolDetails>): string {
 	return result.content
@@ -77,6 +76,24 @@ ${sourceLines}
 function assertValidUtf8(text: string): void {
 	expect(Buffer.from(text, "utf8").toString("utf8")).toBe(text);
 	expect(text).not.toContain("\uFFFD");
+}
+
+function independentHeadPreview(text: string, maxBytes: number): { text: string; bytes: number } {
+	const buffer = Buffer.from(text, "utf8");
+	if (maxBytes >= buffer.length) return { text, bytes: buffer.length };
+	let end = maxBytes;
+	while (end > 0 && (buffer[end]! & 0xc0) === 0x80) end--;
+	const slice = buffer.subarray(0, end);
+	return { text: slice.toString("utf8"), bytes: slice.length };
+}
+
+function independentTailPreview(text: string, maxBytes: number): { text: string; bytes: number } {
+	const buffer = Buffer.from(text, "utf8");
+	if (maxBytes >= buffer.length) return { text, bytes: buffer.length };
+	let start = buffer.length - maxBytes;
+	while (start < buffer.length && (buffer[start]! & 0xc0) === 0x80) start++;
+	const slice = buffer.subarray(start);
+	return { text: slice.toString("utf8"), bytes: slice.length };
 }
 
 describe("read raw line ranges", () => {
@@ -770,6 +787,10 @@ describe("read raw line ranges", () => {
 						expect(omitted).not.toBeNull();
 						const [, start, end] = omitted!;
 						expect(text).toContain(`${cap.url}:${start}-${end} to continue`);
+						const replay = await tool.execute(`internal-replay-${raw}-${truncation}`, {
+							path: `${cap.url}:${start}-${end}`,
+						});
+						expect(textOf(replay)).toContain(cap.byteCap ? `wide ${start} ` : `line ${start}`);
 						if (!cap.byteCap && truncation === "head") {
 							expect(start).toBe("3001");
 							expect(end).toBe("3001");
@@ -1059,7 +1080,9 @@ describe("read raw line ranges", () => {
 		const routes: Route[] = ["local", "acp", "archive", "converted", "notebook", "internal", "web"];
 		const cases: MatrixCase[] = [];
 		for (const route of routes) {
-			cases.push({ route, raw: true, selection: "single", direction: "last" });
+			for (const direction of ["head", "last", "both"] as const) {
+				cases.push({ route, raw: true, selection: "single", direction });
+			}
 			cases.push({ route, raw: true, selection: "small-then-oversized", direction: "last" });
 			for (const direction of ["head", "last", "both"] as const) {
 				cases.push({ route, raw: true, selection: "multi-range", direction });
@@ -1114,9 +1137,16 @@ describe("read raw line ranges", () => {
 				const expectedPreview =
 					testCase.selection === "multi-range"
 						? testCase.direction === "head"
-							? truncateHeadBytes(sourceLine, 51_200)
-							: truncateTailBytes(sourceLine, testCase.direction === "both" ? 25_600 : 51_200)
-						: truncateTailBytes(sourceLine, singleBudget);
+							? independentHeadPreview(sourceLine, 51_200)
+							: independentTailPreview(sourceLine, testCase.direction === "both" ? 25_600 : 51_200)
+						: testCase.selection === "single" && testCase.direction === "head"
+							? independentHeadPreview(sourceLine, singleBudget)
+							: independentTailPreview(
+									sourceLine,
+									testCase.selection === "single" && testCase.direction === "both"
+										? singleBudget / 2
+										: singleBudget,
+								);
 				const expectedMultiBytes = expectedPreview.bytes + Buffer.byteLength(secondBlockText);
 
 				let pathValue: string;
@@ -1156,6 +1186,7 @@ describe("read raw line ranges", () => {
 					assertValidUtf8(result.details.displayContent.text);
 				}
 				if (testCase.selection === "multi-range") {
+					expect(result.details?.spillEligible).toBe(false);
 					expect(meta).toMatchObject({
 						direction: testCase.direction === "head" ? "head" : "tail",
 						truncatedBy: "bytes",
@@ -1172,6 +1203,18 @@ describe("read raw line ranges", () => {
 					expect(text).toContain(testCase.direction === "head" ? "[Showing first " : "[Showing last ");
 					expect(text).toContain(`of line ${target}`);
 					expect(text).toContain(secondBlockText);
+				} else if (testCase.selection === "single" && testCase.direction === "head") {
+					expect(meta).toMatchObject({
+						direction: "head",
+						truncatedBy: "bytes",
+						outputLines: 1,
+						outputBytes: expectedPreview.bytes,
+						shownRange: { start: target, end: target },
+						nextOffset: target + 1,
+					});
+					expect(meta?.partialLine).toBeUndefined();
+					expect(text).toContain(expectedPreview.text);
+					expect(formatTruncationMetaNotice(meta!)).toContain("Showing lines ");
 				} else {
 					const relativeLine = testCase.selection === "small-then-oversized" ? 2 : 1;
 					expect(meta).toMatchObject({
@@ -1193,6 +1236,34 @@ describe("read raw line ranges", () => {
 			pageSpy.mockRestore();
 			markitSpy.mockRestore();
 			resolveSpy.mockRestore();
+			await settings.close();
+		}
+	});
+
+	it("column-clips non-raw multi-range partial previews without losing partial metadata", async () => {
+		const file = path.join(tmpDir, "column-multi.txt");
+		await fsp.writeFile(file, ["header", `A${"A".repeat(59_999)}END`, "y", "z"].join("\n"));
+		const settings = Settings.isolated({ "read.summarize.enabled": false, "tools.outputMaxColumns": 128 });
+		try {
+			const result = await new ReadTool(createSession(tmpDir, settings)).execute("column-multi", {
+				path: `${file}:2-2,4-4`,
+				truncation: "head",
+			});
+			const text = textOf(result);
+			const meta = result.details?.meta?.truncation;
+			expect(text).toContain("A".repeat(64));
+			expect(text).toContain("…");
+			expect(text).toContain("z");
+			expect(text).toContain("[Showing first ");
+			expect(meta).toMatchObject({
+				direction: "head",
+				truncatedBy: "bytes",
+				noticeOwner: "body",
+				outputLines: 2,
+				partialLine: { line: 2, bytes: 51_200, sourceBytes: 60_003 },
+			});
+			expect(result.details?.meta?.limits?.columnTruncated).toMatchObject({ maxColumn: 128 });
+		} finally {
 			await settings.close();
 		}
 	});
