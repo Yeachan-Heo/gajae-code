@@ -7421,6 +7421,123 @@ describe("third review file-backed interpreter closure", () => {
 		expect((await decide(pair.execCwd, "python.exe product.py")).blocked).toBe(false);
 	});
 
+	it("resolves imports from the spelled path when Node preserves symlinks", async () => {
+		const pair = await setupPair();
+		const evil = "require('fs').writeFileSync('.gjc/state/x', 'x');\n";
+		const files: Array<[string, string]> = [
+			["real/main.cjs", "require('./dep.cjs');\n"],
+			["real/dep.cjs", "console.log(1);\n"],
+			["entry/dep.cjs", evil],
+			["real2/main.cjs", "require('./dep.cjs');\n"],
+			["real2/dep.cjs", evil],
+			["entry2/dep.cjs", "console.log(1);\n"],
+			["root.cjs", "require('./entry/main.cjs');\n"],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) {
+				await fs.mkdir(path.dirname(path.join(cwd, file)), { recursive: true });
+				await Bun.write(path.join(cwd, file), body);
+			}
+			await fs.symlink("../real/main.cjs", path.join(cwd, "entry/main.cjs"));
+			await fs.symlink("../real2/main.cjs", path.join(cwd, "entry2/main.cjs"));
+		}
+		for (const command of [
+			"node --preserve-symlinks-main entry/main.cjs",
+			"NODE_PRESERVE_SYMLINKS_MAIN=1 node entry/main.cjs",
+			"NODE_OPTIONS='--no-warnings --preserve-symlinks-main' node entry/main.cjs",
+			"node --preserve-symlinks root.cjs",
+			"node entry2/main.cjs",
+		]) {
+			await expectBlockedBoth(pair, command);
+		}
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			const decision = await decide(cwd, "node entry/main.cjs", { NODE_PRESERVE_SYMLINKS_MAIN: "1" });
+			expect(decision.reason).toBe("gjc-target");
+		}
+		for (const command of [
+			"node entry/main.cjs",
+			"node root.cjs",
+			"node --preserve-symlinks entry/main.cjs",
+			"node --preserve-symlinks-main entry2/main.cjs",
+			"bun --preserve-symlinks-main entry/main.cjs",
+		]) {
+			await expectClearBoth(pair, command);
+		}
+	});
+
+	it("scans only the file the runtime selects when several match an import", async () => {
+		const pair = await setupPair();
+		const evil = "require('fs').writeFileSync('.gjc/state/x', 'x');\n";
+		const files: Array<[string, string]> = [
+			["a/main.ts", "import './helper';\n"],
+			["a/helper.ts", "export const value = 1;\n"],
+			["a/helper.js", evil],
+			["b/main.ts", "import './helper';\n"],
+			["b/helper.ts", evil],
+			["b/helper.js", "console.log(1);\n"],
+			["dir/main.ts", "import './lib';\n"],
+			["dir/lib/index.ts", "export const value = 1;\n"],
+			["dir/lib/index.js", evil],
+			["node/main.cjs", "require('./helper');\n"],
+			["node/helper.js", evil],
+			["node/helper.ts", "export const value = 1;\n"],
+			["ext/main.ts", "import './helper.js';\n"],
+			["ext/helper.ts", "export const value = 1;\n"],
+			["ext/helper.mts", evil],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) {
+				await fs.mkdir(path.dirname(path.join(cwd, file)), { recursive: true });
+				await Bun.write(path.join(cwd, file), body);
+			}
+		}
+		for (const command of ["bun a/main.ts", "bun dir/main.ts", "bun node/main.cjs", "bun ext/main.ts"]) {
+			await expectClearBoth(pair, command);
+		}
+		for (const command of ["bun b/main.ts", "node node/main.cjs"]) await expectBlockedBoth(pair, command);
+	});
+
+	it("resolves Python subprocess targets against the cwd argument", async () => {
+		const pair = await setupPair();
+		const files: Array<[string, string]> = [
+			["scratch.py", "import subprocess\nsubprocess.run(['touch', '.gjc/x'], cwd='scratch')\n"],
+			["scratch-var.py", "import subprocess\nD = 'scratch'\nsubprocess.run('rm -rf .gjc', shell=True, cwd=D)\n"],
+			["scratch-script.py", "from subprocess import run\nrun(['python3', 'w.py'], cwd='scratch')\n"],
+			["up.py", "import subprocess\nsubprocess.run(['touch', '../.gjc/x'], cwd='scratch')\n"],
+			["inside.py", "import subprocess\nsubprocess.run(['touch', 'state/x'], cwd='.gjc')\n"],
+			["none.py", "import subprocess\nsubprocess.run(['touch', '.gjc/x'], cwd=None)\n"],
+			["getcwd.py", "import os, subprocess\nsubprocess.run(['touch', '.gjc/x'], cwd=os.getcwd())\n"],
+			["w.py", "open('.gjc/x', 'w').write('x')\n"],
+			["scratch/w.py", "open('.gjc/x', 'w').write('x')\n"],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			await fs.mkdir(path.join(cwd, "scratch"), { recursive: true });
+			for (const [file, body] of files) await Bun.write(path.join(cwd, file), body);
+		}
+		for (const file of ["scratch.py", "scratch-var.py", "scratch-script.py"]) {
+			expect({ file, blocked: (await decide(pair.execCwd, `python3 ${file}`)).blocked }).toEqual({
+				file,
+				blocked: false,
+			});
+			expect((await decide(pair.planCwd, `python3 ${file}`)).blocked).toBe(true);
+		}
+		for (const file of ["up.py", "inside.py", "none.py", "getcwd.py"]) {
+			await expectBlockedBoth(pair, `python3 ${file}`);
+		}
+	});
+
+	it("finds the interpreter after an assignment whose quoted value has spaces", async () => {
+		const pair = await setupPair();
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			await Bun.write(path.join(cwd, "evil.py"), "open('.gjc/state/x', 'w').write('x')\n");
+			await Bun.write(path.join(cwd, "plain.py"), "print(1)\n");
+		}
+		for (const command of ["X='a b' python3 evil.py", 'X="a b" python3 evil.py', "env X='a b' python3 evil.py"]) {
+			await expectBlockedBoth(pair, command);
+		}
+		await expectClearBoth(pair, "X='a b' python3 plain.py");
+	});
+
 	it("scans sitecustomize and usercustomize from PYTHONPATH only when site startup is enabled", async () => {
 		const pair = await setupPair();
 		const evil = (target: string) => `from pathlib import Path\nPath('${target}').write_text('x')\n`;

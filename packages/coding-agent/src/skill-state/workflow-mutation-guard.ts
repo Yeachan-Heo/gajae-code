@@ -95,6 +95,8 @@ const BASH_EXEC_REDIRECT_RE = /(?:^|[;&|\n])\s*(?:sudo\s+)?exec\b[^;&|\n]*[<>]/i
 const ARCHIVE_OR_SQLITE_BASE_RE = /^(.+?\.(?:tar\.gz|sqlite3|sqlite|db3|zip|tgz|tar|db))(?:$|:)/i;
 const INTERNAL_SCHEME_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
 const VIM_FILE_SWITCH_RE = /^\s*:(?:e|e!|edit|edit!)(?:\s+([^<\r\n]+))?(?:<CR>|\r|\n|$)/i;
+/** One assignment value; quoted parts may contain spaces (`NODE_OPTIONS='--a --b' node x.js`). */
+const BASH_ASSIGNMENT_VALUE_SOURCE = `(?:'[^']*'|"(?:\\\\[\\s\\S]|[^"\\\\])*"|\\\\[\\s\\S]|[^\\s'"\\\\])*`;
 /**
  * Executable wrappers that run their operand as a command (`command rm x`,
  * `env rm x`, `exec rm x`). Bash resolves through them, so the mutator that
@@ -102,8 +104,7 @@ const VIM_FILE_SWITCH_RE = /^\s*:(?:e|e!|edit|edit!)(?:\s+([^<\r\n]+))?(?:<CR>|\
  * unknown flag, letting a mutation cross the planning boundary. `env` may
  * carry `NAME=value` assignments before the wrapped command.
  */
-const BASH_COMMAND_WRAPPER_SOURCE =
-	"(?:(?:command|builtin|exec|nohup|nice|ionice|stdbuf|setsid|time|env)\\s+(?:-[^\\s]+\\s+(?:\\d+\\s+)?|\\w+=[^\\s]*\\s+)*)*";
+const BASH_COMMAND_WRAPPER_SOURCE = `(?:(?:command|builtin|exec|nohup|nice|ionice|stdbuf|setsid|time|env)\\s+(?:-[^\\s]+\\s+(?:\\d+\\s+)?|\\w+=${BASH_ASSIGNMENT_VALUE_SOURCE}\\s+)*)*`;
 /**
  * Shell keywords that open a NEW command position without a `;`/`|`/`&`
  * separator in front of the command word (`then rm x`, `do rm x`, `else rm x`).
@@ -453,7 +454,15 @@ interface FileBackedInterpreterFact {
 	pythonNoSite?: boolean;
 	/** `bun test` operand: a non-file operand is a name filter, not a script to inspect. */
 	bunTestOperand?: boolean;
+	/** Runtime of a JavaScript file; it decides which of several matching files an import loads. */
+	jsRuntime?: JavaScriptRuntime;
+	/** Node `--preserve-symlinks-main` / `--preserve-symlinks`: imports resolve from the spelled path. */
+	lexicalScriptDir?: boolean;
+	/** Node `--preserve-symlinks`, for the files this script imports. */
+	lexicalImportDirs?: boolean;
 }
+
+type JavaScriptRuntime = "node" | "bun" | "deno";
 
 interface ModeState {
 	active?: boolean;
@@ -907,6 +916,9 @@ function addFileBackedInterpreter(
 		...(details?.pythonModuleMode ? { pythonModuleMode: true } : {}),
 		...(details?.pythonNoSite ? { pythonNoSite: true } : {}),
 		...(details?.bunTestOperand ? { bunTestOperand: true } : {}),
+		...(details?.jsRuntime ? { jsRuntime: details.jsRuntime } : {}),
+		...(details?.lexicalScriptDir ? { lexicalScriptDir: true } : {}),
+		...(details?.lexicalImportDirs ? { lexicalImportDirs: true } : {}),
 	};
 	const signature = (value: FileBackedInterpreterFact): string => JSON.stringify(value);
 	if (!targets.fileBackedInterpreters.some(existing => signature(existing) === signature(entry))) {
@@ -3441,7 +3453,7 @@ function collectInterpreterOneLinerWrites(
 ): void {
 	const api = new RegExp(BASH_INTERPRETER_WRITE_API, "i");
 	const names = new RegExp(
-		`(?:^|[;&|\\n])\\s*(?:(?:if|then|else|elif|do|in|while|until)\\s+)*(?:!\\s+)?(?:\\w+=[^\\s]+\\s+)*(?:sudo\\s+)?${BASH_COMMAND_WRAPPER_SOURCE}(?:[^\\s;&|()]*\\/)?(?:busybox\\s+)?(python(?:\\d+(?:\\.\\d+)*)?|pypy(?:\\d+(?:\\.\\d+)*)?|node(?:js)?(?:\\d+(?:\\.\\d+)*)?|bun|deno|j?ruby(?:\\d+(?:\\.\\d+)*)?|perl(?:\\d+(?:\\.\\d+)*)?|php(?:\\d+(?:\\.\\d+)*)?|lua(?:jit)?(?:\\d+(?:\\.\\d+)*)?|bash|ash|sh|zsh|dash|ksh|fish)(?:\\.exe)?\\b`,
+		`(?:^|[;&|\\n])\\s*(?:(?:if|then|else|elif|do|in|while|until)\\s+)*(?:!\\s+)?(?:\\w+=${BASH_ASSIGNMENT_VALUE_SOURCE}\\s+)*(?:sudo\\s+)?${BASH_COMMAND_WRAPPER_SOURCE}(?:[^\\s;&|()]*\\/)?(?:busybox\\s+)?(python(?:\\d+(?:\\.\\d+)*)?|pypy(?:\\d+(?:\\.\\d+)*)?|node(?:js)?(?:\\d+(?:\\.\\d+)*)?|bun|deno|j?ruby(?:\\d+(?:\\.\\d+)*)?|perl(?:\\d+(?:\\.\\d+)*)?|php(?:\\d+(?:\\.\\d+)*)?|lua(?:jit)?(?:\\d+(?:\\.\\d+)*)?|bash|ash|sh|zsh|dash|ksh|fish)(?:\\.exe)?\\b`,
 		"gi",
 	);
 	for (const match of command.matchAll(names)) {
@@ -3473,14 +3485,27 @@ function collectInterpreterOneLinerWrites(
 		};
 		const detailsFor = (
 			language: FileBackedInterpreterLanguage,
-		): EarlierInterpreterWriteContext & { pythonPath?: PythonPathSpec; pythonNoSite?: boolean } =>
-			language === "py"
-				? {
-						...earlierForMatch(),
-						pythonPath: pythonPathForMatch(),
-						...(pythonNoSite ? { pythonNoSite: true } : {}),
-					}
-				: earlierForMatch();
+		): Omit<FileBackedInterpreterFact, "operand" | "language"> => {
+			if (language === "py") {
+				return {
+					...earlierForMatch(),
+					pythonPath: pythonPathForMatch(),
+					...(pythonNoSite ? { pythonNoSite: true } : {}),
+				};
+			}
+			if (language !== "js") return earlierForMatch();
+			if (binary === "bun" || binary === "deno") return { ...earlierForMatch(), jsRuntime: binary };
+			return {
+				...earlierForMatch(),
+				jsRuntime: "node",
+				...(preserveSymlinksMain || nodeSymlinkEnvEnabled(command.slice(0, start), baseEnv, "-main")
+					? { lexicalScriptDir: true }
+					: {}),
+				...(preserveSymlinks || nodeSymlinkEnvEnabled(command.slice(0, start), baseEnv, "")
+					? { lexicalImportDirs: true }
+					: {}),
+			};
+		};
 		const tail = command.slice(start, interpreterStatementEnd(command, start));
 		const rawWords = shellWords(tail);
 		const words: string[] = [];
@@ -3542,6 +3567,8 @@ function collectInterpreterOneLinerWrites(
 		let scriptSeen = false;
 		let optionTerminator = false;
 		let pythonNoSite = false;
+		let preserveSymlinks = false;
+		let preserveSymlinksMain = false;
 		const positionals: string[] = [];
 		for (let index = 0; index < parts.length; index++) {
 			const part = parts[index] ?? "";
@@ -3595,13 +3622,18 @@ function collectInterpreterOneLinerWrites(
 					optionTerminator = true;
 					continue;
 				}
+				if (flagWord === "--preserve-symlinks" || flagWord === "--preserve-symlinks-main") {
+					if (flagWord === "--preserve-symlinks") preserveSymlinks = true;
+					else preserveSymlinksMain = true;
+					continue;
+				}
 				if (NODE_PRELOAD_FLAG_RE.test(flagWord)) {
 					targets.explicitMutation = true;
 					targets.unknown = true;
 					const attached = /^(?:--[\w-]+=|-r=?)(.+)$/s.exec(flagWord)?.[1];
 					const preload = attached ?? words[++index];
 					if (preload && /^\.{0,2}\//.test(cleanShellWord(preload)))
-						addFileBackedInterpreter(targets, preload, "js", matchCwd, earlierForMatch());
+						addFileBackedInterpreter(targets, preload, "js", matchCwd, detailsFor("js"));
 					continue;
 				}
 			}
@@ -3801,7 +3833,7 @@ function collectInterpreterOneLinerWrites(
 				if (isRunSubcommand && !/[./]/.test(operand)) continue;
 				if (sawUnmodeledOption && !scriptSeen && !isTestSubcommand && nonScriptSubcommands.has(operand)) continue;
 				addFileBackedInterpreter(targets, rawOperand, "js", matchCwd, {
-					...earlierForMatch(),
+					...detailsFor("js"),
 					...(testFilterOperands ? { bunTestOperand: true } : {}),
 				});
 			}
@@ -3836,6 +3868,24 @@ function collectInterpreterOneLinerWrites(
 		const scriptOperand = positionals[0];
 		if (scriptOperand) addFileBackedInterpreter(targets, scriptOperand, language, matchCwd, detailsFor(language));
 	}
+}
+
+/** Whether Node's symlink option is set through its variable or `NODE_OPTIONS`, in the command or the tool env. */
+function nodeSymlinkEnvEnabled(
+	commandPrefix: string,
+	baseEnv: Readonly<Record<string, string>>,
+	option: "" | "-main",
+): boolean {
+	const lastValue = (name: string): string => {
+		const assigned = [...commandPrefix.matchAll(new RegExp(`\\b${name}=("[^"]*"|'[^']*'|[^\\s;&|]*)`, "g"))].at(
+			-1,
+		)?.[1];
+		return assigned === undefined ? (baseEnv[name] ?? "") : assigned.replace(/^["']|["']$/g, "");
+	};
+	return (
+		lastValue(option ? "NODE_PRESERVE_SYMLINKS_MAIN" : "NODE_PRESERVE_SYMLINKS") === "1" ||
+		lastValue("NODE_OPTIONS").split(/\s+/).includes(`--preserve-symlinks${option}`)
+	);
 }
 
 function isNodeInterpreterBinary(binary: string): boolean {
@@ -11359,6 +11409,31 @@ const FILE_BACKED_JS_EXTENSION_REPLACEMENTS: Readonly<Record<string, readonly st
 	".mjs": [".mts"],
 	".cjs": [".cts"],
 };
+/** Bun tries added extensions in this order, first for `import`, then for `require`. */
+const BUN_IMPORT_EXTENSION_ORDERS = [
+	[".tsx", ".jsx", ".mts", ".ts", ".mjs", ".js", ".cts", ".cjs"],
+	[".tsx", ".ts", ".jsx", ".cts", ".cjs", ".js", ".mjs", ".mts"],
+] as const;
+/** Node adds only `.js`; the rest can load through a loader hook, so they stay as a fallback. */
+const NODE_IMPORT_EXTENSION_ORDERS = [
+	[".js", ...BUN_IMPORT_EXTENSION_ORDERS[0].filter(item => item !== ".js")],
+] as const;
+
+/** Of several files that match one import, keep those the runtime can select. */
+function selectRuntimeModuleFiles(
+	stem: string,
+	found: ReadonlySet<string>,
+	runtime: JavaScriptRuntime | undefined,
+): string[] {
+	if (runtime !== "bun" && runtime !== "node") return [...found];
+	const orders = runtime === "bun" ? BUN_IMPORT_EXTENSION_ORDERS : NODE_IMPORT_EXTENSION_ORDERS;
+	const selected = new Set<string>();
+	for (const order of orders) {
+		const first = order.map(extension => `${stem}${extension}`).find(candidate => found.has(candidate));
+		if (first) selected.add(first);
+	}
+	return [...selected];
+}
 
 type ScriptModuleResolution =
 	| { kind: "found"; paths: readonly string[] }
@@ -11368,13 +11443,17 @@ type ScriptModuleResolution =
 
 /**
  * Resolve one local JS/TS module specifier the way Bun/Node do at runtime,
- * without a directory cache: exact path, runtime extension replacements or
- * additions, then directory index files. Query/fragment suffixes and literal
+ * without a directory cache: exact path, added extensions, replaced extensions,
+ * then directory index files. An unknown runtime keeps every match. Query/fragment suffixes and literal
  * file:// URLs are normalized; percent escapes and package.json directories
  * stay undetermined because their runtime resolution is not statically
  * guaranteed.
  */
-async function resolveScriptModuleSpecifier(anchorDir: string, specifier: string): Promise<ScriptModuleResolution> {
+async function resolveScriptModuleSpecifier(
+	anchorDir: string,
+	specifier: string,
+	runtime?: JavaScriptRuntime,
+): Promise<ScriptModuleResolution> {
 	const suffixIndex = specifier.search(/[?#]/);
 	const raw = suffixIndex >= 0 ? specifier.slice(0, suffixIndex) : specifier;
 	if (!raw) return { kind: "missing" };
@@ -11407,13 +11486,19 @@ async function resolveScriptModuleSpecifier(anchorDir: string, specifier: string
 		if (exact.kind === "file") return { kind: "found", paths: [basePath] };
 		if (exact.kind === "unreadable") return { kind: "unreadable" };
 		if (exact.kind === "directory") directoryCandidate = basePath;
+		for (const addition of FILE_BACKED_JS_IMPORT_EXTENSIONS) await collectFile(`${basePath}${addition}`);
+		if (found.size > 0 && runtime !== undefined) {
+			return { kind: "found", paths: selectRuntimeModuleFiles(basePath, found, runtime) };
+		}
 		const extension = path.extname(basePath);
 		const replacements = FILE_BACKED_JS_EXTENSION_REPLACEMENTS[extension];
 		if (replacements) {
 			const stem = basePath.slice(0, basePath.length - extension.length);
-			for (const replacement of replacements) await collectFile(`${stem}${replacement}`);
+			for (const replacement of replacements) {
+				await collectFile(`${stem}${replacement}`);
+				if (found.size > 0 && runtime !== undefined) break;
+			}
 		}
-		for (const addition of FILE_BACKED_JS_IMPORT_EXTENSIONS) await collectFile(`${basePath}${addition}`);
 		if (found.size > 0) return { kind: "found", paths: [...found] };
 	} else {
 		directoryCandidate = basePath;
@@ -11426,7 +11511,10 @@ async function resolveScriptModuleSpecifier(anchorDir: string, specifier: string
 			for (const extension of FILE_BACKED_JS_IMPORT_EXTENSIONS) {
 				await collectFile(path.join(directoryCandidate, `index${extension}`));
 			}
-			if (found.size > 0) return { kind: "found", paths: [...found] };
+			if (found.size > 0) {
+				const stem = path.join(directoryCandidate, "index");
+				return { kind: "found", paths: selectRuntimeModuleFiles(stem, found, runtime) };
+			}
 		} else if (directory.kind === "unreadable") {
 			return { kind: "unreadable" };
 		}
@@ -11520,6 +11608,7 @@ async function resolvePackageExportsTargets(
 	packageRoot: string,
 	exportsValue: unknown,
 	request: string,
+	runtime?: JavaScriptRuntime,
 ): Promise<WorkspaceBareSpecifierResolution> {
 	const selections: Array<{ value: unknown; wildcard: string | null }> = [];
 	if (exportsValue === null) {
@@ -11574,7 +11663,7 @@ async function resolvePackageExportsTargets(
 	const found = new Set<string>();
 	for (const target of targets) {
 		if (!target.startsWith("./")) continue;
-		const resolved = await resolveScriptModuleSpecifier(packageRoot, target);
+		const resolved = await resolveScriptModuleSpecifier(packageRoot, target, runtime);
 		if (resolved.kind === "found") {
 			for (const resolvedPath of resolved.paths) found.add(resolvedPath);
 		}
@@ -11587,13 +11676,14 @@ async function resolveWorkspacePackageRootTargets(
 	packageRoot: string,
 	packageJson: Record<string, unknown> | undefined,
 	request: string,
+	runtime?: JavaScriptRuntime,
 ): Promise<WorkspaceBareSpecifierResolution> {
 	if (packageJson && Object.hasOwn(packageJson, "exports") && packageJson.exports !== undefined) {
-		return resolvePackageExportsTargets(packageRoot, packageJson.exports, request);
+		return resolvePackageExportsTargets(packageRoot, packageJson.exports, request, runtime);
 	}
 	const found = new Set<string>();
 	const collectTarget = async (target: string): Promise<void> => {
-		const resolved = await resolveScriptModuleSpecifier(packageRoot, target);
+		const resolved = await resolveScriptModuleSpecifier(packageRoot, target, runtime);
 		if (resolved.kind === "found") {
 			for (const resolvedPath of resolved.paths) found.add(resolvedPath);
 		}
@@ -11649,6 +11739,7 @@ async function matchesTsconfigPathAlias(anchorDir: string, specifier: string): P
 async function resolveBareJavaScriptSpecifier(
 	anchorDir: string,
 	specifier: string,
+	runtime?: JavaScriptRuntime,
 ): Promise<WorkspaceBareSpecifierResolution> {
 	if (await matchesTsconfigPathAlias(anchorDir, specifier)) {
 		return { kind: "undetermined", detail: "matches a tsconfig paths alias" };
@@ -11671,7 +11762,7 @@ async function resolveBareJavaScriptSpecifier(
 	})();
 	if (selfRoot) {
 		if (pathIsInsideNodeModules(selfRoot.root)) return { kind: "clear" };
-		return resolveWorkspacePackageRootTargets(selfRoot.root, selfRoot.data, request);
+		return resolveWorkspacePackageRootTargets(selfRoot.root, selfRoot.data, request, runtime);
 	}
 	let current = path.resolve(anchorDir);
 	let candidateReal: string | undefined;
@@ -11704,7 +11795,12 @@ async function resolveBareJavaScriptSpecifier(
 	if (read.kind === "invalid") {
 		return { kind: "undetermined", detail: "workspace package.json could not be read" };
 	}
-	return resolveWorkspacePackageRootTargets(candidateReal, read.kind === "ok" ? read.data : undefined, request);
+	return resolveWorkspacePackageRootTargets(
+		candidateReal,
+		read.kind === "ok" ? read.data : undefined,
+		request,
+		runtime,
+	);
 }
 
 const PYTHON_BUILTIN_MODULES = new Set([
@@ -12298,7 +12394,30 @@ function mergeArgvTargets(argv: string[], targets: ExtractedTargets, options?: S
 	mergeChildShellTargets(command, targets, options);
 }
 
-function mergePythonSubprocessCommand(script: string, start: number, targets: ExtractedTargets): void {
+/** The literal `cwd=` of a Python subprocess call: undefined inherits the script's, null is unknown. */
+function pythonSubprocessCwd(
+	script: string,
+	start: number,
+	assignments: SimpleInterpreterAssignmentResolver,
+	baseCwd: string | null | undefined,
+): string | null | undefined {
+	for (let argument = readArg(script, start); argument; argument = nextCallArg(script, argument.end)) {
+		const { name, value } = pythonArgument(argument.raw);
+		if (name !== "cwd") continue;
+		if (value === "None" || /^os\s*\.\s*getcwd\s*\(\s*\)$/.test(value)) return undefined;
+		return resolveJavaScriptSpawnCwd(value, assignments, start, baseCwd);
+	}
+	return undefined;
+}
+
+function mergePythonSubprocessCommand(
+	script: string,
+	start: number,
+	targets: ExtractedTargets,
+	assignments: SimpleInterpreterAssignmentResolver,
+	baseCwd: string | null | undefined,
+): void {
+	const options = { cwd: pythonSubprocessCwd(script, start, assignments, baseCwd), baseCwd };
 	const first = script[start];
 	let command: string | null = null;
 	let argv: string[] | null = null;
@@ -12324,11 +12443,16 @@ function mergePythonSubprocessCommand(script: string, start: number, targets: Ex
 		const tokens = [...list.matchAll(/['"]([^'"]*)['"]/g)].map(token => token[1] ?? "");
 		if (tokens.length > 0) argv = tokens;
 	}
-	if (argv) mergeArgvTargets(argv, targets);
-	else if (command !== null) mergeExtractedTargets(targets, extractBashTargets({ command }, 1, false));
+	if (argv) mergeArgvTargets(argv, targets, options);
+	else if (command !== null) mergeChildShellTargets(command, targets, options);
 }
 
-function collectPythonSubprocessLiteralWrites(script: string, targets: ExtractedTargets): void {
+function collectPythonSubprocessLiteralWrites(
+	script: string,
+	targets: ExtractedTargets,
+	cwd: string | null | undefined,
+): void {
+	const assignments = collectSimpleInterpreterAssignments(script, "py");
 	const executable = maskInterpreterExecutableCode(script, "py");
 	const functions = new Set(["run", "call", "check_call", "check_output", "Popen", "getoutput", "getstatusoutput"]);
 	const moduleAliases = new Set(["subprocess"]);
@@ -12353,7 +12477,7 @@ function collectPythonSubprocessLiteralWrites(script: string, targets: Extracted
 		"g",
 	);
 	for (const match of executable.matchAll(modulePattern)) {
-		mergePythonSubprocessCommand(script, (match.index ?? 0) + match[0].length, targets);
+		mergePythonSubprocessCommand(script, (match.index ?? 0) + match[0].length, targets, assignments, cwd);
 	}
 	if (directAliases.size > 0) {
 		const directPattern = new RegExp(
@@ -12363,7 +12487,7 @@ function collectPythonSubprocessLiteralWrites(script: string, targets: Extracted
 		for (const match of executable.matchAll(directPattern)) {
 			const prefix = executable.slice(Math.max(0, (match.index ?? 0) - 12), match.index ?? 0);
 			if (/\bdef\s+$/.test(prefix)) continue;
-			mergePythonSubprocessCommand(script, (match.index ?? 0) + match[0].length, targets);
+			mergePythonSubprocessCommand(script, (match.index ?? 0) + match[0].length, targets, assignments, cwd);
 		}
 	}
 }
@@ -14782,7 +14906,7 @@ function scanFileBackedScriptTargets(
 	scanInterpreterWrites(script, language, scanned, scriptDir, cwd);
 	if (language === "py") {
 		collectPythonSystemWrites(script, scanned, 0, false);
-		collectPythonSubprocessLiteralWrites(script, scanned);
+		collectPythonSubprocessLiteralWrites(script, scanned, cwd);
 	} else if (language === "ruby" || language === "perl" || language === "php" || language === "lua") {
 		collectGjcPathReferences(stripOtherScriptLanguageComments(script, language), scanned);
 	}
@@ -14861,6 +14985,9 @@ async function collectFileBackedInterpreterScriptTargets(
 			fact.earlierHeredocs ?? null,
 			initialEnv ?? null,
 			fact.pythonPath ?? inheritedPythonEnv?.spec ?? null,
+			fact.jsRuntime ?? null,
+			fact.lexicalScriptDir === true,
+			fact.lexicalImportDirs === true,
 		]);
 		if (visited.has(key)) return;
 		visited.add(key);
@@ -14922,7 +15049,7 @@ async function collectFileBackedInterpreterScriptTargets(
 				return;
 			}
 			sourceText = read.text;
-			scriptRealDir = path.dirname(read.resolvedPath);
+			scriptRealDir = fact.lexicalScriptDir ? scriptDir : path.dirname(read.resolvedPath);
 		}
 		const pythonSearchRoot = pythonRootHint ?? (fact.pythonModuleMode === true ? effectiveCwd : scriptRealDir);
 		// Bun/Node resolve relative imports and expose __dirname/import.meta.dir from
@@ -15016,6 +15143,10 @@ async function collectFileBackedInterpreterScriptTargets(
 			...(fact.earlierUnresolvedWrite ? { earlierUnresolvedWrite: true } : {}),
 			...(fact.earlierHeredocs ? { earlierHeredocs: fact.earlierHeredocs } : {}),
 		};
+		const jsContext = {
+			...(fact.jsRuntime ? { jsRuntime: fact.jsRuntime } : {}),
+			...(fact.lexicalImportDirs ? { lexicalScriptDir: true, lexicalImportDirs: true } : {}),
+		};
 		if (!resolved.absolutePath) {
 			markUndetermined(
 				`The file-backed script \`${fact.operand}\` path could not be resolved statically; its relative imports were not inspected.`,
@@ -15023,10 +15154,16 @@ async function collectFileBackedInterpreterScriptTargets(
 		} else if (fact.language === "js") {
 			for (const specifier of collectJavaScriptImportSpecifiers(sourceText)) {
 				if (isLocalJavaScriptSpecifier(specifier)) {
-					const resolved = await resolveScriptModuleSpecifier(scriptRealDir, specifier);
+					const resolved = await resolveScriptModuleSpecifier(scriptRealDir, specifier, fact.jsRuntime);
 					if (resolved.kind === "found") {
 						for (const resolvedPath of resolved.paths) {
-							await visit({ operand: resolvedPath, language: "js", cwd: effectiveCwd, ...earlierContext });
+							await visit({
+								operand: resolvedPath,
+								language: "js",
+								cwd: effectiveCwd,
+								...jsContext,
+								...earlierContext,
+							});
 						}
 						continue;
 					}
@@ -15054,10 +15191,16 @@ async function collectFileBackedInterpreterScriptTargets(
 					);
 					continue;
 				}
-				const bare = await resolveBareJavaScriptSpecifier(scriptRealDir, specifier);
+				const bare = await resolveBareJavaScriptSpecifier(scriptRealDir, specifier, fact.jsRuntime);
 				if (bare.kind === "found") {
 					for (const resolvedPath of bare.paths) {
-						await visit({ operand: resolvedPath, language: "js", cwd: effectiveCwd, ...earlierContext });
+						await visit({
+							operand: resolvedPath,
+							language: "js",
+							cwd: effectiveCwd,
+							...jsContext,
+							...earlierContext,
+						});
 					}
 					continue;
 				}
@@ -15084,7 +15227,7 @@ async function collectFileBackedInterpreterScriptTargets(
 				let unreadable = false;
 				let undetermined = false;
 				for (const base of bases) {
-					const resolved = await resolveScriptModuleSpecifier(base, load.specifier);
+					const resolved = await resolveScriptModuleSpecifier(base, load.specifier, fact.jsRuntime);
 					if (resolved.kind === "found") {
 						for (const resolvedPath of resolved.paths) resolvedLoads.add(resolvedPath);
 					} else if (resolved.kind === "unreadable") unreadable = true;
@@ -15102,7 +15245,13 @@ async function collectFileBackedInterpreterScriptTargets(
 					continue;
 				}
 				for (const resolvedLoad of resolvedLoads) {
-					await visit({ operand: resolvedLoad, language: "js", cwd: effectiveCwd, ...earlierContext });
+					await visit({
+						operand: resolvedLoad,
+						language: "js",
+						cwd: effectiveCwd,
+						...jsContext,
+						...earlierContext,
+					});
 				}
 			}
 		} else if (fact.language === "py") {

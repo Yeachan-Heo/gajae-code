@@ -456,6 +456,26 @@ function stopRecoveryIndexPath(directory: string, domain: string, cwd: string, s
 	return path.join(directory, `index-${key}.txt`);
 }
 
+/**
+ * Index lines are appended in publication order. A receipt discovered by digest
+ * was published at an earlier, unknown point, so its line carries the original
+ * receipt time instead of taking the position of the append.
+ */
+function parseStopRecoveryIndex(text: string): Map<string, StopRecoveryOrder> {
+	const entries = new Map<string, StopRecoveryOrder>();
+	for (const [index, line] of text.split(/\r?\n/).entries()) {
+		const [digest = "", kind, time] = line.trim().split(" ");
+		if (!HOST_AUTH_PATTERN.test(digest)) continue;
+		if (kind === undefined) {
+			entries.set(digest, { indexed: true, value: index });
+		} else if (kind === "discovered" && !entries.has(digest)) {
+			const value = Number(time);
+			if (Number.isFinite(value)) entries.set(digest, { indexed: false, value });
+		}
+	}
+	return entries;
+}
+
 async function markStopRecoveryReceiptPublished(
 	domain: string,
 	cwd: string,
@@ -463,6 +483,7 @@ async function markStopRecoveryReceiptPublished(
 	payload: string,
 	hostAuth: string,
 	keyId: unknown,
+	discoveredMtimeMs?: number,
 ): Promise<boolean> {
 	const digest = stopRecoveryDigest(domain, payload, hostAuth, keyId);
 	let marked = false;
@@ -482,7 +503,8 @@ async function markStopRecoveryReceiptPublished(
 				0o600,
 			);
 			try {
-				await Bun.write(Bun.file(handle.fd), `${digest}\n`);
+				const line = discoveredMtimeMs === undefined ? digest : `${digest} discovered ${discoveredMtimeMs}`;
+				await Bun.write(Bun.file(handle.fd), `${line}\n`);
 				await handle.chmod(0o600);
 				await handle.sync();
 			} finally {
@@ -518,7 +540,7 @@ async function stopRecoveryReceiptMigrationState(
 			continue;
 		}
 		const indexText = await readRegularUtf8File(stopRecoveryIndexPath(directory, domain, cwd, sessionId));
-		if (indexText?.split(/\r?\n/).some(line => line.trim() === digest)) return "indexed";
+		if (indexText !== undefined && parseStopRecoveryIndex(indexText).has(digest)) return "indexed";
 		const receiptPath = path.join(directory, `${digest}.json`);
 		let stat: fsSync.Stats;
 		try {
@@ -578,12 +600,13 @@ async function migrateStopRecoveryReceipt(
 	payload: string,
 	hostAuth: string,
 	keyId: unknown,
+	discoveredMtimeMs?: number,
 ): Promise<void> {
 	try {
 		const digest = stopRecoveryDigest(domain, payload, hostAuth, keyId);
 		if ((await stopRecoveryReceiptMigrationState(domain, cwd, sessionId, digest)) !== "legacy") return;
 		if (!(await recordStopRecoveryReceipt(domain, payload, hostAuth, keyId))) return;
-		await markStopRecoveryReceiptPublished(domain, cwd, sessionId, payload, hostAuth, keyId);
+		await markStopRecoveryReceiptPublished(domain, cwd, sessionId, payload, hostAuth, keyId, discoveredMtimeMs);
 	} catch {
 		// Migration is best effort; the verified read result stays authoritative.
 	}
@@ -732,9 +755,28 @@ async function verifyMarkerEvidence<T>(
 	return { state: "absent" };
 }
 
+interface StopRecoveryOrder {
+	/** True for a line position in the publication index, false for a receipt file time. */
+	indexed: boolean;
+	value: number;
+}
+
 interface HostRecoveredReceiptPayload {
 	parts: unknown[];
 	mtimeMs: number;
+	directory: string;
+	order: StopRecoveryOrder;
+}
+
+/** Whether `a` was published after `b`. An order that cannot be told apart counts as after. */
+function publishedAfter(
+	a: Omit<HostRecoveredReceiptPayload, "parts">,
+	b: Omit<HostRecoveredReceiptPayload, "parts">,
+): boolean {
+	// Discovered receipts come from a version that kept no index, so they are older.
+	if (a.order.indexed !== b.order.indexed) return a.order.indexed;
+	if (a.order.indexed && a.directory !== b.directory) return a.mtimeMs >= b.mtimeMs;
+	return a.order.value >= b.order.value;
 }
 
 /**
@@ -755,16 +797,11 @@ async function readIndexedHostRecoveredReceiptPayloads(
 		const indexPath = stopRecoveryIndexPath(directory, domain, cwd, sessionId);
 		const indexText = await readRegularUtf8File(indexPath);
 		if (indexText === undefined) continue;
-		const digests = new Set(
-			indexText
-				.split(/\r?\n/)
-				.map(line => line.trim())
-				.filter(line => HOST_AUTH_PATTERN.test(line)),
-		);
+		const digests = parseStopRecoveryIndex(indexText);
 		if (digests.size === 0) continue;
 		const keyText = (await readRegularUtf8File(path.join(directory, STOP_RECOVERY_KEY_FILENAME)))?.trim();
 		const usableKey = keyText && STOP_RECOVERY_KEY_PATTERN.test(keyText) ? keyText : undefined;
-		for (const expectedEntryDigest of digests) {
+		for (const [expectedEntryDigest, order] of digests) {
 			const entry = `${expectedEntryDigest}.json`;
 			const file = path.join(directory, entry);
 			const published = await fs.lstat(file).catch(() => undefined);
@@ -811,7 +848,7 @@ async function readIndexedHostRecoveredReceiptPayloads(
 			if (!Array.isArray(parts) || parts.length < 3 || parts[1] !== identity || parts[2] !== sessionId) continue;
 			const stat = await fs.lstat(file).catch(() => undefined);
 			if (!isCurrentUserOwnedRegularFile(stat)) continue;
-			results.push({ parts, mtimeMs: stat.mtimeMs });
+			results.push({ parts, mtimeMs: stat.mtimeMs, directory, order });
 		}
 	}
 	return results;
@@ -830,6 +867,7 @@ const INDEXED_STOP_RECOVERY_DOMAINS = [
 
 interface LegacyStopRecoveryReceipt {
 	digest: string;
+	directory: string;
 	hmac: string;
 	usableKey?: string;
 	mtimeMs: number;
@@ -993,7 +1031,7 @@ async function readLegacyStopRecoveryReceipt(
 	} else if (stat.size > MAX_LEGACY_RECOVERY_RECEIPT_BYTES) {
 		return undefined;
 	}
-	return { digest, hmac: parsed.hmac, ...(usableKey ? { usableKey } : {}), mtimeMs: stat.mtimeMs };
+	return { digest, directory, hmac: parsed.hmac, ...(usableKey ? { usableKey } : {}), mtimeMs: stat.mtimeMs };
 }
 
 interface LegacyStopLookupContext {
@@ -1125,7 +1163,8 @@ async function readLegacyStopRecoveredReceiptPayloads(
 			if (matched) break;
 		}
 		if (!matched) continue;
-		results.push({ parts, mtimeMs: matched.receipt.mtimeMs });
+		const { directory, mtimeMs } = matched.receipt;
+		results.push({ parts, mtimeMs, directory, order: { indexed: false, value: mtimeMs } });
 		await migrateStopRecoveryReceipt(
 			domain,
 			cwd,
@@ -1133,6 +1172,7 @@ async function readLegacyStopRecoveredReceiptPayloads(
 			payload,
 			matched.envelope.hostAuth,
 			matched.envelope.hostAuthKeyId,
+			mtimeMs,
 		);
 	}
 	return results;
@@ -1184,9 +1224,8 @@ async function readHostRecoveredHumanMarker(
 	return best ? { state: "unverifiable", marker: best.marker } : { state: "absent" };
 }
 
-interface HostStoppedHistoryMarker {
+interface HostStoppedHistoryMarker extends Omit<HostRecoveredReceiptPayload, "parts"> {
 	marker: StoppedHistoryMarker;
-	mtimeMs: number;
 }
 
 async function readHostRecoveredStoppedHistoryMarkers(
@@ -1194,7 +1233,11 @@ async function readHostRecoveredStoppedHistoryMarkers(
 	sessionId: string,
 ): Promise<HostStoppedHistoryMarker[]> {
 	const markers: HostStoppedHistoryMarker[] = [];
-	for (const { parts, mtimeMs } of await readHostRecoveredReceiptPayloads(STOPPED_HISTORY_DOMAIN, cwd, sessionId)) {
+	for (const { parts, ...published } of await readHostRecoveredReceiptPayloads(
+		STOPPED_HISTORY_DOMAIN,
+		cwd,
+		sessionId,
+	)) {
 		if (parts[0] !== "stopped-history" || parts.length < 4 || parts.length > 5) continue;
 		const state = parts[3];
 		if (state !== "stopped" && state !== "resumed") continue;
@@ -1211,7 +1254,7 @@ async function readHostRecoveredStoppedHistoryMarkers(
 		} else {
 			marker = { state };
 		}
-		markers.push({ marker, mtimeMs });
+		markers.push({ marker, ...published });
 	}
 	return markers;
 }
@@ -1470,12 +1513,17 @@ async function readAuthenticatedStoppedHistoryFence(
 	const workspace = await readWorkspaceStoppedHistoryFence(cwd, sessionId);
 	if (workspace.state !== "absent") return workspace;
 	// With the workspace marker missing, reconcile every published host receipt by
-	// stop-generation coverage instead of trusting only the newest receipt.
+	// stop-generation coverage. A cleanup retry can publish `stopped` again for a
+	// generation that was already resumed, so a resume counts only while no stopped
+	// receipt was published after it.
 	const hostMarkers = await readHostRecoveredStoppedHistoryMarkers(cwd, sessionId);
 	if (hostMarkers.length === 0) return { state: "absent" };
 	const current = await readAuthenticatedStopGenerations(cwd, sessionId);
 	const required = current.generations;
-	const resumed = hostMarkers.filter(entry => entry.marker.state === "resumed");
+	const stopped = hostMarkers.filter(entry => entry.marker.state === "stopped");
+	const resumed = hostMarkers.filter(
+		entry => entry.marker.state === "resumed" && !stopped.some(stop => publishedAfter(stop, entry)),
+	);
 	const validResumed = resumed
 		.filter(entry => stoppedHistoryCovers(entry.marker, required))
 		.sort(
@@ -1483,7 +1531,6 @@ async function readAuthenticatedStoppedHistoryFence(
 				(b.marker.stopGenerations?.length ?? 0) - (a.marker.stopGenerations?.length ?? 0) || b.mtimeMs - a.mtimeMs,
 		)[0];
 	if (validResumed) return { state: "unverifiable", marker: validResumed.marker };
-	const stopped = hostMarkers.filter(entry => entry.marker.state === "stopped");
 	const validStopped = stopped
 		.filter(entry => stoppedHistoryCovers(entry.marker, required))
 		.sort((a, b) => (b.marker.stopGenerations?.length ?? 0) - (a.marker.stopGenerations?.length ?? 0))[0];
@@ -1551,7 +1598,9 @@ export async function readAuthenticatedStopGenerations(
 /** Whether a persisted `resumed` marker is stale against a newer authenticated stop. */
 export async function resumedHistorySupersededByStop(cwd: string, sessionId: string): Promise<boolean> {
 	const verification = await readAuthenticatedStoppedHistoryFence(cwd, sessionId);
-	if (verification.state === "absent" || verification.marker.state !== "resumed") return false;
+	if (verification.state === "absent") return false;
+	// The caller read `resumed` before; a stop can have been published since.
+	if (verification.marker.state === "stopped") return true;
 	const superseded = new Set(verification.marker.stopGenerations ?? []);
 	const current = await readAuthenticatedStopGenerations(cwd, sessionId);
 	if (current.unreadable || current.ungenerated) return true;
