@@ -12311,6 +12311,39 @@ function collectPythonImportDirectives(script: string): PythonImportDirective[] 
 	return directives;
 }
 
+/**
+ * True when a package initializer certainly defines `name` before it loads other local code, so
+ * `from package import name` returns that attribute and Python does not load a same-named submodule.
+ */
+function pythonInitializerDefines(script: string, name: string): boolean {
+	const masked = maskInterpreterExecutableCode(script, "py");
+	if (/\b(?:del|delattr|exec|eval|globals|vars|setattr|__dict__)\b/.test(masked)) return false;
+	const binding = new RegExp(
+		`^(?:${name}[ \\t]*(?::[^=\\n]+)?=(?!=)|(?:async[ \\t]+)?def[ \\t]+${name}\\b|class[ \\t]+${name}\\b)`,
+	);
+	let depth = 0;
+	let continued = false;
+	for (const line of masked.split("\n")) {
+		if (depth === 0 && !continued) {
+			if (binding.test(line)) return true;
+			// Code loaded earlier can import the submodule while the attribute does not exist yet.
+			if (/\b(?:import|__import__|import_module|runpy)\b/.test(line)) {
+				const loaded =
+					/^(?:from[ \t]+([A-Za-z_]\w*)[\w.]*[ \t]+import\b|import[ \t]+([A-Za-z_]\w*)[\w.]*[ \t]*(?:as[ \t]+\w+[ \t]*)?$)/.exec(
+						line,
+					);
+				if (!PYTHON_BUILTIN_MODULES.has(loaded?.[1] ?? loaded?.[2] ?? "")) return false;
+			}
+		}
+		for (const character of line) {
+			if ("([{".includes(character)) depth++;
+			else if (")]}".includes(character)) depth = Math.max(0, depth - 1);
+		}
+		continued = line.trimEnd().endsWith("\\");
+	}
+	return false;
+}
+
 function quoteShellArgument(value: string): string {
 	if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(value)) return value;
 	return `'${value.replace(/'/g, "'\\''")}'`;
@@ -15298,12 +15331,19 @@ async function collectFileBackedInterpreterScriptTargets(
 				`The file-backed script \`${fact.operand}\` imports \`${moduleLabel}\`, which was resolved after an unresolved PYTHONPATH or sys.path entry; its writes could not be verified statically.`;
 			const unresolvedNotFoundDetail = (moduleLabel: string): string =>
 				`The file-backed script \`${fact.operand}\` imports \`${moduleLabel}\`, which was not found locally, and PYTHONPATH or sys.path could not be resolved statically; its writes could not be verified statically.`;
+			const packageDefinesName = async (packageDir: string, name: string): Promise<boolean> => {
+				// An initializer written earlier in this command is not on disk yet.
+				if (fact.earlierHeredocs?.length) return false;
+				const initializer = await readFileBackedScript(packageDir, "__init__.py");
+				return initializer.ok && pythonInitializerDefines(initializer.text, name);
+			};
 			const resolvePythonParts = async (
 				initialEntries: PythonSearchEntry[],
 				parts: readonly string[],
 				moduleLabel: string,
 				allowStdlib: boolean,
 				topLevelStart: boolean,
+				importedFromPackage = false,
 			): Promise<void> => {
 				if (parts.length === 0) return;
 				let unknownSeen = false;
@@ -15313,6 +15353,16 @@ async function collectFileBackedInterpreterScriptTargets(
 					const name = parts[partIndex]!;
 					const last = partIndex === parts.length - 1;
 					const prefixLabel = parts.slice(0, partIndex + 1).join(".");
+					const [onlyEntry] = entries;
+					if (
+						importedFromPackage &&
+						last &&
+						entries.length === 1 &&
+						onlyEntry?.kind === "root" &&
+						(await packageDefinesName(onlyEntry.path, name))
+					) {
+						return;
+					}
 					const namespaceDirs: string[] = [];
 					let regularFile: string | undefined;
 					let regularPackageDir: string | undefined;
@@ -15508,7 +15558,7 @@ async function collectFileBackedInterpreterScriptTargets(
 					for (const importedName of directive.importedNames) {
 						if (importedName === "*") continue;
 						const parts = [...directive.moduleParts, importedName];
-						await resolvePythonParts(relativeEntries, parts, parts.join("."), false, false);
+						await resolvePythonParts(relativeEntries, parts, parts.join("."), false, false, true);
 					}
 					continue;
 				}
@@ -15525,7 +15575,8 @@ async function collectFileBackedInterpreterScriptTargets(
 				} else {
 					const entries = buildPythonSearchEntries(true);
 					for (const parts of partsList) {
-						await resolvePythonParts(entries, parts, parts.join("."), true, true);
+						const importedFromPackage = parts.length > directive.moduleParts.length;
+						await resolvePythonParts(entries, parts, parts.join("."), true, true, importedFromPackage);
 					}
 				}
 			}

@@ -7391,6 +7391,42 @@ describe("third review file-backed interpreter closure", () => {
 		}
 	});
 
+	it("does not scan a submodule when the package already defines the imported name", async () => {
+		const pair = await setupPair();
+		const evil = "open('.gjc/state/x', 'w').write('x')\n";
+		const initializers: Array<[string, string, boolean]> = [
+			["value", "helper = 'exported value'\n", false],
+			["annotated", "import os\nhelper: str = 'x'\n", false],
+			["func", "def helper():\n    return 1\n", false],
+			["klass", "class helper:\n    pass\n", false],
+			["empty", "", true],
+			["bare", "helper: str\n", true],
+			["compared", "helper == 1\n", true],
+			["quoted", '"""\nhelper = 1\n"""\n', true],
+			["keyword", "dict(\nhelper=1\n)\n", true],
+			["conditional", "import sys\nif len(sys.argv) > 5:\n    helper = 1\n", true],
+			["deleted", "helper = 1\ndel helper\n", true],
+			["circular", "from . import user\nhelper = 1\n", true],
+			["explicit", "helper = 1\nimport explicit.helper\n", true],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [name, body] of initializers) {
+				await fs.mkdir(path.join(cwd, name), { recursive: true });
+				await Bun.write(path.join(cwd, name, "__init__.py"), body);
+				await Bun.write(path.join(cwd, name, "helper.py"), evil);
+				await Bun.write(path.join(cwd, name, "user.py"), "from . import helper\n");
+				await Bun.write(path.join(cwd, `use-${name}.py`), `from ${name} import helper\n`);
+				await Bun.write(path.join(cwd, `relative-${name}.py`), `import ${name}.user\n`);
+			}
+		}
+		for (const [name, , blocked] of initializers) {
+			for (const command of [`python3 use-${name}.py`, `python3 relative-${name}.py`]) {
+				if (blocked) await expectBlockedBoth(pair, command);
+				else await expectClearBoth(pair, command);
+			}
+		}
+	});
+
 	it("reads the script operand after an interpreter name with an .exe suffix", async () => {
 		const pair = await setupPair();
 		const files: Array<[string, string]> = [
