@@ -7,6 +7,7 @@ import {
 	AuthStorage,
 	bindCredentialToOrigin,
 	credentialMatchesOrigin,
+	LEGACY_ORIGIN_MIGRATION_CACHE_KEY,
 	SqliteAuthCredentialStore,
 } from "../src/auth-storage";
 import { registerOAuthProvider, unregisterOAuthProviders } from "../src/utils/oauth";
@@ -305,6 +306,95 @@ describe("stored credentials respect the saved destination", () => {
 		expect(health[0]?.ok).toBeNull();
 		expect(health[0]?.reason).toContain("origin");
 		expect(fetchUsage).not.toHaveBeenCalled();
+	});
+
+	describe("migration of keys saved before origins were recorded", () => {
+		const target = (catalogBaseUrls: string[] = [], catalogPredatesQuarantine = true) => [
+			{ provider, baseUrl, catalogBaseUrls, catalogPredatesQuarantine },
+		];
+		/** Databases from older versions have no migration record. */
+		const openUpgraded = () => {
+			store.setCache(LEGACY_ORIGIN_MIGRATION_CACHE_KEY, "", 0);
+			return new AuthStorage(store);
+		};
+
+		test("binds to the configured endpoint once, and a later move does not carry the key along", async () => {
+			await new AuthStorage(store).set(provider, key);
+			const auth = openUpgraded();
+			expect(auth.migrateLegacyCredentialOrigins(target())).toEqual([provider]);
+			auth.reconcileAmbiguousLegacyCredentialOrigins([provider]);
+			expect(await auth.peekApiKey(provider, { baseUrl })).toBe(key.key);
+			expect(await auth.peekApiKey(provider, { baseUrl: other })).toBeUndefined();
+
+			await auth.set(provider, { ...key, key: "fixture-later-originless" });
+			expect(auth.isLegacyOriginMigrationPending()).toBe(false);
+			expect(auth.migrateLegacyCredentialOrigins(target())).toEqual([]);
+			auth.reconcileAmbiguousLegacyCredentialOrigins([provider]);
+			expect(await auth.peekApiKey(provider, { baseUrl })).toBeUndefined();
+		});
+
+		test("does not bind when the saved catalog came from another endpoint", async () => {
+			await new AuthStorage(store).set(provider, key);
+			const auth = openUpgraded();
+			expect(auth.migrateLegacyCredentialOrigins(target([other]))).toEqual([]);
+			auth.reconcileAmbiguousLegacyCredentialOrigins([provider]);
+			expect(await auth.peekApiKey(provider, { baseUrl })).toBeUndefined();
+		});
+
+		test("leaves a sign-in beside the key unbound", async () => {
+			const signIn = {
+				type: "oauth" as const,
+				access: "access",
+				refresh: "refresh",
+				expires: Date.now() + 3600_000,
+			};
+			await new AuthStorage(store).set(provider, [key, signIn]);
+			expect(openUpgraded().migrateLegacyCredentialOrigins(target())).toEqual([provider]);
+			const origins = store.listAuthCredentials(provider).map(row => [row.credential.type, row.credential.origin]);
+			expect(Object.fromEntries(origins)).toEqual({ api_key: origin, oauth: undefined });
+		});
+
+		test("binds nothing when the store cannot record the migration", async () => {
+			await new AuthStorage(store).set(provider, key);
+			const auth = openUpgraded();
+			using _write = vi.spyOn(store, "setCache").mockImplementation(() => {});
+			expect(auth.migrateLegacyCredentialOrigins(target())).toEqual([]);
+			expect(store.listAuthCredentials(provider)[0]?.credential.origin).toBeUndefined();
+		});
+
+		test("stays pending when the store rejects the bind", async () => {
+			await new AuthStorage(store).set(provider, key);
+			const auth = openUpgraded();
+			{
+				using _bind = vi.spyOn(store, "bindUnboundCredentialsToOrigin").mockImplementation(() => {
+					throw new Error("database is locked");
+				});
+				expect(() => auth.migrateLegacyCredentialOrigins(target())).toThrow("database is locked");
+			}
+			expect(auth.migrateLegacyCredentialOrigins(target())).toEqual([provider]);
+		});
+
+		for (const [name, catalog, predates, released] of [
+			["the configured endpoint", [`${origin}/v1`], true, true],
+			["the configured endpoint, fetched after the quarantine", [`${origin}/v1`], false, false],
+			["another endpoint", [other], true, false],
+			["an unknown endpoint", [], true, false],
+		] as const) {
+			test(`an existing quarantine with a saved catalog from ${name} is ${released ? "released" : "kept"}`, async () => {
+				const before = new AuthStorage(store);
+				await before.set(provider, key);
+				before.reconcileAmbiguousLegacyCredentialOrigins([provider]);
+				const auth = openUpgraded();
+				auth.migrateLegacyCredentialOrigins(target([...catalog], predates));
+				auth.reconcileAmbiguousLegacyCredentialOrigins([provider]);
+				expect(auth.getOriginBoundProviders().has(provider)).toBe(!released);
+				expect(await auth.peekApiKey(provider, { baseUrl })).toBe(released ? key.key : undefined);
+			});
+		}
+
+		test("a new database has nothing to migrate", () => {
+			expect(new AuthStorage(store).isLegacyOriginMigrationPending()).toBe(false);
+		});
 	});
 
 	test("originless imports after reconciliation are quarantined for configured providers", async () => {

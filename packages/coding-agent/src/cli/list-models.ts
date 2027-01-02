@@ -5,6 +5,7 @@ import { type Api, getSupportedEfforts, type Model } from "@gajae-code/ai/core";
 import { fuzzyFilter } from "@gajae-code/tui";
 import { formatNumber } from "@gajae-code/utils";
 import type { ModelRegistry } from "../config/model-registry";
+import { formatWithheldCredentialNotices } from "../config/withheld-credential-notice";
 import {
 	discoverAndLoadExtensions,
 	loadExtensionFromFactory,
@@ -208,6 +209,10 @@ export async function runListModelsCommand(options: RunListModelsOptions): Promi
 
 	try {
 		await listModels(modelRegistry, searchPattern);
+		// stderr, so scripts that parse the table are unaffected.
+		for (const notice of formatWithheldCredentialNotices(modelRegistry.getWithheldStoreCredentialProviders())) {
+			process.stderr.write(`${notice}\n`);
+		}
 	} finally {
 		await extensionsResult.release?.();
 	}

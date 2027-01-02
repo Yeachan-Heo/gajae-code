@@ -27,6 +27,7 @@ import {
 	isCodexGpt56Tier,
 	isKnownProvider,
 	isStoredApiKeyCredentialForProvider,
+	type LegacyCredentialOriginTarget,
 	type LongContextPricing,
 	localInferenceDefaultBaseUrl,
 	MODEL_CACHE_WITHDRAWAL_EVIDENCE_VERSION,
@@ -3135,6 +3136,7 @@ export class ModelRegistry {
 	#credentiallessAuthFallbackProviders: Map<string, string> = new Map();
 	#storeCredentialDeclarationWarned: Set<string> = new Set();
 	#pendingStoreCredentialDeclarationWarnings: Set<string> = new Set();
+	#withheldStoreCredentialWarned: Set<string> = new Set();
 	#providerEvidenceApiKeys: Map<string, string | undefined> = new Map();
 	#providerActivity: ReadonlyMap<string, ProviderActivityEvidence> = new Map();
 	#configuredProviderIds: ReadonlySet<string> = new Set();
@@ -3854,6 +3856,8 @@ export class ModelRegistry {
 			try {
 				this.#swapReloadableState(registry);
 				stateSwapped = true;
+				// Still pending only when no valid config has loaded since the upgrade.
+				this.#migrateLegacyStoredKeys(nextConfigValue?.providers);
 				// Reconciliation reads credential rows from the store; a supported local SQLite list
 				// query can throw, so it belongs inside the rollback-protected commit.
 				this.authStorage.reconcileAmbiguousLegacyCredentialOrigins(
@@ -3913,6 +3917,7 @@ export class ModelRegistry {
 			const warnings = pendingDeclarationWarnings;
 			pendingDeclarationWarnings = [];
 			this.#emitStoreCredentialDeclarationWarnings(warnings);
+			this.#warnWithheldStoreCredentials();
 			finished = true;
 			// Never a newer commit: one queued since staging is pending or failed on its own reload.
 			if (failedCommit && this.#savedModelCommit === failedCommit) this.#savedModelCommit = undefined;
@@ -6206,6 +6211,78 @@ export class ModelRegistry {
 		return added;
 	}
 
+	/**
+	 * Providers that declare `credential: store` and have a stored API key, none of which may be sent
+	 * to the configured `baseUrl`: the row predates endpoint tracking, or was saved for another origin.
+	 * Resolution fails closed for them, so discovery finds no models and reports no error.
+	 */
+	getWithheldStoreCredentialProviders(): string[] {
+		const withheld: string[] = [];
+		let storedCredentialRows: readonly AuthCredentialSnapshotEntry[] | undefined;
+		for (const [provider, config] of Object.entries(this.#acceptedConfigValue?.providers ?? {})) {
+			const baseUrl = config.baseUrl;
+			if (config.credential !== PROVIDER_CREDENTIAL_STORE || baseUrl === undefined) continue;
+			const storageProvider = resolveOAuthStorageProvider(provider);
+			// Another source still authenticates the provider, so nothing is hidden from the user.
+			if (this.authStorage.hasRuntimeApiKey(provider) || getEnvApiKey(storageProvider)) continue;
+			storedCredentialRows ??= this.authStorage.exportSnapshot().credentials;
+			if (!storedCredentialRows.some(entry => isStoredApiKeyCredentialForProvider(entry, provider))) continue;
+			const usable = storedCredentialRows.some(
+				row =>
+					row.provider === storageProvider &&
+					this.authStorage.credentialMatchesProviderOrigin(provider, row.credential, baseUrl),
+			);
+			if (!usable) withheld.push(provider);
+		}
+		return withheld;
+	}
+
+	/** Log each withheld provider once, and again if it recovers and is later withheld. */
+	#warnWithheldStoreCredentials(): void {
+		const withheld = new Set(this.getWithheldStoreCredentialProviders());
+		for (const provider of withheld) {
+			if (this.#withheldStoreCredentialWarned.has(provider)) continue;
+			logger.warn("stored API key not used: it is not recorded for the provider's configured endpoint", {
+				provider,
+			});
+		}
+		this.#withheldStoreCredentialWarned = withheld;
+	}
+
+	/**
+	 * Bind keys an older version stored without an endpoint, once per upgraded database. Only
+	 * `credential: store` providers qualify: they have no other key source and say the key is theirs.
+	 */
+	#migrateLegacyStoredKeys(providers: ModelsConfig["providers"]): void {
+		if (!this.authStorage.isLegacyOriginMigrationPending()) return;
+		const targets: LegacyCredentialOriginTarget[] = [];
+		for (const [provider, config] of Object.entries(providers ?? {})) {
+			if (config.credential !== PROVIDER_CREDENTIAL_STORE || config.baseUrl === undefined) continue;
+			const catalog = this.#readModelCache<Api>(provider, 0, Date.now, this.#cacheDbPath);
+			// Built-in providers save bundled rows, with the vendor's own URL, beside the discovered ones.
+			const discovered = catalog?.dynamicModelIds && new Set(catalog.dynamicModelIds);
+			const catalogBaseUrls = new Set<string>();
+			for (const model of catalog?.models ?? []) {
+				if (model.baseUrl && (!discovered || discovered.has(model.id))) catalogBaseUrls.add(model.baseUrl);
+			}
+			targets.push({
+				provider,
+				baseUrl: config.baseUrl,
+				catalogBaseUrls: [...catalogBaseUrls],
+				// v0.24.2 introduced both this marker and the quarantine, so a row without it is older.
+				catalogPredatesQuarantine: catalog !== null && catalog.withdrawalEvidenceVersion === undefined,
+			});
+		}
+		try {
+			for (const provider of this.authStorage.migrateLegacyCredentialOrigins(targets)) {
+				logger.info("bound a stored key from an older version to its configured endpoint", { provider });
+			}
+		} catch (error) {
+			// The keys stay quarantined and are reported as withheld; the next start tries again.
+			logger.warn("could not bind stored keys from an older version", { error: String(error) });
+		}
+	}
+
 	#credentialPinSuppressesConfigKey(provider: string): boolean {
 		return !this.#stagedReloadCandidate && this.authStorage.hasAnyCredentialPin(provider);
 	}
@@ -6233,6 +6310,8 @@ export class ModelRegistry {
 			// No configured providers remain, so no declaration marks are current.
 			this.#storeCredentialDeclarationWarned.clear();
 			this.#pendingStoreCredentialDeclarationWarnings.clear();
+			// An endpoint configured later never received these keys, so the migration ends here.
+			if (!this.#stagedReloadCandidate) this.#migrateLegacyStoredKeys(undefined);
 			return {
 				models: [],
 				overrides: new Map(),
@@ -6474,12 +6553,14 @@ export class ModelRegistry {
 		// add a literal key while a pin suppresses that key, leaving the stored row effective.
 		// Staged reload candidates must not mutate live quarantine state; publication applies it.
 		if (!this.#stagedReloadCandidate) {
+			this.#migrateLegacyStoredKeys(value.providers);
 			this.authStorage.reconcileAmbiguousLegacyCredentialOrigins(
 				configuredProviders,
 				endpointOwnedCredentialProviderIds(value.providers, provider =>
 					this.#credentialPinSuppressesConfigKey(provider),
 				),
 			);
+			this.#warnWithheldStoreCredentials();
 		}
 
 		return {

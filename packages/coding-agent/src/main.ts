@@ -70,6 +70,7 @@ import {
 import { selectorHead } from "./config/model-selector-value";
 import { getDefault, isSettingsInitialized, type SettingPath, Settings, settings } from "./config/settings";
 import { resolveMachineLocalUpdateChannel, type UpdateChannel } from "./config/update-channel";
+import { formatWithheldCredentialNotices } from "./config/withheld-credential-notice";
 import { BUNDLED_GROK_BUILD_EXTENSION_ID, getBundledGrokBuildExtensionFactory } from "./defaults/gjc-grok-cli";
 import { initializeWithSettings } from "./discovery";
 import { findExactMCPConfigPathSymlink, formatExactMCPConfigSymlinkWarning } from "./discovery/mcp-json";
@@ -195,6 +196,13 @@ import { getDisplayChangelogEntries, getInstalledVersionChangelogEntry, getNewEn
 import type { EventBus } from "./utils/event-bus";
 import { installHerdrCoreStatusReporter } from "./utils/herdr-core-status";
 import { installHerdrReporter } from "./utils/herdr-pane";
+
+/** Non-interactive exits never show startup notifications, so name unusable saved keys on stderr. */
+function writeWithheldCredentialNotices(modelRegistry: ModelRegistry): void {
+	for (const notice of formatWithheldCredentialNotices(modelRegistry.getWithheldStoreCredentialProviders())) {
+		process.stderr.write(`${chalk.yellow(`\n${notice}`)}\n`);
+	}
+}
 
 const MANAGED_OWNER_SUPERVISOR_ARG = "--internal-managed-owner-supervisor";
 const MANAGED_OWNER_CHILD_TOKEN_ENV = "GJC_MANAGED_OWNER_CHILD_TOKEN";
@@ -3601,6 +3609,7 @@ export async function runRootCommand(
 		modelRegistry.getAvailable().length === 0
 	) {
 		process.stderr.write(`${chalk.red(`No models available. ${formatModelOnboardingGuidance()}`)}\n`);
+		writeWithheldCredentialNotices(modelRegistry);
 		process.stderr.write(
 			`${chalk.yellow(`\nAdvanced manual config remains available at ${ModelsConfigFile.path()}`)}\n`,
 		);
@@ -3805,6 +3814,9 @@ export async function runRootCommand(
 		if (modelRegistryError) {
 			notifs.push({ kind: "error", message: modelRegistryError.message });
 		}
+		for (const message of formatWithheldCredentialNotices(modelRegistry.getWithheldStoreCredentialProviders())) {
+			notifs.push({ kind: "warn", message });
+		}
 		if (credentialAutoImportNotice) {
 			notifs.push({ kind: "info", message: credentialAutoImportNotice });
 		}
@@ -3822,6 +3834,7 @@ export async function runRootCommand(
 			process.stderr.write(
 				`${chalk.red(modelFallbackMessage ?? `No models available. ${formatModelOnboardingGuidance()}`)}\n`,
 			);
+			writeWithheldCredentialNotices(modelRegistry);
 			process.stderr.write(
 				`${chalk.yellow(`\nAdvanced manual config remains available at ${ModelsConfigFile.path()}`)}\n`,
 			);
