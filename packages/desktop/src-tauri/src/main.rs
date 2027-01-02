@@ -294,11 +294,11 @@ fn valid_task_completion(value: &Value) -> bool {
 			})
 }
 
-/// Ephemeral run IDs are scoped to this host process, never restored from
-/// history.
+/// Never restore notifications from history. Reconnecting to the same target
+/// does not make a previously delivered run a new completion.
 #[derive(Default)]
 struct TaskNotifications {
-	seen: HashSet<String>,
+	seen: HashSet<(Option<String>, String)>,
 }
 
 impl TaskNotifications {
@@ -306,11 +306,19 @@ impl TaskNotifications {
 	where
 		F: FnOnce() -> Result<(), String>,
 	{
-		if !valid_task_completion(frame) {
+		let (target, completion) = if frame["type"] == "remote-frame" {
+			let Some(target) = frame["target"].as_str().filter(|s| !s.is_empty() && s.len() <= 512) else {
+				return;
+			};
+			(Some(target), &frame["frame"])
+		} else {
+			(None, frame)
+		};
+		if !valid_task_completion(completion) {
 			return;
 		}
-		let id = frame["id"].as_str().expect("validated task completion ID");
-		if self.seen.insert(id.to_owned()) {
+		let id = completion["id"].as_str().expect("validated task completion ID");
+		if self.seen.insert((target.map(str::to_owned), id.to_owned())) {
 			if let Err(error) = send() {
 				// Notification/OS failures never become engine or delivery failures. Do
 				// not retry a denied/failed notification after permissions change.
@@ -351,7 +359,7 @@ async fn read_frames(
 			app.notification()
 				.builder()
 				.title("Gajae Code")
-				.body("Task completed.")
+				.body(if value["type"] == "remote-frame" { "Remote task completed." } else { "Task completed." })
 				.show()
 				.map_err(|error| error.to_string())
 		});
@@ -1219,6 +1227,25 @@ mod tests {
 			);
 		}
 		assert_eq!(sent, [("run-1", "a"), ("run-2", "a"), ("run-3", "b")]);
+	}
+
+	#[test]
+	fn remote_notifications_are_scoped_to_the_target_and_ignore_untrusted_bodies() {
+		let mut notifications = super::TaskNotifications::default();
+		let mut sent = 0;
+		let run = json!({"type":"task-completed", "id":"same", "sessionId":"session"});
+		let mut invalid = run.clone();
+		invalid["body"] = json!("untrusted");
+		for frame in [
+			run.clone(),
+			json!({"type":"remote-frame", "target":"one", "generation":"a", "frame":run}),
+			json!({"type":"remote-frame", "target":"one", "generation":"b", "frame":run}),
+			json!({"type":"remote-frame", "target":"two", "generation":"a", "frame":run}),
+			json!({"type":"remote-frame", "target":"three", "generation":"a", "frame":invalid}),
+		] {
+			notifications.deliver(&frame, || { sent += 1; Ok(()) });
+		}
+		assert_eq!(sent, 3);
 	}
 
 	#[test]
