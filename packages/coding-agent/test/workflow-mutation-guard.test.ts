@@ -6993,4 +6993,23 @@ describe("third review file-backed interpreter closure", () => {
 			await expectClearBoth(pair, command);
 		}
 	});
+
+	it("scans every distinct xargs transformation and per-language file analysis", async () => {
+		const pair = await setupPair();
+		const files: Array<[string, string]> = [
+			["args.txt", ".gjc/state/x\n"],
+			["list.txt", "a\nb\n"],
+			["xa-dedup.sh", "xargs -a args.txt echo\nxargs -a args.txt rm -f\n"],
+			["xa-ok.sh", "xargs -a list.txt echo\nxargs -a list.txt wc -l\n"],
+			["dual.txt", "echo x > .gjc/state/dual\n"],
+			["dual-ok.txt", "echo ok\n"],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) await Bun.write(path.join(cwd, file), body);
+		}
+		await expectBlockedBoth(pair, "bash xa-dedup.sh");
+		await expectBlockedBoth(pair, "python3 dual.txt; bash dual.txt");
+		await expectClearBoth(pair, "bash xa-ok.sh");
+		await expectClearBoth(pair, "python3 dual-ok.txt; bash dual-ok.txt");
+	});
 });

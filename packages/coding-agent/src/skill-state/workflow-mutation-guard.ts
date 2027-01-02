@@ -10079,8 +10079,16 @@ function collectFileBackedShellPathReferences(command: string, targets: Extracte
 }
 
 const SHELL_STDIN_INTERPRETERS = new Set(["bash", "ash", "sh", "zsh", "dash", "ksh", "fish"]);
-const SHELL_XARGS_INTERPRETERS_RE =
+const SHELL_XARGS_READ_INTERPRETERS_RE =
 	/^(?:bash|ash|sh|zsh|dash|ksh|fish|node|nodejs|bun)$|^(?:python|pypy)(?:\d+(?:\.\d+)*)?$/;
+const SHELL_XARGS_MUTATION_COMMANDS = new Set("tee touch rm mkdir cp mv install truncate chmod ln rsync".split(" "));
+
+/** Unknown xargs stdin matters only when the fixed command can run code or mutate a path. */
+function xargsCommandNeedsInputVerification(command: string): boolean {
+	const base = (command.split("/").pop() ?? "").toLowerCase();
+	return SHELL_XARGS_READ_INTERPRETERS_RE.test(base) || SHELL_XARGS_MUTATION_COMMANDS.has(base);
+}
+
 const SHELL_XARGS_SAFE_OPTIONS = new Set([
 	"-r",
 	"--no-run-if-empty",
@@ -10531,8 +10539,7 @@ function parseShellXargsInvocation(args: string[]): ShellXargsPlan | "unresolved
 		const literal = shellLiteralArgument(raw);
 		if (literal === undefined) return "unresolved";
 		const cleanedCommand = literal.trim();
-		const base = (cleanedCommand.split("/").pop() ?? "").toLowerCase();
-		if (!SHELL_XARGS_INTERPRETERS_RE.test(base)) return undefined;
+		if (!cleanedCommand) return undefined;
 		const fixedArgs: string[] = [];
 		for (const fixedRaw of args.slice(index + 1)) {
 			const fixedLiteral = shellLiteralArgument(fixedRaw);
@@ -10678,6 +10685,7 @@ function collectFileBackedShellPrograms(
 			scanTextProgram(input.text, language, cwd);
 			return;
 		}
+		if (xargsPlan && !xargsCommandNeedsInputVerification(xargsPlan.interpreter)) return;
 		markUndetermined(detail);
 	};
 	for (const group of shellPipelineGroups(command)) {
@@ -10739,7 +10747,7 @@ function collectFileBackedShellPrograms(
 					consumeInput(shellPipelineInputFromStage(group[stageIndex - 1]!.text), "shell", cwd, detail, xargsPlan);
 					continue;
 				}
-				markUndetermined(detail);
+				if (xargsCommandNeedsInputVerification(xargsPlan.interpreter)) markUndetermined(detail);
 				continue;
 			}
 			const stdinLanguage = shellStdinProgramLanguage(invocation.command, invocation.args);
@@ -10931,7 +10939,16 @@ async function collectFileBackedInterpreterScriptTargets(
 		const effectiveCwd = fact.cwd ?? cwd;
 		const cleanedOperand = cleanShellWord(fact.operand);
 		const resolved = resolveRawPath(effectiveCwd, cleanedOperand || fact.operand);
-		const key = `${effectiveCwd}\0${resolved.absolutePath ?? fact.operand}`;
+		const key = JSON.stringify([
+			effectiveCwd,
+			resolved.absolutePath ?? fact.operand,
+			fact.language,
+			fact.xargsCommand ?? null,
+			fact.earlierWrites ?? null,
+			fact.earlierUnresolvedWrite === true,
+			fact.earlierHeredocs ?? null,
+			initialEnv ?? null,
+		]);
 		if (visited.has(key)) return;
 		visited.add(key);
 		if (++inspectedFiles > MAX_FILE_BACKED_INTERPRETER_INSPECTED_FILES) {
