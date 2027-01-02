@@ -331,6 +331,7 @@ describe("/provider preset CLI surface", () => {
 			"haryai",
 			"hopscotch",
 			"impact-relay",
+			"infron",
 			"ionet",
 			"kunavo",
 			"litellm",
