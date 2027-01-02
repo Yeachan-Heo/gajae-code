@@ -8,9 +8,13 @@ import {
 	__sessionObserverProjectionCounters,
 	SessionObserverOverlayComponent,
 } from "../src/modes/components/session-observer-overlay";
-import { __transcriptViewerPerfCounters } from "../src/modes/components/transcript-viewer-overlay";
+import {
+	__transcriptViewerPerfCounters,
+	type TranscriptViewerEntry,
+	TranscriptViewerOverlay,
+} from "../src/modes/components/transcript-viewer-overlay";
 import type { ObservableSession, SessionObserverRegistry } from "../src/modes/session-observer-registry";
-import { initTheme } from "../src/modes/theme/theme";
+import { getThemeByName, initTheme, setThemeInstance, theme } from "../src/modes/theme/theme";
 
 beforeAll(async () => {
 	initTheme();
@@ -240,6 +244,55 @@ describe("Agent Hub transcript hot path counters", () => {
 			disableCounters();
 			overlay.dispose();
 			await cleanup();
+		}
+	});
+
+	test("theme change during a preserving refresh rerenders the reused prefix", async () => {
+		const original = theme;
+		try {
+			const historyEntry: TranscriptViewerEntry = {
+				id: "history",
+				kind: "notice",
+				label: "history",
+				payload: { text: "history", metadata: { kind: "notice" }, source: "history" },
+				foldable: false,
+				renderMainVersion: "v1",
+				renderMainLines: () => [theme.fg("accent", "history")],
+			};
+			const appendedEntry: TranscriptViewerEntry = {
+				id: "appended",
+				kind: "notice",
+				label: "appended",
+				payload: { text: "appended", metadata: { kind: "notice" }, source: "appended" },
+				foldable: false,
+				renderMainVersion: "v1",
+				renderMainLines: () => [theme.fg("accent", "appended")],
+			};
+			let entries = [historyEntry];
+			const viewer = new TranscriptViewerOverlay({
+				getEntries: () => entries,
+				onClose: () => {},
+			});
+			viewer.render(80);
+			const other = await getThemeByName("blue-crab");
+			expect(other).toBeDefined();
+			const oldAccent = theme.fg("accent", "history");
+			enableCounters();
+			setThemeInstance(other!);
+			const newAccent = theme.fg("accent", "history");
+			expect(newAccent).not.toBe(oldAccent);
+			entries = [historyEntry, appendedEntry];
+			viewer.refresh(undefined, true);
+			const perf = __transcriptViewerPerfCounters.snapshot();
+			expect(perf.rebuildRuns).toBe(1);
+			expect(perf.layoutCacheHits).toBe(0);
+			expect(perf.layoutCacheMisses).toBe(2);
+			const output = viewer.render(80).join("\n");
+			expect(output).toContain(newAccent);
+			expect(output).not.toContain(oldAccent);
+		} finally {
+			setThemeInstance(original);
+			disableCounters();
 		}
 	});
 

@@ -544,7 +544,8 @@ export class TranscriptViewerOverlay extends Container {
 		// Theme is tracked by reference outside the variant key; a reference change clears
 		// the whole cache so plain and markdown layouts pick up new markdown colors.
 		const currentMdTheme = getMarkdownTheme();
-		if (currentMdTheme !== this.#mdTheme) {
+		const themeChanged = currentMdTheme !== this.#mdTheme;
+		if (themeChanged) {
 			this.#mdTheme = currentMdTheme;
 			this.#clearLayoutCache();
 		}
@@ -556,7 +557,8 @@ export class TranscriptViewerOverlay extends Container {
 		const fullscreen = this.#fullscreen;
 		const expandedEmpty = this.#expanded.size === 0;
 		const rawEmpty = this.#raw.size === 0;
-		const reuseCount = Math.min(reusePrefixCount, display.length, chunks.length, renderedEntries.length);
+		const effectiveReusePrefixCount = themeChanged ? 0 : reusePrefixCount;
+		const reuseCount = Math.min(effectiveReusePrefixCount, display.length, chunks.length, renderedEntries.length);
 		let total = 0;
 		let chunkIndex = reuseCount;
 		if (reuseCount > 0) {
