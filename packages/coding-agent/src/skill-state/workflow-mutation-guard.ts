@@ -2070,7 +2070,18 @@ function bashPipelineStageCommand(stage: string): { binary: string; args: string
 	return undefined;
 }
 
-/** True when the interpreter reads its program from stdin rather than `-c`/`-e` or a script file. */
+/** True when a short shell option cluster enables `-n` (noexec) before an `-o`/`-O` option name. */
+function shellOptionClusterEnablesNoExec(word: string): boolean {
+	if (!word.startsWith("-") || word.startsWith("--")) return false;
+	for (let index = 1; index < word.length; index++) {
+		const character = word[index] ?? "";
+		if (character === "o" || character === "O") return false;
+		if (character === "n") return true;
+	}
+	return false;
+}
+
+/** True when the interpreter reads and executes its program from stdin rather than `-c`/`-e` or a script file. */
 function bashInterpreterReadsProgramFromStdin(binary: string, args: string[]): boolean {
 	const shell = /^(?:bash|ash|sh|zsh|dash|ksh|fish)$/.test(binary);
 	const python = /^(?:python|pypy)/.test(binary);
@@ -2087,11 +2098,17 @@ function bashInterpreterReadsProgramFromStdin(binary: string, args: string[]): b
 						: undefined;
 	let endOfOptions = false;
 	let inline = false;
+	let syntaxCheckOnly = false;
 	let source: "none" | "stdin" | "file" = "none";
 	let skipNext = false;
+	let pendingShellOption: string | undefined;
 	for (const rawArg of args) {
 		if (skipNext) {
 			skipNext = false;
+			if (shell && pendingShellOption === "-o" && rawArg.replace(/['"]/g, "").trim() === "noexec") {
+				syntaxCheckOnly = true;
+			}
+			pendingShellOption = undefined;
 			continue;
 		}
 		const word = rawArg.replace(/['"]/g, "").trim();
@@ -2104,8 +2121,12 @@ function bashInterpreterReadsProgramFromStdin(binary: string, args: string[]): b
 			if (inlineCodeCluster?.test(word) || /^(?:--eval|--print)(?:=|$)/.test(word)) inline = true;
 			if (python && /^-[^-]*m/.test(word)) source = "file";
 			if (shell && /^-[^-]*s/.test(word)) source = "stdin";
+			if (shell && shellOptionClusterEnablesNoExec(word)) syntaxCheckOnly = true;
 			if (python && (word === "-X" || word === "-W")) skipNext = true;
-			if (shell && (word === "-o" || word === "+o")) skipNext = true;
+			if (shell && (word === "-o" || word === "+o")) {
+				skipNext = true;
+				pendingShellOption = word;
+			}
 			if (nodeLike && ["-r", "--require", "--import", "--loader"].includes(word)) skipNext = true;
 			continue;
 		}
@@ -2120,7 +2141,9 @@ function bashInterpreterReadsProgramFromStdin(binary: string, args: string[]): b
 		}
 		if (source === "none") source = "file";
 	}
-	return !inline && source !== "file";
+	// A syntax-check-only shell (`bash -n`, `sh -n`, `bash -o noexec`) parses the
+	// piped program without executing it, so its stdin is inert data.
+	return !inline && source !== "file" && !syntaxCheckOnly;
 }
 
 /**

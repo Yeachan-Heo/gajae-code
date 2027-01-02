@@ -5803,4 +5803,40 @@ print(config)'`,
 			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
 		}
 	});
+
+	it("preserves syntax-check-only shell pipeline consumers", async () => {
+		const cwd = await makeTempRoot();
+		const syntaxCheckCommands = [
+			`python3 -c 'print("echo ok")' | bash -n`,
+			`python3 -S -c 'import sys; sys.stdout.write("rm src/product.ts")' | bash -n`,
+			`python3 -S -c 'import sys; sys.stdout.write("rm src/product.ts")' | /bin/bash -n`,
+			`python3 -S -c 'import sys; sys.stdout.write("rm src/product.ts")' | sh -n`,
+			`python3 -S -c 'import sys; sys.stdout.write("rm src/product.ts")' | dash -n`,
+			`python3 -S -c 'import sys; sys.stdout.write("rm src/product.ts")' | zsh -n`,
+			`python3 -S -c 'import sys; sys.stdout.write("rm src/product.ts")' | bash -vn`,
+			`python3 -S -c 'import sys; sys.stdout.write("rm src/product.ts")' | env FOO=bar bash -n`,
+			`python3 -S -c 'import sys; sys.stdout.write("rm src/product.ts")' | bash -o noexec`,
+			`python3 -S -c 'import sys; sys.stdout.write("rm src/product.ts")' |& bash -n`,
+		];
+		for (const command of [
+			`python3 -c 'print("echo ok")' | bash`,
+			`python3 -S -c 'import sys; sys.stdout.write("rm src/product.ts")' | bash`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked, reason: decision.reason }).toEqual({
+				command,
+				blocked: true,
+				reason: "unknown-target",
+			});
+		}
+		for (const command of syntaxCheckCommands) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+		await writeActiveSkill(cwd, "deep-interview", "interviewing");
+		for (const command of syntaxCheckCommands) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+	});
 });
