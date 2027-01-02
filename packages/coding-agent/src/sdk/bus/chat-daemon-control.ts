@@ -185,8 +185,8 @@ export type ChatDaemonAction = "stop" | "reload";
  * path and pinned-lock authority changes over the merged dev generation 109 / 115.
  */
 export const CHAT_DAEMON_GENERATIONS: Readonly<Record<ChatDaemonKind, number>> = {
-	discord: 110,
-	slack: 116,
+	discord: 111,
+	slack: 117,
 };
 
 export function chatDaemonGeneration(kind: ChatDaemonKind): number {
@@ -831,7 +831,10 @@ export class ChatDaemonController implements BuiltInDaemonController {
 		}
 		await clearChatDaemonControlRequest(this.settings.getAgentDir(), this.kind, requestId);
 		if (action === "stop")
-			return this.result(action, true, `stopped ${this.kind} daemon`, before, await this.status(), warnings);
+			return {
+				...this.result(action, true, `stopped ${this.kind} daemon`, before, await this.status(), warnings),
+				stoppedOwner: true,
+			};
 		if (!this.effectivelyEnabled())
 			return this.result(
 				action,
@@ -1011,7 +1014,16 @@ export class ChatDaemonController implements BuiltInDaemonController {
 		after: DaemonStatus,
 		warnings: string[],
 	): DaemonOperationResult {
-		return { kind: this.kind, action, ok, message, before, after, warnings };
+		return {
+			kind: this.kind,
+			action,
+			ok,
+			message,
+			before,
+			after,
+			warnings,
+			...(action === "stop" ? { stoppedOwner: false } : {}),
+		};
 	}
 	private async waitForDeath(pid: number, timeout: number): Promise<boolean> {
 		const until = Date.now() + timeout;

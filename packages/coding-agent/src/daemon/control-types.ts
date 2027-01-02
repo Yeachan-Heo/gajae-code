@@ -71,6 +71,13 @@ export interface DaemonOperationResult {
 	after?: DaemonStatus;
 	warnings: string[];
 	message: string;
+	/**
+	 * Present on stop results. `true` only when this operation retired a live
+	 * persisted daemon owner; `false` when no live owner needed stopping.
+	 * Structured because a configless status hides owner identity behind
+	 * `not_configured`, so before/after status alone cannot prove a stop.
+	 */
+	stoppedOwner?: boolean;
 	/** Present when the operation was refused with an actionable recovery path (e.g. ownership mismatch). */
 	recovery?: DaemonRecovery;
 }

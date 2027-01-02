@@ -781,7 +781,7 @@ test("preserves a no-provenance endpoint claim before a held create can stage it
 	await creating;
 	expect(reg.endpointAuthority(binding)).toEqual({ state: "unique", sessionId: "B" });
 });
-test("publishes exact durable authority generation 265 at serving epoch 88", () => {
+test("publishes exact durable authority generation 266 at serving epoch 88", () => {
 	// Generation 58: parser-valid durable-fence promotion and rollback.
 	// Generation 152: a thrown steady heartbeat renewal in the run loop is
 	// contained instead of terminating the daemon (#4200).
@@ -866,7 +866,8 @@ test("publishes exact durable authority generation 265 at serving epoch 88", () 
 	// Generation 263 re-fences Telegram daemon startup publication under the transition lock and retired-owner proofs over the merged dev generation 262.
 	// Generation 264 merges the human-authoritative goal force-drop seam over the merged dev generation 263.
 	// Generation 265 re-fences stage 9 native retained path and pinned-lock authority changes over the merged dev generation 264.
-	expect(DAEMON_GENERATION).toBe(265);
+	// Generation 266 reports live-owner retirement in daemon stop results so config-removed stops remain visible in quiet update output.
+	expect(DAEMON_GENERATION).toBe(266);
 	expect(SERVING_EPOCH).toBe(88);
 });
 test("archives pending topics into retained inactive records", async () => {

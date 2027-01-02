@@ -170,18 +170,14 @@ export function classifyDaemonOperationResult(result: DaemonOperationResult): Da
 	if (!result.ok) return "failure";
 	if (result.action === "stop") {
 		if (!validDaemonStatus(result.before) || !validDaemonStatus(result.after)) return "unclassified";
-		if (sameDaemonStatus(result.before, result.after)) return "noop";
-		if (result.after.health !== "stopped") return "unclassified";
-		switch (result.before.health) {
-			case "running":
-			case "stale":
-			case "stopping":
-			case "error":
-			case "not_configured":
-				return "stopped";
-			default:
-				return "unclassified";
-		}
+		if (typeof result.stoppedOwner !== "boolean") return "unclassified";
+		if (result.stoppedOwner)
+			return result.after.health === "stopped" || result.after.health === "not_configured"
+				? "stopped"
+				: "unclassified";
+		if (!sameDaemonStatus(result.before, result.after)) return "unclassified";
+		if (result.before.health !== "stopped" && result.before.health !== "not_configured") return "unclassified";
+		return "noop";
 	}
 	if (result.action === "reload" || result.action === "restart") {
 		const before = result.before;

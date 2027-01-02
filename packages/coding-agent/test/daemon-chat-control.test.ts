@@ -71,7 +71,65 @@ describe("ChatDaemonController ownership safety", () => {
 		expect((await controller.status()).health).toBe("stopped");
 		const result = await controller.stop();
 		expect(result.ok).toBe(true);
+		expect(result.stoppedOwner).toBe(false);
 		expect(signals).toEqual([]);
+	});
+
+	test.each([
+		"discord",
+		"slack",
+	] as const)("retires a live persisted owner after provider configuration is removed: %s", async kind => {
+		const agentDir = tempAgentDir(trackedTemp);
+		const s = setPrivateAgentDir(Settings.isolated() as Settings, agentDir);
+		const paths = chatDaemonPaths(agentDir, kind);
+		fs.mkdirSync(paths.dir, { recursive: true });
+		fs.writeFileSync(
+			paths.state,
+			JSON.stringify({
+				version: 1,
+				kind,
+				pid: 77,
+				ownerId: "owner-a",
+				identity: "persisted-identity",
+				incarnation: "linux:12345",
+				startedAt: Date.now(),
+				heartbeatAt: Date.now(),
+				transportHealthy: true,
+				generation: chatDaemonGeneration(kind),
+			}),
+		);
+		const alive = new Set([77]);
+		const signals: NodeJS.Signals[] = [];
+		const controller = new ChatDaemonController(s, kind, {
+			pidAlive: pid => alive.has(pid),
+			pidIncarnation: () => "linux:12345",
+			processReference: testChatProcessReference((pid, signal) => {
+				signals.push(signal);
+				if (pid === 77) alive.delete(pid);
+			}),
+			sleep: async () => undefined,
+		});
+		expect(await controller.status()).toMatchObject({ configured: false, health: "not_configured" });
+		const result = await controller.stop();
+		expect(result.ok).toBe(true);
+		expect(result.stoppedOwner).toBe(true);
+		expect(signals).toEqual(["SIGTERM"]);
+		const after = await controller.status();
+		expect(after).toMatchObject({ configured: false, health: "not_configured" });
+	});
+
+	test.each([
+		"discord",
+		"slack",
+	] as const)("reports no retired owner when configuration is removed and no owner persists: %s", async kind => {
+		const agentDir = tempAgentDir(trackedTemp);
+		const s = setPrivateAgentDir(Settings.isolated() as Settings, agentDir);
+		const result = await new ChatDaemonController(s, kind, {
+			pidAlive: () => false,
+			pidIncarnation: () => undefined,
+		}).stop();
+		expect(result.ok).toBe(true);
+		expect(result.stoppedOwner).toBe(false);
 	});
 
 	test.each([
