@@ -9,13 +9,16 @@ import {
 	executeReadUrl,
 	loadReadUrlCacheEntry,
 	READ_URL_CACHE_MAX_KEYS,
+	type ReadUrlToolDetails,
 	readUrlCacheTestHooks,
+	renderReadUrlResult,
 } from "@gajae-code/coding-agent/tools/fetch";
 import { wrapToolWithMetaNotice } from "@gajae-code/coding-agent/tools/output-meta";
 import { ReadTool } from "@gajae-code/coding-agent/tools/read";
 import * as scrapers from "@gajae-code/coding-agent/web/scrapers/types";
 import { Snowflake, withTimeout } from "@gajae-code/utils";
 import * as urlGuard from "../../src/web/insane/url-guard";
+import { loadTestTheme } from "../helpers/test-theme";
 
 describe("read-URL cache bound", () => {
 	let testDir: string;
@@ -487,5 +490,42 @@ describe("read-URL cache bound", () => {
 			stalled.resolve({ id: "late", path: artifactPath });
 			await Bun.sleep(1);
 		}
+	});
+
+	it("does not report a complete port-bearing URL selector as truncated when its save fails", async () => {
+		const session = createSession({ id: "port-selector-short-fail" });
+		const allocateOutputArtifact = vi.fn(async () => {
+			throw new Error("/private/session artifact://bogus");
+		});
+		session.allocateOutputArtifact = allocateOutputArtifact;
+		const pageUrl = "https://example.com:8080/page";
+		const loadPageSpy = vi.spyOn(scrapers, "loadPage").mockImplementation(async requestedUrl => ({
+			ok: true,
+			status: 200,
+			contentType: "text/plain",
+			finalUrl: requestedUrl,
+			content: ["line-0", "line-1", "line-2"].join("\n"),
+		}));
+		const tool = wrapToolWithMetaNotice(new ReadTool(session));
+		const result = await tool.execute("call", { path: `${pageUrl}:1` }, undefined, undefined, {
+			settings: session.settings,
+		} as AgentToolContext);
+		expect(loadPageSpy).toHaveBeenCalledWith(pageUrl, expect.anything());
+		expect(allocateOutputArtifact).toHaveBeenCalledTimes(1);
+		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+		expect(text).toContain("Artifact storage failed: no artifact reference is available");
+		expect(text).not.toContain("artifact://");
+		const urlDetails = result.details as ReadUrlToolDetails | undefined;
+		expect(urlDetails?.truncated).toBe(false);
+		expect(urlDetails?.meta?.truncation?.artifactFailureDiagnostic).toBe("no artifact reference is available");
+		const rendered = renderReadUrlResult(
+			result as Parameters<typeof renderReadUrlResult>[0],
+			{ expanded: false, isPartial: false },
+			await loadTestTheme(),
+		)
+			.render(120)
+			.map(line => Bun.stripANSI(line))
+			.join("\n");
+		expect(rendered).not.toContain("Output truncated");
 	});
 });

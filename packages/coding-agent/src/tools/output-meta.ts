@@ -829,6 +829,26 @@ export function formatStyledTruncationWarning(meta: OutputMeta | undefined, them
 	return message ? theme.fg("warning", wrapBrackets(message, theme)) : null;
 }
 
+/** True when truncation metadata reflects actual elided output, not a body-owned save-failure record. */
+export function hasTruncatedOutput(truncation: unknown): boolean {
+	if (!truncation || typeof truncation !== "object") return false;
+	const meta = truncation as Partial<TruncationMeta>;
+	if (meta.noticeOwner !== "body" || meta.multiRange) return true;
+	const totalLines = typeof meta.totalLines === "number" ? meta.totalLines : 0;
+	const outputLines = typeof meta.outputLines === "number" ? meta.outputLines : 0;
+	const totalBytes = typeof meta.totalBytes === "number" ? meta.totalBytes : 0;
+	const outputBytes = typeof meta.outputBytes === "number" ? meta.outputBytes : 0;
+	return (
+		totalLines > outputLines ||
+		totalBytes > outputBytes ||
+		(meta.elidedLines ?? 0) > 0 ||
+		(meta.elidedBytes ?? 0) > 0 ||
+		(meta.artifactTruncatedBytes ?? 0) > 0 ||
+		meta.nextOffset !== undefined ||
+		meta.partialLine !== undefined
+	);
+}
+
 /** Show real truncation in the terminal without repeating body-owned notices. */
 export function formatTruncationFooter(truncation: TruncationMeta): string | null {
 	if (

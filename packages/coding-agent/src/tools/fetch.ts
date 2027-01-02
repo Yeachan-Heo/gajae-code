@@ -38,7 +38,7 @@ import {
 import { convertWithMarkit, fetchBinary } from "../web/scrapers/utils";
 import { captureToolArtifactOwner } from "./artifact-owner";
 import { applyListLimit } from "./list-limit";
-import { formatStyledArtifactReference, type OutputMeta } from "./output-meta";
+import { formatStyledArtifactReference, hasTruncatedOutput, type OutputMeta } from "./output-meta";
 import { formatExpandHint, getDomain, replaceTabs } from "./render-utils";
 import { ToolAbortError, ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
@@ -1888,7 +1888,7 @@ export function renderReadUrlResult(
 	const hasRedirect = details.url !== details.finalUrl;
 	const hasNotes = details.notes.length > 0;
 	const truncation = details.meta?.truncation;
-	const truncated = Boolean(details.truncated || truncation);
+	const truncated = Boolean(details.truncated || hasTruncatedOutput(truncation));
 
 	const header = renderStatusLine(
 		{
