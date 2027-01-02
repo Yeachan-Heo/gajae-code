@@ -37,6 +37,7 @@ import {
 	isUltragoalRunHeld,
 	markHumanCancellationMarkerPublished,
 	markStoppedHistoryMarkerPublished,
+	migrateLegacyStopMarkersForProject,
 	readPublicationGeneration,
 	readStoppedHistoryMarker,
 	readStoppedHistoryState,
@@ -6604,6 +6605,75 @@ describe("human-authoritative Ultragoal stop", () => {
 			agentDir.removeSync();
 			cwd.removeSync();
 		}
+	});
+
+	test("a surviving human-stop marker completes an interrupted recovery index before it is lost", async () => {
+		const previousConfigDir = process.env.GJC_CONFIG_DIR;
+		const previousAgentDir = process.env.GJC_CODING_AGENT_DIR;
+		const previousPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const agentDir = TempDir.createSync("@gjc-interrupted-index-agent-");
+		const cwd = TempDir.createSync("@gjc-interrupted-index-cwd-");
+		try {
+			await withTempHome(async () => {
+				delete process.env.GJC_CONFIG_DIR;
+				delete process.env.PI_CODING_AGENT_DIR;
+				process.env.GJC_CODING_AGENT_DIR = agentDir.path();
+				resetAgentDirFromEnvironment();
+				const root = cwd.path();
+				// The workspace marker was committed, but its index write failed.
+				const committed = await createHumanCancellationMarker(root, "committed", undefined, "committed-stop");
+				const file = humanCancellationPath(root, "committed");
+				await fs.mkdir(path.dirname(file), { recursive: true });
+				await Bun.write(file, `${JSON.stringify(committed)}\n`);
+				await migrateLegacyStopMarkersForProject(root);
+				await fs.rm(file, { force: true });
+				expect(await isUltragoalRunHeld(root, "committed")).toBe(true);
+
+				// A prepared receipt without a committed marker still does not hold the run.
+				await createHumanCancellationMarker(root, "prepared", undefined, "prepared-stop");
+				expect(await isUltragoalRunHeld(root, "prepared")).toBe(false);
+			});
+		} finally {
+			if (previousConfigDir === undefined) delete process.env.GJC_CONFIG_DIR;
+			else process.env.GJC_CONFIG_DIR = previousConfigDir;
+			if (previousAgentDir === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+			else process.env.GJC_CODING_AGENT_DIR = previousAgentDir;
+			if (previousPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previousPiAgentDir;
+			resetAgentDirFromEnvironment();
+			agentDir.removeSync();
+			cwd.removeSync();
+		}
+	});
+
+	test("a stop retry completes the recovery index that failed after the stop was committed", async () => {
+		const h = await harness("steer", true, true, { goal: "user" });
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const confirmation = { eventId: crypto.randomUUID(), cancelledAt: new Date().toISOString(), audited: true };
+		let commits = 0;
+		const open = fs.open;
+		const failing = vi.spyOn(fs, "open").mockImplementation((async (file: string, ...rest: [string, number]) => {
+			if (/^index-[0-9a-f]{64}\.txt$/.test(path.basename(String(file)))) {
+				throw Object.assign(new Error("injected index failure"), { code: "EIO" });
+			}
+			return await open(file, ...rest);
+		}) as typeof fs.open);
+		try {
+			await expect(cancelUltragoalRun(h.session, confirmation, true, () => commits++)).rejects.toThrow(
+				"Unable to mark host stop recovery receipt published",
+			);
+		} finally {
+			failing.mockRestore();
+		}
+		expect(commits).toBe(1);
+		const marker = humanCancellationPath(cwd, sessionId);
+		expect(await Bun.file(marker).exists()).toBe(true);
+		// The host retries a committed stop without a commit callback.
+		await cancelUltragoalRun(h.session, confirmation, true);
+		await fs.rm(marker, { force: true });
+		expect(await isUltragoalRunHeld(cwd, sessionId)).toBe(true);
+		h.session.setGoalModeState(undefined);
 	});
 
 	test("indexed and legacy current stop receipts survive lost workspace markers and an unusable recovery key", async () => {

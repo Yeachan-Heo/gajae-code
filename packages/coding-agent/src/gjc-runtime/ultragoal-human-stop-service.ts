@@ -3,6 +3,7 @@ import { logger } from "@gajae-code/utils";
 import type { AgentSession } from "../session/agent-session";
 import { appendAuditEntry, withWorkflowStateLock, writeJsonAtomic } from "./state-writer";
 import {
+	completeHumanStopRecoveryIndex,
 	createHumanCancellationMarker,
 	createInlineGoalCancellationMarker,
 	createInlineGoalCancellationMarkerAtFile,
@@ -341,6 +342,9 @@ export async function cancelUltragoalRun(
 			// Let the owning session still attempt local terminal abort if its live
 			// turn survived the earlier attempt.
 			binding?.onExistingCommit?.();
+			if (!(await completeHumanStopRecoveryIndex(cwd, sessionId))) {
+				cleanupFailures.push(new Error("Unable to mark host stop recovery receipt published"));
+			}
 		}
 		try {
 			// The fence may already be durable from an earlier stop whose history was

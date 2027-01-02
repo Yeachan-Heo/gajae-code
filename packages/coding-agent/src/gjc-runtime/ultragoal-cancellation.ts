@@ -1311,6 +1311,32 @@ async function readWorkspaceHumanMarker(
 	return result;
 }
 
+/**
+ * Finish the recovery index of a committed human stop when the process failed or exited between
+ * the workspace marker write and the index write. The surviving signed marker proves the commit.
+ * Returns false when a committed stop is still not indexed.
+ */
+export async function completeHumanStopRecoveryIndex(cwd: string, sessionId: string): Promise<boolean> {
+	const verified = await readWorkspaceHumanMarker(cwd, sessionId);
+	if (verified.state === "absent") return true;
+	const raw = await readRegularJsonFile(humanCancellationPath(cwd, sessionId));
+	// Every marker that uses the index carries a key id; the read above migrates older ones.
+	if (!isRecord(raw) || typeof raw.hostAuth !== "string" || typeof raw.hostAuthKeyId !== "string") return true;
+	const marker: SignedHumanCancellationMarker = {
+		...verified.marker,
+		hostAuth: raw.hostAuth,
+		hostAuthKeyId: raw.hostAuthKeyId,
+	};
+	const digest = stopRecoveryDigest(
+		HUMAN_CANCELLATION_DOMAIN,
+		humanMarkerPayload(cwd, sessionId, marker),
+		marker.hostAuth,
+		marker.hostAuthKeyId,
+	);
+	const state = await stopRecoveryReceiptMigrationState(HUMAN_CANCELLATION_DOMAIN, cwd, sessionId, digest);
+	return state === "indexed" || (await markHumanCancellationMarkerPublished(cwd, sessionId, marker));
+}
+
 async function readAuthenticatedHumanMarker(
 	cwd: string,
 	sessionId: string,
@@ -1657,7 +1683,8 @@ const MAX_PROJECT_STOP_MARKER_SESSIONS = 1024;
  * Proactively verify a project's existing session stop markers through the
  * authenticated readers. Reading an old-format marker while it still exists
  * migrates its legacy host receipt to the payload-bearing indexed form, so a
- * sibling session deleting the workspace marker cannot lose the stop.
+ * sibling session deleting the workspace marker cannot lose the stop. A committed
+ * human stop whose index write was interrupted is indexed here too.
  *
  * Bounded and best effort: one scan per project per process, and errors never
  * change any mutation decision.
@@ -1684,7 +1711,7 @@ export async function migrateLegacyStopMarkersForProject(cwd: string): Promise<v
 				continue;
 			}
 			if (names.includes("human-cancellation.json")) {
-				await readAuthenticatedHumanMarker(cwd, sessionId).catch(() => undefined);
+				await completeHumanStopRecoveryIndex(cwd, sessionId).catch(() => undefined);
 			}
 			if (names.includes("stopped-history.json")) {
 				await readAuthenticatedStoppedHistoryFence(cwd, sessionId).catch(() => undefined);

@@ -7408,6 +7408,8 @@ describe("third review file-backed interpreter closure", () => {
 			["deleted", "helper = 1\ndel helper\n", true],
 			["circular", "from . import user\nhelper = 1\n", true],
 			["explicit", "helper = 1\nimport explicit.helper\n", true],
+			["later", "helper = 1\nfrom . import harmless\n", false],
+			["mutated", "helper = 1\nfrom . import mutator\n", true],
 		];
 		for (const cwd of [pair.execCwd, pair.planCwd]) {
 			for (const [name, body] of initializers) {
@@ -7415,16 +7417,38 @@ describe("third review file-backed interpreter closure", () => {
 				await Bun.write(path.join(cwd, name, "__init__.py"), body);
 				await Bun.write(path.join(cwd, name, "helper.py"), evil);
 				await Bun.write(path.join(cwd, name, "user.py"), "from . import helper\n");
+				await Bun.write(path.join(cwd, name, "harmless.py"), "value = 1\n");
+				await Bun.write(path.join(cwd, name, "mutator.py"), `import ${name}\ndel ${name}.helper\n`);
 				await Bun.write(path.join(cwd, `use-${name}.py`), `from ${name} import helper\n`);
 				await Bun.write(path.join(cwd, `relative-${name}.py`), `import ${name}.user\n`);
 			}
+			await Bun.write(path.join(cwd, "outside.py"), "import value.mutator\nfrom value import helper\n");
+			await Bun.write(path.join(cwd, "own-del.py"), "import value\ndel value.helper\nfrom value import helper\n");
 		}
+		await expectBlockedBoth(pair, "python3 outside.py");
+		await expectBlockedBoth(pair, "python3 own-del.py");
 		for (const [name, , blocked] of initializers) {
 			for (const command of [`python3 use-${name}.py`, `python3 relative-${name}.py`]) {
 				if (blocked) await expectBlockedBoth(pair, command);
 				else await expectClearBoth(pair, command);
 			}
 		}
+	});
+
+	it("does not scan a local file that shares its name with a compiled Python module", async () => {
+		const pair = await setupPair();
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const name of ["gc", "itertools", "json", "pwd"]) {
+				await Bun.write(path.join(cwd, `${name}.py`), "open('.gjc/state/x', 'w').write('x')\n");
+				await Bun.write(path.join(cwd, `use-${name}.py`), `import ${name}\n`);
+			}
+			await Bun.write(path.join(cwd, "from-itertools.py"), "from itertools import chain\n");
+		}
+		for (const file of ["use-gc.py", "use-itertools.py", "from-itertools.py"]) {
+			await expectClearBoth(pair, `python3 ${file}`);
+		}
+		// Python loads the sibling file for json. For pwd it depends on the build, so the file is scanned.
+		for (const file of ["use-json.py", "use-pwd.py", "gc.py"]) await expectBlockedBoth(pair, `python3 ${file}`);
 	});
 
 	it("reads the script operand after an interpreter name with an .exe suffix", async () => {

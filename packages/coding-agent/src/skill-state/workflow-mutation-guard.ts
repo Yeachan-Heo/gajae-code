@@ -11912,6 +11912,26 @@ const PYTHON_BUILTIN_MODULES = new Set([
 	"zlib",
 ]);
 
+/**
+ * Modules compiled into every supported CPython. Its built-in importer runs before the path search,
+ * so a same-named local file is never loaded. Modules that some builds ship as files stay out.
+ */
+const PYTHON_COMPILED_MODULES = new Set([
+	"_ast",
+	"_collections",
+	"_functools",
+	"_locale",
+	"_operator",
+	"_sre",
+	"_string",
+	"_symtable",
+	"_tracemalloc",
+	"atexit",
+	"faulthandler",
+	"gc",
+	"itertools",
+]);
+
 const PYTHON_STARTUP_MODULES = new Set([
 	"__main__",
 	"_abc",
@@ -12311,13 +12331,18 @@ function collectPythonImportDirectives(script: string): PythonImportDirective[] 
 	return directives;
 }
 
+/** Code that can remove an attribute from a package, also from another module. */
+const PYTHON_NAMESPACE_MUTATION_PATTERN =
+	/\b(?:del|delattr|__delattr__|setattr|exec|eval|globals|locals|vars|__dict__|reload)\b|\bsys\s*\.\s*modules\b/;
+
 /**
- * True when a package initializer certainly defines `name` before it loads other local code, so
+ * True when a package initializer defines `name` before it loads other local code, so
  * `from package import name` returns that attribute and Python does not load a same-named submodule.
+ * The caller must still check that no inspected module removes the attribute again.
  */
 function pythonInitializerDefines(script: string, name: string): boolean {
 	const masked = maskInterpreterExecutableCode(script, "py");
-	if (/\b(?:del|delattr|exec|eval|globals|vars|setattr|__dict__)\b/.test(masked)) return false;
+	if (PYTHON_NAMESPACE_MUTATION_PATTERN.test(masked)) return false;
 	const binding = new RegExp(
 		`^(?:${name}[ \\t]*(?::[^=\\n]+)?=(?!=)|(?:async[ \\t]+)?def[ \\t]+${name}\\b|class[ \\t]+${name}\\b)`,
 	);
@@ -14971,6 +14996,9 @@ async function collectFileBackedInterpreterScriptTargets(
 	const merged: ExtractedTargets = { paths: [], unknown: false };
 	const visited = new Set<string>();
 	let inspectedFiles = 0;
+	let pythonNamespaceMutated = false;
+	/** Submodules not scanned because their package defines the imported name. */
+	const shadowedPythonSubmodules: Array<() => Promise<void>> = [];
 	const markUndetermined = (detail: string): void => {
 		merged.scriptUndetermined = true;
 		addUndeterminedDetail(merged, detail);
@@ -15083,6 +15111,12 @@ async function collectFileBackedInterpreterScriptTargets(
 			}
 			sourceText = read.text;
 			scriptRealDir = fact.lexicalScriptDir ? scriptDir : path.dirname(read.resolvedPath);
+		}
+		if (
+			fact.language === "py" &&
+			PYTHON_NAMESPACE_MUTATION_PATTERN.test(maskInterpreterExecutableCode(sourceText, "py"))
+		) {
+			pythonNamespaceMutated = true;
 		}
 		const pythonSearchRoot = pythonRootHint ?? (fact.pythonModuleMode === true ? effectiveCwd : scriptRealDir);
 		// Bun/Node resolve relative imports and expose __dirname/import.meta.dir from
@@ -15361,6 +15395,9 @@ async function collectFileBackedInterpreterScriptTargets(
 						onlyEntry?.kind === "root" &&
 						(await packageDefinesName(onlyEntry.path, name))
 					) {
+						shadowedPythonSubmodules.push(() =>
+							resolvePythonParts(initialEntries, parts, moduleLabel, allowStdlib, topLevelStart),
+						);
 						return;
 					}
 					const namespaceDirs: string[] = [];
@@ -15537,7 +15574,8 @@ async function collectFileBackedInterpreterScriptTargets(
 			};
 			await visitPythonStartupModules();
 			for (const directive of collectPythonImportDirectives(sourceText)) {
-				if (directive.level === 0 && PYTHON_STARTUP_MODULES.has(directive.moduleParts[0] ?? "")) continue;
+				const topLevelName = directive.level === 0 ? (directive.moduleParts[0] ?? "") : "";
+				if (PYTHON_STARTUP_MODULES.has(topLevelName) || PYTHON_COMPILED_MODULES.has(topLevelName)) continue;
 				if (directive.level > 0) {
 					let anchor = scriptRealDir;
 					for (let up = 1; up < directive.level; up++) {
@@ -15621,6 +15659,8 @@ async function collectFileBackedInterpreterScriptTargets(
 		}
 	};
 	for (const fact of facts) await visit(fact);
+	// Any inspected module may have removed the attribute, and Python would then load the submodule.
+	while (pythonNamespaceMutated && shadowedPythonSubmodules.length > 0) await shadowedPythonSubmodules.pop()?.();
 	return merged;
 }
 
