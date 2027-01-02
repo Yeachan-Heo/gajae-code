@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { TempDir } from "@gajae-code/utils";
@@ -6,6 +7,7 @@ import {
 	capturePortableWorktree,
 	PORTABLE_WORKTREE_DEFAULT_MAX_BYTES,
 	PortableWorktreeError,
+	type PortableWorktreeManifest,
 	restorePortableWorktree,
 } from "../../src/sdk";
 
@@ -72,6 +74,97 @@ function compareStrings(left: string, right: string): number {
 
 function sorted(values: readonly string[]): string[] {
 	return [...values].sort(compareStrings);
+}
+
+// Recompute the digest in canonical order so validation reaches the object checks.
+function recomputePackageDigest(manifest: PortableWorktreeManifest, body: Uint8Array): string {
+	const hash = crypto.createHash("sha256");
+	hash.update(
+		JSON.stringify({
+			format: manifest.format,
+			version: manifest.version,
+			baseCommit: manifest.baseCommit,
+			headCommit: manifest.headCommit,
+			headRef: manifest.headRef,
+			objectFormat: manifest.objectFormat,
+			historyPack: manifest.historyPack
+				? {
+						offset: manifest.historyPack.offset,
+						sizeBytes: manifest.historyPack.sizeBytes,
+						sha256: manifest.historyPack.sha256,
+					}
+				: null,
+			scope: {
+				commits: manifest.scope.commits,
+				staged: manifest.scope.staged.map(entry => ({
+					path: entry.path,
+					change: entry.change,
+					mode: entry.mode,
+					gitOid: entry.gitOid,
+					sizeBytes: entry.sizeBytes,
+					offset: entry.offset,
+					sha256: entry.sha256,
+				})),
+				unstaged: manifest.scope.unstaged.map(entry => ({
+					path: entry.path,
+					change: entry.change,
+					kind: entry.kind,
+					mode: entry.mode,
+					sizeBytes: entry.sizeBytes,
+					offset: entry.offset,
+					sha256: entry.sha256,
+				})),
+				untracked: manifest.scope.untracked.map(entry => ({
+					path: entry.path,
+					kind: entry.kind,
+					mode: entry.mode,
+					sizeBytes: entry.sizeBytes,
+					offset: entry.offset,
+					sha256: entry.sha256,
+				})),
+				paths: manifest.scope.paths,
+			},
+			sizeBytes: manifest.sizeBytes,
+			bodySizeBytes: manifest.bodySizeBytes,
+			limitations: manifest.limitations,
+		}),
+		"utf8",
+	);
+	hash.update("\0", "utf8");
+	hash.update(body);
+	return hash.digest("hex");
+}
+
+function forgeStagedEntryOid(
+	bytes: Uint8Array,
+	entryPath: string,
+	forgedOid: string,
+): { bytes: Uint8Array; digest: string } {
+	const manifestLength = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(8, false);
+	const manifest = JSON.parse(
+		new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(12, 12 + manifestLength)),
+	) as PortableWorktreeManifest;
+	if (!manifest.scope.staged.some(entry => entry.path === entryPath)) {
+		throw new Error(`Staged entry not found in package: ${entryPath}`);
+	}
+	const forged: PortableWorktreeManifest = {
+		...manifest,
+		scope: {
+			...manifest.scope,
+			staged: manifest.scope.staged.map(entry =>
+				entry.path === entryPath ? { ...entry, gitOid: forgedOid } : entry,
+			),
+		},
+	};
+	const body = bytes.subarray(12 + manifestLength);
+	const digest = recomputePackageDigest(forged, body);
+	const manifestBytes = Buffer.from(JSON.stringify({ ...forged, sha256: digest }), "utf8");
+	if (manifestBytes.byteLength !== manifestLength) {
+		throw new Error("Forged manifest changed length unexpectedly.");
+	}
+	const header = Buffer.from(bytes.subarray(0, 12));
+	header.writeUInt32BE(manifestBytes.byteLength, 8);
+	return { bytes: Buffer.concat([header, manifestBytes, body]), digest };
 }
 
 async function writeFile(filePath: string, content: string, mode?: number): Promise<void> {
@@ -542,6 +635,19 @@ describe("portable worktree SDK handoff", () => {
 		);
 		expect(await pathExists(insideTarget)).toBe(false);
 
+		const dotDotPrefixTarget = path.join(dest, "..evil");
+		await expectPortableError(
+			() =>
+				restorePortableWorktree({
+					cwd: dest,
+					worktreePath: dotDotPrefixTarget,
+					bytes: captured.bytes,
+					expectedDigest: captured.digest,
+				}),
+			"target_inside_checkout",
+		);
+		expect(await pathExists(dotDotPrefixTarget)).toBe(false);
+
 		const existingTarget = path.join(root, "existing-target");
 		const existingSentinel = path.join(existingTarget, "sentinel.txt");
 		await writeFile(existingSentinel, "must not be overwritten\n");
@@ -560,6 +666,71 @@ describe("portable worktree SDK handoff", () => {
 		expect(git(dest, ["rev-parse", "HEAD"]).trim()).toBe(destHeadBefore);
 		expect(git(dest, ["status", "--porcelain=v1", "-uall"])).toBe(destStatusBefore);
 	});
+	it("rejects intent-to-add index entries while transferring a real staged empty file", async () => {
+		const intentFixture = await createFixture();
+		await writeFile(path.join(intentFixture.source, "intent-add.txt"), "intent to add content\n");
+		git(intentFixture.source, ["add", "-N", "intent-add.txt"]);
+		await expectPortableError(
+			() => capturePortableWorktree({ cwd: intentFixture.source, base: intentFixture.baseCommit }),
+			"intent_to_add",
+		);
+
+		const emptyFixture = await createFixture();
+		await writeFile(path.join(emptyFixture.source, "empty.txt"), "");
+		git(emptyFixture.source, ["add", "empty.txt"]);
+		const emptyOid = git(emptyFixture.source, ["hash-object", "-w", "--stdin"], "").trim();
+		const captured = await capturePortableWorktree({ cwd: emptyFixture.source, base: emptyFixture.baseCommit });
+		const staged = captured.manifest.scope.staged.find(entry => entry.path === "empty.txt");
+		expect(staged?.change).toBe("added");
+		expect(staged?.mode).toBe("100644");
+		expect(staged?.gitOid).toBe(emptyOid);
+		expect(staged?.sizeBytes).toBe(0);
+
+		const restoredPath = path.join(emptyFixture.root, "empty-restored");
+		const restored = await restorePortableWorktree({
+			cwd: emptyFixture.dest,
+			worktreePath: restoredPath,
+			bytes: captured.bytes,
+			expectedDigest: captured.digest,
+		});
+		expect(await fs.readFile(path.join(restored.worktreePath, "empty.txt"), "utf8")).toBe("");
+		expect(git(restored.worktreePath, ["status", "--porcelain=v1", "--", "empty.txt"]).trimEnd()).toBe(
+			"A  empty.txt",
+		);
+	});
+
+	it("rejects a forged mode-only staged object id even with a recomputed package digest", async () => {
+		const fixture = await createFixture();
+		const { source, dest, baseCommit, root } = fixture;
+		await fs.chmod(path.join(source, "staged-mode.sh"), 0o755);
+		git(source, ["add", "staged-mode.sh"]);
+		const captured = await capturePortableWorktree({ cwd: source, base: baseCommit });
+		const modeEntry = captured.manifest.scope.staged.find(entry => entry.path === "staged-mode.sh");
+		const originalOid = git(source, ["rev-parse", "HEAD:staged-mode.sh"]).trim();
+		expect(modeEntry?.change).toBe("mode");
+		expect(modeEntry?.mode).toBe("100755");
+		expect(modeEntry?.gitOid).toBe(originalOid);
+		expect(modeEntry?.sizeBytes).toBeNull();
+		expect(modeEntry?.offset).toBeNull();
+		expect(modeEntry?.sha256).toBeNull();
+
+		const forgedOid = git(source, ["rev-parse", "HEAD:README.md"]).trim();
+		expect(forgedOid).not.toBe(originalOid);
+		const forged = forgeStagedEntryOid(captured.bytes, "staged-mode.sh", forgedOid);
+		const target = path.join(root, "forged-mode-restored");
+		await expectPortableError(
+			() =>
+				restorePortableWorktree({
+					cwd: dest,
+					worktreePath: target,
+					bytes: forged.bytes,
+					expectedDigest: forged.digest,
+				}),
+			"invalid_package",
+		);
+		expect(await pathExists(target)).toBe(false);
+	});
+
 	it("refuses sparse omissions rather than transporting them as deletions", async () => {
 		const { source, baseCommit } = await createFixture();
 		git(source, ["sparse-checkout", "set", "--cone", "not-in-tree"]);

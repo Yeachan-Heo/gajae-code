@@ -78,6 +78,7 @@ export type PortableWorktreeErrorCode =
 	| "base_not_found"
 	| "head_not_found"
 	| "base_not_ancestor"
+	| "intent_to_add"
 	| "sparse_index"
 	| "unmerged_index"
 	| "sensitive_path"
@@ -950,7 +951,24 @@ async function listIndex(
 		maxStdoutBytes: MAX_GIT_LISTING_BYTES,
 	});
 	if (result.exitCode !== 0) throw gitFailure("restore_failed", "git ls-files", result);
-	return parseLsFilesOutput(result.stdout, format);
+	const entries = parseLsFilesOutput(result.stdout, format);
+	// Stage zero alone cannot distinguish an intentional empty file from git add -N.
+	// Compare Git's two index-only views; neither invokes a working-tree filter.
+	const empty = gitBlobOid(format, new Uint8Array());
+	if (entries.some(entry => entry.oid === empty)) {
+		const view = async (flag: string) => {
+			const diff = await runGit(
+				target,
+				["diff", "--cached", "--raw", "--no-renames", "--no-ext-diff", "--no-textconv", "-z", flag, "HEAD", "--"],
+				{ signal, maxStdoutBytes: MAX_GIT_LISTING_BYTES },
+			);
+			if (diff.exitCode !== 0) throw gitFailure("restore_failed", "git diff --cached", diff);
+			return Buffer.from(diff.stdout);
+		};
+		if (!(await view("--ita-visible-in-index")).equals(await view("--ita-invisible-in-index")))
+			throw new PortableWorktreeError("intent_to_add", "Stage or unstage intent-to-add entries before transfer.");
+	}
+	return entries;
 }
 
 async function readGitBlob(
@@ -2032,6 +2050,7 @@ function normalizeManifest(raw: unknown, bodySizeBytes: number, packageSizeBytes
 	}
 
 	const staged = rawStaged.map(normalizeStagedEntry);
+	for (const entry of staged) if (entry.gitOid !== null) validateOid(entry.gitOid, objectFormat, "staged gitOid");
 	const unstaged = rawUnstaged.map(normalizeUnstagedEntry);
 	const untracked = rawUntracked.map(normalizeUntrackedEntry);
 	for (const list of [staged, unstaged, untracked]) {
@@ -2146,7 +2165,7 @@ async function listWorktreePaths(target: GitTarget, signal?: AbortSignal): Promi
 
 function isPathInside(child: string, parent: string): boolean {
 	const relative = path.relative(parent, child);
-	return relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative);
+	return relative !== "" && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
 async function resolveFreshWorktreeTarget(
@@ -3108,6 +3127,21 @@ export async function restorePortableWorktree(
 				throw invalidPackage("Base commit is not an ancestor of captured HEAD.");
 			}
 		}
+		const headTreeEntries = await listTree(
+			quarantineTarget,
+			manifest.headCommit,
+			manifest.objectFormat,
+			options.signal,
+		);
+		const headTreeMap = new Map(headTreeEntries.map(entry => [entry.path, entry] as const));
+		for (const entry of manifest.scope.staged) {
+			if (entry.change !== "mode") continue;
+			const original = headTreeMap.get(entry.path);
+			if (!original || original.oid !== entry.gitOid || original.mode === entry.mode)
+				throw invalidPackage("A staged mode change must preserve the HEAD blob and change its mode.", {
+					path: entry.path,
+				});
+		}
 		await validateStagedModeSymlinks(quarantineTarget, manifest, parsed, options.signal);
 
 		if (packInfo) {
@@ -3138,13 +3172,6 @@ export async function restorePortableWorktree(
 		const rootReal = await fs.realpath(targetPath);
 		const worktreeTarget: GitTarget = { cwd: rootReal };
 
-		const headTreeEntries = await listTree(
-			destinationTarget,
-			manifest.headCommit,
-			manifest.objectFormat,
-			options.signal,
-		);
-		const headTreeMap = new Map(headTreeEntries.map(entry => [entry.path, entry] as const));
 		const applied = await applyStagedIndex(worktreeTarget, headTreeMap, manifest, options.signal);
 		const { expectedMap: expectedIndex, actualMap: actualIndex } = applied;
 		const desired = await buildDesiredEntries(actualIndex, manifest, parsed);
