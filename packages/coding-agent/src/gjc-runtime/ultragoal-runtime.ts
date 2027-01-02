@@ -5731,21 +5731,52 @@ export async function runUltragoalReview(cwd: string, args: readonly string[]): 
 }
 
 function flagValue(args: readonly string[], flag: string): string | undefined {
-	const index = args.indexOf(flag);
-	if (index < 0) return undefined;
-	return args[index + 1];
+	const equalsPrefix = `${flag}=`;
+	for (let index = 0; index < args.length; index += 1) {
+		const arg = args[index];
+		if (arg === undefined) continue;
+		if (arg === flag) return args[index + 1];
+		if (arg.startsWith(equalsPrefix)) return arg.slice(equalsPrefix.length);
+	}
+	return undefined;
 }
 
 function flagValues(args: readonly string[], flag: string): string[] {
 	const values: string[] = [];
+	const equalsPrefix = `${flag}=`;
 	for (let index = 0; index < args.length; index += 1) {
-		if (args[index] !== flag) continue;
+		const arg = args[index];
+		if (arg === undefined) continue;
+		if (arg.startsWith(equalsPrefix)) {
+			values.push(arg.slice(equalsPrefix.length));
+			continue;
+		}
+		if (arg !== flag) continue;
 		const value = args[index + 1];
 		if (value === undefined || value.startsWith("-")) continue;
 		values.push(value);
 		index += 1;
 	}
 	return values;
+}
+
+/** Positional words with both `--flag value` and `--flag=value` forms removed consistently. */
+function positionalArgs(args: readonly string[]): string[] {
+	const positional: string[] = [];
+	let skipNext = false;
+	for (const arg of args) {
+		if (skipNext) {
+			skipNext = false;
+			continue;
+		}
+		if (FLAGS_WITH_VALUES.has(arg)) {
+			skipNext = true;
+			continue;
+		}
+		if (arg.startsWith("-")) continue;
+		positional.push(arg);
+	}
+	return positional;
 }
 
 function hasFlag(args: readonly string[], flag: string): boolean {
@@ -5791,20 +5822,7 @@ function isHelpArg(arg: string): boolean {
 }
 
 function commandName(args: readonly string[]): string {
-	let skipNext = false;
-	for (const arg of args) {
-		if (skipNext) {
-			skipNext = false;
-			continue;
-		}
-		if (FLAGS_WITH_VALUES.has(arg)) {
-			skipNext = true;
-			continue;
-		}
-		if (isHelpArg(arg)) continue;
-		if (!arg.startsWith("-")) return arg;
-	}
-	return "status";
+	return positionalArgs(args.filter(arg => !isHelpArg(arg)))[0] ?? "status";
 }
 
 /**
@@ -5818,8 +5836,8 @@ export function isUltragoalHelpInvocation(args: readonly string[]): boolean {
 
 function renderUltragoalHelp(args: readonly string[]): string | null {
 	if (!args.some(isHelpArg) && args[0] !== "help") return null;
-	const subject =
-		args[0] === "help" ? args.find((arg, index) => index > 0 && !arg.startsWith("-")) : commandName(args);
+	const positional = positionalArgs(args.filter(arg => !isHelpArg(arg)));
+	const subject = args[0] === "help" ? positional[1] : commandName(args);
 	if (subject === "checkpoint") {
 		return [
 			"Run native GJC Ultragoal workflow commands",
@@ -6354,7 +6372,7 @@ async function dispatchUltragoalCommand(
 	}
 	try {
 		const command = commandName(args);
-		const successionStatus = command === "succession" && args.filter(arg => !arg.startsWith("-"))[1] === "status";
+		const successionStatus = command === "succession" && positionalArgs(args)[1] === "status";
 		// Read-only status must render the state observed at dispatch without taking
 		// plan ownership first; post-command reconciliation still retires markers.
 		if (command !== "status" && !successionStatus) {
@@ -6380,7 +6398,7 @@ async function dispatchResolvedUltragoalCommand(
 ): Promise<UltragoalCommandResult> {
 	try {
 		const command = commandName(args);
-		const successionStatus = command === "succession" && args.filter(arg => !arg.startsWith("-"))[1] === "status";
+		const successionStatus = command === "succession" && positionalArgs(args)[1] === "status";
 		if (command !== "status" && !successionStatus && (await isUltragoalRunHeld(cwd, sessionId))) {
 			return {
 				status: 1,
@@ -6455,7 +6473,7 @@ async function dispatchResolvedUltragoalCommand(
 				};
 			}
 			case "quality-gate": {
-				const positional = args.filter(arg => !arg.startsWith("-"));
+				const positional = positionalArgs(args);
 				const subcommand = positional[1];
 				if (subcommand === "source-hash") {
 					const changeSet = await computeCheckpointChangeSet(cwd);

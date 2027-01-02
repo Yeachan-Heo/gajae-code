@@ -451,6 +451,50 @@ describe("ultragoal nudge guard", () => {
 		await expect(assertUltragoalPauseAllowed(cwd)).resolves.toBeUndefined();
 	});
 
+	it("accepts equals-form checkpoint refusal resolution flags", async () => {
+		const cwd = await tempDir();
+		process.env.GJC_SESSION_ID = TEST_SESSION_ID;
+		await setProjectBudget(cwd, 0);
+		await createUltragoalPlan({ cwd, brief: SINGLE_BRIEF });
+		await expect(
+			assertWorkflowMutationAllowed({
+				cwd,
+				sessionId: TEST_SESSION_ID,
+				tool: { name: "bash" } as never,
+				args: { command: "printf x > .gjc/state/test.json" },
+			}),
+		).rejects.toThrow(/workable alternative is resolvable/);
+		const refusal = (await readUltragoalLedger(cwd, TEST_SESSION_ID)).findLast(
+			event => event.event === "guard_refusal",
+		);
+		expect(refusal?.eventId).toBeTruthy();
+		await expect(
+			recordUltragoalBlockerClassification({
+				cwd,
+				classification: "human_blocked",
+				evidence: "The guard refused the test run",
+			}),
+		).rejects.toThrow(/does not justify human_blocked/);
+		const checkpointed = await runNativeUltragoalCommand(
+			[
+				"checkpoint",
+				"--goal-id=G001",
+				"--status=active",
+				"--evidence=continued with the workable alternative after the guard refusal",
+				`--resolved-guard-refusal-id=${String(refusal?.eventId)}`,
+				"--guard-refusal-alternative=used the sanctioned CLI instead of the refused write",
+			],
+			cwd,
+		);
+		expect(checkpointed.status).toBe(0);
+		const classification = await recordUltragoalBlockerClassification({
+			cwd,
+			classification: "human_blocked",
+			evidence: "User must supply production credentials",
+		});
+		expect(classification.eventId).toBeTruthy();
+	});
+
 	it("refuses an OKAY pause critic verdict while a guard refusal is unresolved", async () => {
 		const cwd = await tempDir();
 		process.env.GJC_SESSION_ID = TEST_SESSION_ID;
