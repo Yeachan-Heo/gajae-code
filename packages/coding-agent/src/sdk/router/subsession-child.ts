@@ -532,6 +532,16 @@ class RouterSubsessionChild implements SubsessionChild {
 					"uncertain",
 					"Child steer outcome is uncertain; retry the same request to reconcile.",
 				);
+			if (response.status === "rejected") {
+				const failure =
+					response.error && typeof response.error === "object" && !Array.isArray(response.error)
+						? (response.error as { message?: unknown })
+						: undefined;
+				throw new SubsessionError(
+					"prompt_rejected",
+					typeof failure?.message === "string" && failure.message ? failure.message : "Child steer was rejected.",
+				);
+			}
 			throw new SubsessionError("unavailable", "Child steer was not accepted.");
 		}
 		return response.status === "acknowledged" ? "acknowledged" : "queued";

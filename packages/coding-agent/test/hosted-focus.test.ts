@@ -1,7 +1,9 @@
 import { beforeAll, expect, spyOn, test } from "bun:test";
 import type { AgentEvent } from "@gajae-code/agent-core";
 import { Settings } from "../src/config/settings";
+import { SessionHub } from "../src/modes/components/session-hub";
 import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
+import { IrcObservationLedger } from "../src/modes/irc-observation-ledger";
 import { SessionObserverRegistry } from "../src/modes/session-observer-registry";
 import { initTheme } from "../src/modes/theme/theme";
 import { SdkClientError } from "../src/sdk/client/client";
@@ -325,6 +327,128 @@ test("uncertain Router steer response retains request identity across UI retry",
 		expect(wireRefs[0]).toBe(wireRefs[1]);
 		expect(dispatched.size).toBe(1);
 		expect(view()).toContain("Delivery unconfirmed; retry the same draft.");
+	} finally {
+		overlay?.dispose();
+		await service.dispose();
+		request.mockRestore();
+		attachment.mockRestore();
+		reconcile.mockRestore();
+	}
+});
+test("durably rejected Router steer replay releases the pending request identity", async () => {
+	const initialTurn = { clientRef: "seed", commandId: "seed-command", turnId: "seed-turn" };
+	const pin = {
+		sessionId: "alpha",
+		endpointGeneration: 1,
+		pid: 123,
+		processIncarnation: "incarnation",
+		cwd: "/repo",
+		stateRoot: "/state",
+	};
+	const forbidden = async (): Promise<never> => {
+		throw new Error("Unexpected transport operation");
+	};
+	const parent = {
+		assertCurrent() {},
+		async spawn() {
+			return { ok: true, result: { sessionId: pin.sessionId, seed: initialTurn } };
+		},
+		reconcileSpawn: forbidden,
+		async childAuthority() {
+			return { ok: true, result: { pin } };
+		},
+		prepareTurn: forbidden,
+		abortTurn: forbidden,
+		abortSeed: forbidden,
+		async closeChild() {
+			return { ok: true, result: { status: "closed" } };
+		},
+	};
+	const router = new SessionRouter({ agentDir: "/unused-offline" });
+	const reconcile = spyOn(router, "reconcile").mockResolvedValue(undefined);
+	const attachment = spyOn(router, "pinnedAttachment").mockReturnValue({
+		sessionId: pin.sessionId,
+		connectionId: "connection",
+		generation: 1,
+		isCurrent: () => true,
+		send() {},
+	});
+	const wireRefs: string[] = [];
+	const request = spyOn(router, "request").mockImplementation(async (_sessionId, frame) => {
+		if (frame.type === "control_request" && frame.operation === "turn.steer") {
+			const input = frame.input as { clientRef: string };
+			wireRefs.push(input.clientRef);
+			if (wireRefs.length === 1) throw Object.assign(new Error("lost response"), { phase: "ambiguous" });
+			if (wireRefs.length === 2)
+				return {
+					ok: true,
+					result: {
+						accepted: false,
+						status: "rejected",
+						commandId: initialTurn.commandId,
+						turnId: initialTurn.turnId,
+						clientRef: input.clientRef,
+						acceptedAt: 1,
+						terminalAt: 2,
+						error: { code: "busy", message: "Run is busy", admitted: false },
+					},
+				};
+			return {
+				ok: true,
+				result: {
+					accepted: true,
+					status: "queued",
+					commandId: initialTurn.commandId,
+					turnId: initialTurn.turnId,
+					clientRef: input.clientRef,
+					acceptedAt: 3,
+				},
+			};
+		}
+		if (frame.query === "turn.result") {
+			return { ok: true, result: { status: "in_flight", ...initialTurn } };
+		}
+		return {
+			ok: true,
+			page: {
+				items: [{ id: "seed-entry", text: JSON.stringify({ role: "assistant", body: "alpha line 0" }) }],
+				complete: true,
+			},
+		};
+	});
+	const service = new SubsessionService(
+		new RouterSubsessionParentAuthority(parent, router, pin.cwd),
+		{ async connect() {}, assertCurrent() {}, async close() {} },
+		{ allowPersistedChildren: true },
+	);
+	let overlay: SessionObserverOverlayComponent | undefined;
+	try {
+		await service.spawn({ requestKey: "alpha", prompt: "seed", label: "Alpha" });
+		const registry = new SessionObserverRegistry();
+		registry.setMainSession();
+		overlay = new SessionObserverOverlayComponent(registry, () => {}, [], {
+			hosted: () => service.focusRoster(),
+			service,
+		});
+		const keys = (...values: string[]) => {
+			for (const value of values) overlay!.handleInput(value);
+		};
+		const view = () => Bun.stripANSI(overlay!.render(80).join("\n"));
+		await flush();
+		keys("i", "retain", "\r");
+		await flush();
+		expect(view()).toContain("Delivery unconfirmed");
+		keys("\r");
+		await flush();
+		expect(wireRefs).toHaveLength(2);
+		expect(wireRefs[1]).toBe(wireRefs[0]);
+		expect(view()).toContain("Run is busy");
+		expect(view()).not.toContain("Delivery unconfirmed");
+		keys("!", "\r");
+		await flush();
+		expect(wireRefs).toHaveLength(3);
+		expect(wireRefs[2]).not.toBe(wireRefs[0]);
+		expect(view()).toContain("Steer queued");
 	} finally {
 		overlay?.dispose();
 		await service.dispose();
@@ -926,6 +1050,42 @@ test("an unconfirmed steer on a disposed child stays visible and abandonable wit
 	expect(refs).toHaveLength(1);
 	f.overlay.dispose();
 	await f.service.dispose();
+});
+
+test("Hub forwards x abandon before observe-key rewriting closes the overlay", async () => {
+	const { f } = await replacedTurnSteer(async () => "queued");
+	const hub = new SessionHub(f.overlay, new IrcObservationLedger(), undefined, ["x", "ctrl+x"], {
+		close() {},
+		requestRender() {},
+	});
+	try {
+		expect(f.overlay.hasPendingSteer).toBe(true);
+		hub.handleInput("x");
+		expect(f.overlay.hasPendingSteer).toBe(false);
+		expect(Bun.stripANSI(f.overlay.render(80).join("\n"))).toContain("Unconfirmed steer abandoned");
+	} finally {
+		hub.dispose();
+		await f.service.dispose();
+	}
+});
+
+test("Hub forwards Ctrl+X abandon from the composer before observe-key rewriting", async () => {
+	const { f } = await replacedTurnSteer(async () => "queued");
+	const hub = new SessionHub(f.overlay, new IrcObservationLedger(), undefined, ["x", "ctrl+x"], {
+		close() {},
+		requestRender() {},
+	});
+	try {
+		hub.handleInput("i");
+		expect(f.overlay.composing).toBe(true);
+		hub.handleInput("\x18");
+		expect(f.overlay.hasPendingSteer).toBe(false);
+		expect(f.overlay.composing).toBe(true);
+		expect(Bun.stripANSI(f.overlay.render(80).join("\n"))).toContain("Unconfirmed steer abandoned");
+	} finally {
+		hub.dispose();
+		await f.service.dispose();
+	}
 });
 
 test("recoverable transcript read failure reattaches on same-target refresh", async () => {

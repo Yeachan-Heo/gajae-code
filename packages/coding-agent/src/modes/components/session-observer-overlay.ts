@@ -395,6 +395,9 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	get composing(): boolean {
 		return this.#composing;
 	}
+	get hasPendingSteer(): boolean {
+		return this.#hasPendingSteer();
+	}
 	get childCount(): number {
 		return this.#rows().filter(row => row.key !== "main").length;
 	}
