@@ -5249,4 +5249,43 @@ print(config)'`,
 			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
 		}
 	});
+
+	it("restricts parenthesized Python launch checks to process-related receivers", async () => {
+		const cwd = await makeTempRoot();
+		const unittestCode = "import unittest\nunittest.TestSuite().run(unittest.TestResult())\n";
+		for (const command of [
+			`python3 -c 'import unittest; unittest.TestSuite().run(unittest.TestResult())'`,
+			`python3 -c 'import unittest; unittest.TextTestRunner().run(unittest.TestSuite())'`,
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+		const toolDecision = await getWorkflowMutationDecision({
+			cwd,
+			sessionId: "session-a",
+			tool: tool("python"),
+			args: { code: unittestCode },
+		});
+		expect({ code: unittestCode, blocked: toolDecision.blocked }).toEqual({ code: unittestCode, blocked: false });
+
+		// Process-related receivers under parentheses stay fail-closed.
+		for (const code of [
+			`import subprocess as sp; (sp if True else None).run(["/bin/true"])`,
+			`import os as o; (o if True else None).system("/bin/true")`,
+			`import subprocess as sp; (lambda: sp)().run(["/bin/true"])`,
+			`import os as o; (o).popen("/bin/true")`,
+		]) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("python"),
+				args: { code },
+			});
+			expect({ code, blocked: decision.blocked, reason: decision.reason }).toEqual({
+				code,
+				blocked: true,
+				reason: "unknown-target",
+			});
+		}
+	});
 });

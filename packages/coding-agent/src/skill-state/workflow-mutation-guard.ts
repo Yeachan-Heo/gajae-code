@@ -2770,13 +2770,6 @@ function pythonSystemCallArguments(script: string): { starts: number[]; unclassi
 	// asyncio spawns through its own module functions and through event-loop methods;
 	// both start a child outside the runner's process group.
 	const asyncioLaunchMethods = "create_subprocess_exec|create_subprocess_shell|subprocess_exec|subprocess_shell";
-	// A method launch on a still-parenthesized receiver cannot be attributed to a module.
-	if (
-		new RegExp(
-			`\\)\\s*\\.\\s*(?:system|${subprocessMethods}|${osLaunchMethods}|${asyncioLaunchMethods})\\s*\\(`,
-		).test(callableCode)
-	)
-		unclassifiable = true;
 	const subprocessModules = new Set<string>(["subprocess"]);
 	const osModules = new Set<string>(["os", "posix"]);
 	const asyncioModules = new Set<string>(["asyncio"]);
@@ -2839,6 +2832,24 @@ function pythonSystemCallArguments(script: string): { starts: number[]; unclassi
 	for (const alias of conservativeModules) {
 		if (new RegExp(`\\b${alias}\\s*\\.`).test(callableCode)) unclassifiable = true;
 		if (new RegExp(`\\b[A-Za-z_]\\w*\\s*=\\s*${alias}\\b`).test(callableCode)) unclassifiable = true;
+	}
+	// A parenthesized receiver (including a call result such as
+	// `unittest.TestSuite()`) is only a process launch when the receiver
+	// expression references a tracked process module or import alias. Unrelated
+	// call-result methods like `.run(...)` stay ordinary Python.
+	const processModuleReference = new RegExp(
+		`(?<![\\w$])(?:${[...subprocessModules, ...osModules, ...asyncioModules, ...conservativeModules]
+			.map(alias => alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+			.join("|")})(?![\\w$])`,
+	);
+	const parenthesizedLaunchPattern = new RegExp(
+		`\\)\\s*\\.\\s*(?:system|${subprocessMethods}|${osLaunchMethods}|${asyncioLaunchMethods})\\s*\\(`,
+		"g",
+	);
+	for (const match of callableCode.matchAll(parenthesizedLaunchPattern)) {
+		const closeAt = match.index ?? -1;
+		if (closeAt < 0) continue;
+		if (processModuleReference.test(pythonReceiverExpression(callableCode, closeAt))) unclassifiable = true;
 	}
 	// A loop method (`loop.subprocess_exec(...)`) or a re-exported name reaches the same
 	// spawn without the module spelling, so any call by that name stays conservative.
@@ -3284,6 +3295,52 @@ function pythonClosingParen(code: string, openAt: number): number {
 }
 
 /**
+ * Extract the complete receiver expression ending at `closeAt` (a closing
+ * bracket or paren), walking attribute chains and call results backward so
+ * parenthesized-receiver checks can inspect provenance instead of matching
+ * every `).method(`.
+ */
+function pythonReceiverExpression(source: string, closeAt: number): string {
+	const matchingOpen = (closingAt: number): number => {
+		const closing = source[closingAt];
+		const opener = closing === ")" ? "(" : closing === "]" ? "[" : closing === "}" ? "{" : "";
+		if (!opener) return closingAt;
+		let depth = 0;
+		for (let index = closingAt; index >= 0; index--) {
+			if (source[index] === closing) depth += 1;
+			else if (source[index] === opener) {
+				depth -= 1;
+				if (depth === 0) return index;
+			}
+		}
+		return closingAt;
+	};
+	let start = matchingOpen(closeAt);
+	let head = start;
+	for (;;) {
+		let prev = head - 1;
+		while (prev >= 0 && /\s/.test(source[prev] ?? "")) prev -= 1;
+		if (prev < 0) return source.slice(start, closeAt + 1);
+		const character = source[prev] ?? "";
+		if (/[\w]/.test(character)) {
+			while (prev >= 0 && /[\w]/.test(source[prev] ?? "")) prev -= 1;
+			start = prev + 1;
+			let dot = prev;
+			while (dot >= 0 && /\s/.test(source[dot] ?? "")) dot -= 1;
+			if (source[dot] !== ".") return source.slice(start, closeAt + 1);
+			head = dot;
+			continue;
+		}
+		if (character === ")" || character === "]") {
+			head = matchingOpen(prev);
+			start = head;
+			continue;
+		}
+		return source.slice(start, closeAt + 1);
+	}
+}
+
+/**
  * Remove grouping parentheses around a simple Python module/stream reference
  * (`(sys)`, `((sp)).Popen`, `(sys.stdout)`), preserving strings/comments. A
  * non-simple parenthesized expression stays intact so callers fail closed when
@@ -3601,50 +3658,11 @@ function pythonOutputStreamProvenance(script: string, depth = 0): PythonOutputSt
 	// a proven `sys` or stream alias. Unrelated calls such as
 	// `next(iter(items)).stdout = "captured"` are ordinary object assignments.
 	const parenthesizedReceiverMutated = (): boolean => {
-		const receiverExpression = (source: string, closeAt: number): string => {
-			const matchingOpen = (closingAt: number): number => {
-				const closing = source[closingAt];
-				const opener = closing === ")" ? "(" : closing === "]" ? "[" : closing === "}" ? "{" : "";
-				if (!opener) return closingAt;
-				let depth = 0;
-				for (let index = closingAt; index >= 0; index--) {
-					if (source[index] === closing) depth += 1;
-					else if (source[index] === opener) {
-						depth -= 1;
-						if (depth === 0) return index;
-					}
-				}
-				return closingAt;
-			};
-			let start = matchingOpen(closeAt);
-			let head = start;
-			for (;;) {
-				let prev = head - 1;
-				while (prev >= 0 && /\s/.test(source[prev] ?? "")) prev -= 1;
-				if (prev < 0) return source.slice(start, closeAt + 1);
-				const character = source[prev] ?? "";
-				if (/[\w]/.test(character)) {
-					while (prev >= 0 && /[\w]/.test(source[prev] ?? "")) prev -= 1;
-					start = prev + 1;
-					let dot = prev;
-					while (dot >= 0 && /\s/.test(source[dot] ?? "")) dot -= 1;
-					if (source[dot] !== ".") return source.slice(start, closeAt + 1);
-					head = dot;
-					continue;
-				}
-				if (character === ")" || character === "]") {
-					head = matchingOpen(prev);
-					start = head;
-					continue;
-				}
-				return source.slice(start, closeAt + 1);
-			}
-		};
 		const pattern = /\)\s*\.\s*(?:stdout|stderr|write)\b\s*(?:\|\|=|&&=|\?\?=|[+\-*/%&|^@]?=)(?!=|>)/g;
 		for (const match of code.matchAll(pattern)) {
 			const closeAt = match.index ?? -1;
 			if (closeAt < 0) continue;
-			const receiver = receiverExpression(code, closeAt);
+			const receiver = pythonReceiverExpression(code, closeAt);
 			for (const alias of sysAliases) {
 				if (referencesMutableStream(receiver, alias)) return true;
 			}
