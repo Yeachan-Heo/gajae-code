@@ -2051,22 +2051,6 @@ function AppWorkspace() {
 			if (path) await request("project.open", { path });
 		});
 	};
-	useEffect(() => {
-		if (!isRemoteWorkspace) return;
-		const path = workspace.pendingOpenProject;
-		if (!path || !connected) return;
-		workspace.onPendingOpenProjectHandled?.(path);
-		void run("global", async () => {
-			await request("project.open", { path });
-		});
-	}, [
-		isRemoteWorkspace,
-		workspace.pendingOpenProject,
-		workspace.onPendingOpenProjectHandled,
-		connected,
-		request,
-		run,
-	]);
 	const openSettingsTab = (tab: SettingsTab) => {
 		setSettingsTab(tab);
 		if (settingsPanelsRef.current) settingsPanelsRef.current.scrollTop = 0;

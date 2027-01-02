@@ -272,6 +272,21 @@ describe("remote desktop server", () => {
 		}
 	});
 
+	test("a handler exception after dispatch cannot prove that a mutation failed", async () => {
+		const harness = await startServer();
+		try {
+			const client = await harness.connect();
+			await client.nextFrame();
+			harness.fake.respond = () => {
+				throw new Error("after publication");
+			};
+			client.send({ id: "create", method: "session.create", params: { projectId: "one" } });
+			expect(await client.nextFrame()).toMatchObject({ id: "create", ok: false, deliveryDisposition: "unknown" });
+		} finally {
+			await harness.close();
+		}
+	});
+
 	test("replaces the active link immediately and never routes the old link's late response to its successor", async () => {
 		const harness = await startServer();
 		try {

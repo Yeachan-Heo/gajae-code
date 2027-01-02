@@ -291,6 +291,11 @@ async function fixture(observeRecoveryNotices = false): Promise<{ context: Brows
 					if (sessionId !== "a" && sessionId !== "b" && sessionId !== "created") throw new Error("Unknown fixture session");
 					result = session(sessionId, sessionId === "a" ? "Session A" : sessionId === "b" ? "Session B" : "New conversation");
 				}
+				if (request.method === "remote" && request.params.action === "status") result = { target: "", generation: "", status: "offline", aliases: [], unknown: [], autoReconnect: false };
+				if (request.method === "remote" && request.params.action === "request") {
+					const inner = request.params.request as DesktopRequest;
+					result = { type: "response", id: inner.id, ok: true, result: inner.method === "bootstrap" ? { protocolVersion: 1, projects: [], sessions: [], models: [], capabilities: [], deliveries: [] } : null };
+				}
 				if (request.method === "bootstrap") result = { protocolVersion: 1, projects: [{ id: "p", name: "Project", path: "/project" }], sessions: [session("a", "Session A"), session("b", "Session B")], models: [], capabilities: [], deliveries: state.receipts };
 				if (request.method === "bootstrap" && state.bootReceipt) {
 					const receipt = state.bootReceipt; delete state.bootReceipt; save(state);
@@ -575,6 +580,34 @@ async function openHud(page: Page): Promise<void> {
 async function hudTitle(page: Page, name: string): Promise<void> {
 	await page.waitForFunction(name => [...document.querySelectorAll(".session-hud dd")].some(node => node.textContent === name), {}, name);
 }
+
+suite("mounted SSH workspace", () => {
+	test("reconnect bootstraps a new generation without routing back to local or accepting a stale snapshot", async () => {
+		const { context, page } = await fixture();
+		try {
+			const target = "qa@linux";
+			const state = { target, status: "connected" as const, generation: "one", autoReconnect: true, aliases: [], unknown: [] };
+			await page.evaluate(state => window.fixture.emit({ type: "remote-status", state }), state);
+			await page.click(".sidebar-connections");
+			await page.waitForSelector(".connections-switch .primary:enabled");
+			await page.click(".connections-switch .primary");
+			await page.waitForSelector(".sidebar-location-host");
+			await page.evaluate(state => window.fixture.emit({ type: "remote-status", state: { ...state, status: "offline" } }), state);
+			await page.waitForSelector(".remote-stale-banner");
+			await page.evaluate(state => window.fixture.emit({ type: "remote-status", state: { ...state, generation: "two" } }), state);
+			await page.waitForFunction(() => window.fixture.requests().some(r => r.method === "remote" && r.params.generation === "two" && (r.params.request as DesktopRequest)?.method === "bootstrap"));
+			await page.evaluate(state => window.fixture.emit({ type: "remote-frame", target: state.target, generation: state.generation, frame: { type: "fatal", error: "stale generation" } }), state);
+			await page.waitForFunction(() => document.querySelector(".sidebar-location-host") && !document.querySelector(".remote-stale-banner"));
+			const requests = await page.evaluate(() => window.fixture.requests());
+			const first = requests.findIndex(r => r.method === "remote" && r.params.generation === "one");
+			expect(first).toBeGreaterThanOrEqual(0);
+			expect(requests.slice(first).filter(r => r.method === "bootstrap")).toEqual([]);
+			expect(await page.evaluate(() => document.body.innerText)).not.toContain("stale generation");
+		} finally {
+			await closeFixture(context, page);
+		}
+	}, 20000);
+});
 
 suite("mounted session status HUD", () => {
 	test("idle status polls automatically, coalesces slow reads and stops after closing", async () => {

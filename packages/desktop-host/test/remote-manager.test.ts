@@ -171,6 +171,48 @@ test("a lost session.create acknowledgement settles unknown and stays visible un
 	expect(after.unknown).toEqual([]);
 });
 
+test("replacing an SSH attempt waiting for hello never returns the stale connecting state", async () => {
+	const remotes: FakeRemote[] = [];
+	const { manager, frames } = createManager(await tempDirectory(), remotes, (link, attempt) => {
+		if (attempt === 1) link.send(helloFrame());
+	});
+	const first = connectRemote(manager, frames);
+	await waitFor(() => remotes.length === 1);
+	const next = connectRemote(manager, frames);
+	expect((await first).ok).toBe(false);
+	expect(resultStatus(await next).status).toBe("connected");
+	expect(remotes[0]?.destroyed).toBe(true);
+});
+
+test("overlapping connections to the same target start just the latest SSH link", async () => {
+	const remotes: FakeRemote[] = [];
+	const { manager, frames } = createManager(await tempDirectory(), remotes);
+	const [first, second] = await Promise.all([connectRemote(manager, frames), connectRemote(manager, frames)]);
+	expect(first.ok).toBe(false);
+	expect(resultStatus(second).status).toBe("connected");
+	expect(remotes).toHaveLength(1);
+});
+
+test("disconnect before the journal flush refuses rather than sending or exposing an uncertain write", async () => {
+	const remotes: FakeRemote[] = [];
+	const { manager, frames } = createManager(await tempDirectory(), remotes);
+	const { generation } = resultStatus(await connectRemote(manager, frames));
+	const [write, state, disconnected] = await Promise.all([
+		call(manager, frames, {
+			action: "request",
+			target,
+			generation,
+			request: { id: "prepared", method: "session.create", params: { projectId: "project" } },
+		}),
+		call(manager, frames, { action: "status" }),
+		call(manager, frames, { action: "disconnect" }),
+	]);
+	expect(resultStatus(state).unknown).toEqual([]);
+	expect(resultStatus(disconnected).unknown).toEqual([]);
+	expect(write).toMatchObject({ ok: true, result: { ok: false, id: "prepared", deliveryDisposition: "refused" } });
+	expect(remotes[0]?.received).toEqual([]);
+});
+
 test("restart does not resend an unconfirmed session.create or accept its id again", async () => {
 	const directory = await tempDirectory();
 	const firstRemotes: FakeRemote[] = [];

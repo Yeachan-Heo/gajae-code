@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { safeRm } from "../../../scripts/safe-cleanup";
 import {
 	buildRemoteConnectCommand,
 	buildRemoteEnsureCommand,
@@ -25,7 +26,7 @@ async function withTempHome(run: (home: string) => Promise<void>): Promise<void>
 	} finally {
 		if (previousHome === undefined) delete process.env.HOME;
 		else process.env.HOME = previousHome;
-		await fs.rm(home, { recursive: true, force: true });
+		await safeRm(home, { recursive: true, force: true });
 	}
 }
 

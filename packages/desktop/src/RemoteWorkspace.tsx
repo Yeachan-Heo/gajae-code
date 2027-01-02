@@ -28,8 +28,6 @@ export interface WorkspaceRuntime extends WorkspaceBridge {
 	stale: boolean;
 	openConnections?: (browse?: boolean) => void;
 	switchLocal?: () => void;
-	pendingOpenProject?: string | null;
-	onPendingOpenProjectHandled?: (path: string) => void;
 }
 
 type ActiveWorkspace = { kind: "local" } | { kind: "remote"; target: string; generation: string };
@@ -96,9 +94,13 @@ function isRemoteStatus(value: unknown): value is RemoteStatus {
 export function RemoteWorkspace({ children }: { children: ReactNode }) {
 	const [status, setStatus] = useState<RemoteStatus | null>(null);
 	const [active, setActive] = useState<ActiveWorkspace>({ kind: "local" });
-	const [connectionsOpen, setConnectionsOpen] = useState(false);
+	const dialogToken = useRef(0);
+	const [connectionsOpen, setConnectionsOpen] = useState<number | null>(null);
+	const closeConnections = useCallback(() => {
+		dialogToken.current++;
+		setConnectionsOpen(null);
+	}, []);
 	const [connectionsBrowse, setConnectionsBrowse] = useState(false);
-	const [pendingOpenProject, setPendingOpenProject] = useState<string | null>(null);
 
 	const statusRef = useRef<RemoteStatus | null>(status);
 	const activeRef = useRef<ActiveWorkspace>(active);
@@ -179,28 +181,32 @@ export function RemoteWorkspace({ children }: { children: ReactNode }) {
 
 	const openConnections = useCallback((browse = false) => {
 		setConnectionsBrowse(browse);
-		setConnectionsOpen(true);
+		dialogToken.current++;
+		setConnectionsOpen(dialogToken.current);
 	}, []);
 
 	const switchLocal = useCallback(() => {
 		setActive({ kind: "local" });
-		setPendingOpenProject(null);
-		setConnectionsOpen(false);
-	}, []);
 
-	const switchWorkspace = useCallback((target: string) => {
-		if (!target) {
-			setActive({ kind: "local" });
-			setPendingOpenProject(null);
-			setConnectionsOpen(false);
-			return;
-		}
-		const current = statusRef.current;
-		if (!current || current.target !== target || current.status !== "connected") return;
-		setActive({ kind: "remote", target, generation: current.generation });
-		setPendingOpenProject(null);
-		setConnectionsOpen(false);
-	}, []);
+		closeConnections();
+	}, [closeConnections]);
+
+	const switchWorkspace = useCallback(
+		(target: string) => {
+			if (!target) {
+				setActive({ kind: "local" });
+
+				closeConnections();
+				return;
+			}
+			const current = statusRef.current;
+			if (!current || current.target !== target || current.status !== "connected") return;
+			setActive({ kind: "remote", target, generation: current.generation });
+
+			closeConnections();
+		},
+		[closeConnections],
+	);
 
 	const handleAction = useCallback(async (action: string, params?: Record<string, unknown>) => {
 		const origin = statusRef.current;
@@ -221,23 +227,22 @@ export function RemoteWorkspace({ children }: { children: ReactNode }) {
 		return value;
 	}, []);
 
-	const handleOpen = useCallback(async (path: string) => {
-		const current = statusRef.current;
-		if (current?.status !== "connected") throw new Error("Remote host is not connected.");
-		const now = activeRef.current;
-		if (now.kind === "remote" && now.target === current.target && now.generation === current.generation) {
-			await remoteClient(current.target, current.generation).request("project.open", { path });
-			setConnectionsOpen(false);
-			return;
-		}
-		setActive({ kind: "remote", target: current.target, generation: current.generation });
-		setPendingOpenProject(path);
-		setConnectionsOpen(false);
-	}, []);
-
-	const markPendingOpenProjectHandled = useCallback((path: string) => {
-		setPendingOpenProject(current => (current === path ? null : current));
-	}, []);
+	const handleOpen = useCallback(
+		async (path: string) => {
+			const current = () =>
+				connectionsOpen === dialogToken.current &&
+				status?.status === "connected" &&
+				statusRef.current?.status === "connected" &&
+				statusRef.current.target === status.target &&
+				statusRef.current.generation === status.generation;
+			if (!status || !current()) throw new Error("Remote workspace changed");
+			await remoteClient(status.target, status.generation).request("project.open", { path });
+			if (!current()) throw new Error("Remote workspace changed");
+			setActive({ kind: "remote", target: status.target, generation: status.generation });
+			closeConnections();
+		},
+		[status, connectionsOpen, closeConnections],
+	);
 
 	const activeStatus = active.kind === "remote" && status && status.target === active.target ? status : null;
 	const linked =
@@ -261,8 +266,6 @@ export function RemoteWorkspace({ children }: { children: ReactNode }) {
 					stale: !linked,
 					openConnections,
 					switchLocal,
-					pendingOpenProject,
-					onPendingOpenProjectHandled: markPendingOpenProjectHandled,
 				};
 	const workspaceKey = activeKind === "local" ? "local" : `remote:${activeTarget}:${activeGeneration}`;
 	const dialogStatus = status ?? emptyRemoteStatus;
@@ -274,9 +277,10 @@ export function RemoteWorkspace({ children }: { children: ReactNode }) {
 			</WorkspaceContext.Provider>
 			{connectionsOpen && (
 				<Connections
+					key={JSON.stringify([dialogStatus.target, dialogStatus.generation])}
 					state={dialogStatus}
 					browse={connectionsBrowse}
-					onClose={() => setConnectionsOpen(false)}
+					onClose={closeConnections}
 					onAction={handleAction}
 					onSwitch={switchWorkspace}
 					onOpen={handleOpen}

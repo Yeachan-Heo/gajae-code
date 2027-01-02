@@ -433,6 +433,7 @@ export class RemoteServer {
 			id,
 			ok: false,
 			error: "Host request failed",
+			deliveryDisposition: "unknown",
 		});
 		this.#touchActivity();
 		this.#scheduleIdle();

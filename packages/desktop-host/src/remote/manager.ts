@@ -68,6 +68,8 @@ export class RemoteManager {
 	#pending = new Map<string, (reply: Reply) => void>();
 	#stream?: Duplex;
 	#attempt?: AbortController;
+	#intent = 0;
+	#preparing = new Set<Preferences["uncertain"][number]>();
 	#retry?: Timer;
 	#failures = 0;
 	#init?: Promise<void>;
@@ -87,7 +89,7 @@ export class RemoteManager {
 			target,
 			autoReconnect,
 			unknown: uncertain
-				.filter(item => item.target === target && !this.#pending.has(item.id))
+				.filter(item => item.target === target && !this.#preparing.has(item) && !this.#pending.has(item.id))
 				.map(({ id, method }) => ({ id, method })),
 		};
 		this.emit({ type: "remote-status", state: this.#state });
@@ -246,9 +248,24 @@ export class RemoteManager {
 		const writing = !queries.has(method);
 		if (writing) {
 			if (this.#prefs.uncertain.length >= 512) throw new Error("Resolve unconfirmed remote requests first");
+			this.#preparing.add(receipt);
 			this.#prefs.uncertain.push(receipt);
-			await this.#save();
-			if (stream !== this.#stream) throw new Error(offline);
+			try {
+				await this.#save();
+				if (stream !== this.#stream || stream.destroyed) throw new Error(offline);
+			} catch {
+				this.#prefs.uncertain = this.#prefs.uncertain.filter(item => item !== receipt);
+				await this.#save().catch(() => this.#storageWarning());
+				return {
+					type: "response",
+					id,
+					ok: false,
+					error: "Remote request was not sent",
+					deliveryDisposition: "refused",
+				};
+			} finally {
+				this.#preparing.delete(receipt);
+			}
 		}
 		const result = Promise.withResolvers<Reply>();
 		this.#pending.set(id, result.resolve);
@@ -257,13 +274,19 @@ export class RemoteManager {
 			const reply = await result.promise;
 			if (writing && (reply.ok || reply.deliveryDisposition !== "unknown")) {
 				this.#prefs.uncertain = this.#prefs.uncertain.filter(item => item !== receipt);
-				await this.#save();
+				// Housekeeping failure cannot turn an acknowledged write into a failed execution.
+				await this.#save().catch(() => this.#storageWarning());
 			}
 			return reply;
 		} finally {
 			if (this.#pending.get(id) === result.resolve) this.#pending.delete(id);
 			if (writing && this.#prefs.uncertain.includes(receipt)) this.#publish();
 		}
+	}
+
+	#storageWarning(): void {
+		this.#state = { ...this.#state, error: "Could not update delivery records. Recheck remote state after restart." };
+		this.#publish();
 	}
 
 	async #action(params: Record<string, unknown>): Promise<unknown> {
@@ -276,14 +299,26 @@ export class RemoteManager {
 			case "connect": {
 				if (typeof params.target !== "string") throw new Error("Invalid SSH target");
 				const target = validateTarget(params.target);
+				const intent = ++this.#intent;
 				this.#detach();
 				this.#prefs = { ...this.#prefs, target, autoReconnect: params.autoReconnect === true, resume: true };
-				this.#state = { ...this.#state, status: "offline" };
+				this.#state = {
+					...this.#state,
+					target,
+					generation: "",
+					home: undefined,
+					version: undefined,
+					status: "offline",
+				};
+				this.#publish();
 				await this.#save();
-				if (this.#closed || !this.#prefs.resume || this.#prefs.target !== target) throw new Error(offline);
-				return this.#connect();
+				if (this.#closed || this.#intent !== intent) throw new Error(offline);
+				const state = await this.#connect();
+				if (this.#closed || this.#intent !== intent) throw new Error(offline);
+				return state;
 			}
 			case "disconnect": {
+				this.#intent++;
 				this.#detach();
 				this.#prefs.resume = false;
 				this.#state = { ...this.#state, status: "offline", error: undefined };
@@ -295,7 +330,7 @@ export class RemoteManager {
 					throw new Error(offline);
 				if (!this.#pending.has(String(params.id)))
 					this.#prefs.uncertain = this.#prefs.uncertain.filter(
-						item => item.target !== this.#prefs.target || item.id !== params.id,
+						item => this.#preparing.has(item) || item.target !== params.target || item.id !== params.id,
 					);
 				await this.#save();
 				return this.#publish();
