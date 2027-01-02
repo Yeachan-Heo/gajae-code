@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { createHash } from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
@@ -115,6 +116,25 @@ async function openRoot(inertCount: number): Promise<{
 
 async function consumeStream(stream: ReadableStream<Uint8Array>): Promise<string> {
 	return await new Response(stream).text();
+}
+
+function writeMalformedPendingReceipt(root: string, dir: string, name: string): void {
+	// Warm stores reconcile root receipts through pending-work markers; unmarked external files wait for a cold open.
+	fsSync.writeFileSync(path.join(dir, name), "garbage", { flag: "wx", mode: 0o600 });
+	const components = path
+		.relative(root, dir)
+		.split(path.sep)
+		.filter(component => component.length > 0);
+	const key = createHash("sha256")
+		.update(`pending-work-v1\0${JSON.stringify(components)}`)
+		.digest("hex");
+	const keyDir = path.join(root, ".gjc-pending-work", key);
+	fsSync.mkdirSync(keyDir, { recursive: true, mode: 0o700 });
+	fsSync.writeFileSync(
+		path.join(keyDir, ".marker-1-1.json"),
+		JSON.stringify({ version: 1, parentComponents: components, pendingName: name }),
+		{ flag: "wx", mode: 0o600 },
+	);
 }
 
 function mutateNextAsyncListing(
@@ -1804,15 +1824,12 @@ describe("named-claim artifact lookup", () => {
 			const previous = ManagedSessionStorageTestHooks.forcePathBacked;
 			ManagedSessionStorageTestHooks.forcePathBacked = true;
 			try {
-				const { store, dir } = await openRoot(0);
+				const { root, store, dir } = await openRoot(0);
 				const manager = new ArtifactManager(store);
 				await manager.save("one", "read");
 				const claimPath = path.join(dir, ".artifact-id-0");
 				expect(await fsp.readFile(claimPath, "utf8")).toBe("0.read.log");
-				fsSync.writeFileSync(path.join(dir, ".gjc-replace-receipt-pending-1"), "garbage", {
-					flag: "wx",
-					mode: 0o600,
-				});
+				writeMalformedPendingReceipt(root, dir, ".gjc-replace-receipt-pending-bad.json");
 				await expect(manager.replaceNamed("0.other.log", "two")).rejects.toThrow(
 					"managed_replace_cleanup_receipt_invalid",
 				);
@@ -1831,10 +1848,9 @@ describe("named-claim artifact lookup", () => {
 			const previous = ManagedSessionStorageTestHooks.forcePathBacked;
 			ManagedSessionStorageTestHooks.forcePathBacked = true;
 			try {
-				const { store, dir } = await openRoot(0);
+				const { root, store, dir } = await openRoot(0);
 				const manager = new ArtifactManager(store);
 				await manager.save("warm", "task");
-				const receiptPath = path.join(dir, ".gjc-replace-receipt-pending-1");
 				let claimName: string | undefined;
 				let claimContent: string | undefined;
 				const realPublish = store.publishNoReplace.bind(store);
@@ -1845,7 +1861,7 @@ describe("named-claim artifact lookup", () => {
 						if (!relativePath.startsWith(".artifact-id-")) return;
 						claimName = relativePath;
 						claimContent = await fsp.readFile(path.join(dir, relativePath), "utf8");
-						await fsp.writeFile(receiptPath, "garbage", { mode: 0o600 });
+						writeMalformedPendingReceipt(root, dir, ".gjc-replace-receipt-pending-bad.json");
 					});
 				let outcome: ArtifactPublishOutcome;
 				try {
@@ -1863,10 +1879,7 @@ describe("named-claim artifact lookup", () => {
 				const syncManager = new ArtifactManager(syncRoot.store);
 				const { id } = await syncManager.allocatePath("read");
 				expect(await fsp.readFile(path.join(syncRoot.dir, ".artifact-id-0"), "utf8")).toBe("0.read.log");
-				fsSync.writeFileSync(path.join(syncRoot.dir, ".gjc-replace-receipt-pending-1"), "garbage", {
-					flag: "wx",
-					mode: 0o600,
-				});
+				writeMalformedPendingReceipt(syncRoot.root, syncRoot.dir, ".gjc-replace-receipt-pending-bad.json");
 				expect(() => syncManager.publishAllocatedSync(id, "other", Buffer.from("two"))).toThrow(
 					"managed_replace_cleanup_receipt_invalid",
 				);
