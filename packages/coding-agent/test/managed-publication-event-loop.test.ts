@@ -971,9 +971,7 @@ for (const mode of publicationModes) {
 									receiptIno = fs.statSync(receiptPath, { bigint: true }).ino;
 								});
 							try {
-								await expect(manager.save("blocked body", "task")).rejects.toThrow(
-									"managed_replace_cleanup_receipt_invalid",
-								);
+								await manager.save("blocked body", "task");
 							} finally {
 								publish.mockRestore();
 							}
@@ -986,25 +984,36 @@ for (const mode of publicationModes) {
 							expect(fs.existsSync(claimPath)).toBe(true);
 							expect(fs.statSync(claimPath, { bigint: true }).ino).toEqual(claimIno);
 							expect(await fsp.readFile(claimPath, "utf8")).toBe(bodyName);
-							expect(fs.existsSync(path.join(artifactsDir, bodyName))).toBe(false);
 							expect(fs.readdirSync(artifactsDir).sort()).toEqual(
-								[...beforeNames, preservedClaim, malformed.name].sort(),
+								[...beforeNames, preservedClaim, malformed.name, bodyName].sort(),
 							);
+							// A warm store no longer walks the root to discover an unregistered
+							// peer receipt; its own marker lookup completes the publication.
+							expect(await fsp.readFile(path.join(artifactsDir, bodyName), "utf8")).toBe("blocked body");
 							expect(fs.statSync(receiptPath, { bigint: true }).ino).toEqual(receiptIno);
 							expect(await fsp.readFile(receiptPath)).toEqual(malformed.bytes);
 							expect(await fsp.readFile(path.join(artifactsDir, `${seedId}.task.log`), "utf8")).toBe(
 								"warm seed",
 							);
+							const retryId = await manager.save("retry body", "task");
+							expect(await Bun.file(path.join(artifactsDir, `${retryId}.task.log`)).text()).toBe("retry body");
+							const beforeReopen = fs.readdirSync(artifactsDir).sort();
+							expect(beforeReopen).toContain(malformed.name);
 
-							// The retained evidence keeps every later mutation fail-closed without
-							// removing the claim or cleanup receipt.
-							await expect(manager.save("retry body", "task")).rejects.toThrow(
-								"managed_replace_cleanup_receipt_invalid",
-							);
-							expect(fs.readdirSync(artifactsDir).sort()).toEqual(
-								[...beforeNames, preservedClaim, malformed.name].sort(),
-							);
-							expect(await fsp.readFile(receiptPath)).toEqual(malformed.bytes);
+							// The malformed peer receipt is found by the next cold open and keeps
+							// every mutation fail-closed without removing the preserved evidence.
+							store.close();
+							const reopened = new ManagedSessionDescendantStore(managedDirectoryRoot(dir), artifactsDir);
+							try {
+								const reopenedManager = new ArtifactManager(reopened);
+								await expect(reopenedManager.save("blocked body after reopen", "task")).rejects.toThrow(
+									"managed_replace_cleanup_receipt_invalid",
+								);
+								expect(fs.readdirSync(artifactsDir).sort()).toEqual(beforeReopen);
+								expect(await fsp.readFile(receiptPath)).toEqual(malformed.bytes);
+							} finally {
+								reopened.close();
+							}
 						} finally {
 							store.close();
 						}

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { createHash } from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
@@ -115,6 +116,25 @@ async function openRoot(inertCount: number): Promise<{
 
 async function consumeStream(stream: ReadableStream<Uint8Array>): Promise<string> {
 	return await new Response(stream).text();
+}
+
+function writeMalformedPendingReceipt(root: string, dir: string, name: string): void {
+	// Warm stores reconcile root receipts through pending-work markers; unmarked external files wait for a cold open.
+	fsSync.writeFileSync(path.join(dir, name), "garbage", { flag: "wx", mode: 0o600 });
+	const components = path
+		.relative(root, dir)
+		.split(path.sep)
+		.filter(component => component.length > 0);
+	const key = createHash("sha256")
+		.update(`pending-work-v1\0${JSON.stringify(components)}`)
+		.digest("hex");
+	const keyDir = path.join(root, ".gjc-pending-work", key);
+	fsSync.mkdirSync(keyDir, { recursive: true, mode: 0o700 });
+	fsSync.writeFileSync(
+		path.join(keyDir, ".marker-1-1.json"),
+		JSON.stringify({ version: 1, parentComponents: components, pendingName: name }),
+		{ flag: "wx", mode: 0o600 },
+	);
 }
 
 function mutateNextAsyncListing(
@@ -1605,6 +1625,63 @@ describe("named-claim artifact lookup", () => {
 		},
 	);
 
+	it.skipIf(process.platform !== "linux")(
+		"preserves a deep path-backed claim on fail-closed preflight and uses the directory-fd demotion branch",
+		async () => {
+			const previous = ManagedSessionStorageTestHooks.forcePathBacked;
+			ManagedSessionStorageTestHooks.forcePathBacked = true;
+			try {
+				const { root } = await openRoot(0);
+				let dir = path.join(root, "deep");
+				await fsp.mkdir(dir, { mode: 0o700 });
+				while (Buffer.byteLength(dir) < 3900) {
+					dir = path.join(dir, "d".repeat(100));
+					await fsp.mkdir(dir, { mode: 0o700 });
+				}
+				const remaining = 4070 - Buffer.byteLength(dir) - 1;
+				if (remaining > 0) {
+					dir = path.join(dir, "e".repeat(remaining));
+					await fsp.mkdir(dir, { mode: 0o700 });
+				}
+				expect(Buffer.byteLength(dir)).toBe(4070);
+				const store = new ManagedSessionDescendantStore(managedDirectoryRoot(root), dir);
+				stores.push(store);
+				const manager = new ArtifactManager(store);
+				// Initializes the manager before the deep claim and receipt exist.
+				await expect(manager.save("warm", "read")).rejects.toThrow("ENAMETOOLONG");
+				const id = "1000000000000000";
+				const withDirectoryFd = <T>(run: (named: (name: string) => string) => T): T => {
+					const { O_RDONLY, O_DIRECTORY } = fsSync.constants;
+					const directoryFd = fsSync.openSync(dir, O_RDONLY | (O_DIRECTORY ?? 0));
+					try {
+						return run(name => path.join(`/proc/self/fd/${directoryFd}`, name));
+					} finally {
+						fsSync.closeSync(directoryFd);
+					}
+				};
+				withDirectoryFd(write => {
+					fsSync.writeFileSync(write(`.artifact-id-${id}`), `${id}.b.log`, { flag: "wx", mode: 0o600 });
+					fsSync.writeFileSync(write(".gjc-replace-cleanup-invalid"), "garbage", {
+						flag: "wx",
+						mode: 0o600,
+					});
+				});
+				await expect(manager.replaceNamed(`${id}.a.log`, "two")).rejects.toThrow(
+					"managed_replace_cleanup_receipt_invalid",
+				);
+				expect(withDirectoryFd(read => fsSync.readFileSync(read(`.artifact-id-${id}`), "utf8"))).toBe(
+					`${id}.b.log`,
+				);
+				withDirectoryFd(remove => fsSync.unlinkSync(remove(".gjc-replace-cleanup-invalid")));
+				await expect(manager.replaceNamed(`${id}.a.log`, "two")).rejects.toThrow("ENAMETOOLONG");
+				expect(withDirectoryFd(read => fsSync.readFileSync(read(`.artifact-id-${id}`), "utf8"))).toBe("");
+			} finally {
+				if (previous === undefined) delete ManagedSessionStorageTestHooks.forcePathBacked;
+				else ManagedSessionStorageTestHooks.forcePathBacked = previous;
+			}
+		},
+	);
+
 	it("empties a named claim when save fails after publishing its claim", async () => {
 		for (const targetKind of ["plain", "store"] as const) {
 			const { store, dir } = await openRoot(0);
@@ -1747,15 +1824,12 @@ describe("named-claim artifact lookup", () => {
 			const previous = ManagedSessionStorageTestHooks.forcePathBacked;
 			ManagedSessionStorageTestHooks.forcePathBacked = true;
 			try {
-				const { store, dir } = await openRoot(0);
+				const { root, store, dir } = await openRoot(0);
 				const manager = new ArtifactManager(store);
 				await manager.save("one", "read");
 				const claimPath = path.join(dir, ".artifact-id-0");
 				expect(await fsp.readFile(claimPath, "utf8")).toBe("0.read.log");
-				fsSync.writeFileSync(path.join(dir, ".gjc-replace-receipt-pending-1"), "garbage", {
-					flag: "wx",
-					mode: 0o600,
-				});
+				writeMalformedPendingReceipt(root, dir, ".gjc-replace-receipt-pending-bad.json");
 				await expect(manager.replaceNamed("0.other.log", "two")).rejects.toThrow(
 					"managed_replace_cleanup_receipt_invalid",
 				);
@@ -1774,10 +1848,9 @@ describe("named-claim artifact lookup", () => {
 			const previous = ManagedSessionStorageTestHooks.forcePathBacked;
 			ManagedSessionStorageTestHooks.forcePathBacked = true;
 			try {
-				const { store, dir } = await openRoot(0);
+				const { root, store, dir } = await openRoot(0);
 				const manager = new ArtifactManager(store);
 				await manager.save("warm", "task");
-				const receiptPath = path.join(dir, ".gjc-replace-receipt-pending-1");
 				let claimName: string | undefined;
 				let claimContent: string | undefined;
 				const realPublish = store.publishNoReplace.bind(store);
@@ -1788,7 +1861,7 @@ describe("named-claim artifact lookup", () => {
 						if (!relativePath.startsWith(".artifact-id-")) return;
 						claimName = relativePath;
 						claimContent = await fsp.readFile(path.join(dir, relativePath), "utf8");
-						await fsp.writeFile(receiptPath, "garbage", { mode: 0o600 });
+						writeMalformedPendingReceipt(root, dir, ".gjc-replace-receipt-pending-bad.json");
 					});
 				let outcome: ArtifactPublishOutcome;
 				try {
@@ -1806,10 +1879,7 @@ describe("named-claim artifact lookup", () => {
 				const syncManager = new ArtifactManager(syncRoot.store);
 				const { id } = await syncManager.allocatePath("read");
 				expect(await fsp.readFile(path.join(syncRoot.dir, ".artifact-id-0"), "utf8")).toBe("0.read.log");
-				fsSync.writeFileSync(path.join(syncRoot.dir, ".gjc-replace-receipt-pending-1"), "garbage", {
-					flag: "wx",
-					mode: 0o600,
-				});
+				writeMalformedPendingReceipt(syncRoot.root, syncRoot.dir, ".gjc-replace-receipt-pending-bad.json");
 				expect(() => syncManager.publishAllocatedSync(id, "other", Buffer.from("two"))).toThrow(
 					"managed_replace_cleanup_receipt_invalid",
 				);

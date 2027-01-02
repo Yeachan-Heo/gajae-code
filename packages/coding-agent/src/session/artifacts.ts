@@ -548,6 +548,7 @@ export class ArtifactManager {
 					current = this.#store.readExpectedBounded(claimName, MAX_ARTIFACT_CLAIM_BYTES);
 				} catch (error) {
 					if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENAMETOOLONG") return;
+					this.#store.assertMutationPreflight();
 				}
 				if (current !== undefined) {
 					if (!current || current.bytes.byteLength === 0) return;

@@ -305,7 +305,7 @@ describe.skipIf(process.platform !== "linux")("retained artifact namespace", () 
 			"managed_replace_cleanup_receipt_invalid",
 		);
 		expect(open).toHaveBeenCalledWith(control);
-		expect(reap).toHaveBeenCalledWith(control);
+		expect(reap).not.toHaveBeenCalledWith(control);
 		expect(await Bun.file(path.join(control, "probe")).exists()).toBe(false);
 		const current = retained.readExpectedBounded("next-id", 128);
 		if (!current) throw new Error("Missing reserved counter");

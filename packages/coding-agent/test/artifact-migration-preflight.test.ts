@@ -72,6 +72,7 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
 				{ kind: "leaf", name: ".gjc-replace-cleanup-1-2.json" },
 				{ kind: "leaf", name: ".gjc-replace-cleanup-1-2-receipt-3-4.json" },
 				{ kind: "leaf", name: ".gjc-replace-receipt-pending-1-2-receipt-3-4.json" },
+				{ kind: "leaf", name: ".gjc-replace-receipt-prepared-00000000-0000-4000-8000-000000000000.json" },
 				{ kind: "link", name: ".gjc-replace-cleanup-malformed" },
 				{ kind: "link", name: ".gjc-replace-receipt-pending-malformed" },
 				{ kind: "leaf", name: "..gjc-replace-cleanup-1-2.json.interrupted.staging" },
