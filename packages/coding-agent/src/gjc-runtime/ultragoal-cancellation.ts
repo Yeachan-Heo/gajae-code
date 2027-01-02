@@ -367,12 +367,38 @@ async function readStopRecoveryIndex(
 	return text === undefined ? undefined : parseStopRecoveryIndex(text);
 }
 
+async function hasValidPayloadBearingReceipt(directory: string, domain: string, digest: string): Promise<boolean> {
+	const raw = await readRegularUtf8File(path.join(directory, `${digest}.json`));
+	const parsed = raw === undefined ? undefined : parseJsonSafe(raw);
+	if (
+		!isRecord(parsed) ||
+		parsed.version !== 1 ||
+		parsed.digest !== digest ||
+		parsed.domain !== domain ||
+		typeof parsed.payload !== "string" ||
+		parsed.payload.length === 0 ||
+		typeof parsed.hostAuth !== "string" ||
+		!HOST_AUTH_PATTERN.test(parsed.hostAuth) ||
+		typeof parsed.hostAuthKeyId !== "string" ||
+		!HOST_AUTH_KEY_ID_PATTERN.test(parsed.hostAuthKeyId)
+	) {
+		return false;
+	}
+	if (stopRecoveryDigest(domain, parsed.payload, parsed.hostAuth, parsed.hostAuthKeyId) !== digest) {
+		return false;
+	}
+	const keyText = await readUsableStopRecoveryKey(directory);
+	if (!keyText) return true;
+	if (typeof parsed.hmac !== "string" || !HOST_AUTH_PATTERN.test(parsed.hmac)) return false;
+	const expected = stopRecoveryHmac(keyText, domain, parsed.payload, parsed.hostAuth, parsed.hostAuthKeyId);
+	return crypto.timingSafeEqual(Buffer.from(parsed.hmac, "hex"), Buffer.from(expected, "hex"));
+}
+
 async function isDigestIndexed(domain: string, cwd: string, sessionId: string, digest: string): Promise<boolean> {
 	for (const directory of stopRecoveryDirectories()) {
 		if (!(await ensureStopRecoveryDirectory(directory, false))) continue;
 		if (!(await readStopRecoveryIndex(directory, domain, cwd, sessionId))?.has(digest)) continue;
-		const receiptStat = await fs.lstat(path.join(directory, `${digest}.json`)).catch(() => undefined);
-		if (isCurrentUserOwnedRegularFile(receiptStat)) return true;
+		if (await hasValidPayloadBearingReceipt(directory, domain, digest)) return true;
 	}
 	return false;
 }
@@ -389,8 +415,7 @@ async function markStopRecoveryReceiptPublished(
 	let marked = false;
 	for (const directory of stopRecoveryDirectories()) {
 		if (!(await ensureStopRecoveryDirectory(directory))) continue;
-		const receiptStat = await fs.lstat(path.join(directory, `${digest}.json`)).catch(() => undefined);
-		if (!isCurrentUserOwnedRegularFile(receiptStat)) continue;
+		if (!(await hasValidPayloadBearingReceipt(directory, domain, digest))) continue;
 		const indexPath = stopRecoveryIndexPath(directory, domain, cwd, sessionId);
 		try {
 			const existing = await fs.lstat(indexPath).catch(() => undefined);
@@ -685,6 +710,7 @@ interface HostRecoveredReceiptPayload {
 	mtimeMs: number;
 	directory: string;
 	order: number;
+	verified: boolean;
 }
 
 /** Whether `a` was published after `b`. Ties or cross-directory comparisons fail closed toward `a`. */
@@ -743,7 +769,14 @@ async function readIndexedHostRecoveredReceiptPayloads(
 			}
 			const parts = parseJsonSafe(payload);
 			if (!Array.isArray(parts) || parts.length < 3 || parts[1] !== identity || parts[2] !== sessionId) continue;
-			results.push({ digest, parts, mtimeMs: fileMeta.mtimeMs, directory, order });
+			results.push({
+				digest,
+				parts,
+				mtimeMs: fileMeta.mtimeMs,
+				directory,
+				order,
+				verified: usableKey !== undefined,
+			});
 		}
 	}
 	return results;
@@ -937,25 +970,42 @@ async function readReconciledHumanMarker(
 	const latestHost = latestByPublishedOrder(hostReceipts);
 	if (workspace.state === "absent") {
 		return {
-			verification: latestHost ? { state: "unverifiable", marker: latestHost.marker } : { state: "absent" },
+			verification: latestHost
+				? { state: latestHost.verified ? "trusted" : "unverifiable", marker: latestHost.marker }
+				: { state: "absent" },
 			hostReceipts,
 		};
 	}
+	const workspaceDigest = stopRecoveryDigest(
+		HUMAN_CANCELLATION_DOMAIN,
+		humanMarkerPayload(cwd, sessionId, workspace.marker),
+		workspace.hostAuth,
+		workspace.hostAuthKeyId,
+	);
+	const indexedWorkspace = latestByPublishedOrder(hostReceipts.filter(entry => entry.digest === workspaceDigest));
 	if (latestHost) {
-		const workspaceDigest = stopRecoveryDigest(
-			HUMAN_CANCELLATION_DOMAIN,
-			humanMarkerPayload(cwd, sessionId, workspace.marker),
-			workspace.hostAuth,
-			workspace.hostAuthKeyId,
-		);
-		const indexedWorkspace = latestByPublishedOrder(hostReceipts.filter(entry => entry.digest === workspaceDigest));
 		if (
 			indexedWorkspace &&
 			latestHost.digest !== indexedWorkspace.digest &&
 			publishedAfter(latestHost, indexedWorkspace)
 		) {
-			return { verification: { state: "unverifiable", marker: latestHost.marker }, hostReceipts };
+			return {
+				verification: { state: latestHost.verified ? "trusted" : "unverifiable", marker: latestHost.marker },
+				hostReceipts,
+			};
 		}
+	}
+	// Cold-start reconciliation: if a committed workspace stop was interrupted before
+	// host-index publication (no host index entry for this trusted marker yet), repair
+	// the index before a later workspace deletion can erase the stop.
+	if (workspace.state === "trusted" && !indexedWorkspace && !latestHost) {
+		await completeStopRecoveryIndex(
+			HUMAN_CANCELLATION_DOMAIN,
+			cwd,
+			sessionId,
+			humanMarkerPayload(cwd, sessionId, workspace.marker),
+			workspace,
+		).catch(() => false);
 	}
 	return { verification: workspace, hostReceipts };
 }
@@ -1196,7 +1246,29 @@ async function readAuthenticatedStoppedHistoryFence(
 	sessionId: string,
 ): Promise<MarkerVerification<StoppedHistoryMarker>> {
 	const workspace = await readWorkspaceStoppedHistoryFence(cwd, sessionId);
-	if (workspace.state !== "absent") return workspace;
+	if (workspace.state !== "absent") {
+		if (workspace.state === "trusted" && workspace.marker.state === "stopped") {
+			const digest = stopRecoveryDigest(
+				STOPPED_HISTORY_DOMAIN,
+				stoppedHistoryMarkerPayload(cwd, sessionId, workspace.marker),
+				workspace.hostAuth,
+				workspace.hostAuthKeyId,
+			);
+			if (!(await isDigestIndexed(STOPPED_HISTORY_DOMAIN, cwd, sessionId, digest))) {
+				const hostMarkers = await readHostRecoveredStoppedHistoryMarkers(cwd, sessionId);
+				if (hostMarkers.length === 0) {
+					await completeStopRecoveryIndex(
+						STOPPED_HISTORY_DOMAIN,
+						cwd,
+						sessionId,
+						stoppedHistoryMarkerPayload(cwd, sessionId, workspace.marker),
+						workspace,
+					).catch(() => false);
+				}
+			}
+		}
+		return workspace;
+	}
 	// With the workspace marker missing, reconcile every published host receipt by
 	// stop-generation coverage and publication order.
 	const hostMarkers = await readHostRecoveredStoppedHistoryMarkers(cwd, sessionId);

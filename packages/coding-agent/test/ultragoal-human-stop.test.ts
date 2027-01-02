@@ -6331,4 +6331,59 @@ describe("human-authoritative Ultragoal stop", () => {
 			cwd.removeSync();
 		}
 	});
+
+	test("cold-start read repairs an interrupted stop index before later deletion and rewrites legacy payload-less receipts", async () => {
+		const previousConfigDir = process.env.GJC_CONFIG_DIR;
+		const previousAgentDir = process.env.GJC_CODING_AGENT_DIR;
+		const previousPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const agentDir = TempDir.createSync("@gjc-cold-start-repair-agent-");
+		const cwd = TempDir.createSync("@gjc-cold-start-repair-cwd-");
+		try {
+			await withTempHome(async () => {
+				delete process.env.GJC_CONFIG_DIR;
+				delete process.env.PI_CODING_AGENT_DIR;
+				process.env.GJC_CODING_AGENT_DIR = agentDir.path();
+				resetAgentDirFromEnvironment();
+				const root = cwd.path();
+
+				// 1. Crash between workspace marker write and host index append: cold-start read heals the index.
+				const crashSession = "crash-before-index-session";
+				const crashMarker = await createHumanCancellationMarker(root, crashSession, "goal-crash", "G-crash");
+				await Bun.write(humanCancellationPath(root, crashSession), JSON.stringify(crashMarker));
+				// Skip markHumanCancellationMarkerPublished; simulate restart read before later workspace deletion.
+				expect(await isUltragoalRunHeld(root, crashSession)).toBe(true);
+				await fs.rm(humanCancellationPath(root, crashSession), { force: true });
+				expect(await isUltragoalRunHeld(root, crashSession)).toBe(true);
+
+				// 2. Downgraded payload-less base-format receipt on disk is rewritten with payload before indexing.
+				const legacySession = "legacy-receipt-session";
+				const legacyMarker = await createHumanCancellationMarker(root, legacySession, "goal-legacy", "G-legacy");
+				await Bun.write(humanCancellationPath(root, legacySession), JSON.stringify(legacyMarker));
+				const recoveryDir = path.join(getAgentDir(), "ultragoal-stop-recovery");
+				const receiptFiles = (await fs.readdir(recoveryDir)).filter(name => name.endsWith(".json"));
+				for (const name of receiptFiles) {
+					const fullPath = path.join(recoveryDir, name);
+					const parsed = JSON.parse(await Bun.file(fullPath).text()) as Record<string, unknown>;
+					delete parsed.payload;
+					delete parsed.hostAuth;
+					delete parsed.hostAuthKeyId;
+					await Bun.write(fullPath, JSON.stringify(parsed));
+				}
+				expect(await completeHumanStopRecoveryIndex(root, legacySession)).toBe(true);
+				expect(await completeHumanStopRecoveryIndex(root, legacySession)).toBe(true);
+				await fs.rm(humanCancellationPath(root, legacySession), { force: true });
+				expect(await isUltragoalRunHeld(root, legacySession)).toBe(true);
+			});
+		} finally {
+			if (previousConfigDir === undefined) delete process.env.GJC_CONFIG_DIR;
+			else process.env.GJC_CONFIG_DIR = previousConfigDir;
+			if (previousAgentDir === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+			else process.env.GJC_CODING_AGENT_DIR = previousAgentDir;
+			if (previousPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previousPiAgentDir;
+			resetAgentDirFromEnvironment();
+			agentDir.removeSync();
+			cwd.removeSync();
+		}
+	});
 });
