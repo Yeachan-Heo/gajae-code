@@ -375,6 +375,35 @@ function selectReceiptWindow(
 		return { picked, bytes, truncatedBy };
 	};
 	const taken = direction === "head" ? take(0, 1) : take(allLines.length - 1, -1);
+	if (direction === "tail" && taken.picked.length === 0 && allLines.length > 0 && budgetLines > 0 && budgetBytes > 0) {
+		const lastLine = allLines[allLines.length - 1] ?? "";
+		const sourceLineBytes = Buffer.byteLength(lastLine, "utf-8");
+		if (sourceLineBytes > budgetBytes) {
+			const tail = truncateTailBytes(lastLine, budgetBytes);
+			if (tail.bytes > 0) {
+				const window: ReadWindow = {
+					kind: "tail-only",
+					tail: {
+						kind: "partial-line",
+						content: tail.text,
+						lines: 1,
+						bytes: tail.bytes,
+						origin: { startLine: totalLines, endLine: totalLines },
+						sourceLineBytes,
+						lastLinePartial: true,
+					},
+					overlap: "disjoint",
+					elidedLines: Math.max(0, totalLines - 1),
+					elidedBytes: Math.max(0, totalBytes - tail.bytes),
+					totalLines,
+					totalBytes,
+				};
+				Object.defineProperty(window, "truncatedBy", { value: "bytes", enumerable: false });
+				markTailPartialOutputBytes(window);
+				return window;
+			}
+		}
+	}
 	if (direction === "tail") taken.picked.reverse();
 	const startLine = direction === "head" ? 1 : totalLines - taken.picked.length + 1;
 	const selected = taken.picked.join("\n");
@@ -403,6 +432,19 @@ function selectReceiptWindow(
 	return window;
 }
 
+function markTailPartialOutputBytes(window: ReadWindow): ReadWindow {
+	if (window.kind === "tail-only" && window.tail?.kind === "partial-line") {
+		// A tail-only partial window renders only the partial suffix; it does not
+		// draw a middle elision marker, so its reported outputBytes is the suffix
+		// itself even when earlier source lines were omitted.
+		Object.defineProperty(window, "outputBytesOverride", {
+			value: window.tail.bytes,
+			enumerable: false,
+		});
+	}
+	return window;
+}
+
 function selectReadWindow(
 	text: string,
 	allLines: readonly string[],
@@ -411,9 +453,74 @@ function selectReadWindow(
 	budgetBytes: number,
 ): ReadWindow {
 	if (direction === "both") {
-		return truncateMiddleWindows(text, { maxLines: budgetLines, maxBytes: budgetBytes });
+		return markTailPartialOutputBytes(truncateMiddleWindows(text, { maxLines: budgetLines, maxBytes: budgetBytes }));
 	}
-	return selectReceiptWindow(allLines, direction === "head" ? "head" : "tail", budgetLines, budgetBytes);
+	return markTailPartialOutputBytes(
+		selectReceiptWindow(allLines, direction === "head" ? "head" : "tail", budgetLines, budgetBytes),
+	);
+}
+
+function makePartialHeadWindow(
+	content: string,
+	bytes: number,
+	sourceLineBytes: number,
+	totalLines: number,
+	totalBytes: number,
+): ReadWindow {
+	const window: ReadWindow = {
+		kind: "head-only",
+		head: {
+			kind: "partial-line",
+			content,
+			lines: 1,
+			bytes,
+			origin: { startLine: 1, endLine: 1 },
+			sourceLineBytes,
+			lastLinePartial: true,
+		},
+		overlap: "disjoint",
+		elidedLines: Math.max(0, totalLines - 1),
+		elidedBytes: Math.max(0, totalBytes - bytes),
+		totalLines,
+		totalBytes,
+	};
+	Object.defineProperty(window, "truncatedBy", { value: "bytes", enumerable: false });
+	return window;
+}
+
+function selectMultiRangeBlockWindow(
+	text: string,
+	allLines: readonly string[],
+	direction: TruncationDirection,
+	budgetLines: number,
+	budgetBytes: number,
+): ReadWindow {
+	// `both` needs separate head and tail slices even for a one-line range so an
+	// oversized single line keeps the same half-budget tail preview as a
+	// single-range `both` read instead of collapsing to an empty head window.
+	const window = selectReadWindow(
+		text,
+		allLines,
+		direction,
+		direction === "both" ? Math.max(2, budgetLines) : budgetLines,
+		budgetBytes,
+	);
+	if (window.kind === "full" || windowSegments(window).length > 0) return window;
+	if (direction === "head" && allLines.length > 0) {
+		const firstLine = allLines[0] ?? "";
+		const sourceLineBytes = Buffer.byteLength(firstLine, "utf-8");
+		const preview = truncateHeadBytes(firstLine, budgetBytes);
+		if (preview.bytes > 0) {
+			return makePartialHeadWindow(
+				preview.text,
+				preview.bytes,
+				sourceLineBytes,
+				allLines.length,
+				Buffer.byteLength(text, "utf-8"),
+			);
+		}
+	}
+	return window;
 }
 
 function formatDirectionalFooter(readPath: string, window: ReadWindow): string {
@@ -453,6 +560,7 @@ interface CappedMultiRangeBlock {
 	tailStart?: number;
 	tailEnd?: number;
 	partialLine?: { line: number; bytes: number; sourceBytes: number };
+	partialRetained?: "first" | "last";
 	omittedStart?: number;
 	omittedEnd?: number;
 	elidedLines: number;
@@ -471,7 +579,9 @@ function describeCappedMultiRangeWindow(
 	maxBytes: number,
 ): CappedMultiRangeBlock | undefined {
 	if (window.kind === "full") return undefined;
-	const partial = partialTailOf(window);
+	const partialTail = partialTailOf(window);
+	const partialHead = window.head?.kind === "partial-line" ? window.head : undefined;
+	const partial = partialTail ?? partialHead;
 	const head = window.head;
 	const tail = window.tail;
 	const reportedReason = windowTruncatedBy(window);
@@ -484,6 +594,7 @@ function describeCappedMultiRangeWindow(
 	let omittedStart: number | undefined;
 	let omittedEnd: number | undefined;
 	let partialLine: CappedMultiRangeBlock["partialLine"];
+	let partialRetained: CappedMultiRangeBlock["partialRetained"];
 
 	if (partial) {
 		partialLine = {
@@ -491,12 +602,18 @@ function describeCappedMultiRangeWindow(
 			bytes: partial.bytes,
 			sourceBytes: partial.sourceLineBytes,
 		};
-		if (head) {
-			shownStart = head.origin.startLine;
-			shownEnd = head.origin.endLine;
+		partialRetained = partialHead ? "first" : "last";
+		if (partialHead) {
+			omittedStart = partial.origin.startLine + 1;
+			omittedEnd = blockEnd;
+		} else {
+			if (head) {
+				shownStart = head.origin.startLine;
+				shownEnd = head.origin.endLine;
+			}
+			omittedStart = head ? head.origin.endLine + 1 : blockStart;
+			omittedEnd = partial.origin.startLine - 1;
 		}
-		omittedStart = head ? head.origin.endLine + 1 : blockStart;
-		omittedEnd = partial.origin.startLine - 1;
 	} else if (window.kind === "head-only") {
 		if (head) {
 			shownStart = head.origin.startLine;
@@ -536,6 +653,7 @@ function describeCappedMultiRangeWindow(
 		tailStart,
 		tailEnd,
 		partialLine,
+		partialRetained,
 		omittedStart,
 		omittedEnd,
 		elidedLines: window.elidedLines,
@@ -557,7 +675,8 @@ function formatMultiRangeBlockDisclosure(
 
 	if (block.partialLine) {
 		const partial = block.partialLine;
-		let notice = `[Showing last ${formatBytes(partial.bytes)} of line ${partial.line}`;
+		const retained = block.partialRetained === "first" ? "first" : "last";
+		let notice = `[Showing ${retained} ${formatBytes(partial.bytes)} of line ${partial.line}`;
 		if (partial.sourceBytes > partial.bytes) {
 			notice += ` (line is ${formatBytes(partial.sourceBytes)})`;
 		}
@@ -643,7 +762,7 @@ function buildMultiRangeTruncationMeta(
 		meta.elidedLines = cappedBlocks.reduce((sum, block) => sum + block.elidedLines, 0);
 		meta.elidedBytes = cappedBlocks.reduce((sum, block) => sum + block.elidedBytes, 0);
 	}
-	if (direction === "head") {
+	if (direction === "head" && !first.partialLine) {
 		meta.nextOffset = first.omittedStart ?? first.blockStart;
 	}
 	return meta;
@@ -853,8 +972,11 @@ export async function streamLinesFromFile(
 
 	const maybeCapturePreview = (segment: Uint8Array) => {
 		if (doneCollecting || lineIndex < startLine || collectedLines.length !== 0) return;
-		if (firstLinePreviewBytes >= maxBytes || segment.length === 0) return;
-		const remaining = maxBytes - firstLinePreviewBytes;
+		// Keep a few extra bytes past the cap so UTF-8 boundary trimming can see
+		// whether the cut landed inside a multi-byte code point before decoding.
+		const previewCaptureLimit = maxBytes + 4;
+		if (firstLinePreviewBytes >= previewCaptureLimit || segment.length === 0) return;
+		const remaining = previewCaptureLimit - firstLinePreviewBytes;
 		const slice = segment.length > remaining ? segment.subarray(0, remaining) : segment;
 		if (slice.length === 0) return;
 		firstLinePreviewChunks.push(Buffer.from(slice));
@@ -1220,19 +1342,21 @@ export function streamResultWindow(
 				totalBytes,
 			};
 		}
-		return attachReason(
-			{
-				kind: "tail-only",
-				...(tail ? { tail } : {}),
-				overlap: "disjoint",
-				elidedLines: Math.max(0, totalLines - tailCount),
-				elidedBytes: partial
-					? Math.max(0, totalBytes - partial.bytes)
-					: Math.max(0, totalBytes - result.collectedBytes),
-				totalLines,
-				totalBytes,
-			},
-			tailReason,
+		return markTailPartialOutputBytes(
+			attachReason(
+				{
+					kind: "tail-only",
+					...(tail ? { tail } : {}),
+					overlap: "disjoint",
+					elidedLines: Math.max(0, totalLines - tailCount),
+					elidedBytes: partial
+						? Math.max(0, totalBytes - partial.bytes)
+						: Math.max(0, totalBytes - result.collectedBytes),
+					totalLines,
+					totalBytes,
+				},
+				tailReason,
+			),
 		);
 	}
 
@@ -1267,19 +1391,21 @@ export function streamResultWindow(
 			headReason,
 		);
 	const makeTailOnly = (): ReadWindow =>
-		attachReason(
-			{
-				kind: "tail-only",
-				...(tail ? { tail } : {}),
-				overlap: "disjoint",
-				elidedLines: Math.max(0, windowLineCount - tailCount),
-				elidedBytes: partial
-					? Math.max(0, totalBytes - partial.bytes)
-					: Math.max(0, totalBytes - result.collectedBytes),
-				totalLines: windowLineCount,
-				totalBytes,
-			},
-			tailReason,
+		markTailPartialOutputBytes(
+			attachReason(
+				{
+					kind: "tail-only",
+					...(tail ? { tail } : {}),
+					overlap: "disjoint",
+					elidedLines: Math.max(0, windowLineCount - tailCount),
+					elidedBytes: partial
+						? Math.max(0, totalBytes - partial.bytes)
+						: Math.max(0, totalBytes - result.collectedBytes),
+					totalLines: windowLineCount,
+					totalBytes,
+				},
+				tailReason,
+			),
 		);
 	if (
 		collect === "both" &&
@@ -2316,7 +2442,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			const requestedLength = range.endLine !== undefined ? range.endLine - range.startLine + 1 : this.#defaultLimit;
 			const blockMaxLines = Math.min(requestedLength, DEFAULT_MAX_LINES);
 			const blockMaxBytes = Math.max(DEFAULT_MAX_BYTES, blockMaxLines * 512);
-			const relative = selectReadWindow(blockText, blockLines, direction, blockMaxLines, blockMaxBytes);
+			const relative = selectMultiRangeBlockWindow(blockText, blockLines, direction, blockMaxLines, blockMaxBytes);
 			const window = rebaseWindow(relative, range.startLine - 1);
 			outputLines += windowOutputLines(window);
 			outputBytes += windowOutputBytes(window);
@@ -2482,7 +2608,38 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 			const blockText = collectedLines.join("\n");
 			let blockOutput = formatTextWithMode(blockText, range.startLine, shouldAddLineNumbers);
-			if (capped) {
+			const firstLinePreview = streamResult.firstLinePreview;
+			const usePartialHead =
+				capped && collectedLines.length === 0 && firstLinePreview !== undefined && firstLinePreview.bytes > 0;
+			if (usePartialHead) {
+				let previewText = firstLinePreview.text;
+				if (!rawSelector && maxColumns > 0) {
+					const clipped = truncateTextWithSecretAwareness(previewText, maxColumns);
+					if (clipped.wasTruncated) {
+						previewText = clipped.text;
+						columnTruncated = maxColumns;
+					}
+				}
+				const sourceLineBytes = streamResult.firstLineByteLength ?? firstLinePreview.bytes;
+				const relativeWindow = makePartialHeadWindow(
+					previewText,
+					firstLinePreview.bytes,
+					sourceLineBytes,
+					blockTotalLines,
+					streamResult.selectedBytesTotal,
+				);
+				const window = rebaseWindow(relativeWindow, range.startLine - 1);
+				contentLineCount += windowOutputLines(window);
+				outputLines += windowOutputLines(window);
+				outputBytes += windowOutputBytes(window);
+				blockOutput = previewText ? formatTextWithMode(previewText, range.startLine, false) : "";
+				const cappedBlock = describeCappedMultiRangeWindow(window, range.startLine, blockEnd, maxBytesForRead);
+				if (cappedBlock) {
+					cappedBlocks.push(cappedBlock);
+					const disclosure = formatMultiRangeBlockDisclosure(absolutePath, cappedBlock, true);
+					blockOutput = blockOutput ? `${blockOutput}\n\n${disclosure}` : disclosure;
+				}
+			} else if (capped) {
 				const relativeWindow: ReadWindow = {
 					kind: "head-only",
 					...(collectedLines.length > 0

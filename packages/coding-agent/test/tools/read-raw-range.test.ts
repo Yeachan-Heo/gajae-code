@@ -13,6 +13,7 @@ import type { ReadToolDetails } from "@gajae-code/coding-agent/tools/read";
 import { ReadTool } from "@gajae-code/coding-agent/tools/read";
 import * as markit from "@gajae-code/coding-agent/utils/markit";
 import * as scrapers from "@gajae-code/coding-agent/web/scrapers/types";
+import { truncateHeadBytes, truncateTailBytes } from "../../src/session/streaming-output";
 
 function textOf(result: AgentToolResult<ReadToolDetails>): string {
 	return result.content
@@ -49,6 +50,33 @@ function createContext(settings: Settings, cwd: string): AgentToolContext {
 
 function numbered(count: number): string[] {
 	return Array.from({ length: count }, (_, index) => `line ${index + 1}`);
+}
+
+function notebookText(lines: readonly string[]): string {
+	const sourceLines = lines
+		.map(
+			(line, index) =>
+				`        ${JSON.stringify(index < lines.length - 1 ? `${line}\n` : line)}${index < lines.length - 1 ? "," : ""}`,
+		)
+		.join("\n");
+	return `{
+  "cells": [
+    {
+      "cell_type": "code",
+      "source": [
+${sourceLines}
+      ]
+    }
+  ],
+  "metadata": {},
+  "nbformat": 4,
+  "nbformat_minor": 5
+}`;
+}
+
+function assertValidUtf8(text: string): void {
+	expect(Buffer.from(text, "utf8").toString("utf8")).toBe(text);
+	expect(text).not.toContain("\uFFFD");
 }
 
 describe("read raw line ranges", () => {
@@ -1002,6 +1030,171 @@ describe("read raw line ranges", () => {
 		const text = textOf(result);
 		expect(text).toContain("G");
 		expect(result.details?.displayContent?.text ?? "").toContain("G");
+	});
+
+	it("keeps UTF-8-safe partial previews for oversized lines across routes and truncation directions", async () => {
+		const settings = Settings.isolated({
+			"read.summarize.enabled": false,
+			"tools.outputMaxColumns": 1_000_000,
+		});
+		const lightLines = ["header", `ab${"😀".repeat(16_000)}cd`, "after", "x", "y", "z"];
+		const heavyLines = ["header", `ab${"😀".repeat(550_000)}cd`, "after", "x", "y", "z"];
+		const lightContent = lightLines.join("\n");
+		const heavyContent = heavyLines.join("\n");
+		const localFile = path.join(tmpDir, "matrix-heavy.txt");
+		const archive = path.join(tmpDir, "matrix-light.tar.gz");
+		const pdf = path.join(tmpDir, "matrix-heavy.pdf");
+		const notebook = path.join(tmpDir, "matrix-heavy.ipynb");
+		const acpDisk = path.join(tmpDir, "matrix-acp.txt");
+		await fsp.writeFile(localFile, heavyContent);
+		await fsp.writeFile(pdf, "placeholder");
+		await fsp.writeFile(notebook, notebookText(heavyLines));
+		await fsp.writeFile(acpDisk, "disk placeholder");
+		await Bun.write(archive, await new Bun.Archive({ "docs/light.txt": lightContent }, { compress: "gzip" }).bytes());
+
+		type Route = "local" | "acp" | "archive" | "converted" | "notebook" | "internal" | "web";
+		type Selection = "single" | "small-then-oversized" | "multi-range";
+		type Direction = "head" | "last" | "both";
+		type MatrixCase = { route: Route; raw: boolean; selection: Selection; direction: Direction };
+		const routes: Route[] = ["local", "acp", "archive", "converted", "notebook", "internal", "web"];
+		const cases: MatrixCase[] = [];
+		for (const route of routes) {
+			cases.push({ route, raw: true, selection: "single", direction: "last" });
+			cases.push({ route, raw: true, selection: "small-then-oversized", direction: "last" });
+			for (const direction of ["head", "last", "both"] as const) {
+				cases.push({ route, raw: true, selection: "multi-range", direction });
+			}
+		}
+		for (const route of ["local", "archive", "notebook", "web"] as const) {
+			for (const direction of ["head", "last", "both"] as const) {
+				cases.push({ route, raw: false, selection: "multi-range", direction });
+			}
+		}
+
+		const router = InternalUrlRouter.instance();
+		let internalContent = "";
+		const resolveSpy = vi.spyOn(router, "resolve").mockImplementation(async () => ({
+			url: "artifact://matrix",
+			sourcePath: path.join(tmpDir, "artifacts", "matrix.log"),
+			content: internalContent,
+			contentType: "text/plain",
+		}));
+		const markitSpy = vi
+			.spyOn(markit, "convertFileWithMarkit")
+			.mockResolvedValue({ ok: true, content: heavyContent });
+		const pages = new Map<string, string>();
+		const pageSpy = vi.spyOn(scrapers, "loadPage").mockImplementation(async (requestedUrl: string) => {
+			const base = requestedUrl.replace(/:\d+(?:-\d+)?(?::raw)?$/, "");
+			const content = pages.get(base);
+			if (content === undefined) {
+				return { ok: false, status: 404, contentType: "text/plain", finalUrl: requestedUrl, content: "" };
+			}
+			return { ok: true, status: 200, contentType: "text/plain", finalUrl: requestedUrl, content };
+		});
+		try {
+			for (let caseIndex = 0; caseIndex < cases.length; caseIndex++) {
+				const testCase = cases[caseIndex]!;
+				const heavy = testCase.route === "local" || testCase.route === "converted" || testCase.route === "notebook";
+				const logicalLines = heavy ? heavyLines : lightLines;
+				const rawView = testCase.route === "notebook" && testCase.raw;
+				const notebookPhysicalLines = rawView ? notebookText(heavyLines).split("\n") : logicalLines;
+				const target = testCase.route === "web" ? 8 : testCase.route === "notebook" ? (rawView ? 7 : 3) : 2;
+				const selectorNumbers =
+					testCase.selection === "single"
+						? `${target}-${target}`
+						: testCase.selection === "small-then-oversized"
+							? `${target - 1}-${target}`
+							: `${target}-${target},${target + 3}-${target + 4}`;
+				const selector = testCase.raw ? `${selectorNumbers}:raw` : selectorNumbers;
+				const sourceLine = rawView ? notebookPhysicalLines[target - 1]! : logicalLines[1]!;
+				const secondBlockText = rawView
+					? `${notebookPhysicalLines[target + 2]}\n${notebookPhysicalLines[target + 3]}`
+					: "y\nz";
+				const singleBudget = heavy ? 2 * 1024 * 1024 : 51_200;
+				const expectedPreview =
+					testCase.selection === "multi-range"
+						? testCase.direction === "head"
+							? truncateHeadBytes(sourceLine, 51_200)
+							: truncateTailBytes(sourceLine, testCase.direction === "both" ? 25_600 : 51_200)
+						: truncateTailBytes(sourceLine, singleBudget);
+				const expectedMultiBytes = expectedPreview.bytes + Buffer.byteLength(secondBlockText);
+
+				let pathValue: string;
+				let session = createSession(tmpDir, settings);
+				if (testCase.route === "local") {
+					pathValue = `${localFile}:${selector}`;
+				} else if (testCase.route === "acp") {
+					pathValue = `${acpDisk}:${selector}`;
+					session = createSession(tmpDir, settings);
+					session.getClientBridge = () => ({
+						capabilities: { readTextFile: true },
+						readTextFile: async () => lightContent,
+					});
+				} else if (testCase.route === "archive") {
+					pathValue = `${archive}:docs/light.txt:${selector}`;
+				} else if (testCase.route === "converted") {
+					pathValue = `${pdf}:${selector}`;
+				} else if (testCase.route === "notebook") {
+					pathValue = `${notebook}:${selector}`;
+				} else if (testCase.route === "internal") {
+					internalContent = lightContent;
+					pathValue = `artifact://matrix-${caseIndex}:${selector}`;
+				} else {
+					const url = `https://8.8.8.8/read-raw-matrix-${caseIndex}`;
+					pages.set(url, lightContent);
+					pathValue = `${url}:${selector}`;
+				}
+
+				const result = await new ReadTool(session).execute("raw-matrix", {
+					path: pathValue,
+					truncation: testCase.direction,
+				});
+				const text = textOf(result);
+				const meta = result.details?.meta?.truncation;
+				assertValidUtf8(text);
+				if (result.details?.displayContent?.text !== undefined) {
+					assertValidUtf8(result.details.displayContent.text);
+				}
+				if (testCase.selection === "multi-range") {
+					expect(meta).toMatchObject({
+						direction: testCase.direction === "head" ? "head" : "tail",
+						truncatedBy: "bytes",
+						noticeOwner: "body",
+						outputLines: 3,
+						outputBytes: expectedMultiBytes,
+						partialLine: {
+							line: target,
+							bytes: expectedPreview.bytes,
+							sourceBytes: Buffer.byteLength(sourceLine),
+						},
+					});
+					expect(text).toContain(expectedPreview.text);
+					expect(text).toContain(testCase.direction === "head" ? "[Showing first " : "[Showing last ");
+					expect(text).toContain(`of line ${target}`);
+					expect(text).toContain(secondBlockText);
+				} else {
+					const relativeLine = testCase.selection === "small-then-oversized" ? 2 : 1;
+					expect(meta).toMatchObject({
+						direction: "tail",
+						truncatedBy: "bytes",
+						outputLines: 1,
+						outputBytes: expectedPreview.bytes,
+						partialLine: {
+							line: relativeLine,
+							bytes: expectedPreview.bytes,
+							sourceBytes: Buffer.byteLength(sourceLine),
+						},
+					});
+					expect(text).toContain(expectedPreview.text);
+					expect(formatTruncationMetaNotice(meta!)).toContain("Showing last ");
+				}
+			}
+		} finally {
+			pageSpy.mockRestore();
+			markitSpy.mockRestore();
+			resolveSpy.mockRestore();
+			await settings.close();
+		}
 	});
 
 	it("redacts secrets before excerpting bounded raw output", async () => {
