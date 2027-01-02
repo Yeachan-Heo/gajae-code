@@ -81,36 +81,47 @@ export function multilineSecretFragments(contents: readonly string[]): string[] 
 
 const REDACTED_MARKER = "[REDACTED]";
 
+const REDACTION_MARKER_CANDIDATES = [
+	REDACTED_MARKER,
+	"[MASKED]",
+	"[HIDDEN]",
+	"[SECRET]",
+	"[WITHHELD]",
+	"[REDACTED-1]",
+	"[REDACTED-2]",
+];
+
 interface TextRange {
 	start: number;
 	end: number;
 }
 
-function findRedactedMarkerRanges(text: string): TextRange[] {
-	const ranges: TextRange[] = [];
-	let index = text.indexOf(REDACTED_MARKER);
-	while (index !== -1) {
-		ranges.push({ start: index, end: index + REDACTED_MARKER.length });
-		index = text.indexOf(REDACTED_MARKER, index + REDACTED_MARKER.length);
+/**
+ * Pick a replacement marker that contains none of the configured fragments.
+ * Reusing `[REDACTED]` when a fragment is contained in it would both expose
+ * that fragment and make repeated masking passes rewrite the marker itself.
+ */
+function selectRedactionMarker(fragments: readonly string[]): string {
+	for (const candidate of REDACTION_MARKER_CANDIDATES) {
+		if (!fragments.some(fragment => candidate.includes(fragment))) return candidate;
 	}
-	return ranges;
+	const used = new Set<string>();
+	for (const fragment of fragments) {
+		for (const char of fragment) used.add(char);
+	}
+	for (let codePoint = 0xe000; codePoint <= 0x10ffff; codePoint++) {
+		if (codePoint >= 0xd800 && codePoint <= 0xdfff) continue;
+		const char = String.fromCodePoint(codePoint);
+		if (used.has(char)) continue;
+		const marker = char.repeat(8);
+		if (!fragments.some(fragment => marker.includes(fragment))) return marker;
+	}
+	return REDACTED_MARKER;
 }
 
-function isWhollyContainedInProtectedRange(start: number, end: number, ranges: readonly TextRange[]): boolean {
-	if (ranges.length === 0) return false;
-	let low = 0;
-	let high = ranges.length;
-	while (low < high) {
-		const mid = (low + high) >>> 1;
-		if (ranges[mid]!.start <= start) low = mid + 1;
-		else high = mid;
-	}
-	const range = ranges[low - 1];
-	return range !== undefined && start >= range.start && end <= range.end;
-}
-
-/** Bound for incremental fragment-range merging; past this, fail closed. */
+/** Bound for fragment presence probes and incremental fragment-range merging; past this, fail closed. */
 const MAX_FRAGMENT_MATCH_WORK = 100_000;
+const FRAGMENT_PROBE_WORK_CHARS = 1024;
 
 function addMergedRange(ranges: TextRange[], start: number, end: number): void {
 	const last = ranges[ranges.length - 1];
@@ -150,30 +161,30 @@ function addMergedRange(ranges: TextRange[], start: number, end: number): void {
  * Mask line fragments of configured multi-line plain secrets that remain in
  * truncated output. Whole-value redaction cannot match a fragment whose other
  * lines were cut away, so mask those fragments fail-closed. Every occurrence
- * is located in the original text and overlapping ranges are merged so a
- * later-starting fragment cannot survive because an earlier match consumed
- * its start. Only matches wholly contained in an existing replacement marker
- * are exempt, so literal `[REDACTED]` source text cannot suppress masking of a
- * fragment that overlaps it while repeated masking passes stay idempotent.
+ * is located in the original text, including source text shaped like a
+ * redaction marker, and overlapping ranges are merged so a later-starting
+ * fragment cannot survive because an earlier match consumed its start. The
+ * replacement marker is chosen to contain no configured fragment, so literal
+ * marker-shaped source text cannot suppress masking and repeated passes stay
+ * idempotent without trusting source markers.
  */
 export function maskMultilineSecretFragments(text: string, contents: readonly string[]): string {
 	if (text.length === 0 || !contents.some(content => MULTILINE_BREAK_RE.test(content))) return text;
 	const fragments = multilineSecretFragments(contents);
 	if (fragments.length === 0) return text;
-	const present = fragments.filter(fragment => text.includes(fragment));
-	if (present.length === 0) return text;
-	const protectedRanges = text.includes(REDACTED_MARKER) ? findRedactedMarkerRanges(text) : [];
+	const marker = selectRedactionMarker(fragments);
 	const merged: TextRange[] = [];
+	const probeWork = Math.max(1, Math.ceil(text.length / FRAGMENT_PROBE_WORK_CHARS));
 	let work = 0;
-	for (const fragment of present) {
+	for (const fragment of fragments) {
+		work += probeWork;
+		if (work > MAX_FRAGMENT_MATCH_WORK) return REDACTED_MARKER;
 		let index = text.indexOf(fragment);
 		while (index !== -1) {
 			work++;
 			if (work > MAX_FRAGMENT_MATCH_WORK) return REDACTED_MARKER;
 			const end = index + fragment.length;
-			if (protectedRanges.length === 0 || !isWhollyContainedInProtectedRange(index, end, protectedRanges)) {
-				addMergedRange(merged, index, end);
-			}
+			addMergedRange(merged, index, end);
 			index = text.indexOf(fragment, index + 1);
 		}
 	}
@@ -181,7 +192,7 @@ export function maskMultilineSecretFragments(text: string, contents: readonly st
 	let output = "";
 	let cursor = 0;
 	for (const range of merged) {
-		output += text.slice(cursor, range.start) + REDACTED_MARKER;
+		output += text.slice(cursor, range.start) + marker;
 		cursor = range.end;
 	}
 	output += text.slice(cursor);

@@ -495,7 +495,7 @@ describe("read multiline secret cut fragments", () => {
 		expect(artifactText).toContain("[REDACTED]");
 
 		const once = maskMultilineSecretFragments("R".repeat(3), ["R\nbullet"]);
-		expect(once).toBe("[REDACTED][REDACTED][REDACTED]");
+		expect(once).toBe("[MASKED][MASKED][MASKED]");
 		expect(maskMultilineSecretFragments(once, ["R\nbullet"])).toBe(once);
 	});
 
@@ -531,6 +531,37 @@ describe("read multiline secret cut fragments", () => {
 		expect(masked).toBe("[REDACTED]");
 	});
 
+	it("masks exact-marker and contained fragments in non-raw reads", async () => {
+		for (const [name, secret, fragment] of [
+			["exact-marker", "[REDACTED]\nMLOTHERPART-9999", "[REDACTED]"],
+			["contained-fragment", "EDACTED\nMLOTHERPART-9999", "EDACTED"],
+		] as const) {
+			const subRoot = path.join(root, name);
+			const { cwd, settings } = await secretSettings(subRoot, { secret });
+			trackSettings(settings);
+			const file = path.join(cwd, `${name}.txt`);
+			await fsp.writeFile(file, "[REDACTED]\nkeeping-only-this-line\n");
+			const tool = wrapToolWithMetaNotice(new ReadTool(createSession(cwd, settings)));
+			const result = await tool.execute(
+				name,
+				{ path: `${file}:1-1` },
+				undefined,
+				undefined,
+				createContext(settings, cwd),
+			);
+			const text = textOf(result);
+			expect(text).not.toContain(fragment);
+			expect(text).not.toContain("[REDACTED]");
+			expect(text).toContain("[MASKED]");
+		}
+	});
+
+	it("fails closed when absent-fragment presence probes exceed the match work cap", () => {
+		const secrets = Array.from({ length: 1_200 }, (_, index) => `PROBE${index}-A\nPROBE${index}-B`);
+		const text = "Z".repeat(60_000);
+		expect(maskMultilineSecretFragments(text, secrets)).toBe("[REDACTED]");
+	});
+
 	it("keeps raw multi-range oversized-line previews verbatim", async () => {
 		const { cwd, settings } = await secretSettings(root);
 		trackSettings(settings);
@@ -549,6 +580,36 @@ describe("read multiline secret cut fragments", () => {
 		const text = textOf(result);
 		expect(text).toContain(SECOND_PART);
 		expect(text).toContain("f".repeat(1024));
+	});
+
+	it("masks tab-expanded multiline secret fragments in SQLite table cells", async () => {
+		const secret = "TABFIRST-7777\tTABLAST-7777\nTABOTHER-7777";
+		const { cwd, settings } = await secretSettings(root, { secret });
+		trackSettings(settings);
+		const dbPath = path.join(cwd, "tab-cells.sqlite");
+		const db = new Database(dbPath, { create: true, strict: true });
+		try {
+			db.run("CREATE TABLE items (id INTEGER PRIMARY KEY, value TEXT)");
+			const insert = db.prepare("INSERT INTO items (id, value) VALUES (?, ?)");
+			insert.run(1, secret);
+			insert.run(2, secret);
+		} finally {
+			db.close();
+		}
+		const tool = wrapToolWithMetaNotice(new ReadTool(createSession(cwd, settings)));
+		const result = await tool.execute(
+			"sqlite-tab-cell",
+			{ path: `${dbPath}:items?limit=10` },
+			undefined,
+			undefined,
+			createContext(settings, cwd),
+		);
+		const text = textOf(result);
+		expect(text).not.toContain("TABFIRST-7777");
+		expect(text).not.toContain("TABLAST-7777");
+		expect(text).not.toContain("TABOTHER-7777");
+		expect(text).not.toContain("TABFIRST-7777   TABLAST-7777");
+		expect(text).toContain("[REDACTED]");
 	});
 
 	it("masks long secret fragments clipped by SQLite multi-row cells", async () => {

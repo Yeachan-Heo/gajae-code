@@ -75,7 +75,7 @@ function quoteSqliteIdentifier(identifier: string): string {
 }
 
 function sanitizeCell(value: string): string {
-	return maskActiveMultilineSecretFragments(replaceTabs(value).replaceAll(/\r?\n/g, "\\n"));
+	return replaceTabs(maskActiveMultilineSecretFragments(value)).replaceAll(/\r?\n/g, "\\n");
 }
 
 function stringifySqliteValue(value: unknown): string {
