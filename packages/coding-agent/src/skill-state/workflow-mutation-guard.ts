@@ -9262,6 +9262,757 @@ async function resolveScriptLoadFiles(
 	return { files, unreadable };
 }
 
+type JsBuiltinModuleKind = "fs" | "fsPromises" | "child_process" | "bun" | "deno" | "process";
+type JsCallModuleKind = JsBuiltinModuleKind | "unknown" | "dynamic";
+
+interface JsMethodBinding {
+	module: JsCallModuleKind;
+	method: string;
+}
+
+interface JsAliasState {
+	namespaces: Map<string, JsBuiltinModuleKind>;
+	methods: Map<string, JsMethodBinding>;
+	assignments: SimpleInterpreterAssignmentResolver;
+}
+
+type JsExpressionValue =
+	| { kind: "namespace"; module: JsBuiltinModuleKind }
+	| { kind: "method"; module: JsCallModuleKind; method: string }
+	| { kind: "unresolved-member"; module: JsCallModuleKind }
+	| { kind: "dynamic-module" }
+	| { kind: "unknown" };
+
+interface JsParsedChain {
+	value: JsExpressionValue;
+	member: string | null;
+	memberUnresolved: boolean;
+	callParenAt: number | null;
+	end: number;
+	rootName: string;
+}
+
+function readJavaScriptIdentifierAt(
+	code: string,
+	index: number,
+	limit = code.length,
+): { name: string; end: number } | undefined {
+	const match = /^[A-Za-z_$][\w$]*/.exec(code.slice(index, limit));
+	if (!match) return undefined;
+	return { name: match[0], end: index + match[0].length };
+}
+
+function skipJavaScriptTriviaWithin(code: string, index: number, limit: number): number {
+	return Math.min(skipJavaScriptTrivia(code, index), limit);
+}
+
+function readJavaScriptCall(code: string, openParenAt: number, limit: number): { args: string[]; end: number } {
+	const args: string[] = [];
+	let cursor = skipJavaScriptTriviaWithin(code, openParenAt + 1, limit);
+	if (cursor < limit && code[cursor] === ")") return { args, end: cursor + 1 };
+	while (cursor < limit) {
+		const argument = readArg(code, cursor);
+		if (!argument || argument.end > limit) {
+			args.push(code.slice(cursor, limit).trim());
+			return { args, end: limit };
+		}
+		args.push(argument.raw);
+		cursor = skipJavaScriptTriviaWithin(code, argument.end, limit);
+		if (code[cursor] === ",") {
+			cursor = skipJavaScriptTriviaWithin(code, cursor + 1, limit);
+			continue;
+		}
+		if (code[cursor] === ")") return { args, end: cursor + 1 };
+		return { args, end: cursor };
+	}
+	return { args, end: cursor };
+}
+
+function readJavaScriptBracketMember(code: string, index: number, limit: number): { raw: string; end: number } | null {
+	if (code[index] !== "[") return null;
+	let cursor = index + 1;
+	let depth = 1;
+	while (cursor < limit) {
+		if (code[cursor] === "`") {
+			const template = readJavaScriptTemplate(code, cursor);
+			if (!template) return null;
+			cursor = Math.min(template.end, limit);
+			continue;
+		}
+		if (code[cursor] === "/") {
+			const regexEnd = skipJavaScriptRegex(code, cursor);
+			if (regexEnd !== undefined && regexEnd > cursor) {
+				if (regexEnd > limit) return null;
+				cursor = regexEnd;
+				continue;
+			}
+		}
+		const noise = skipNoise(code, cursor, "js");
+		if (noise !== cursor) {
+			cursor = Math.min(noise, limit);
+			continue;
+		}
+		const ch = code[cursor];
+		if (ch === "[") depth += 1;
+		else if (ch === "]") {
+			depth -= 1;
+			if (depth === 0) return { raw: code.slice(index + 1, cursor).trim(), end: cursor + 1 };
+		}
+		cursor += 1;
+	}
+	return null;
+}
+
+function stripJavaScriptTriviaEdges(raw: string): string {
+	let text = raw.trim();
+	const leading = skipJavaScriptTrivia(text, 0);
+	if (leading > 0) text = text.slice(leading).trim();
+	return text;
+}
+
+function isWrappedInJavaScriptParens(text: string): boolean {
+	if (!text.startsWith("(") || !text.endsWith(")")) return false;
+	let cursor = 0;
+	let depth = 0;
+	while (cursor < text.length) {
+		if (text[cursor] === "`") {
+			const template = readJavaScriptTemplate(text, cursor);
+			if (!template) return false;
+			cursor = template.end;
+			continue;
+		}
+		if (text[cursor] === "/") {
+			const regexEnd = skipJavaScriptRegex(text, cursor);
+			if (regexEnd !== undefined && regexEnd > cursor) {
+				cursor = regexEnd;
+				continue;
+			}
+		}
+		const noise = skipNoise(text, cursor, "js");
+		if (noise !== cursor) {
+			cursor = noise;
+			continue;
+		}
+		const ch = text[cursor];
+		if (ch === "(") depth += 1;
+		else if (ch === ")") {
+			depth -= 1;
+			if (depth === 0 && cursor < text.length - 1) return false;
+		}
+		cursor += 1;
+	}
+	return depth === 0;
+}
+
+function splitJavaScriptTopLevelPlus(text: string): string[] {
+	const parts: string[] = [];
+	let start = 0;
+	let cursor = 0;
+	let depth = 0;
+	while (cursor < text.length) {
+		if (text[cursor] === "`") {
+			const template = readJavaScriptTemplate(text, cursor);
+			if (template) {
+				cursor = template.end;
+				continue;
+			}
+		}
+		if (text[cursor] === "/") {
+			const regexEnd = skipJavaScriptRegex(text, cursor);
+			if (regexEnd !== undefined && regexEnd > cursor) {
+				cursor = regexEnd;
+				continue;
+			}
+		}
+		const noise = skipNoise(text, cursor, "js");
+		if (noise !== cursor) {
+			cursor = noise;
+			continue;
+		}
+		const ch = text[cursor];
+		if (ch === "(" || ch === "[" || ch === "{") depth += 1;
+		else if (ch === ")" || ch === "]" || ch === "}") depth = Math.max(0, depth - 1);
+		else if (depth === 0 && ch === "+" && text[cursor + 1] !== "+" && text[cursor - 1] !== "+") {
+			parts.push(text.slice(start, cursor));
+			start = cursor + 1;
+		}
+		cursor += 1;
+	}
+	parts.push(text.slice(start));
+	return parts;
+}
+
+function resolveJavaScriptConstantString(
+	raw: string,
+	position: number,
+	assignments: SimpleInterpreterAssignmentResolver,
+	resolving: Set<string> = new Set(),
+): string | null {
+	let text = stripJavaScriptTriviaEdges(raw);
+	while (isWrappedInJavaScriptParens(text)) text = stripJavaScriptTriviaEdges(text.slice(1, -1));
+	const literal = simpleLiteral(text);
+	if (literal !== null) return literal;
+	const parts = splitJavaScriptTopLevelPlus(text);
+	if (parts.length > 1) {
+		let result = "";
+		for (const part of parts) {
+			const value = resolveJavaScriptConstantString(part, position, assignments, resolving);
+			if (value === null) return null;
+			result += value;
+		}
+		return result;
+	}
+	if (/^[A-Za-z_$][\w$]*$/.test(text)) {
+		if (resolving.has(text)) return null;
+		const expression = assignments.resolveExpression(text, position);
+		if (!expression) return null;
+		resolving.add(text);
+		const value = resolveJavaScriptConstantString(expression.expression, expression.position, assignments, resolving);
+		resolving.delete(text);
+		return value;
+	}
+	return null;
+}
+
+function javascriptFsModuleKind(source: string): "fs" | "fsPromises" | "child_process" | null {
+	const normalized = source.startsWith("node:") ? source.slice(5) : source;
+	if (normalized === "fs/promises") return "fsPromises";
+	if (normalized === "fs" || normalized === "fs-extra" || normalized === "graceful-fs") return "fs";
+	if (normalized === "child_process") return "child_process";
+	return null;
+}
+
+function applyJavaScriptMember(
+	value: JsExpressionValue,
+	member: string | null,
+	unresolved: boolean,
+): JsExpressionValue {
+	if (unresolved || member === null) {
+		if (value.kind === "namespace") {
+			if (
+				value.module === "fs" ||
+				value.module === "fsPromises" ||
+				value.module === "child_process" ||
+				value.module === "bun" ||
+				value.module === "deno"
+			)
+				return { kind: "unresolved-member", module: value.module };
+			return { kind: "unknown" };
+		}
+		if (value.kind === "dynamic-module") return { kind: "unresolved-member", module: "dynamic" };
+		if (value.kind === "unresolved-member") return value;
+		return { kind: "unknown" };
+	}
+	if (value.kind === "namespace") {
+		if ((value.module === "fs" || value.module === "fsPromises") && member === "promises") {
+			return { kind: "namespace", module: "fsPromises" };
+		}
+		return { kind: "method", module: value.module, method: member };
+	}
+	if (value.kind === "dynamic-module" || value.kind === "unknown") {
+		return { kind: "method", module: "unknown", method: member };
+	}
+	if (value.kind === "method") return { kind: "unknown" };
+	return value;
+}
+
+function parseJavaScriptExpressionValue(
+	code: string,
+	start: number,
+	limit: number,
+	state: JsAliasState,
+): JsParsedChain {
+	const root = readJavaScriptIdentifierAt(code, start, limit);
+	if (!root) {
+		return {
+			value: { kind: "unknown" },
+			member: null,
+			memberUnresolved: false,
+			callParenAt: null,
+			end: start,
+			rootName: "",
+		};
+	}
+	const rootName = root.name;
+	let cursor = root.end;
+	let value: JsExpressionValue;
+	let member: string | null = null;
+	let memberUnresolved = false;
+	let callParenAt: number | null = null;
+	let end = cursor;
+	if (rootName === "require") {
+		const probe = skipJavaScriptTriviaWithin(code, cursor, limit);
+		if (code[probe] === "(") {
+			const call = readJavaScriptCall(code, probe, limit);
+			const first = call.args[0];
+			const literal = first === undefined ? null : resolveJavaScriptConstantString(first, start, state.assignments);
+			const kind = literal === null ? null : javascriptFsModuleKind(literal);
+			value =
+				literal === null
+					? { kind: "dynamic-module" }
+					: kind
+						? { kind: "namespace", module: kind }
+						: { kind: "unknown" };
+			cursor = call.end;
+			end = cursor;
+		} else value = { kind: "unknown" };
+	} else {
+		const namespace = state.namespaces.get(rootName);
+		const method = state.methods.get(rootName);
+		if (namespace) value = { kind: "namespace", module: namespace };
+		else if (method) value = { kind: "method", module: method.module, method: method.method };
+		else if (rootName === "fs") value = { kind: "namespace", module: "fs" };
+		else if (rootName === "fsp" || rootName === "fsPromises") value = { kind: "namespace", module: "fsPromises" };
+		else if (rootName === "child_process") value = { kind: "namespace", module: "child_process" };
+		else if (rootName === "Bun") value = { kind: "namespace", module: "bun" };
+		else if (rootName === "Deno") value = { kind: "namespace", module: "deno" };
+		else if (rootName === "process") value = { kind: "namespace", module: "process" };
+		else value = { kind: "unknown" };
+	}
+	while (cursor < limit) {
+		let probe = skipJavaScriptTriviaWithin(code, cursor, limit);
+		if (probe >= limit) break;
+		let hasChainOp = false;
+		if (code.startsWith("?.", probe)) {
+			hasChainOp = true;
+			probe = skipJavaScriptTriviaWithin(code, probe + 2, limit);
+		} else if (code[probe] === ".") {
+			hasChainOp = true;
+			probe = skipJavaScriptTriviaWithin(code, probe + 1, limit);
+		}
+		if (hasChainOp && code[probe] === "(") {
+			callParenAt = probe;
+			end = probe;
+			break;
+		}
+		if (code[probe] === "[") {
+			const bracket = readJavaScriptBracketMember(code, probe, limit);
+			if (!bracket) break;
+			const key = resolveJavaScriptConstantString(bracket.raw, probe, state.assignments);
+			end = bracket.end;
+			if (key === null) {
+				member = null;
+				memberUnresolved = true;
+				value = applyJavaScriptMember(value, null, true);
+				cursor = bracket.end;
+				continue;
+			}
+			if (value.kind === "namespace" && value.module === "process" && key === "getBuiltinModule") {
+				const callProbe = skipJavaScriptTriviaWithin(code, bracket.end, limit);
+				if (code[callProbe] === "(") {
+					const call = readJavaScriptCall(code, callProbe, limit);
+					const first = call.args[0];
+					const literal =
+						first === undefined ? null : resolveJavaScriptConstantString(first, bracket.end, state.assignments);
+					const kind = literal === null ? null : javascriptFsModuleKind(literal);
+					value =
+						literal === null
+							? { kind: "dynamic-module" }
+							: kind
+								? { kind: "namespace", module: kind }
+								: { kind: "unknown" };
+					cursor = call.end;
+					end = cursor;
+					member = null;
+					continue;
+				}
+				value = { kind: "unknown" };
+				cursor = bracket.end;
+				continue;
+			}
+			member = key;
+			memberUnresolved = false;
+			value = applyJavaScriptMember(value, key, false);
+			cursor = bracket.end;
+			continue;
+		}
+		if (hasChainOp && /[A-Za-z_$]/.test(code[probe] ?? "")) {
+			const memberIdent = readJavaScriptIdentifierAt(code, probe, limit);
+			if (!memberIdent) break;
+			const key = memberIdent.name;
+			if (value.kind === "namespace" && value.module === "process" && key === "getBuiltinModule") {
+				const callProbe = skipJavaScriptTriviaWithin(code, memberIdent.end, limit);
+				if (code[callProbe] === "(") {
+					const call = readJavaScriptCall(code, callProbe, limit);
+					const first = call.args[0];
+					const literal =
+						first === undefined
+							? null
+							: resolveJavaScriptConstantString(first, memberIdent.end, state.assignments);
+					const kind = literal === null ? null : javascriptFsModuleKind(literal);
+					value =
+						literal === null
+							? { kind: "dynamic-module" }
+							: kind
+								? { kind: "namespace", module: kind }
+								: { kind: "unknown" };
+					cursor = call.end;
+					end = cursor;
+					member = null;
+					continue;
+				}
+				value = { kind: "unknown" };
+				cursor = memberIdent.end;
+				end = cursor;
+				continue;
+			}
+			member = key;
+			memberUnresolved = false;
+			value = applyJavaScriptMember(value, key, false);
+			cursor = memberIdent.end;
+			end = cursor;
+			continue;
+		}
+		if (code[probe] === "(") {
+			callParenAt = probe;
+			end = probe;
+			break;
+		}
+		break;
+	}
+	return { value, member, memberUnresolved, callParenAt, end, rootName };
+}
+
+function addJavaScriptDestructuredAliases(
+	patternText: string,
+	patternOffset: number,
+	module: JsBuiltinModuleKind,
+	state: JsAliasState,
+): void {
+	let cursor = 0;
+	while (cursor < patternText.length) {
+		cursor = skipJavaScriptTrivia(patternText, cursor);
+		if (cursor >= patternText.length) break;
+		if (patternText[cursor] === ",") {
+			cursor += 1;
+			continue;
+		}
+		const entry = readArg(patternText, cursor);
+		if (!entry) break;
+		cursor = entry.end;
+		if (patternText[cursor] === ",") cursor += 1;
+		const raw = entry.raw.trim();
+		if (!raw || raw.startsWith("...")) continue;
+		let key: string | null = null;
+		let local: string | null = null;
+		if (raw.startsWith("[")) {
+			const bracket = readJavaScriptBracketMember(raw, 0, raw.length);
+			if (!bracket) continue;
+			key = resolveJavaScriptConstantString(bracket.raw, patternOffset, state.assignments);
+			let rest = raw.slice(bracket.end).trim();
+			if (!rest.startsWith(":")) continue;
+			rest = rest.slice(1).trim();
+			local = readJavaScriptIdentifierAt(rest, 0, rest.length)?.name ?? null;
+		} else if (raw.startsWith('"') || raw.startsWith("'") || raw.startsWith("`")) {
+			if (raw.startsWith("`")) {
+				const template = readJavaScriptTemplate(raw, 0);
+				if (!template) continue;
+				key = simpleLiteral(raw.slice(0, template.end));
+				const rest = raw.slice(template.end).trim();
+				if (rest.startsWith(":"))
+					local = readJavaScriptIdentifierAt(rest.slice(1).trim(), 0, rest.length)?.name ?? null;
+			} else {
+				const token = readJavaScriptStringLiteralToken(raw, 0);
+				if (!token) continue;
+				key = token.value;
+				const rest = raw.slice(token.end).trim();
+				if (rest.startsWith(":"))
+					local = readJavaScriptIdentifierAt(rest.slice(1).trim(), 0, rest.length)?.name ?? null;
+			}
+		} else {
+			const ident = readJavaScriptIdentifierAt(raw, 0, raw.length);
+			if (!ident) continue;
+			key = ident.name;
+			const rest = raw.slice(ident.end).trim();
+			if (rest.startsWith(":")) {
+				const after = rest.slice(1).trim();
+				local = readJavaScriptIdentifierAt(after, 0, after.length)?.name ?? null;
+			} else if (rest === "" || rest.startsWith("=")) local = ident.name;
+		}
+		if (!key || !local) continue;
+		if ((module === "fs" || module === "fsPromises") && key === "promises") {
+			state.namespaces.set(local, "fsPromises");
+		} else if (module === "process" && key === "getBuiltinModule") {
+			// process.getBuiltinModule is resolved as a call expression, not a namespace method.
+		} else {
+			state.methods.set(local, { module, method: key });
+		}
+	}
+}
+
+function findJavaScriptStatementExpressionEnd(code: string, start: number): number {
+	let cursor = start;
+	let paren = 0;
+	let bracket = 0;
+	let brace = 0;
+	while (cursor < code.length) {
+		if (code[cursor] === "`") {
+			const template = readJavaScriptTemplate(code, cursor);
+			if (template) {
+				cursor = template.end;
+				continue;
+			}
+			return code.length;
+		}
+		if (code[cursor] === "/") {
+			const regexEnd = skipJavaScriptRegex(code, cursor);
+			if (regexEnd !== undefined && regexEnd > cursor) {
+				cursor = regexEnd;
+				continue;
+			}
+		}
+		const noise = skipNoise(code, cursor, "js");
+		if (noise !== cursor) {
+			cursor = noise;
+			continue;
+		}
+		const ch = code[cursor];
+		if (ch === "(") paren += 1;
+		else if (ch === ")") paren = Math.max(0, paren - 1);
+		else if (ch === "[") bracket += 1;
+		else if (ch === "]") bracket = Math.max(0, bracket - 1);
+		else if (ch === "{") brace += 1;
+		else if (ch === "}") {
+			if (brace === 0 && paren === 0 && bracket === 0) return cursor;
+			brace = Math.max(0, brace - 1);
+		}
+		if (paren === 0 && bracket === 0 && brace === 0) {
+			if (ch === ";" || ch === ",") return cursor;
+			if (ch === "\n" || ch === "\r") {
+				let lookback = cursor - 1;
+				while (lookback >= start && /[ \t]/.test(code[lookback] ?? "")) lookback -= 1;
+				const previousChar = code[lookback] ?? "";
+				if (lookback >= start && /[+\-*/%&|^?:.]/.test(previousChar)) {
+					cursor += 1;
+					continue;
+				}
+				return cursor;
+			}
+		}
+		cursor += 1;
+	}
+	return cursor;
+}
+
+function collectJavaScriptAliasState(script: string): JsAliasState {
+	const state: JsAliasState = {
+		namespaces: new Map(),
+		methods: new Map(),
+		assignments: collectSimpleInterpreterAssignments(script, "js"),
+	};
+	for (const module of ["fs", "fsPromises", "child_process"] as const) {
+		const bindings = collectJavaScriptModuleBindings(script, source => javascriptFsModuleKind(source) === module);
+		for (const entry of bindings.named) {
+			if (module === "fs" && entry.imported === "promises") state.namespaces.set(entry.local, "fsPromises");
+			else state.methods.set(entry.local, { module, method: entry.imported });
+		}
+		for (const local of bindings.namespaces) state.namespaces.set(local, module);
+		for (const local of bindings.defaults) state.namespaces.set(local, module);
+	}
+	let index = 0;
+	while (index < script.length) {
+		if (script[index] === "`") {
+			const template = readJavaScriptTemplate(script, index);
+			if (template) {
+				index = template.end;
+				continue;
+			}
+		}
+		if (script[index] === "/") {
+			const regexEnd = skipJavaScriptRegex(script, index);
+			if (regexEnd !== undefined && regexEnd > index) {
+				index = regexEnd;
+				continue;
+			}
+		}
+		const noise = skipNoise(script, index, "js");
+		if (noise !== index) {
+			index = noise;
+			continue;
+		}
+		if (!/[A-Za-z_$]/.test(script[index] ?? "") || /[\w$]/.test(script[index - 1] ?? "")) {
+			index += 1;
+			continue;
+		}
+		const keyword = /^(?:const|let|var)(?![\w$])/.exec(script.slice(index));
+		if (!keyword) {
+			index += 1;
+			continue;
+		}
+		let cursor = skipJavaScriptTrivia(script, index + keyword[0].length);
+		while (cursor < script.length) {
+			cursor = skipJavaScriptTrivia(script, cursor);
+			const ch = script[cursor];
+			let lhsKind: "ident" | "destructure" | null = null;
+			let lhsName = "";
+			let patternText = "";
+			let patternOffset = cursor;
+			if (ch === "{") {
+				const close = skipJavaScriptBalancedBraces(script, cursor);
+				if (close === undefined) break;
+				lhsKind = "destructure";
+				patternText = script.slice(cursor + 1, close);
+				patternOffset = cursor + 1;
+				cursor = close + 1;
+			} else if (/[A-Za-z_$]/.test(ch ?? "")) {
+				const lhsIdent = readJavaScriptIdentifierAt(script, cursor);
+				if (!lhsIdent) break;
+				lhsKind = "ident";
+				lhsName = lhsIdent.name;
+				cursor = lhsIdent.end;
+			} else break;
+			cursor = skipJavaScriptTrivia(script, cursor);
+			if (script[cursor] !== "=" || script[cursor + 1] === "=" || script[cursor + 1] === ">") break;
+			cursor = skipJavaScriptTrivia(script, cursor + 1);
+			const rhsStart = cursor;
+			const rhsEnd = findJavaScriptStatementExpressionEnd(script, rhsStart);
+			const parsed = parseJavaScriptExpressionValue(script, rhsStart, rhsEnd, state);
+			if (lhsKind === "ident") {
+				if (parsed.value.kind === "namespace") state.namespaces.set(lhsName, parsed.value.module);
+				else if (parsed.value.kind === "method")
+					state.methods.set(lhsName, { module: parsed.value.module, method: parsed.value.method });
+			} else if (lhsKind === "destructure" && parsed.value.kind === "namespace") {
+				addJavaScriptDestructuredAliases(patternText, patternOffset, parsed.value.module, state);
+			}
+			cursor = skipJavaScriptTrivia(script, Math.min(rhsEnd, script.length));
+			if (script[cursor] === ",") {
+				cursor += 1;
+				continue;
+			}
+			break;
+		}
+		index = Math.max(cursor, index + keyword[0].length);
+	}
+	return state;
+}
+
+function skipPythonInlineTrivia(code: string, index: number): number {
+	let cursor = index;
+	while (cursor < code.length) {
+		const ch = code[cursor] ?? "";
+		if (/\s/.test(ch)) {
+			cursor += 1;
+			continue;
+		}
+		if (ch === "#") {
+			const end = code.indexOf("\n", cursor);
+			cursor = end < 0 ? code.length : end;
+			continue;
+		}
+		break;
+	}
+	return cursor;
+}
+
+function readPythonCallArguments(code: string, openParenAt: number): { args: string[]; end: number } {
+	const args: string[] = [];
+	let cursor = openParenAt + 1;
+	while (cursor < code.length) {
+		cursor = skipPythonInlineTrivia(code, cursor);
+		if (cursor >= code.length) return { args, end: code.length };
+		if (code[cursor] === ")") return { args, end: cursor + 1 };
+		const argument = readArg(code, cursor);
+		if (!argument) {
+			const end = code.indexOf(")", cursor);
+			return { args, end: end < 0 ? code.length : end + 1 };
+		}
+		args.push(argument.raw);
+		cursor = skipPythonInlineTrivia(code, argument.end);
+		if (code[cursor] === ",") {
+			cursor += 1;
+			continue;
+		}
+		if (code[cursor] === ")") return { args, end: cursor + 1 };
+		return { args, end: cursor };
+	}
+	return { args, end: cursor };
+}
+
+function preprocessPythonReflectiveCalls(code: string, aliases: PythonFileImportAliases | undefined): string {
+	let result = "";
+	let index = 0;
+	const knownModule = (raw: string): string | null => {
+		const trimmed = raw.trim();
+		if (!/^[A-Za-z_]\w*$/.test(trimmed)) return null;
+		const imported = aliases?.modules.get(trimmed);
+		const module =
+			imported ?? (["os", "posix", "shutil", "pathlib", "io", "codecs"].includes(trimmed) ? trimmed : undefined);
+		if (!module) return null;
+		return module === "posix" ? "os" : module;
+	};
+	while (index < code.length) {
+		const noise = skipNoise(code, index, "py");
+		if (noise !== index) {
+			result += code.slice(index, noise);
+			index = noise;
+			continue;
+		}
+		const previous = code[index - 1] ?? "";
+		if (/[A-Za-z0-9_]/.test(previous) || !/[A-Za-z_]/.test(code[index] ?? "")) {
+			result += code[index] ?? "";
+			index += 1;
+			continue;
+		}
+		const identifier = readOtherScriptIdentifier(code, index);
+		if (!identifier) {
+			result += code[index] ?? "";
+			index += 1;
+			continue;
+		}
+		const word = identifier.name;
+		if (word !== "__import__" && word !== "getattr") {
+			result += word;
+			index = identifier.end;
+			continue;
+		}
+		const cursor = skipPythonInlineTrivia(code, identifier.end);
+		if (code[cursor] !== "(") {
+			result += word;
+			index = identifier.end;
+			continue;
+		}
+		const call = readPythonCallArguments(code, cursor);
+		if (word === "__import__") {
+			if (call.args.length === 1) {
+				const literal = simpleLiteral(call.args[0] ?? "");
+				const module = literal === null ? null : knownModule(literal);
+				if (module) {
+					result += module;
+					index = call.end;
+					continue;
+				}
+			}
+			result += word;
+			index = identifier.end;
+			continue;
+		}
+		if (call.args.length === 2) {
+			const attrLiteral = simpleLiteral(call.args[1] ?? "");
+			const receiver = (call.args[0] ?? "").trim();
+			const module = knownModule(receiver);
+			const attribute = attrLiteral;
+			if (attribute !== null) {
+				const moduleMethod =
+					module === "os" || module === "shutil"
+						? PY_OS_MUTATORS.has(attribute)
+						: (module === "io" || module === "codecs") && attribute === "open";
+				const pathMethod =
+					/^(?:write_\w+|open|touch|unlink|rmdir|mkdir|chmod|lchmod|rename|replace|symlink_to|hardlink_to)$/.test(
+						attribute,
+					) && /^(?:[A-Za-z_]\w*\.)?Path\s*\(/.test(receiver);
+				if (moduleMethod || pathMethod) {
+					result += `${receiver}.${attribute}`;
+					index = call.end;
+					continue;
+				}
+			}
+		}
+		result += word;
+		index = identifier.end;
+	}
+	return result;
+}
+
 /** Calls inside strings or comments are skipped. A non-literal write path fails closed. */
 function scanInterpreterWrites(
 	code: string,
@@ -9276,6 +10027,11 @@ function scanInterpreterWrites(
 	}
 	let index = 0;
 	const recognizedPathMethodIndexes = new Set<number>();
+	if (language === "py") {
+		const reflectiveAliases = collectPythonFileImportAliases(code);
+		code = preprocessPythonReflectiveCalls(code, reflectiveAliases);
+	}
+	const jsAliasState = language === "js" ? collectJavaScriptAliasState(code) : undefined;
 	const pythonAliases = language === "py" ? collectPythonFileImportAliases(code) : undefined;
 	const bunShellBindings = language === "js" ? collectJavaScriptShellTemplateBindings(code) : new Set<string>();
 	const assignments = collectSimpleInterpreterAssignments(code, language);
@@ -9454,11 +10210,61 @@ function scanInterpreterWrites(
 		}
 		let cursor = skipCallGap(code, index + name.length);
 		let dotted = "";
-		if (code[cursor] === ".") {
-			const methodAt = skipCallGap(code, cursor + 1);
-			const dot = /^\w+/.exec(code.slice(methodAt));
-			dotted = dot?.[0] ?? "";
-			cursor = methodAt + dotted.length;
+		let jsAliasModule: JsCallModuleKind | undefined;
+		let jsParsedCall: JsParsedChain | undefined;
+		if (language === "js" && jsAliasState) {
+			const parsed = parseJavaScriptExpressionValue(code, index, code.length, jsAliasState);
+			if (parsed.callParenAt !== null) {
+				if (
+					parsed.memberUnresolved &&
+					parsed.value.kind === "unresolved-member" &&
+					(parsed.value.module === "fs" ||
+						parsed.value.module === "fsPromises" ||
+						parsed.value.module === "child_process" ||
+						parsed.value.module === "bun" ||
+						parsed.value.module === "deno" ||
+						parsed.value.module === "dynamic")
+				) {
+					targets.explicitMutation = true;
+					targets.unknown = true;
+					const first = readArg(code, parsed.callParenAt + 1);
+					if (first) {
+						const context = destinationEvaluationContext(assignments, index, scriptDir);
+						const evaluated = evaluateDestinationExpression(
+							first.raw,
+							knownDestinationPathBase(""),
+							targets,
+							"",
+							context,
+						);
+						if (!evaluated.unknown && evaluated.value.replace(/\\/g, "/").split("/").includes(".gjc")) {
+							addPath(targets, evaluated.value);
+						} else if (first.raw.includes(".gjc")) {
+							addDestinationGjcReferences(first.raw, targets, context);
+						}
+						index = Math.max(first.end, index + 1);
+					} else {
+						index = Math.max(parsed.callParenAt + 1, index + 1);
+					}
+					addUndeterminedDetail(targets, "a file-backed script calls an unresolved member of a filesystem object");
+					continue;
+				}
+				if (parsed.value.kind === "method" || parsed.member !== null) {
+					dotted = parsed.member ?? (parsed.value.kind === "method" ? parsed.value.method : "");
+					if (parsed.value.kind === "method") jsAliasModule = parsed.value.module;
+					cursor = parsed.callParenAt;
+					jsParsedCall = parsed;
+				}
+			}
+		}
+		if (!jsParsedCall) {
+			cursor = skipCallGap(code, index + name.length);
+			if (code[cursor] === ".") {
+				const methodAt = skipCallGap(code, cursor + 1);
+				const dot = /^\w+/.exec(code.slice(methodAt));
+				dotted = dot?.[0] ?? "";
+				cursor = methodAt + dotted.length;
+			}
 		}
 		const paren = /^\s*\(/.exec(code.slice(cursor));
 		const importedDirect = language === "py" && dotted === "" ? pythonAliases?.direct.get(name) : undefined;
@@ -9492,15 +10298,19 @@ function scanInterpreterWrites(
 			language === "py" && osCall && (dotted === "open" || (dotted === "" && effectiveName === "open"));
 		const jsShellCall =
 			language === "js" &&
-			/\bchild_process\b/.test(code) &&
+			(/\bchild_process\b/.test(code) || jsAliasModule === "child_process") &&
 			((dotted === "" && JS_CHILD_PROCESS_COMMANDS.has(name)) || JS_CHILD_PROCESS_COMMANDS.has(dotted));
-		const jsDenoCall = language === "js" && name === "Deno" && DENO_WRITE_APIS.has(dotted);
-		const jsBunSpawnCall = language === "js" && name === "Bun" && (dotted === "spawn" || dotted === "spawnSync");
+		const jsDenoCall =
+			language === "js" && (name === "Deno" || jsAliasModule === "deno") && DENO_WRITE_APIS.has(dotted);
+		const jsBunSpawnCall =
+			language === "js" &&
+			(name === "Bun" || jsAliasModule === "bun") &&
+			(dotted === "spawn" || dotted === "spawnSync");
 		const jsCall =
 			language === "js" &&
 			((JS_FS_MUTATORS.has(name) && dotted === "") ||
 				JS_FS_MUTATORS.has(dotted) ||
-				(name === "Bun" && dotted === "write") ||
+				((name === "Bun" || jsAliasModule === "bun") && dotted === "write") ||
 				jsDenoCall);
 		if (
 			!paren ||

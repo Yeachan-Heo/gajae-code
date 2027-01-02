@@ -7850,7 +7850,16 @@ describe("third review file-backed interpreter closure", () => {
 		for (const cwd of [pair.execCwd, pair.planCwd]) {
 			for (const [file, body] of files) await Bun.write(path.join(cwd, file), body);
 		}
-		for (const command of ["ruby ok.rb", "ruby read.rb", "perl ok.pl", "perl read.pl", "php ok.php", "php read.php", "lua ok.lua", "lua read.lua"]) {
+		for (const command of [
+			"ruby ok.rb",
+			"ruby read.rb",
+			"perl ok.pl",
+			"perl read.pl",
+			"php ok.php",
+			"php read.php",
+			"lua ok.lua",
+			"lua read.lua",
+		]) {
 			await expectClearBoth(pair, command);
 		}
 		for (const command of [
@@ -7876,6 +7885,62 @@ describe("third review file-backed interpreter closure", () => {
 		}
 		for (const command of ["ruby dyn.rb", "perl dyn.pl", "php dyn.php", "lua dyn.lua"]) {
 			await expectUndetermined(pair, command);
+		}
+	});
+
+	it("treats bracket-member JS filesystem calls and Python reflective calls as real writes", async () => {
+		const pair = await setupPair();
+		const files: Array<[string, string]> = [
+			["bracket.js", 'const fs = require("node:fs"); fs["writeFileSync"](".gjc/state/x", "x");\n'],
+			["optional.js", 'import fs from "node:fs"; fs["writeFileSync"]?.(".gjc/state/x", "x");\n'],
+			["template.js", 'const fs = require("fs"); fs[`writeFileSync`](".gjc/state/x", "x");\n'],
+			["promises.js", 'const fs = require("node:fs"); fs.promises["writeFile"](".gjc/state/x", "x");\n'],
+			["promises2.js", 'const fsp = require("node:fs/promises"); fsp["writeFile"](".gjc/state/x", "x");\n'],
+			["builtin.js", 'process.getBuiltinModule("fs")["writeFileSync"](".gjc/state/x", "x");\n'],
+			["bun.js", 'Bun["write"](".gjc/state/x", "x");\n'],
+			["cp.js", 'const cp = require("node:child_process"); cp["execSync"]("printf x > .gjc/state/x");\n'],
+			["alias.js", 'const fs = require("fs"); const w = fs["writeFileSync"]; w(".gjc/state/x", "x");\n'],
+			["destructure.js", 'const fs = require("fs"); const {["writeFileSync"]: w} = fs; w(".gjc/state/x", "x");\n'],
+			["constant.js", 'const fs = require("fs"); const k = "write" + "FileSync"; fs[k](".gjc/state/x", "x");\n'],
+			["unknown-member.js", 'const fs = require("fs"); const k = process.env.K; fs[k](".gjc/state/x", "x");\n'],
+			["unknown-member-out.js", 'const fs = require("fs"); const k = process.env.K; fs[k]("out.txt", "x");\n'],
+			[
+				"ordinary.js",
+				'const obj = {key() {}}; obj["key"](".gjc/state/x");\nconst map = new Map(); map["write"](".gjc/state/x");\n',
+			],
+			[
+				"comment.js",
+				'// fs["writeFileSync"](".gjc/state/x")\nconst fs = require("fs"); fs.readFileSync(".gjc/state/x", "utf8");\n',
+			],
+			["py_getattr.py", 'import os, pathlib\ngetattr(os, "remove")(".gjc/state/x")\n'],
+			["py_path.py", 'from pathlib import Path\ngetattr(Path(".gjc/state/x"), "write_text")("y")\n'],
+			["py_import.py", '__import__("os").remove(".gjc/state/x")\n'],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) await Bun.write(path.join(cwd, file), body);
+		}
+		for (const command of [
+			"node bracket.js",
+			"node optional.js",
+			"node template.js",
+			"node promises.js",
+			"node promises2.js",
+			"node builtin.js",
+			"bun bun.js",
+			"node cp.js",
+			"node alias.js",
+			"node destructure.js",
+			"node constant.js",
+			"node unknown-member.js",
+			"python3 py_getattr.py",
+			"python3 py_path.py",
+			"python3 py_import.py",
+		]) {
+			await expectBlockedBoth(pair, command);
+		}
+		await expectUndetermined(pair, "node unknown-member-out.js");
+		for (const command of ["node ordinary.js", "node comment.js"]) {
+			await expectClearBoth(pair, command);
 		}
 	});
 });
