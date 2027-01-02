@@ -549,4 +549,65 @@ describe("read-URL cache bound", () => {
 			.join("\n");
 		expect(rendered).not.toContain("Output truncated");
 	});
+
+	it("reports the actual source line for an LF-terminated oversized URL tail", async () => {
+		const baseSession = createSession({ id: "oversized-lf-url" });
+		const session: ToolSession = {
+			...baseSession,
+			settings: Settings.isolated({
+				"fetch.enabled": true,
+				"tools.maxInlineResultBytes": 0,
+				"tools.outputMaxColumns": 0,
+			}),
+		};
+		const pageUrl = "https://example.com/oversized-lf";
+		const oversized = "x".repeat(60_000);
+		// Preserve the terminal LF that ordinary renderUrl output trims away.
+		vi.spyOn(scrapers, "finalizeOutput").mockImplementation(content => ({ content, truncated: false }));
+		vi.spyOn(scrapers, "loadPage").mockImplementation(async requestedUrl => ({
+			ok: true,
+			status: 200,
+			contentType: "text/plain",
+			finalUrl: requestedUrl,
+			content: `first\n${oversized}\n`,
+		}));
+		const tool = wrapToolWithMetaNotice(new ReadTool(session));
+
+		for (const direction of ["last", "both"] as const) {
+			readUrlCacheTestHooks.reset();
+			const result = await tool.execute(
+				`oversized-${direction}`,
+				{ path: pageUrl, truncation: direction },
+				undefined,
+				undefined,
+				{
+					settings: session.settings,
+				} as AgentToolContext,
+			);
+			const text = result.content
+				.filter(block => block.type === "text")
+				.map(block => block.text ?? "")
+				.join("\n");
+			const meta = result.details?.meta?.truncation;
+
+			expect(text).toContain("x");
+			expect(text).toContain("Showing last");
+			expect(text).toContain("of line 2 of 3");
+			expect(text).toContain("line is");
+			expect(text).not.toContain("of line 3 of 3");
+			expect(meta).toBeDefined();
+			expect(meta?.truncatedBy).toBe(direction === "last" ? "bytes" : "middle");
+			expect(meta?.totalLines).toBe(3);
+			expect(meta?.partialLine).toEqual({
+				line: 2,
+				bytes: direction === "last" ? 51_200 : 25_600,
+				sourceBytes: 60_000,
+			});
+			if (direction === "last") {
+				expect(meta?.shownRange).toEqual({ start: 2, end: 2 });
+			} else {
+				expect(meta?.tailRange).toEqual({ start: 2, end: 2 });
+			}
+		}
+	});
 });

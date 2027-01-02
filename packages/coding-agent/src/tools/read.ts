@@ -34,14 +34,17 @@ import type {
 	TruncationResult,
 } from "../session/streaming-output";
 import {
+	activePlainSecretContextBytes,
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
 	formatMiddleElisionMarker,
 	hasActivePlainSecrets,
+	partialPreviewMustBeSuppressed,
 	truncateHead,
 	truncateHeadBytes,
+	truncateHeadBytesWithSecretAwareness,
 	truncateMiddleWindows,
-	truncateTailBytes,
+	truncateTailBytesWithSecretAwareness,
 	truncateTextTailWithSecretAwareness,
 	truncateTextWithSecretAwareness,
 } from "../session/streaming-output";
@@ -464,16 +467,29 @@ function selectReceiptWindow(
 	const totalLines = allLines.length;
 	const fullContent = allLines.join("\n");
 	const totalBytes = Buffer.byteLength(fullContent, "utf-8");
+	// A terminal LF is a line terminator. If the preceding content line is
+	// oversized, select from that line instead of the synthetic empty EOF record.
+	let candidateLines = allLines;
+	if (
+		direction === "tail" &&
+		allLines.length > 1 &&
+		allLines[allLines.length - 1] === "" &&
+		budgetLines >= 1 &&
+		budgetBytes > 0 &&
+		Buffer.byteLength(allLines[allLines.length - 2] ?? "", "utf-8") > budgetBytes
+	) {
+		candidateLines = allLines.slice(0, -1);
+	}
 	const take = (from: number, step: 1 | -1): { picked: string[]; bytes: number; truncatedBy?: "lines" | "bytes" } => {
 		const picked: string[] = [];
 		let bytes = 0;
 		let truncatedBy: "lines" | "bytes" | undefined;
-		for (let i = from; i >= 0 && i < allLines.length; i += step) {
+		for (let i = from; i >= 0 && i < candidateLines.length; i += step) {
 			if (picked.length >= budgetLines) {
 				truncatedBy = "lines";
 				break;
 			}
-			const lineBytes = Buffer.byteLength(allLines[i] ?? "", "utf-8") + (picked.length > 0 ? 1 : 0);
+			const lineBytes = Buffer.byteLength(candidateLines[i] ?? "", "utf-8") + (picked.length > 0 ? 1 : 0);
 			if (bytes + lineBytes > budgetBytes) {
 				// Report the constraint that actually bound the window. When the
 				// line budget was already full, the byte overflow is incidental and
@@ -482,39 +498,41 @@ function selectReceiptWindow(
 				truncatedBy = picked.length >= budgetLines ? "lines" : "bytes";
 				break;
 			}
-			picked.push(allLines[i] ?? "");
+			picked.push(candidateLines[i] ?? "");
 			bytes += lineBytes;
 		}
 		return { picked, bytes, truncatedBy };
 	};
-	const taken = direction === "head" ? take(0, 1) : take(allLines.length - 1, -1);
-	if (direction === "tail" && taken.picked.length === 0 && allLines.length > 0 && budgetLines > 0 && budgetBytes > 0) {
-		const lastLine = allLines[allLines.length - 1] ?? "";
-		const sourceLineBytes = Buffer.byteLength(lastLine, "utf-8");
-		if (sourceLineBytes > budgetBytes) {
-			const tail = truncateTailBytes(lastLine, budgetBytes);
-			if (tail.bytes > 0) {
-				const window: ReadWindow = {
-					kind: "tail-only",
-					tail: {
-						kind: "partial-line",
-						content: tail.text,
-						lines: 1,
-						bytes: tail.bytes,
-						origin: { startLine: totalLines, endLine: totalLines },
-						sourceLineBytes,
-						lastLinePartial: true,
-					},
-					overlap: "disjoint",
-					elidedLines: Math.max(0, totalLines - 1),
-					elidedBytes: Math.max(0, totalBytes - tail.bytes),
-					totalLines,
-					totalBytes,
-				};
-				Object.defineProperty(window, "truncatedBy", { value: "bytes", enumerable: false });
-				markTailPartialOutputBytes(window);
-				return window;
-			}
+	const taken = direction === "head" ? take(0, 1) : take(candidateLines.length - 1, -1);
+	if (direction === "tail" && taken.picked.length === 0 && totalLines > 0 && budgetLines >= 1 && budgetBytes > 0) {
+		// The edge line is larger than the whole byte budget. Keep its UTF-8
+		// suffix as a partial line instead of returning an empty window.
+		const lineIndex = candidateLines.length - 1;
+		const line = candidateLines[lineIndex] ?? "";
+		const lineBytes = Buffer.byteLength(line, "utf-8");
+		const preview = truncateTailBytesWithSecretAwareness(line, budgetBytes);
+		if (preview.text.length > 0) {
+			const segment: ReadSegment = {
+				kind: "partial-line",
+				content: preview.text,
+				lines: 1,
+				bytes: preview.bytes,
+				origin: { startLine: lineIndex + 1, endLine: lineIndex + 1 },
+				sourceLineBytes: lineBytes,
+				lastLinePartial: true,
+			};
+			const window: ReadWindow = {
+				kind: "tail-only",
+				tail: segment,
+				overlap: "disjoint",
+				elidedLines: Math.max(0, totalLines - 1),
+				elidedBytes: Math.max(0, totalBytes - preview.bytes),
+				totalLines,
+				totalBytes,
+			};
+			Object.defineProperty(window, "truncatedBy", { value: "bytes", enumerable: false });
+			markTailPartialOutputBytes(window);
+			return window;
 		}
 	}
 	if (direction === "tail") taken.picked.reverse();
@@ -648,9 +666,12 @@ function formatDirectionalFooter(readPath: string, window: ReadWindow): string {
 	if (partialTail) {
 		return `[Showing last ${formatBytes(partialTail.bytes)} of line ${partialTail.origin.startLine} (line is ${formatBytes(partialTail.sourceLineBytes)}); re-read ${readPath}:1-${total} or ${readPath}:raw for the full file]`;
 	}
-	if (window.kind === "tail-only" && tail) {
-		const start = tail.origin.startLine;
-		return `[Showing last ${tail.lines} of ${total} lines (lines ${start}-${tail.origin.endLine}, ~${Math.ceil(shownBytes / 1024)} KiB); omitted lines 1-${start - 1}; re-read ${readPath}:1-${total} or ${readPath}:raw for the full file]`;
+	if (window.kind === "tail-only") {
+		if (tail) {
+			const start = tail.origin.startLine;
+			return `[Showing last ${tail.lines} of ${total} lines (lines ${start}-${tail.origin.endLine}, ~${Math.ceil(shownBytes / 1024)} KiB); omitted lines 1-${start - 1}; re-read ${readPath}:1-${total} or ${readPath}:raw for the full file]`;
+		}
+		return `[Showing last 0 of ${total} lines (~0 KiB); no tail preview is available (possibly withheld); re-read ${readPath}:1-${total} or ${readPath}:raw for the full file]`;
 	}
 	if (window.kind === "middle" && head && tail) {
 		const omittedStart = head.origin.endLine + 1;
@@ -1026,12 +1047,27 @@ export async function streamLinesFromFile(
 	// budget must not lose bytes merely because the eventual mode is "both".
 	const headBudgetBytes = collect === "both" ? Math.floor(maxBytes / 2) : 0;
 	const ringBudgetBytes = collect === "both" ? Math.max(0, maxBytes - headBudgetBytes) : maxBytes;
+	// Retain bounded prefix bytes beyond the retained tail window so a secret
+	// that crosses the tail cutoff is still fully visible to the secret-aware
+	// preview trimmer. Head-only collection uses its own head preview path.
+	const tailPreviewContextBytes =
+		collect === "head" || partialPreviewMustBeSuppressed() ? 0 : activePlainSecretContextBytes();
+	const ringCaptureBytes = ringBudgetBytes > 0 ? ringBudgetBytes + tailPreviewContextBytes : ringBudgetBytes;
+	const fullFitCaptureBytes = maxBytes > 0 ? maxBytes + tailPreviewContextBytes : maxBytes;
 	const headBudgetLines = collect === "both" ? Math.max(1, Math.floor(maxLinesToCollect / 2)) : 0;
-	const ringBudgetLines = collect === "both" ? Math.max(0, maxLinesToCollect - headBudgetLines) : maxLinesToCollect;
+	const nominalRingBudgetLines =
+		collect === "both" ? Math.max(0, maxLinesToCollect - headBudgetLines) : maxLinesToCollect;
 	// Keep the full-fit candidate ahead of this classification. Once a split is
 	// required, these predicates dispatch the effective one-sided window kind.
 	const degenerateHeadBudget = collect === "both" && (headBudgetBytes <= 0 || headBudgetLines <= 0);
-	const degenerateTailBudget = collect === "both" && (ringBudgetBytes <= 0 || ringBudgetLines <= 0);
+	const degenerateTailBudget = collect === "both" && (ringBudgetBytes <= 0 || nominalRingBudgetLines <= 0);
+	// A degenerate tail allocation from a non-zero total line budget (for example
+	// one configured line) still allows one partial line as the fallback when the
+	// head line exceeds the byte budget. A zero total line budget stays empty.
+	const ringBudgetLines =
+		degenerateTailBudget && ringBudgetBytes > 0 && maxLinesToCollect > 0
+			? Math.max(1, nominalRingBudgetLines)
+			: nominalRingBudgetLines;
 	type BothState = "full-fit" | "split";
 	let oneSidedDispatch: "head" | "tail" | undefined;
 	let state: BothState = collect === "both" ? "full-fit" : "split";
@@ -1127,15 +1163,14 @@ export async function streamLinesFromFile(
 		if (!inWindow() || segment.length === 0) return;
 		currentLineChunks.push(Buffer.from(segment));
 		currentLineKept += segment.length;
-		trimCurrentLineBuffer(collect === "both" && state === "full-fit" ? maxBytes : ringBudgetBytes);
+		trimCurrentLineBuffer(collect === "both" && state === "full-fit" ? fullFitCaptureBytes : ringCaptureBytes);
 	};
 
 	const capturePartialPreview = (): { text: string; bytes: number } => {
 		const raw = Buffer.concat(currentLineChunks, currentLineKept);
 		let start = 0;
 		while (start < raw.length && (raw[start]! & 0xc0) === 0x80) start++;
-		const aligned = raw.subarray(start);
-		return { text: aligned.toString("utf-8"), bytes: aligned.length };
+		return truncateTailBytesWithSecretAwareness(raw.subarray(start), ringBudgetBytes);
 	};
 
 	const pushSplit = (
@@ -1161,10 +1196,15 @@ export async function streamLinesFromFile(
 				}
 			}
 		}
-		if (collect === "both" && oneSidedDispatch === "head") return;
+		if (collect === "both" && oneSidedDispatch === "head") {
+			// When the head budget cannot retain even the first line, fall through
+			// to the tail preview instead of discarding an oversized line.
+			const headFailedFirstLine = headLines.length === 0 && headSealed && headStoppedByBytes;
+			if (!headFailedFirstLine) return;
+		}
 
 		if (dropped || bytes > ringBudgetBytes) {
-			const preview = previewOverride ?? truncateTailBytes(text, ringBudgetBytes);
+			const preview = previewOverride ?? truncateTailBytesWithSecretAwareness(text, ringBudgetBytes);
 			oversizedPending = { index, byteLength: bytes, preview };
 			ring.length = 0;
 			ringHead = 0;
@@ -1212,10 +1252,10 @@ export async function streamLinesFromFile(
 		fitByteLens = [];
 		fitBytes = 0;
 		fitStartIndex = -1;
-		trimCurrentLineBuffer(ringBudgetBytes);
+		trimCurrentLineBuffer(ringCaptureBytes);
 	};
 
-	const finalizeLine = () => {
+	const finalizeLine = (isSyntheticEof = false) => {
 		if (lineIndex >= startLine && (selectedLineLimit === null || selectedLinesSeen < selectedLineLimit)) {
 			selectedBytesTotal += currentLineLength + (selectedLinesSeen > 0 ? 1 : 0);
 			selectedLinesSeen++;
@@ -1253,6 +1293,17 @@ export async function streamLinesFromFile(
 				firstLineByteLength = currentLineLength;
 			}
 		} else if (inWindow()) {
+			// A terminal LF does not replace an oversized pending line with an empty
+			// synthetic EOF record; preserve the partial-tail candidate instead.
+			if (isSyntheticEof && oversizedPending !== undefined) {
+				lineIndex++;
+				currentLineLength = 0;
+				currentLineKept = 0;
+				currentLineChunks = [];
+				currentLineDropped = false;
+				setupLineState();
+				return;
+			}
 			const lineText = decodeLine();
 			if (collect === "both" && state === "full-fit") {
 				const separatorBytes = fitLines.length > 0 ? 1 : 0;
@@ -1322,16 +1373,19 @@ export async function streamLinesFromFile(
 		if (fileHandle) await fileHandle.close();
 	}
 
-	if (endedWithNewline || currentLineLength > 0 || !sawAnyByte) finalizeLine();
+	if (endedWithNewline || currentLineLength > 0 || !sawAnyByte) finalizeLine(endedWithNewline);
 
 	let firstLinePreview: { text: string; bytes: number } | undefined;
 	if (firstLinePreviewBytes > 0) {
-		const { text, bytes } = truncateHeadBytes(Buffer.concat(firstLinePreviewChunks, firstLinePreviewBytes), maxBytes);
+		const { text, bytes } = truncateHeadBytesWithSecretAwareness(
+			Buffer.concat(firstLinePreviewChunks, firstLinePreviewBytes),
+			maxBytes,
+		);
 		firstLinePreview = { text, bytes };
 	}
 
 	const tailPartial =
-		collect !== "head" && oversizedPending
+		collect !== "head" && oversizedPending && oversizedPending.preview.text.length > 0
 			? {
 					text: oversizedPending.preview.text,
 					bytes: oversizedPending.preview.bytes,
@@ -1540,7 +1594,11 @@ export function streamResultWindow(
 	}
 
 	if (collect === "both" && result.degenerateHeadBudget) return makeTailOnly();
-	if (collect === "both" && result.degenerateTailBudget) return makeHeadOnly();
+	if (collect === "both" && result.degenerateTailBudget) {
+		// Only fall back to a partial tail when the total line budget was
+		// non-zero; a zero line budget keeps its empty head window.
+		return headCount > 0 || result.ringBudgetLines <= 0 ? makeHeadOnly() : makeTailOnly();
+	}
 	if (headCount === 0) return makeTailOnly();
 	if (ringLines.length === 0 && !partial) return makeHeadOnly();
 	if (!tail) return makeHeadOnly();
@@ -2287,11 +2345,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		// exceeds the byte budget. Fall back to the historical head truncator so ACP
 		// still emits the same UTF-8 preview and metadata as the pre-direction code.
 		const oversizedHeadWindow =
-			!receipt &&
 			direction === "head" &&
 			options.resultByteCeiling === undefined &&
 			relativeWindow.kind === "head-only" &&
-			relativeWindow.head === undefined;
+			relativeWindow.head === undefined &&
+			(!receipt || (budgetLines > 0 && budgetBytes > 0));
 		const legacyHeadByteCeiling = options.resultByteCeiling ?? (oversizedHeadWindow ? budgetBytes : undefined);
 		const window = rebaseWindow(relativeWindow, receipt ? 0 : rangeStart);
 		// Keep explicit ranges in the selected-window coordinate system for truncation metadata.
@@ -2320,6 +2378,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		};
 
 		let usedLegacyHeadTruncation = false;
+		let legacyHeadPreview: { bytes: number; sourceBytes: number } | undefined;
 		let outputText = renderedWindow;
 		let truncationResult: TruncationResult | undefined;
 		if (window.kind !== "full" && (!receipt || direction !== "head")) {
@@ -2339,18 +2398,18 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		// directional window model is used for tail/both; head remains the old
 		// oracle so existing snippet contracts stay byte-identical.
 		let legacySnippet: { text: string; bytes: number } | undefined;
-		if (!receipt && direction === "head" && legacyHeadByteCeiling !== undefined) {
+		if (direction === "head" && legacyHeadByteCeiling !== undefined) {
 			const legacy = truncateHead(rangeText, {
 				maxBytes: legacyHeadByteCeiling,
 				maxLines: Number.MAX_SAFE_INTEGER,
 			});
-			truncationResult = legacy;
 			usedLegacyHeadTruncation = legacy.truncated === true;
-			details.truncation = legacy.truncated ? legacy : undefined;
 			if (legacy.firstLineExceedsLimit) {
 				const firstLine = allLines[startLine] ?? "";
 				const firstLineBytes = Buffer.byteLength(firstLine, "utf-8");
-				let snippet = truncateHeadBytes(firstLine, legacyHeadByteCeiling);
+				let snippet = options.raw
+					? truncateHeadBytes(firstLine, legacyHeadByteCeiling)
+					: truncateHeadBytesWithSecretAwareness(firstLine, legacyHeadByteCeiling);
 				if (snippet.text.length > 0) {
 					const sourceContext = partialLineSourceContext(text, allLines, startLine, snippet.text, "first");
 					if (sourceContext) {
@@ -2359,15 +2418,23 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					}
 				}
 				legacySnippet = snippet;
+				legacyHeadPreview = { bytes: snippet.bytes, sourceBytes: firstLineBytes };
+				const previewResult = snippet.bytes > 0 ? { ...legacy, outputBytes: snippet.bytes } : legacy;
+				truncationResult = previewResult;
+				details.truncation = legacy.truncated ? previewResult : undefined;
 				outputText = formatTextWithMode(snippet.text, startLineDisplay, shouldAddLineNumbers);
 				if (snippet.text.length === 0) {
 					outputText = `[Line ${startLineDisplay} is ${formatBytes(firstLineBytes)}, exceeds ${formatBytes(legacyHeadByteCeiling)} limit. Unable to display a valid UTF-8 snippet.]`;
 				}
 				details.displayContent = { text: snippet.text, startLine: startLineDisplay };
-			} else if (legacy.truncated) {
-				outputText = formatTextWithMode(legacy.content, startLineDisplay, shouldAddLineNumbers);
 			} else {
-				outputText = formatTextWithMode(rangeText, startLineDisplay, shouldAddLineNumbers);
+				truncationResult = legacy;
+				details.truncation = legacy.truncated ? legacy : undefined;
+				if (legacy.truncated) {
+					outputText = formatTextWithMode(legacy.content, startLineDisplay, shouldAddLineNumbers);
+				} else {
+					outputText = formatTextWithMode(rangeText, startLineDisplay, shouldAddLineNumbers);
+				}
 			}
 			if (boundedRaw && legacy.truncated) {
 				const displayedPreview = legacy.firstLineExceedsLimit && (legacySnippet?.text ?? "").length > 0;
@@ -2393,12 +2460,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			const footer =
 				direction === "head"
 					? receipt
-						? formatReceiptFooter(
-								bodyFooterPath,
-								metadataWindow.head?.lines ?? 0,
-								metadataWindow.totalLines,
-								windowSegments(metadataWindow).reduce((sum, segment) => sum + segment.bytes, 0),
-							)
+						? legacyHeadPreview && legacyHeadPreview.bytes > 0
+							? `[Showing first ${formatBytes(legacyHeadPreview.bytes)} of line ${startLineDisplay} (line is ${formatBytes(legacyHeadPreview.sourceBytes)}); re-read ${bodyFooterPath}:1-${metadataWindow.totalLines} or ${bodyFooterPath}:raw for the full file]`
+							: formatReceiptFooter(
+									bodyFooterPath,
+									metadataWindow.head?.lines ?? 0,
+									metadataWindow.totalLines,
+									windowSegments(metadataWindow).reduce((sum, segment) => sum + segment.bytes, 0),
+								)
 						: undefined
 					: formatDirectionalFooter(bodyFooterPath, metadataWindow);
 			if (footer) {
@@ -2437,7 +2506,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					direction: "head",
 					startLine: startLineDisplay,
 					totalFileLines: totalLines,
-					...(boundedRaw && legacyHeadByteCeiling !== undefined ? { maxBytes: legacyHeadByteCeiling } : {}),
+					...(legacyHeadByteCeiling !== undefined ? { maxBytes: legacyHeadByteCeiling } : {}),
 				});
 			} else if (boundedRaw && direction === "head") {
 				const fullWindow: ReadWindow = { ...window, totalLines, totalBytes: fullTextBytes };
@@ -2469,7 +2538,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				direction: "head",
 				startLine: startLineDisplay,
 				totalFileLines: totalLines,
-				...(boundedRaw && legacyHeadByteCeiling !== undefined ? { maxBytes: legacyHeadByteCeiling } : {}),
+				...(receipt && legacyHeadPreview && legacyHeadPreview.bytes > 0 ? { noticeOwner: "body" as const } : {}),
+				...(legacyHeadByteCeiling !== undefined ? { maxBytes: legacyHeadByteCeiling } : {}),
 			});
 		}
 		return resultBuilder.done();
@@ -4446,7 +4516,6 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 								: undefined;
 						const totalSelectedLines = boundedSelectedLines ?? totalFileLines - startLine;
 						const totalSelectedBytes = boundedRawRange ? streamResult.selectedBytesTotal : collectedBytes;
-						const headTotalBytes = boundedRawRange ? fileSize : totalSelectedBytes;
 						const wasTruncated = collectedLines.length < totalSelectedLines || stoppedByByteLimit;
 						const firstLineExceedsLimit =
 							firstLineByteLength !== undefined && firstLineByteLength > maxBytesForRead;
@@ -4474,6 +4543,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						}
 						const boundedFirstLinePreview =
 							boundedRawRange && firstLineExceedsLimit && (effectiveFirstLinePreview?.text ?? "").length > 0;
+						const headPreviewBytes = firstLineExceedsLimit
+							? (effectiveFirstLinePreview?.bytes ?? 0)
+							: collectedBytes;
 
 						const truncation: TruncationResult = {
 							content:
@@ -4483,9 +4555,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 							truncated: wasTruncated,
 							truncatedBy: stoppedByByteLimit ? "bytes" : wasTruncated ? "lines" : undefined,
 							totalLines: boundedRawRange ? totalFileLines : totalSelectedLines,
-							totalBytes: headTotalBytes,
+							totalBytes: boundedRawRange
+								? fileSize
+								: firstLineExceedsLimit
+									? streamResult.windowBytesTotal
+									: totalSelectedBytes,
 							outputLines: boundedFirstLinePreview ? 1 : collectedLines.length,
-							outputBytes: boundedFirstLinePreview ? (effectiveFirstLinePreview?.bytes ?? 0) : collectedBytes,
+							outputBytes: headPreviewBytes,
 							lastLinePartial: false,
 							firstLineExceedsLimit,
 						};
@@ -4521,7 +4597,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 									direction: "head",
 									startLine: startLineDisplay,
 									totalFileLines,
-									...(boundedRawRange ? { maxBytes: maxBytesForRead } : {}),
+									maxBytes: maxBytesForRead,
 								},
 							};
 						} else if (truncation.truncated) {
@@ -4554,7 +4630,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 							sourcePath = absolutePath;
 						}
-						if (isBareReceipt && (truncation.truncated || collectedLines.length < totalFileLines)) {
+						if (isBareReceipt && firstLineExceedsLimit && headPreviewBytes > 0) {
+							outputText += `\n\n[Showing first ${formatBytes(headPreviewBytes)} of line ${startLineDisplay} (line is ${formatBytes(firstLineByteLength ?? 0)}); re-read ${localReadPath}:1-${totalFileLines} or ${localReadPath}:raw for the full file]`;
+						} else if (isBareReceipt && (truncation.truncated || collectedLines.length < totalFileLines)) {
 							outputText += `\n\n${formatReceiptFooter(localReadPath, collectedLines.length, totalFileLines, collectedBytes)}`;
 						}
 						if (rawSelector && truncation.truncated) {

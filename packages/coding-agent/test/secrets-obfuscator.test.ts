@@ -12,7 +12,14 @@ import {
 	kProviderResolvedToolCall,
 	type ProviderResolvedCarrier,
 } from "@gajae-code/ai/utils/block-symbols";
-import { createSecretObfuscator, loadSecrets } from "../src/secrets";
+import {
+	createSecretObfuscator,
+	loadSecrets,
+	loadSecretsWithStatus,
+	MAX_SECRET_CONTENT_BYTES,
+	MAX_SECRETS_ENTRY_COUNT,
+	MAX_SECRETS_FILE_BYTES,
+} from "../src/secrets";
 import { deobfuscateSessionContext, obfuscateMessages, SecretObfuscator } from "../src/secrets/obfuscator";
 import { compileSecretRegex } from "../src/secrets/regex";
 import {
@@ -719,6 +726,24 @@ describe("SecretObfuscator keyed deterministic replacement", () => {
 		expect(obfuscator.obfuscate("unchanged text")).toBe("unchanged text");
 	});
 
+	it("protects sanitized and display forms of a plain secret", () => {
+		const raw = "\x1b[31mSECRET-TAB\tVALUE\x1b[0m";
+		const forms = [raw, "SECRET-TAB\tVALUE", "SECRET-TAB VALUE"];
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: raw }], TEST_KEY);
+		for (const form of forms) {
+			const text = `before ${form} after`;
+			const masked = obfuscator.obfuscate(text);
+			expect(masked).not.toContain("SECRET-TAB");
+			expect(obfuscator.deobfuscate(masked)).toBe(`before ${raw} after`);
+		}
+
+		const replace = new SecretObfuscator([{ type: "plain", content: raw, mode: "replace" }], TEST_KEY);
+		for (const form of forms) {
+			const masked = replace.obfuscate(`before ${form} after`);
+			expect(masked).not.toContain("SECRET-TAB");
+		}
+	});
+
 	it("spreads derived characters across the alphabet without modulo bias", () => {
 		let seed = 0x4166_2024;
 		const random = (): number => {
@@ -742,6 +767,35 @@ describe("SecretObfuscator keyed deterministic replacement", () => {
 			const count = counts.get(char) ?? 0;
 			expect(count).toBeGreaterThan(expected * 0.5);
 			expect(count).toBeLessThan(expected * 1.5);
+		}
+	});
+});
+
+describe("loadSecrets limits", () => {
+	it("rejects oversized secret files, excessive entry counts, and oversized entries", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-secrets-limits-"));
+		const cwd = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		try {
+			const secretsPath = path.join(cwd, ".gjc", "secrets.yml");
+
+			await Bun.write(secretsPath, `# ${`x`.repeat(MAX_SECRETS_FILE_BYTES)}\n[]\n`);
+			await expect(loadSecretsWithStatus(cwd, agentDir)).resolves.toEqual({ entries: [], failed: true });
+
+			const tooMany = Array.from({ length: MAX_SECRETS_ENTRY_COUNT + 1 }, (_, index) => ({
+				type: "plain",
+				content: `secret-${index}`,
+			}));
+			await Bun.write(secretsPath, JSON.stringify(tooMany));
+			await expect(loadSecretsWithStatus(cwd, agentDir)).resolves.toEqual({ entries: [], failed: true });
+
+			await Bun.write(
+				secretsPath,
+				JSON.stringify([{ type: "plain", content: `x`.repeat(MAX_SECRET_CONTENT_BYTES + 1) }]),
+			);
+			await expect(loadSecretsWithStatus(cwd, agentDir)).resolves.toEqual({ entries: [], failed: true });
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
 		}
 	});
 });

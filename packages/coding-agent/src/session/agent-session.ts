@@ -655,6 +655,7 @@ import { hostToolNameValidationError } from "../sdk/host/host-tools";
 import type { InheritedContextGate } from "../sdk/inherited-context";
 import { buildSyntheticModelId, syntheticNamespaceCollision } from "../sdk/model-profile-model";
 import { sanitizePromptFailure } from "../sdk/prompt-failure";
+import { secretLoadingIncompleteError } from "../secrets";
 import { obfuscateMessages, type SecretObfuscator } from "../secrets/obfuscator";
 import {
 	formatNoCredentialOnboardingError,
@@ -1588,6 +1589,8 @@ export interface AgentSessionConfig {
 	responseLanguageReminders?: boolean;
 	/** Secret obfuscator for deobfuscating streaming edit content */
 	obfuscator?: SecretObfuscator;
+	/** True when configured secret loading failed, so provider requests must be withheld. */
+	secretLoadingIncomplete?: boolean;
 	/** Logical owner for retained Python kernels created by this session. */
 	evalKernelOwnerId?: string;
 	/**
@@ -6220,6 +6223,7 @@ export class AgentSession {
 	#publishingSdkTerminals = new Set<PromiseWithResolvers<void>>();
 
 	#obfuscator: SecretObfuscator | undefined;
+	#secretLoadingIncomplete = false;
 	/** The upcoming request has no request-scoped prefix context and no transform divergence. */
 	#requestThinkingPrefixDurable = false;
 	/** Captures the last completed main request so /btw can extend its provider prefix. */
@@ -9135,6 +9139,7 @@ export class AgentSession {
 		// to prevent duplicate reminders on reopen (#7838).
 		this.#reconcileTtsrConsumptionFromMessages();
 		this.#obfuscator = config.obfuscator;
+		this.#secretLoadingIncomplete = config.secretLoadingIncomplete === true;
 		this.#agentId = config.agentId;
 		this.#agentRegistry = config.agentRegistry;
 		this.#providerSessionId = config.providerSessionId;
@@ -31940,6 +31945,7 @@ export class AgentSession {
 	 * this final check before the transport request is dispatched.
 	 */
 	#beginProviderDispatch(model: Model): (() => void) | undefined {
+		if (this.#secretLoadingIncomplete) throw secretLoadingIncompleteError();
 		const registry = this.#modelRegistry;
 		if (registry.isCatalogModel?.(model) !== true) {
 			this.#assertCapturedModelCurrent(model);
@@ -45189,6 +45195,7 @@ export class AgentSession {
 		let sideAttempt: { scope: AttemptScope; dispose: () => void } | undefined;
 		let releaseProviderDispatch: (() => void) | undefined;
 		try {
+			if (this.#secretLoadingIncomplete) throw secretLoadingIncompleteError();
 			const model = args.maintenanceCall ? this.#getMaintenanceModel() : this.model;
 			if (!model) throw new Error("No active model on session");
 			const admission = this.#assertCapturedModelAdmissible(model, args.signal, true);

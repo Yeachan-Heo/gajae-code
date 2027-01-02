@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as ai from "@gajae-code/ai";
 import { type Api, getBundledModel, type Model } from "@gajae-code/ai";
 import { isValidSessionRecapText, SESSION_RECAP_MAX_BYTES } from "../src/sdk/session-recap";
+import { MAX_SECRET_CONTENT_BYTES, MAX_SECRETS_ENTRY_COUNT, MAX_SECRETS_FILE_BYTES } from "../src/secrets";
 import {
 	generateSessionRecap,
 	RECAP_MAX_INPUT_BYTES,
@@ -23,7 +25,7 @@ function model(id = "claude-sonnet-4-5"): Model<Api> {
 	return found;
 }
 
-function settings(secrets: boolean, role?: Model<Api>) {
+function settings(secrets: boolean, role?: Model<Api>, cwd = EMPTY_DIR, agentDir = path.join(EMPTY_DIR, "agent")) {
 	return {
 		get(key: string) {
 			return key === "secrets.enabled" ? secrets : undefined;
@@ -35,10 +37,10 @@ function settings(secrets: boolean, role?: Model<Api>) {
 			return undefined;
 		},
 		getCwd() {
-			return EMPTY_DIR;
+			return cwd;
 		},
 		getAgentDir() {
-			return path.join(EMPTY_DIR, "agent");
+			return agentDir;
 		},
 	} as never;
 }
@@ -151,6 +153,39 @@ describe("generateSessionRecap request", () => {
 		const result = await generateSessionRecap(input({ registry: registry([model()], async () => undefined) }));
 		expect(result).toBeNull();
 		expect(completeSimple).not.toHaveBeenCalled();
+	});
+
+	it("withholds the recap provider request when configured secrets fail to load", async () => {
+		const invalidFiles = [
+			`# ${"x".repeat(MAX_SECRETS_FILE_BYTES)}\n[]\n`,
+			JSON.stringify(
+				Array.from({ length: MAX_SECRETS_ENTRY_COUNT + 1 }, (_, index) => ({
+					type: "plain",
+					content: `secret-${index}`,
+				})),
+			),
+			JSON.stringify([{ type: "plain", content: "x".repeat(MAX_SECRET_CONTENT_BYTES + 1) }]),
+		];
+		const completeSimple = vi.spyOn(ai, "completeSimple").mockResolvedValue(reply("never sent"));
+		const selected = model();
+		for (const secretsYml of invalidFiles) {
+			const root = await fs.mkdtemp(path.join(os.tmpdir(), "recap-secrets-invalid-"));
+			try {
+				await Bun.write(path.join(root, ".gjc", "secrets.yml"), secretsYml);
+				const result = await generateSessionRecap(
+					input({
+						model: selected,
+						registry: registry([selected], async () => "test-key"),
+						settings: settings(true, selected, root, path.join(root, "agent")),
+						activeCwd: root,
+					}),
+				);
+				expect(result).toBeNull();
+				expect(completeSimple).not.toHaveBeenCalled();
+			} finally {
+				await fs.rm(root, { recursive: true, force: true });
+			}
+		}
 	});
 });
 

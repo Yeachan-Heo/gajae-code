@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AssistantMessage, Context } from "@gajae-code/ai";
 import * as ai from "@gajae-code/ai";
 import { TempDir } from "@gajae-code/utils";
 import { Settings } from "../src/config/settings";
 import { createAgentSession } from "../src/sdk";
+import { MAX_SECRET_CONTENT_BYTES } from "../src/secrets";
 import type { AgentSession } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
@@ -88,15 +88,14 @@ describe("summary requests obfuscate registered secrets", () => {
 		tempDir.removeSync();
 	});
 
-	async function createSession(): Promise<AgentSession> {
+	async function createSession(secretsYml = `- type: plain\n  content: ${CANARY}\n`): Promise<AgentSession> {
 		const model = ai.getBundledModel("github-copilot", "gpt-4o");
 		if (!model) {
 			throw new Error("Expected github-copilot/gpt-4o model to exist");
 		}
 
 		const cwd = tempDir.path();
-		fs.mkdirSync(path.join(cwd, ".gjc"), { recursive: true });
-		fs.writeFileSync(path.join(cwd, ".gjc", "secrets.yml"), `- type: plain\n  content: ${CANARY}\n`);
+		await Bun.write(path.join(cwd, ".gjc", "secrets.yml"), secretsYml);
 
 		const authStorage = await AuthStorage.create(path.join(cwd, "testauth.db"));
 		authStorages.push(authStorage);
@@ -182,6 +181,25 @@ describe("summary requests obfuscate registered secrets", () => {
 			expect(text).toContain("<previous-summary>");
 			expect(text).not.toContain(CANARY);
 			expect(text).toMatch(PLACEHOLDER);
+		});
+	});
+
+	it("withholds session provider requests when configured secrets fail to load", async () => {
+		await withClearedSecretEnv(async () => {
+			const invalidSecrets = `- type: plain\n  content: ${"x".repeat(MAX_SECRET_CONTENT_BYTES + 1)}\n`;
+			const completeSimple = vi.spyOn(ai, "completeSimple");
+			const streamSimple = vi.spyOn(ai, "streamSimple");
+			const session = await createSession(invalidSecrets);
+			await expect(session.compact()).rejects.toThrow(/Provider request withheld/);
+			expect(completeSimple).not.toHaveBeenCalled();
+
+			await session.prompt("send the configured secret");
+			expect(streamSimple).not.toHaveBeenCalled();
+			const last = session.messages.at(-1);
+			expect(last?.role).toBe("assistant");
+			if (last?.role === "assistant") {
+				expect(last.stopReason).toBe("error");
+			}
 		});
 	});
 

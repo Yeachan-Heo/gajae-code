@@ -8,7 +8,7 @@ import { resolveRoleSelection } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import recapSystemPrompt from "../prompts/system/recap-system.md" with { type: "text" };
 import { isValidSessionRecapText, SESSION_RECAP_MAX_BYTES, SESSION_RECAP_MAX_CODEPOINTS } from "../sdk/session-recap";
-import { titleInputObfuscator } from "./title-generator";
+import { titleInputObfuscatorWithStatus } from "./title-generator";
 
 const RECAP_SYSTEM_PROMPT = prompt.render(recapSystemPrompt);
 
@@ -130,6 +130,16 @@ export async function generateSessionRecap(
 	signal.addEventListener("abort", onAbort, { once: true });
 	const timer = setTimeout(() => controller.abort(), RECAP_TIMEOUT_MS);
 	try {
+		const obfuscation = await untilAborted(
+			controller.signal,
+			titleInputObfuscatorWithStatus(input.settings, input.activeCwd),
+		);
+		if (obfuscation.failed) {
+			logger.warn(
+				"recap-generator: provider request withheld because configured secrets could not be loaded completely",
+			);
+			return null;
+		}
 		const apiKey = await untilAborted(controller.signal, input.registry.getApiKey(model, input.sessionId));
 		if (!apiKey) {
 			logger.debug("recap-generator: no API key", { model: modelName });
@@ -137,7 +147,7 @@ export async function generateSessionRecap(
 		}
 		// Resolve metadata after credential selection so it reflects the chosen credential.
 		const metadata = input.metadataResolver?.(model.provider);
-		const obfuscate = await untilAborted(controller.signal, titleInputObfuscator(input.settings, input.activeCwd));
+		const obfuscate = obfuscation.obfuscate;
 		const userMessage = prepareRecapOutboundText(input.userText, input.assistantText, obfuscate);
 		const maxTokens = model.reasoning ? Math.max(RECAP_MAX_TOKENS, REASONING_SAFE_MAX_TOKENS) : RECAP_MAX_TOKENS;
 

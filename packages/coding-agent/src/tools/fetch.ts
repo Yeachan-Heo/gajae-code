@@ -18,6 +18,7 @@ import {
 	awaitBoundedArtifactOperation,
 	DEFAULT_MAX_BYTES,
 	type TruncationDirection,
+	type TruncationResult,
 	truncateContent,
 } from "../session/streaming-output";
 import { CachedOutputBlock } from "../tui/output-block";
@@ -1868,6 +1869,26 @@ function buildUrlReadOutput(result: FetchRenderResult, content: string): BuiltUr
 	};
 }
 
+function partialTailOrigin(
+	content: string,
+	truncation: TruncationResult,
+	direction: TruncationDirection,
+): { line: number; bytes: number; sourceBytes: number } | undefined {
+	if (direction === "head" || !truncation.lastLinePartial) return undefined;
+	const trailingNewline = content.length > 0 && content.charCodeAt(content.length - 1) === 0x0a;
+	const line = Math.max(1, truncation.totalLines - (trailingNewline ? 1 : 0));
+	const lineEnd = trailingNewline ? content.length - 1 : content.length;
+	const lineStart = content.lastIndexOf("\n", Math.max(0, lineEnd - 1)) + 1;
+	const sourceBytes = Buffer.byteLength(content.slice(lineStart, lineEnd), "utf-8");
+	// The legacy middle result wraps head + marker + partial tail, so its total
+	// outputBytes cannot stand in for the retained tail line.
+	const bytes =
+		direction === "both"
+			? Buffer.byteLength(truncation.content.slice(truncation.content.lastIndexOf("\n") + 1), "utf-8")
+			: (truncation.outputBytes ?? truncation.totalBytes);
+	return { line, bytes, sourceBytes };
+}
+
 export async function executeReadUrl(
 	session: ToolSession,
 	params: { path: string; raw?: boolean },
@@ -1902,6 +1923,7 @@ export async function executeReadUrl(
 		maxLines: FETCH_DEFAULT_MAX_LINES,
 		direction: effectiveDirection,
 	});
+	const partialTailLine = partialTailOrigin(truncationInput, truncation, effectiveDirection);
 	const needsArtifact = truncation.truncated;
 	if (needsArtifact && !cacheEntry.artifactId && !cacheEntry.artifactFailureDiagnostic) {
 		cacheEntry = await ensureReadUrlCacheArtifact(session, cacheEntry, assertOwner);
@@ -1935,6 +1957,7 @@ export async function executeReadUrl(
 				? { artifactFailureDiagnostic: cacheEntry.artifactFailureDiagnostic }
 				: {}),
 			...(effectiveDirection !== "head" ? { maxBytes: DEFAULT_MAX_BYTES } : {}),
+			...(partialTailLine ? { startLine: partialTailLine.line, partialLine: partialTailLine } : {}),
 		});
 	} else if (cacheEntry.details.truncated) {
 		const reportedText = effectiveDirection === "head" ? cacheEntry.output : truncationInput;
