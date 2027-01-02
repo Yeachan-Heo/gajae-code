@@ -1434,7 +1434,113 @@ describe("pending-work placement and orphan reclamation", () => {
 		}
 	});
 
-	it("delays marker discovery across different configured roots safely and reclaims both key directories", async () => {
+	for (const nesting of [
+		{ name: "warm broad, refusing narrow", warm: "broad", refuse: "narrow" },
+		{ name: "warm narrow, refusing broad", warm: "narrow", refuse: "broad" },
+	] as const) {
+		for (const parentKind of ["direct", "nested"] as const) {
+			for (const mode of ["path-backed", "retained"] as const) {
+				it(`stops a warm store through another configured root (${nesting.name}, ${parentKind} parent, ${mode})`, async () => {
+					if (mode === "retained" && process.platform !== "linux") return;
+					const sharedRoot = path.join(root, "sharedRoot");
+					fs.mkdirSync(sharedRoot, { mode: 0o700 });
+					const scope = path.join(sharedRoot, "artifacts");
+					fs.mkdirSync(scope, { mode: 0o700 });
+					const parent = parentKind === "nested" ? path.join(scope, "nested") : scope;
+					if (parentKind === "nested") fs.mkdirSync(parent, { mode: 0o700 });
+					const relativeDestination = parentKind === "nested" ? "nested/session.jsonl" : "session.jsonl";
+					const destination = path.join(parent, "session.jsonl");
+					await writePrivateFile(destination, "predecessor\n");
+					const configured = (side: "broad" | "narrow") => (side === "broad" ? root : sharedRoot);
+					const openWithMode = (configuredRoot: string, retained: boolean) => {
+						ManagedSessionStorageTestHooks.forcePathBacked = !retained;
+						try {
+							return new ManagedSessionDescendantStore(managedDirectoryRoot(configuredRoot), scope);
+						} finally {
+							ManagedSessionStorageTestHooks.forcePathBacked = true;
+						}
+					};
+					const warm = openWithMode(configured(nesting.warm), mode === "retained");
+					const refuse = openWithMode(configured(nesting.refuse), false);
+					let replaceSpy: ReturnType<typeof vi.spyOn> | undefined;
+					let unlinkSpy: ReturnType<typeof vi.spyOn> | undefined;
+					let exactUnlinkSpy: ReturnType<typeof vi.spyOn> | undefined;
+					try {
+						warm.publishNoReplaceSync(
+							parentKind === "nested" ? "nested/warm.log" : "warm.log",
+							Buffer.from("warm\n"),
+						);
+						const originalExactReplace = native.exactReplacePath;
+						replaceSpy = vi
+							.spyOn(native, "exactReplacePath")
+							.mockImplementation((source, target, successor, predecessor) =>
+								target === destination
+									? { ok: false, code: "destination_busy" }
+									: originalExactReplace(source, target, successor, predecessor),
+							);
+						const originalUnlinkSync = fs.unlinkSync;
+						unlinkSpy = vi.spyOn(fs, "unlinkSync").mockImplementation(file => {
+							if (String(file).endsWith(".replacement"))
+								throw Object.assign(new Error("EIO: injected"), { code: "EIO" });
+							return originalUnlinkSync(file);
+						});
+						expect(() => refuse.replaceSync(relativeDestination, Buffer.from("refused\n"))).toThrow(
+							"destination_busy",
+						);
+						replaceSpy.mockRestore();
+						replaceSpy = undefined;
+						unlinkSpy.mockRestore();
+						unlinkSpy = undefined;
+						const replacementFiles = () => fs.readdirSync(parent).filter(name => name.endsWith(".replacement"));
+						const receipts = () =>
+							fs.readdirSync(parent).filter(name => name.startsWith(".gjc-replace-cleanup-"));
+						expect(replacementFiles()).toHaveLength(1);
+						expect(receipts()).toHaveLength(1);
+						expect(markerFiles(configured(nesting.refuse))).toHaveLength(1);
+						const stagingPath = path.join(parent, replacementFiles()[0]!);
+						const originalExactUnlink = native.exactUnlinkDirect;
+						exactUnlinkSpy = vi
+							.spyOn(native, "exactUnlinkDirect")
+							.mockImplementation((pathname, expected) =>
+								pathname === stagingPath
+									? { ok: false, code: "io_error" }
+									: originalExactUnlink(pathname, expected),
+							);
+						expect(() => warm.replaceSync(relativeDestination, Buffer.from("blocked\n"))).toThrow(
+							"managed_replace_receipt_cleanup_pending:io_error",
+						);
+						expect(await Bun.file(destination).text()).toBe("predecessor\n");
+						expect(replacementFiles()).toEqual([path.basename(stagingPath)]);
+						expect(receipts()).toHaveLength(1);
+						exactUnlinkSpy.mockRestore();
+						exactUnlinkSpy = undefined;
+						warm.replaceSync(relativeDestination, Buffer.from("final\n"));
+						expect(await Bun.file(destination).text()).toBe("final\n");
+						expect(replacementFiles()).toEqual([]);
+						expect(receipts()).toEqual([]);
+						expect(markerFiles(root)).toEqual([]);
+						expect(markerFiles(sharedRoot)).toEqual([]);
+						for (const markerRoot of [
+							path.join(root, ".gjc-pending-work"),
+							path.join(sharedRoot, ".gjc-pending-work"),
+						]) {
+							if (fs.existsSync(markerRoot)) expect(fs.readdirSync(markerRoot)).toEqual([]);
+						}
+						expect(fs.readdirSync(parent).filter(name => name.startsWith(".gjc-refused-copy-"))).toEqual([]);
+					} finally {
+						replaceSpy?.mockRestore();
+						unlinkSpy?.mockRestore();
+						exactUnlinkSpy?.mockRestore();
+						warm.close();
+						refuse.close();
+						delete ManagedSessionStorageTestHooks.afterReplaceStep;
+					}
+				});
+			}
+		}
+	}
+
+	it("discovers a marker across different configured roots and reclaims both key directories", async () => {
 		const sharedRoot = path.join(root, "sharedRoot");
 		fs.mkdirSync(sharedRoot, { mode: 0o700 });
 		const artifactsDir = path.join(sharedRoot, "artifacts");
@@ -1461,7 +1567,12 @@ describe("pending-work placement and orphan reclamation", () => {
 				counter.restore();
 			}
 			expect(await Bun.file(destination).text()).toBe("broad save\n");
-			expect(markerFiles(sharedRoot)).toHaveLength(1);
+			expect(markerFiles(root)).toEqual([]);
+			expect(markerFiles(sharedRoot)).toEqual([]);
+			for (const markerRoot of [path.join(root, ".gjc-pending-work"), path.join(sharedRoot, ".gjc-pending-work")]) {
+				if (fs.existsSync(markerRoot)) expect(fs.readdirSync(markerRoot)).toEqual([]);
+			}
+			expect(fs.readdirSync(artifactsDir).filter(name => name.startsWith(".gjc-replace-"))).toEqual([]);
 		} finally {
 			broadStore.close();
 			narrowStore.close();
@@ -1472,15 +1583,114 @@ describe("pending-work placement and orphan reclamation", () => {
 			reopened.replaceSync("session.jsonl", Buffer.from("reopened drained\n"));
 			expect(await Bun.file(destination).text()).toBe("reopened drained\n");
 			expect(markerFiles(root)).toEqual([]);
+			expect(markerFiles(sharedRoot)).toEqual([]);
 		} finally {
 			reopened.close();
 		}
 		const sweeper = new ManagedSessionDescendantStore(managedDirectoryRoot(sharedRoot), artifactsDir);
 		try {
 			sweeper.publishNoReplaceSync("sweep.log", Buffer.from("sweep\n"));
+			expect(await Bun.file(destination).text()).toBe("reopened drained\n");
+			expect(markerFiles(root)).toEqual([]);
 			expect(markerFiles(sharedRoot)).toEqual([]);
+			for (const markerRoot of [path.join(root, ".gjc-pending-work"), path.join(sharedRoot, ".gjc-pending-work")]) {
+				if (fs.existsSync(markerRoot)) expect(fs.readdirSync(markerRoot)).toEqual([]);
+			}
 		} finally {
 			sweeper.close();
+		}
+	});
+
+	it("ignores insecure marker directories in ancestors that are not the store's own root", async () => {
+		const sharedRoot = path.join(root, "sharedRoot");
+		fs.mkdirSync(sharedRoot, { mode: 0o700 });
+		const scope = path.join(sharedRoot, "artifacts");
+		fs.mkdirSync(scope, { mode: 0o700 });
+		const destination = path.join(scope, "session.jsonl");
+		await writePrivateFile(destination, "predecessor\n");
+		const store = new ManagedSessionDescendantStore(managedDirectoryRoot(root), scope);
+		const markerRoot = path.join(sharedRoot, ".gjc-pending-work");
+		const key = createHash("sha256")
+			.update(`pending-work-v1\0${JSON.stringify(["artifacts"])}`)
+			.digest("hex");
+		try {
+			fs.writeFileSync(markerRoot, "not a directory", { mode: 0o600 });
+			store.replaceSync("session.jsonl", Buffer.from("one\n"));
+			expect(await Bun.file(destination).text()).toBe("one\n");
+			fs.unlinkSync(markerRoot);
+
+			const target = path.join(root, "symlink-target");
+			fs.mkdirSync(target, { mode: 0o700 });
+			fs.symlinkSync(target, markerRoot, "dir");
+			store.replaceSync("session.jsonl", Buffer.from("two\n"));
+			expect(await Bun.file(destination).text()).toBe("two\n");
+			expect(fs.readdirSync(target)).toEqual([]);
+			fs.unlinkSync(markerRoot);
+
+			fs.mkdirSync(markerRoot, { mode: 0o700 });
+			fs.symlinkSync(target, path.join(markerRoot, key), "dir");
+			store.replaceSync("session.jsonl", Buffer.from("three\n"));
+			expect(await Bun.file(destination).text()).toBe("three\n");
+			fs.unlinkSync(path.join(markerRoot, key));
+			fs.rmdirSync(markerRoot);
+
+			if (process.platform !== "win32") {
+				fs.mkdirSync(markerRoot, { mode: 0o700 });
+				fs.chmodSync(markerRoot, 0o755);
+				store.replaceSync("session.jsonl", Buffer.from("four\n"));
+				expect(await Bun.file(destination).text()).toBe("four\n");
+			}
+		} finally {
+			store.close();
+		}
+	});
+
+	it("fails closed on malformed marker evidence found in a non-own ancestor", async () => {
+		const sharedRoot = path.join(root, "sharedRoot");
+		fs.mkdirSync(sharedRoot, { mode: 0o700 });
+		const scope = path.join(sharedRoot, "artifacts");
+		fs.mkdirSync(scope, { mode: 0o700 });
+		const destination = path.join(scope, "session.jsonl");
+		await writePrivateFile(destination, "predecessor\n");
+		const markerRoot = path.join(sharedRoot, ".gjc-pending-work");
+		const key = createHash("sha256")
+			.update(`pending-work-v1\0${JSON.stringify(["artifacts"])}`)
+			.digest("hex");
+		fs.mkdirSync(path.join(markerRoot, key), { recursive: true, mode: 0o700 });
+		fs.writeFileSync(path.join(markerRoot, key, "unexpected"), "x", { mode: 0o600 });
+		const store = new ManagedSessionDescendantStore(managedDirectoryRoot(root), scope);
+		try {
+			expect(() => store.replaceSync("session.jsonl", Buffer.from("blocked\n"))).toThrow(
+				"managed_replace_cleanup_receipt_invalid",
+			);
+			expect(await Bun.file(destination).text()).toBe("predecessor\n");
+		} finally {
+			store.close();
+		}
+	});
+
+	it("skips an ancestor whose parent path is too long for a marker", async () => {
+		const deepRoot = path.join(root, ...componentsWithJoinedLength(1100));
+		fs.mkdirSync(deepRoot, { recursive: true, mode: 0o700 });
+		const sharedRoot = path.join(deepRoot, "sharedRoot");
+		fs.mkdirSync(sharedRoot, { mode: 0o700 });
+		const scope = path.join(sharedRoot, "artifacts");
+		fs.mkdirSync(scope, { mode: 0o700 });
+		const destination = path.join(scope, "session.jsonl");
+		await writePrivateFile(destination, "predecessor\n");
+		const components = path.relative(root, scope).split(path.sep);
+		const key = createHash("sha256")
+			.update(`pending-work-v1\0${JSON.stringify(components)}`)
+			.digest("hex");
+		const longMarkerRoot = path.join(root, ".gjc-pending-work");
+		fs.mkdirSync(path.join(longMarkerRoot, key), { recursive: true, mode: 0o700 });
+		fs.writeFileSync(path.join(longMarkerRoot, key, "unexpected"), "x", { mode: 0o600 });
+		const store = new ManagedSessionDescendantStore(managedDirectoryRoot(deepRoot), scope);
+		try {
+			store.replaceSync("session.jsonl", Buffer.from("successor\n"));
+			expect(await Bun.file(destination).text()).toBe("successor\n");
+		} finally {
+			store.close();
 		}
 	});
 

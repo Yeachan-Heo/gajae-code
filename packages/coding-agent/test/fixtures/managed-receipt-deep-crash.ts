@@ -12,7 +12,8 @@ const components = Array.from({ length: 6 }, (_, index) => `${index}${"d".repeat
 const baseDir = path.join(root, ...components);
 fs.mkdirSync(baseDir, { recursive: true, mode: 0o700 });
 const destination = path.join(baseDir, "session.jsonl");
-fs.writeFileSync(destination, "predecessor\n", { mode: 0o600 });
+await Bun.write(destination, "predecessor\n");
+fs.chmodSync(destination, 0o600);
 ManagedSessionStorageTestHooks.forcePathBacked = true;
 const store = new ManagedSessionDescendantStore(managedDirectoryRoot(root), baseDir);
 try {

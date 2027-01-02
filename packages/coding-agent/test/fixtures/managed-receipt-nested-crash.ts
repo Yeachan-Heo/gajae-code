@@ -13,7 +13,8 @@ const nestedRelative = ".gjc-task-artifact-owners/owner-nested/manifest.json";
 const nestedParent = path.join(scope, ".gjc-task-artifact-owners", "owner-nested");
 fs.mkdirSync(nestedParent, { recursive: true, mode: 0o700 });
 const destination = path.join(scope, nestedRelative);
-fs.writeFileSync(destination, "predecessor\n", { mode: 0o600 });
+await Bun.write(destination, "predecessor\n");
+fs.chmodSync(destination, 0o600);
 ManagedSessionStorageTestHooks.forcePathBacked = true;
 const store = new ManagedSessionDescendantStore(managedDirectoryRoot(root), scope);
 try {
