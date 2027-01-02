@@ -6965,4 +6965,32 @@ describe("third review file-backed interpreter closure", () => {
 		}
 	});
 
+	it("decodes bash echo -e escapes in piped shell stdin programs", async () => {
+		const pair = await setupPair();
+		const files: Array<[string, string]> = [
+			["echo-hex.sh", "echo -e 'echo x \\x3e .gjc/state/hex' | bash\n"],
+			["echo-oct.sh", "echo -e 'echo x \\076 .gjc/state/oct' | bash\n"],
+			["echo-ne.sh", "echo -ne 'true\\necho x > .gjc/state/ne' | bash\n"],
+			["echo-en.sh", "echo -en 'true\\necho x > .gjc/state/en' | bash\n"],
+			["echo-c.sh", "echo -e 'echo x > .gjc/state/c\\c ignored' | bash\n"],
+			["echo-E.sh", "echo -E 'echo x \\x3e .gjc/state/E' | bash\n"],
+			["echo-plain.sh", "echo 'echo hi' | bash\n"],
+			["echo-cat.sh", "echo -e 'a\\tb' | cat\n"],
+		];
+		for (const cwd of [pair.execCwd, pair.planCwd]) {
+			for (const [file, body] of files) await Bun.write(path.join(cwd, file), body);
+		}
+		for (const command of [
+			"bash echo-hex.sh",
+			"bash echo-oct.sh",
+			"bash echo-ne.sh",
+			"bash echo-en.sh",
+			"bash echo-c.sh",
+		]) {
+			await expectBlockedBoth(pair, command);
+		}
+		for (const command of ["bash echo-E.sh", "bash echo-plain.sh", "bash echo-cat.sh"]) {
+			await expectClearBoth(pair, command);
+		}
+	});
 });

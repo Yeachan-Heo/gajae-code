@@ -10217,6 +10217,122 @@ function shellStdinProgramLanguage(command: string, args: string[]): FileBackedI
 
 type ShellPipelineInput = { kind: "files"; operands: string[] } | { kind: "text"; text: string } | { kind: "unknown" };
 
+interface EchoEscapeDecode {
+	text: string;
+	stop: boolean;
+}
+
+/** Decode the backslash escapes bash's `echo -e` interprets; null means uncertain output. */
+function decodeBashEchoEscapes(text: string): EchoEscapeDecode | null {
+	let output = "";
+	for (let index = 0; index < text.length; index++) {
+		const character = text[index] ?? "";
+		if (character !== "\\") {
+			output += character;
+			continue;
+		}
+		const next = text[index + 1];
+		if (next === undefined) {
+			output += "\\";
+			continue;
+		}
+		switch (next) {
+			case "\\":
+				output += "\\";
+				index += 1;
+				continue;
+			case "a":
+				output += "\x07";
+				index += 1;
+				continue;
+			case "b":
+				output += "\b";
+				index += 1;
+				continue;
+			case "c":
+				return { text: output, stop: true };
+			case "e":
+			case "E":
+				output += "\x1b";
+				index += 1;
+				continue;
+			case "f":
+				output += "\f";
+				index += 1;
+				continue;
+			case "n":
+				output += "\n";
+				index += 1;
+				continue;
+			case "r":
+				output += "\r";
+				index += 1;
+				continue;
+			case "t":
+				output += "\t";
+				index += 1;
+				continue;
+			case "v":
+				output += "\v";
+				index += 1;
+				continue;
+			case "0": {
+				let digits = "";
+				let cursor = index + 2;
+				while (digits.length < 3 && /[0-7]/.test(text[cursor] ?? "")) {
+					digits += text[cursor];
+					cursor += 1;
+				}
+				const code = digits.length > 0 ? Number.parseInt(digits, 8) : 0;
+				output += String.fromCharCode(code & 0xff);
+				index = cursor - 1;
+				continue;
+			}
+			case "x": {
+				let digits = "";
+				let cursor = index + 2;
+				while (digits.length < 2 && /[0-9a-fA-F]/.test(text[cursor] ?? "")) {
+					digits += text[cursor];
+					cursor += 1;
+				}
+				if (digits.length === 0) {
+					output += "\\x";
+					index += 1;
+					continue;
+				}
+				output += String.fromCharCode(Number.parseInt(digits, 16));
+				index = cursor - 1;
+				continue;
+			}
+			case "u":
+			case "U": {
+				const limit = next === "u" ? 4 : 8;
+				let digits = "";
+				let cursor = index + 2;
+				while (digits.length < limit && /[0-9a-fA-F]/.test(text[cursor] ?? "")) {
+					digits += text[cursor];
+					cursor += 1;
+				}
+				if (digits.length === 0) {
+					output += `\\${next}`;
+					index += 1;
+					continue;
+				}
+				const codePoint = Number.parseInt(digits, 16);
+				if (codePoint > 0x10ffff || (codePoint >= 0xd800 && codePoint <= 0xdfff)) return null;
+				output += String.fromCodePoint(codePoint);
+				index = cursor - 1;
+				continue;
+			}
+			default:
+				output += `\\${next}`;
+				index += 1;
+				continue;
+		}
+	}
+	return { text: output, stop: false };
+}
+
 function shellPipelineInputFromStage(stageText: string): ShellPipelineInput {
 	const invocation = shellLoadCommandInvocation(stageText);
 	if (!invocation) return { kind: "unknown" };
@@ -10253,15 +10369,41 @@ function shellPipelineInputFromStage(stageText: string): ShellPipelineInput {
 	if (invocation.command === "echo") {
 		const pieces: string[] = [];
 		let parseOptions = true;
+		let interpretEscapes = false;
+		let suppressNewline = false;
 		for (const raw of invocation.args) {
 			const cleaned = cleanShellWord(raw);
-			if (parseOptions && /^-[neE]+$/.test(cleaned)) continue;
+			if (parseOptions && /^-[neE]+$/.test(cleaned)) {
+				for (const flag of cleaned.slice(1)) {
+					if (flag === "n") suppressNewline = true;
+					else if (flag === "e") interpretEscapes = true;
+					else if (flag === "E") interpretEscapes = false;
+				}
+				continue;
+			}
 			parseOptions = false;
 			const literal = shellLiteralArgument(raw);
 			if (literal === undefined) return { kind: "unknown" };
 			pieces.push(literal);
 		}
-		return { kind: "text", text: pieces.join(" ") };
+		let output = "";
+		let stopped = false;
+		for (let index = 0; index < pieces.length; index++) {
+			if (index > 0) output += " ";
+			if (!interpretEscapes) {
+				output += pieces[index] ?? "";
+				continue;
+			}
+			const decoded = decodeBashEchoEscapes(pieces[index] ?? "");
+			if (!decoded) return { kind: "unknown" };
+			output += decoded.text;
+			if (decoded.stop) {
+				stopped = true;
+				break;
+			}
+		}
+		if (!suppressNewline && !stopped) output += "\n";
+		return { kind: "text", text: output };
 	}
 	if (invocation.command === "printf") {
 		if (invocation.args.length === 0) return { kind: "unknown" };
