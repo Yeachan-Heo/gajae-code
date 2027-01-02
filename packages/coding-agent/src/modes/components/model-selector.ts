@@ -2104,14 +2104,13 @@ export class ModelSelectorComponent extends Container {
 			(selectedRow?.kind === "model" || selectedRow?.kind === "addRetry") && selectedRow.role.name === "image";
 		const cycle = [...(this.#settings.getGlobal("cycleOrder") ?? ["default"])];
 		const limit = this.#settings.getGlobal("compaction.thresholdTokens") ?? -1;
-		const tail: string[] = [
-			theme.fg("dim", truncateToWidth(`Cycle: ${cleanRoleText(cycle.join(" > ")) || "none"}`, width)),
-			this.#renderCompactionRow(
-				`Compaction: ${limit < 0 ? "default" : `${limit} tokens`}`,
-				selectedRow?.kind === "compaction" && !this.#browseFocused,
-				width,
-			),
-		];
+		const cycleLine = theme.fg("dim", truncateToWidth(`Cycle: ${cleanRoleText(cycle.join(" > ")) || "none"}`, width));
+		const compactionLine = this.#renderCompactionRow(
+			`Compaction: ${limit < 0 ? "default" : `${limit} tokens`}`,
+			selectedRow?.kind === "compaction" && !this.#browseFocused,
+			width,
+		);
+		const tail: string[] = [cycleLine, compactionLine];
 		if (this.#newRoleName !== undefined) {
 			return this.#padPaneLines(
 				[
@@ -2151,14 +2150,37 @@ export class ModelSelectorComponent extends Container {
 			: Math.max(0, Math.min(selectedIndex - Math.floor(visibleRows / 2), listEntries.length - visibleRows));
 		const end = Math.min(listEntries.length, start + visibleRows);
 		const lines: string[] = [theme.fg("muted", truncateToWidth("   Role       Model / thinking", width))];
+		let selectedLineIndex = -1;
 		for (let i = start; i < end; i++) {
 			const row = listEntries[i];
 			if (!row) continue;
 			const selected = i === selectedIndex && !this.#browseFocused;
+			if (i === selectedIndex) selectedLineIndex = lines.length;
 			lines.push(this.#renderRoleBrowserRow(row, selected, width));
 		}
 		if (indicator) lines.push(indicator);
+		const tailStartIndex = lines.length;
 		lines.push(...tail);
+		if (compactionSelected) selectedLineIndex = tailStartIndex + 1;
+		// When the pane cannot hold the header, the list row and the whole tail,
+		// drop lower-priority lines instead of clipping the selected row away.
+		if (selectedLineIndex >= paneHeight) {
+			const priority = (index: number): number => {
+				if (index === selectedLineIndex) return 0;
+				if (index === tailStartIndex + 1) return 1;
+				if (index === 0) return 2;
+				if (index === tailStartIndex) return 3;
+				if (index < tailStartIndex) return 4;
+				return 5;
+			};
+			const kept = lines
+				.map((line, index) => ({ line, index, rank: priority(index) }))
+				.sort((a, b) => a.rank - b.rank || a.index - b.index)
+				.slice(0, paneHeight)
+				.sort((a, b) => a.index - b.index)
+				.map(entry => entry.line);
+			return this.#padPaneLines(kept, paneHeight, width);
+		}
 		// Keep the entire primary keymap visible before any advanced hints; only
 		// clip it when the pane cannot even hold the primary keymap with one row.
 		const availableHintLines = Math.max(0, paneHeight - lines.length);
@@ -3551,12 +3573,12 @@ export class ModelSelectorComponent extends Container {
 		this.#requestRender();
 	}
 
-	#switchToModelMode(seed?: string, options?: { imageRoleFilter?: boolean }): void {
+	#switchToModelMode(seed?: string, options?: { imageRoleFilter?: boolean; preserveRoleEdit?: boolean }): void {
 		// Presets can stay open across catalog/auth changes; always re-materialize the
 		// latest model list before rebuilding the models view so selections cannot
 		// point into the previous catalog.
 		if (this.#catalogLoaded) this.#refreshCatalogView();
-		if (this.#viewMode === "presets") this.#clearRoleEditState();
+		if (this.#viewMode === "presets" && !options?.preserveRoleEdit) this.#clearRoleEditState();
 		this.#searchScopeOriginTabId = undefined;
 		this.#viewMode = "models";
 		this.#browseFocused = false;
@@ -3564,7 +3586,9 @@ export class ModelSelectorComponent extends Container {
 		this.#resetPresetPreview();
 		this.#activeTabIndex = this.#providers.findIndex(tab => tab.id === ALL_TAB);
 		this.#selectedIndex = 0;
-		this.#imageRoleFilter = options?.imageRoleFilter ?? false;
+		if (!options?.preserveRoleEdit || options.imageRoleFilter !== undefined) {
+			this.#imageRoleFilter = options?.imageRoleFilter ?? false;
+		}
 		this.#setSearchInputValue(seed ?? this.#searchInput.getValue());
 		void this.#initializeCatalogView();
 		if (this.#catalogLoaded && !options?.imageRoleFilter && seed === undefined) {
@@ -4905,7 +4929,45 @@ export class ModelSelectorComponent extends Container {
 			if (next !== current) this.#previewBrowseItem(next);
 			return true;
 		}
+		const printableText = extractPrintableText(keyData);
+		const isSpace = matchesKey(keyData, "space") || printableText === " ";
+		if (printableText !== undefined && !isSpace) {
+			// Typing always searches all models, even while the wide Browse rail has focus.
+			this.#browseFocused = false;
+			if (this.#viewMode === "presets") {
+				// Presets preview from the rail preserves the role edit target; carry it into search.
+				this.#switchToModelMode(undefined, { preserveRoleEdit: true });
+			} else if (this.#viewMode !== "models") {
+				return true;
+			} else if (!this.#isScopedGlobalSearchTab() && this.#getActiveTabId() !== ALL_TAB) {
+				const allIndex = this.#providers.findIndex(tab => tab.id === ALL_TAB);
+				if (allIndex >= 0) this.#activateTabIndex(allIndex);
+			}
+			this.#handleSearchInput(keyData);
+			return true;
+		}
 		return true;
+	}
+
+	#handleSearchInput(keyData: string): void {
+		const previous = this.#searchInput.getValue();
+		this.#searchInput.handleInput(keyData);
+		const value = this.#searchInput.getValue();
+		if (previous === value) return;
+		if (this.#searchScopeOriginTabId) {
+			if (value.trim().length === 0) {
+				this.#restoreSearchScope();
+				this.#selectedIndex = 0;
+				this.#pickerEffort = undefined;
+				this.#filterModels(value, this.#selectionByTab.get(this.#getActiveTabId()));
+				return;
+			}
+		} else if (value.trim().length > 0 && this.#isScopedGlobalSearchTab()) {
+			this.#beginScopedGlobalSearch(this.#getActiveTabId());
+		}
+		this.#selectedIndex = 0;
+		this.#pickerEffort = undefined;
+		this.#filterModels(value);
 	}
 
 	handleInput(keyData: string): void {
@@ -5273,24 +5335,7 @@ export class ModelSelectorComponent extends Container {
 			}
 		}
 		// Pass everything else to search input
-		const previous = this.#searchInput.getValue();
-		this.#searchInput.handleInput(keyData);
-		const value = this.#searchInput.getValue();
-		if (previous === value) return;
-		if (this.#searchScopeOriginTabId) {
-			if (value.trim().length === 0) {
-				this.#restoreSearchScope();
-				this.#selectedIndex = 0;
-				this.#pickerEffort = undefined;
-				this.#filterModels(value, this.#selectionByTab.get(this.#getActiveTabId()));
-				return;
-			}
-		} else if (value.trim().length > 0 && this.#isScopedGlobalSearchTab()) {
-			this.#beginScopedGlobalSearch(this.#getActiveTabId());
-		}
-		this.#selectedIndex = 0;
-		this.#pickerEffort = undefined;
-		this.#filterModels(value);
+		this.#handleSearchInput(keyData);
 	}
 
 	#handlePresetLandingInput(keyData: string): void {

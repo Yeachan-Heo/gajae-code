@@ -126,6 +126,8 @@ function createSelector(
 		configuredDefaultChain?: readonly string[];
 		currentModel?: Model;
 		sessionDefaultChain?: readonly string[];
+		rows?: number;
+		scopedModels?: boolean;
 		/** When set, the catalog stays empty until this promise resolves. */
 		catalogGate?: Promise<void>;
 		onRoleDefaultsChanged?: (change: ModelRoleDefaultsChange) => void;
@@ -159,11 +161,15 @@ function createSelector(
 	const changes: ModelRoleDefaultsChange[] = [];
 	let cancelled = 0;
 	const selector = new ModelSelectorComponent(
-		{ requestRender() {}, requestLayoutRender() {} } as unknown as TUI,
+		{
+			requestRender() {},
+			requestLayoutRender() {},
+			...(options.rows !== undefined ? { terminal: { rows: options.rows, columns: 110 } } : {}),
+		} as unknown as TUI,
 		options.currentModel ?? models[0],
 		settings,
 		registry,
-		options.catalogGate ? [] : models.map(model => ({ model })),
+		options.catalogGate || options.scopedModels === false ? [] : models.map(model => ({ model })),
 		selection => {
 			selections.push(selection);
 		},
@@ -1405,4 +1411,71 @@ test("sanitizes an unknown active preset label before rendering it in the header
 	expect(raw).not.toContain(`${esc}]0;`);
 	expect(raw).not.toContain(bel);
 	expect(Bun.stripANSI(raw)).toContain("Preset: evilpreset next");
+});
+
+test("short Roles panes keep the selected row visible for every row kind in wide and narrow layouts", async () => {
+	for (const width of [110, 60]) {
+		for (const rows of [10, 11, 12]) {
+			const settings = Settings.isolated();
+			settings.setGlobalModelRole("default", [id(o3), id(gpt4o)]);
+			const s = createSelector(settings, DEFAULT_MODELS, { rows, scopedModels: false });
+			await settle();
+			const selected = () => selectedRoleLine(s.selector, width);
+			const expectSelected = (tag: string): string => {
+				const line = selected();
+				expect(line).toContain("›");
+				expect(line).toContain(tag);
+				return line;
+			};
+			const selectUntil = (tag: string): string => {
+				for (let i = 0; i < 60; i++) {
+					const line = selected();
+					if (line.includes("›") && line.includes(tag)) return line;
+					s.press(down);
+				}
+				throw new Error(`row ${tag} not visible at ${width}x${rows}`);
+			};
+
+			const roleBefore = expectSelected("DEFAULT");
+			s.press(altRight);
+			await settle();
+			expect(selected()).not.toBe(roleBefore);
+			expect(expectSelected("DEFAULT")).toContain("(off)");
+
+			s.press(down);
+			const retryBefore = expectSelected("retry 1");
+			s.press(altRight);
+			await settle();
+			expect(selected()).not.toBe(retryBefore);
+			expect(expectSelected("retry 1")).toContain("(off)");
+
+			expect(selectUntil("+ retry model")).toContain("›");
+			expect(selectUntil("+ new role")).toContain("›");
+
+			const compactionBefore = selectUntil("Compaction:");
+			expect(compactionBefore).toContain("Compaction: default");
+			s.press(altRight);
+			await settle();
+			const compactionAfter = expectSelected("Compaction:");
+			expect(compactionAfter).not.toBe(compactionBefore);
+			expect(compactionAfter).toContain("Compaction: 25000 tokens");
+			s.press(altLeft);
+			await settle();
+			expect(expectSelected("Compaction:")).toContain("Compaction: default");
+		}
+	}
+});
+
+test("normal-height Roles layout keeps header, rows, cycle, compaction, and keymap", async () => {
+	const settings = Settings.isolated();
+	settings.setGlobalModelRole("default", id(o3));
+	const s = createSelector(settings, DEFAULT_MODELS, { scopedModels: false });
+	await settle();
+	const normal = s.view(140);
+	expect(normal).toContain("Role       Model / thinking");
+	expect(normal).toContain("DEFAULT");
+	expect(normal).toContain("EXECUTOR");
+	expect(normal).toContain("Cycle: default");
+	expect(normal).toContain("Compaction: default");
+	expect(normal).toContain("Enter pick · F2 presets · Esc cancel · ↑↓ move · Type to search all");
 });

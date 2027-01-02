@@ -452,6 +452,9 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#richEntries: TranscriptViewerEntry[] = [];
 	#richPrefix?: RichPrefixCache;
 	#richSuffix?: RichSuffixCache;
+	#buildingEntries = false;
+	#entryRenderPending = false;
+	#entryRenderQueued = false;
 	#expandedBlocks = new Set<string>();
 	#collapsedBlocks = new Set<string>();
 	#recency = new Map<string, number>();
@@ -1673,8 +1676,22 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 					.map(entry => entry.id)
 			: [];
 		this.invalidateLayoutEntries(ids.length > 0 ? ids : this.#richEntries.map(entry => entry.id));
+		if (this.#buildingEntries) {
+			this.#entryRenderPending = true;
+			return;
+		}
 		this.refresh(undefined, true);
 		this.#requestRender();
+	}
+	#queueEntryRender(): void {
+		if (this.#disposed || this.#entryRenderQueued) return;
+		this.#entryRenderQueued = true;
+		queueMicrotask(() => {
+			this.#entryRenderQueued = false;
+			if (this.#disposed || !this.#entryRenderPending) return;
+			this.#entryRenderPending = false;
+			this.#requestRender();
+		});
 	}
 	#disposeComponents(components: readonly Component[]): void {
 		for (const component of components) {
@@ -2065,6 +2082,22 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			return this.#richEntries;
 		}
 
+		this.#buildingEntries = true;
+		try {
+			return this.#buildEntries(sourceEntries, liveMessage, liveTools, liveMessageSig, liveSig, settlementSig);
+		} finally {
+			this.#buildingEntries = false;
+			if (this.#entryRenderPending) this.#queueEntryRender();
+		}
+	}
+	#buildEntries(
+		sourceEntries: readonly SessionMessageEntry[],
+		liveMessage: AssistantMessage | undefined,
+		liveTools: ObservableSession["liveTools"],
+		liveMessageSig: string,
+		liveSig: string,
+		settlementSig: string,
+	): readonly TranscriptViewerEntry[] {
 		recordPathCounter("entriesRecomputes");
 		const host = this.#transcriptHost();
 		const hostKey = richHostKey(host);
