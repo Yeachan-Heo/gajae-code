@@ -29916,7 +29916,7 @@ export class SessionManager {
 		storage: SessionStorage = new FileSessionStorage(),
 		ownership?: SessionOwnershipDecision,
 		confined = false,
-		options?: Pick<NewSessionOptions, "spawnProvenance">,
+		options?: Pick<NewSessionOptions, "spawnProvenance"> & { independentImport?: boolean },
 	): SessionManager {
 		const destination = destinationFor(cwd, destinationInput, storage);
 		if (confined) {
@@ -29934,7 +29934,11 @@ export class SessionManager {
 			false,
 			confined ? "cwd" : undefined,
 		);
-		manager.#initNewSession(options);
+		if (options?.independentImport) {
+			// An import is neither the process's preallocated root nor a terminal selection.
+			manager.#lifecycleIdAdopted = true;
+			manager.#newSessionSync(options, false);
+		} else manager.#initNewSession(options);
 		// Sync factory: the fresh id is claimed in the background; nothing is written before a turn.
 		manager.#ownershipClaims.claimInBackground(manager.#sessionId);
 		return manager;

@@ -1,4 +1,5 @@
 import { canContinuePersistedHistory } from "@gajae-code/agent-core";
+import { redactCrashSecrets } from "@gajae-code/utils";
 import { sessionClaimSetOf } from "../session/internal/session-claim-set";
 import { SessionManager } from "../session/session-manager";
 import { redactImportedText } from "../session-import/redact";
@@ -23,6 +24,10 @@ function digest(json: string): string {
 	return new Bun.CryptoHasher("sha256").update(json).digest("hex");
 }
 
+function sanitize(text: string): string {
+	return redactImportedText(redactCrashSecrets(text)).value;
+}
+
 function bounded(json: string): void {
 	if (Buffer.byteLength(json) > MAX_BYTES) throw new Error("Handoff context exceeds 512 KiB");
 }
@@ -43,7 +48,7 @@ export function capturePortableContext(
 	let omitted = 0;
 	let bytes = 0;
 	function add(kind: Kind, value: string) {
-		const text = redactImportedText(options.redact(value)).value;
+		const text = sanitize(options.redact(value));
 		if (!text.trim()) {
 			omitted++;
 			return;
@@ -59,7 +64,7 @@ export function capturePortableContext(
 	for (const entry of branch) {
 		if (entry.parentId !== parent) throw new Error("Incomplete handoff branch");
 		parent = entry.id;
-		if (entry.type === "compaction" || entry.type === "branch_summary") add("summary", entry.summary);
+		if (entry.type === "compaction") add("summary", entry.summary);
 		else if (
 			entry.type === "custom_message" &&
 			entry.customType === "session-handoff" &&
@@ -103,7 +108,8 @@ export function capturePortableContext(
 		for (const task of phase.tasks) add("progress", `${phase.name} [${task.status}] ${task.content}`);
 	if (parent !== leaf || source.getSessionId() !== sourceId || source.getLeafId() !== leaf)
 		throw new Error("Handoff source changed");
-	const json = JSON.stringify({ version: 1, sourceId, leaf, items, omitted });
+	if (!leaf) throw new Error("Empty handoff branch");
+	const json = JSON.stringify({ version: 1, sourceId: digest(sourceId), leaf: digest(leaf), items, omitted });
 	bounded(json);
 	const result = { json, digest: digest(json) };
 	decode(json, result.digest);
@@ -111,7 +117,7 @@ export function capturePortableContext(
 }
 
 function validId(id: unknown): id is string {
-	return typeof id === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(id);
+	return typeof id === "string" && /^[0-9a-f]{64}$/.test(id);
 }
 
 function decode(json: string, reviewedDigest: string) {
@@ -129,7 +135,7 @@ function decode(json: string, reviewedDigest: string) {
 	)
 		throw new Error("Invalid handoff context");
 	const history: Item[] = items.map(({ kind, text }) => {
-		if (!kinds.includes(kind) || typeof text !== "string" || !text.trim() || redactImportedText(text).value !== text)
+		if (!kinds.includes(kind) || typeof text !== "string" || !text.trim() || sanitize(text) !== text)
 			throw new Error("Invalid handoff item");
 		return { kind, text };
 	});
@@ -169,7 +175,9 @@ export async function importPortableContext(
 	const destination = options.managed
 		? SessionManager.managedDestination(options.cwd, options.agentDir)
 		: options.directory;
-	const manager = SessionManager.create(options.cwd, destination);
+	const manager = SessionManager.create(options.cwd, destination, undefined, undefined, false, {
+		independentImport: true,
+	});
 	const id = manager.getSessionId();
 	let publishing = false;
 	try {

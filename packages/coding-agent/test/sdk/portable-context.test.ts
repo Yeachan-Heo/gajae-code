@@ -15,6 +15,7 @@ test("only current branch history travels; import cannot dispatch tools or resto
 		const first = source.appendMessage({ role: "user", content: "continue secret-fixture", timestamp: 1 });
 		source.appendMessage({ role: "user", content: "sibling", timestamp: 2 });
 		source.branch(first);
+		source.appendMessage({ role: "user", content: '{"authorization":"alpha,opaque-suffix"}', timestamp: 2 });
 		source.appendCustomEntry("credentials", { token: "private" });
 		source.appendMessage({
 			role: "toolResult",
@@ -31,12 +32,12 @@ test("only current branch history travels; import cannot dispatch tools or resto
 			includeToolResults: true,
 			progress: [{ name: "QA", tasks: [{ content: "verify", status: "pending" }] }],
 		});
-		expect(packet.json).not.toMatch(/sibling|private|secret-fixture|internal/);
+		expect(packet.json).not.toMatch(/sibling|private|secret-fixture|internal|opaque-suffix/);
 		expect(packet.json).toContain("read: read [masked]");
 		expect(packet.json).toContain("QA [pending] verify");
 		expect(capturePortableContext(source, { redact }).json).not.toContain("read: read");
 		let recorded = "";
-		const destination = await importPortableContext(packet.json, {
+		const imported = await importPortableContext(packet.json, {
 			cwd: root,
 			directory: path.join(root, "sessions"),
 			reviewedDigest: packet.digest,
@@ -44,6 +45,10 @@ test("only current branch history travels; import cannot dispatch tools or resto
 				recorded = id;
 			},
 		});
+		const file = imported.getSessionFile();
+		await imported.close();
+		if (!file) throw new Error("Missing destination file");
+		const destination = await SessionManager.open(file, path.join(root, "sessions"));
 		try {
 			const onward = capturePortableContext(destination, { redact });
 			expect(onward.json).toContain("continue [masked]");
