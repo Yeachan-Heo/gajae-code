@@ -172,10 +172,12 @@ export function isReadableUrlPath(value: string): boolean {
 // `:2-4,10-12`, `:raw`, and compound `:range:raw` / `:raw:range`.
 // If a URL would otherwise look like `host:port`, add a trailing slash before the selector
 // (e.g. `https://example.com/:80` to read line 80 of the document at `https://example.com/`).
-// A trailing `:range:raw` / `:raw:range` wins over a literal colon in the URL path; encode
-// literal colon path tails (for example `%3A1`) when the path itself ends in `:<number>`.
-// A trailing `:raw` may follow a query or fragment, but numeric range suffixes are peeled only
-// from the pathname (or a scheme-less `www.` host); authority/query/fragment colons stay data.
+// A trailing `:range:raw` / `:raw:range` wins over a literal colon in the URL path, query, or
+// fragment; encode literal colon tails (for example `%3A1`) when they would otherwise parse.
+// A trailing `:raw` may follow a query or fragment, and range/compound selectors are peeled
+// after query/fragment trailing data too. A bare numeric suffix on an explicit-scheme host
+// is a URL port unless that host already has a port; scheme-less `www.` hosts keep historical
+// selector parsing, and a literal `:<digits>` path tail before `:raw` is preserved.
 const URL_LINE_RANGE_CHUNK_RE = /^(\d+)(?:([-+])(\d+))?$/;
 
 export interface UrlLineRange {

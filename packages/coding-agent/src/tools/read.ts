@@ -2064,6 +2064,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		const selectedContent = windowSegments(window)
 			.map(segment => segment.content)
 			.join("\n");
+		const selectedRangeBytes = Buffer.byteLength(rangeText, "utf-8");
 		details.displayContent = {
 			text: rawWindow,
 			startLine: preservePrefix
@@ -2090,6 +2091,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		// Preserve the historical head byte-cap oversized-line behavior. The
 		// directional window model is used for tail/both; head remains the old
 		// oracle so existing snippet contracts stay byte-identical.
+		let legacySnippet: { text: string; bytes: number } | undefined;
 		if (!receipt && direction === "head" && legacyHeadByteCeiling !== undefined) {
 			const legacy = truncateHead(rangeText, {
 				maxBytes: legacyHeadByteCeiling,
@@ -2102,6 +2104,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				const firstLine = allLines[startLine] ?? "";
 				const firstLineBytes = Buffer.byteLength(firstLine, "utf-8");
 				const snippet = truncateHeadBytes(firstLine, legacyHeadByteCeiling);
+				legacySnippet = snippet;
 				outputText = formatTextWithMode(snippet.text, startLineDisplay, shouldAddLineNumbers);
 				if (snippet.text.length === 0) {
 					outputText = `[Line ${startLineDisplay} is ${formatBytes(firstLineBytes)}, exceeds ${formatBytes(legacyHeadByteCeiling)} limit. Unable to display a valid UTF-8 snippet.]`;
@@ -2111,6 +2114,18 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				outputText = formatTextWithMode(legacy.content, startLineDisplay, shouldAddLineNumbers);
 			} else {
 				outputText = formatTextWithMode(rangeText, startLineDisplay, shouldAddLineNumbers);
+			}
+			if (boundedRaw && legacy.truncated) {
+				const displayedPreview = legacy.firstLineExceedsLimit && (legacySnippet?.text ?? "").length > 0;
+				truncationResult = {
+					...legacy,
+					content: legacy.firstLineExceedsLimit ? (legacySnippet?.text ?? "") : legacy.content,
+					outputLines: legacy.firstLineExceedsLimit ? (displayedPreview ? 1 : 0) : legacy.outputLines,
+					outputBytes: legacy.firstLineExceedsLimit ? (legacySnippet?.bytes ?? 0) : legacy.outputBytes,
+					totalLines: rangeLines.length,
+					totalBytes: selectedRangeBytes,
+				};
+				details.truncation = truncationResult;
 			}
 		}
 
@@ -2167,7 +2182,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				resultBuilder.truncation(truncationResult, {
 					direction: "head",
 					startLine: startLineDisplay,
-					totalFileLines: totalLines,
+					totalFileLines: boundedRaw ? rangeLines.length : totalLines,
+					...(boundedRaw && legacyHeadByteCeiling !== undefined ? { maxBytes: legacyHeadByteCeiling } : {}),
 				});
 			} else {
 				// Only a directional window moves notice ownership into the body: its
@@ -2175,7 +2191,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				// the wrapper notice, which carries the `:N to continue` hint instead.
 				resultBuilder.truncationWindows(metadataWindow, {
 					noticeOwner: bodyFooterPath !== undefined && direction !== "head" ? "body" : undefined,
-					maxBytes: direction === "head" ? undefined : budgetBytes,
+					maxBytes: direction === "head" ? (boundedRaw ? budgetBytes : undefined) : budgetBytes,
 					rangeBase: metadataRangeBase,
 				});
 			}
@@ -2183,7 +2199,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			resultBuilder.truncation(truncationResult, {
 				direction: "head",
 				startLine: startLineDisplay,
-				totalFileLines: totalLines,
+				totalFileLines: boundedRaw ? rangeLines.length : totalLines,
+				...(boundedRaw && legacyHeadByteCeiling !== undefined ? { maxBytes: legacyHeadByteCeiling } : {}),
 			});
 		}
 		return resultBuilder.done();
@@ -3906,7 +3923,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 							}
 						}
 						if (rawSelector && window.kind !== "full") {
-							outputText += `\n\n${formatRawReadCapNotice(maxBytesForRead, fileSize, localDirection)}`;
+							const retainedDirection: TruncationDirection =
+								window.kind === "tail-only" ? "last" : window.kind === "middle" ? "both" : "head";
+							outputText += `\n\n${formatRawReadCapNotice(
+								maxBytesForRead,
+								boundedRawRange ? streamResult.selectedBytesTotal : fileSize,
+								boundedRawRange ? retainedDirection : localDirection,
+							)}`;
 						}
 						if (
 							!isBareReceipt &&
@@ -4076,7 +4099,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 							outputText += `\n\n${formatReceiptFooter(localReadPath, collectedLines.length, totalFileLines, collectedBytes)}`;
 						}
 						if (rawSelector && truncation.truncated) {
-							outputText += `\n\n${formatRawReadCapNotice(maxBytesForRead, fileSize, localDirection)}`;
+							outputText += `\n\n${formatRawReadCapNotice(
+								maxBytesForRead,
+								boundedRawRange ? totalSelectedBytes : fileSize,
+								boundedRawRange ? "head" : localDirection,
+							)}`;
 						}
 
 						if (capturedDisplayContent) {

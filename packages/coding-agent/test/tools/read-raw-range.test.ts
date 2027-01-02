@@ -160,6 +160,89 @@ describe("read raw line ranges", () => {
 		);
 	});
 
+	it("keeps in-memory bounded raw head metadata on the selected range", async () => {
+		const archive = path.join(tmpDir, "oversized.tar.gz");
+		const lines = ["line 1", "line 2", "A".repeat(100_000), "line 4", "line 5", "line 6"];
+		const content = lines.join("\n");
+		await Bun.write(archive, await new Bun.Archive({ "docs/poem.txt": content }, { compress: "gzip" }).bytes());
+		const tool = new ReadTool(createSession(tmpDir));
+
+		const onOversized = await tool.execute("archive-cap-oversized", {
+			path: `${archive}:docs/poem.txt:3-5:raw`,
+			truncation: "head",
+		});
+		expect(textOf(onOversized)).toBe("A".repeat(51_200));
+		expect(onOversized.details?.meta?.truncation).toMatchObject({
+			direction: "head",
+			truncatedBy: "bytes",
+			totalLines: 3,
+			totalBytes: Buffer.byteLength(lines.slice(2, 5).join("\n")),
+			outputLines: 1,
+			outputBytes: 51_200,
+			maxBytes: 51_200,
+			shownRange: { start: 3, end: 3 },
+		});
+
+		const beforeOversized = await tool.execute("archive-cap-before", {
+			path: `${archive}:docs/poem.txt:2-5:raw`,
+			truncation: "head",
+		});
+		expect(textOf(beforeOversized)).toBe("line 2");
+		expect(beforeOversized.details?.meta?.truncation).toMatchObject({
+			direction: "head",
+			totalLines: 4,
+			outputLines: 1,
+			outputBytes: 6,
+			maxBytes: 51_200,
+			shownRange: { start: 2, end: 2 },
+			nextOffset: 3,
+		});
+
+		const settings = Settings.isolated({ "read.summarize.enabled": false });
+		try {
+			const wrapped = wrapToolWithMetaNotice(new ReadTool(createSession(tmpDir, settings)));
+			const wrappedResult = await wrapped.execute(
+				"archive-head-cap-notice",
+				{ path: `${archive}:docs/poem.txt:2-5:raw`, truncation: "head" },
+				undefined,
+				undefined,
+				createContext(settings, tmpDir),
+			);
+			const wrappedText = textOf(wrappedResult);
+			expect(wrappedText).toContain("line 2");
+			expect(wrappedText).toContain("50.0KB limit");
+			expect(wrappedText).not.toContain("6B limit");
+		} finally {
+			await settings.close();
+		}
+
+		const router = InternalUrlRouter.instance();
+		const resolveSpy = vi.spyOn(router, "resolve").mockResolvedValue({
+			url: "artifact://3",
+			sourcePath: path.join(tmpDir, "artifacts", "3.bash.log"),
+			content,
+			contentType: "text/plain",
+		});
+		try {
+			const internalResult = await tool.execute("internal-cap-oversized", {
+				path: "artifact://3:3-5:raw",
+				truncation: "head",
+			});
+			expect(textOf(internalResult)).toBe("A".repeat(51_200));
+			expect(internalResult.details?.meta?.truncation).toMatchObject({
+				direction: "head",
+				totalLines: 3,
+				outputLines: 1,
+				outputBytes: 51_200,
+				maxBytes: 51_200,
+				shownRange: { start: 3, end: 3 },
+				nextOffset: 4,
+			});
+		} finally {
+			resolveSpy.mockRestore();
+		}
+	});
+
 	it("returns exact bounded raw lines for converted documents and notebooks", async () => {
 		const lines = numbered(20);
 		const pdf = path.join(tmpDir, "doc.pdf");
@@ -629,16 +712,17 @@ describe("read raw line ranges", () => {
 			"A".repeat(3 * 1024 * 1024),
 			"line 4",
 			"line 5",
-			"line 6",
-			"line 7",
-			"line 8",
-			"line 9",
-			"line 10",
+			"B".repeat(500_000),
+			"B".repeat(500_000),
+			"B".repeat(500_000),
+			"B".repeat(500_000),
+			"B".repeat(500_000),
 		];
 		await fsp.writeFile(file, lines.join("\n"));
 		const tool = new ReadTool(createSession(tmpDir));
 
 		const beforeOversized = await tool.execute("bounded-cap-before", { path: `${file}:1-5:raw` });
+		expect(textOf(beforeOversized)).toContain("Raw read capped at 2.0MB of 3.0MB");
 		const beforeMeta = beforeOversized.details?.meta?.truncation;
 		expect(beforeMeta).toMatchObject({
 			direction: "head",
@@ -663,6 +747,14 @@ describe("read raw line ranges", () => {
 			shownRange: { start: 3, end: 3 },
 			maxBytes: 2 * 1024 * 1024,
 		});
+
+		const both = await tool.execute("bounded-cap-both", {
+			path: `${file}:3-6:raw`,
+			truncation: "both",
+		});
+		expect(textOf(both)).toContain("retained last bytes");
+		expect(textOf(both)).not.toContain("retained first and last");
+		expect(both.details?.meta?.truncation).toMatchObject({ direction: "tail" });
 	});
 
 	it("keeps a partial preview for a one-line bounded raw read with truncation both", async () => {
