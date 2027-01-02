@@ -3330,7 +3330,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				return this.#buildInMemoryMultiRangeResult(selectorInput.text, parsedUrlTarget.ranges, {
 					details: { ...cached.details },
 					sourceUrl: cached.details.finalUrl,
-					disclosurePath: cached.details.url,
+					disclosurePath: parsedUrlTarget.raw ? `${cached.details.url}:raw` : cached.details.url,
 					entityLabel: "URL output",
 					immutable: true,
 					raw: parsedUrlTarget.raw,

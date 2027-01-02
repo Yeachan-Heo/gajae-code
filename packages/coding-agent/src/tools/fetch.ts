@@ -340,7 +340,14 @@ function hasAuthorityPort(basePath: string): boolean {
 	const authorityStart = schemeMatch[0].length;
 	const terminator = basePath.slice(authorityStart).search(/[/?#]/);
 	const authorityEnd = terminator === -1 ? basePath.length : authorityStart + terminator;
-	return basePath.slice(authorityStart, authorityEnd).includes(":");
+	const authority = basePath.slice(authorityStart, authorityEnd);
+	const atIndex = authority.lastIndexOf("@");
+	const hostPort = atIndex === -1 ? authority : authority.slice(atIndex + 1);
+	if (hostPort.startsWith("[")) {
+		const close = hostPort.indexOf("]");
+		return close !== -1 && hostPort[close + 1] === ":" && /^\d+$/.test(hostPort.slice(close + 2));
+	}
+	return /:\d+$/.test(hostPort);
 }
 
 /** Only colons inside the URL pathname are eligible for inner compound-selector peeling. */

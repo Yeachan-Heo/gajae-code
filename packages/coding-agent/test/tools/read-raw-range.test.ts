@@ -381,6 +381,14 @@ describe("read raw line ranges", () => {
 			offset: 7,
 			limit: 2,
 		});
+		expect(parseReadUrlTarget("https://[2606:4700:4700::1111]:8443")).toEqual({
+			path: "https://[2606:4700:4700::1111]:8443",
+			raw: false,
+		});
+		expect(parseReadUrlTarget("https://user:pass@localhost:3000")).toEqual({
+			path: "https://user:pass@localhost:3000",
+			raw: false,
+		});
 	});
 
 	it("discloses line and byte caps on internal URL multi-range reads across raw and non-raw modes", async () => {
@@ -477,7 +485,10 @@ describe("read raw line ranges", () => {
 						const omitted = /omitted lines (\d+)-(\d+)/.exec(text);
 						expect(omitted).not.toBeNull();
 						const [, start, end] = omitted!;
-						expect(text).toContain(`${normalizeUrl(cap.url)}:${start}-${end} to continue`);
+						const continuation = raw
+							? `${normalizeUrl(cap.url)}:raw:${start}-${end}`
+							: `${normalizeUrl(cap.url)}:${start}-${end}`;
+						expect(text).toContain(`${continuation} to continue`);
 						if (!cap.byteCap && truncation === "head") {
 							expect(start).toBe("3001");
 							expect(end).toBe("3001");
@@ -533,13 +544,17 @@ describe("read raw line ranges", () => {
 		const body = numbered(3004)
 			.map(line => `body ${line}`)
 			.join("\n");
-		const pageSpy = vi.spyOn(scrapers, "loadPage").mockImplementation(async requestedUrl => ({
-			ok: true,
-			status: 200,
-			contentType: "text/plain",
-			finalUrl,
-			content: requestedUrl.includes("read-raw-range-redirect-cap") ? body : "",
-		}));
+		let fetches = 0;
+		const pageSpy = vi.spyOn(scrapers, "loadPage").mockImplementation(async requestedUrl => {
+			fetches += 1;
+			return {
+				ok: true,
+				status: 200,
+				contentType: "text/plain",
+				finalUrl,
+				content: fetches === 1 ? body : `${requestedUrl}\nrendered line 1\nrendered line 2`,
+			};
+		});
 		try {
 			const tool = new ReadTool(createSession(tmpDir));
 			const result = await tool.execute("redirect-cap", {
@@ -547,13 +562,16 @@ describe("read raw line ranges", () => {
 				truncation: "head",
 			});
 			const text = textOf(result);
-			expect(text).toContain(`${baseUrl}:3001-3001 to continue`);
+			expect(text).toContain(`${baseUrl}:raw:3001-3001 to continue`);
+			const continuation = /re-read (\S+) to continue/.exec(text)?.[1];
+			expect(continuation).toBeDefined();
 			const follow = await tool.execute("redirect-cap-follow", {
-				path: `${baseUrl}:3001-3001:raw`,
+				path: continuation!,
 				truncation: "head",
 			});
-			expect(textOf(follow)).toContain("body line");
+			expect(textOf(follow)).toContain("body line 2995");
 			expect(textOf(follow)).not.toContain("failed");
+			expect(fetches).toBe(1);
 		} finally {
 			pageSpy.mockRestore();
 		}
