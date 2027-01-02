@@ -19,7 +19,7 @@ import {
 import { streamAnthropic } from "@gajae-code/ai/providers/anthropic";
 import { streamOpenAICompletions } from "@gajae-code/ai/providers/openai-completions";
 import { streamOpenAIResponses } from "@gajae-code/ai/providers/openai-responses";
-import { getAgentDbPath, getAgentDir, hookFetch, logger, setAgentDir } from "@gajae-code/utils";
+import { getAgentDbPath, getAgentDir, hookFetch, logger, Snowflake, setAgentDir } from "@gajae-code/utils";
 import { YAML } from "bun";
 import { parseSetupArgs } from "../src/cli/setup-cli";
 import {
@@ -31,6 +31,7 @@ import {
 import { ModelDiscoveryManager, type ProviderDiscoveryCallbacks } from "../src/config/model-discovery-manager";
 import { prepareModelProfileActivation } from "../src/config/model-profile-activation";
 import { ModelRegistry } from "../src/config/model-registry";
+import { resolveModelFromString } from "../src/config/model-resolver";
 import { Settings } from "../src/config/settings";
 import type { ForkContextSeed } from "../src/session/agent-session";
 import { AuthStorage, SqliteAuthCredentialStore } from "../src/session/auth-storage";
@@ -1452,6 +1453,86 @@ describe("provider onboarding setup core", () => {
 		} finally {
 			if (previous === undefined) delete Bun.env.NODECODE_API_KEY;
 			else Bun.env.NODECODE_API_KEY = previous;
+			auth.close();
+		}
+	});
+
+	it("keeps Infron model prefixes and limits discovery to the seeded chat models", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({
+			preset: "infron-ai",
+			modelsPath,
+			probeDiscovery: async () => {
+				throw new Error("setup must not probe the mixed-media catalog");
+			},
+		});
+		const seeded = [
+			{ id: "qwen/qwen3.6-plus", input: ["text", "image"], contextWindow: 1_000_000, maxTokens: 65_536 },
+			{ id: "openai/gpt-4o-mini", input: ["text", "image"], contextWindow: 128_000, maxTokens: 16_384 },
+		];
+		expect(result.providerId).toBe("infron");
+		expect(result.modelIds).toEqual(seeded.map(model => model.id));
+		expect(result.credentialSource).toBe("env");
+		const yaml = await Bun.file(modelsPath).text();
+		const parsed = YAML.parse(yaml) as { providers?: Record<string, unknown> };
+		expect(parsed.providers?.infron).toEqual({
+			baseUrl: "https://llm.onerouter.pro/v1",
+			api: "openai-completions",
+			auth: "apiKey",
+			apiKeyEnv: "INFRON_API_KEY",
+			disableImplicitDiscovery: true,
+			compat: { supportsStore: false, maxTokensField: "max_tokens" },
+			models: seeded,
+		});
+
+		const requests: Request[] = [];
+		using _hook = hookFetch(async (input, init) => {
+			requests.push(input instanceof Request ? new Request(input, init) : new Request(String(input), init));
+			return new Response(
+				'data: {"choices":[{"index":0,"delta":{"content":"Done"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+				{ headers: { "Content-Type": "text/event-stream" } },
+			);
+		});
+		// Exercise env lookup without borrowing a developer's inherited key in E2E runs.
+		const apiKeyEnv = `GJC_TEST_INFRON_${Snowflake.next()}`;
+		await Bun.write(modelsPath, yaml.replace("INFRON_API_KEY", apiKeyEnv));
+		const auth = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		try {
+			Bun.env[apiKeyEnv] = "test-infron-key";
+			const registry = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+			try {
+				expect(registry.mayDiscoverModels("infron")).toBe(false);
+				for (const expected of seeded) {
+					const model = resolveModelFromString(
+						`infron/${expected.id}`,
+						registry.getAvailable(),
+						undefined,
+						registry,
+					);
+					if (model?.api !== "openai-completions") throw new Error("Missing Infron chat model");
+					expect(model).toMatchObject({ ...expected, provider: "infron" });
+					const apiKey = await registry.getApiKey(model);
+					if (apiKey !== "test-infron-key") throw new Error("Expected the isolated Infron credential");
+					const response = await streamOpenAICompletions(
+						model as Model<"openai-completions">,
+						{ messages: [{ role: "user", content: "Hello", timestamp: Date.now() }] },
+						{ apiKey, maxTokens: 512 },
+					).result();
+					expect(response.stopReason).toBe("stop");
+					expect(requests).toHaveLength(1);
+					const request = requests.pop()!;
+					expect(request.url).toBe("https://llm.onerouter.pro/v1/chat/completions");
+					expect(request.headers.get("authorization") === "Bearer test-infron-key").toBe(true);
+					const body = await request.json();
+					expect(body).toMatchObject({ model: expected.id, max_tokens: 512, stream: true });
+					expect(body).not.toHaveProperty("store");
+					expect(body).not.toHaveProperty("max_completion_tokens");
+				}
+			} finally {
+				await registry.dispose();
+			}
+		} finally {
+			delete Bun.env[apiKeyEnv];
 			auth.close();
 		}
 	});
