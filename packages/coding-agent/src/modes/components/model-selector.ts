@@ -4945,7 +4945,8 @@ export class ModelSelectorComponent extends Container {
 				this.#filterModels(value);
 				return true;
 			}
-			this.#openAllModels();
+			const allIndex = this.#providers.findIndex(tab => tab.id === ALL_TAB);
+			if (allIndex >= 0 && this.#activeTabIndex !== allIndex) this.#activateTabIndex(allIndex);
 			this.#searchInput.handleInput(keyData);
 			this.#filterModels(this.#searchInput.getValue());
 			return true;

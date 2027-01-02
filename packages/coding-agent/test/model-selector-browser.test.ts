@@ -797,6 +797,31 @@ test("printable input on the focused Browse rail starts global search across all
 	expect(provider.selections).toEqual([]);
 });
 
+test("focused Browse rail typing preserves the active role edit target", async () => {
+	for (const [tag, slot, retry] of [
+		["EXECUTOR", "primary model", false],
+		["EXECUTOR", "retry 1", true],
+		["IMAGE", "primary model", false],
+	] as const) {
+		const b = await browser(false);
+		selectRoleRow(b, tag);
+		if (retry) {
+			pressUntilContentSelected(b, line => line.includes("+ retry model") || line.includes("+ alternative"));
+			b.press("\r");
+		} else {
+			b.press("\r");
+		}
+		expect(b.render(110)).toContain(`Assign ${tag} · ${slot}`);
+		b.press(KEY.left);
+		expect(railCursorLabels(b.raw())).toEqual(["All models"]);
+		b.press("o");
+		const render = b.render(110);
+		expect(render).toContain(`Assign ${tag} · ${slot}`);
+		expect(render).toContain("> o");
+		expect(railCursorLabels(b.raw())).toEqual([]);
+	}
+});
+
 test("Tab and Shift+Tab follow visible Browse order, including presets and providers", async () => {
 	const b = await browser(false);
 	b.press(KEY.left);
